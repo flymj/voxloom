@@ -152,6 +152,18 @@ export interface PersonalHttpService {
   cancelTask(userId: string, taskId: string): Promise<void>;
   /** The caller's own step trace of one task (debugging view): steps with `seq > after`, oldest first, at most `limit`. */
   trace(userId: string, taskId: string, options: { after: number; limit: number }): Promise<PersonalTraceView>;
+  /** Owner-only: what of a private channel task's result may still be published, and the digest of the exact text the server holds. */
+  channelPublishState(userId: string, taskId: string): Promise<PersonalPublishStateView>;
+  /** Owner-only: publishes the server-held result text when `digest` matches it. The browser never sends the text. */
+  publishChannelResult(userId: string, taskId: string, input: { target: "conversation" | "robot"; digest: string }): Promise<PersonalPublishStateView>;
+}
+
+export interface PersonalPublishStateView {
+  available: boolean;
+  conversationKind: "direct" | "group" | null;
+  tainted: boolean;
+  digest: string | null;
+  targets: Array<{ target: "conversation" | "robot"; state: "available" | "queued" | "sent" | "failed" }>;
 }
 
 // Every object is strict, including nested DTOs. Serialize the parsed copy, not the port's
@@ -288,3 +300,10 @@ export const personalAgentSchema = z.object({
 /** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */
 export const PERSONAL_AGENTS_MAX = 200;
 export const personalAgentsSchema = z.array(personalAgentSchema).max(PERSONAL_AGENTS_MAX);
+
+export const personalPublishStateSchema = z.object({
+  available: z.boolean(), conversationKind: z.enum(["direct", "group"]).nullable(), tainted: z.boolean(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  targets: z.array(z.object({ target: z.enum(["conversation", "robot"]), state: z.enum(["available", "queued", "sent", "failed"]) }).strict()).max(2),
+}).strict() satisfies z.ZodType<PersonalPublishStateView>;
+export const personalPublishBodySchema = z.object({ target: z.enum(["conversation", "robot"]), digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();

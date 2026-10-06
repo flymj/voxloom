@@ -572,3 +572,5 @@
 .agent-config-dense .kb-picker > .buttons { display:flex; gap:6px; align-items:center; margin-top:6px; }
 .agent-config-dense .kb-picker > .buttons input { max-width:240px; }
 .agent-config-dense #field-knowloomKbs { max-height:160px; }
+
+.publish-result .publish-state { align-self: center; color: var(--muted, inherit); font-size: 0.9em; }

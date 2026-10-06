@@ -7,8 +7,8 @@ import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentDefinition } from "../../domain.ts";
-import type { ChannelSender, ChannelTaskLedger, ConversationKind, DeliveryAudience, DeliveryKind, DeliveryTargetKind, DeliveryView, IntakeView, ResultRobotNote, SessionScope, SessionView } from "./channel-ledger.ts";
-import { accountNeededText, approvalNeededText, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { ChannelLedgerError, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
+import { accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, failureText, PENDING_BINDING_TEXT, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { PersonalControlError } from "./control-store.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
@@ -19,6 +19,8 @@ import type { ParentEventSink } from "./run-events/parent-sink.ts";
 
 export type DeliveryContentKind = "question" | "approval_needed" | "account_needed" | "result" | "failure";
 export interface DeliveryPlan { targetKind: DeliveryTargetKind; audience: DeliveryAudience; text: string; dedupeSuffix: "" | ":private" | ":robot"; robotId?: string }
+export type PublishTarget = "conversation" | "robot";
+export interface PublishState { conversationKind: ConversationKind; tainted: boolean; targets: Array<{ target: PublishTarget; state: "available" | "queued" | "sent" | "failed" }> }
 export type RobotDecision = "queued" | "skipped_tainted" | "none";
 
 /**
@@ -89,6 +91,8 @@ export interface ChannelTaskCoordinatorPorts {
   personalRunEventStreaming?: () => boolean;
   owner?: string;
   now?: () => number;
+  /** How long an intake of a not-yet-bound sender waits for the binding (default 15 minutes). */
+  bindingTtlMs?: number;
   pollMs?: number;
   staleAfterMs?: number;
 }
@@ -96,6 +100,9 @@ export interface ChannelTaskCoordinatorPorts {
 interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null }
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 const CLAIM_LIMIT = 20;
+/** An intake of a sender with no bound user waits this long for the binding (6A.4). */
+export const BINDING_TTL_MS = 15 * 60_000;
+const PARKED_LIMIT = 50;
 const WATCH_LIMIT = 200;
 const REBUILD_SCAN = 500;
 const RECEIPT_LIMIT = 500;
@@ -142,6 +149,7 @@ export class ChannelTaskCoordinator {
     try {
       if (!this.#rebuilt || (this.#overflow && this.#watch.size < WATCH_LIMIT)) { this.#overflow = false; this.#rebuild(); this.#rebuilt = true; }
       await this.#claimPass();
+      await this.#parkedPass();
       await this.#watchPass();
       this.#receiptPass();
     } catch {
@@ -155,6 +163,32 @@ export class ChannelTaskCoordinator {
     for (const row of rows) {
       try { await this.#handle(row, row.text, row.images); } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
     }
+  }
+
+  /**
+   * Parked intakes (6A.4): expire the old ones, then re-resolve the EXACT stored identity of the rest. Only a successful resolve
+   * claims a row back; it then takes the normal path from the admission check on. Nothing else can move a row to a user.
+   */
+  async #parkedPass(): Promise<void> {
+    const now = (this.#p.now ?? Date.now)();
+    for (const gone of this.#p.ledger.expireParkedIntake({ now, limit: PARKED_LIMIT })) {
+      try { this.#p.ledger.enqueueDelivery({ intakeId: gone.intakeId, dedupeKey: "binding_expired", kind: "notice", audience: "conversation", targetKind: "conversation", text: BINDING_EXPIRED_TEXT }); } catch { /* the row is already final */ }
+    }
+    for (const row of this.#p.ledger.claimParkedIntake(this.#owner, { limit: PARKED_LIMIT, now })) {
+      let who: { userId: string } | null = null;
+      try { who = this.#p.resolveSender(row.sender); } catch { /* treated as still unbound */ }
+      try {
+        if (who === null) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
+        else await this.#proceed(row, who, row.text, true, row.images);
+      } catch { /* a row left claimed is re-claimed once stale and goes through the normal path */ }
+    }
+  }
+
+  #park(intake: IntakeView): void {
+    const now = (this.#p.now ?? Date.now)();
+    this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "pending_binding", kind: "notice", audience: "conversation", targetKind: "conversation", text: PENDING_BINDING_TEXT });
+    // A row that was already parked keeps its original deadline.
+    this.#p.ledger.parkIntake(this.#owner, intake.intakeId, { expiresAt: intake.expiresAt ?? now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS) });
   }
 
   #notice(intake: IntakeView, textCode: string): void {
@@ -225,7 +259,12 @@ export class ChannelTaskCoordinator {
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     const who = this.#p.resolveSender(intake.sender);
-    if (who === null) return this.#reject(intake, "sender_unbound");
+    if (who === null) return this.#park(intake);
+    return this.#proceed(intake, who, text, intake.expiresAt !== null, images);
+  }
+
+  /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
+  async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     const gate = this.#p.admission({ userId: who.userId, intake });
     if (!gate.allowed) return this.#reject(intake, gate.reason);
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
@@ -250,6 +289,7 @@ export class ChannelTaskCoordinator {
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId: who.userId, requestId });
     this.#step(who.userId, requestId, "channel.ingress", "钉钉消息已转为任务",
       { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
+    if (claimedBack) this.#step(who.userId, requestId, "channel.binding_claimed", "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
     this.#addWatch(intake, who.userId, requestId, session);
   }
 
@@ -524,6 +564,67 @@ export class ChannelTaskCoordinator {
       after = read.next;
     }
     return out;
+  }
+
+  // ---- D. explicit publication (the initiator's own Console decision) ----
+  /** What the initiator may still publish for this request. Null when it is not a channel task of this user. */
+  publishState(userId: string, requestId: string): PublishState | null {
+    const intake = this.#ownIntake(userId, requestId);
+    if (intake === null) return null;
+    const deliveries = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId });
+    const tainted = this.#taintedResult(intake, deliveries);
+    const targets: PublishState["targets"] = [];
+    const add = (target: PublishTarget): void => {
+      const published = deliveries.find((d) => d.dedupeKey === `publish:${target}`);
+      if (published !== undefined) targets.push({ target, state: published.state === "sent" ? "sent" : published.state === "failed" ? "failed" : "queued" });
+      else if (tainted) targets.push({ target, state: "available" });
+    };
+    if (intake.conversationKind === "group") {
+      add("conversation");
+      if (intake.resultRobot !== null) add("robot");
+    }
+    return { conversationKind: intake.conversationKind, tainted, targets };
+  }
+
+  /** Queues the exact text for the group or the robot. Idempotent per target; a different text for the same target is a conflict. */
+  publish(userId: string, requestId: string, input: { target: PublishTarget; text: string }): { deliveryId: string; created: boolean } {
+    const intake = this.#ownIntake(userId, requestId);
+    if (intake === null) throw new PersonalControlError("NOT_FOUND");
+    const state = this.publishState(userId, requestId)!;
+    const offered = state.targets.find((t) => t.target === input.target);
+    if (offered === undefined) throw new PersonalControlError("CONFLICT");
+    let queued: { deliveryId: string; created: boolean };
+    try {
+      queued = this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: `publish:${input.target}`, kind: "result", audience: "public",
+        targetKind: input.target, text: input.text, ...(input.target === "robot" ? { robotId: intake.resultRobot!.robotId } : {}) });
+    } catch (error) {
+      if (error instanceof ChannelLedgerError && (error.code === "CONFLICT" || error.code === "NOT_FOUND" || error.code === "INVALID_INPUT")) throw new PersonalControlError(error.code);
+      throw error;
+    }
+    if (queued.created) {
+      this.#remember(queued.deliveryId, { intakeId: intake.intakeId, userId, requestId, kind: "result" });
+      this.#step(userId, requestId, "channel.published", "你已决定把完整结果发布出去",
+        { target: input.target, chars: Array.from(input.text).length, digest: createHash("sha256").update(input.text, "utf8").digest("hex") }, "warn");
+    }
+    return queued;
+  }
+
+  #ownIntake(userId: string, requestId: string): IntakeView | null {
+    const intake = this.#p.ledger.findIntakeByRequest(requestId);
+    return intake !== null && intake.userId === userId ? intake : null;
+  }
+
+  /** True when the result was kept private: the group's own `result` delivery is only the safe status, or (before it exists) the session is tainted. */
+  #taintedResult(intake: IntakeView, deliveries: DeliveryView[]): boolean {
+    const result = deliveries.find((d) => d.dedupeKey === "result" && d.targetKind === "conversation");
+    if (result !== undefined && intake.requestId !== null) {
+      const short = intake.requestId.slice(0, 8);
+      const safe = (["private", "console"] as const).map((m) => createHash("sha256").update(groupSafeStatus("result", short, m), "utf8").digest("hex"));
+      return safe.includes(result.bodyDigest);
+    }
+    try {
+      return this.#p.ledger.openSession(this.#sessionScope(intake.userId!, intake)).taintedAt !== null;
+    } catch { return false; }
   }
 
   // ---- C. delivery receipts ----

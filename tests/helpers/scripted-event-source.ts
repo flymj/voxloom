@@ -1010,6 +1010,7 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
         throw new Error("unused service method");
       };
       const service: PersonalHttpService = {
+        channelPublishState: unused, publishChannelResult: unused,
         accounts: unused,
         authorize: unused,
         check: unused,

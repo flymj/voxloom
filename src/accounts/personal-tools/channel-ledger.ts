@@ -6,7 +6,8 @@ import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
  * transaction. `intake` carries what a sender said to which Agent; `outbox` carries what must be sent back.
  *
  * Message text ("body") is private: it is returned only to the claiming consumer and is cleared (set NULL) as soon as the
- * row is settled / sent / failed. Every read-only view omits it. Nothing here assumes a single user: each row carries
+ * row is settled / sent / failed; the one exception is a row parked as `pending_binding` (sender not bound yet), which keeps
+ * its text until `expires_at` and is then cleared. Every read-only view omits it. Nothing here assumes a single user: each row carries
  * the full sender identity and the account that hosts the connection. Admission policy lives in a later slice.
  */
 import { Database } from "bun:sqlite";
@@ -28,6 +29,8 @@ function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerErro
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
 export const CHANNEL_LEDGER_SCHEMA_VERSION = 6;
+/** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
+export const PARKED_PER_IDENTITY = 5;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
 export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
 
@@ -613,6 +616,7 @@ export class ChannelTaskLedger {
     const who = ident(owner);
     const id = uuid(intakeId);
     const r = obj(result, ["outcome", "reason", "userId", "requestId", "expiresAt"]);
+    if (r.outcome === "pending_binding") fail("INVALID_INPUT"); // only `parkIntake` parks a row (and is the only one that keeps the body)
     const v = {
       outcome: oneOf(r.outcome, ["task", "reply", "command", "rejected", "pending_binding"] as const),
       reason: r.reason === undefined ? null : code(r.reason),
@@ -631,6 +635,71 @@ export class ChannelTaskLedger {
       if (row.state !== "claimed") fail("CONFLICT");
       this.#db.query(`UPDATE intake SET state='settled',body=NULL,images_json=NULL,outcome=?,reason=?,user_id=?,request_id=?,expires_at=?,updated_at=? WHERE intake_id=?`)
         .run(v.outcome, v.reason, v.userId, v.requestId, v.expiresAt, now, id);
+    });
+  }
+
+  // ---- parked intake (sender not bound yet; the body is kept, bounded by `expires_at`) ----
+  /** Parks a claimed row: settled / `pending_binding` with the private body KEPT until `expiresAt`. Keeps the newest few per exact identity. */
+  parkIntake(owner: string, intakeId: string, options: { expiresAt: number }): void {
+    const who = ident(owner);
+    const id = uuid(intakeId);
+    const expiresAt = int(obj(options, ["expiresAt"]).expiresAt);
+    this.#tx((now) => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.claim_owner !== who || row.state !== "claimed") fail("CONFLICT");
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',reason=NULL,user_id=NULL,request_id=NULL,expires_at=?,updated_at=? WHERE intake_id=?")
+        .run(expiresAt, now, id);
+      // A sender that stays unbound cannot grow private text without limit: older parked rows of this exact identity expire now.
+      this.#db.query(
+        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,updated_at=? WHERE intake_id IN (
+           SELECT intake_id FROM intake WHERE state='settled' AND outcome='pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
+           ORDER BY received_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
+      ).run(now, row.client_id, row.corp_id, row.subject_kind, row.subject_id, PARKED_PER_IDENTITY);
+    });
+  }
+
+  /** Moves unexpired parked rows (oldest first) back to `claimed` for `owner`, with their text. Atomic: two instances never share a row. */
+  claimParkedIntake(owner: string, options: { limit: number; now: number }): ClaimedIntake[] {
+    const who = ident(owner);
+    const o = obj(options, ["limit", "now"]);
+    const limit = int(o.limit, 1, 500);
+    const at = int(o.now);
+    return this.#tx((now) => {
+      const rows = this.#db.query<IntakeRow, [number, number]>(
+        `SELECT * FROM intake WHERE state='settled' AND outcome='pending_binding' AND expires_at>? AND body IS NOT NULL ORDER BY received_at, rowid LIMIT ?`,
+      ).all(at, limit);
+      const update = this.#db.query("UPDATE intake SET state='claimed',outcome=NULL,claim_owner=?,claimed_at=?,updated_at=? WHERE intake_id=?");
+      return rows.map((r) => {
+        update.run(who, now, now, r.intake_id);
+        return { ...intakeView({ ...r, state: "claimed", outcome: null, claim_owner: who, claimed_at: now, updated_at: now }), text: r.body ?? "", ...(r.images_json === null ? {} : { images: taskImages(JSON.parse(r.images_json)) }) };
+      });
+    });
+  }
+
+  /** Puts a row taken by `claimParkedIntake` back to parked (sender still unbound), keeping its original expiry and body. */
+  releaseParkedIntake(owner: string, intakeId: string): void {
+    const who = ident(owner);
+    const id = uuid(intakeId);
+    this.#tx((now) => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.claim_owner !== who || row.state !== "claimed" || row.expires_at === null || row.body === null) fail("CONFLICT");
+      this.#db.query("UPDATE intake SET state='settled',outcome='pending_binding',updated_at=? WHERE intake_id=?").run(now, id);
+    });
+  }
+
+  /** Parked rows past their expiry become rejected / `binding_expired` with the body cleared; returns their views (no body). */
+  expireParkedIntake(options: { now: number; limit: number }): IntakeView[] {
+    const o = obj(options, ["now", "limit"]);
+    const at = int(o.now);
+    const limit = int(o.limit, 1, 500);
+    return this.#tx((now) => {
+      const rows = this.#db.query<IntakeRow, [number, number]>(
+        `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND outcome='pending_binding' AND expires_at<=? ORDER BY received_at, rowid LIMIT ?`,
+      ).all(at, limit);
+      const update = this.#db.query("UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,updated_at=? WHERE intake_id=?");
+      return rows.map((r) => { update.run(now, r.intake_id); return intakeView({ ...r, outcome: "rejected", reason: "binding_expired", updated_at: now }); });
     });
   }
 
@@ -939,6 +1008,15 @@ export class ChannelTaskLedger {
       return row ? intakeView(row) : null;
     });
   }
+  /** The `task` intake that admitted this request (null when none). */
+  findIntakeByRequest(requestId: string): IntakeView | null {
+    const id = uuid(requestId);
+    return this.#read(() => {
+      const row = this.#db.query<IntakeRow, [string]>(
+        `SELECT ${INTAKE_COLS} FROM intake WHERE request_id=? AND outcome='task' ORDER BY received_at, rowid LIMIT 1`).get(id);
+      return row ? intakeView(row) : null;
+    });
+  }
   listIntake(options: { limit: number; state?: IntakeState }): IntakeView[] {
     const o = obj(options, ["limit", "state"]);
     const limit = int(o.limit, 1, 1000);
@@ -960,7 +1038,7 @@ export class ChannelTaskLedger {
     const args = [ident(f.clientId), ident(f.corpId, true), oneOf(f.subjectKind, ["staff", "open"] as const), ident(f.subjectId),
       ident(f.conversationId), uuid(f.agentOwnerId), ident(f.agentId)];
     return this.#read(() => this.#db.query<IntakeRow, string[]>(
-      `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
+      `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND outcome IS NOT 'pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
          AND conversation_id=? AND agent_owner_id=? AND agent_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 20`,
     ).all(...args).map(intakeView));
   }
@@ -970,10 +1048,11 @@ export class ChannelTaskLedger {
     const older = int(obj(options, ["olderThanMs"]).olderThanMs, 0);
     return this.#tx((now) => {
       const eligible = `SELECT i.intake_id FROM intake i WHERE i.state='settled' AND i.updated_at<=?
+        AND NOT (i.outcome='pending_binding' AND i.expires_at>?)
         AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.state IN ('queued','sending'))`;
       const cutoff = now - older;
-      const deliveries = this.#db.query(`DELETE FROM outbox WHERE intake_id IN (${eligible})`).run(cutoff).changes;
-      const intake = this.#db.query(`DELETE FROM intake WHERE intake_id IN (${eligible})`).run(cutoff).changes;
+      const deliveries = this.#db.query(`DELETE FROM outbox WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
+      const intake = this.#db.query(`DELETE FROM intake WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       return { intake, deliveries };
     });
   }

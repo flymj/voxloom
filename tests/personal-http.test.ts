@@ -81,7 +81,10 @@ async function fixture() {
     decideApproval: async (...args) => record("decideApproval", args, task),
     cancelTask: async (...args) => record("cancelTask", args, undefined),
     trace: async (...args) => record("trace", args, { taskId, steps: [], nextAfter: 0, hasMore: false, total: 0 }),
+    channelPublishState: async (...args) => record("channelPublishState", args, publishState),
+    publishChannelResult: async (...args) => record("publishChannelResult", args, publishState),
   };
+  const publishState = { available: true, conversationKind: "group" as const, tainted: true, digest: "a".repeat(64), targets: [{ target: "conversation" as const, state: "available" as const }] };
   const http = new PersonalHttp({ origin, auth: accountHttp, service });
   return { store, alice, bob, accountHttp, account, authSession, approval, task, service, calls, recorder, http };
 }
@@ -823,5 +826,39 @@ test("the trace read is owner-scoped, takes only canonical after/limit, and retu
     const result = await response(f.http, request(f.alice, path));
     expect(result.status).toBe(503);
     expect(await result.text()).not.toMatch(/admissionRef|\/root/);
+  }
+});
+
+test("the publish routes are owner-scoped, strict about the body, and return a strict state", async () => {
+  const f = await fixture();
+  const path = tasks + `/${taskId}/publish`;
+  const state = { available: true, conversationKind: "group", tainted: true, digest: "a".repeat(64), targets: [{ target: "conversation", state: "available" }] };
+  f.recorder.reply = (call) => call.method === "channelPublishState" || call.method === "publishChannelResult" ? state : undefined;
+  let before = f.calls.length;
+  const read = await response(f.http, request(f.alice, path));
+  expect(read.status).toBe(200);
+  expect(await read.json()).toEqual(state);
+  const body = { target: "robot", digest: "b".repeat(64) };
+  const posted = await response(f.http, request(f.alice, path, "POST", body));
+  expect(posted.status).toBe(200);
+  expect(f.calls.slice(before)).toEqual([
+    { method: "channelPublishState", args: [f.alice.user.userId, taskId] },
+    { method: "publishChannelResult", args: [f.alice.user.userId, taskId, body] },
+  ]);
+  before = f.calls.length;
+  for (const bad of [{ ...body, text: "x" }, { ...body, digest: "B".repeat(64) }, { ...body, digest: "b".repeat(63) }, { ...body, target: "group" }, { target: "robot" }, {}]) {
+    expect((await response(f.http, request(f.alice, path, "POST", bad))).status).toBe(400);
+  }
+  expect((await response(f.http, request(f.alice, path + "?x=1"))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, tasks + "/NOT-A-UUID/publish"))).status).toBe(400);
+  expect((await response(f.http, request(null, path))).status).toBe(401);
+  expect((await response(f.http, request(null, path, "POST", body))).status).toBe(401);
+  const foreign = request(f.alice, path, "POST", body);
+  foreign.headers.set("origin", "https://evil.example");
+  expect((await response(f.http, foreign)).status).toBe(403);
+  expect(f.calls.length).toBe(before);
+  for (const wrong of [{ ...state, text: "leak" }, { ...state, digest: "zz" }, { ...state, targets: [{ target: "conversation", state: "done" }] }]) {
+    f.recorder.reply = (call) => call.method === "channelPublishState" ? wrong : undefined;
+    expect((await response(f.http, request(f.alice, path))).status).toBe(503);
   }
 });

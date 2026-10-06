@@ -5,6 +5,7 @@ import { taskBadgeNode } from "./badge-view.ts";
 import type { TaskOperation, TaskView } from "./model.ts";
 import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from "./rehearsal.ts";
 import { sources } from "./view.ts";
+import { publishSection, type PublishInput } from "./publish.ts";
 import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader } from "./trace.ts";
 import type { EventLoader } from "./event-stream.ts";
 import { streamPanel } from "./stream-view.ts";
@@ -204,8 +205,9 @@ function operationNodes(task: TaskView): HTMLElement[] {
   return [box];
 }
 
-function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput): HTMLElement[] {
+function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput, publish?: PublishInput): HTMLElement[] {
   const nodes: HTMLElement[] = [stateCard(task, live, actions, trace), ...operationNodes(task)];
+  const publishing = live ? publishSection(task, publish) : null; if (publishing) nodes.push(publishing);
   if (task.revokedAt !== null) nodes.push(note("请求授权已撤销；此记录不能证明执行已取消或完成。", "hint revoked-note"));
   const request = el("details", "request"); request.append(el("summary", "", "查看我发出的原始请求"), el("p", "", task.input)); nodes.push(request);
   const scope = el("div", "scope-note"); scope.append(icon("user"), el("span", "", "结果仅本人可见")); nodes.push(scope);
@@ -271,7 +273,7 @@ function panelOptions(events: EventsInput, showQuestion: boolean, initial?: stri
 export interface TraceInput { load: TraceLoader; alive(): boolean }
 /** Live run events of a still-running task; `onTerminal` fires once when the log reaches its end. Absent: no live panel. */
 export interface EventsInput { load: EventLoader; alive(): boolean; onTerminal(): void; followMs?: number }
-export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; events?: EventsInput }
+export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; events?: EventsInput; publish?: PublishInput }
 /** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
   const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
@@ -283,7 +285,7 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive, taskId: task.id }) : null;
   // The waiting_for_input card shows the question next to the reply box; the panel must not say it a second time. A running task's card text area becomes the panel, so the panel seeds the card's copy and the first paint already names the state.
   const stream = options.events && live && liveStates.includes(task.state) ? streamPanel(options.events.load, panelOptions(options.events, task.state !== "waiting_for_input", task.state === "running" ? stateEvents[task.state][0] : undefined)) : null;
-  const resultBase = resultNodes(task, live, options.actions, options.trace);
+  const resultBase = resultNodes(task, live, options.actions, options.trace, options.publish);
   // A running task's static progress line says less than the live panel, so the panel takes the card's text area; the card shell and the owner actions keep their place. Queued and waiting states keep their copy: it names what the panel cannot.
   if (stream !== null && task.state === "running") resultBase[0]!.replaceChildren(stream.node);
   const panels: Record<DetailTab, HTMLElement[]> = { result: stream === null || task.state === "running" ? resultBase : [resultBase[0]!, stream.node, ...resultBase.slice(1)], process: processNodes(task, options.caller, options.agentName), telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };

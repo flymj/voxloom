@@ -41,7 +41,9 @@ import { RoutineServiceError } from "../automation/routine-service.ts";
 import { AgentSkillCatalogAdminError, parseAgentSkillCatalogQuery, type AgentSkillApplyInput } from "../skills/skill-catalog-admin.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
 import { ensureLlmProxy, revokeLlmProxyToken, type LlmProxyHandle } from "./llm-proxy.ts";
-import { createReportBoundaryVerifier } from "../executor/boundary-check.ts";
+import { createDedicatedBoundaryVerifier, createReportBoundaryVerifier } from "../executor/boundary-check.ts";
+import { readExecutorPool } from "../executor/executor-pool.ts";
+import { resolveLocalExecution } from "../config/local-execution.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
@@ -451,6 +453,7 @@ export async function startAdminConsole(options: {
         workspaces,
         remoteExecution: opsServices,
         remoteExecutionBackend: opsServices,
+        localExecutionDisabled: resolveLocalExecution(options.paths, process.env).disabled,
       });
       const host = runtimeHost;
       opsWorker = new OpsTaskWorker({
@@ -560,6 +563,14 @@ export async function startAdminConsole(options: {
   };
   // Personal tasks run only in the agent executor behind this link; null (not configured / refused) means `unavailable`.
   let executorLink: ExecutorLinkServer | null = null;
+  // Per-user dedicated executors (design §6A.3). A pool that is present but unreadable/invalid is empty AND closes the
+  // shared executor (fail closed): nothing half-loaded, and no silent fall back to the one shared account.
+  const executorPool = readExecutorPool(options.paths.root);
+  if (executorPool.reason !== null) console.warn(`VoxLoom executor pool disabled: ${executorPool.reason}`);
+  const dedicatedLinks = new Map<string, ExecutorLinkServer>();
+  const poolUserIds = executorPool.executors.map((entry) => entry.userId);
+  const dedicatedVerifiers = new Map(poolUserIds.map((userId) => [userId, createDedicatedBoundaryVerifier({ adminRoot: options.paths.root, userId, userIds: () => poolUserIds })]));
+  const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, workers: null, worker: options.accountWorker === true,
@@ -598,7 +609,15 @@ export async function startAdminConsole(options: {
         machines: userId => machines.forUser(userId),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
-        execution: { paths: options.paths, executor: { mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"), link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
+        execution: { paths: options.paths, executor: {
+          mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
+          link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }),
+          dedicated: (userId) => {
+            const verifier = dedicatedVerifiers.get(userId);
+            return verifier === undefined ? null : { link: () => dedicatedLinks.get(userId) ?? null, boundaryVerified: verifier };
+          },
+          requireDedicated: () => executorPool.reason !== null || executorPool.executors.length > 0,
+        } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         // The native CLI bridge shares one host UID: pin it to the sole enabled account, refuse every other shape.
         nativeCliOwner: () => {
@@ -623,6 +642,14 @@ export async function startAdminConsole(options: {
       const callbacks = personalService.executorCallbacks();
       if (callbacks !== null) {
         executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root });
+        for (const entry of executorPool.executors) {
+          const link = await startPersonalExecutorLink({
+            config: { linkDir: entry.linkDir, secretFile: entry.secretFile, linkGroupGid: entry.linkGroupGid ?? groupGid(entry.linkGroup ?? "") ?? -1 },
+            callbacks, platformRoot: options.paths.root, principal: `${EXECUTOR_LLM_PRINCIPAL}:${entry.userId}`,
+          });
+          if (link !== null) dedicatedLinks.set(entry.userId, link);
+          else console.warn("VoxLoom dedicated executor link absent");
+        }
       }
       // Channel (DingTalk) private tasks: only the root console consumes the ledger; account workers never do.
       try {
@@ -650,6 +677,8 @@ export async function startAdminConsole(options: {
             verdictPath: join(options.paths.root, "control", "task-card-verdict.json"),
           }),
         });
+        // The initiator's explicit Console decision is the only path that may publish a tainted result.
+        personalService.setChannelPublisher(coordinator);
         coordinator.start();
       } catch {
         console.warn("VoxLoom channel_tasks_unavailable");
@@ -741,6 +770,7 @@ export async function startAdminConsole(options: {
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
         closeChannelTasks();
         executorLink?.stop();
+        stopDedicatedLinks();
         await personalService?.drain().catch(() => {});
         personalService?.close();
         machineDirectory?.close();
@@ -758,6 +788,7 @@ export async function startAdminConsole(options: {
     await stopServer?.();
     closeChannelTasks();
     executorLink?.stop();
+    stopDedicatedLinks();
     await personalService?.drain().catch(() => {});
     personalService?.close();
     machineDirectory?.close();
@@ -811,7 +842,7 @@ export const EXECUTOR_LLM_PRINCIPAL = "agent-executor";
  * (and the end of a session revokes it), so a token the previous session's code or model commands saw stops
  * working as soon as the executor reconnects. `modelToken` returns the current session's token.
  */
-export function createExecutorTokenSource(proxyFor: () => LlmProxyHandle): {
+export function createExecutorTokenSource(proxyFor: () => LlmProxyHandle, principal: string = EXECUTOR_LLM_PRINCIPAL): {
   modelToken: () => { token: string; url: string };
   onSessionChange: (live: boolean) => void;
 } {
@@ -819,15 +850,15 @@ export function createExecutorTokenSource(proxyFor: () => LlmProxyHandle): {
   let held: LlmProxyHandle | null = null;
   return {
     // The proxy's CURRENT origin travels with the token; the link schema refuses anything but loopback http.
-    modelToken: () => { const proxy = proxyFor(); return { token: proxy.issueToken(EXECUTOR_LLM_PRINCIPAL), url: proxy.url }; },
+    modelToken: () => { const proxy = proxyFor(); return { token: proxy.issueToken(principal), url: proxy.url }; },
     onSessionChange: (live) => {
       if (live) {
         held = proxyFor();
-        held.revokeToken(EXECUTOR_LLM_PRINCIPAL);
-        held.issueToken(EXECUTOR_LLM_PRINCIPAL);
+        held.revokeToken(principal);
+        held.issueToken(principal);
         return;
       }
-      held?.revokeToken(EXECUTOR_LLM_PRINCIPAL);
+      held?.revokeToken(principal);
       held = null;
     },
   };
@@ -878,6 +909,8 @@ export async function startPersonalExecutorLink(input: {
   config: ResolvedExecutorConfig | null;
   callbacks: PersonalExecutorCallbacks;
   platformRoot: string;
+  /** Token/grant principal; a dedicated executor has its own so sessions never revoke each other's tokens. */
+  principal?: string;
 }): Promise<ExecutorLinkServer | null> {
   const { config } = input;
   if (config === null) return null;
@@ -890,8 +923,8 @@ export async function startPersonalExecutorLink(input: {
       ...(input.callbacks.nativeCli !== undefined ? { nativeCli: input.callbacks.nativeCli } : {}),
       onRunDropped: input.callbacks.onRunDropped,
       modelConfig: () => buildExecutorModelConfig(input.platformRoot),
-      ...createExecutorTokenSource(proxyHandle),
-      grantPrivateModel: (g) => proxyHandle().grantPrivateModel(g),
+      ...createExecutorTokenSource(proxyHandle, input.principal),
+      grantPrivateModel: (g) => proxyHandle().grantPrivateModel(input.principal === undefined ? g : { ...g, principal: input.principal }),
       revokePrivateModel: (id) => proxyHandle().revokePrivateModel(id),
     });
   } catch (error) {

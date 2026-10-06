@@ -220,3 +220,39 @@ test("unknown or revoked task offers no restart that could repeat an uncertain o
     h.dispose();
   }
 });
+
+// C11: 「发布结果」 on a completed task whose result was kept private.
+const digestOf = "c".repeat(64);
+const publishable = (targets: Array<[string, string]>, available = true) => ({ available, conversationKind: "group", tainted: true, digest: digestOf, targets: targets.map(([target, state]) => ({ target, state })) });
+const publishing = (state: unknown, calls: { posts: any[] } = { posts: [] }) => async (p: string, o?: any) => {
+  if (p === path + "/publish") { if (o?.method === "POST") { calls.posts.push(o.body); return publishable([["conversation", "queued"]], false); } return state; }
+  return o?.method ? undefined : task("completed", { result: { text: "SECRET RESULT 原文", completedAt: 1700000200000 } });
+};
+test("publish: the section appears only when something is available, the dialog shows the exact text, confirm sends target and digest", async () => {
+  const calls = { posts: [] as any[] };
+  const h = await open(publishing(publishable([["conversation", "available"], ["robot", "available"]]), calls)); await flush(); await flush();
+  expect(h.page.node.textContent).toContain("发布结果");
+  expect(h.page.node.textContent).toContain("此任务使用了个人数据");
+  expect(buttons(h)).toContain("发布到群"); expect(buttons(h)).toContain("发布到机器人");
+  await click(h, "发布到群");
+  expect(h.document.body.textContent).toContain("SECRET RESULT 原文");
+  expect(calls.posts).toEqual([]);
+  await click(h, "返回"); expect(calls.posts).toEqual([]);
+  await click(h, "发布到群"); await click(h, "确认发布");
+  expect(calls.posts).toEqual([{ target: "conversation", digest: digestOf }]);
+  expect(h.page.node.textContent).toContain("群：已排队");
+  expect(buttons(h)).not.toContain("发布到群"); h.dispose();
+});
+test("publish: published targets show their state; nothing available means no section; a failed read shows nothing", async () => {
+  const h = await open(publishing(publishable([["conversation", "sent"], ["robot", "failed"]], false))); await flush(); await flush();
+  expect(h.page.node.textContent).toContain("群：已发送"); expect(h.page.node.textContent).toContain("机器人：发送失败");
+  expect(buttons(h).some((b: string) => b.startsWith("发布到"))).toBe(false); h.dispose();
+  const none = await open(publishing(publishable([], false))); await flush(); await flush();
+  expect(none.page.node.textContent).not.toContain("发布结果"); none.dispose();
+  const failing = await open(async (p: string, o?: any) => { if (p === path + "/publish") throw new Error("503"); return o?.method ? undefined : task("completed", { result: { text: "Done", completedAt: 1 } }); }); await flush(); await flush();
+  expect(failing.page.node.textContent).not.toContain("发布结果"); failing.dispose();
+});
+test("publish: nothing is fetched for a task that is not completed", async () => {
+  const h = await open(reading(task("running"))); await flush(); await flush();
+  expect(h.calls.some((c: any) => String(c.path).endsWith("/publish"))).toBe(false); h.dispose();
+});

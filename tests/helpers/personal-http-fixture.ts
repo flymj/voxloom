@@ -35,6 +35,7 @@ export async function personalHttpFixture(): Promise<PersonalHttpFixture> {
   const released = new Map<string, boolean>();
   const unused = (): never => { throw new Error("unused service method"); };
   const service: PersonalHttpService = {
+        channelPublishState: unused, publishChannelResult: unused,
     accounts: unused, authorize: unused, check: unused, revoke: unused, authSession: unused, callback: unused,
     cancelAuth: unused, createTask: unused, tasks: unused, taskSummary: unused,
     task: async (_userId, taskId) => {

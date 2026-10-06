@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Admin-run boundary verification for the VoxLoom agent executor (Linux and macOS).
 #
-#   scripts/verify-agent-boundary.sh --admin-root ~/.voxloom/data [--dry-run]
+#   scripts/verify-agent-boundary.sh --admin-root ~/.voxloom/data [--dry-run] [--for-user <uuid> --agent-user <name>]
 #
 # Runs `voxloom agent-executor verify-boundary` AS the executor account (the only privileged step is
 # `sudo -u voxloom-agent` on the root-owned code copy). The probe prints its report on STDOUT, so no directory
@@ -21,6 +21,7 @@ LINK=""
 CONSOLE_PID=""
 EXECUTOR_ROOT=""
 DRY_RUN=0
+FOR_USER=""
 
 say() { printf '%s\n' "$*"; }
 die() { local code="$1"; shift; printf 'verify-agent-boundary: %s\n' "$*" >&2; exit "$code"; }
@@ -35,6 +36,8 @@ options:
   --agent-user <name>       executor account (default voxloom-agent)
   --code-dir <path>         root-owned code directory (default /usr/local/lib/voxloom-agent)
   --executor-root <path>    executor data dir (default: the account's home as recorded by the OS)
+  --for-user <uuid>         verify the DEDICATED executor of that user (use with --agent-user and its own --link):
+                            the report is stored as executor-boundary-report.<uuid>.json instead of the shared one
   --dry-run                 print what would run, change nothing
 USAGE
 }
@@ -49,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --agent-user) need "$@"; AGENT_USER="$2"; shift 2 ;;
     --code-dir) need "$@"; CODE_DIR="$2"; shift 2 ;;
     --executor-root) need "$@"; EXECUTOR_ROOT="$2"; shift 2 ;;
+    --for-user) need "$@"; FOR_USER="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die 64 "unknown argument: $1" ;;
@@ -61,6 +65,8 @@ for path in "$ADMIN_ROOT" "$ADMIN_HOME" "$CODE_DIR" "$LINK" "$EXECUTOR_ROOT"; do
   [[ "$path" == /* && "$path" != *..* ]] || die 64 "paths must be absolute without '..': $path"
 done
 [[ "$AGENT_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die 64 "invalid account name: $AGENT_USER"
+[[ -z "$FOR_USER" || "$FOR_USER" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die 64 "--for-user must be a lowercase uuid"
+[[ -z "$FOR_USER" || "$AGENT_USER" != voxloom-agent ]] || die 64 "--for-user needs --agent-user naming that user's own executor account"
 [[ -n "$ADMIN_HOME" ]] || die 64 "--admin-home is required when HOME is unset"
 if [[ -z "$LINK" ]]; then
   if [[ "$(uname -s)" == Darwin ]]; then LINK="/Library/Application Support/VoxLoom/link/executor.sock"; else LINK=/run/voxloom-link/executor.sock; fi
@@ -96,7 +102,7 @@ if (( ! DRY_RUN )); then
   [[ -d "$ADMIN_ROOT/control" ]] || die 69 "$ADMIN_ROOT/control does not exist"
 fi
 
-DEST="$ADMIN_ROOT/control/executor-boundary-report.json"
+if [[ -n "$FOR_USER" ]]; then DEST="$ADMIN_ROOT/control/executor-boundary-report.$FOR_USER.json"; else DEST="$ADMIN_ROOT/control/executor-boundary-report.json"; fi
 CAPTURE="<private temp file>"
 if (( ! DRY_RUN )); then
   # Private (0700) directory owned by this admin, under the admin control dir: only the admin can reach it.

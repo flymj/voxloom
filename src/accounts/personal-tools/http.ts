@@ -4,7 +4,7 @@ import { AccountHttpError, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, PERSONAL_AGENTS_MAX, personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, PERSONAL_AGENTS_MAX, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
 } from "./http-contract.ts";
@@ -86,7 +86,7 @@ export interface PersonalRunEventsPort {
 type Route =
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
-  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "resumeTask" | "replyTask" | "cancelTask"; id: string }
+  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
   | { kind: "decideApproval"; id: string; approvalId: string };
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
@@ -107,16 +107,18 @@ function route(path: string, method: string): Route {
       : method === "POST" ? "callback" : null;
     if (kind) return { kind, id: input(personalUuidSchema, session[1]) };
   }
-  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(trace|events|resume|reply|cancel|approvals\/([^/]+)))?$/.exec(path);
+  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(trace|events|resume|reply|cancel|publish|approvals\/([^/]+)))?$/.exec(path);
   if (task) {
     if (task[2] === undefined && method === "GET") return { kind: "task", id: input(personalUuidSchema, task[1]) };
     if (task[2] === "trace") { if (method === "GET") return { kind: "taskTrace", id: input(personalUuidSchema, task[1]) }; return fail("not_found"); }
     if (task[2] === "events") { if (method === "GET") return { kind: "taskEvents", id: input(personalUuidSchema, task[1]) }; return fail("not_found"); }
+    if (task[2] === "publish" && method === "GET") return { kind: "publishState", id: input(personalUuidSchema, task[1]) };
     if (method === "POST" && task[2] !== undefined) {
       const id = input(personalUuidSchema, task[1]);
       if (task[2] === "resume") return { kind: "resumeTask", id };
       if (task[2] === "reply") return { kind: "replyTask", id };
       if (task[2] === "cancel") return { kind: "cancelTask", id };
+      if (task[2] === "publish") return { kind: "publishTask", id };
       return { kind: "decideApproval", id, approvalId: input(personalUuidSchema, task[3]) };
     }
   }
@@ -361,6 +363,11 @@ export class PersonalHttp {
         case "decideApproval": {
           const data = input(personalDecisionSchema, body);
           return await reply(() => this.service.decideApproval(userId, selected.id, selected.approvalId, data.expectedRevision, data.decision), taskSchema);
+        }
+        case "publishState": return await reply(() => this.service.channelPublishState(userId, selected.id), personalPublishStateSchema);
+        case "publishTask": {
+          const data = input(personalPublishBodySchema, body);
+          return await reply(() => this.service.publishChannelResult(userId, selected.id, data), personalPublishStateSchema);
         }
         case "cancelTask":
           input(personalEmptySchema, body);

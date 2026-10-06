@@ -32,7 +32,7 @@ import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-cat
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
-  type PersonalTraceView,
+  type PersonalPublishStateView, type PersonalTraceView,
 } from "./http-contract.ts";
 import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
 import type { PrivateModelRoute } from "../private-model-route.ts";
@@ -62,6 +62,8 @@ export const boundaryNotVerified: PersonalBoundaryVerifier = () => false;
 /** Fixed account-capability reasons while the executor gate is closed. */
 export const PERSONAL_EXECUTOR_UNAVAILABLE = "personal_executor_unavailable";
 export const PERSONAL_BOUNDARY_UNVERIFIED = "personal_boundary_unverified";
+/** Multi-user mode: the user has no dedicated executor and the shared one must not be used. */
+export const PERSONAL_DEDICATED_EXECUTOR_REQUIRED = "personal_dedicated_executor_required";
 
 export interface PersonalExecutionWiring {
   paths: VoxLoomPaths;
@@ -79,6 +81,13 @@ export interface PersonalExecutionWiring {
      * readiness flag. Default (until E6 supplies the stored-report verifier): never verified. Tests inject `() => true`.
      */
     boundaryVerified?: PersonalBoundaryVerifier;
+    /**
+     * A dedicated executor for one user (own OS account, link and boundary report), or null when that user has none.
+     * Chosen once when a task starts; a configured dedicated executor never falls back to the shared one.
+     */
+    dedicated?: (userId: string) => { link: () => PersonalExecutorLink | null; boundaryVerified: PersonalBoundaryVerifier } | null;
+    /** True: the shared executor must not be used at all (multi-user mode). */
+    requireDedicated?: () => boolean;
   };
   /**
    * TEST ONLY. Runs the Agent in an in-process RuntimeHost the test started (see {@link PersonalToolsService.hostOptions}).
@@ -121,7 +130,11 @@ interface ExecutionOutcome {
   projectedStatus: () => Promise<string>;
 }
 const SESSION_KEY = /^[a-f0-9]{32,64}$/;
+/** The executor a task runs in, fixed when it starts. */
+interface ExecTarget { link: () => PersonalExecutorLink | null; boundaryVerified: PersonalBoundaryVerifier; dedicated: boolean }
 interface Tracked {
+  /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
+  target: ExecTarget | null;
   userId: string; requestId: string; clientRequestId: string;
   claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number;
   runtimeRunId: string | null; ref: string | null; hook: GeneralPersonalToolsRequest | null;
@@ -164,8 +177,16 @@ interface Tracked {
   sink: ParentEventSink | null;
 }
 
+/** The channel side that can queue an explicit publication; wired by the Console, never reachable from chat or model output. */
+export interface ChannelPublisherPort {
+  publishState(userId: string, requestId: string): { conversationKind: "direct" | "group"; tainted: boolean; targets: PersonalPublishStateView["targets"] } | null;
+  publish(userId: string, requestId: string, input: { target: "conversation" | "robot"; text: string }): unknown;
+}
+
 export interface PersonalToolsServiceOptions {
   platformRoot: string;
+  /** Optional here because the coordinator needs this service first; {@link PersonalToolsService.setChannelPublisher} wires it later. */
+  channelPublisher?: ChannelPublisherPort;
   isUserEnabled: (userId: string) => boolean;
   resolveAgent: (userId: string, agent: PersonalRequestAgent) => PersonalTaskPolicy | null;
   /** Host-only resolver for the caller's saved machines; shared Agents never lend their owner's credentials. */
@@ -331,9 +352,11 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Fixed at construction. */
   readonly #rehearsal: boolean;
   readonly #traces: PersonalTraceStore | null;
+  #channelPublisher: ChannelPublisherPort | null = null;
   /** Host locations that never appear in a trace step. */
   readonly #traceMasks: TraceMasks;
   constructor(options: PersonalToolsServiceOptions) {
+    this.#channelPublisher = options.channelPublisher ?? null;
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
     this.#rehearsal = options.rehearsal === true;
@@ -548,15 +571,37 @@ export class PersonalToolsService implements PersonalHttpService {
    * Rehearsal: a live session is still required (ordinary Agent work runs in the executor) but the boundary report is not;
    * whether execution is trusted then only decides the capabilities (see {@link #executionTrusted}).
    */
-  async #gate(): Promise<"open" | typeof PERSONAL_EXECUTOR_UNAVAILABLE | typeof PERSONAL_BOUNDARY_UNVERIFIED> {
+  async #gate(target: ExecTarget | "required" | null): Promise<"open" | typeof PERSONAL_EXECUTOR_UNAVAILABLE | typeof PERSONAL_BOUNDARY_UNVERIFIED | typeof PERSONAL_DEDICATED_EXECUTOR_REQUIRED> {
     if (this.#executor === null) return "open";
-    if (this.#executor.link()?.isLive() !== true) return PERSONAL_EXECUTOR_UNAVAILABLE;
+    if (target === "required") return PERSONAL_DEDICATED_EXECUTOR_REQUIRED;
+    if (target === null || target.link()?.isLive() !== true) return PERSONAL_EXECUTOR_UNAVAILABLE;
     if (this.#rehearsal) return "open";
-    return (await this.#executionTrusted()) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
+    return (await this.#executionTrusted(target)) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
   }
-  async #executionTrusted(): Promise<boolean> {
-    if (this.#executor?.mode === "local") return true;
-    try { return (await (this.#executor?.boundaryVerified ?? boundaryNotVerified)()) === true; } catch { return false; }
+  async #executionTrusted(target: ExecTarget | "required" | null): Promise<boolean> {
+    if (target === null || target === "required") return false;
+    if (!target.dedicated && this.#executor?.mode === "local") return true;
+    try { return (await target.boundaryVerified()) === true; } catch { return false; }
+  }
+  /** Selection rule: the user's dedicated executor if configured; else the shared one unless dedicated executors are required. */
+  #target(userId: string): ExecTarget | "required" | null {
+    const executor = this.#executor;
+    if (executor === null) return null;
+    let dedicated: ReturnType<NonNullable<typeof executor.dedicated>> = null;
+    try { dedicated = executor.dedicated?.(userId) ?? null; } catch { dedicated = null; }
+    if (dedicated !== null) return { link: dedicated.link, boundaryVerified: dedicated.boundaryVerified, dedicated: true };
+    let required = false;
+    try { required = executor.requireDedicated?.() === true; } catch { required = true; }
+    if (required) return "required";
+    return { link: executor.link, boundaryVerified: executor.boundaryVerified ?? boundaryNotVerified, dedicated: false };
+  }
+  /** Narrow read for admission policy: which executor this user would run in right now. */
+  async executorIsolation(userId: string): Promise<{ dedicated: boolean; live: boolean; boundaryVerified: boolean }> {
+    const target = this.#target(userId);
+    if (target === null || target === "required") return { dedicated: false, live: false, boundaryVerified: false };
+    let live = false;
+    try { live = target.link()?.isLive() === true; } catch { live = false; }
+    return { dedicated: target.dedicated, live, boundaryVerified: this.#executor?.mode === "local" && !target.dedicated ? false : await this.#executionTrusted(target) };
   }
   /**
    * The native CLI bridge serves exactly this user's tasks: local executor mode (one shared UID), a configured host
@@ -577,7 +622,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async accounts(userId: string): Promise<PersonalAccountView[]> {
     const accounts = this.#store.accounts(userId).map((account) => this.#withRuntime(account))
       .map((account) => this.#rehearsal ? { ...account, rehearsal: true as const } : account);
-    const gate = await this.#gate();
+    const gate = await this.#gate(this.#target(userId));
     if (gate === "open") return accounts;
     const reason = gate;
     return accounts.map((account) => ({ ...account, capabilities: account.capabilities.map((c) => (c.ready ? { ...c, ready: false, reason } : c)) }));
@@ -636,6 +681,35 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []));
   }
 
+  setChannelPublisher(publisher: ChannelPublisherPort | null): void { this.#channelPublisher = publisher; }
+
+  /** The text is held only while this process holds the task's result; after a restart nothing can be published. */
+  #publishableText(userId: string, taskId: string): string | null {
+    const view = this.#view(userId, taskId, false);
+    return view.status === "completed" && typeof view.result?.text === "string" && view.result.text.length > 0 ? view.result.text : null;
+  }
+
+  async channelPublishState(userId: string, taskId: string): Promise<PersonalPublishStateView> {
+    const text = this.#publishableText(userId, taskId);
+    const publisher = this.#channelPublisher;
+    if (publisher === null) fail("UNAVAILABLE");
+    const state = publisher.publishState(userId, taskId);
+    if (state === null) return { available: false, conversationKind: null, tainted: false, digest: null, targets: [] };
+    const digest = text === null ? null : createHash("sha256").update(text, "utf8").digest("hex");
+    return { available: digest !== null && state.targets.some((t) => t.state === "available"), conversationKind: state.conversationKind, tainted: state.tainted, digest, targets: state.targets };
+  }
+
+  async publishChannelResult(userId: string, taskId: string, input: { target: "conversation" | "robot"; digest: string }): Promise<PersonalPublishStateView> {
+    const publisher = this.#channelPublisher;
+    if (publisher === null) fail("UNAVAILABLE");
+    const view = this.#view(userId, taskId, false);
+    if (view.status !== "completed") fail("CONFLICT");
+    const text = this.#publishableText(userId, taskId);
+    if (text === null || createHash("sha256").update(text, "utf8").digest("hex") !== input.digest) fail("CONFLICT");
+    publisher.publish(userId, taskId, { target: input.target, text });
+    return this.channelPublishState(userId, taskId);
+  }
+
   /** One host trace step on a channel task. The kind is always in the `channel.` namespace. */
   recordChannelStep(userId: string, taskId: string, step: { kind: string; title: string; detail?: Record<string, unknown>; level?: "info" | "warn" | "error" }): void {
     if (typeof step.kind !== "string" || !step.kind.startsWith("channel.")) fail("INVALID_INPUT");
@@ -675,10 +749,11 @@ export class PersonalToolsService implements PersonalHttpService {
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
     choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[]): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
-    const gate = await this.#gate();
+    const target = this.#target(userId);
+    const gate = await this.#gate(target);
     const gateOpen = gate === "open";
     // Rehearsal tasks read-write only when the boundary is verified; a real task's open gate already implies it.
-    const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#executionTrusted());
+    const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#executionTrusted(target));
     const view = guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
@@ -688,7 +763,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, resultDelivery, images);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
@@ -701,14 +776,14 @@ export class PersonalToolsService implements PersonalHttpService {
     return view;
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[]): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[]): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
     // (replaying the same admission starts it once the gate opens) and reports `unavailable`. Nothing is reserved
     // and nothing runs in this process.
     if (this.#inProcess === null && !gateOpen) {
-      this.#note(ids, "task.not_started", gate === PERSONAL_EXECUTOR_UNAVAILABLE ? "任务未开始：执行服务未连接" : gate === PERSONAL_BOUNDARY_UNVERIFIED ? "任务未开始：隔离边界未通过验证" : "任务未开始：执行功能不可用",
+      this.#note(ids, "task.not_started", gate === PERSONAL_EXECUTOR_UNAVAILABLE ? "任务未开始：执行服务未连接" : gate === PERSONAL_BOUNDARY_UNVERIFIED ? "任务未开始：隔离边界未通过验证" : gate === PERSONAL_DEDICATED_EXECUTOR_REQUIRED ? "任务未开始：该用户没有专属执行服务" : "任务未开始：执行功能不可用",
         { reason: gate, hint: gate === PERSONAL_EXECUTOR_UNAVAILABLE ? "运行 voxloom trial check 查看执行服务状态" : gate === PERSONAL_BOUNDARY_UNVERIFIED ? "运行 scripts/verify-agent-boundary.sh 重新验证" : undefined }, "error");
       return;
     }
@@ -727,6 +802,7 @@ export class PersonalToolsService implements PersonalHttpService {
     });
     const correlationId = randomUUID().replaceAll("-", "");
     const tracked: Tracked = {
+      target: target === "required" ? null : target,
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
@@ -836,14 +912,14 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Production path: dispatch (or resume) over the link, then await the end or park of this execution. */
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
-    const link = this.#executor!.link();
-    const gate = link === null ? PERSONAL_EXECUTOR_UNAVAILABLE : await this.#gate();
+    const link = tracked.target?.link() ?? null;
+    const gate = link === null ? PERSONAL_EXECUTOR_UNAVAILABLE : await this.#gate(tracked.target);
     if (link === null || gate !== "open") {
       this.#note(tracked, "run.gate_closed", "执行闸门已关闭，无法派发运行", { reason: gate }, "error");
       throw new Error("executor_unavailable");
     }
     // A rehearsal run that holds write capability needs the boundary to still be verified, exactly like a real run (whose gate checks it).
-    if (tracked.rehearsalWrite && !(await this.#executionTrusted())) {
+    if (tracked.rehearsalWrite && !(await this.#executionTrusted(tracked.target))) {
       this.#note(tracked, "run.gate_closed", "隔离边界不再有效，无法派发运行", { reason: PERSONAL_BOUNDARY_UNVERIFIED }, "error");
       throw new Error("executor_unavailable");
     }
@@ -860,7 +936,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const dispatch = link.dispatchRun({
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
-          if (!(await this.#executionTrusted()) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
+          if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
           return await this.#machines!(tracked.userId).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
@@ -1065,7 +1141,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.runRef !== null) {
       this.#tombstoneRun(tracked.runRef);
       this.#byRunRef.delete(tracked.runRef);
-      try { this.#executor?.link()?.releaseRun(tracked.runRef); } catch { /* the session is gone; nothing to release */ }
+      try { tracked.target?.link()?.releaseRun(tracked.runRef); } catch { /* the session is gone; nothing to release */ }
     }
     this.#retire(tracked, final);
   }
@@ -1112,7 +1188,7 @@ export class PersonalToolsService implements PersonalHttpService {
         await (await this.#inProcess.runtime()).cancelCodingTask({ runtimeRunId: tracked.runtimeRunId, operationId: `personal-cancel:${tracked.requestId}` });
       } else {
         if (tracked.runRef === null) return;
-        await this.#executor!.link()?.cancelRun(tracked.runRef);
+        await tracked.target?.link()?.cancelRun(tracked.runRef);
       }
     } catch { /* The request is already revoked: every held authorization is denied and the run ends on its own. */ }
   }

@@ -1,5 +1,6 @@
 import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.ts";
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
+import { resolveLocalExecution } from "./config/local-execution.ts";
 import { drainMemoryOutbox } from "./knowledge/memory-outbox.ts";
 import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
@@ -738,6 +739,8 @@ export class AppHost {
       accounts: () => registry.accounts(),
     });
     const workspaces = new WorkspaceManager(paths.workspacesDir);
+    // Read once: an account worker takes its parent's value, a root process the platform settings.
+    const localExecutionDisabled = resolveLocalExecution(paths, process.env).disabled;
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
       // Opened before the workbench adapter so its serve-kind account workers can lend it to the private-task IPC. An
@@ -778,6 +781,7 @@ export class AppHost {
       runtime = await RuntimeHost.start({
         paths,
         sessionStore: registry,
+        localExecutionDisabled,
         knowledgeScopes,
         // M6: group_memory reads and writes the same workspace connections as the dispatcher.
         // `knowloomConnection` is deliberately not passed: the coordinator above is
@@ -857,9 +861,11 @@ export class AppHost {
       });
       const codingConfigured = options.chatWorker !== true && requiresLocalCodingExecutor(registry.listAgents());
       const unfinishedAerieTasks = hasUnfinishedAerieTasks(registry, workspaces);
-      const aerieRequired =
-        unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured);
-      const shouldCreateAerie = paths.codingExecutor === "aerie" || unfinishedAerieTasks;
+      const aerieRequired = !localExecutionDisabled && (
+        unfinishedAerieTasks || (paths.codingExecutor === "aerie" && codingConfigured));
+      // Multi-user mode: no Aerie process or readiness probe under the admin account; unfinished Aerie
+      // tasks are failed by the executor router instead of blocking startup.
+      const shouldCreateAerie = !localExecutionDisabled && (paths.codingExecutor === "aerie" || unfinishedAerieTasks);
       const aerieReadiness = shouldCreateAerie
         ? await inspectAerieReadiness(paths, registry, { requireAerie: true })
         : null;
@@ -919,6 +925,7 @@ export class AppHost {
       // agreement a coincidence rather than a construction.
       const qcaToken = readInjectedQcaPat() ?? "";
       const codingExecutor = new CodingTaskExecutorRouter({
+        localExecutionDisabled,
         runtime: { identity: "runtime", executor: runtimeExecutor },
         ...(aerieExecutor === null
           ? {}
@@ -940,6 +947,7 @@ export class AppHost {
         privateTaskWorker = attachWorkerPrivateTask(channels, undefined, { robot: createRobotAnnouncementSend({ registry, knownSecrets }) });
       }
       dispatcher = new Dispatcher({
+        localExecutionDisabled,
         ...(channelLedger === null ? {} : {
           privateTaskIntake: { port: createLedgerIntakePort(channelLedger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID },
         }),

@@ -437,63 +437,109 @@ export interface ReportVerifierOptions {
   platform?: string;
   now?: () => number;
   env?: Record<string, string | undefined>;
+  /** Report file name inside `<adminRoot>/control`; defaults to the shared executor's {@link BOUNDARY_REPORT_FILE}. */
+  reportFile?: string;
+  /**
+   * A per-user dedicated executor: its OS account name is not known here, so the named-account uid comparison and the
+   * installed-unit digest comparison are skipped; the report uid must still differ from the admin uid.
+   */
+  dedicated?: boolean;
 }
 
 const MAX_REPORT_BYTES = 64 * 1024;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 export function evaluateBoundaryReport(options: ReportVerifierOptions): BoundaryReason {
+  return evaluateReport(options).reason;
+}
+
+/** Per-user report file name: `executor-boundary-report.<userId>.json`. */
+export function dedicatedReportFile(userId: string): string {
+  return `executor-boundary-report.${userId}.json`;
+}
+
+function evaluateReport(options: ReportVerifierOptions): { reason: BoundaryReason; uid?: number } {
   const env = options.env ?? {};
   const codeDir = options.codeDir ?? env.VOXLOOM_EXECUTOR_CODE_DIR ?? DEFAULT_EXECUTOR_CODE_DIR;
   const envDays = Number(env.VOXLOOM_EXECUTOR_BOUNDARY_MAX_AGE_DAYS);
   const maxAge = options.maxAgeMs ?? (Number.isFinite(envDays) && envDays > 0 ? envDays * 86_400_000 : DEFAULT_MAX_REPORT_AGE_MS);
   const uid = options.uid ?? process.getuid?.() ?? -1;
   const now = (options.now ?? Date.now)();
-  const path = join(options.adminRoot, "control", BOUNDARY_REPORT_FILE);
+  const path = join(options.adminRoot, "control", options.reportFile ?? BOUNDARY_REPORT_FILE);
   let text: string;
   try {
     let fd: number;
     try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW); } catch (error) {
-      return codeOf(error) === "ENOENT" ? "report_missing" : "report_unsafe";
+      return { reason: codeOf(error) === "ENOENT" ? "report_missing" : "report_unsafe" };
     }
     try {
       const st = fstatSync(fd);
-      if (!st.isFile() || st.uid !== uid || (st.mode & ~0o600 & 0o7777) !== 0 || st.size > MAX_REPORT_BYTES) return "report_unsafe";
+      if (!st.isFile() || st.uid !== uid || (st.mode & ~0o600 & 0o7777) !== 0 || st.size > MAX_REPORT_BYTES) return { reason: "report_unsafe" };
       text = readFileSync(fd, "utf8");
     } finally { closeSync(fd); }
-  } catch { return "report_unsafe"; }
+  } catch { return { reason: "report_unsafe" }; }
   let report: BoundaryReport;
   try {
     const parsed = boundaryReportSchema.safeParse(JSON.parse(text));
-    if (!parsed.success) return "report_invalid";
+    if (!parsed.success) return { reason: "report_invalid" };
     report = parsed.data;
-  } catch { return "report_invalid"; }
+  } catch { return { reason: "report_invalid" }; }
   const platform = options.platform ?? process.platform;
-  if (report.platform !== platform) return "platform_mismatch";
+  if (report.platform !== platform) return { reason: "platform_mismatch", uid: report.uid };
   const seen = new Set(report.probes.map((probe) => probe.id));
   const consistent = report.probes.every((probe) => probe.passed === probePassed(probe.expect, probe.outcome));
-  if (!consistent || seen.size !== report.probes.length || requiredProbeIds(platform).some((id) => !seen.has(id))) return "report_invalid";
-  if (report.ok !== true || !report.probes.every((probe) => probe.passed)) return "report_not_ok";
+  if (!consistent || seen.size !== report.probes.length || requiredProbeIds(platform).some((id) => !seen.has(id))) return { reason: "report_invalid", uid: report.uid };
+  if (report.ok !== true || !report.probes.every((probe) => probe.passed)) return { reason: "report_not_ok", uid: report.uid };
   const created = Date.parse(report.createdAt);
-  if (!Number.isFinite(created) || created > now + CLOCK_SKEW_MS || now - created > maxAge) return "report_stale";
+  if (!Number.isFinite(created) || created > now + CLOCK_SKEW_MS || now - created > maxAge) return { reason: "report_stale", uid: report.uid };
   let recorded: string;
   try {
     const first = readFileSync(join(codeDir, "voxloom.sha256"), "utf8").trim().split(/\s+/u)[0] ?? "";
-    if (!/^[0-9a-f]{64}$/u.test(first)) return "code_unreadable";
+    if (!/^[0-9a-f]{64}$/u.test(first)) return { reason: "code_unreadable", uid: report.uid };
     recorded = first;
-  } catch { return "code_unreadable"; }
-  if (recorded !== report.executorBinarySha256) return "code_mismatch";
+  } catch { return { reason: "code_unreadable", uid: report.uid }; }
+  if (recorded !== report.executorBinarySha256) return { reason: "code_mismatch", uid: report.uid };
   // The report must describe the unit/plist that is installed NOW, and must have been produced by the
   // executor account itself (a report made by any other uid proves nothing about that account).
+  // A dedicated executor has its own account and unit that this process cannot name: its uid is returned for the pool check
+  // (the pool check compares it with the admin uid, the other entries and the shared executor).
+  if (options.dedicated === true) return { reason: "ok", uid: report.uid };
   const reported = platform === "darwin" ? report.plistDigest : report.unitDigest;
   let installed: string;
-  try { installed = sha256File(options.unitPath ?? installedUnitPath(platform, env)); } catch { return "unit_unreadable"; }
-  if (typeof reported !== "string") return "unit_unreadable";
-  if (reported !== installed) return "unit_mismatch";
+  try { installed = sha256File(options.unitPath ?? installedUnitPath(platform, env)); } catch { return { reason: "unit_unreadable", uid: report.uid }; }
+  if (typeof reported !== "string") return { reason: "unit_unreadable", uid: report.uid };
+  if (reported !== installed) return { reason: "unit_mismatch", uid: report.uid };
   let agentUid: number | null;
   try { agentUid = options.agentUid !== undefined ? options.agentUid : resolveAgentUid(env); } catch { agentUid = null; }
-  if (agentUid === null || !Number.isInteger(agentUid) || agentUid < 0) return "agent_unknown";
-  if (report.uid !== agentUid || agentUid === uid) return "agent_uid_mismatch";
+  if (agentUid === null || !Number.isInteger(agentUid) || agentUid < 0) return { reason: "agent_unknown", uid: report.uid };
+  if (report.uid !== agentUid || agentUid === uid) return { reason: "agent_uid_mismatch", uid: report.uid };
+  return { reason: "ok", uid: report.uid };
+}
+
+export type PoolIsolationReason =
+  | "ok" | "pool_empty" | "report_uid_missing" | "uid_duplicate" | "uid_is_admin" | "uid_is_shared"
+  | Exclude<BoundaryReason, "ok">;
+
+/**
+ * Multi-user isolation: every pool entry has its own valid, unexpired report, and the executor uid each report records
+ * differs from every other entry's, from the shared executor's report (when one exists) and from the admin's uid.
+ * The first failing entry decides the reason; no user id or path is part of it.
+ */
+export function evaluatePoolIsolation(options: Omit<ReportVerifierOptions, "reportFile" | "dedicated"> & { userIds: readonly string[] }): PoolIsolationReason {
+  if (options.userIds.length === 0) return "pool_empty";
+  const adminUid = options.uid ?? process.getuid?.() ?? -1;
+  const seen = new Set<number>();
+  for (const userId of options.userIds) {
+    const result = evaluateReport({ ...options, env: options.env ?? process.env, reportFile: dedicatedReportFile(userId), dedicated: true });
+    if (result.reason !== "ok") return result.reason;
+    if (typeof result.uid !== "number") return "report_uid_missing";
+    if (result.uid === adminUid) return "uid_is_admin";
+    if (seen.has(result.uid)) return "uid_duplicate";
+    seen.add(result.uid);
+  }
+  // A shared executor report, valid or not, still names the uid that account runs as.
+  const shared = evaluateReport({ ...options, env: options.env ?? process.env });
+  if (shared.uid !== undefined && seen.has(shared.uid)) return "uid_is_shared";
   return "ok";
 }
 
@@ -509,6 +555,35 @@ export function createReportBoundaryVerifier(options: ReportVerifierOptions): Re
     if (cached === null || at - cached.at >= cacheMs || at < cached.at) {
       let reason: BoundaryReason;
       try { reason = evaluateBoundaryReport({ ...options, env: options.env ?? process.env }); } catch { reason = "report_unsafe"; }
+      cached = { at, reason };
+    }
+    return cached.reason === "ok";
+  }) as ReportBackedVerifier;
+  verifier.lastReason = () => cached?.reason ?? "report_missing";
+  return verifier;
+}
+
+/**
+ * `executor.boundaryVerified` for ONE user's dedicated executor: its own report is valid AND the pool-wide
+ * isolation holds (distinct uids everywhere). Cached like {@link createReportBoundaryVerifier}; errors are false.
+ */
+export function createDedicatedBoundaryVerifier(options: Omit<ReportVerifierOptions, "reportFile" | "dedicated"> & { userId: string; userIds: () => readonly string[] }): ReportBackedVerifier {
+  const cacheMs = options.cacheMs ?? DEFAULT_VERIFIER_CACHE_MS;
+  const clock = options.now ?? Date.now;
+  let cached: { at: number; reason: BoundaryReason } | null = null;
+  const verifier = (() => {
+    const at = clock();
+    if (cached === null || at - cached.at >= cacheMs || at < cached.at) {
+      let reason: BoundaryReason;
+      try {
+        const env = options.env ?? process.env;
+        const own = evaluateReport({ ...options, env, reportFile: dedicatedReportFile(options.userId), dedicated: true }).reason;
+        if (own !== "ok") reason = own;
+        else {
+          const pool = evaluatePoolIsolation({ ...options, env, userIds: options.userIds() });
+          reason = pool === "ok" ? "ok" : pool === "uid_duplicate" || pool === "uid_is_admin" || pool === "uid_is_shared" || pool === "report_uid_missing" || pool === "pool_empty" ? "agent_uid_mismatch" : pool;
+        }
+      } catch { reason = "report_unsafe"; }
       cached = { at, reason };
     }
     return cached.reason === "ok";

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  accountNeededText, approvalNeededText, failureText, groupSafeStatus, questionText, rejectionText, resultText,
+  accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, PENDING_BINDING_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText,
 } from "../src/accounts/personal-tools/channel-messages.ts";
 
 const REASONS = ["runtime_failed", "runtime_partial", "runtime_cancelled", "executor_disconnected", "executor_unavailable", "executor_run_failed",
@@ -60,4 +60,15 @@ test("follow-up notices are fixed texts keyed by reason code", () => {
   expect(c7Rejection("nothing_to_cancel")).toBe("当前没有进行中的任务。");
   expect(c7Rejection("session_reset")).toBe("已开始新会话，之前的上下文不再使用。");
   expect(c7Rejection("reply_refused")).toContain("回复");
+});
+
+test("parked-intake notices name the 15 minutes and only Console labels that exist", () => {
+  expect(PENDING_BINDING_TEXT).toContain("15 分钟");
+  expect(PENDING_BINDING_TEXT).toContain("自动继续");
+  expect(BINDING_EXPIRED_TEXT).toContain("15 分钟");
+  expect(BINDING_EXPIRED_TEXT).toContain("重新发送");
+  for (const label of ["设置", "钉钉身份绑定", "生成绑定码"]) {
+    expect(PENDING_BINDING_TEXT).toContain(`「${label}」`);
+    expect(Bun.spawnSync(["grep", "-rlF", `"${label}"`, "src/admin/console/client"]).stdout.toString().trim()).not.toBe("");
+  }
 });
