@@ -2,6 +2,8 @@ import { RunEventLog, type AppendItem } from "./log-store.ts";
 import type { LoggedEvent, SourceIdentity, TerminalCode, UserRunEvent } from "./model.ts";
 import type { ProducerBatch } from "./producer.ts";
 
+const TERMINAL_SCAN_PAGES = 200;
+
 export interface ParentEventSinkOptions {
   log: RunEventLog;
   taskId: string;
@@ -43,8 +45,22 @@ export class ParentEventSink {
 
   async writeTerminal(code: TerminalCode, opts: { producerDrained: boolean; resultOutputId?: string | undefined }): Promise<LoggedEvent> {
     if (!opts.producerDrained && code !== "stream_lost") throw new Error("terminal_before_drain");
+    const existing = this.#existingTerminal();
+    if (existing !== null) return existing;
     const event: UserRunEvent = { kind: "terminal", code, ...(opts.resultOutputId === undefined ? {} : { resultOutputId: opts.resultOutputId }) };
     return this.writeParentEvent(event, { taskId: this.#taskId, runRound: 0, sourceSeq: 0 });
+  }
+
+  /** A terminal event is always the last one appended, so one forward scan settles whether this task already ended. */
+  #existingTerminal(): LoggedEvent | null {
+    let after = 0;
+    for (let page = 0; page < TERMINAL_SCAN_PAGES; page += 1) {
+      const read = this.#log.readPage(this.#taskId, after, 500);
+      for (const logged of read.events) if (logged.event.kind === "terminal") return logged;
+      if (read.next === null) return null;
+      after = read.next;
+    }
+    return null;
   }
 
   async #enqueue<T>(fn: () => T): Promise<T> {
