@@ -68,6 +68,27 @@ describe("personal intake", () => {
     const report = runPersonalIntake({ root, limit: 1 });
     expect(report.ledger === "ok" && report.rows.length).toBe(1);
   });
+  test("stream records render as their own rows; intakes without one list none", () => {
+    const root = tmp();
+    const { intakeId, ledger } = seed(root);
+    ledger.ensureStreamRecord({ streamId: "s-1", intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+      connectionId: "conn-1", conversationId: "cid-secret-conversation", conversationKind: "group", mode: "streaming" });
+    ledger.publishStreamVersion("s-1", 2, "digest-1");
+    ledger.setStreamDegraded("s-1", true);
+    ledger.close();
+    const report = runPersonalIntake({ root });
+    if (report.ledger !== "ok") throw new Error("unreachable");
+    expect(report.rows[0]!.streams).toEqual([{ mode: "streaming", createState: "none", targetVersion: 2, ackedVersion: 0, terminalVersion: null, degraded: true }]);
+    const rendered = renderPersonalIntake(report);
+    expect(rendered).toContain("stream streaming  create=none  target=2  acked=0  terminal=-  degraded=true");
+    const plain = tmp();
+    const seeded = seed(plain);
+    seeded.ledger.close();
+    const empty = runPersonalIntake({ root: plain });
+    if (empty.ledger !== "ok") throw new Error("unreachable");
+    expect(empty.rows[0]!.streams).toEqual([]);
+    expect(renderPersonalIntake(empty)).not.toContain("stream ");
+  });
 });
 
 describe("personal channel-users", () => {

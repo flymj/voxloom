@@ -772,6 +772,12 @@ export class ChannelTaskLedger {
     });
   }
 
+  /** Every stream record of one intake, oldest first; the operator report reads delivery mode and version progress. */
+  listStreamRecords(intakeId: string): StreamRecordView[] {
+    const id = ident(intakeId);
+    return this.#read(() => this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE intake_id=? ORDER BY updated_at, stream_id").all(id).map(streamRecordView));
+  }
+
   /** Monotonic target version; a settled terminal version closes the barrier and later publishes fail CONFLICT. */
   publishStreamVersion(streamId: string, version: number, payloadDigest: string): void {
     const id = ident(streamId);

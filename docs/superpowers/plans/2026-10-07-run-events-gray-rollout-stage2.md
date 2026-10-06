@@ -36,8 +36,8 @@
 
 ### S2-T2 channel-cli stream 观察行
 
-- intake 报告每条 delivery 之外追加 stream 行：mode、degraded、terminalVersion、
-  最近 settle 的 errorCode（ledger stream record 字段为准）。
+- intake 报告每条 delivery 之外追加 stream 行：mode、createState、target/acked/terminal 版本与
+  degraded（stream_record 不存失败码，失败码见 trace 的 `channel.stream_*` 步）。
 - 测试覆盖有/无 stream 记录两种输出。
 
 ### S2-T3 灰度 runbook 收敛
