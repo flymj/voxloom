@@ -97,6 +97,7 @@ export class ChannelSendError extends Error {
   constructor(
     readonly classification: "transient" | "permanent",
     message: string,
+    readonly diagnosticCode?: string,
   ) {
     super(message);
     this.name = "ChannelSendError";

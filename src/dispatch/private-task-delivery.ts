@@ -5,7 +5,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { ChannelTaskLedger, ClaimedDelivery, IntakeView } from "../accounts/personal-tools/channel-ledger.ts";
-import { ChannelSendError, type MessageTarget, type SendReceipt } from "../channels/contracts.ts";
+import { ChannelSendError, type MessageTarget, type SendReceipt, type FinalizedSend } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
 import { robotPublicContent, robotPublicPolicy, type RobotPublicPolicy } from "../notify/robot-presentation.ts";
 import type { Registry } from "../storage/registry.ts";
@@ -32,14 +32,26 @@ export interface PrivateTaskDeliveryPumpPorts {
 export const ROBOT_DELIVERY_CODES = ["robot_binding_inactive", "robot_content_rejected", "robot_session_tainted", "robot_session_unknown"] as const;
 export type RobotDeliveryCode = typeof ROBOT_DELIVERY_CODES[number];
 
+export const CHANNEL_DELIVERY_CODES = [...ROBOT_DELIVERY_CODES, "dingtalk_oto_not_allowed"] as const;
+export type ChannelDeliveryCode = typeof CHANNEL_DELIVERY_CODES[number];
+/** Preserve known diagnostics, never arbitrary provider text or credentials. */
+export function channelDeliveryCode(error: unknown): ChannelDeliveryCode | undefined {
+  if (error instanceof PrivateTaskSendRejected || error instanceof PrivateTaskSendRetry) return error.code;
+  if (error instanceof ChannelSendError && error.diagnosticCode !== undefined &&
+    (CHANNEL_DELIVERY_CODES as readonly string[]).includes(error.diagnosticCode)) return error.diagnosticCode as ChannelDeliveryCode;
+  return undefined;
+}
 export class PrivateTaskSendRejected extends Error {
   readonly retryable = false;
-  constructor(message: string, readonly code?: RobotDeliveryCode) { super(message); this.name = "PrivateTaskSendRejected"; }
+  constructor(message: string, readonly code?: ChannelDeliveryCode) { super(message); this.name = "PrivateTaskSendRejected"; }
 }
 
+export class PrivateTaskSendRetry extends Error {
+  constructor(readonly code?: ChannelDeliveryCode) { super("worker_retry"); this.name = "PrivateTaskSendRetry"; }
+}
 function rejectionCode(error: unknown): string {
-  const code = error instanceof PrivateTaskSendRejected ? error.code : undefined;
-  return code !== undefined && (ROBOT_DELIVERY_CODES as readonly string[]).includes(code) ? code : "send_rejected";
+  const code = channelDeliveryCode(error);
+  return code !== undefined && (CHANNEL_DELIVERY_CODES as readonly string[]).includes(code) ? code : "send_rejected";
 }
 
 function retryable(error: unknown): boolean {
@@ -101,9 +113,9 @@ export class PrivateTaskDeliveryPump {
     } catch (error) {
       const max = this.#p.maxAttempts ?? 5;
       if (!retryable(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) });
-      if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_failed" });
+      if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed" });
       const delay = BACKOFF_MS[Math.min(delivery.attempts, BACKOFF_MS.length) - 1]!;
-      return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay });
+      return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay });
     }
     ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "sent" });
   }
@@ -191,8 +203,12 @@ export function createRobotAnnouncementSend(ports: { registry: Registry; knownSe
 }
 
 /** The `send` port over a channel adapter: plain text exactly as stored. `robot` handles `robot` deliveries. */
+export interface PrivateTaskChannelDeliveryPort {
+  send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
+  sendFinalized?(input: FinalizedSend): Promise<SendReceipt>;
+}
 export function createChannelDeliverySend(
-  channels: { send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> },
+  channels: PrivateTaskChannelDeliveryPort,
   robot?: RobotAnnouncementSend,
 ): PrivateTaskDeliveryPumpPorts["send"] {
   return async (delivery, intake) => {
@@ -203,6 +219,11 @@ export function createChannelDeliverySend(
       }
       return robot({ deliveryId: delivery.deliveryId, robotId: delivery.robotId, bindingId: chosen.bindingId, agentId: intake.agentId, agentRevision: intake.agentRevision, text: delivery.text });
     }
-    await channels.send(privateTaskSendTarget(delivery, intake), { format: "text", text: delivery.text });
+    const target = privateTaskSendTarget(delivery, intake);
+    if (channels.sendFinalized !== undefined) {
+      await channels.sendFinalized({ target, idempotencyKey: `private-task:${delivery.deliveryId}`,
+        replyToMessageId: target.inboundTransportEventId,
+        presentation: { kind: "text", format: "text", text: delivery.text } });
+    } else await channels.send(target, { format: "text", text: delivery.text });
   };
 }

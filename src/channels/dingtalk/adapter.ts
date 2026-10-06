@@ -933,6 +933,8 @@ export class DingTalkAdapter implements ChannelAdapter {
           ? error.classification
           : "transient",
         detail,
+        error instanceof DingTalkDeliveryError && error.message.includes("chatbotId.notAllow.sendOTO")
+          ? "dingtalk_oto_not_allowed" : undefined,
       );
     }
   }

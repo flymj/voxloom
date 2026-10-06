@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ClaimedDelivery, type IntakeView, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { CONSOLE_UNREACHABLE_TEXT, createChannelDeliverySend, PrivateTaskDeliveryPump, privateTaskSendTarget } from "../src/dispatch/private-task-delivery.ts";
-import { ChannelSendError, type MessageTarget } from "../src/channels/contracts.ts";
+import { ChannelSendError, type MessageTarget, type FinalizedSend } from "../src/channels/contracts.ts";
 
 const roots: string[] = [];
 const open: ChannelTaskLedger[] = [];
@@ -205,4 +205,19 @@ describe("privateTaskSendTarget", () => {
     expect(calls[0]!.m).toEqual({ format: "text", text: "t" });
     expect(calls[0]!.t.senderId).toBe("staff-1");
   });
+});
+
+test("private replies use the channel's finalized presentation port with a stable delivery identity", async () => {
+  const f = setup(); const id = f.submit(); f.enqueue(id, "result", "private answer");
+  const delivery = f.ledger.claimDeliveries("test", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, now: f.clock.t, limit: 1 })[0]!;
+  const calls: FinalizedSend[] = [];
+  const send = createChannelDeliverySend({
+    send: async () => { throw new Error("plain-message path must not be used"); },
+    sendFinalized: async (input) => { calls.push(input); return {providerMessageId:"card",mode:"proactive" as const}; },
+  });
+  await send(delivery, f.ledger.getIntake(id)!);
+  await send(delivery, f.ledger.getIntake(id)!);
+  expect((calls[0]!.presentation as { text: string }).text).toBe("private answer");
+  expect(calls[0]!.target.senderId).toBe("staff-1");
+  expect(calls[0]!.idempotencyKey).toBe(calls[1]!.idempotencyKey);
 });
