@@ -471,17 +471,42 @@ export function projectWorkerRunEvents(base: RuntimePort, link: { sendRunEvents(
 }
 
 /**
- * The dispatch wire is the round carrier: a fresh dispatch carries the bare correlationId (round 1) and a reply
- * resume carries `<correlationId>:reply:<n>` (round n+1); the task id rides in the `personal:<taskId>` session scope.
- * The root service's round filter drops any other round.
+ * The personal dispatch wire's resume suffix: a fresh dispatch carries the bare correlationId (round 1) and a reply
+ * resume carries `<correlationId>:reply:<n>` (round n+1). Only personal wires may read it: coding resumes reuse the
+ * same `:reply:` prefix for `sourceInboxId` (runtime-host runCodingTask), which is a different semantic.
  */
-function workerRunEventRoute(input: { correlationId: string; sessionScopeId?: string }): { taskId: string; runRound: number } {
+export function personalDispatchRunRound(input: { correlationId: string }): number {
   const [base, ...replies] = input.correlationId.split(":reply:");
-  const runRound = base !== "" && replies.length > 0 && replies.every(part => /^[0-9]+$/.test(part))
+  return base !== "" && replies.length > 0 && replies.every(part => /^[0-9]+$/.test(part))
     ? Number(replies[replies.length - 1]) + 1
     : 1;
+}
+
+/**
+ * The root's dispatch boundary: stamps the explicit round carrier onto a personal run wire before it leaves the
+ * parent, so the worker projection reads a dispatch parameter instead of parsing the shared `:reply:` prefix.
+ */
+export function stampPersonalRunRound(wire: Record<string, unknown>): Record<string, unknown> {
+  const correlationId = typeof wire.correlationId === "string" ? wire.correlationId : "";
+  const sessionScopeId = typeof wire.sessionScopeId === "string" ? wire.sessionScopeId : "";
+  if (correlationId === "" || !sessionScopeId.startsWith("personal:")) return wire;
+  return { ...wire, runRound: personalDispatchRunRound({ correlationId }) };
+}
+
+/**
+ * The worker projection's round source, in priority order: the explicit dispatch parameter (`runRound`, stamped by
+ * the root at dispatch time) wins; absent it, a `personal:<taskId>` scope may fall back to the wire's `:reply:<n>`
+ * resume suffix; every other scope (coding resumes carry `:reply:<sourceInboxId>`) stays round 1.
+ */
+function workerRunEventRoute(input: { correlationId: string; sessionScopeId?: string; runRound?: number }): { taskId: string; runRound: number } {
+  const [base] = input.correlationId.split(":reply:");
   const scope = input.sessionScopeId ?? "";
-  return { taskId: scope.startsWith("personal:") ? scope.slice("personal:".length) : base ?? "", runRound };
+  const personal = scope.startsWith("personal:");
+  const explicit = input.runRound;
+  const runRound = typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1
+    ? explicit
+    : personal ? personalDispatchRunRound({ correlationId: input.correlationId }) : 1;
+  return { taskId: personal ? scope.slice("personal:".length) : base ?? "", runRound };
 }
 
 export function parentLinkRunEventsSink(service: { pushRunUserEvents(runRef: string, envelope: unknown): void }) {
@@ -491,10 +516,20 @@ export function parentLinkRunEventsSink(service: { pushRunUserEvents(runRef: str
 }
 
 let runEventsSinkBound: ReturnType<typeof parentLinkRunEventsSink> | null = null;
-/** The serve root binds this once its personal service exists; account-worker envelopes then reach pushRunUserEvents. */
+/**
+ * The serve root binds this once its personal service exists; account-worker envelopes then reach pushRunUserEvents.
+ * A repeat bind warns and keeps the first binding: two services must never silently steal each other's envelopes.
+ * Pass null to unbind before rebinding.
+ */
 export function bindParentLinkRunEventsSink(service: { pushRunUserEvents(runRef: string, envelope: unknown): void } | null): void {
-  runEventsSinkBound = service === null ? null : parentLinkRunEventsSink(service);
+  if (service === null) { runEventsSinkBound = null; return; }
+  if (runEventsSinkBound !== null) {
+    console.warn("VoxLoom run events sink is already bound; keeping the first binding (unbind with null first)");
+    return;
+  }
+  runEventsSinkBound = parentLinkRunEventsSink(service);
 }
+
 export function parentLinkRunEventsSinkBound(): ReturnType<typeof parentLinkRunEventsSink> | null {
   return runEventsSinkBound;
 }

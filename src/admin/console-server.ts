@@ -46,7 +46,8 @@ import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkSer
 import { AccountHttp } from "../accounts/http.ts";
 import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
-import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks } from "../accounts/personal-tools/service.ts";
+import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
+import { bindParentLinkRunEventsSink, stampPersonalRunRound } from "../app.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
@@ -591,7 +592,7 @@ export async function startAdminConsole(options: {
         platformRoot: personalRoot,
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
-        execution: { paths: options.paths, executor: { link: () => executorLink, boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
+        execution: { paths: options.paths, executor: { link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         resolveAgent: (userId, selected) => {
           const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
@@ -607,6 +608,7 @@ export async function startAdminConsole(options: {
           return policy;
         },
       });
+      bindParentLinkRunEventsSink(personalService);
       const callbacks = personalService.executorCallbacks();
       if (callbacks !== null) {
         executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root });
@@ -718,6 +720,7 @@ export async function startAdminConsole(options: {
         executorLink?.stop();
         await personalService?.drain().catch(() => {});
         personalService?.close();
+        bindParentLinkRunEventsSink(null);
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
         await closeRuntime();
         workspaces.close();
@@ -733,12 +736,31 @@ export async function startAdminConsole(options: {
     executorLink?.stop();
     await personalService?.drain().catch(() => {});
     personalService?.close();
+    bindParentLinkRunEventsSink(null);
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     await closeRuntime();
     workspaces.close();
     registry.close();
     throw error;
   }
+}
+
+/**
+ * The root's dispatch boundary for personal runs: stamps the explicit `runRound` carrier onto every personal wire
+ * before it leaves the parent, so the worker projection reads a dispatch parameter instead of parsing the shared
+ * `:reply:` correlationId suffix (which coding resumes reuse for `sourceInboxId`).
+ */
+function personalDispatchLink(link: ExecutorLinkServer | null): PersonalExecutorLink | null {
+  if (link === null) return null;
+  return {
+    isLive: () => link.isLive(),
+    dispatchRun: (dispatch) => link.dispatchRun({ ...dispatch, input: stampPersonalRunRound(dispatch.input) }),
+    resumeRun: (runRef, input, deadlineAt) => link.resumeRun(runRef, stampPersonalRunRound(input), deadlineAt),
+    runStatus: (runRef) => link.runStatus(runRef),
+    cancelRun: (runRef) => link.cancelRun(runRef),
+    awaitRun: (runRef) => link.awaitRun(runRef),
+    releaseRun: (runRef) => link.releaseRun(runRef),
+  };
 }
 
 export interface ExecutorConsoleOptions {
