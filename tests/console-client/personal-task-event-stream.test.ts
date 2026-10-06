@@ -158,6 +158,17 @@ describe("followEventStream", () => {
     expect(calls).toBe(1);
   });
 
+  test("a page that repeats or rewinds the cursor is a failed read, not a silent refold", async () => {
+    const errors: string[] = []; const calls: number[] = [];
+    const loader = async (after: number) => {
+      calls.push(after);
+      return after === 0 ? { events: [logged(1, { kind: "status", code: "running" })], next: 1 } : { events: [logged(1, { kind: "status", code: "running" })], next: null };
+    };
+    followEventStream(loader, { alive: () => true, onState: () => {}, followMs: 1, onPageError: kind => errors.push(kind) });
+    await flush(); await flush(); await flush();
+    expect(calls).toEqual([0, 1]); expect(errors).toEqual(["failed"]);
+  });
+
   test("reports transient failures and stops", async () => {
     const errors: string[] = [];
     let calls = 0;

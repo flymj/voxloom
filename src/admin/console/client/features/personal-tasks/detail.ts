@@ -7,6 +7,8 @@ import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from ".
 import { sources } from "./view.ts";
 import { publishSection, type PublishInput } from "./publish.ts";
 import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader } from "./trace.ts";
+import type { EventLoader } from "./event-stream.ts";
+import { streamPanel } from "./stream-view.ts";
 
 /** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
 export interface TaskActions {
@@ -27,7 +29,7 @@ const actionLabels: Readonly<Record<string, string>> = {
 };
 export const actionLabel = (actionId: string): string => Object.hasOwn(actionLabels, actionId) ? actionLabels[actionId]! : "个人操作";
 const providerName = (provider: string) => provider === "a1" ? "a1 + acode" : "DWS";
-const liveStates: ReadonlyArray<TaskView["state"]> = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running"];
+export const liveStates: ReadonlyArray<TaskView["state"]> = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running"];
 
 function rows(className: string, values: ReadonlyArray<readonly [string, string]>): HTMLElement {
   const dl = el("dl", className);
@@ -260,9 +262,18 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
   return [facts, accounts, approvals, operations, events];
 }
 
+function panelOptions(events: EventsInput, showQuestion: boolean, initial?: string): { alive(): boolean; followMs?: number; onTerminal(): void; showQuestion: boolean; initial?: string } {
+  const options: { alive(): boolean; followMs?: number; onTerminal(): void; showQuestion: boolean; initial?: string } = { alive: events.alive, onTerminal: events.onTerminal, showQuestion };
+  if (initial !== undefined) options.initial = initial;
+  if (events.followMs !== undefined) options.followMs = events.followMs;
+  return options;
+}
+
 /** Reads this task's step trace; `alive` is false once this detail is no longer the one on screen. Absent: no trace UI. */
 export interface TraceInput { load: TraceLoader; alive(): boolean }
-export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; publish?: PublishInput }
+/** Live run events of a still-running task; `onTerminal` fires once when the log reaches its end. Absent: no live panel. */
+export interface EventsInput { load: EventLoader; alive(): boolean; onTerminal(): void; followMs?: number }
+export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; events?: EventsInput; publish?: PublishInput }
 /** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
   const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
@@ -272,7 +283,12 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
   // The trace is read only when Telemetry is first shown (or the owner asks why a task stopped), never on every list render.
   const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive, taskId: task.id }) : null;
-  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions, options.trace, options.publish), process: processNodes(task, options.caller, options.agentName), telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };
+  // The waiting_for_input card shows the question next to the reply box; the panel must not say it a second time.
+  const stream = options.events && live && liveStates.includes(task.state) ? streamPanel(options.events.load, panelOptions(options.events, task.state !== "waiting_for_input")) : null;
+  const resultBase = resultNodes(task, live, options.actions, options.trace, options.publish);
+  // A running task's static progress line says less than the live panel, so the panel takes the card's text area; the card shell and the owner actions keep their place. Queued and waiting states keep their copy: it names what the panel cannot.
+  if (stream !== null && task.state === "running") resultBase[0]!.replaceChildren(stream.node);
+  const panels: Record<DetailTab, HTMLElement[]> = { result: stream === null || task.state === "running" ? resultBase : [resultBase[0]!, stream.node, ...resultBase.slice(1)], process: processNodes(task, options.caller, options.agentName), telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };
   const body = el("div", "task-body"), tabs = el("div", "detail-tabs");
   body.id = "task-tabpanel"; body.setAttribute("role", "tabpanel");
   tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "任务详情视图");
@@ -280,6 +296,7 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const show = (tab: DetailTab) => {
     body.replaceChildren(...panels[tab]); body.setAttribute("aria-labelledby", "task-tab-" + tab);
     if (tab === "telemetry") steps?.start();
+    if (tab === "result") stream?.start();
     for (const [key, item] of buttons) { item.className = key === tab ? "active" : ""; item.setAttribute("aria-selected", String(key === tab)); item.setAttribute("tabindex", key === tab ? "0" : "-1"); }
   };
   for (const [key, label] of [["result", "任务与结果"], ["process", "执行过程"], ["telemetry", "Telemetry"]] as const) {
