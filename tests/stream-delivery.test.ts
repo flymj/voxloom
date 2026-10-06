@@ -404,6 +404,54 @@ test("discard resets visible content before a replacement candidate", async () =
   expect(fixture.channel.updates.at(-1)?.content).toBe("新答案");
 });
 
+test("progress keeps the settled tool-turn prose visible before the final answer", async () => {
+  const fixture = setup();
+  const delivery = fixture.delivery();
+  await delivery.start();
+  await delivery.onOutput({ sequence: 1, outputId: "turn-1", occurredAt: 1, kind: "started" });
+  await delivery.onOutput({
+    sequence: 2,
+    outputId: "turn-1",
+    occurredAt: 2,
+    kind: "delta",
+    delta: "我先查一下知识库",
+  });
+  await delivery.onOutput({ sequence: 3, outputId: "turn-1", occurredAt: 3, kind: "progress" });
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "我先查一下知识库",
+    final: false,
+  });
+  expect(fixture.registry.getMessageEffect(fixture.inboxId)).toMatchObject({
+    outputDisposition: "progressed",
+    content: "我先查一下知识库",
+  });
+
+  await delivery.onOutput({ sequence: 4, outputId: "answer", occurredAt: 4, kind: "started" });
+  await delivery.onOutput({
+    sequence: 5,
+    outputId: "answer",
+    occurredAt: 5,
+    kind: "delta",
+    delta: "最终答案",
+  });
+  await delivery.onOutput({ sequence: 6, outputId: "answer", occurredAt: 6, kind: "accepted" });
+  await delivery.finish(fixture.run("completed", "最终答案"));
+
+  // Unlike a discard, a settled progress stream never resets the card to
+  // the processing placeholder; the final answer replaces it directly.
+  expect(fixture.channel.updates.map((item) => item.content)).not.toContain(PROCESSING_CONTENT);
+  expect(fixture.channel.updates.at(-1)).toMatchObject({
+    content: "最终答案",
+    full: true,
+    final: true,
+  });
+  expect(fixture.registry.getMessageEffect(fixture.inboxId)).toMatchObject({
+    outputDisposition: "accepted",
+    content: "最终答案",
+    cardState: "finalized",
+  });
+});
+
 test("restart resumes the persisted cursor and stable card identity", async () => {
   const fixture = setup();
   const first = fixture.delivery();

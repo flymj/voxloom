@@ -244,7 +244,7 @@ export class StreamDelivery {
       ) {
         this.#outputStartedAt = event.occurredAt;
       }
-      if (event.kind === "started" || event.kind === "discarded") {
+      if (event.kind === "started" || event.kind === "discarded" || event.kind === "progress") {
         this.#projector.reset();
       }
       const projectedEvent = event.kind === "delta"
@@ -268,6 +268,17 @@ export class StreamDelivery {
         this.#cancelTimer();
         if (isCardVisible(effect.cardState)) {
           await this.#sendUpdate(PROCESSING_CONTENT, false, false);
+        }
+        return;
+      }
+      if (event.kind === "progress") {
+        // A tool turn settled its intermediate prose. Unlike a discard, the
+        // settled content stays on the card (still processing, never final)
+        // until the Runtime reopens a candidate stream or completes the run.
+        this.#pendingCharacters = 0;
+        this.#cancelTimer();
+        if (isCardVisible(effect.cardState) && effect.content.trim() !== "") {
+          await this.#sendUpdate(effect.content, false, false);
         }
         return;
       }
