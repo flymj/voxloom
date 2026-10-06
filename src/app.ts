@@ -23,6 +23,10 @@ import { createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeli
 import { StreamDeliveryPump, type StreamSendPort } from "./dispatch/stream-pump.ts";
 import { RunEventLog } from "./accounts/personal-tools/run-events/log-store.ts";
 import { loadTaskCardVerdict, taskCardPolicy } from "./accounts/personal-tools/run-events/e0-verdict.ts";
+import { projectOutputEvent } from "./accounts/personal-tools/run-events/projection.ts";
+import { createCachedSyncStreamPort } from "./accounts/personal-tools/run-events/stream-port-cache.ts";
+import { RUN_USER_EVENTS_ENVELOPE_TYPE } from "./accounts/personal-tools/parent-port.ts";
+import type { RuntimePort } from "./dispatch/dispatcher.ts";
 import { fileURLToPath } from "node:url";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
@@ -445,6 +449,32 @@ export interface AppHostOptions {
   };
 }
 
+export function projectWorkerRunEvents(base: RuntimePort, link: { sendRunEvents(envelope: unknown): boolean }): RuntimePort {
+  const run = (input: Parameters<RuntimePort["run"]>[0], options: Parameters<RuntimePort["run"]>[1]) => base.run(input, {
+    ...options,
+    onOutput: async (event) => {
+      await options?.onOutput?.(event);
+      link.sendRunEvents({
+        type: RUN_USER_EVENTS_ENVELOPE_TYPE,
+        taskId: input.correlationId,
+        runRound: 1,
+        events: projectOutputEvent(event),
+      });
+    },
+  });
+  return new Proxy(base, {
+    get(target, property, receiver) {
+      return property === "run" ? run : Reflect.get(target, property, receiver);
+    },
+  });
+}
+
+export function parentLinkRunEventsSink(service: { pushRunUserEvents(runRef: string, envelope: unknown): void }) {
+  return (envelope: { taskId: string; runRound: number; events: unknown }): void => {
+    service.pushRunUserEvents(envelope.taskId, envelope);
+  };
+}
+
 export class AppHost {
   readonly readiness: AppReadiness;
   readonly workbenchOpenUrl: string | null;
@@ -567,7 +597,8 @@ export class AppHost {
         try { runEventLog = new RunEventLog(realpathSync(paths.root)); }
         catch { console.warn("run_event_log_unavailable"); }
       }
-      const taskCardVerdict = loadTaskCardVerdict(fileURLToPath(new URL("../docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json", import.meta.url)));
+      const taskCardVerdictPath = fileURLToPath(new URL("../docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json", import.meta.url));
+      const taskCardVerdict = loadTaskCardVerdict(taskCardVerdictPath);
       const taskCardStreaming = taskCardVerdict === null ? null : taskCardPolicy(taskCardVerdict);
       const streamReceiptLedger = channelLedger;
       const streamReceipts = streamReceiptLedger === null ? null : {
@@ -763,7 +794,7 @@ export class AppHost {
           privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId },
         }),
         registry,
-        runtime,
+        runtime: privateTaskWorker === null ? runtime : projectWorkerRunEvents(runtime, privateTaskWorker),
         channels,
         workbench: workbenchAdapter,
         admitInbox: (inboxId) => chatAdapter.admitInbox(inboxId),
@@ -886,12 +917,16 @@ export class AppHost {
       if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true) {
         const ledger = channelLedger;
         const log = runEventLog;
-        const send: StreamSendPort = {
-          capabilities: (connectionId) => ({ ...adapter.capabilities(connectionId), isolatesStaleUpdates: taskCardStreaming?.isolatesStaleUpdates ?? false }),
-          startStream: (input) => adapter.startStream(input),
-          updateStream: (input) => adapter.updateStream(input),
-          sendFinalized: (input) => adapter.sendFinalized(input),
-        };
+        const send: StreamSendPort = await createCachedSyncStreamPort({
+          port: {
+            capabilities: async (connectionId) => ({ ...adapter.capabilities(connectionId), isolatesStaleUpdates: taskCardStreaming?.isolatesStaleUpdates ?? false }),
+            startStream: async (input) => { await adapter.startStream(input); },
+            updateStream: async (input) => { await adapter.updateStream(input); },
+            sendFinalized: (input) => adapter.sendFinalized(input),
+          },
+          verdictPath: taskCardVerdictPath,
+          syncSource: (connectionId) => ({ ...adapter.capabilities(connectionId), isolatesStaleUpdates: taskCardStreaming?.isolatesStaleUpdates ?? false }),
+        });
         streamPump = new StreamDeliveryPump({
           ledger,
           log,
