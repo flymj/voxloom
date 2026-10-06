@@ -5283,6 +5283,11 @@ export class Registry {
         }
         if (event.kind === "delta") {
           content += event.delta;
+        } else if (event.kind === "progress") {
+          // The Runtime settled an intermediate tool-turn stream: keep its
+          // content as visible progress without claiming final acceptance;
+          // a later "started" may reopen a replacement candidate stream.
+          disposition = "progressed";
         } else if (event.kind === "discarded") {
           disposition = "discarded";
           content = "";

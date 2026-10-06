@@ -488,6 +488,10 @@ interface RuntimeOutputEventBase {
 export type RuntimeOutputEvent =
   | (RuntimeOutputEventBase & { kind: "started" })
   | (RuntimeOutputEventBase & { kind: "delta"; delta: string })
+  // agent-core 0.1.9 settles tool-turn prose without claiming final
+  // acceptance: the stream's content stays visible as intermediate
+  // progress and a later "started" reopens a new candidate stream.
+  | (RuntimeOutputEventBase & { kind: "progress" })
   | (RuntimeOutputEventBase & {
       kind: "discarded";
       reasonCode: string;
@@ -505,7 +509,14 @@ export type ReactionState =
   // Conservative compatibility for an interrupted pre-Slice-1.1 database.
   | "failed";
 
-export type OutputDisposition = "none" | "started" | "discarded" | "accepted";
+export type OutputDisposition =
+  | "none"
+  | "started"
+  // A settled intermediate stream: content is kept as tool-turn progress,
+  // and a later "started" event may open a replacement candidate.
+  | "progressed"
+  | "discarded"
+  | "accepted";
 
 export type CardState =
   | "not_created"
