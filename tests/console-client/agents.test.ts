@@ -182,7 +182,7 @@ test("QCA report parser rejects malformed identities instead of inventing ready 
 });
 
 let editorBundle: Promise<string> | undefined;
-async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }) {
+async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }, kbs?: (path: string) => Promise<unknown>) {
   editorBundle ??= (async () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-agent-editor-"));
     try {
@@ -212,6 +212,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
   const ui = window.createAgentEditor(controller.view(), catalog, catalog.modelMessage ?? "", {
     change(value: AgentDraft) { draft = structuredClone(value); changes.push(draft); controller.change(draft); },
     save() { saves++; if (persistence) pendingSave = controller.save(); }, back() {}, reload() {}, reloadModels() {}, confirmInstructionReset,
+    ...(kbs ? { kbs: { isCurrent: () => true, guard() {}, request: kbs } } : {}),
   });
   document.body.append(ui.node); controller.subscribe(state => { if (state.draft) draft = structuredClone(state.draft); ui.update(state); });
   const byId = (id: string): TestNode => { const node = document.body.querySelector("#" + id); expect(node, id).toBeTruthy(); return node!; };
@@ -442,4 +443,50 @@ test("Agent client normalizes old profiles and refuses unsafe profile drafts and
     expect(m.validateAgentDraft({ ...m.emptyAgentDraft(), displayName: "A", modelId: "m", serviceProfile: profile } as any, true)).toBeString();
     expect(() => m.parseAgent({ ...full, serviceProfile: profile })).toThrow();
   }
+});
+
+// --- KB picker (GET /knowledge/visible) ---
+const kbRows = [
+  { ref: "own", source: "self", sourceId: "self", label: "self", kbId: "own", name: "Own KB", queryable: true, docs: 4 },
+  { ref: "p:k1/shared", source: "provisioned", sourceId: "p:k1", label: "Platform docs", kbId: "shared", name: "Shared KB", queryable: false, docs: 9 },
+  { ref: "u:mine/remote", source: "user", sourceId: "u:mine", label: "My KL", kbId: "remote", name: "Remote KB", queryable: true, docs: 1 },
+];
+async function kbEditor(refs: string[], kbs: (path: string) => Promise<unknown> = async () => ({ kbs: kbRows, sources: [] })) {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", knowloomKbs: refs }, undefined, true, undefined, undefined, kbs);
+  h.button("知识与技能").click(); await flush(); return h;
+}
+const kbBoxes = (h: any) => h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
+const kbBox = (h: any, ref: string) => kbBoxes(h).find((n: TestNode) => n.value === ref)!;
+test("KB picker groups visible KBs by source with badges and reflects the draft", async () => {
+  const h = await kbEditor(["own"]);
+  const text = h.document.body.textContent;
+  for (const word of ["本账号", "平台共享", "我的来源", "Own KB", "4 篇", "共享 · Platform docs", "不可检索", "共享 · My KL"]) expect(text).toContain(word);
+  expect(kbBox(h, "own").checked).toBe(true); expect(kbBox(h, "p:k1/shared").checked).toBe(false);
+  expect(h.document.body.querySelector("#field-knowloomKbs")).toBeNull();
+});
+test("toggling KB rows updates the draft with refs in listing order", async () => {
+  const h = await kbEditor([]);
+  for (const ref of ["u:mine/remote", "own"]) { const box = kbBox(h, ref); box.checked = true; box.dispatch("change"); }
+  expect(h.draft().knowloomKbs).toEqual(["own", "u:mine/remote"]);
+  const box = kbBox(h, "own"); box.checked = false; box.dispatch("change"); expect(h.draft().knowloomKbs).toEqual(["u:mine/remote"]);
+});
+test("refs missing from the listing render as unavailable and stay removable", async () => {
+  const h = await kbEditor(["p:gone/old", "own"]);
+  expect(h.document.body.textContent).toContain("不可用（来源已撤销或未列出）");
+  expect(kbBox(h, "p:gone/old").checked).toBe(true);
+  const box = kbBox(h, "p:gone/old"); box.checked = false; box.dispatch("change"); expect(h.draft().knowloomKbs).toEqual(["own"]);
+});
+test("manual add validates bare kbId, uniqueness and the 16 cap", async () => {
+  const h = await kbEditor(["own"]);
+  h.input("kb-picker-manual", "bad id!"); h.button("手动添加").click(); expect(h.draft().knowloomKbs).toEqual(["own"]); expect(h.document.body.textContent).toContain("知识库标识只能包含");
+  h.input("kb-picker-manual", "own"); h.button("手动添加").click(); expect(h.draft().knowloomKbs).toEqual(["own"]); expect(h.document.body.textContent).toContain("已绑定");
+  h.input("kb-picker-manual", "typed-kb"); h.button("手动添加").click(); expect(h.draft().knowloomKbs).toEqual(["own", "typed-kb"]);
+  const many = Array.from({ length: 16 }, (_, i) => "kb" + i);
+  const full = await kbEditor(many); full.input("kb-picker-manual", "extra"); full.button("手动添加").click(); expect(full.draft().knowloomKbs).toEqual(many);
+  expect(kbBox(full, "own").disabled).toBe(true); expect(kbBox(full, "kb0").disabled).toBe(false);
+});
+test("a failed listing falls back to the textarea with a warning", async () => {
+  const h = await kbEditor(["a", "b"], async () => { throw new Error("down"); });
+  expect(h.byId("field-knowloomKbs").value).toBe("a\nb"); expect(h.document.body.textContent).toContain("读取失败");
+  h.input("field-knowloomKbs", "a\nc"); expect(h.draft().knowloomKbs).toEqual(["a", "c"]);
 });

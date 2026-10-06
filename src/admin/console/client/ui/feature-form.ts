@@ -7,6 +7,8 @@ export type { FormValues, FormField, FormSection } from "./form-types.ts";
 export interface FeatureFormDefinition {
   id: string; title: string; fields: FormField[]; initial?: FormValues; saveLabel?: string;
   sections?: Record<string, FormSection>;
+  /** Host-owned control (e.g. the KB picker) rendered above the submit button; it reports its own dirtiness and discard. */
+  extra?: HTMLElement; extraDirty?(): boolean; onDiscard?(): void;
   leaveBehavior?: "save_or_discard" | "discard_only";
   /** Defaults to true; auto-mounted forms can preserve the page's viewport. */
   autoScroll?: boolean;
@@ -133,9 +135,10 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
   finishSections();
   let clean = JSON.stringify(values());
   const current = () => !disposed && context.isCurrent();
-  const isDirty = () => !disposed && JSON.stringify(values()) !== clean;
+  const isDirty = () => !disposed && (JSON.stringify(values()) !== clean || definition.extraDirty?.() === true);
   function clearSecrets() { for (const spec of definition.fields) if (spec.kind === "password") controls.get(spec.key)!.value = ""; }
   const submit = button(definition.saveLabel ?? "保存", () => { void save(); }, "button primary");
+  if (definition.extra) fields.append(definition.extra);
   fields.append(submit, message); node.append(fields);
   node.addEventListener("submit", event => { event.preventDefault(); void save(); });
   // Native validation can block submit entirely; invalid only reaches the form in capture phase.
@@ -199,7 +202,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
           if (spec.kind === "checkbox") (control as HTMLInputElement).checked = baseline[spec.key] === true;
           else control.value = String(baseline[spec.key] ?? "");
         }
-        clearSecrets(); revision++; syncSections(); return true;
+        definition.onDiscard?.(); clearSecrets(); revision++; syncSections(); return true;
       }
       return !discardOnly && decision === "save" ? save() : false;
     },

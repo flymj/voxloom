@@ -3,6 +3,7 @@ import { ApiError } from "../../core/errors.ts";
 import type { ApiOptions, ConsoleBinaryResponse } from "../../core/api.ts";
 import { sha256Bytes } from "../../core/sha256.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
+import { createSourcesSection } from "./sources.ts";
 import { createFeatureForm } from "../../ui/feature-form.ts";
 import { inspectManagedUpload, uploadManagedFile, MAX_UPLOAD_BYTES, type UploadFile, type VerifiedUploadView } from "./upload.ts";
 import { PREFIX as P, UUID, activeJob, canActivate, commandId, errorStatus, invalid, knownRejection, parseAgent, parseAgents, parseCapabilities, parseCandidates, parseDocument, parseDocuments, parseEvents, parseHistory, parseImport, parseJobResult, parseJobs, parseKB, parseKBs, parseMutation, parsePublication, parseReview, parseStage, parseStages, queryable, safeOriginalURL, validName, validateStageReceipt, type Agent, type Candidate, type DocumentView, type ImportReceipt, type Job, type JobEvent, type KBView, type Publication, type Review, type Stage, type StageSummary, type Version } from "./model.ts";
@@ -19,6 +20,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
   const kbHost = el("section", "panel config-section"), uploadHost = el("section", "panel config-section"), stageListHost = el("div"), stageHost = el("div"), docsHost = el("section", "panel config-section"), historyHost = el("div"), jobsHost = el("section", "panel config-section"), jobHost = el("div"), reviewHost = el("section", "panel config-section"), bindHost = el("section", "panel config-section");
   const titleWrap = el("div"), titleLine = el("div", "title-line"); titleLine.append(el("h1", "", "个人知识库")); titleWrap.append(titleLine, note("创建 → 上传 / ZIP → 检查并导入 → 构建任务 → 审阅 → 激活 → 关联 Agent")); header.append(titleWrap);
   node.append(header, note("每一步都需显式操作。不会自动激活、关联 Agent 或调用模型。"), message, pendingHost, createHost, catalogHost, detail);
+  const sources = createSourcesSection(ctx, () => personal()); node.append(sources.node);
   const legacy = el("a", "", "已有目录与会话实例知识"); legacy.href = "#knowledge"; legacy.addEventListener("click", event => { event.preventDefault(); if (current()) ctx.navigate("#knowledge"); });
   const foot = el("div", "page-foot"); foot.append(legacy, note("DWS · 预留：需要外部设备与凭据保险库契约，目前不提供连接或同步操作。")); node.append(foot);
   let disposed = false, epoch = 0, catalogEpoch = 0, stageEpoch = 0, inspectEpoch = 0, fileEpoch = 0, jobEpoch = 0, reviewEpoch = 0, docEpoch = 0, bindEpoch = 0, listEpoch = 0;
@@ -457,10 +459,11 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     if (!personal()) {
       // No personal gateway for this session: hide the work panels entirely
       // instead of leaving empty bordered boxes on the page.
-      for (const host of [createHost, catalogHost, detail]) host.hidden = true;
+      for (const host of [createHost, catalogHost, detail, sources.node]) host.hidden = true;
       clear(createHost); clear(catalogHost); clear(detail); message.textContent = "个人知识库需要个人账号登录。平台操作者不能访问个人管理网关；请退出操作者会话，在登录页选择「帐号登录」以个人帐号进入本控制台后再管理。"; return;
     }
-    for (const host of [createHost, catalogHost, detail]) host.hidden = false;
+    for (const host of [createHost, catalogHost, detail, sources.node]) host.hidden = false;
+    void sources.load();
     if (busy || uploading || form?.isBusy()) return;
     if (pending || form?.isDirty()) { message.textContent = "已保留草稿或结果未知的原操作；请先处理，不会重建载荷。"; return; }
     const token = ++catalogEpoch, check = guard(() => token === catalogEpoch);
@@ -468,8 +471,8 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext): Featur
     try { const caps = parseCapabilities(await request(P + "/capabilities", check)); if (!caps.has("kb.list")) throw invalid(); const rows = parseKBs(await request(P + "/kbs", check)); check(); available = true; features = caps; kbs = rows; message.textContent = "个人知识管理服务已连接。"; if (!form) buildCreate(); renderCatalog(); if (selected) await loadKB(); }
     catch { try { check(); available = false; message.textContent = "个人知识管理服务不可用或读取失败；状态未知，不是空知识库。请稍后显式刷新。"; if (!kbs) renderCatalog(); renderStage(); renderReview(); renderBinding(); } catch {} }
   }
-  return { node, refresh, isBusy: () => busy || uploading || !!form?.isBusy(), isDirty: () => !!pending || !!form?.isDirty() || queue.some(q => !!q.file) || !!selectedAgent || recoveryDraft.size > 0,
-    beforeLeave: discardDraft,
-    dispose() { disposed = true; resetScope(); catalogEpoch++; pending = null; pins.clear(); form?.dispose(); form = null; kbs = null; features.clear(); selected = ""; kb = null; clear(node); },
+  return { node, refresh, isBusy: () => busy || uploading || !!form?.isBusy() || sources.isBusy(), isDirty: () => sources.isDirty() || !!pending || !!form?.isDirty() || queue.some(q => !!q.file) || !!selectedAgent || recoveryDraft.size > 0,
+    beforeLeave: async () => (await discardDraft()) && (await sources.beforeLeave()),
+    dispose() { disposed = true; sources.dispose(); resetScope(); catalogEpoch++; pending = null; pins.clear(); form?.dispose(); form = null; kbs = null; features.clear(); selected = ""; kb = null; clear(node); },
   };
 }

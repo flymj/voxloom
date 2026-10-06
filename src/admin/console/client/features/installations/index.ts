@@ -1,13 +1,14 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
+import { createKbPicker, parseVisibleKbs, type KbPicker, type VisibleKb } from "../../ui/kb-picker.ts";
 import { parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
 import { installationEditorDefinition } from "./editor.ts";
 import { discovery, dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations"; node.dataset.design = "v2"; detail.hidden = true;
-  let rows: Installation[] = [], conversations: Conversation[] = [], agents: Agent[] = [], workspaces: Workspace[] = [], kbs: KbCatalogEntry[] = [];
+  let rows: Installation[] = [], conversations: Conversation[] = [], agents: Agent[] = [], workspaces: Workspace[] = [], kbs: KbCatalogEntry[] = [], visibleKbs: VisibleKb[] | null = null;
   let form: ReturnType<typeof createFeatureForm> | undefined;
   let dialog: HTMLDialogElement | null = null, dialogMessage: ReturnType<typeof status> | null = null, dialogReload: HTMLButtonElement | null = null, dialogAccept: HTMLButtonElement | null = null;
   let disposed = false, busy = false, epoch = 0, readEpoch = 0, navigation = 0, blocked = false, acceptedRead = false;
@@ -71,7 +72,10 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       if (!current() || r !== readEpoch) return; ctx.guard(); rows = (data[0] as Installation[]).filter(i => i.provider !== "chat"); conversations = (data[1] as Conversation[]).filter(c => c.provider !== "chat"); agents = (data[2] as Agent[]).map(a => ({ ...a, knowloomKbs: Array.isArray(a.knowloomKbs) ? a.knowloomKbs.filter((kb): kb is string => typeof kb === "string") : [] })); workspaces = data[3] as Workspace[];
       // A unreachable KnowLoom catalog must not blank the whole page: the KB
       // checkboxes are optional enrichment over the binding itself.
-      kbs = parseKbCatalog(await ctx.request("/knowloom/kbs").catch(() => null));
+      // The visible listing (own + platform-shared + user sources) supersedes the
+      // own-KnowLoom catalog; when it is unavailable the legacy checkboxes stay.
+      visibleKbs = parseVisibleKbs(await ctx.request("/knowledge/visible").catch(() => null));
+      kbs = visibleKbs ? [] : parseKbCatalog(await ctx.request("/knowloom/kbs").catch(() => null));
       if (!current() || r !== readEpoch) return;
       if (blocked) acceptedRead = true; render(); syncDialogControls(); return true;
     } catch { if (current() && r === readEpoch) message.textContent = "读取失败；请重新读取。"; }
@@ -87,15 +91,16 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!current() || blocked || isBusy()) return;
     if (item) { const id = item.installationId; item = rows.find(row => row.installationId === id); if (!item) return; }
     close(); const e = epoch;
+    let kbPicker: KbPicker | null = null, kbBaseline: string[] = [];
     const definition = installationEditorDefinition({ agents: () => agents, workspaces, item, preselect, conversations: () => conversations, installations: () => rows }, async (path, body, parse, v) => {
       // Knowledge association lives on the Agent, so a changed selection is a
       // separate CAS write that must land before the binding claims it.
       const agent = agents.find(a => a.agentId === String(v.agentId));
-      const wanted = kbs.filter(kb => v["kb-" + kb.kbId] === true).map(kb => kb.kbId);
+      const wanted = kbPicker ? kbPicker.selected() : kbs.filter(kb => v["kb-" + kb.kbId] === true).map(kb => kb.kbId);
       let knowledgePatched = false;
       if (agent && JSON.stringify([...agent.knowloomKbs].sort()) !== JSON.stringify([...wanted].sort())) {
         await write("/agents/" + encodeURIComponent(agent.agentId), { expectedRevision: agent.revision, knowloomKbs: wanted }, e, value => parseAgentKnowledgePatch(value, agent, wanted), "PATCH");
-        knowledgePatched = true;
+        knowledgePatched = true; kbBaseline = [...wanted];
       }
       try { return await write(path, body, e, parse); }
       catch (error) {
@@ -107,8 +112,15 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     const initial: FormValues = { ...definition.initial };
     const seed = agents.find(a => a.agentId === (item?.agentId ?? ""));
     for (const kb of kbs) initial["kb-" + kb.kbId] = seed?.knowloomKbs.includes(kb.kbId) ?? false;
+    if (visibleKbs) {
+      kbBaseline = [...(seed?.knowloomKbs ?? [])];
+      kbPicker = createKbPicker(visibleKbs, kbBaseline, () => {});
+    }
+    const pickerHost = kbPicker ? el("div", "form-section") : null;
+    if (pickerHost && kbPicker) pickerHost.append(el("h3", "", "知识库"), note("勾选即写入所选 Agent 的知识作用域；对该 Agent 绑定的每个会话都生效。"), kbPicker.node);
     const own = createFeatureForm({ ...ctx, isCurrent: () => current() && writable(), guard: () => guard(e) }, {
       ...definition, initial,
+      ...(pickerHost && kbPicker ? { extra: pickerHost, extraDirty: () => JSON.stringify([...kbPicker!.selected()].sort()) !== JSON.stringify([...kbBaseline].sort()), onDiscard: () => kbPicker!.setSelected(kbBaseline) } : {}),
       fields: [...definition.fields, ...kbs.map(kb => ({ key: "kb-" + kb.kbId, label: kb.name, meta: kb.kbId, kind: "checkbox" as const, section: "kbs", ...(kb.queryable ? {} : { tag: "不可查询" }) }))],
       validate: v => blocked ? "请先重新读取并接受最新状态。" : definition.validate?.(v) ?? null,
       sections: { ...definition.sections, ...(kbs.length ? { kbs: { title: "知识库", hint: "勾选即写入所选 Agent 的知识作用域；对该 Agent 绑定的每个会话都生效。", filterable: true } } : {}) },
@@ -138,7 +150,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       for (const [value, label] of choices) { const option = el("option", "", label); option.value = value; control.append(option); } control.value = choices[0]?.[0] ?? "";
     };
     const validEvent = () => current() && e === epoch && !isBusy() && !blocked;
-    const reseedKnowledge = () => { const next = agents.find(a => a.agentId === get("agentId").value); for (const kb of kbs) (get("kb-" + kb.kbId) as unknown as HTMLInputElement).checked = next?.knowloomKbs.includes(kb.kbId) ?? false; own.syncSections(); };
+    const reseedKnowledge = () => { const next = agents.find(a => a.agentId === get("agentId").value); if (kbPicker) { kbBaseline = [...(next?.knowloomKbs ?? [])]; kbPicker.setSelected(kbBaseline); return; } for (const kb of kbs) (get("kb-" + kb.kbId) as unknown as HTMLInputElement).checked = next?.knowloomKbs.includes(kb.kbId) ?? false; own.syncSections(); };
     get("agentId").addEventListener("change", () => { if (validEvent()) { clearRepositories(); updatePin(); reseedKnowledge(); } });
     if (!item) {
       get("connectionId").addEventListener("change", () => {
