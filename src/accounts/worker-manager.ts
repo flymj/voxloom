@@ -156,6 +156,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   #closed = false;
   #closing: Promise<void> | null = null;
   #reconciling: Promise<void> | null = null;
+  readonly #runEventsUnboundWarned = new Set<string>();
 
   constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; kind: AccountWorkerKind; spawn?: AccountWorkerSpawn;
     provisions?: boolean; proxyRoot?: string; chatOnly?: boolean;
@@ -340,7 +341,17 @@ export class AccountWorkerManager implements AccountWorkerPool {
           allowed: () => !this.#closed && !worker.stopped && this.#workers.get(worker.userId) === worker
             && this.#enabled(worker.userId) && typeof worker.child?.send === "function",
           send: response => { if (!worker.stopped) worker.child?.send?.(response); },
-          runEvents: envelope => { parentLinkRunEventsSinkBound()?.(envelope); },
+          runEvents: envelope => {
+            const sink = parentLinkRunEventsSinkBound();
+            if (sink === null) {
+              if (!this.#runEventsUnboundWarned.has(worker.userId)) {
+                this.#runEventsUnboundWarned.add(worker.userId);
+                console.warn("VoxLoom run events sink is unbound; dropping account worker run events until the root binds it");
+              }
+              return;
+            }
+            sink(envelope);
+          },
         });
       }
       const environment = accountWorkerEnvironment(layout);

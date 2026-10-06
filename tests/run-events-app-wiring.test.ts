@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bindParentLinkRunEventsSink, parentLinkRunEventsSink, projectWorkerRunEvents } from "../src/app.ts";
+import { bindParentLinkRunEventsSink, parentLinkRunEventsSink, parentLinkRunEventsSinkBound, projectWorkerRunEvents, stampPersonalRunRound } from "../src/app.ts";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
 import { AccountWorkerManager, type AccountWorkerProcess, type AccountWorkerSpawnOptions } from "../src/accounts/worker-manager.ts";
 import * as tenantLayout from "../src/accounts/tenant-layout.ts";
@@ -246,4 +246,127 @@ test("cached sync stream port prefetches over IPC and invalidates on verdict mti
   await cached.prefetch(["c1"]);
   expect(capabilityCalls).toBeGreaterThanOrEqual(2);
   expect(cached.capabilities("c1")).toEqual(caps);
+});
+
+test("console assembly binds the production sink and the root service receives worker envelopes", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-rew-bind-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+    { providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:9", apiKey: "k".repeat(24), apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+  ] });
+  const paths = resolvePaths(root, {});
+  const wires: GenericRunInput[] = [];
+  const round1 = Promise.withResolvers<{ status: string; resultText: string }>();
+  const link: PersonalExecutorLink = {
+    isLive: () => true,
+    dispatchRun: async ({ input }) => {
+      wires.push(input as unknown as GenericRunInput);
+      return { runRef: String(input.sessionScopeId).slice("personal:".length), runtimeRunId: "rt-1", taskId: "tk-1" };
+    },
+    resumeRun: async (_ref, input) => { wires.push(input as unknown as GenericRunInput); return { runtimeRunId: "rt-1", taskId: "tk-1" }; },
+    runStatus: async () => ({ status: "completed" }),
+    cancelRun: async () => {},
+    awaitRun: async () => round1.promise,
+    releaseRun: () => {},
+  };
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }) as never,
+    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", capabilityPacks: ["assistant"], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
+  });
+  cleanups.push(() => service.close());
+  bindParentLinkRunEventsSink(service);
+  cleanups.push(() => bindParentLinkRunEventsSink(null));
+  const user = crypto.randomUUID();
+  const created = await service.createTask(user, { agent: { ownerAccountId: user, agentId: "agent-1", revision: 1 }, input: "Task BIND", idempotencyKey: randomUUID() });
+  const taskId = created.request.requestId;
+  for (let i = 0; i < 200 && wires.length === 0; i += 1) await Bun.sleep(10);
+  expect(wires.length).toBe(1);
+  const workerLink = {
+    sendRunEvents: (envelope: unknown) => {
+      const sink = parentLinkRunEventsSinkBound();
+      if (sink !== null) sink(envelope as never);
+      return true;
+    },
+  };
+  const base: RuntimePort = {
+    resolveIntake: async () => { throw new Error("unused"); },
+    run: async (input, options) => {
+      await options?.onOutput?.({ kind: "delta", outputId: "out-1", delta: "hello-bind", sequence: 1, occurredAt: 1 });
+      return { correlationId: input.correlationId, runtimeSessionId: "s1", runtimeRunId: "rt-1", status: "completed", resultText: "", errorText: "" };
+    },
+  };
+  await projectWorkerRunEvents(base, workerLink).run(wires[0]!, { onOutput: async () => {} });
+  round1.resolve({ status: "completed", resultText: "Done." });
+  for (let i = 0; i < 200; i += 1) {
+    const page = service.runEventLog.readPage(taskId, 0, 100);
+    if (JSON.stringify(page.events).includes("hello-bind")) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("timeout: the worker envelope never reached the root run-event log");
+});
+
+test("explicit runRound dispatch param wins over the correlationId reply suffix", async () => {
+  expect(stampPersonalRunRound({ correlationId: "c:reply:5", sessionScopeId: "personal:t-9" }))
+    .toEqual({ correlationId: "c:reply:5", sessionScopeId: "personal:t-9", runRound: 6 });
+  expect(stampPersonalRunRound({ correlationId: "c:reply:inbox-1", sessionScopeId: "coding-task:x" }))
+    .toEqual({ correlationId: "c:reply:inbox-1", sessionScopeId: "coding-task:x" });
+  const envelopes: Array<{ taskId: string; runRound: number }> = [];
+  const workerLink = { sendRunEvents: (envelope: unknown) => { envelopes.push(envelope as never); return true; } };
+  const base: RuntimePort = {
+    resolveIntake: async () => { throw new Error("unused"); },
+    run: async (_input, options) => {
+      await options?.onOutput?.({ kind: "delta", outputId: "o", delta: "d", sequence: 1, occurredAt: 1 });
+      return { correlationId: "c", runtimeSessionId: "s", runtimeRunId: "r", status: "completed", resultText: "", errorText: "" };
+    },
+  };
+  const wire = (extra: Record<string, unknown>): GenericRunInput => ({
+    correlationId: "c:reply:5", sessionScopeId: "personal:t-9", workspaceId: "w",
+    instructionRevision: 1, requestedCapabilities: [], instructions: [], modelId: "m", message: "hi", ...extra,
+  } as unknown as GenericRunInput);
+  await projectWorkerRunEvents(base, workerLink).run(wire({ runRound: 7 }), { onOutput: async () => {} });
+  await projectWorkerRunEvents(base, workerLink).run(wire({}), { onOutput: async () => {} });
+  await projectWorkerRunEvents(base, workerLink).run({ ...wire({}), sessionScopeId: "coding-task:x" } as GenericRunInput, { onOutput: async () => {} });
+  expect(envelopes.map(e => e.runRound)).toEqual([7, 6, 1]);
+  expect(envelopes.map(e => e.taskId)).toEqual(["t-9", "t-9", "c"]);
+});
+
+test("unbound root sink warns instead of silently dropping, and a repeat bind keeps the first binding", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-rew-warn-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const db = new Database(":memory:"); db.exec(ACCOUNT_SCHEMA);
+  cleanups.push(() => db.close());
+  const accounts = new AccountStore(db);
+  const id = crypto.randomUUID();
+  db.query("INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES(?,?,?,?,1,0)").run(id, "tenant", "Test", "unused");
+  const command = spyOn(tenantLayout, "accountWorkerCommand").mockImplementation(() => ["fake-worker"]);
+  const proxy = spyOn(proxyModule, "ensureLlmProxy").mockReturnValue({
+    url: "http://127.0.0.1:1", issueToken: () => "synthetic", revokeToken() {}, grantPrivateModel: () => "synthetic", revokePrivateModel() {}, async stop() {},
+  } as never);
+  cleanups.push(() => { command.mockRestore(); proxy.mockRestore(); });
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  cleanups.push(() => warn.mockRestore());
+  const children: FakeChild[] = [];
+  const manager = new AccountWorkerManager({ paths: resolvePaths(root, {}), accounts, kind: "serve", provisions: false, privateTaskLedger: () => null,
+    spawn(options) {
+      const child = new FakeChild(options);
+      children.push(child);
+      queueMicrotask(() => options.ipc({ type: "ready", origin: "http://127.0.0.1:12345", token: "a".repeat(32) }));
+      return child;
+    } });
+  cleanups.push(() => manager.close());
+  await manager.ensure(id);
+  children[0]!.options.ipc({ type: RUN_USER_EVENTS_ENVELOPE_TYPE, taskId: "task-1", runRound: 1, events: [] });
+  await new Promise<void>(r => setTimeout(r, 20));
+  expect(warn.mock.calls.some(call => String(call[0]).includes("run events sink is unbound"))).toBe(true);
+  const first: string[] = [];
+  const second: string[] = [];
+  bindParentLinkRunEventsSink({ pushRunUserEvents(runRef) { first.push(runRef); } });
+  cleanups.push(() => bindParentLinkRunEventsSink(null));
+  bindParentLinkRunEventsSink({ pushRunUserEvents(runRef) { second.push(runRef); } });
+  expect(warn.mock.calls.some(call => String(call[0]).includes("already bound"))).toBe(true);
+  children[0]!.options.ipc({ type: RUN_USER_EVENTS_ENVELOPE_TYPE, taskId: "task-2", runRound: 1, events: [] });
+  await new Promise<void>(r => setTimeout(r, 20));
+  expect(first).toEqual(["task-2"]);
+  expect(second).toEqual([]);
 });
