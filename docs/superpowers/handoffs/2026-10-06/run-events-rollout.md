@@ -11,9 +11,8 @@
 
 ## E0 verdict
 
-- 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 启动时读取，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析）。
-- 仓库内当前提交的是离线 stub（能力全 false，等价默认拒绝）；人工按 Task 1 gate 脚本验证通过后，直接改写同一文件再灰度。
-- 该 stub 随 Task 15 commit 一起入库，目的是让准入状态有版本可查；plan Task 1 原要求其保持未跟踪，此处为流程偏差的显式收敛。
+- 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 启动时读取，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
+- 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；人工按 gate 脚本联网验证通过后，改写同一路径再灰度。
 
 ## 当前限制
 
