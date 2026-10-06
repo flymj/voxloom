@@ -7,6 +7,7 @@ import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/pe
 import { parseTaskCardVerdict } from "../src/accounts/personal-tools/run-events/e0-verdict.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { chooseDeliveryMode } from "../src/accounts/personal-tools/run-events/mode.ts";
+import type { UserRunEvent } from "../src/accounts/personal-tools/run-events/model.ts";
 import { ParentEventSink } from "../src/accounts/personal-tools/run-events/parent-sink.ts";
 const verdict = parseTaskCardVerdict({ verifiedAt: 1, connectionId: "c", templateId: "t", createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1000, notes: "" });
 test("all conditions required for streaming", () => {
@@ -66,7 +67,8 @@ function fixture(world: { status: () => string; sinkAvailable: () => boolean; dr
   }).intakeId;
   const close = () => { ledger.close(); rmSync(root, { recursive: true, force: true }); };
   const queuedSteps = () => steps.filter((s) => s.kind === "channel.delivery_queued");
-  return { ledger, log, coordinator, submit, sinkFor, queuedSteps, close };
+  const restart = () => { sinks.clear(); return new ChannelTaskCoordinator(ports); };
+  return { ledger, log, coordinator, submit, sinkFor, queuedSteps, steps, restart, close };
 }
 
 test("coordinator: a missing sink leaves the mode undecided, no stream record and no legacy exit", async () => {
@@ -129,5 +131,67 @@ test("coordinator: published readSeq ranges cover the increments between publish
   expect(queued[1]!.detail).toMatchObject({ kind: "terminal", read_seq_from: 2, read_seq_to: 3 });
   expect(f.log.readPage(TASK, 0, 10).events.map((e) => e.readSeq)).toEqual([1, 2, 3]);
   expect(f.ledger.streamRecord(id)).toMatchObject({ targetVersion: 2, terminalVersion: 2 });
+  f.close();
+});
+
+test("coordinator: undecided mode and a vanished sink trace channel.stream_mode_pending every tick", async () => {
+  let available = false;
+  let status = "running";
+  const f = fixture({ status: () => status, sinkAvailable: () => available, drained: () => true });
+  f.submit("hello");
+  const pending = (reason: string) => f.steps.filter((s) => s.kind === "channel.stream_mode_pending" && s.detail.reason === reason);
+  await f.coordinator.tick();
+  expect(pending("mode_undecided")).toHaveLength(1);
+  expect(pending("mode_undecided")[0]!.detail).toMatchObject({ reason: "mode_undecided", retries: 1 });
+  await f.coordinator.tick();
+  expect(pending("mode_undecided")).toHaveLength(2);
+  expect(pending("mode_undecided")[1]!.detail).toMatchObject({ retries: 2 });
+  available = true;
+  status = "waiting_for_input";
+  await f.coordinator.tick();
+  expect(pending("mode_undecided")).toHaveLength(2);
+  available = false;
+  status = "completed";
+  await f.coordinator.tick();
+  expect(pending("stream_sink_missing")).toHaveLength(1);
+  expect(pending("stream_sink_missing")[0]!.detail).toMatchObject({ reason: "stream_sink_missing", retries: 1 });
+  await f.coordinator.tick();
+  expect(pending("stream_sink_missing")).toHaveLength(2);
+  expect(pending("stream_sink_missing")[1]!.detail).toMatchObject({ retries: 2 });
+  f.close();
+});
+
+test("coordinator: after a restart the first published range resumes after the last covered readSeq", async () => {
+  let status = "waiting_for_input";
+  const f = fixture({ status: () => status, sinkAvailable: () => true, drained: () => true });
+  const id = f.submit("hello");
+  await f.coordinator.tick();
+  await f.sinkFor(TASK).accept({ source: [], events: [{ kind: "stage", code: "tool_batch" }] });
+  status = "completed";
+  const restarted = f.restart();
+  await restarted.tick();
+  const queued = f.queuedSteps();
+  expect(queued).toHaveLength(2);
+  expect(queued[0]!.detail).toMatchObject({ kind: "question", read_seq_from: 1, read_seq_to: 1 });
+  expect(queued[1]!.detail).toMatchObject({ kind: "terminal", read_seq_from: 2, read_seq_to: 3 });
+  expect(f.log.readPage(TASK, 0, 10).events.map((e) => e.readSeq)).toEqual([1, 2, 3]);
+  expect(f.ledger.streamRecord(id)).toMatchObject({ targetVersion: 2, terminalVersion: 2 });
+  f.close();
+});
+
+test("sink: writeTerminal stays idempotent past one page of events, even concurrently", async () => {
+  const f = fixture({ status: () => "completed", sinkAvailable: () => true, drained: () => true });
+  const sink = f.sinkFor(TASK);
+  const events = Array.from({ length: 600 }, (): UserRunEvent => ({ kind: "stage", code: "tool_batch" }));
+  await sink.accept({ source: [], events });
+  const [first, second] = await Promise.all([
+    sink.writeTerminal("completed", { producerDrained: true }),
+    sink.writeTerminal("completed", { producerDrained: true }),
+  ]);
+  expect(first.readSeq).toBe(601);
+  expect(second.readSeq).toBe(601);
+  const again = await sink.writeTerminal("completed", { producerDrained: true });
+  expect(again.readSeq).toBe(601);
+  expect(f.log.readPage(TASK, 0, 1000).events.filter((e) => e.event.kind === "terminal")).toHaveLength(1);
   f.close();
 });

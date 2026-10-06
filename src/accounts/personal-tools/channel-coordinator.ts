@@ -90,7 +90,7 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode | null; streamId: string; lastReadSeq: number }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null }
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 const CLAIM_LIMIT = 20;
 const WATCH_LIMIT = 200;
@@ -254,7 +254,7 @@ export class ChannelTaskCoordinator {
   #addWatch(intake: IntakeView, userId: string, requestId: string, session: SessionView): void {
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, lastReadSeq: 0, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, lastReadSeq: 0, modePending: 0, modePendingReason: null, ...this.#modeFor(intake, userId, requestId) });
   }
 
   /**
@@ -280,6 +280,13 @@ export class ChannelTaskCoordinator {
     } catch { return { mode: "legacy", streamId }; }
   }
 
+  /** One trace step per still-pending tick, so a silently retrying watch stays observable; the count restarts per reason. */
+  #noteModePending(w: Watch, reason: string, title: string): void {
+    if (w.modePendingReason !== reason) { w.modePendingReason = reason; w.modePending = 0; }
+    w.modePending += 1;
+    this.#step(w.userId, w.requestId, "channel.stream_mode_pending", title, { reason, retries: w.modePending }, "warn");
+  }
+
   /** Settled `task` intakes with no terminal delivery yet. */
   #rebuild(): void {
     for (const intake of this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "settled" })) {
@@ -297,7 +304,11 @@ export class ChannelTaskCoordinator {
   // ---- B. watch ----
   async #watchPass(): Promise<void> {
     for (const [id, w] of [...this.#watch]) {
-      try { if (await this.#observe(w)) this.#watch.delete(id); } catch { /* retried next tick */ }
+      try { if (await this.#observe(w)) this.#watch.delete(id); }
+      catch (error) {
+        if (error instanceof Error && error.message === "stream_sink_missing") this.#noteModePending(w, "stream_sink_missing", "流式 sink 缺失，下一 tick 重试投递模式");
+        /* retried next tick */
+      }
     }
   }
 
@@ -307,16 +318,23 @@ export class ChannelTaskCoordinator {
       const settled = this.#modeFor(w.intake, w.userId, w.requestId);
       w.mode = settled.mode;
       w.streamId = settled.streamId;
-      if (w.mode === null) return false;
+      if (w.mode === null) {
+        this.#noteModePending(w, "mode_undecided", "投递模式未定，下一 tick 重试");
+        return false;
+      }
     }
     if (!w.seeded) {
       if (w.mode === "streaming") {
         // After a restart, states already written to the event log must not be published again.
+        const record = this.#p.ledger.streamRecord(w.streamId);
+        const publishedTos: number[] = [];
         for (const e of this.#loggedEvents(w)) {
           if (e.event.kind === "question") w.counts.question += 1;
           else if (e.event.kind === "status" && e.event.code === "waiting_approval") w.counts.approval += 1;
           else if (e.event.kind === "status" && e.event.code === "waiting_account") w.counts.account += 1;
+          if (e.event.kind === "question" || e.event.kind === "status" || e.event.kind === "terminal") publishedTos.push(e.readSeq);
         }
+        w.lastReadSeq = Math.max(w.lastReadSeq, record === null ? 0 : publishedTos[Math.min(record.targetVersion, publishedTos.length) - 1] ?? 0);
       } else {
         // After a restart, deliveries already queued for earlier states must not be queued again.
         for (const d of this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })) {
