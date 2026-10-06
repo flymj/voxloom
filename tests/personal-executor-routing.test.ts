@@ -244,11 +244,20 @@ describe("personal tasks over the executor link (real executor child)", () => {
     noInProcessRuntime();
   }, 180_000);
 
+  const quiet = async (hold: () => boolean | Promise<boolean>, ms: number) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      if (!(await hold())) throw new Error("negative condition broke during the quiet window");
+      if (Date.now() >= end) return;
+      await Bun.sleep(25);
+    }
+  };
+
   test("E7: gate closed means no dispatch at all, so no write capability is ever requested", async () => {
     const f = await fixture({ scripts: { "MARK-9": [WRITE("x.txt", "no")] }, boundary: () => false });
     const created = await f.service.createTask(A, f.input("MARK-9"));
     expect(created.status).toBe("unavailable");
-    await Bun.sleep(300);
+    await quiet(() => f.calls.dispatch.length === 0 && ![...files(f.executorRoot)].some((p) => p.endsWith("/x.txt")), 300);
     expect(f.calls.dispatch).toHaveLength(0);
     expect([...files(f.executorRoot)].some((p) => p.endsWith("/x.txt"))).toBe(false);
     noInProcessRuntime();
@@ -269,7 +278,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(done.approvals.map((a) => a.state)).not.toContain("pending");
     // A duplicate approval after the run ended never executes again.
     await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
-    await Bun.sleep(100);
+    await quiet(() => f.driverCalls.length === 1, 100);
     expect(f.driverCalls).toHaveLength(1);
     noInProcessRuntime();
   }, 180_000);
@@ -295,7 +304,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     await f.until(id, waitingApproval);
     await f.service.cancelTask(A, id);
     const done = await f.until(id, (v) => v.status === "cancelled");
-    await Bun.sleep(150);
+    await quiet(async () => (await f.service.task(A, id)).status === "cancelled", 150);
     expect((await f.service.task(A, id)).status).toBe("cancelled");
     expect(done.approvals).toEqual([]);
     expect(f.driverCalls).toHaveLength(0);
@@ -489,6 +498,71 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(userUpstreamSeen[0]!.body.model).toBe("custom-model");
 
     // Credentials never exist on the executor filesystem
+    const executorFiles = [...readdirSync(f.executorRoot, { recursive: true })].map(String);
+    for (const rel of executorFiles) {
+      const full = join(f.executorRoot, rel);
+      try {
+        const stat = statSync(full);
+        if (stat.isFile()) {
+          const content = readFileSync(full, "utf8");
+          expect(content).not.toContain(userSecretKey);
+        }
+      } catch { /* ignore non-files / unreadable */ }
+    }
+    noInProcessRuntime();
+  }, 180_000);
+  test("personal task using an anthropic private model routes through the Runtime's /v1 messages suffix", async () => {
+    const f = await fixture({ scripts: {} });
+    const userSecretKey = "sk-user-secret-anthropic-7777";
+    const userUpstreamSeen: Array<{ path: string; apiKey: string | null; body: Record<string, unknown> }> = [];
+    const userUpstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method !== "POST") return new Response("no", { status: 404 });
+        userUpstreamSeen.push({ path: new URL(req.url).pathname, apiKey: req.headers.get("x-api-key"), body: await req.json() as Record<string, unknown> });
+        const events: Array<[string, unknown]> = [
+          ["message_start", { type: "message_start", message: { id: "msg-1", type: "message", role: "assistant", model: "custom-model", content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } }],
+          ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+          ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done with private model." } }],
+          ["content_block_stop", { type: "content_block_stop", index: 0 }],
+          ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } }],
+          ["message_stop", { type: "message_stop" }],
+        ];
+        const stream = events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join("");
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    cleanups.push(() => userUpstream.stop(true));
+
+    const tenantRoot = join(f.root, "users", A);
+    mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+    writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+      providers: { "my-anthropic-provider": { base_url: `http://127.0.0.1:${userUpstream.port}`, credential_ref: "file:key", api_format: "anthropic" } },
+      catalog: { "my-anthropic-provider.my-model": { provider: "my-anthropic-provider", model: "custom-model", api_format: "anthropic" } },
+    }));
+    writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: userSecretKey }));
+
+    const tenantRegistry = Registry.open(join(tenantRoot, "registry.sqlite"));
+    const privateAgent = tenantRegistry.createAgent({ displayName: "Private Anthropic Agent", modelId: "my-anthropic-provider.my-model", instructions: "Owner instructions." });
+    tenantRegistry.close();
+
+    const created = await f.service.createTask(A, {
+      agent: { ownerAccountId: A, agentId: privateAgent.agentId, revision: privateAgent.revision },
+      input: "Task with private anthropic model",
+      idempotencyKey: randomUUID(),
+    });
+    const id = created.request.requestId;
+
+    const done = await f.until(id, (v) => v.status === "completed" || v.status === "failed");
+    expect(done.status).toBe("completed");
+    expect(done.result?.text).toContain("Done with private model.");
+
+    expect(userUpstreamSeen.length).toBeGreaterThanOrEqual(1);
+    expect(userUpstreamSeen[0]!.path).toBe("/v1/messages");
+    expect(userUpstreamSeen[0]!.apiKey).toBe(userSecretKey);
+    expect(userUpstreamSeen[0]!.body.model).toBe("custom-model");
+
     const executorFiles = [...readdirSync(f.executorRoot, { recursive: true })].map(String);
     for (const rel of executorFiles) {
       const full = join(f.executorRoot, rel);
