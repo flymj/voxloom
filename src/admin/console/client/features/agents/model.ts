@@ -3,7 +3,7 @@ import type { ApiOptions } from "../../core/api.ts";
 import { parseCatalog, sameRefs } from "../extensions/model.ts";
 import { parseApply, selectionIssues, selectionValue, type SkillSelectionDraft } from "../extensions/picker-model.ts";
 
-export const effortValues = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export const effortValues = ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 export type Effort = typeof effortValues[number];
 export const limitKeys = ["maxConcurrentTasks", "maxChildAgentsPerTask", "maxTaskRuntimeSeconds", "maxChildRuntimeSeconds", "maxToolCallsPerTask"] as const;
 export type AgentLimits = Record<typeof limitKeys[number], number | null>;

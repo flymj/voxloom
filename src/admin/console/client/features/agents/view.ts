@@ -1,7 +1,7 @@
 import { servicePortrait, serviceProfileSummary } from "./service-profile.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
-import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
+import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type Effort, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
 import { createSkillPicker, type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { parseCatalog } from "../extensions/model.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
@@ -253,19 +253,19 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const effortHost = el("div");
   function renderEffort(message = "") {
     effortHost.replaceChildren();
-    const supported = draft.kind === "local" ? catalog.efforts[draft.modelId] ?? [] : [];
+    const supported: Effort[] = draft.kind === "local" ? ["auto", ...(catalog.efforts[draft.modelId] ?? []).filter(value => value !== "auto")] : [];
     const unsupported = draft.thinkingEffort !== null && !supported.includes(draft.thinkingEffort);
-    const effort = select("field-thinkingEffort", [["", "使用模型默认"], ...supported.map(value => [value, value] as [string, string])], unsupported ? "" : draft.thinkingEffort ?? "");
+    const effort = select("field-thinkingEffort", [["", "使用模型默认"], ...supported.map(value => [value, value === "auto" ? "自动（Runtime 每轮选择）" : value] as [string, string])], unsupported ? "" : draft.thinkingEffort ?? "");
     effort.disabled = draft.kind === "qca" || unsupported;
     effort.addEventListener("change", () => { const value = supported.find(item => item === effort.value) ?? null; change({ thinkingEffort: value }); });
-    effortHost.append(field("思考强度", effort, draft.kind === "qca" ? "QCA 不使用本地思考强度。" : "仅显示模型目录明确支持的强度。默认值交由模型决定。"));
+    effortHost.append(field("思考强度", effort, draft.kind === "qca" ? "QCA 不使用本地思考强度。" : "自动由 Runtime 根据任务和每轮进展选择；固定强度按模型目录提供。默认值交由模型决定。"));
     if (unsupported) effortHost.append(note(`目录未确认当前强度 ${draft.thinkingEffort}；保存其他字段会保留原值。可显式清除并使用模型默认。`, "hint warning"), button("清除当前思考强度", () => { change({ thinkingEffort: null }); renderEffort("已清除当前思考强度，使用模型默认。"); }, "button small"));
     if (message) effortHost.append(note(message, "hint warning"));
   }
   function selectModel(value: string) {
     if (draft.kind !== "local") return;
     const supported = catalog.efforts[value] ?? [];
-    const clear = draft.thinkingEffort !== null && !supported.includes(draft.thinkingEffort);
+    const clear = draft.thinkingEffort !== null && draft.thinkingEffort !== "auto" && !supported.includes(draft.thinkingEffort);
     change({ modelId: value, ...(clear ? { thinkingEffort: null } : {}) });
     refreshModels(); renderEffort(clear ? "新模型未支持原思考强度，已清除并使用模型默认；保存前请确认。" : "");
   }

@@ -237,7 +237,7 @@ test("local thinking effort selection saves the exact edited PATCH and server va
     catalog: { "bailian:qwen3.8-27b": { model: "qwen3.8-27b" } },
     reasoningProfiles: { "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"], default: "xhigh" } },
   });
-  const effort = h.byId("field-thinkingEffort"); expect(effort.options.map(option => option.value)).toEqual(["", "low", "medium", "xhigh"]); expect(effort.value).toBe("medium");
+  const effort = h.byId("field-thinkingEffort"); expect(effort.options.map(option => option.value)).toEqual(["", "auto", "low", "medium", "xhigh"]); expect(effort.value).toBe("medium");
   h.input("field-thinkingEffort", "xhigh", "change"); expect(h.calls).toEqual([]);
   h.button("保存配置").click(); expect(await h.saved()).toBe(true);
   expect(h.calls).toEqual([{ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, thinkingEffort: "xhigh" } } }]);
@@ -252,7 +252,7 @@ test("switching compatible models retains saved effort and sends only the model 
     },
   });
   h.input("field-modelId", "moonshot:kimi-k3", "change");
-  expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual(["", "low", "high", "max"]);
+  expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual(["", "auto", "low", "high", "max"]);
   expect(h.byId("field-thinkingEffort").value).toBe("low"); expect(h.draft().thinkingEffort).toBe("low");
   h.button("保存配置").click(); expect(await h.saved()).toBe(true);
   expect(h.calls).toEqual([{ path: "/agents/" + h.original.agentId, options: { method: "PATCH", body: { expectedRevision: 1, modelId: "moonshot:kimi-k3" } } }]);
@@ -276,7 +276,7 @@ test("unsupported reasoning parameter formats cannot offer local effort choices"
   const h = await persistedEditor({ modelId: "anthropic:claude", thinkingEffort: null }, {
     catalog: { "anthropic:claude": {} }, reasoningProfiles: { "anthropic:claude": { param_format: "anthropic_thinking", levels: ["low", "high"] } },
   });
-  expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual([""]);
+  expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toEqual(["", "auto"]);
   expect(h.draft().thinkingEffort).toBeNull(); expect(h.calls).toEqual([]);
 });
 
@@ -489,4 +489,12 @@ test("a failed listing falls back to the textarea with a warning", async () => {
   const h = await kbEditor(["a", "b"], async () => { throw new Error("down"); });
   expect(h.byId("field-knowloomKbs").value).toBe("a\nb"); expect(h.document.body.textContent).toContain("读取失败");
   h.input("field-knowloomKbs", "a\nc"); expect(h.draft().knowloomKbs).toEqual(["a", "c"]);
+});
+
+ test("auto thinking selection persists as a Runtime policy even without fixed effort metadata", async () => {
+  const h = await persistedEditor({ modelId: "custom:reasoner", thinkingEffort: null }, { catalog: { "custom:reasoner": {} } });
+  expect(h.byId("field-thinkingEffort").options.map(option => option.value)).toContain("auto");
+  h.input("field-thinkingEffort", "auto", "change");
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(await h.persisted()).toMatchObject({ thinkingEffort: "auto", revision: 2 });
 });

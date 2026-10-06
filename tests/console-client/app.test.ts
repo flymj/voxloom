@@ -309,7 +309,7 @@ describe("real Console app bundle", () => {
 
   test("model changes clear incompatible effort explicitly; qca requires user IDs", async () => {
     const h = await harness({ agents: [fakeAgent({ thinkingEffort: "high" })] }); await h.login(); h.button("Fake Agent").click(); h.button("完整配置").click(); await tick();
-    expect(h.byId("field-thinkingEffort").children.map(node => node.value)).toEqual(["", "low", "high"]);
+    expect(h.byId("field-thinkingEffort").children.map(node => node.value)).toEqual(["", "auto", "low", "high"]);
     h.input("field-modelId", "fake-plain", "change"); expect(h.byId("field-thinkingEffort").value).toBe(""); expect(h.root.textContent).toContain("已清除");
     h.button("返回列表").click(); await tick(); h.button("放弃并离开").click(); await tick(); h.button("创建 Agent").click(); await tick();
     h.input("field-kind", "qca", "change"); expect(h.byId("field-qcaAgentId").value).toBe(""); expect(h.byId("field-qcaEnvironmentId").value).toBe("");

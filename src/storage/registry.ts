@@ -5543,7 +5543,7 @@ export class Registry {
     }).immediate();
   }
 
-  acceptInboxRunAdmission(inboxId: string, clientRequestId: string, runId: string): void {
+  acceptInboxRunAdmission(inboxId: string, clientRequestId: string, runId: string, questionContinuation = false): void {
     this.db.transaction(() => {
       const changed = this.db.query(`UPDATE inbox_run_admissions SET accepted_run_id=?, accepted_at=COALESCE(accepted_at,?)
         WHERE inbox_id=? AND client_request_id=? AND (accepted_run_id IS NULL OR accepted_run_id=?)`)
@@ -5553,6 +5553,19 @@ export class Registry {
       // L6: lineage is written in the same transaction as accepted_run_id and
       // copies the frozen admission epoch, never the current one.
       if (admission.sourceForgetEpoch !== null) {
+        const lineage = this.getRunLineage(runId);
+        if (questionContinuation && lineage !== null && lineage.inboxId !== inboxId) {
+          // Runtime verified this reply belongs to an existing question. Keep
+          // the originating inbox/epoch immutable; the new inbox references it.
+          const parent = lineage.inboxId === null ? null : this.getInboxRunAdmission(lineage.inboxId);
+          if (!admission.allowQuestionReply || lineage.sourceKind !== "foreground" ||
+              lineage.installationId !== admission.installationId || lineage.sessionScopeId !== admission.sessionScopeId ||
+              lineage.runtimeSessionId !== admission.runtimeSessionId || lineage.sourceForgetEpoch !== admission.sourceForgetEpoch ||
+              parent === null || parent.agentId !== admission.agentId || parent.agentRevision !== admission.agentRevision) {
+            throw new PersistenceConflictError("runtime run lineage identity conflict");
+          }
+          return;
+        }
         this.#appendRunLineage({
           runtimeRunId: runId, installationId: admission.installationId,
           sessionScopeId: admission.sessionScopeId, runtimeSessionId: admission.runtimeSessionId,

@@ -428,3 +428,26 @@ test("static check: only resolveSourceEpoch reads lineage and coding-run epochs 
   const host = await Bun.file("src/runtime/runtime-host.ts").text();
   expect(host.match(/getRunLineage\(/gu)?.length).toBe(1);
 });
+
+test("a verified question continuation keeps the parent lineage while accepting a new inbox", () => {
+  const { fixture, installation } = world();
+  const registry = fixture.registry, scope = `${installation.installationId}:foreground:user`;
+  registry.recordRuntimeSession({ sessionScopeId: scope, boundEpoch: installation.bindingEpoch, invalidatedAt: null,
+    createdInstructionRevision: 1, repositoryId: "repo", runtimeSessionId: "session-parent", requestedCapabilitiesDigest: "caps",
+    repositoryRootDigest: "root", generation: 1, createdAt: 1, updatedAt: 1, createdForgetEpoch: 0 });
+  const freeze = (id: string, epoch = 0) => registry.freezeInboxRunAdmission({ inboxId: id,
+    installationId: installation.installationId, bindingEpoch: installation.bindingEpoch,
+    agentId: installation.agentId, agentRevision: 1, sessionScopeId: scope, runtimeSessionId: "session-parent",
+    clientRequestId: `voxloom:${id}`, sourceForgetEpoch: epoch, allowQuestionReply: true });
+  const parent = fixture.acceptMention("g1", "parent-question", "问题"); freeze(parent);
+  registry.acceptInboxRunAdmission(parent, `voxloom:${parent}`, "parent-run");
+  const original = registry.getRunLineage("parent-run");
+  const reply = fixture.acceptMention("g1", "reply-question", "补充"); freeze(reply);
+  expect(() => registry.acceptInboxRunAdmission(reply, `voxloom:${reply}`, "parent-run")).toThrow("identity conflict");
+  registry.acceptInboxRunAdmission(reply, `voxloom:${reply}`, "parent-run", true);
+  expect(registry.getInboxRunAdmission(reply)?.acceptedRunId).toBe("parent-run");
+  expect(registry.getRunLineage("parent-run")).toEqual(original);
+  const foreign = fixture.acceptMention("g1", "wrong-epoch", "补充"); freeze(foreign, 1);
+  expect(() => registry.acceptInboxRunAdmission(foreign, `voxloom:${foreign}`, "parent-run", true)).toThrow("identity conflict");
+  expect(registry.getInboxRunAdmission(foreign)?.acceptedRunId).toBeNull();
+});

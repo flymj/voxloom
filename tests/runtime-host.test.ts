@@ -503,6 +503,8 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
     await expect(host.run({ ...input, correlationId: "unsupported", thinkingEffort: "max" }))
       .rejects.toMatchObject({ code: "runtime_model_thinking_unsupported", retryable: false });
     await host.run({ ...input, correlationId: "default", thinkingEffort: null });
+    await host.run({ ...input, correlationId: "auto", thinkingEffort: "auto" });
+    expect(submissions[2]?.model_options).toEqual({ thinking: "auto" });
     expect(submissions[0]?.model_options).toEqual({ reasoning_effort: "max" });
     expect(submissions[1]).not.toHaveProperty("model_options");
     expect(profileChecks).toBe(2);
