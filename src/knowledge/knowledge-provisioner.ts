@@ -183,6 +183,8 @@ export class KnowledgeProvisioner {
   async #run(only: string | null): Promise<void> {
     const accounts = this.#registry.accounts();
     const state = this.#readState();
+    // Nothing configured and nothing issued: skip every account scan (this runs on the console's 5s tick).
+    if (Object.keys(state.rows).length === 0 && readProvisionsRoot(this.#paths.root).knowledge.length === 0) return;
     const touched = new Set<string>();
     const accountIds = new Set<string>(only === null ? accounts.listUsers().map((user) => user.userId) : [only]);
     for (const row of Object.values(state.rows)) {

@@ -194,7 +194,8 @@ export function buildExecutorModelConfig(platformRoot: string): ExecutorModelCon
   }
   const config = linkSchemas.modelConfig.parse({
     runtimeModels: { schema_version: "flyclaw.runtime.models.v1", providers: runtimeProviders, catalog },
-    provisions: shared,
+    // The executor wire schema is strict and carries no knowledge section.
+    provisions: { schemaVersion: shared.schemaVersion, revision: shared.revision, providers: shared.providers, channels: shared.channels },
     provisionsState: { digest: provisionsDigest(shared), appliedAt: new Date().toISOString(), errors: [], providers: stateProviders, channels: {} },
   });
   if (JSON.stringify(config).length > MAX_MODEL_CONFIG_BYTES) throw new Error("model_config_too_large");
