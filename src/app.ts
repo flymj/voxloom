@@ -7,6 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { applyTenantProvisions } from "./accounts/provision-applier.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
 import { createDingTalkBindingChannel } from "./accounts/dingtalk-binding-channel.ts";
+import { attachWorkerPrivateTask } from "./accounts/private-task-channel.ts";
 import { FeishuAdapter } from "./channels/feishu/adapter.ts";
 import { PzoneAdapter } from "./channels/pzone/adapter.ts";
 import { WorkbenchAdapter } from "./channels/workbench/adapter.ts";
@@ -16,6 +17,9 @@ import { ChannelSupervisor } from "./channels/supervisor.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
+import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
+import { createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
 import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "./knowledge/endpoint.ts";
@@ -458,6 +462,9 @@ export class AppHost {
   readonly #webAccessServer: WebAccessServerHandle | null;
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
   readonly #bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
+  readonly #channelLedger: ChannelTaskLedger | null;
+  readonly #deliveryPump: PrivateTaskDeliveryPump | null;
+  readonly #privateTaskWorker: { close(): void } | null;
   #closed = false;
 
   private constructor(options: {
@@ -480,6 +487,9 @@ export class AppHost {
     webAccessServer?: WebAccessServerHandle | null;
     knowledgeScopes: RunKnowledgeScopeCoordinator;
     bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
+    channelLedger?: ChannelTaskLedger | null;
+    deliveryPump?: PrivateTaskDeliveryPump | null;
+    privateTaskWorker?: { close(): void } | null;
     workbenchOpenUrl?: string | null;
   }) {
     this.#registry = options.registry;
@@ -498,6 +508,9 @@ export class AppHost {
     this.#maintenanceTimer = options.maintenanceTimer ?? null;
     this.#workspaces = options.workspaces;
     this.#webAccessServer = options.webAccessServer ?? null;
+    this.#channelLedger = options.channelLedger ?? null;
+    this.#deliveryPump = options.deliveryPump ?? null;
+    this.#privateTaskWorker = options.privateTaskWorker ?? null;
     this.#knowledgeScopes = options.knowledgeScopes;
     this.#bindingChannel = options.bindingChannel;
     this.readiness = options.readiness;
@@ -511,6 +524,9 @@ export class AppHost {
     const registry = Registry.open(paths.registryDb);
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
+    let channelLedger: ChannelTaskLedger | null = null;
+    let deliveryPump: PrivateTaskDeliveryPump | null = null;
+    let privateTaskWorker: ReturnType<typeof attachWorkerPrivateTask> | null = null;
     let taskScheduler: CodingTaskScheduler | null = null;
     let notificationScheduler: CodingNotificationScheduler | null = null;
     let automationScheduler: AutomationScheduler | null = null;
@@ -532,6 +548,12 @@ export class AppHost {
     const workspaces = new WorkspaceManager(paths.workspacesDir);
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
+      // Opened before the workbench adapter so its serve-kind account workers can lend it to the private-task IPC. An
+      // account worker never opens it: it hands intake up to this process and sends deliveries it is handed.
+      if (options.accountWorker !== true) {
+        try { channelLedger = ChannelTaskLedger.open(paths.root); }
+        catch { console.warn("private_task_ledger_unavailable"); }
+      }
       const knownSecrets = () => credentials.redactionSecrets();
       const webAccessConfig = (): WebAccessConfig =>
         resolveWebAccessConfig({
@@ -610,6 +632,7 @@ export class AppHost {
         workspaces,
         paths,
         accountWorker: options.accountWorker === true,
+        privateTaskLedger: () => channelLedger,
         chat: chatAdapter,
         listen: {
           hostname: options.workbench?.hostname ?? "127.0.0.1",
@@ -705,7 +728,18 @@ export class AppHost {
         endpoint: paths.qcaEndpoint,
         token: qcaToken,
       });
+      const workerAccountId = process.env.VOXLOOM_ACCOUNT_ID;
+      if (options.accountWorker === true && options.chatWorker !== true && workerAccountId !== undefined && workerAccountId !== ""
+        && process.connected === true) {
+        privateTaskWorker = attachWorkerPrivateTask(channels, undefined, { robot: createRobotAnnouncementSend({ registry, knownSecrets }) });
+      }
       dispatcher = new Dispatcher({
+        ...(channelLedger === null ? {} : {
+          privateTaskIntake: { port: createLedgerIntakePort(channelLedger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+        }),
+        ...(privateTaskWorker === null || workerAccountId === undefined ? {} : {
+          privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId },
+        }),
         registry,
         runtime,
         channels,
@@ -819,6 +853,14 @@ export class AppHost {
       }, CHANNEL_RECONCILE_MS);
       reconcileTimer.unref?.();
       dispatcher.start();
+      if (channelLedger !== null && options.chatWorker !== true) {
+        deliveryPump = new PrivateTaskDeliveryPump({
+          ledger: channelLedger,
+          hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+          send: createChannelDeliverySend(adapter, createRobotAnnouncementSend({ registry, knownSecrets })),
+        });
+        deliveryPump.start();
+      }
       if (options.chatWorker !== true) {
         taskScheduler.start();
         notificationScheduler.start();
@@ -846,9 +888,14 @@ export class AppHost {
         webAccessServer,
         knowledgeScopes,
         bindingChannel,
+        channelLedger,
+        deliveryPump,
+        privateTaskWorker,
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
+      deliveryPump?.stop();
+      privateTaskWorker?.close();
       bindingChannel.close();
       await workbenchAdapter?.stopListening();
       if (webAccessServer !== null) await webAccessServer.close();
@@ -865,6 +912,7 @@ export class AppHost {
       try { if (runtime !== null) await runtime.close(); }
       finally { if (knowledgeScopes !== null) await knowledgeScopes.close(); }
       if (webAccessServer !== null) await webAccessServer.close();
+      channelLedger?.close();
       workspaces.close();
       registry.close();
       throw error;
@@ -874,6 +922,8 @@ export class AppHost {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#deliveryPump?.stop();
+    this.#privateTaskWorker?.close();
     this.#bindingChannel.close();
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
     if (this.#reconcileTimer !== null) clearInterval(this.#reconcileTimer);
@@ -901,6 +951,7 @@ export class AppHost {
         failure ??= error;
       }
     }
+    try { this.#channelLedger?.close(); } catch (error) { failure ??= error; }
     this.#workspaces.close();
     this.#registry.close();
     if (failure !== null) throw failure;

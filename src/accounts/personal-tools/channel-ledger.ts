@@ -1,0 +1,724 @@
+/**
+ * Platform-private ledger between `serve` (holds the channel connection) and the Console process (holds the personal
+ * task service). Two OS processes of the same user write the same SQLite file, so every write is a BEGIN IMMEDIATE
+ * transaction. `intake` carries what a sender said to which Agent; `outbox` carries what must be sent back.
+ *
+ * Message text ("body") is private: it is returned only to the claiming consumer and is cleared (set NULL) as soon as the
+ * row is settled / sent / failed. Every read-only view omits it. Nothing here assumes a single user: each row carries
+ * the full sender identity and the account that hosts the connection. Admission policy lives in a later slice.
+ */
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
+import { join } from "node:path";
+
+export const CHANNEL_LEDGER_ERROR_CODES = ["INVALID_INPUT", "NOT_FOUND", "CONFLICT", "UNSAFE_STORAGE", "UNAVAILABLE"] as const;
+export type ChannelLedgerErrorCode = (typeof CHANNEL_LEDGER_ERROR_CODES)[number];
+export class ChannelLedgerError extends Error {
+  readonly code: ChannelLedgerErrorCode;
+  constructor(code: ChannelLedgerErrorCode) {
+    super(`channel_ledger_${code.toLowerCase()}`);
+    this.name = "ChannelLedgerError";
+    this.code = code;
+  }
+}
+function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
+
+export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 3;
+export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
+export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
+
+export type ChannelProvider = "dingtalk";
+export type ConversationKind = "direct" | "group";
+export type SubjectKind = "staff" | "open";
+export type IntakeState = "queued" | "claimed" | "settled";
+export type IntakeOutcome = "task" | "reply" | "command" | "rejected" | "pending_binding";
+export type DeliveryKind = "ack" | "status" | "question" | "approval_needed" | "account_needed" | "result" | "failure" | "notice";
+export type DeliveryTargetKind = "conversation" | "direct" | "robot";
+export type DeliveryAudience = "initiator" | "conversation" | "public";
+export type DeliveryState = "queued" | "sending" | "sent" | "failed";
+
+export interface ChannelSender { clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string; displayName: string }
+export interface SubmitIntakeInput {
+  provider: ChannelProvider;
+  hostAccountId: string;
+  connectionId: string;
+  installationId: string;
+  conversationId: string;
+  conversationKind: ConversationKind;
+  messageId: string;
+  sender: ChannelSender;
+  agentOwnerId: string;
+  agentId: string;
+  agentRevision: number;
+  text: string;
+  /** Host-decided at ingress from the person's own words; never model output. First write wins on redelivery. */
+  resultRobot?: { robotId: string; bindingId: string } | null;
+  resultRobotNote?: ResultRobotNote | null;
+}
+export const RESULT_ROBOT_NOTES = ["robot_ambiguous", "robot_unknown"] as const;
+export type ResultRobotNote = typeof RESULT_ROBOT_NOTES[number];
+/** Everything except the message text. */
+export interface IntakeView {
+  intakeId: string;
+  sourceKey: string;
+  provider: ChannelProvider;
+  connectionScope: string;
+  hostAccountId: string;
+  connectionId: string;
+  installationId: string;
+  conversationId: string;
+  conversationKind: ConversationKind;
+  messageId: string;
+  sender: ChannelSender;
+  agentOwnerId: string;
+  agentId: string;
+  agentRevision: number;
+  bodyDigest: string;
+  state: IntakeState;
+  claimOwner: string | null;
+  claimedAt: number | null;
+  outcome: IntakeOutcome | null;
+  reason: string | null;
+  userId: string | null;
+  requestId: string | null;
+  receivedAt: number;
+  updatedAt: number;
+  expiresAt: number | null;
+  resultRobot: { robotId: string; bindingId: string } | null;
+  resultRobotNote: ResultRobotNote | null;
+}
+export interface ClaimedIntake extends IntakeView { text: string }
+export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number }
+
+export interface EnqueueDeliveryInput {
+  intakeId: string;
+  requestId?: string;
+  dedupeKey: string;
+  kind: DeliveryKind;
+  audience: DeliveryAudience;
+  text: string;
+  targetKind?: DeliveryTargetKind;
+  hostAccountId?: string;
+  connectionId?: string;
+  conversationId?: string;
+  conversationKind?: ConversationKind;
+  recipient?: { subjectKind: SubjectKind; subjectId: string };
+  robotId?: string;
+  nextAttemptAt?: number;
+}
+export interface DeliveryView {
+  deliveryId: string;
+  intakeId: string;
+  requestId: string | null;
+  seq: number;
+  dedupeKey: string;
+  kind: DeliveryKind;
+  targetKind: DeliveryTargetKind;
+  hostAccountId: string;
+  connectionId: string;
+  conversationId: string;
+  conversationKind: ConversationKind;
+  recipient: { subjectKind: SubjectKind; subjectId: string } | null;
+  robotId: string | null;
+  audience: DeliveryAudience;
+  bodyDigest: string;
+  state: DeliveryState;
+  claimOwner: string | null;
+  claimedAt: number | null;
+  attempts: number;
+  nextAttemptAt: number;
+  errorCode: string | null;
+  createdAt: number;
+  sentAt: number | null;
+}
+export interface ClaimedDelivery extends DeliveryView { text: string }
+export type DeliveryResult =
+  | { status: "sent" }
+  | { status: "retry"; errorCode: string; nextAttemptAt: number }
+  | { status: "failed"; errorCode: string };
+export interface FindSenderInput {
+  clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string;
+  conversationId: string; agentOwnerId: string; agentId: string;
+}
+export interface SessionScope { userId: string; agentOwnerId: string; agentId: string; connectionScope: string; conversationId: string }
+/** A private durable session. `sessionKey` is the only part that ever leaves the Console process (to the executor). */
+export interface SessionView { scopeKey: string; epoch: number; sessionKey: string; taintedAt: number | null }
+export interface ChannelLedgerOptions { now?: () => number }
+
+// ---- validation helpers ----
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const CODE = /^[a-z][a-z0-9_]{0,63}$/;
+// eslint-disable-next-line no-control-regex
+const CONTROL = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]");
+function obj(value: unknown, allowed: readonly string[]): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) fail("INVALID_INPUT");
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) fail("INVALID_INPUT");
+  return value as Record<string, unknown>;
+}
+function uuid(value: unknown): string { if (typeof value !== "string" || !UUID.test(value)) fail("INVALID_INPUT"); return value; }
+function ident(value: unknown, allowEmpty = false): string {
+  if (typeof value !== "string" || value.length > 512 || CONTROL.test(value) || !value.isWellFormed()) fail("INVALID_INPUT");
+  if (value === "" && !allowEmpty) fail("INVALID_INPUT");
+  return value;
+}
+function oneOf<T extends string>(value: unknown, list: readonly T[]): T {
+  if (typeof value !== "string" || !list.includes(value as T)) fail("INVALID_INPUT");
+  return value as T;
+}
+function code(value: unknown): string { if (typeof value !== "string" || !CODE.test(value)) fail("INVALID_INPUT"); return value; }
+function int(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) fail("INVALID_INPUT");
+  return value;
+}
+function text(value: unknown, maxBytes: number | undefined, maxChars: number | undefined): string {
+  if (typeof value !== "string" || value.trim() === "" || !value.isWellFormed() || value.includes("\u0000")) fail("INVALID_INPUT");
+  if (maxChars !== undefined && value.length > maxChars) fail("INVALID_INPUT");
+  if (maxBytes !== undefined && Buffer.byteLength(value, "utf8") > maxBytes) fail("INVALID_INPUT");
+  return value;
+}
+const digest = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
+function sender(value: unknown): ChannelSender {
+  const s = obj(value, ["clientId", "corpId", "subjectKind", "subjectId", "displayName"]);
+  return {
+    clientId: ident(s.clientId), corpId: ident(s.corpId, true), subjectKind: oneOf(s.subjectKind, ["staff", "open"] as const),
+    subjectId: ident(s.subjectId), displayName: ident(s.displayName, true),
+  };
+}
+const PROVIDERS = ["dingtalk"] as const;
+function connectionScope(provider: ChannelProvider, who: ChannelSender): string {
+  return `${provider}:${who.clientId}:${who.corpId}`;
+}
+
+// ---- schema ----
+const SCHEMA = `
+CREATE TABLE intake (
+  intake_id TEXT PRIMARY KEY NOT NULL,
+  source_key TEXT NOT NULL UNIQUE,
+  provider TEXT NOT NULL CHECK (provider IN ('dingtalk')),
+  connection_scope TEXT NOT NULL,
+  host_account_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
+  message_id TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  corp_id TEXT NOT NULL,
+  subject_kind TEXT NOT NULL CHECK (subject_kind IN ('staff','open')),
+  subject_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  agent_owner_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  agent_revision INTEGER NOT NULL,
+  body TEXT,
+  body_digest TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued','claimed','settled')),
+  claim_owner TEXT,
+  claimed_at INTEGER,
+  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('task','reply','command','rejected','pending_binding')),
+  reason TEXT,
+  user_id TEXT,
+  request_id TEXT,
+  received_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  expires_at INTEGER,
+  result_robot_id TEXT,
+  result_robot_binding_id TEXT,
+  result_robot_note TEXT
+) STRICT;
+CREATE INDEX intake_state_received ON intake(state, received_at);
+CREATE INDEX intake_sender ON intake(client_id, corp_id, subject_kind, subject_id, conversation_id, agent_owner_id, agent_id, updated_at);
+CREATE TABLE outbox (
+  delivery_id TEXT PRIMARY KEY NOT NULL,
+  intake_id TEXT NOT NULL REFERENCES intake(intake_id),
+  request_id TEXT,
+  seq INTEGER NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('ack','status','question','approval_needed','account_needed','result','failure','notice')),
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('conversation','direct','robot')),
+  host_account_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
+  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open')),
+  recipient_subject_id TEXT,
+  robot_id TEXT,
+  audience TEXT NOT NULL CHECK (audience IN ('initiator','conversation','public')),
+  body TEXT,
+  body_digest TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued','sending','sent','failed')),
+  claim_owner TEXT,
+  claimed_at INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  error_code TEXT,
+  created_at INTEGER NOT NULL,
+  sent_at INTEGER,
+  UNIQUE (intake_id, seq),
+  UNIQUE (intake_id, dedupe_key),
+  CHECK (target_kind <> 'direct' OR (recipient_subject_kind IS NOT NULL AND recipient_subject_id IS NOT NULL)),
+  CHECK (target_kind <> 'robot' OR robot_id IS NOT NULL)
+) STRICT;
+CREATE INDEX outbox_ready ON outbox(host_account_id, state, next_attempt_at);
+`;
+/** v2: one row per (user, Agent, connection scope, conversation); `epoch` advances on a reset, `tainted_at` is set once per epoch. */
+const SESSIONS_SCHEMA = `
+CREATE TABLE sessions (
+  scope_key TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL,
+  agent_owner_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  connection_scope TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL DEFAULT 1 CHECK (epoch >= 1),
+  tainted_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+`;
+/** v3: the host-decided robot the final result may also go to (nullable), and a fixed note code for the person. */
+const RESULT_ROBOT_MIGRATION = `
+ALTER TABLE intake ADD COLUMN result_robot_id TEXT;
+ALTER TABLE intake ADD COLUMN result_robot_binding_id TEXT;
+ALTER TABLE intake ADD COLUMN result_robot_note TEXT;
+`;
+interface SessionRow { scope_key: string; epoch: number; tainted_at: number | null }
+const SCOPE_KEY = /^[a-f0-9]{64}$/;
+function sessionView(r: SessionRow): SessionView {
+  return { scopeKey: r.scope_key, epoch: r.epoch, sessionKey: digest(`${r.scope_key}:${r.epoch}`).slice(0, 64), taintedAt: r.tainted_at };
+}
+function scopeKeyOf(value: unknown): string { if (typeof value !== "string" || !SCOPE_KEY.test(value)) fail("INVALID_INPUT"); return value; }
+
+interface IntakeRow {
+  intake_id: string; source_key: string; provider: ChannelProvider; connection_scope: string; host_account_id: string;
+  connection_id: string; installation_id: string; conversation_id: string; conversation_kind: ConversationKind; message_id: string;
+  client_id: string; corp_id: string; subject_kind: SubjectKind; subject_id: string; display_name: string;
+  agent_owner_id: string; agent_id: string; agent_revision: number; body: string | null; body_digest: string;
+  state: IntakeState; claim_owner: string | null; claimed_at: number | null; outcome: IntakeOutcome | null; reason: string | null;
+  user_id: string | null; request_id: string | null; received_at: number; updated_at: number; expires_at: number | null;
+  result_robot_id: string | null; result_robot_binding_id: string | null; result_robot_note: ResultRobotNote | null;
+}
+interface OutboxRow {
+  delivery_id: string; intake_id: string; request_id: string | null; seq: number; dedupe_key: string; kind: DeliveryKind;
+  target_kind: DeliveryTargetKind; host_account_id: string; connection_id: string; conversation_id: string;
+  conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null; recipient_subject_id: string | null;
+  robot_id: string | null; audience: DeliveryAudience; body: string | null; body_digest: string; state: DeliveryState;
+  claim_owner: string | null; claimed_at: number | null; attempts: number; next_attempt_at: number; error_code: string | null;
+  created_at: number; sent_at: number | null;
+}
+function intakeView(r: IntakeRow): IntakeView {
+  return {
+    intakeId: r.intake_id, sourceKey: r.source_key, provider: r.provider, connectionScope: r.connection_scope,
+    hostAccountId: r.host_account_id, connectionId: r.connection_id, installationId: r.installation_id,
+    conversationId: r.conversation_id, conversationKind: r.conversation_kind, messageId: r.message_id,
+    sender: { clientId: r.client_id, corpId: r.corp_id, subjectKind: r.subject_kind, subjectId: r.subject_id, displayName: r.display_name },
+    agentOwnerId: r.agent_owner_id, agentId: r.agent_id, agentRevision: r.agent_revision, bodyDigest: r.body_digest,
+    state: r.state, claimOwner: r.claim_owner, claimedAt: r.claimed_at, outcome: r.outcome, reason: r.reason,
+    userId: r.user_id, requestId: r.request_id, receivedAt: r.received_at, updatedAt: r.updated_at, expiresAt: r.expires_at,
+    resultRobot: r.result_robot_id !== null && r.result_robot_binding_id !== null ? { robotId: r.result_robot_id, bindingId: r.result_robot_binding_id } : null,
+    resultRobotNote: r.result_robot_note,
+  };
+}
+function deliveryView(r: OutboxRow): DeliveryView {
+  return {
+    deliveryId: r.delivery_id, intakeId: r.intake_id, requestId: r.request_id, seq: r.seq, dedupeKey: r.dedupe_key, kind: r.kind,
+    targetKind: r.target_kind, hostAccountId: r.host_account_id, connectionId: r.connection_id, conversationId: r.conversation_id,
+    conversationKind: r.conversation_kind,
+    recipient: r.recipient_subject_kind !== null && r.recipient_subject_id !== null
+      ? { subjectKind: r.recipient_subject_kind, subjectId: r.recipient_subject_id } : null,
+    robotId: r.robot_id, audience: r.audience, bodyDigest: r.body_digest, state: r.state, claimOwner: r.claim_owner,
+    claimedAt: r.claimed_at, attempts: r.attempts, nextAttemptAt: r.next_attempt_at, errorCode: r.error_code,
+    createdAt: r.created_at, sentAt: r.sent_at,
+  };
+}
+// Column lists without `body`, so a view can never leak it.
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note";
+const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at";
+
+function guarded<T>(fn: () => T): T {
+  try { return fn(); } catch (error) {
+    if (error instanceof ChannelLedgerError) throw error;
+    throw new ChannelLedgerError("UNAVAILABLE"); // never surface SQLite/OS text: it can contain paths or values
+  }
+}
+function privateFile(path: string): void {
+  try { chmodSync(path, 0o600); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+}
+function storage(platformRoot: string): { dir: string; path: string } {
+  if (typeof platformRoot !== "string" || platformRoot === "" || platformRoot.includes("\u0000")) fail("INVALID_INPUT");
+  const dir = join(platformRoot, "control");
+  const path = join(dir, "channel-tasks.sqlite");
+  let st = (() => { try { return lstatSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; } })();
+  if (st === undefined) {
+    mkdirSync(platformRoot, { recursive: true });
+    mkdirSync(dir, { mode: 0o700 });
+    st = lstatSync(dir);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) fail("UNSAFE_STORAGE");
+  chmodSync(dir, 0o700);
+  const fileStat = (() => { try { return lstatSync(path); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; } })();
+  if (fileStat !== undefined && (fileStat.isSymbolicLink() || !fileStat.isFile())) fail("UNSAFE_STORAGE");
+  // Create the file 0600 before SQLite does; O_NOFOLLOW refuses a link planted in between.
+  closeSync(openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600));
+  return { dir, path };
+}
+
+export class ChannelTaskLedger {
+  readonly #db: Database;
+  readonly #now: () => number;
+  #closed = false;
+  private constructor(db: Database, now: () => number) { this.#db = db; this.#now = now; }
+
+  static open(platformRoot: string, options: ChannelLedgerOptions = {}): ChannelTaskLedger {
+    return guarded(() => {
+      const opts = obj(options, ["now"]);
+      if (opts.now !== undefined && typeof opts.now !== "function") fail("INVALID_INPUT");
+      const { path } = storage(platformRoot);
+      let db: Database | undefined;
+      try {
+        db = new Database(path);
+        const database = db;
+        database.exec("PRAGMA busy_timeout=5000;");
+        const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
+        if (version !== 0 && version !== 1 && version !== 2 && version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+        database.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
+        database.transaction(() => {
+          const again = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
+          if (again === 0) {
+            if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
+            database.exec(SCHEMA);
+            database.exec(SESSIONS_SCHEMA);
+            database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
+          } else if (again === 1 || again === 2) {
+            if (again === 1) database.exec(SESSIONS_SCHEMA);
+            database.exec(RESULT_ROBOT_MIGRATION);
+            database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
+          } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+        }).immediate();
+        for (const suffix of ["", "-wal", "-shm"]) privateFile(path + suffix);
+        return new ChannelTaskLedger(database, (opts.now as (() => number) | undefined) ?? Date.now);
+      } catch (error) {
+        try { db?.close(); } catch { /* keep cleanup details out of errors */ }
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * For inspectors (CLI, preflight). Null when no ledger exists yet. Creates nothing, migrates nothing and holds a read-only
+   * connection, so every write method fails; only the read-only views are meaningful on it.
+   */
+  static openReadOnly(platformRoot: string): ChannelTaskLedger | null {
+    return guarded(() => {
+      if (typeof platformRoot !== "string" || platformRoot === "" || platformRoot.includes("\u0000")) fail("INVALID_INPUT");
+      const path = join(platformRoot, "control", "channel-tasks.sqlite");
+      let st;
+      try { st = lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+      if (st.isSymbolicLink() || !st.isFile()) fail("UNSAFE_STORAGE");
+      const db = new Database(path, { readonly: true });
+      try {
+        db.exec("PRAGMA busy_timeout=2000;");
+        const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
+        if (version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+        return new ChannelTaskLedger(db, Date.now);
+      } catch (error) { try { db.close(); } catch { /* ignore */ } throw error; }
+    });
+  }
+
+  close(): void { guarded(() => { if (!this.#closed) { this.#closed = true; this.#db.close(); } }); }
+
+  #tx<T>(fn: (now: number) => T): T {
+    return guarded(() => {
+      if (this.#closed) fail("UNAVAILABLE");
+      const now = this.#now();
+      if (!Number.isSafeInteger(now) || now < 0) fail("UNAVAILABLE");
+      return this.#db.transaction(() => fn(now)).immediate();
+    });
+  }
+  #read<T>(fn: () => T): T {
+    return guarded(() => { if (this.#closed) fail("UNAVAILABLE"); return fn(); });
+  }
+
+  // ---- intake ----
+  submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
+    const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
+      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "resultRobot", "resultRobotNote"]);
+    const provider = oneOf(i.provider, PROVIDERS);
+    const who = sender(i.sender);
+    const row = {
+      host: uuid(i.hostAccountId), connection: ident(i.connectionId), installation: ident(i.installationId),
+      conversation: ident(i.conversationId), kind: oneOf(i.conversationKind, ["direct", "group"] as const), message: ident(i.messageId),
+      owner: uuid(i.agentOwnerId), agent: ident(i.agentId), revision: int(i.agentRevision),
+    };
+    const body = text(i.text, CHANNEL_INTAKE_BODY_MAX_BYTES, undefined);
+    const robot = i.resultRobot === undefined || i.resultRobot === null ? null : obj(i.resultRobot, ["robotId", "bindingId"]);
+    const resultRobot = robot === null ? null : { robotId: ident(robot.robotId), bindingId: ident(robot.bindingId) };
+    const robotNote = i.resultRobotNote === undefined || i.resultRobotNote === null ? null : oneOf(i.resultRobotNote, RESULT_ROBOT_NOTES);
+    if (resultRobot !== null && robotNote !== null) fail("INVALID_INPUT");
+    const scope = connectionScope(provider, who);
+    const sourceKey = JSON.stringify([provider, scope, row.conversation, row.message, row.owner, row.agent]);
+    const bodyDigest = digest(body);
+    return this.#tx((now) => {
+      const existing = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE source_key=?`).get(sourceKey);
+      if (existing) {
+        const same = existing.body_digest === bodyDigest && existing.host_account_id === row.host && existing.connection_id === row.connection
+          && existing.installation_id === row.installation && existing.conversation_kind === row.kind
+          && existing.client_id === who.clientId && existing.corp_id === who.corpId && existing.subject_kind === who.subjectKind
+          && existing.subject_id === who.subjectId && existing.agent_revision === row.revision;
+        // The result-robot fields are deliberately NOT part of the identity: bindings may change between redeliveries, so
+        // the first write wins and a differing redelivered value is ignored (the stored row is the original decision).
+        if (!same) fail("CONFLICT");
+        return { intakeId: existing.intake_id, created: false };
+      }
+      const intakeId = randomUUID();
+      this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
+        conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
+        agent_revision,body,body_digest,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)`).run(
+        intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
+        who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
+        body, bodyDigest, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote);
+      return { intakeId, created: true };
+    });
+  }
+
+  claimIntake(owner: string, options: { limit: number; staleAfterMs: number }): ClaimedIntake[] {
+    const who = ident(owner);
+    const o = obj(options, ["limit", "staleAfterMs"]);
+    const limit = int(o.limit, 1, 500);
+    const stale = int(o.staleAfterMs, 0);
+    return this.#tx((now) => {
+      const rows = this.#db.query<IntakeRow, [number, number]>(
+        `SELECT * FROM intake WHERE state='queued' OR (state='claimed' AND claimed_at<=?) ORDER BY received_at, rowid LIMIT ?`,
+      ).all(now - stale, limit);
+      const update = this.#db.query("UPDATE intake SET state='claimed',claim_owner=?,claimed_at=?,updated_at=? WHERE intake_id=?");
+      return rows.map((r) => {
+        update.run(who, now, now, r.intake_id);
+        return { ...intakeView({ ...r, state: "claimed", claim_owner: who, claimed_at: now, updated_at: now }), text: r.body ?? "" };
+      });
+    });
+  }
+
+  settleIntake(owner: string, intakeId: string, result: SettleIntakeInput): void {
+    const who = ident(owner);
+    const id = uuid(intakeId);
+    const r = obj(result, ["outcome", "reason", "userId", "requestId", "expiresAt"]);
+    const v = {
+      outcome: oneOf(r.outcome, ["task", "reply", "command", "rejected", "pending_binding"] as const),
+      reason: r.reason === undefined ? null : code(r.reason),
+      userId: r.userId === undefined ? null : uuid(r.userId),
+      requestId: r.requestId === undefined ? null : uuid(r.requestId),
+      expiresAt: r.expiresAt === undefined ? null : int(r.expiresAt),
+    };
+    this.#tx((now) => {
+      const row = this.#db.query<IntakeRow, [string]>("SELECT * FROM intake WHERE intake_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.claim_owner !== who) fail("CONFLICT");
+      if (row.state === "settled") {
+        if (row.outcome === v.outcome && row.reason === v.reason && row.user_id === v.userId && row.request_id === v.requestId && row.expires_at === v.expiresAt) return;
+        fail("CONFLICT");
+      }
+      if (row.state !== "claimed") fail("CONFLICT");
+      this.#db.query(`UPDATE intake SET state='settled',body=NULL,outcome=?,reason=?,user_id=?,request_id=?,expires_at=?,updated_at=? WHERE intake_id=?`)
+        .run(v.outcome, v.reason, v.userId, v.requestId, v.expiresAt, now, id);
+    });
+  }
+
+  // ---- outbox ----
+  enqueueDelivery(input: EnqueueDeliveryInput): { deliveryId: string; created: boolean } {
+    const i = obj(input, ["intakeId", "requestId", "dedupeKey", "kind", "audience", "text", "targetKind", "hostAccountId", "connectionId",
+      "conversationId", "conversationKind", "recipient", "robotId", "nextAttemptAt"]);
+    const intakeId = uuid(i.intakeId);
+    const requestId = i.requestId === undefined ? null : uuid(i.requestId);
+    const dedupeKey = ident(i.dedupeKey);
+    const kind = oneOf(i.kind, ["ack", "status", "question", "approval_needed", "account_needed", "result", "failure", "notice"] as const);
+    const audience = oneOf(i.audience, ["initiator", "conversation", "public"] as const);
+    const body = text(i.text, undefined, CHANNEL_OUTBOX_BODY_MAX_CHARS);
+    const targetKind = i.targetKind === undefined ? "conversation" : oneOf(i.targetKind, ["conversation", "direct", "robot"] as const);
+    const host = i.hostAccountId === undefined ? undefined : uuid(i.hostAccountId);
+    const connection = i.connectionId === undefined ? undefined : ident(i.connectionId);
+    const conversation = i.conversationId === undefined ? undefined : ident(i.conversationId);
+    const convKind = i.conversationKind === undefined ? undefined : oneOf(i.conversationKind, ["direct", "group"] as const);
+    let recipient: { subjectKind: SubjectKind; subjectId: string } | undefined;
+    if (i.recipient !== undefined) {
+      const r = obj(i.recipient, ["subjectKind", "subjectId"]);
+      recipient = { subjectKind: oneOf(r.subjectKind, ["staff", "open"] as const), subjectId: ident(r.subjectId) };
+    }
+    const robotId = i.robotId === undefined ? undefined : ident(i.robotId);
+    if (targetKind !== "direct" && recipient !== undefined) fail("INVALID_INPUT");
+    if (targetKind === "robot" ? robotId === undefined : robotId !== undefined) fail("INVALID_INPUT");
+    const nextAt = i.nextAttemptAt === undefined ? undefined : int(i.nextAttemptAt);
+    const bodyDigest = digest(body);
+    return this.#tx((now) => {
+      const intake = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE intake_id=?`).get(intakeId);
+      if (!intake) fail("NOT_FOUND");
+      const existing = this.#db.query<OutboxRow, [string, string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE intake_id=? AND dedupe_key=?`).get(intakeId, dedupeKey);
+      if (existing) {
+        if (existing.body_digest !== bodyDigest || existing.kind !== kind) fail("CONFLICT");
+        return { deliveryId: existing.delivery_id, created: false };
+      }
+      const to = targetKind === "direct" ? recipient ?? { subjectKind: intake.subject_kind, subjectId: intake.subject_id } : undefined;
+      const seq = (this.#db.query<{ m: number | null }, [string]>("SELECT MAX(seq) AS m FROM outbox WHERE intake_id=?").get(intakeId)?.m ?? 0) + 1;
+      const deliveryId = randomUUID();
+      this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
+        conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
+        next_attempt_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?)`).run(
+        deliveryId, intakeId, requestId, seq, dedupeKey, kind, targetKind, host ?? intake.host_account_id,
+        connection ?? intake.connection_id, conversation ?? intake.conversation_id, convKind ?? intake.conversation_kind,
+        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now);
+      return { deliveryId, created: true };
+    });
+  }
+
+  claimDeliveries(owner: string, options: { hostAccountId: string; limit: number; now?: number }): ClaimedDelivery[] {
+    const who = ident(owner);
+    const o = obj(options, ["hostAccountId", "limit", "now"]);
+    const host = uuid(o.hostAccountId);
+    const limit = int(o.limit, 1, 500);
+    const at = o.now === undefined ? undefined : int(o.now);
+    return this.#tx((clock) => {
+      const now = at ?? clock;
+      // Order is kept per destination stream: within an intake, a message waits for earlier ones of the same target kind.
+      // A robot push (or a private copy) that is retrying must not hold back what the person is waiting for in the conversation.
+      const rows = this.#db.query<OutboxRow, [string, number, number]>(
+        `SELECT * FROM outbox o WHERE o.host_account_id=? AND o.state='queued' AND o.next_attempt_at<=?
+           AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.intake_id=o.intake_id AND p.target_kind=o.target_kind AND p.seq<o.seq AND p.state IN ('queued','sending'))
+         ORDER BY o.intake_id, o.seq LIMIT ?`,
+      ).all(host, now, limit);
+      const update = this.#db.query("UPDATE outbox SET state='sending',claim_owner=?,claimed_at=?,attempts=attempts+1 WHERE delivery_id=?");
+      return rows.map((r) => {
+        update.run(who, clock, r.delivery_id);
+        return { ...deliveryView({ ...r, state: "sending", claim_owner: who, claimed_at: clock, attempts: r.attempts + 1 }), text: r.body ?? "" };
+      });
+    });
+  }
+
+  settleDelivery(owner: string, deliveryId: string, result: DeliveryResult): void {
+    const who = ident(owner);
+    const id = uuid(deliveryId);
+    const r = obj(result, ["status", "errorCode", "nextAttemptAt"]);
+    const status = oneOf(r.status, ["sent", "retry", "failed"] as const);
+    let errorCode: string | null = null;
+    let nextAt = 0;
+    if (status === "sent") { if (r.errorCode !== undefined || r.nextAttemptAt !== undefined) fail("INVALID_INPUT"); }
+    else if (status === "retry") { errorCode = code(r.errorCode); nextAt = int(r.nextAttemptAt); }
+    else { if (r.nextAttemptAt !== undefined) fail("INVALID_INPUT"); errorCode = code(r.errorCode); }
+    this.#tx((now) => {
+      const row = this.#db.query<OutboxRow, [string]>("SELECT * FROM outbox WHERE delivery_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.claim_owner !== who) fail("CONFLICT");
+      if (row.state === "sent" || row.state === "failed") {
+        if (row.state === status && row.error_code === errorCode) return;
+        fail("CONFLICT");
+      }
+      if (row.state !== "sending") fail("CONFLICT");
+      if (status === "sent") this.#db.query("UPDATE outbox SET state='sent',body=NULL,error_code=NULL,sent_at=? WHERE delivery_id=?").run(now, id);
+      else if (status === "failed") this.#db.query("UPDATE outbox SET state='failed',body=NULL,error_code=? WHERE delivery_id=?").run(errorCode, id);
+      else this.#db.query("UPDATE outbox SET state='queued',error_code=?,next_attempt_at=? WHERE delivery_id=?").run(errorCode, nextAt, id);
+    });
+  }
+
+  /** Returns `sending` deliveries claimed at least `staleAfterMs` ago to `queued` (a crashed sender); returns how many. */
+  releaseStale(owner: string | undefined, options: { staleAfterMs: number }): number {
+    const who = owner === undefined ? undefined : ident(owner);
+    const stale = int(obj(options, ["staleAfterMs"]).staleAfterMs, 0);
+    return this.#tx((now) => {
+      const sql = "UPDATE outbox SET state='queued',claim_owner=NULL,claimed_at=NULL WHERE state='sending' AND claimed_at<=?";
+      return who === undefined
+        ? this.#db.query(sql).run(now - stale).changes
+        : this.#db.query(`${sql} AND claim_owner=?`).run(now - stale, who).changes;
+    });
+  }
+
+  // ---- private sessions ----
+  /** Creates the session at epoch 1 when missing. Deterministic: the same scope always yields the same view until a reset. */
+  openSession(input: SessionScope): SessionView {
+    const i = obj(input, ["userId", "agentOwnerId", "agentId", "connectionScope", "conversationId"]);
+    const v = { user: uuid(i.userId), owner: uuid(i.agentOwnerId), agent: ident(i.agentId), scope: ident(i.connectionScope), conversation: ident(i.conversationId) };
+    const scopeKey = digest(JSON.stringify([v.user, v.owner, v.agent, v.scope, v.conversation]));
+    return this.#tx((now) => {
+      this.#db.query(`INSERT OR IGNORE INTO sessions (scope_key,user_id,agent_owner_id,agent_id,connection_scope,conversation_id,epoch,tainted_at,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,1,NULL,?,?)`).run(scopeKey, v.user, v.owner, v.agent, v.scope, v.conversation, now, now);
+      return sessionView(this.#db.query<SessionRow, [string]>("SELECT scope_key,epoch,tainted_at FROM sessions WHERE scope_key=?").get(scopeKey)!);
+    });
+  }
+
+  /** Sets `tainted_at` once; a stale epoch (the session was reset since) changes nothing. Only `resetSession` ever clears it. */
+  markSessionTainted(scopeKey: string, epoch: number): SessionView {
+    const key = scopeKeyOf(scopeKey);
+    const e = int(epoch, 1);
+    return this.#tx((now) => {
+      this.#db.query("UPDATE sessions SET tainted_at=?,updated_at=? WHERE scope_key=? AND epoch=? AND tainted_at IS NULL").run(now, now, key, e);
+      const row = this.#db.query<SessionRow, [string]>("SELECT scope_key,epoch,tainted_at FROM sessions WHERE scope_key=?").get(key);
+      if (!row) fail("NOT_FOUND");
+      return sessionView(row);
+    });
+  }
+
+  /** A new epoch: a new executor session key and a clean taint state. */
+  resetSession(scopeKey: string): SessionView {
+    const key = scopeKeyOf(scopeKey);
+    return this.#tx((now) => {
+      const changed = this.#db.query("UPDATE sessions SET epoch=epoch+1,tainted_at=NULL,updated_at=? WHERE scope_key=?").run(now, key).changes;
+      if (changed === 0) fail("NOT_FOUND");
+      return sessionView(this.#db.query<SessionRow, [string]>("SELECT scope_key,epoch,tainted_at FROM sessions WHERE scope_key=?").get(key)!);
+    });
+  }
+
+  getSession(scopeKey: string): SessionView | null {
+    const key = scopeKeyOf(scopeKey);
+    return this.#read(() => {
+      const row = this.#db.query<SessionRow, [string]>("SELECT scope_key,epoch,tainted_at FROM sessions WHERE scope_key=?").get(key);
+      return row ? sessionView(row) : null;
+    });
+  }
+
+  // ---- read-only views (never include a body) ----
+  getIntake(intakeId: string): IntakeView | null {
+    const id = uuid(intakeId);
+    return this.#read(() => {
+      const row = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE intake_id=?`).get(id);
+      return row ? intakeView(row) : null;
+    });
+  }
+  listIntake(options: { limit: number; state?: IntakeState }): IntakeView[] {
+    const o = obj(options, ["limit", "state"]);
+    const limit = int(o.limit, 1, 1000);
+    const state = o.state === undefined ? undefined : oneOf(o.state, ["queued", "claimed", "settled"] as const);
+    return this.#read(() => {
+      const rows = state === undefined
+        ? this.#db.query<IntakeRow, [number]>(`SELECT ${INTAKE_COLS} FROM intake ORDER BY received_at DESC, rowid DESC LIMIT ?`).all(limit)
+        : this.#db.query<IntakeRow, [string, number]>(`SELECT ${INTAKE_COLS} FROM intake WHERE state=? ORDER BY received_at DESC, rowid DESC LIMIT ?`).all(state, limit);
+      return rows.map(intakeView);
+    });
+  }
+  listDeliveries(options: { intakeId: string }): DeliveryView[] {
+    const id = uuid(obj(options, ["intakeId"]).intakeId);
+    return this.#read(() => this.#db.query<OutboxRow, [string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE intake_id=? ORDER BY seq`).all(id).map(deliveryView));
+  }
+  /** The most recent settled intake rows (up to 20, newest first) for exactly this sender, conversation and Agent. */
+  findOpenIntakeBySender(input: FindSenderInput): IntakeView[] {
+    const f = obj(input, ["clientId", "corpId", "subjectKind", "subjectId", "conversationId", "agentOwnerId", "agentId"]);
+    const args = [ident(f.clientId), ident(f.corpId, true), oneOf(f.subjectKind, ["staff", "open"] as const), ident(f.subjectId),
+      ident(f.conversationId), uuid(f.agentOwnerId), ident(f.agentId)];
+    return this.#read(() => this.#db.query<IntakeRow, string[]>(
+      `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
+         AND conversation_id=? AND agent_owner_id=? AND agent_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 20`,
+    ).all(...args).map(intakeView));
+  }
+
+  /** Deletes settled intake rows last updated more than `olderThanMs` ago, with their (all terminal) deliveries. */
+  prune(options: { olderThanMs: number }): { intake: number; deliveries: number } {
+    const older = int(obj(options, ["olderThanMs"]).olderThanMs, 0);
+    return this.#tx((now) => {
+      const eligible = `SELECT i.intake_id FROM intake i WHERE i.state='settled' AND i.updated_at<=?
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.state IN ('queued','sending'))`;
+      const cutoff = now - older;
+      const deliveries = this.#db.query(`DELETE FROM outbox WHERE intake_id IN (${eligible})`).run(cutoff).changes;
+      const intake = this.#db.query(`DELETE FROM intake WHERE intake_id IN (${eligible})`).run(cutoff).changes;
+      return { intake, deliveries };
+    });
+  }
+}

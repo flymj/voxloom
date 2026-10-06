@@ -155,6 +155,7 @@ test("guessed chat IDs cannot expose content or mutate installations or system c
     () => admin.taskDetail("visitor-task"),
     () => admin.setInstallationState(id, "pause", installation.revision),
     () => admin.setInstallationReplyMode(id, "adaptive", installation.revision),
+    () => admin.setInstallationTaskMode(id, "private_task", installation.revision),
     () => admin.setInstallationWebAccess(id, true, installation.revision),
     () => admin.rebindInstallation({ installationId: id, agentId: agent.agentId, expectedRevision: installation.revision }),
     () => admin.bindInstallation({ connectionId: channel.connectionId, conversationId: installation.conversationId, agentId: agent.agentId, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, codingWorkspaceId: null, expectedRevision: installation.revision }),

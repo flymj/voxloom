@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { featureHarness, flush, deferred, TestNode } from "./support/feature-harness.ts";
 const modulePath = "./features/installations/index.ts";
-const installation = { installationId: "i1", workspaceId: "workspace-i1", knowloomKb: null, provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [{ bindingId: "repo-binding", ordinal: 0, revision: 1, codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], codingWorkspaceId: "w1", dreamTimeOverride: null, replyMode: "mention_only", webAccessEnabled: false };
+const installation = { installationId: "i1", workspaceId: "workspace-i1", knowloomKb: null, provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [{ bindingId: "repo-binding", ordinal: 0, revision: 1, codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], codingWorkspaceId: "w1", dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccessEnabled: false };
 function installationResponse(path: string, options: any, current: any = installation) {
   const { expectedRevision, enabled: _enabled, ...patch } = options.body;
   const repositories = (patch.repositoryBindings ?? current.repositoryBindings ?? []).map((binding: any, ordinal: number) => ({ bindingId: "repo-" + ordinal, ordinal, revision: 1, ...binding }));
@@ -317,4 +317,19 @@ test("binding editor uses the visible-KB picker and keeps the Agent PATCH payloa
     expect(writes(h)[0]).toEqual({ path: "/agents/a1", options: { method: "PATCH", body: { expectedRevision: 9, knowloomKbs: ["kb1", "p:k/kb9"] } } });
     expect(writes(h)[1]?.path).toBe("/installations/bind");
   } finally { h.dispose(); }
+});
+test("task mode select shows the current value and sends only the changed value to the dedicated route", async () => {
+  const h = await setup(); await h.page.refresh(); h.button("更换绑定").click(); await flush();
+  const select = h.byId("installation-taskMode");
+  expect(select.value).toBe("conversation"); expect(select.options.map(option => option.textContent)).toEqual(["普通对话", "私有任务（发起人身份）"]);
+  expect(h.page.node.textContent).toContain("私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
+  h.button("保存任务模式").click(); await flush(); expect(writes(h)).toHaveLength(0);
+  h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();
+  expect(writes(h)).toHaveLength(1); expect(writes(h)[0]?.path).toBe("/installations/i1/task-mode");
+  expect(writes(h)[0]?.options.body).toEqual({ expectedRevision: 7, taskMode: "private_task" }); h.dispose();
+});
+test("task mode receipt must echo the requested mode", async () => {
+  const h = await setup(async (path, options) => ({ ...installationResponse(path, options), taskMode: "conversation" }));
+  await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();
+  expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(true); h.dispose();
 });

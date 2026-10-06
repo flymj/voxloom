@@ -1,0 +1,554 @@
+// C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { llmGateway } from "@aerie/agent-core";
+import { ChannelTaskCoordinator, deliveryPlan, type ChannelTaskCoordinatorPorts } from "../src/accounts/personal-tools/channel-coordinator.ts";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ChannelSender, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222-222222222222";
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+type Step = "ask" | "ask2" | "fail" | "hold";
+const stop = (delta: string): llmGateway.ModelStreamEvent[] => [{ kind: "model.content.delta", payload: { delta } }, { kind: "model.stop", payload: { reason: "stop" } }];
+
+async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "channel-coordinator-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief." });
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  cleanups.push(() => release());
+  const gateway: llmGateway.ModelGateway = {
+    async *astream(request) {
+      const base = join(paths.resourceWorkspacesDir, "personal");
+      try { for (const dir of readdirSync(base)) mkdirSync(join(base, dir, "runtime-root"), { recursive: true }); } catch { /* none yet */ }
+      const text = JSON.stringify(request.messages);
+      const marker = Object.keys({ ...scripts, ...finals }).find((m) => text.includes(m));
+      const step = marker === undefined ? undefined : scripts[marker];
+      const index = request.messages.filter((m) => m.role === "tool").length;
+      if (step === "fail") throw new Error("upstream broke");
+      if (step === "hold") await gate;
+      if ((step === "ask" && index === 0) || (step === "ask2" && index < 2)) {
+        const name = request.tool_schemas.map((s) => { const x = s as { function?: { name?: string }; name?: string }; return String(x.function?.name ?? x.name ?? ""); }).find((n) => n === "ask_user_question")!;
+        const json = JSON.stringify({ prompt: index === 0 ? "Which project?" : "Which branch?" });
+        yield { kind: "model.request.started", payload: { request_id: "q" } };
+        yield { kind: "model.tool.request.started", payload: { index: 0, call_id: "q", name } };
+        yield { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: "q", delta: json } };
+        yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: "q", name, arguments: json } };
+        yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+        return;
+      }
+      yield* stop(marker === undefined ? "Done." : finals[marker] ?? "Done.");
+    },
+  };
+  let host: RuntimeHost | null = null;
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+    execution: { paths, inProcessForTests: { runtime: async () => ({
+      run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a),
+      runStatus: (id: string) => host!.runStatus(id),
+      cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
+    }) as never }, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
+  });
+  cleanups.push(() => service.close());
+  const inner = service.hostOptions()!;
+  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools });
+  cleanups.push(() => host!.close());
+  const ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
+
+  // The identity table: exact (client, corp, kind, id) tuples only.
+  const known = new Map<string, string>([[["app", "corpA", "staff", "id1"].join("|"), U1], [["app", "corpA", "staff", "id2"].join("|"), U2]]);
+  const allowed = new Set([U1, U2]);
+  const ports = (over: Partial<ChannelTaskCoordinatorPorts> = {}): ChannelTaskCoordinatorPorts => ({
+    ledger, tasks: service,
+    resolveSender: (s: ChannelSender) => { const u = known.get([s.clientId, s.corpId, s.subjectKind, s.subjectId].join("|")); return u === undefined ? null : { userId: u }; },
+    admission: ({ userId }) => allowed.has(userId) ? { allowed: true } : { allowed: false, reason: "sender_not_allowed" },
+    loadAgent: (ref) => registry.getAgent(ref.agentId),
+    policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+    ...over,
+  });
+  let n = 0;
+  const submit = (text: string, over: Partial<SubmitIntakeInput> = {}) => ledger.submitIntake({
+    provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst",
+    conversationId: "cid", conversationKind: "direct", messageId: `m-${++n}`,
+    sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id1", displayName: "Ada" },
+    agentOwnerId: U1, agentId: agent.agentId, agentRevision: agent.revision, text, ...over,
+  }).intakeId;
+  const pump = async (coordinator: ChannelTaskCoordinator, done: () => boolean) => {
+    for (let i = 0; i < 300; i += 1) { await coordinator.tick(); if (done()) return; await Bun.sleep(25); }
+    throw new Error("timeout");
+  };
+  const deliveries = (intakeId: string) => ledger.listDeliveries({ intakeId });
+  const seen = new Map<string, string>();
+  const bodyOf = (intakeId: string, dedupe: string): string => {
+    // Only the lowest outstanding delivery of an intake is handed out, so settle each one and claim again.
+    for (let more = true; more;) {
+      const batch = ledger.claimDeliveries("test", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 100 });
+      more = batch.length > 0;
+      for (const d of batch) { seen.set(`${d.intakeId}|${d.dedupeKey}`, d.text); ledger.settleDelivery("test", d.deliveryId, { status: "sent" }); }
+    }
+    const hit = seen.get(`${intakeId}|${dedupe}`);
+    if (hit === undefined) throw new Error("no delivery " + dedupe);
+    return hit;
+  };
+  return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release };
+}
+const fresh = (p: ChannelTaskCoordinatorPorts) => new ChannelTaskCoordinator({ ...p, owner: "t" });
+
+test("direct: bound and allowed sender gets a task, a result delivery, a cleared body and trace steps", async () => {
+  const f = await fixture({}, { "MARK-1": "RESULT-ONE" });
+  const id = f.submit("please MARK-1");
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+  const view = f.ledger.getIntake(id)!;
+  expect(view).toMatchObject({ state: "settled", outcome: "task", userId: U1 });
+  const task = await f.service.task(U1, view.requestId!);
+  expect(task.request.source).toMatchObject({ provider: "dingtalk", conversationId: "cid" });
+  expect(task.status).toBe("completed");
+  const out = f.deliveries(id);
+  expect(out).toHaveLength(1);
+  expect(out[0]).toMatchObject({ kind: "result", targetKind: "direct", audience: "initiator", dedupeKey: "result" });
+  expect(out[0]!.recipient).toMatchObject({ subjectId: "id1" });
+  expect(f.bodyOf(id, "result")).toBe("RESULT-ONE");
+  const raw = new (await import("bun:sqlite")).Database(join(f.root, "control", "channel-tasks.sqlite"), { readonly: true });
+  expect((raw.query("SELECT body FROM intake WHERE intake_id=?").get(id) as { body: string | null }).body).toBeNull();
+  raw.close();
+  const steps = (await f.service.trace(U1, view.requestId!, { after: 0, limit: 500 })).steps.map((s) => s.kind);
+  expect(steps).toContain("channel.ingress");
+  expect(steps).toContain("channel.delivery_queued");
+  const ingress = (await f.service.trace(U1, view.requestId!, { after: 0, limit: 500 })).steps.find((s) => s.kind === "channel.ingress")!;
+  expect(JSON.stringify(ingress)).not.toMatch(/id1|corpA|"app"/);
+}, 60_000);
+
+test("a duplicate intake for the same message and a reprocessed intake yield one task", async () => {
+  const f = await fixture();
+  const id = f.submit("hello", { messageId: "same" });
+  expect(f.submit("hello", { messageId: "same" })).toBe(id);
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).length === 1);
+  await c.tick(); await c.tick();
+  expect((await f.service.tasks(U1, 50)).length).toBe(1);
+  expect(f.deliveries(id)).toHaveLength(1);
+}, 60_000);
+
+test("rejections: unbound, not allowed, Agent disabled, Agent revision changed", async () => {
+  const f = await fixture();
+  const unbound = f.submit("a", { sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "nobody", displayName: "X" } });
+  f.allowed.delete(U2);
+  const denied = f.submit("b", { sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id2", displayName: "Y" } });
+  const stale = f.submit("c", { agentRevision: f.agent.revision + 7 });
+  const c = fresh(f.ports());
+  await c.tick();
+  const expectRejected = (id: string, reason: string, text: RegExp) => {
+    expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason });
+    const out = f.deliveries(id);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "rejected", targetKind: "conversation", audience: "conversation" });
+    expect(f.bodyOf(id, "rejected")).toMatch(text);
+  };
+  expectRejected(unbound, "sender_unbound", /钉钉绑定.*绑定 vlb_/);
+  expectRejected(denied, "sender_not_allowed", /多人使用尚未开放/);
+  expectRejected(stale, "agent_changed", /请重发/);
+  const disabled = f.registry.setAgentEnabled(f.agent.agentId, false, f.agent.revision);
+  const gone = f.submit("d", { agentRevision: disabled.revision });
+  await c.tick();
+  expectRejected(gone, "agent_unavailable", /不可用/);
+  expect((await f.service.tasks(U1, 50)).length).toBe(0);
+}, 60_000);
+
+test("identity is exact: another corp or another subject kind with the same id is not admitted", async () => {
+  const f = await fixture();
+  const otherCorp = f.submit("a", { sender: { clientId: "app", corpId: "corpB", subjectKind: "staff", subjectId: "id1", displayName: "A" } });
+  const otherKind = f.submit("b", { sender: { clientId: "app", corpId: "corpA", subjectKind: "open", subjectId: "id1", displayName: "A" } });
+  await fresh(f.ports()).tick();
+  for (const id of [otherCorp, otherKind]) expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "sender_unbound" });
+  expect((await f.service.tasks(U1, 50)).length).toBe(0);
+});
+
+test("a failing run queues one failure delivery with the reason code and the resume hint", async () => {
+  const f = await fixture({ "MARK-F": "fail" });
+  const id = f.submit("MARK-F");
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "failure"));
+  await c.tick();
+  const out = f.deliveries(id).filter((d) => d.kind === "failure");
+  expect(out).toHaveLength(1);
+  const text = f.bodyOf(id, "failure");
+  expect(text).toContain("runtime_failed");
+  expect(text).toContain("继续");
+  expect(text).not.toContain("upstream broke");
+}, 60_000);
+
+test("a question: direct and an untainted group get the question text", async () => {
+  const f = await fixture({ "MARK-Q": "ask" });
+  const direct = f.submit("MARK-Q", { conversationId: "dm" });
+  const group = f.submit("MARK-Q", { conversationId: "grp", conversationKind: "group", sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id2", displayName: "B" } });
+  const c = fresh(f.ports());
+  await f.pump(c, () => [direct, group].every((id) => f.deliveries(id).some((d) => d.kind === "question")));
+  await c.tick();
+  expect(f.deliveries(direct).filter((d) => d.kind === "question")).toHaveLength(1);
+  expect(f.deliveries(direct)[0]).toMatchObject({ targetKind: "direct", audience: "initiator", dedupeKey: "question:1" });
+  expect(f.deliveries(group)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation", dedupeKey: "question:1" });
+  expect(f.bodyOf(direct, "question:1")).toContain("Which project?");
+  expect(f.bodyOf(group, "question:1")).toContain("Which project?");
+}, 60_000);
+
+test("an untainted group result is the full text; two users in one group get their own tasks and deliveries", async () => {
+  const f = await fixture({}, { "MARK-G": "SECRET-RESULT" });
+  const base = { conversationId: "grp", conversationKind: "group" as const };
+  const one = f.submit("MARK-G", { ...base });
+  const two = f.submit("MARK-G", { ...base, sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id2", displayName: "B" } });
+  const c = fresh(f.ports());
+  await f.pump(c, () => [one, two].every((id) => f.deliveries(id).some((d) => d.kind === "result")));
+  expect(f.ledger.getIntake(one)!.userId).toBe(U1);
+  expect(f.ledger.getIntake(two)!.userId).toBe(U2);
+  expect(f.ledger.getIntake(one)!.requestId).not.toBe(f.ledger.getIntake(two)!.requestId);
+  expect((await f.service.tasks(U1, 50)).length).toBe(1);
+  expect((await f.service.tasks(U2, 50)).length).toBe(1);
+  for (const id of [one, two]) {
+    expect(f.deliveries(id)).toHaveLength(1);
+    expect(f.deliveries(id)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation" });
+    expect(f.bodyOf(id, "result")).toBe("SECRET-RESULT");
+  }
+}, 60_000);
+
+test("restart: a new coordinator resumes watching and delivers the terminal message exactly once", async () => {
+  const f = await fixture({ "MARK-R": "ask" }, { "MARK-R": "AFTER-RESTART" });
+  const id = f.submit("MARK-R");
+  const first = fresh(f.ports());
+  await f.pump(first, () => f.deliveries(id).some((d) => d.kind === "question"));
+  first.stop();
+  const requestId = f.ledger.getIntake(id)!.requestId!;
+  const view = await f.service.task(U1, requestId);
+  await f.service.replyTask(U1, requestId, view.request.revision, "Orion");
+  const second = fresh(f.ports());
+  await f.pump(second, () => f.deliveries(id).some((d) => d.kind === "result"));
+  await second.tick(); await fresh(f.ports()).tick();
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["question:1", "result"]);
+}, 60_000);
+
+test("deliveryPlan: every cell of the audience policy", () => {
+  const content = { text: "FULL", safeText: "SAFE" };
+  const plan = (conversationKind: "direct" | "group", kind: Parameters<typeof deliveryPlan>[0]["kind"], tainted: boolean, recipientAddressable = true) =>
+    deliveryPlan({ conversationKind, kind, tainted, recipientAddressable, content });
+  const direct = { targetKind: "direct", audience: "initiator", text: "FULL", dedupeSuffix: "" } as const;
+  for (const kind of ["question", "result", "failure", "approval_needed", "account_needed"] as const) {
+    for (const tainted of [false, true]) expect(plan("direct", kind, tainted)).toEqual([direct]);
+  }
+  for (const kind of ["failure", "approval_needed", "account_needed"] as const) {
+    for (const tainted of [false, true]) expect(plan("group", kind, tainted)).toEqual([{ targetKind: "conversation", audience: "conversation", text: "FULL", dedupeSuffix: "" }]);
+  }
+  for (const kind of ["question", "result"] as const) {
+    expect(plan("group", kind, false)).toEqual([{ targetKind: "conversation", audience: "conversation", text: "FULL", dedupeSuffix: "" }]);
+    expect(plan("group", kind, true)).toEqual([
+      { targetKind: "conversation", audience: "conversation", text: "SAFE", dedupeSuffix: "" },
+      { targetKind: "direct", audience: "initiator", text: "FULL", dedupeSuffix: ":private" },
+    ]);
+    expect(plan("group", kind, true, false)).toEqual([{ targetKind: "conversation", audience: "conversation", text: "SAFE", dedupeSuffix: "" }]);
+  }
+});
+
+/** Wraps the real service: records admissions and lets a test decide which tasks "touched personal data" (by a marker in the input). */
+function watched(f: Awaited<ReturnType<typeof fixture>>, marker = "TAINT") {
+  const admitted: Array<{ userId: string; key: string | undefined; conversationId: string }> = [];
+  const inputs = new Map<string, string>();
+  const tasks = {
+    admitChannelTask: async (userId: string, input: Parameters<typeof f.service.admitChannelTask>[1]) => {
+      const view = await f.service.admitChannelTask(userId, input);
+      admitted.push({ userId, key: input.session?.key, conversationId: input.source.conversationId });
+      inputs.set(view.request.requestId, input.input);
+      return view;
+    },
+    channelTaskOutcome: async (userId: string, id: string) => ({ ...(await f.service.channelTaskOutcome(userId, id)), usedPersonalData: (inputs.get(id) ?? "").includes(marker) }),
+    recordChannelStep: (...a: Parameters<typeof f.service.recordChannelStep>) => f.service.recordChannelStep(...a),
+    replyChannelTask: (...a: Parameters<typeof f.service.replyChannelTask>) => f.service.replyChannelTask(...a),
+    cancelTask: (...a: Parameters<typeof f.service.cancelTask>) => f.service.cancelTask(...a),
+  };
+  return { tasks, admitted };
+}
+const ID2 = { clientId: "app", corpId: "corpA", subjectKind: "staff" as const, subjectId: "id2", displayName: "B" };
+const GROUP = { conversationId: "grp", conversationKind: "group" as const };
+const results = (f: Awaited<ReturnType<typeof fixture>>, ...ids: string[]) => () => ids.every((id) => f.deliveries(id).some((d) => d.dedupeKey.startsWith("result")));
+
+test("consecutive tasks of one sender, conversation and Agent share a session key; others never do", async () => {
+  const f = await fixture();
+  const w = watched(f);
+  const first = f.submit("one", { ...GROUP });
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(c, results(f, first));
+  const second = f.submit("two", { ...GROUP });
+  const other = f.submit("three", { ...GROUP, sender: ID2 });
+  const elsewhere = f.submit("four", { conversationId: "grp2", conversationKind: "group" });
+  await f.pump(c, results(f, second, other, elsewhere));
+  const [a, b, o, e] = w.admitted;
+  expect(a!.key).toMatch(/^[a-f0-9]{64}$/);
+  expect(b!.key).toBe(a!.key);
+  expect(new Set([a!.key, o!.key, e!.key]).size).toBe(3);
+}, 60_000);
+
+test("group: untainted result is the full text; a tainted session answers with a safe status plus a direct copy, also for a later untouched task", async () => {
+  const f = await fixture({}, { "TAINT-1": "SECRET-ONE", "PLAIN": "SECRET-TWO", "OTHER": "OPEN-RESULT" });
+  const w = watched(f);
+  const clean = f.submit("OTHER", { ...GROUP, sender: ID2 });
+  const touched = f.submit("TAINT-1", { ...GROUP });
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(c, results(f, clean, touched));
+  expect(f.deliveries(clean)).toHaveLength(1);
+  expect(f.deliveries(clean)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation" });
+  expect(f.bodyOf(clean, "result")).toBe("OPEN-RESULT");
+  const scope = f.ledger.getIntake(touched)!;
+  const sessionOf = () => f.ledger.openSession({ userId: U1, agentOwnerId: scope.agentOwnerId, agentId: scope.agentId, connectionScope: scope.connectionScope, conversationId: "grp" });
+  expect(sessionOf().taintedAt).not.toBeNull();
+  const later = f.submit("PLAIN", { ...GROUP });
+  await f.pump(c, results(f, later));
+  for (const id of [touched, later]) {
+    const out = f.deliveries(id);
+    expect(out.map((d) => [d.dedupeKey, d.targetKind, d.audience])).toEqual([["result:private", "direct", "initiator"], ["result", "conversation", "conversation"]]);
+    expect(out[0]!.recipient).toMatchObject({ subjectId: "id1" });
+    expect(f.bodyOf(id, "result")).not.toMatch(/SECRET/);
+    expect(f.bodyOf(id, "result:private")).toMatch(/SECRET-(ONE|TWO)/);
+  }
+  const steps = (await f.service.trace(U1, f.ledger.getIntake(later)!.requestId!, { after: 0, limit: 500 })).steps;
+  expect(steps.filter((s) => s.kind === "channel.delivery_queued").map((s) => (s.detail as { tainted: boolean }).tainted)).toEqual([true, true]);
+  const first = (await f.service.trace(U1, f.ledger.getIntake(touched)!.requestId!, { after: 0, limit: 500 })).steps;
+  expect(first.filter((s) => s.kind === "channel.session_tainted")).toHaveLength(1);
+}, 60_000);
+
+test("group: an open-id sender of a tainted session gets only the safe status, pointing to the Console", async () => {
+  const f = await fixture({}, { "TAINT-O": "SECRET-OPEN" });
+  const w = watched(f);
+  f.known.set(["app", "corpA", "open", "oid"].join("|"), U2);
+  const id = f.submit("TAINT-O", { ...GROUP, sender: { clientId: "app", corpId: "corpA", subjectKind: "open", subjectId: "oid", displayName: "O" } });
+  await f.pump(fresh(f.ports({ tasks: w.tasks })), results(f, id));
+  expect(f.deliveries(id)).toHaveLength(1);
+  expect(f.deliveries(id)[0]).toMatchObject({ targetKind: "conversation", audience: "conversation" });
+  expect(f.bodyOf(id, "result")).toContain("Console");
+  expect(f.bodyOf(id, "result")).not.toContain("SECRET-OPEN");
+}, 60_000);
+
+test("direct: a tainted session still gets exactly one full delivery", async () => {
+  const f = await fixture({}, { "TAINT-D": "FULL-D" });
+  const w = watched(f);
+  const id = f.submit("TAINT-D");
+  await f.pump(fresh(f.ports({ tasks: w.tasks })), results(f, id));
+  expect(f.deliveries(id).map((d) => [d.dedupeKey, d.targetKind])).toEqual([["result", "direct"]]);
+  expect(f.bodyOf(id, "result")).toBe("FULL-D");
+}, 60_000);
+
+test("restart on a tainted group task: no delivery is queued twice and the task still finishes", async () => {
+  const f = await fixture({ "TAINT-R": "ask" }, { "TAINT-R": "AFTER" });
+  const w = watched(f);
+  const id = f.submit("TAINT-R", { ...GROUP });
+  const first = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(first, () => f.deliveries(id).some((d) => d.dedupeKey === "question:1"));
+  first.stop();
+  const requestId = f.ledger.getIntake(id)!.requestId!;
+  const view = await f.service.task(U1, requestId);
+  await f.service.replyTask(U1, requestId, view.request.revision, "Orion");
+  w.tasks.channelTaskOutcome = (async (userId: string, rid: string) => ({ ...(await f.service.channelTaskOutcome(userId, rid)), usedPersonalData: true })) as never;
+  const second = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(second, results(f, id));
+  await second.tick(); await fresh(f.ports({ tasks: w.tasks })).tick();
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["question:1", "question:1:private", "result", "result:private"]);
+}, 60_000);
+
+test("delivery receipts: sent records one channel.delivered, failed one channel.delivery_failed, never twice", async () => {
+  const f = await fixture({ "BOOM": "fail" }, { "MARK-R": "RESULT-R" });
+  const ok = f.submit("please MARK-R");
+  const bad = f.submit("please BOOM", { conversationId: "cid-bad" });
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(ok).length > 0 && f.deliveries(bad).length > 0);
+  const stepsOf = async (intakeId: string) => (await f.service.trace(U1, f.ledger.getIntake(intakeId)!.requestId!, { after: 0, limit: 500 })).steps;
+  await c.tick();
+  expect((await stepsOf(ok)).filter((s) => s.kind.startsWith("channel.deliver") && s.kind !== "channel.delivery_queued")).toHaveLength(0);
+  for (const d of f.ledger.claimDeliveries("serve", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 10 })) {
+    if (d.intakeId === ok) f.ledger.settleDelivery("serve", d.deliveryId, { status: "sent" });
+    else f.ledger.settleDelivery("serve", d.deliveryId, { status: "failed", errorCode: "send_rejected" });
+  }
+  // The tasks are terminal and no longer watched: receipts still arrive.
+  await c.tick(); await c.tick(); await c.tick();
+  const okSteps = (await stepsOf(ok)).filter((s) => s.kind === "channel.delivered" || s.kind === "channel.delivery_failed");
+  expect(okSteps.map((s) => s.kind)).toEqual(["channel.delivered"]);
+  expect(JSON.stringify(okSteps[0])).toContain('"attempts":1');
+  const badSteps = (await stepsOf(bad)).filter((s) => s.kind === "channel.delivered" || s.kind === "channel.delivery_failed");
+  expect(badSteps.map((s) => s.kind)).toEqual(["channel.delivery_failed"]);
+  expect(JSON.stringify(badSteps[0])).toContain("send_rejected");
+  expect(badSteps[0]!.level).toBe("error");
+}, 60_000);
+
+// ---- C7: what a follow-up message means ----
+const settled = (f: Awaited<ReturnType<typeof fixture>>, ...ids: string[]) => () => ids.every((id) => f.ledger.getIntake(id)?.state === "settled");
+const statusOf = async (f: Awaited<ReturnType<typeof fixture>>, userId: string, intakeId: string) => (await f.service.task(userId, f.ledger.getIntake(intakeId)!.requestId!)).status;
+const waitStatus = async (f: Awaited<ReturnType<typeof fixture>>, c: ChannelTaskCoordinator, userId: string, intakeId: string, status: string) => {
+  await f.pump(c, () => f.ledger.getIntake(intakeId)?.requestId != null);
+  for (let i = 0; i < 300; i += 1) { await c.tick(); if ((await statusOf(f, userId, intakeId)) === status) return; await Bun.sleep(25); }
+  throw new Error("timeout waiting for " + status);
+};
+
+test("a question: the sender's next message answers the SAME task; a second question is question:2", async () => {
+  const f = await fixture({ "MARK-A": "ask2" }, { "MARK-A": "FINAL-A" });
+  const w = watched(f);
+  const first = f.submit("MARK-A");
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(c, () => f.deliveries(first).some((d) => d.dedupeKey === "question:1"));
+  const second = f.submit("Orion");
+  await f.pump(c, () => f.deliveries(first).some((d) => d.dedupeKey === "question:2"));
+  expect(f.ledger.getIntake(second)).toMatchObject({ state: "settled", outcome: "reply", userId: U1, requestId: f.ledger.getIntake(first)!.requestId });
+  const third = f.submit("main");
+  await f.pump(c, results(f, first));
+  expect(f.ledger.getIntake(third)).toMatchObject({ outcome: "reply", requestId: f.ledger.getIntake(first)!.requestId });
+  expect(w.admitted).toHaveLength(1);
+  expect((await f.service.tasks(U1, 50)).length).toBe(1);
+  expect(f.bodyOf(first, "question:2")).toContain("Which branch?");
+  expect(f.bodyOf(first, "result")).toBe("FINAL-A");
+  expect(f.deliveries(second)).toHaveLength(0);
+  const steps = (await f.service.trace(U1, f.ledger.getIntake(first)!.requestId!, { after: 0, limit: 500 })).steps.filter((s) => s.kind === "channel.reply");
+  expect(steps).toHaveLength(2);
+  expect(JSON.stringify(steps[0])).not.toContain("Orion");
+}, 60_000);
+
+test("a running task rejects a normal message; 取消 cancels it and the failure is delivered; then a new task shares the session", async () => {
+  const f = await fixture({ "MARK-H": "hold" });
+  const w = watched(f);
+  const first = f.submit("MARK-H");
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(c, settled(f, first));
+  const busy = f.submit("something else");
+  await f.pump(c, settled(f, busy));
+  expect(f.ledger.getIntake(busy)).toMatchObject({ outcome: "rejected", reason: "task_in_progress" });
+  expect(f.bodyOf(busy, "rejected")).toBe("上一个任务还在进行。发送“取消”可以终止它。");
+  const cancel = f.submit("取消");
+  await f.pump(c, settled(f, cancel));
+  expect(f.ledger.getIntake(cancel)).toMatchObject({ outcome: "command", reason: "cancelled", userId: U1, requestId: f.ledger.getIntake(first)!.requestId });
+  expect(f.deliveries(cancel)).toHaveLength(0);
+  await f.pump(c, () => f.deliveries(first).some((d) => d.kind === "failure"));
+  expect(f.bodyOf(first, "failure")).toContain("owner_cancelled");
+  f.release();
+  const again = f.submit("fresh start");
+  await f.pump(c, results(f, again));
+  expect(f.ledger.getIntake(again)).toMatchObject({ outcome: "task" });
+  expect(w.admitted).toHaveLength(2);
+  expect(w.admitted[1]!.key).toBe(w.admitted[0]!.key);
+}, 60_000);
+
+test("新会话: without a live task the next task gets a new session key; with a live task it is rejected", async () => {
+  const f = await fixture({ "MARK-H": "hold" });
+  const w = watched(f);
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  const one = f.submit("one");
+  await f.pump(c, results(f, one));
+  const reset = f.submit("新会话");
+  await f.pump(c, settled(f, reset));
+  expect(f.ledger.getIntake(reset)).toMatchObject({ outcome: "command", reason: "session_reset" });
+  expect(f.bodyOf(reset, "rejected")).toBe("已开始新会话，之前的上下文不再使用。");
+  const two = f.submit("two");
+  await f.pump(c, results(f, two));
+  expect(w.admitted[1]!.key).not.toBe(w.admitted[0]!.key);
+  const alias = f.submit("新对话");
+  await f.pump(c, settled(f, alias));
+  expect(f.ledger.getIntake(alias)).toMatchObject({ outcome: "command", reason: "session_reset" });
+  const held = f.submit("MARK-H");
+  await f.pump(c, settled(f, held));
+  const blocked = f.submit("新会话");
+  await f.pump(c, settled(f, blocked));
+  expect(f.ledger.getIntake(blocked)).toMatchObject({ outcome: "rejected", reason: "task_in_progress" });
+  expect(f.bodyOf(blocked, "rejected")).toContain("上一个任务还在进行");
+  f.release();
+}, 60_000);
+
+test("取消 with nothing running is a notice; 取消 inside a longer sentence is not a command", async () => {
+  const f = await fixture({ "MARK-Q": "ask" });
+  const w = watched(f);
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  const none = f.submit("取消任务");
+  await f.pump(c, settled(f, none));
+  expect(f.ledger.getIntake(none)).toMatchObject({ outcome: "command", reason: "nothing_to_cancel" });
+  expect(f.bodyOf(none, "rejected")).toBe("当前没有进行中的任务。");
+  const q = f.submit("MARK-Q");
+  await f.pump(c, () => f.deliveries(q).some((d) => d.dedupeKey === "question:1"));
+  const sentence = f.submit("请取消这个周会");
+  await f.pump(c, results(f, q));
+  expect(f.ledger.getIntake(sentence)).toMatchObject({ outcome: "reply" });
+  expect(await statusOf(f, U1, q)).toBe("completed");
+}, 60_000);
+
+test("another group member can neither answer nor cancel A's task", async () => {
+  const f = await fixture({ "MARK-Q": "ask" }, { "MARK-Q": "A-DONE" });
+  const w = watched(f);
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  const a = f.submit("MARK-Q", { ...GROUP });
+  await f.pump(c, () => f.deliveries(a).some((d) => d.dedupeKey === "question:1"));
+  const bCancel = f.submit("取消", { ...GROUP, sender: ID2 });
+  const bTalk = f.submit("hello", { ...GROUP, sender: ID2 });
+  await f.pump(c, results(f, bTalk));
+  expect(f.ledger.getIntake(bCancel)).toMatchObject({ outcome: "command", reason: "nothing_to_cancel", userId: U2 });
+  expect(f.ledger.getIntake(bTalk)).toMatchObject({ outcome: "task", userId: U2 });
+  expect(await statusOf(f, U1, a)).toBe("waiting_for_input");
+  const open = f.submit("取消", { ...GROUP, sender: { ...ID2, subjectKind: "open" as const, subjectId: "id1" } });
+  f.known.set(["app", "corpA", "open", "id1"].join("|"), U1);
+  await f.pump(c, settled(f, open));
+  expect(f.ledger.getIntake(open)).toMatchObject({ outcome: "command", reason: "nothing_to_cancel" });
+  expect(await statusOf(f, U1, a)).toBe("waiting_for_input");
+}, 60_000);
+
+test("after a rebind the new user neither answers nor cancels the old user's live task", async () => {
+  const f = await fixture({ "MARK-Q": "ask" });
+  const w = watched(f);
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  const a = f.submit("MARK-Q");
+  await f.pump(c, () => f.deliveries(a).some((d) => d.dedupeKey === "question:1"));
+  f.known.set(["app", "corpA", "staff", "id1"].join("|"), U2);
+  const cancel = f.submit("取消");
+  await f.pump(c, settled(f, cancel));
+  expect(f.ledger.getIntake(cancel)).toMatchObject({ outcome: "command", reason: "nothing_to_cancel" });
+  const talk = f.submit("Orion");
+  await f.pump(c, settled(f, talk));
+  expect(f.ledger.getIntake(talk)).toMatchObject({ outcome: "task", userId: U2 });
+  expect(await statusOf(f, U1, a)).toBe("waiting_for_input");
+}, 60_000);
+
+test("approval / account waits answer a normal message with the matching notice (status stubbed)", async () => {
+  const f = await fixture({ "MARK-H": "hold" });
+  const w = watched(f);
+  let forced: string | null = null;
+  const tasks = { ...w.tasks, channelTaskOutcome: async (u: string, id: string) => ({ ...(await w.tasks.channelTaskOutcome(u, id)), ...(forced === null ? {} : { status: forced as never }) }) };
+  const c = fresh(f.ports({ tasks }));
+  const first = f.submit("MARK-H");
+  await f.pump(c, settled(f, first));
+  for (const [status, text] of [["waiting_for_approval", "上一个任务正在等你在 Console 确认一项操作。发送“取消”可以终止它。"], ["waiting_for_account", "上一个任务正在等你在 Console 连接工作账号。发送“取消”可以终止它。"], ["queued", "上一个任务还在进行。发送“取消”可以终止它。"]] as const) {
+    forced = status;
+    const id = f.submit("again " + status);
+    await f.pump(c, settled(f, id));
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "task_in_progress" });
+    expect(f.bodyOf(id, "rejected")).toBe(text);
+  }
+  f.release();
+}, 60_000);
+
+test("replyChannelTask reads the revision itself; another user gets NOT_FOUND", async () => {
+  const f = await fixture({ "MARK-Q": "ask" }, { "MARK-Q": "ANSWERED" });
+  const id = f.submit("MARK-Q");
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some((d) => d.dedupeKey === "question:1"));
+  const requestId = f.ledger.getIntake(id)!.requestId!;
+  await expect(f.service.replyChannelTask(U2, requestId, "x")).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.replyChannelTask(U1, requestId, "  ")).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  await f.service.replyChannelTask(U1, requestId, "Orion");
+  await expect(f.service.replyChannelTask(U1, requestId, "again")).rejects.toMatchObject({ code: "CONFLICT" });
+  await f.pump(c, results(f, id));
+}, 60_000);

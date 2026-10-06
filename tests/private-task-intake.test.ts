@@ -1,0 +1,211 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import {
+  PRIVATE_TASK_ACK_TEXT,
+  PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT,
+  PRIVATE_TASK_TEXT_ONLY_TEXT,
+  PRIVATE_TASK_UNAVAILABLE_TEXT,
+  createLedgerIntakePort,
+  decidePrivateTaskIntake,
+  type PrivateTaskIntakeContext,
+  type PrivateTaskIntakePort,
+} from "../src/dispatch/private-task-intake.ts";
+import type { ChannelEvent } from "../src/domain.ts";
+import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+
+const HOST = PLATFORM_OWNER_ACCOUNT_ID;
+
+function eventOf(over: Partial<ChannelEvent> = {}): ChannelEvent {
+  return {
+    provider: "dingtalk", connectionId: "c1", transportEventId: "e1", conversationId: "conv", conversationKind: "direct",
+    conversationTitle: "", senderId: "staff-1", senderDisplayName: "Ann", senderCorpId: "corp-1", senderSubjectKind: "staff",
+    mentioned: false, messageType: "text", text: "做点事", occurredAt: 0, receivedAt: 0, ...over,
+  } as ChannelEvent;
+}
+function ctx(over: Partial<ChannelEvent> = {}, extra: Partial<PrivateTaskIntakeContext> = {}): PrivateTaskIntakeContext {
+  return { event: eventOf(over), hostAccountId: HOST, installationId: "inst", agentId: "agent", agentRevision: 3, clientId: "client-1", ...extra };
+}
+
+test("decision: direct message submits with the full identity", () => {
+  expect(decidePrivateTaskIntake(ctx())).toEqual({
+    action: "submit",
+    input: {
+      provider: "dingtalk", hostAccountId: HOST, connectionId: "c1", installationId: "inst", conversationId: "conv",
+      conversationKind: "direct", messageId: "e1",
+      sender: { clientId: "client-1", corpId: "corp-1", subjectKind: "staff", subjectId: "staff-1", displayName: "Ann" },
+      agentOwnerId: HOST, agentId: "agent", agentRevision: 3, text: "做点事",
+    },
+  });
+  expect(decidePrivateTaskIntake(ctx({ senderCorpId: "" }))).toMatchObject({ action: "submit" });
+});
+
+test("decision: group needs a mention, reply mode does not widen it", () => {
+  expect(decidePrivateTaskIntake(ctx({ conversationKind: "group", mentioned: false }))).toEqual({ action: "ignore" });
+  expect(decidePrivateTaskIntake(ctx({ conversationKind: "group", mentioned: true }))).toMatchObject({
+    action: "submit", input: { conversationKind: "group" },
+  });
+});
+
+test("decision: bot and unknown senders are ignored", () => {
+  expect(decidePrivateTaskIntake(ctx({ senderKind: "bot" }))).toEqual({ action: "ignore" });
+  expect(decidePrivateTaskIntake(ctx({ senderKind: "unknown" }))).toEqual({ action: "ignore" });
+});
+
+test("decision: refusals", () => {
+  expect(decidePrivateTaskIntake(ctx({ provider: "feishu" }))).toMatchObject({ action: "refuse", code: "private_task_provider_unsupported" });
+  for (const over of [
+    { messageType: "image" as const }, { messageType: "unsupported" as const }, { text: "  " },
+    { attachments: [{ kind: "image" as const, downloadCode: "d", filename: "" }] },
+  ]) {
+    expect(decidePrivateTaskIntake(ctx(over))).toEqual({ action: "refuse", code: "private_task_text_only", text: PRIVATE_TASK_TEXT_ONLY_TEXT });
+  }
+  for (const over of [{ senderCorpId: undefined }, { senderSubjectKind: undefined }]) {
+    expect(decidePrivateTaskIntake(ctx(over))).toEqual({
+      action: "refuse", code: "private_task_identity_unavailable", text: PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT,
+    });
+  }
+  for (const clientId of [null, "", "  "]) {
+    expect(decidePrivateTaskIntake(ctx({}, { clientId }))).toMatchObject({ action: "refuse", code: "private_task_connection_unavailable" });
+  }
+  expect(decidePrivateTaskIntake(ctx({ conversationKind: "unknown" }))).toMatchObject({ action: "refuse", code: "private_task_conversation_unsupported" });
+});
+
+const dirs: string[] = [];
+const ledgers: ChannelTaskLedger[] = [];
+afterEach(() => {
+  for (const l of ledgers.splice(0)) l.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function taskFixture(options: { provider?: "dingtalk" | "feishu" } = {}) {
+  const fixture = makeDispatchFixture(options);
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-intake-"));
+  dirs.push(dir);
+  const ledger = ChannelTaskLedger.open(dir);
+  ledgers.push(ledger);
+  const bound = fixture.bind("conv", "Task Agent", "Instruction", { conversationKind: "direct" });
+  const installation = fixture.registry.setInstallationTaskMode(bound.installationId, "private_task", bound.revision);
+  const base = { ...fixture.dependencies };
+  const dependencies = (port: PrivateTaskIntakePort | null = createLedgerIntakePort(ledger)) => ({
+    ...base, ...(port === null ? {} : { privateTaskIntake: { port, hostAccountId: HOST } }),
+  });
+  const accept = (id: string, over: Record<string, unknown> = {}) => fixture.registry.acceptEvent({
+    ...eventOf({ transportEventId: id, conversationId: "conv", conversationKind: "direct" }),
+    provider: "dingtalk", ...over,
+  } as ChannelEvent).inboxId;
+  const claim = () => ledger.claimIntake("test-consumer", { limit: 10, staleAfterMs: 60_000 });
+  const retained = () => fixture.workspaceManager.open(installation).inboundMessageCount();
+  const texts = () => fixture.channel.sent.map(s => s.message.text);
+  return { fixture, ledger, installation, dependencies, accept, claim, retained, texts };
+}
+
+test("task mode direct message becomes one intake row, no run, no transcript, one ack", async () => {
+  const f = taskFixture();
+  f.accept("e1");
+  await new Dispatcher(f.dependencies()).tick();
+  const rows = f.claim();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({
+    hostAccountId: HOST, connectionId: "c1", installationId: f.installation.installationId, conversationId: "conv",
+    conversationKind: "direct", messageId: "e1", agentOwnerId: HOST, agentId: f.installation.agentId,
+    agentRevision: f.fixture.registry.resolveInstallationAgent(f.installation)!.revision, text: "做点事",
+    sender: { corpId: "corp-1", subjectKind: "staff", subjectId: "staff-1", displayName: "Ann" },
+  });
+  expect(rows[0]!.sender.clientId).toBe(f.fixture.registry.getConnection("c1")!.clientId);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+  expect(f.fixture.runtime.intakeCalls).toHaveLength(0);
+  expect(f.fixture.channel.starts).toHaveLength(0);
+  expect(f.retained()).toBe(0);
+  expect(f.texts()).toEqual([PRIVATE_TASK_ACK_TEXT]);
+});
+
+test("redelivery of the same inbox keeps one intake row and one acknowledgement", async () => {
+  const f = taskFixture();
+  const inboxId = f.accept("e1");
+  const dispatcher = new Dispatcher(f.dependencies());
+  await dispatcher.tick();
+  f.fixture.registry.retryInbox(inboxId, "simulated lease expiry", 0);
+  await dispatcher.tick();
+  await dispatcher.tick();
+  expect(f.claim()).toHaveLength(1);
+  expect(f.texts()).toEqual([PRIVATE_TASK_ACK_TEXT]);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+});
+
+test("group: unmentioned is dropped silently, mentioned is taken", async () => {
+  const f = taskFixture();
+  const group = f.fixture.bind("grp", "Group Agent", "I", { conversationKind: "group" });
+  const gi = f.fixture.registry.setInstallationTaskMode(group.installationId, "private_task", group.revision);
+  const groupEvent = (id: string, mentioned: boolean) => f.fixture.registry.acceptEvent({
+    ...eventOf({ transportEventId: id, conversationId: "grp", conversationKind: "group", mentioned }),
+  } as ChannelEvent);
+  groupEvent("g1", false);
+  await new Dispatcher(f.dependencies()).tick();
+  expect(f.claim()).toHaveLength(0);
+  expect(f.texts()).toEqual([]);
+  expect(f.fixture.workspaceManager.open(gi).inboundMessageCount()).toBe(0);
+  groupEvent("g2", true);
+  await new Dispatcher(f.dependencies()).tick();
+  const rows = f.claim();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ conversationKind: "group", messageId: "g2" });
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+});
+
+test("refusals reply, never take and never run", async () => {
+  const f = taskFixture();
+  f.accept("img", { messageType: "image", text: "", attachments: [{ kind: "image", downloadCode: "d", filename: "" }] });
+  f.accept("noid", { senderCorpId: undefined });
+  f.accept("nokind", { senderSubjectKind: undefined });
+  const dispatcher = new Dispatcher(f.dependencies());
+  for (let i = 0; i < 4; i++) await dispatcher.tick();
+  expect(f.claim()).toHaveLength(0);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+  expect(f.texts().sort()).toEqual([
+    PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT, PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT, PRIVATE_TASK_TEXT_ONLY_TEXT,
+  ].sort());
+  expect(f.retained()).toBe(0);
+});
+
+test("a non-DingTalk task-mode installation is refused", async () => {
+  const f = taskFixture({ provider: "feishu" });
+  f.accept("e1", { provider: "feishu" });
+  await new Dispatcher(f.dependencies()).tick();
+  expect(f.claim()).toHaveLength(0);
+  expect(f.texts()).toEqual([PRIVATE_TASK_UNAVAILABLE_TEXT]);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+});
+
+test("no port, or a throwing port, answers unavailable and never runs the conversation", async () => {
+  const none = taskFixture();
+  none.accept("e1");
+  await new Dispatcher(none.dependencies(null)).tick();
+  expect(none.texts()).toEqual([PRIVATE_TASK_UNAVAILABLE_TEXT]);
+  expect(none.fixture.runtime.calls).toHaveLength(0);
+  expect(none.retained()).toBe(0);
+
+  const broken = taskFixture();
+  broken.accept("e1");
+  await new Dispatcher(broken.dependencies({ async submit() { throw new Error("secret path /x"); } })).tick();
+  expect(broken.texts()).toEqual([PRIVATE_TASK_UNAVAILABLE_TEXT]);
+  expect(broken.fixture.runtime.calls).toHaveLength(0);
+  expect(broken.claim()).toHaveLength(0);
+});
+
+test("a conversation-mode installation is unaffected with the port configured", async () => {
+  const f = taskFixture();
+  const conv = f.fixture.bind("plain", "Plain", "Plain instructions", { conversationKind: "direct" });
+  f.fixture.registry.acceptEvent({ ...eventOf({ transportEventId: "p1", conversationId: "plain", conversationKind: "direct" }) } as ChannelEvent);
+  let submits = 0;
+  await new Dispatcher(f.dependencies({ async submit() { submits += 1; return { created: true }; } })).tick();
+  expect(submits).toBe(0);
+  expect(f.fixture.runtime.calls).toHaveLength(1);
+  expect(f.fixture.runtime.calls[0]).toMatchObject({ agentId: conv.agentId });
+  expect(f.fixture.workspaceManager.open(conv).inboundMessageCount()).toBe(1);
+  expect(f.texts()).not.toContain(PRIVATE_TASK_ACK_TEXT);
+});

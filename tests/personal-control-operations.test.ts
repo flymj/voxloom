@@ -130,6 +130,17 @@ describe("per-call operation admission", () => {
     expect(store.registerOperation(A, request.requestId, assignment, write, NOW)).toEqual(released);
   });
 
+  test("countReleasedOperations counts only released operations of this owner's request", () => {
+    const { store, request } = fixture();
+    expect(store.countReleasedOperations(A, request.requestId)).toBe(0);
+    const r = store.registerOperation(A, request.requestId, assignment, read, NOW);
+    store.registerOperation(A, request.requestId, assignment, write, NOW);
+    expect(store.countReleasedOperations(A, request.requestId)).toBe(0);
+    store.releaseOperation(A, request.requestId, r.operationId, assignment, r.revision, null, NOW);
+    expect(store.countReleasedOperations(A, request.requestId)).toBe(1);
+    safeError(() => store.countReleasedOperations(B, request.requestId), 404);
+  });
+
   test("canonical normalized replay, distinct call IDs, and call drift conflicts", () => {
     const { store, request } = fixture();
     const value: PersonalOperationInput = { callId: "search", actionId: "dws.doc.search", arguments: { query: "work" } };

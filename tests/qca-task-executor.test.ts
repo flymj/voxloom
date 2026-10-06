@@ -43,6 +43,7 @@ function installation(): ConversationInstallation {
     repositoryBindings: [],
     knowloomKb: null,
     replyMode: "mention_only",
+    taskMode: "conversation",
     webAccessEnabled: false,
     dreamTimeOverride: null,
     enabled: true,

@@ -1,0 +1,208 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ClaimedDelivery, type IntakeView, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { CONSOLE_UNREACHABLE_TEXT, createChannelDeliverySend, PrivateTaskDeliveryPump, privateTaskSendTarget } from "../src/dispatch/private-task-delivery.ts";
+import { ChannelSendError, type MessageTarget } from "../src/channels/contracts.ts";
+
+const roots: string[] = [];
+const open: ChannelTaskLedger[] = [];
+afterEach(() => {
+  for (const l of open.splice(0)) { try { l.close(); } catch { /* closed */ } }
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+const OTHER_HOST = "99999999-9999-4999-8999-999999999999";
+const OWNER = "11111111-1111-4111-8111-111111111111";
+
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), "private-delivery-")); roots.push(root);
+  const clock = { t: 1_000_000 };
+  const ledger = ChannelTaskLedger.open(root, { now: () => clock.t }); open.push(ledger);
+  let n = 0;
+  const submit = (over: Partial<SubmitIntakeInput> = {}) => ledger.submitIntake({
+    provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst",
+    conversationId: "cid", conversationKind: "direct", messageId: `m-${++n}`,
+    sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff-1", displayName: "Ada" },
+    agentOwnerId: OWNER, agentId: "assistant", agentRevision: 1, text: "hello", ...over,
+  }).intakeId;
+  const enqueue = (intakeId: string, key: string, text = `body-${key}`, over: Record<string, unknown> = {}) =>
+    ledger.enqueueDelivery({ intakeId, dedupeKey: key, kind: "result", audience: "initiator", text, ...over }).deliveryId;
+  const sent: Array<{ text: string; key: string }> = [];
+  let behavior: (d: ClaimedDelivery) => void = () => {};
+  const pump = (over: Record<string, unknown> = {}) => new PrivateTaskDeliveryPump({
+    ledger, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, owner: "serve-test", now: () => clock.t,
+    send: async (d) => { behavior(d); sent.push({ text: d.text, key: d.dedupeKey }); }, ...over,
+  });
+  const raw = () => new Database(join(root, "control", "channel-tasks.sqlite"), { readonly: true });
+  return { root, clock, ledger, submit, enqueue, sent, pump, raw, setBehavior: (f: (d: ClaimedDelivery) => void) => { behavior = f; } };
+}
+
+describe("PrivateTaskDeliveryPump", () => {
+  test("sends once, settles sent and clears the body", async () => {
+    const f = setup();
+    const id = f.submit();
+    f.enqueue(id, "result", "SECRET-REPLY");
+    const p = f.pump();
+    await p.tick(); await p.tick();
+    expect(f.sent).toEqual([{ text: "SECRET-REPLY", key: "result" }]);
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sent", attempts: 1, errorCode: null });
+    const db = f.raw();
+    expect((db.query("SELECT body FROM outbox").get() as { body: string | null }).body).toBeNull();
+    db.close();
+  });
+
+  test("seq 2 waits for seq 1 to settle", async () => {
+    const f = setup();
+    const id = f.submit();
+    f.enqueue(id, "a"); f.enqueue(id, "b");
+    let fail = true;
+    f.setBehavior((d) => { if (d.dedupeKey === "a" && fail) throw new Error("boom"); });
+    const p = f.pump();
+    await p.tick();
+    expect(f.sent.map((s) => s.key)).toEqual([]);
+    f.clock.t += 2_000; fail = false;
+    await p.tick();
+    await p.tick();
+    expect(f.sent.map((s) => s.key)).toEqual(["a", "b"]);
+  });
+
+  test("retry follows the backoff schedule and fails after maxAttempts; error text never stored", async () => {
+    const f = setup();
+    const id = f.submit();
+    f.enqueue(id, "r");
+    f.setBehavior(() => { throw new Error("TOKEN-LEAK-123"); });
+    const p = f.pump({ maxAttempts: 5 });
+    const view = () => f.ledger.listDeliveries({ intakeId: id })[0]!;
+    for (const delay of [2_000, 10_000, 30_000, 120_000]) {
+      const before = f.clock.t;
+      await p.tick();
+      expect(view()).toMatchObject({ state: "queued", errorCode: "send_failed", nextAttemptAt: before + delay });
+      const attempts = view().attempts;
+      f.clock.t = before + delay - 1;
+      await p.tick();
+      expect(view().attempts).toBe(attempts); // not due yet
+      f.clock.t = before + delay;
+    }
+    await p.tick();
+    expect(view()).toMatchObject({ state: "failed", attempts: 5, errorCode: "send_failed" });
+    const db = f.raw();
+    expect(JSON.stringify(db.query("SELECT * FROM outbox").all())).not.toContain("TOKEN-LEAK");
+    db.close();
+  });
+
+  test("a non-retryable error fails at once with send_rejected", async () => {
+    const f = setup();
+    const id = f.submit();
+    f.enqueue(id, "x");
+    f.setBehavior(() => { throw Object.assign(new Error("nope"), { retryable: false }); });
+    await f.pump().tick();
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", attempts: 1, errorCode: "send_rejected" });
+  });
+
+  test("a permanent ChannelSendError is also rejected", async () => {
+    const f = setup();
+    const id = f.submit();
+    f.enqueue(id, "x");
+    f.setBehavior(() => { throw new ChannelSendError("permanent", "gone"); });
+    await f.pump().tick();
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "send_rejected" });
+  });
+
+  test("a stale sending row is released and sent again", async () => {
+    const f = setup();
+    const id = f.submit();
+    f.enqueue(id, "s");
+    expect(f.ledger.claimDeliveries("crashed", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 5 })).toHaveLength(1);
+    const p = f.pump({ staleAfterMs: 60_000 });
+    await p.tick();
+    expect(f.sent).toHaveLength(0);
+    f.clock.t += 60_000;
+    // releaseStale only releases this pump's own claims, so the crashed owner is the same identity on restart.
+    await f.pump({ owner: "crashed", staleAfterMs: 60_000 }).tick();
+    expect(f.sent).toEqual([{ text: "body-s", key: "s" }]);
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sent", attempts: 2 });
+  });
+
+  test("only deliveries of its own host account are taken", async () => {
+    const f = setup();
+    const mine = f.submit(); const theirs = f.submit({ hostAccountId: OTHER_HOST });
+    f.enqueue(mine, "m"); f.enqueue(theirs, "t");
+    await f.pump().tick();
+    expect(f.sent.map((s) => s.key)).toEqual(["m"]);
+    expect(f.ledger.listDeliveries({ intakeId: theirs })[0]!.state).toBe("queued");
+  });
+
+  test("robot targets of an intake without a known session fail robot_session_unknown and are not sent", async () => {
+    const f = setup();
+    const id = f.submit();
+    f.enqueue(id, "rb", "x", { targetKind: "robot", robotId: "robot-1" });
+    await f.pump().tick();
+    expect(f.sent).toHaveLength(0);
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "robot_session_unknown" });
+  });
+
+  test("console-unreachable notice: once, after the threshold, only for queued intake of this host", async () => {
+    const f = setup();
+    const claimed = f.submit(); const settled = f.submit(); const other = f.submit({ hostAccountId: OTHER_HOST });
+    f.ledger.claimIntake("console", { limit: 10, staleAfterMs: 60_000 }); // claims all three
+    const fresh = f.submit(); const freshOther = f.submit({ hostAccountId: OTHER_HOST });
+    f.ledger.settleIntake("console", settled, { outcome: "reply" });
+    const p = f.pump({ unreachableAfterMs: 30_000 });
+    await p.tick();
+    expect(f.sent).toHaveLength(0);
+    f.clock.t += 30_000;
+    await p.tick(); await p.tick(); await p.tick();
+    expect(f.sent).toEqual([{ text: CONSOLE_UNREACHABLE_TEXT, key: "console_unreachable" }]);
+    const rows = (id: string) => f.ledger.listDeliveries({ intakeId: id });
+    expect(rows(fresh)).toHaveLength(1);
+    expect(rows(fresh)[0]).toMatchObject({ kind: "notice", audience: "conversation", targetKind: "conversation", state: "sent" });
+    for (const id of [claimed, settled, other, freshOther]) expect(rows(id)).toHaveLength(0);
+    // a new pump (restart) does not queue a second one
+    await f.pump().tick();
+    expect(rows(fresh)).toHaveLength(1);
+  });
+});
+
+describe("privateTaskSendTarget", () => {
+  const setupTargets = () => {
+    const f = setup();
+    const direct = f.submit();
+    const group = f.submit({ conversationId: "gid", conversationKind: "group" });
+    const open = f.submit({ sender: { clientId: "app", corpId: "corp", subjectKind: "open", subjectId: "open-1", displayName: "Bo" } });
+    f.enqueue(direct, "conv"); f.enqueue(direct, "dir", "t", { targetKind: "direct" });
+    f.enqueue(group, "conv"); f.enqueue(group, "dir", "t", { targetKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff-9" } });
+    f.enqueue(open, "conv"); f.enqueue(open, "dir", "t", { targetKind: "direct" });
+    const claimed = new Map<string, ClaimedDelivery>();
+    for (const d of f.ledger.claimDeliveries("x", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 50 })) claimed.set(`${d.intakeId}|${d.dedupeKey}`, d);
+    // seq 2 is only handed out after seq 1 settles
+    for (const d of [...claimed.values()]) f.ledger.settleDelivery("x", d.deliveryId, { status: "sent" });
+    for (const d of f.ledger.claimDeliveries("x", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 50 })) claimed.set(`${d.intakeId}|${d.dedupeKey}`, d);
+    const target = (intake: string, key: string): MessageTarget => privateTaskSendTarget(claimed.get(`${intake}|${key}`)!, f.ledger.getIntake(intake) as IntakeView);
+    return { f, direct, group, open, target, claimed };
+  };
+
+  test("conversation target: direct chat goes to the sender 1:1, a group to the group", () => {
+    const { direct, group, target } = setupTargets();
+    expect(target(direct, "conv")).toMatchObject({ connectionId: "conn", conversationKind: "direct", senderId: "staff-1", replyToMessageId: null });
+    expect(target(group, "conv")).toMatchObject({ conversationKind: "group", conversationId: "gid" });
+  });
+
+  test("direct target goes to the recipient; an open id cannot be addressed", () => {
+    const { direct, group, open, target } = setupTargets();
+    expect(target(direct, "dir")).toMatchObject({ conversationKind: "direct", senderId: "staff-1" });
+    expect(target(group, "dir")).toMatchObject({ conversationKind: "direct", senderId: "staff-9" });
+    expect(() => target(open, "dir")).toThrow();
+    try { target(open, "conv"); throw new Error("no"); } catch (e) { expect((e as { retryable?: boolean }).retryable).toBe(false); }
+  });
+
+  test("createChannelDeliverySend sends plain text exactly as stored", async () => {
+    const { direct, claimed, f } = setupTargets();
+    const calls: Array<{ t: MessageTarget; m: unknown }> = [];
+    const send = createChannelDeliverySend({ send: async (t, m) => { calls.push({ t, m }); return { providerMessageId: "p", mode: "proactive" }; } });
+    await send(claimed.get(`${direct}|dir`)!, f.ledger.getIntake(direct)!);
+    expect(calls[0]!.m).toEqual({ format: "text", text: "t" });
+    expect(calls[0]!.t.senderId).toBe("staff-1");
+  });
+});

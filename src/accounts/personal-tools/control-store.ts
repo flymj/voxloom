@@ -1471,6 +1471,13 @@ export class PersonalControlStore {
   readOperation(userId: string, requestId: string, operationId: string): PersonalOperationView {
     return this.#decision(userId, undefined, () => operationView(this.#operation(this.#request(userId, requestId), operationId)));
   }
+  /** How many operations of this owner's request the parent has let execute (released), i.e. whether the task touched personal data. */
+  countReleasedOperations(userId: string, requestId: string): number {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      return this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM personal_operations WHERE request_id=? AND released_at IS NOT NULL").get(row.request_id)?.n ?? 0;
+    });
+  }
   authoritativeOperation(userId: string, requestId: string, operationId: string): PersonalAuthoritativeOperation {
     return this.#decision(userId, undefined, () => authoritativeOperation(this.#operation(this.#request(userId, requestId), operationId)));
   }

@@ -32,6 +32,9 @@ import {
   evaluateBoundaryReport, installedUnitPath, type BoundaryReason,
 } from "../executor/boundary-check.ts";
 import { buildExecutorModelConfig } from "../executor/link-server.ts";
+import { ChannelLedgerError, ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
+import { readSettings } from "../config/settings.ts";
+import { Registry } from "../storage/registry.ts";
 import { resolvePaths } from "../config/paths.ts";
 
 export type TrialStatus = "ok" | "fail" | "warn" | "skip";
@@ -62,6 +65,8 @@ export interface TrialDeps {
   run: (command: string, args: readonly string[], options: TrialRunOptions) => Promise<TrialRunResult>;
   probeSocket: (socketPath: string) => Promise<SocketProbe>;
   connectedAccounts: (root: string) => ConnectedAccounts;
+  /** DingTalk private-task facts (allow list, installations, ledger backlog); read-only. */
+  channelTasks: (root: string, now: number) => ChannelTaskSnapshot;
   /** Home directory the Console's own config files are looked up under; defaults to `$HOME`, then the OS home. */
   home?: string;
 }
@@ -137,10 +142,57 @@ export function readConnectedAccounts(root: string): ConnectedAccounts {
   } finally { try { store?.close(); } catch { /* read-only handle */ } }
 }
 
+/** null = could not be read. `oldest*` are timestamps (ms) of the oldest offending row, null when none. */
+export interface ChannelTaskSnapshot {
+  users: number | null;
+  /** Enabled installations in `private_task` mode. */
+  installations: number | null;
+  ledger: { kind: "absent" } | { kind: "unavailable" } | { kind: "ok"; oldestQueuedIntakeAt: number | null; oldestStuckDeliveryAt: number | null };
+}
+const INTAKE_STALE_MS = 60_000;
+const DELIVERY_STUCK_MS = 5 * 60_000;
+
+/** Strictly read-only: settings file read, registry and ledger opened read-only (nothing is created or migrated). */
+export function readChannelTaskSnapshot(root: string, now: number): ChannelTaskSnapshot {
+  let users: number | null;
+  try { users = readSettings(resolvePaths(root, {})).channelTaskUsers.length; } catch { users = null; }
+  let installations: number | null = null;
+  let registry: Registry | null = null;
+  try {
+    registry = Registry.openReadOnly(join(root, "registry.sqlite"));
+    if (registry !== null) installations = registry.listInstallations().filter((i) => i.state === "active" && i.taskMode === "private_task").length;
+  } catch { installations = null; }
+  finally { try { registry?.close(); } catch { /* read-only handle */ } }
+  let ledger: ChannelTaskSnapshot["ledger"];
+  let handle: ChannelTaskLedger | null = null;
+  try {
+    handle = ChannelTaskLedger.openReadOnly(root);
+    if (handle === null) ledger = { kind: "absent" };
+    else {
+      let oldestQueuedIntakeAt: number | null = null;
+      let oldestStuckDeliveryAt: number | null = null;
+      for (const row of handle.listIntake({ limit: 200 })) {
+        if (row.state === "queued" && (oldestQueuedIntakeAt === null || row.receivedAt < oldestQueuedIntakeAt)) oldestQueuedIntakeAt = row.receivedAt;
+        for (const d of handle.listDeliveries({ intakeId: row.intakeId })) {
+          const since = d.state === "queued" ? d.nextAttemptAt : d.state === "sending" ? (d.claimedAt ?? d.createdAt) : null;
+          if (since !== null && (oldestStuckDeliveryAt === null || since < oldestStuckDeliveryAt)) oldestStuckDeliveryAt = since;
+        }
+      }
+      ledger = { kind: "ok", oldestQueuedIntakeAt, oldestStuckDeliveryAt };
+    }
+  } catch (error) {
+    if (!(error instanceof ChannelLedgerError)) throw error;
+    ledger = { kind: "unavailable" };
+  } finally { try { handle?.close(); } catch { /* read-only handle */ } }
+  void now;
+  return { users, installations, ledger };
+}
+
 function systemDeps(): TrialDeps {
   return {
     env: process.env, platform: process.platform, uid: process.getuid?.() ?? -1, now: Date.now,
     run: runCommand, probeSocket: probeLinkSocket, connectedAccounts: readConnectedAccounts,
+    channelTasks: readChannelTaskSnapshot,
   };
 }
 
@@ -549,6 +601,41 @@ function checkAccount(root: string, deps: TrialDeps): TrialItem {
   }
 }
 
+/**
+ * DingTalk private tasks. "Not set up" (empty allow list, no private-task installation, no ledger trouble) reports every item
+ * as skip, which never affects the verdict. "Set up but broken" fails: a private-task installation without an allow list
+ * (every message would be refused) or a backlog the Console is not consuming. Unreadable inputs only warn.
+ */
+function checkChannelTasks(root: string, deps: TrialDeps): TrialItem[] {
+  const now = deps.now();
+  let snap: ChannelTaskSnapshot;
+  try { snap = deps.channelTasks(root, now); } catch { snap = { users: null, installations: null, ledger: { kind: "unavailable" } }; }
+  const ledger = snap.ledger;
+  const stale = ledger.kind === "ok" && ledger.oldestQueuedIntakeAt !== null && now - ledger.oldestQueuedIntakeAt > INTAKE_STALE_MS;
+  const stuck = ledger.kind === "ok" && ledger.oldestStuckDeliveryAt !== null && now - ledger.oldestStuckDeliveryAt > DELIVERY_STUCK_MS;
+  const setUp = snap.users === null || snap.users > 0 || (snap.installations ?? 0) > 0 || stale || stuck;
+  const off = "未启用钉钉私有任务（未设置，不影响试用）。";
+  const titles = ["钉钉私有任务名单", "钉钉私有任务安装", "钉钉私有任务账本"] as const;
+  const unread = "无法只读读取，稍后重试；持续失败时查看 Console 日志。";
+  const users = !setUp ? item("channel_users", titles[0], "skip", off)
+    : snap.users === null ? item("channel_users", titles[0], "warn", "无法读取 settings.json 里的 channelTaskUsers。", "确认 settings.json 是合法 JSON。")
+    : snap.users > 0 ? item("channel_users", titles[0], "ok", `准入名单有 ${snap.users} 位用户（单用户阶段的闸门）。`)
+    : item("channel_users", titles[0], "fail", "有安装处于私有任务模式，但准入名单（channelTaskUsers）为空，钉钉消息都会被拒绝。",
+      "voxloom personal channel-users add --user <你的账号 UUID>；或在 Console 把安装切回会话模式。");
+  const installs = !setUp ? item("channel_installation", titles[1], "skip", off)
+    : snap.installations === null ? item("channel_installation", titles[1], "warn", "无法只读读取平台注册表，不能统计私有任务安装。", unread)
+    : snap.installations > 0 ? item("channel_installation", titles[1], "ok", `${snap.installations} 个启用的安装处于私有任务模式。`)
+    : item("channel_installation", titles[1], "warn", "准入名单已设置，但没有启用的安装处于私有任务模式（信息）。", "在 Console 的安装页面把要用的安装切到「私有任务」。");
+  const ledgerItem = !setUp && ledger.kind !== "unavailable" ? item("channel_ledger", titles[2], "skip", off)
+    : ledger.kind === "unavailable" ? item("channel_ledger", titles[2], "warn", "暂时无法只读打开入口账本（正忙或版本不受支持）。", unread)
+    : ledger.kind === "absent" ? item("channel_ledger", titles[2], "ok", "入口账本尚未创建（首次使用前正常）。")
+    : stale || stuck ? item("channel_ledger", titles[2], "fail",
+      `${stale ? "有入口消息排队超过 60 秒（Console 可能没有在消费）" : ""}${stale && stuck ? "；" : ""}${stuck ? "有投递停在待发/发送中超过 5 分钟（serve 可能没有在发送）" : ""}。`,
+      "确认 Console 与 serve 都在运行；用 voxloom personal intake 查看原因码。")
+    : item("channel_ledger", titles[2], "ok", "没有积压的入口消息或停滞的投递。");
+  return [users, installs, ledgerItem];
+}
+
 /** What blocks a personal task, read from the (real, un-relaxed) item statuses. */
 function gateBlockers(items: TrialItem[]) {
   const status = (id: string) => items.find((i) => i.id === id)?.status;
@@ -630,6 +717,7 @@ export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> 
   items.push(checkRunMode(root, deps));
   items.push(checkModel(root));
   items.push(checkAccount(root, deps));
+  items.push(...checkChannelTasks(root, deps));
   const mode = resolvePersonalRehearsal(deps.env, undefined);
   const realGate = checkGate(items);
   const ready = items.every((i) => i.status !== "fail") && realGate.status !== "fail";

@@ -164,6 +164,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] trial check [--shell-env] [--json]  # read-only single-user trial preflight (uses the Console's own config; --shell-env forces the shell env); exit 0 only when ready
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
   voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
+  voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes and deliveries, never message text or ids
+  voxloom [--data-dir PATH] personal channel-users list|add --user UUID|remove --user UUID [--json]  # the single-user-phase gate for DingTalk private tasks (channelTaskUsers); empty means closed
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
@@ -2567,6 +2569,20 @@ export async function runCli(
           errorsOnly: options.flags.has("--errors"),
         });
         return success(invocation.json ? report : renderPersonalTrace(report), invocation.json);
+      }
+      if (args[0] === "intake") {
+        const options = parseOptions(args.slice(1), ["--limit"], []);
+        const { runPersonalIntake, renderPersonalIntake } = await import("./accounts/personal-tools/channel-cli.ts");
+        const report = runPersonalIntake({ root: invocation.paths.root, limit: integer(options, "--limit", false) ?? undefined });
+        return success(invocation.json ? report : renderPersonalIntake(report), invocation.json);
+      }
+      if (args[0] === "channel-users") {
+        const action = args[1];
+        if (action !== "list" && action !== "add" && action !== "remove") throw new Error("usage: personal channel-users list|add --user UUID|remove --user UUID");
+        const options = parseOptions(args.slice(2), ["--user"], []);
+        const { runChannelUsers, renderChannelUsers } = await import("./accounts/personal-tools/channel-cli.ts");
+        const report = runChannelUsers({ paths: invocation.paths, action, user: options.values.get("--user") });
+        return success(invocation.json ? report : renderChannelUsers(report), invocation.json);
       }
       if (args[0] !== "recover") throw new Error("unknown personal command");
       const options = parseOptions(args.slice(1), ["--user", "--provider"], ["--dry-run"]);

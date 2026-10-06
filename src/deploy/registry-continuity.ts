@@ -45,6 +45,7 @@ interface InstallationContinuityRow {
   coding_workspace_id: string | null;
   knowloom_kb: string | null;
   reply_mode: string;
+  task_mode: string;
   web_access_enabled: number;
   enabled: number;
   revision: number;
@@ -117,6 +118,7 @@ export interface RegistryContinuitySnapshot {
     repositoryBindings: RepositoryBindingContinuity[];
     knowloomKb: string | null;
     replyMode: string;
+    taskMode: string;
     webAccessEnabled: boolean;
     enabled: boolean;
     revision: number;
@@ -147,10 +149,13 @@ export function registryContinuitySnapshot(
     const webAccessProjection = tableHasColumn(db, "installations", "web_access_enabled")
       ? "web_access_enabled"
       : "0 AS web_access_enabled";
+    const taskModeProjection = tableHasColumn(db, "installations", "task_mode")
+      ? "task_mode"
+      : "'conversation' AS task_mode";
     const installations = db.query(`
       SELECT installation_id,workspace_id,provider,connection_id,conversation_id,
              agent_id,state,agent_revision_policy,pinned_agent_revision,
-             coding_workspace_id,knowloom_kb,reply_mode,${webAccessProjection},enabled,revision
+             coding_workspace_id,knowloom_kb,reply_mode,${taskModeProjection},${webAccessProjection},enabled,revision
       FROM installations ORDER BY installation_id
     `).all() as InstallationContinuityRow[];
     // Continuity measures effective configuration, not generated binding IDs.
@@ -209,6 +214,7 @@ export function registryContinuitySnapshot(
         repositoryBindings: repositoryBindings.get(row.installation_id) ?? [],
         knowloomKb: row.knowloom_kb,
         replyMode: row.reply_mode,
+        taskMode: row.task_mode,
         webAccessEnabled: row.web_access_enabled === 1,
         enabled: row.enabled === 1,
         revision: row.revision,

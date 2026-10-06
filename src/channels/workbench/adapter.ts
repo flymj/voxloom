@@ -12,6 +12,7 @@ import { AccountHttp, AccountHttpError, readAccountJson } from "../../accounts/h
 import { AccountError } from "../../accounts/store.ts";
 import { proxyAccountRequest } from "../../accounts/gateway.ts";
 import { AccountWorkerManager, type AccountWorkerPool } from "../../accounts/worker-manager.ts";
+import type { ChannelTaskLedger } from "../../accounts/personal-tools/channel-ledger.ts";
 import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
 import { KnowLoomTenantReconciler } from "../../knowledge/tenant-reconciler.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
@@ -90,6 +91,8 @@ export interface WorkbenchAdapterOptions {
   accountWorkers?: AccountWorkerPool;
   chatWorkers?: AccountWorkerPool;
   chat?: Pick<ChatAdapter, "handle">;
+  /** The serve root's channel ledger, lent to the serve-kind account workers' private-task IPC. */
+  privateTaskLedger?: () => ChannelTaskLedger | null;
 }
 
 interface ConnectionState {
@@ -199,6 +202,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #workerApiToken = crypto.randomUUID().replaceAll("-", "");
   #workerPort: number | null = null;
   readonly #providedAccountWorkers: AccountWorkerPool | undefined;
+  readonly #privateTaskLedger: (() => ChannelTaskLedger | null) | undefined;
   #accountWorkers: AccountWorkerPool | null = null;
   #accountReconcile: Promise<void> | null = null;
   #knowledgeReconciler: KnowLoomTenantReconciler | null = null;
@@ -226,6 +230,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#paths = options.paths;
     this.#accountWorker = options.accountWorker === true;
     this.#providedAccountWorkers = options.accountWorkers;
+    this.#privateTaskLedger = options.privateTaskLedger;
   }
 
   openUrl(): string | null {
@@ -563,6 +568,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       const workers = this.#providedAccountWorkers ??
         (this.#paths === undefined || this.#registry === undefined ? null : new AccountWorkerManager({
           paths: this.#paths, accounts: this.#registry.accounts(), kind: "serve",
+          ...(this.#privateTaskLedger === undefined ? {} : { privateTaskLedger: this.#privateTaskLedger }),
         }));
       this.#accountWorkers = workers;
       if (workers !== null && this.#paths !== undefined && this.#registry !== undefined && this.#accountHttp !== null) {

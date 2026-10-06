@@ -1,0 +1,88 @@
+/**
+ * Fixed, host-authored Chinese texts a channel sends back. Pure, no I/O. No model text passes through this module except
+ * the explicit `result` / `question` bodies the caller hands in; reason codes are fixed identifiers, shown in parentheses.
+ */
+export type ChannelRejectionCode =
+  | "sender_unbound" | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
+  | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused";
+
+const REJECTIONS: Record<ChannelRejectionCode, string> = {
+  sender_unbound: "你还没有绑定 VoxLoom 账号。请打开 Console → 设置 → 钉钉绑定，获取绑定码，再在与机器人的私聊中发送“绑定 vlb_…”。",
+  sender_not_allowed: "多人使用尚未开放，暂时无法通过钉钉发起任务。",
+  agent_unavailable: "这个 Agent 当前不可用，请稍后再试或联系管理员。",
+  agent_changed: "Agent 配置刚更新，请重发。",
+  input_invalid: "这条消息无法作为任务提交（内容为空或过长）。",
+  rehearsal_mode: "当前处于演练模式，钉钉暂不能发起任务。",
+  service_unavailable: "任务服务暂时不可用，请稍后重发。",
+  task_in_progress: "上一个任务还在进行。发送“取消”可以终止它。",
+  task_in_progress_approval: "上一个任务正在等你在 Console 确认一项操作。发送“取消”可以终止它。",
+  task_in_progress_account: "上一个任务正在等你在 Console 连接工作账号。发送“取消”可以终止它。",
+  nothing_to_cancel: "当前没有进行中的任务。",
+  session_reset: "已开始新会话，之前的上下文不再使用。",
+  reply_refused: "这条回复没能送达：任务的状态刚刚变了。请稍后再发。",
+};
+
+export function rejectionText(code: string): string {
+  return Object.hasOwn(REJECTIONS, code) ? REJECTIONS[code as ChannelRejectionCode] : `无法处理这条消息（${code}）。`;
+}
+
+const WHERE = (shortId: string): string => `任务 ${shortId}，可在 Console「我的任务」查看执行轨迹。`;
+const RESUME = "回“继续”可接着做。";
+
+interface Reason { sentence: string; resumable: boolean }
+const REASONS: Record<string, Reason> = {
+  runtime_failed: { sentence: "任务执行失败。", resumable: true },
+  runtime_partial: { sentence: "任务只完成了一部分就结束了。", resumable: true },
+  runtime_cancelled: { sentence: "任务被中止了。", resumable: true },
+  executor_disconnected: { sentence: "执行服务中途断开，任务被中断。", resumable: true },
+  executor_unavailable: { sentence: "执行服务当前不在线，任务没有开始。", resumable: true },
+  executor_run_failed: { sentence: "执行服务运行失败。", resumable: true },
+  executor_run_unknown: { sentence: "执行服务找不到这次运行，任务被中断。", resumable: true },
+  executor_call_failed: { sentence: "与执行服务通信失败，任务被中断。", resumable: true },
+  personal_agent_unavailable: { sentence: "这个 Agent 当前不可运行，任务没有开始。", resumable: true },
+  personal_model_unavailable: { sentence: "模型当前不可用，任务没有开始。", resumable: true },
+  console_restarted: { sentence: "Console 重启时任务仍在进行，已被中断。", resumable: true },
+  owner_cancelled: { sentence: "任务已取消。", resumable: false },
+  execution_not_configured: { sentence: "此实例没有配置任务执行功能。", resumable: false },
+  personal_executor_unavailable: { sentence: "执行服务未连接，任务没有开始。", resumable: true },
+  personal_boundary_unverified: { sentence: "隔离边界尚未通过验证，任务没有开始。", resumable: true },
+  personal_request_unknown: { sentence: "任务记录异常，无法继续。", resumable: false },
+  unexpected_error: { sentence: "任务遇到未预期的错误。", resumable: true },
+};
+
+export function failureText(reason: string, taskShortId: string): string {
+  let entry = Object.hasOwn(REASONS, reason) ? REASONS[reason] : undefined;
+  if (entry === undefined && reason.startsWith("unanswerable_wait_")) entry = { sentence: "任务停在了一个无法回答的等待上，已结束。", resumable: true };
+  else if (entry === undefined && reason.startsWith("bind_failed_")) entry = { sentence: "任务运行绑定失败，已结束。", resumable: true };
+  else if (entry === undefined && reason.startsWith("runtime_")) entry = { sentence: "任务运行没有正常结束。", resumable: true };
+  entry ??= { sentence: "任务没有完成。", resumable: true };
+  return `${entry.sentence}（${reason}）${WHERE(taskShortId)}${entry.resumable ? RESUME : ""}`;
+}
+
+export function questionText(question: string): string { return `任务需要你回复：\n${question}`; }
+export function approvalNeededText(taskShortId: string): string { return `任务需要你确认一项操作，请在 Console「我的任务」处理。${WHERE(taskShortId)}`; }
+export function accountNeededText(taskShortId: string): string { return `任务需要先连接工作账号，请在 Console 完成连接后继续。${WHERE(taskShortId)}`; }
+export function resultText(text: string): string { return text; }
+
+export const ROBOT_SKIPPED_TAINTED_LINE = "此会话用过个人数据，结果没有推送到机器人。";
+export const ROBOT_AMBIGUOUS_LINE = "你的消息可能指向多个机器人，系统没有推送；请写明机器人的名称。";
+export const ROBOT_UNKNOWN_LINE = "没有找到你说的机器人（或绑定已停用），结果没有推送。";
+export function robotNoteLine(note: "robot_ambiguous" | "robot_unknown"): string {
+  return note === "robot_ambiguous" ? ROBOT_AMBIGUOUS_LINE : ROBOT_UNKNOWN_LINE;
+}
+
+export type GroupSafeKind = "question" | "result";
+/**
+ * The content-free status a group sees in place of model text. `private` says the full text went to the sender's own chat;
+ * without it (the sender cannot be messaged directly) the text points to the Console instead.
+ */
+export function groupSafeStatus(kind: GroupSafeKind, taskShortId: string, delivery: "console" | "private" = "console"): string {
+  if (delivery === "private") {
+    return kind === "result"
+      ? `任务 ${taskShortId} 已完成，完整结果已私信发给发起人。`
+      : `任务 ${taskShortId} 在等发起人的回复，详情已私信发给发起人。`;
+  }
+  return kind === "result"
+    ? `任务 ${taskShortId} 已完成，结果请在 Console「我的任务」查看。`
+    : `任务 ${taskShortId} 在等你的回复，请在 Console「我的任务」查看并回复。`;
+}

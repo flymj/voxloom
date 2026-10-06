@@ -12,6 +12,8 @@ import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
 import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import type { AccountStore } from "./store.ts";
 import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts";
+import { PrivateTaskParentLink } from "./private-task-channel.ts";
+import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
 import {
   accountWorkerCommand,
   accountWorkerEnvironment,
@@ -78,6 +80,7 @@ interface Worker {
   integrationDigest: string | null;
   provisionsDigest: string | null;
   reconfiguring: boolean;
+  privateTask: PrivateTaskParentLink | null;
 }
 
 function spawnWorker(options: AccountWorkerSpawnOptions): AccountWorkerProcess {
@@ -144,6 +147,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   readonly #proxyRoot: string;
   readonly #chatOnly: boolean;
   readonly #knowledge: ((accountId: string) => SharedKnowledgeProvision[]) | null;
+  readonly #ledger: (() => ChannelTaskLedger | null) | null;
   readonly #workers = new Map<string, Worker>();
   readonly #failures = new Map<string, { count: number; retryAt: number; integrationDigest: string | null }>();
   #closed = false;
@@ -152,7 +156,9 @@ export class AccountWorkerManager implements AccountWorkerPool {
 
   constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; kind: AccountWorkerKind; spawn?: AccountWorkerSpawn;
     provisions?: boolean; proxyRoot?: string; chatOnly?: boolean;
-    knowledge?: (accountId: string) => SharedKnowledgeProvision[] }) {
+    knowledge?: (accountId: string) => SharedKnowledgeProvision[];
+    /** The serve root's platform channel ledger; only a serve-kind, non-chat manager ever uses it. */
+    privateTaskLedger?: () => ChannelTaskLedger | null }) {
     this.#paths = options.paths;
     this.#accounts = options.accounts;
     this.#kind = options.kind;
@@ -161,6 +167,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     this.#proxyRoot = options.proxyRoot ?? options.paths.root;
     this.#chatOnly = options.chatOnly ?? false;
     this.#knowledge = options.knowledge ?? null;
+    this.#ledger = this.#kind === "serve" && !this.#chatOnly ? options.privateTaskLedger ?? null : null;
   }
 
   async ensure(userId: string): Promise<AccountWorkerHandle> {
@@ -190,7 +197,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         userId, ready: Promise.withResolvers<AccountWorkerHandle>(), handle: null, child: null,
         relay: { message: null, disconnect: null, exit: null }, timer: null, drain: null,
         stopped: false, stop: null, readyAt: null, integrationDigest: null,
-        provisionsDigest: null, reconfiguring: false,
+        provisionsDigest: null, reconfiguring: false, privateTask: null,
       };
       this.#workers.set(userId, worker);
       void worker.ready.promise.catch(() => {});
@@ -297,6 +304,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
           && typeof worker.child?.send === "function",
         send: response => { if (!worker.stopped) worker.child?.send?.(response); },
       })) return;
+      if (layout !== null && worker.privateTask?.handle(message) === true) return;
       if (worker.handle !== null) return;
       try {
         const handle = readiness(message);
@@ -306,6 +314,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         }
         worker.handle = handle;
         worker.readyAt = Date.now();
+        worker.privateTask?.startPump();
         if (worker.timer !== null) clearTimeout(worker.timer);
         worker.timer = null;
         // Keep the fixed-purpose binding branch alive after readiness.
@@ -319,6 +328,16 @@ export class AccountWorkerManager implements AccountWorkerPool {
     worker.timer = setTimeout(() => this.#fail(worker, "Account worker startup timed out"), STARTUP_MS);
     try {
       layout = prepareAccountTenant(this.#paths, worker.userId);
+      const ledger = this.#ledger;
+      if (ledger !== null) {
+        const prepared = layout;
+        worker.privateTask = new PrivateTaskParentLink({
+          accountId: worker.userId, layout: prepared, ledger,
+          allowed: () => !this.#closed && !worker.stopped && this.#workers.get(worker.userId) === worker
+            && this.#enabled(worker.userId) && typeof worker.child?.send === "function",
+          send: response => { if (!worker.stopped) worker.child?.send?.(response); },
+        });
+      }
       const environment = accountWorkerEnvironment(layout);
       if (this.#chatOnly) environment.VOXLOOM_CHAT_WORKER = "1";
       const proxy = ensureLlmProxy(this.#proxyRoot);
@@ -374,6 +393,8 @@ export class AccountWorkerManager implements AccountWorkerPool {
     if (worker.stop) return worker.stop;
     worker.stopped = true;
     worker.handle = null;
+    worker.privateTask?.stop();
+    worker.privateTask = null;
     worker.relay.message = worker.relay.disconnect = worker.relay.exit = null;
     if (worker.timer !== null) clearTimeout(worker.timer);
     worker.timer = null;

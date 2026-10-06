@@ -1110,6 +1110,23 @@ export class AdminService {
     );
   }
 
+  setInstallationTaskMode(
+    installationId: string,
+    taskMode: "conversation" | "private_task",
+    expectedRevision: number,
+  ): ConversationInstallation {
+    this.installation(installationId);
+    return revisionChecked(
+      () =>
+        this.#registry.setInstallationTaskMode(
+          installationId,
+          taskMode,
+          expectedRevision,
+        ),
+      () => this.installation(installationId).revision,
+    );
+  }
+
   setInstallationWebAccess(
     installationId: string,
     webAccessEnabled: boolean,
