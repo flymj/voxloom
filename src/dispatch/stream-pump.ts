@@ -31,8 +31,8 @@ const SNAPSHOT_PAGE_LIMIT = 500;
 
 export interface StreamSendPort {
   capabilities(connectionId: string): ChannelCapabilities & { isolatesStaleUpdates: boolean };
-  startStream(input: StreamStart): Promise<void>;
-  updateStream(input: StreamUpdate): Promise<void>;
+  startStream(input: StreamStart): Promise<SendReceipt | void>;
+  updateStream(input: StreamUpdate): Promise<SendReceipt | void>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
 }
 
@@ -50,6 +50,13 @@ export interface RunEventLogProjection {
   finalBody(taskId: string): string | null;
 }
 
+export interface StreamTraceStep {
+  kind: string;
+  title: string;
+  detail?: Record<string, unknown>;
+  level?: "info" | "warn" | "error";
+}
+
 export interface StreamDeliveryPumpPorts {
   ledger: StreamLedgerPort;
   log: RunEventLogProjection;
@@ -59,6 +66,7 @@ export interface StreamDeliveryPumpPorts {
   throttleMs?: number;
   updateTimeoutMs?: number;
   consoleUrl?: string;
+  trace?: (step: StreamTraceStep) => void;
 }
 
 export function buildCardPayload(input: {
@@ -94,10 +102,12 @@ export class StreamDeliveryPump {
   readonly #throttleMs: number;
   readonly #updateTimeoutMs: number;
   readonly #consoleUrl: string;
+  readonly #tracePort: ((step: StreamTraceStep) => void) | undefined;
   readonly #inflight = new Map<string, InflightSend>();
   readonly #lastUpdateAt = new Map<string, number>();
   readonly #facts = new Map<string, VisibilityFacts>();
   readonly #quarantined = new Set<string>();
+  readonly #bodyBlocked = new Set<string>();
   readonly #created = new Set<string>();
   readonly #known = new Set<string>();
   #unsubscribe: (() => void) | null = null;
@@ -113,6 +123,7 @@ export class StreamDeliveryPump {
     this.#throttleMs = ports.throttleMs ?? DEFAULT_THROTTLE_MS;
     this.#updateTimeoutMs = ports.updateTimeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
     this.#consoleUrl = ports.consoleUrl ?? "/console";
+    this.#tracePort = ports.trace;
   }
 
   start(): void {
@@ -154,7 +165,7 @@ export class StreamDeliveryPump {
       if (this.#quarantined.has(streamId)) continue;
       const facts = this.#visibility(streamId);
       const previous = this.#facts.get(streamId);
-      if (previous !== undefined && !recheckAllows(previous, facts)) continue;
+      if (previous !== undefined && !recheckAllows(previous, facts)) this.#bodyBlocked.add(streamId);
       this.#facts.set(streamId, facts);
       const inflight = this.#inflight.get(streamId);
       if (inflight !== undefined) {
@@ -168,6 +179,11 @@ export class StreamDeliveryPump {
       }
       const claim = this.#ledger.claimStreamSend(OWNER, streamId);
       if (claim === null) continue;
+      const blocked = this.#bodyBlocked.has(streamId);
+      if (blocked && !claim.terminal) {
+        this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry" });
+        continue;
+      }
       const created = this.#created.has(streamId) || record.createState === "created";
       const lastUpdate = this.#lastUpdateAt.get(streamId);
       if (!claim.terminal && created && lastUpdate !== undefined && now - lastUpdate < this.#throttleMs) {
@@ -175,7 +191,7 @@ export class StreamDeliveryPump {
         continue;
       }
       this.#inflight.set(streamId, { version: claim.version, startedAt: now });
-      const content = this.#cardContent(record, claim, facts);
+      const content = this.#cardContent(record, claim, facts, blocked);
       if (!created) {
         void this.#deliver(streamId, claim, this.#send.startStream({
           target: this.#target(record),
@@ -205,14 +221,19 @@ export class StreamDeliveryPump {
   async #deliver(
     streamId: string,
     claim: StreamClaimView,
-    call: Promise<void>,
+    call: Promise<SendReceipt | void>,
     status: "created" | "updated",
   ): Promise<void> {
     try {
-      await call;
-      this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status, receipt: streamId });
+      const receipt = await call;
+      const receiptId = typeof receipt === "object" && receipt !== null ? receipt.providerMessageId : undefined;
+      this.#ledger.settleStreamSend(OWNER, streamId, claim.version, {
+        status,
+        ...(receiptId === undefined ? {} : { receipt: receiptId }),
+      });
       this.#inflight.delete(streamId);
       if (status === "created") this.#created.add(streamId);
+      if (claim.terminal) this.#markTerminal(streamId, claim.version);
     } catch (error) {
       const code = channelDeliveryCode(error);
       this.#inflight.delete(streamId);
@@ -222,6 +243,7 @@ export class StreamDeliveryPump {
       }
       this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: code });
       this.#quarantined.add(streamId);
+      this.#degrade(streamId);
       await this.#fallback(streamId);
     }
   }
@@ -235,20 +257,51 @@ export class StreamDeliveryPump {
     }
     this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" });
     this.#quarantined.add(streamId);
+    this.#degrade(streamId);
     void this.#fallback(streamId);
   }
 
-  async #fallback(streamId: string): Promise<void> {
+  async #fallback(streamId: string): Promise<SendReceipt | null> {
     const record = this.#ledger.streamRecord(streamId);
-    if (record === null) return;
+    if (record === null) return null;
     const body = this.#log.finalBody(record.intakeId);
     const text = DEFAULT_PUBLIC_PATH_POLICY.sanitize(body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body);
-    await this.#send.sendFinalized({
-      target: this.#target(record),
-      idempotencyKey: `${streamId}:finalized`,
-      replyToMessageId: record.intakeId,
-      presentation: { kind: "text", text, format: "markdown" },
-    });
+    try {
+      return await this.#send.sendFinalized({
+        target: this.#target(record),
+        idempotencyKey: `${streamId}:finalized`,
+        replyToMessageId: record.intakeId,
+        presentation: { kind: "text", text, format: "markdown" },
+      });
+    } catch (error) {
+      this.#trace({
+        kind: "channel.stream_fallback_failed",
+        title: "流式通道回退成品消息失败",
+        detail: { stream_id: streamId, error_code: channelDeliveryCode(error) ?? "unknown" },
+        level: "error",
+      });
+      return null;
+    }
+  }
+
+  #markTerminal(streamId: string, version: number): void {
+    try {
+      this.#ledger.markStreamTerminal(streamId, version);
+    } catch { /* the terminal barrier is idempotent per version */ }
+  }
+
+  #degrade(streamId: string): void {
+    try {
+      this.#ledger.setStreamDegraded(streamId, true);
+    } catch { /* the degraded flag is best effort */ }
+  }
+
+  #trace(step: StreamTraceStep): void {
+    const trace = this.#tracePort;
+    if (trace === undefined) return;
+    try {
+      trace(step);
+    } catch { /* the trace is best effort */ }
   }
 
   #target(record: StreamRecordView): MessageTarget {
@@ -262,30 +315,43 @@ export class StreamDeliveryPump {
     };
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts): string {
-    const page = this.#log.readPage(record.intakeId, 0, SNAPSHOT_PAGE_LIMIT);
+  #tailPage(taskId: string): ReadPage {
+    let page = this.#log.readPage(taskId, 0, SNAPSHOT_PAGE_LIMIT);
+    while (page.next !== null) page = this.#log.readPage(taskId, page.next, SNAPSHOT_PAGE_LIMIT);
+    return page;
+  }
+
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): string {
+    const page = this.#tailPage(record.intakeId);
     const committed: string[] = [];
     let candidate: string | null = null;
     let stage: StageCode | null = null;
     for (const logged of page.events) {
       const event = logged.event;
-      if (event.kind === "body.commit") {
-        committed.push(event.text);
-        candidate = null;
-      } else if (event.kind === "body.delta") {
-        candidate = `${candidate ?? ""}${event.delta}`;
-      } else if (event.kind === "body.reset") {
-        candidate = null;
-      } else if (event.kind === "stage") {
-        stage = event.code;
+      if (event.kind === "stage") stage = event.code;
+    }
+    if (claim.terminal) {
+      const final = this.#log.finalBody(record.intakeId);
+      if (final !== null && final.trim() !== "") committed.push(final);
+    } else {
+      for (const logged of page.events) {
+        const event = logged.event;
+        if (event.kind === "body.commit") {
+          committed.push(event.text);
+          candidate = null;
+        } else if (event.kind === "body.delta") {
+          candidate = `${candidate ?? ""}${event.delta}`;
+        } else if (event.kind === "body.reset") {
+          candidate = null;
+        }
       }
     }
-    const allowsCommitted = eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
-    const allowsCandidate = eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
+    const allowsCommitted = !blocked && eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+    const allowsCandidate = !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
     const payload = buildCardPayload({
       committed: allowsCommitted ? committed : [],
       candidate: allowsCandidate ? candidate : null,
-      degraded: claim.degraded,
+      degraded: claim.degraded || blocked,
       stageText: stage === null ? "" : STAGE_TEXT[stage],
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
