@@ -30,7 +30,9 @@ const GID = process.getgid!();
 const REPO = join(import.meta.dir, "..");
 const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
+const releases: Array<() => void> = [];
+// Unblock simulated upstream requests before stopping services that await them.
+afterEach(async () => { for (const release of releases.splice(0)) release(); for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
 type Step = "search" | "ask" | "fail" | "hold";
@@ -39,7 +41,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   const log = { requests: [] as string[] };
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
-  cleanups.push(() => release());
+  releases.push(release);
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
