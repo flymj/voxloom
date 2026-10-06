@@ -37,24 +37,44 @@ const traceCalls = (h: any) => h.calls.filter((c: any) => c.path.includes("/trac
 const page = (steps: unknown[], hasMore = false) => ({ taskId: id, steps, nextAfter: (steps.at(-1) as any)?.seq ?? 0, hasMore, total: steps.length });
 
 describe("执行轨迹", () => {
-  test("is not read until 执行过程 is opened; then every step is listed with level, origin, kind and folded detail", async () => {
+  test("task telemetry uses one row per event and opens readable details and complete trace", async () => {
+    const h = await open("failed", after => page(failedSteps.filter(item => item.seq > after)));
+    tab(h, "Telemetry").click(); await flush();
+    const rows = cls(h, "telemetry-row");
+    expect(rows).toHaveLength(5);
+    expect(cls(h, "telemetry-scroll")).toHaveLength(1);
+    expect(cls(h, "telemetry-table")[0].querySelectorAll("pre")).toHaveLength(0);
+    rows[3].click();
+    const dialog = cls(h, "telemetry-dialog")[0];
+    expect(dialog.open).toBe(true);
+    expect(dialog.textContent).toContain("upstream 502 bad gateway");
+    expect(dialog.querySelectorAll("pre")).toHaveLength(0);
+    h.button("关闭").click();
+    expect(cls(h, "telemetry-dialog")).toHaveLength(0);
+    h.button("只看异常").click();
+    h.button("完整 trace").click();
+    expect(cls(h, "telemetry-dialog")[0].querySelectorAll("pre")[0].textContent).toContain("provider_stream_failed");
+    expect(cls(h, "telemetry-dialog")[0].querySelectorAll("pre")[0].textContent).toContain("整理本周周报");
+    h.dispose();
+    expect(cls(h, "telemetry-dialog")).toHaveLength(0);
+  });
+
+  test("is not read until Telemetry is opened; event rows filter by severity and refresh incrementally", async () => {
     const h = await open("failed", after => page(failedSteps.filter(item => item.seq > after)));
     expect(traceCalls(h)).toEqual([]);
-    tab(h, "执行过程").click(); await flush();
+    tab(h, "Telemetry").click(); await flush();
     expect(traceCalls(h)).toEqual(["?after=0&limit=500"]);
-    const rows = cls(h, "trace-step");
+    const rows = cls(h, "telemetry-row");
     expect(rows).toHaveLength(5);
-    expect(rows[3].className).toBe("trace-step error");
+    expect(rows[3].className).toBe("telemetry-row error");
     expect(rows[3].textContent).toContain("运行失败：provider_stream_failed");
-    expect(rows[3].textContent).toContain("#4 · Agent · run.failed");
-    expect(rows[3].querySelectorAll(".trace-text")[0].textContent).toBe("upstream 502 bad gateway");
-    expect(rows[3].querySelectorAll("pre")[0].textContent).toContain("\"code\": \"provider_stream_failed\"");
-    expect(rows[0].textContent).toContain("#1 · 控制台 · task.admitted");
-    expect(rows[2].querySelectorAll(".event-dot")[0].className).toBe("event-dot wait");
+    expect(rows[3].textContent).toContain("run.failed");
+    expect(rows[0].textContent).toContain("task.admitted");
+    expect(rows[2].textContent).toContain("提醒");
     expect(cls(h, "trace-status")[0].textContent).toBe("共 5 步");
     // 只看异常 keeps warnings and errors; 刷新轨迹 only asks for steps it has not seen.
     h.button("只看异常").click();
-    expect(cls(h, "trace-step").map((row: any) => row.className)).toEqual(["trace-step warn", "trace-step error", "trace-step error"]);
+    expect(cls(h, "telemetry-row").map((row: any) => row.className)).toEqual(["telemetry-row warn", "telemetry-row error", "telemetry-row error"]);
     h.button("刷新轨迹").click(); await flush();
     expect(traceCalls(h).at(-1)).toBe("?after=5&limit=500");
     h.dispose();
@@ -66,20 +86,20 @@ describe("执行轨迹", () => {
     h.button("查看原因").click(); await flush();
     const reasons = cls(h, "trace-reasons")[0];
     expect(reasons.querySelectorAll(".trace-step").map((row: any) => row.querySelectorAll(".timeline-head")[0].children[0].textContent)).toEqual(["运行失败：provider_stream_failed", "任务失败：runtime_failed"]);
-    expect(reasons.textContent).toContain("完整步骤见「执行过程」中的执行轨迹。");
+    expect(reasons.textContent).toContain("完整步骤见「Telemetry」。");
     h.dispose();
   });
 
   test("pages are followed; a failed or malformed read says so and never guesses", async () => {
     const paged = await open("completed", after => after === 0 ? page(failedSteps.slice(0, 2), true) : page(failedSteps.slice(2).filter(item => item.seq > after)), { result: { text: "ok", completedAt: Date.now() } });
-    tab(paged, "执行过程").click(); await flush();
+    tab(paged, "Telemetry").click(); await flush();
     expect(traceCalls(paged)).toEqual(["?after=0&limit=500", "?after=2&limit=500"]);
-    expect(cls(paged, "trace-step")).toHaveLength(5);
+    expect(cls(paged, "telemetry-row")).toHaveLength(5);
     paged.dispose();
     for (const bad of [new Error("down"), { ...page(failedSteps), taskId: other }, page([{ ...failedSteps[0], level: "fatal" }]), page([failedSteps[1], failedSteps[0]])]) {
       const h = await open("failed", () => bad);
-      tab(h, "执行过程").click(); await flush();
-      expect(cls(h, "trace-step")).toHaveLength(0);
+      tab(h, "Telemetry").click(); await flush();
+      expect(cls(h, "telemetry-row")).toHaveLength(0);
       expect(cls(h, "trace-status")[0].textContent).toBe("轨迹读取失败，请重试。");
       h.dispose();
     }
@@ -88,12 +108,12 @@ describe("执行轨迹", () => {
   test("a running task follows new steps by itself and stops at the final step", async () => {
     let available = 2;
     const h = await open("running", after => page(failedSteps.slice(0, available).filter(item => item.seq > after)));
-    tab(h, "执行过程").click(); await flush();
-    expect(cls(h, "trace-step")).toHaveLength(2);
+    tab(h, "Telemetry").click(); await flush();
+    expect(cls(h, "telemetry-row")).toHaveLength(2);
     expect(cls(h, "trace-status")[0].textContent).toBe("共 2 步 · 自动刷新中");
     available = 5;
     await new Promise(resolve => setTimeout(resolve, 2_700)); await flush();
-    expect(cls(h, "trace-step")).toHaveLength(5);
+    expect(cls(h, "telemetry-row")).toHaveLength(5);
     expect(cls(h, "trace-status")[0].textContent).toBe("共 5 步");
     const calls = traceCalls(h).length;
     await new Promise(resolve => setTimeout(resolve, 2_700)); await flush();

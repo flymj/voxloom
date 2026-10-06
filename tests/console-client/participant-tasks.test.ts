@@ -115,13 +115,13 @@ describe("selection and routes", () => {
     const { h } = await open({ taskId: ids[1]!, detail: task(ids[1]!, "running", {}, "分析流水线失败原因"), tasks: [task(ids[0]!, "completed", { result: null })] });
     expect(rows(h)).toHaveLength(1); expect(rows(h)[0].classList.contains("active")).toBe(false); expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toContain("分析流水线失败原因");
   });
-  test("detail head: badge, short TASK id, meta and the two tabs", async () => {
+  test("detail head: badge, short TASK id, meta and task detail tabs", async () => {
     const { h } = await open({ taskId: ids[1]! });
     const detail = cls(h, "detail")[0];
     expect(detail.querySelectorAll(".badge")[0].textContent).toBe("进行中"); expect(detail.querySelectorAll(".detail-id")[0].textContent).toBe("TASK " + ids[1]!.slice(0, 8));
     const meta = detail.querySelectorAll("dl")[0]; expect(meta.className).toContain("detail-meta");
     for (const t of ["发起位置", "网页", "服务 Agent", "周报助手", "结果范围", "仅本人可见"]) expect(meta.textContent).toContain(t);
-    expect(cls(h, "detail-tabs")[0].querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["任务与结果", "执行过程"]);
+    expect(cls(h, "detail-tabs")[0].querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["任务与结果", "执行过程", "Telemetry"]);
   });
 });
 

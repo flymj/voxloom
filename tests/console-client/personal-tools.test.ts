@@ -12,7 +12,7 @@ async function click(h: any, text: string) { h.button(text).click(); await flush
 
 // Issuing twice, storing the secret, or keeping a retained control after close is a credential leak.
 /** The only buttons the read-only task page has: head, filters and detail tabs. No owner command is among them. */
-const layoutButtons = ["重新读取我的任务", "开始新任务", "全部", "待我处理", "进行中", "已完成", "任务与结果", "执行过程"];
+const layoutButtons = ["重新读取我的任务", "开始新任务", "全部", "待我处理", "进行中", "已完成", "任务与结果", "执行过程", "Telemetry"];
 test("Key issue uses strict empty body, shows once, scrubs retained control on close, and revokes exact metadata", async () => {
   let issued = false, revoked = false;
   const h = await featureHarness("./features/personal-account/access-keys.ts", "createAccessKeys", async (path, options) => {
@@ -125,7 +125,7 @@ test("task approval target/effect and selected external identity stay read-only 
   value.approvals = [{ operationId: tokenId, requestId: taskId, actionId: "dws.todo.self.create", digest: "b".repeat(64), provider: "dws", bindingGeneration: 3, approvalClass: "caller_exact", targetSummary: "Exact selected destination", effectSummary: "Create the requested TODO", approvalId: tokenId, operationRevision: 1, revision: 1, state: "pending", createdAt: 1700000000000, expiresAt }];
   value.runtimeId = "PRIVATE_RUNTIME"; value.receipt = "PRIVATE_RECEIPT"; value.rawOutput = "PRIVATE_RESULT";
   const h = await tasksHarness(async () => value, taskId); await h.page.refresh(); h.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === "执行过程").click(); expect(h.page.node.textContent).toContain("Exact selected destination"); expect(h.page.node.textContent).toContain("Create the requested TODO"); expect(h.page.node.textContent).toContain("Selected worker"); expect(h.page.node.textContent).toContain("external-person"); expect(h.page.node.textContent).not.toContain("PRIVATE");
-  expect(h.calls.every(c => !c.options?.method)).toBe(true); expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).toEqual([...layoutButtons, "刷新轨迹", "只看异常"]); h.dispose(); // the trace controls only read
+  expect(h.calls.every(c => !c.options?.method)).toBe(true); expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).toEqual([...layoutButtons]); h.dispose(); // the trace controls only read
 });
 
 for (const status of ["not_connected", "connected", "expired", "revoking", "unsupported"]) test(`cached work account ${status} is not inferred from capability readiness`, async () => {
