@@ -245,6 +245,7 @@ export class StreamDeliveryPump {
       this.#quarantined.add(streamId);
       this.#degrade(streamId);
       await this.#fallback(streamId);
+      if (claim.terminal) this.#markTerminal(streamId, claim.version);
     }
   }
 
@@ -264,7 +265,10 @@ export class StreamDeliveryPump {
   async #fallback(streamId: string): Promise<SendReceipt | null> {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null) return null;
-    const body = this.#log.finalBody(record.intakeId);
+    const facts = this.#visibility(streamId);
+    const bodyAllowed = !this.#bodyBlocked.has(streamId) &&
+      eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+    const body = bodyAllowed ? this.#log.finalBody(record.intakeId) : null;
     const text = DEFAULT_PUBLIC_PATH_POLICY.sanitize(body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body);
     try {
       return await this.#send.sendFinalized({
@@ -323,6 +327,7 @@ export class StreamDeliveryPump {
 
   #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): string {
     const page = this.#tailPage(record.intakeId);
+    const logMissing = page.expired || page.events.length === 0;
     const committed: string[] = [];
     let candidate: string | null = null;
     let stage: StageCode | null = null;
@@ -351,7 +356,7 @@ export class StreamDeliveryPump {
     const payload = buildCardPayload({
       committed: allowsCommitted ? committed : [],
       candidate: allowsCandidate ? candidate : null,
-      degraded: claim.degraded || blocked,
+      degraded: claim.degraded || blocked || (logMissing && !claim.terminal),
       stageText: stage === null ? "" : STAGE_TEXT[stage],
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);

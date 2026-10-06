@@ -3,6 +3,7 @@ import type { ReadPage } from "../../src/accounts/personal-tools/run-events/log-
 import type { LoggedEvent, UserRunEvent } from "../../src/accounts/personal-tools/run-events/model.ts";
 import type { VisibilityFacts } from "../../src/accounts/personal-tools/run-events/visibility.ts";
 import type { ChannelCapabilities, FinalizedSend, SendReceipt, StreamStart, StreamUpdate } from "../../src/channels/contracts.ts";
+import { PrivateTaskSendRejected } from "../../src/dispatch/private-task-delivery.ts";
 
 export interface FakeStreamCall { op: "start" | "update" | "final"; streamId?: string; content?: string }
 export interface FakeStreamRecord { quarantined: boolean; acked: number; terminal: number | null; degraded: boolean; created: boolean; providerReceipt: string | null }
@@ -26,6 +27,7 @@ export interface FakeStreamLedger {
   advance(ms: number): void;
   publish(input: { version: number; body: string }): void;
   publishTerminal(version: number): void;
+  expireLog(): void;
   record(streamId: string): FakeStreamRecord;
   claimStreamSend(owner: string, streamId: string): StreamClaimView | null;
   settleStreamSend(owner: string, streamId: string, version: number, result: SettleStreamSendInput): void;
@@ -52,6 +54,7 @@ let activeLedger: FakeStreamLedger | null = null;
 
 export function fakeStreamLedger(): FakeStreamLedger {
   let time = 0;
+  let logExpired = false;
   const listeners = new Set<() => void>();
   const streams = new Map<string, StreamState>();
   const events: UserRunEvent[] = [];
@@ -73,6 +76,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
     facts: { conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true },
     log: {
       readPage(taskId, after, limit) {
+        if (logExpired) return { events: [], next: null, expired: true };
         const all: LoggedEvent[] = events.map((event, index) => ({ readSeq: index + 1, source: { taskId, runRound: 1, sourceSeq: index + 1 }, event, at: 0 }));
         const remaining = all.filter(entry => entry.readSeq > after);
         const page = remaining.slice(0, limit);
@@ -104,6 +108,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
       state(STREAM_ID).versions.push({ version, terminal: true });
       events.push({ kind: "terminal", code: "completed" });
     },
+    expireLog() { logExpired = true; },
     record(streamId) {
       const current = state(streamId);
       return { quarantined: current.quarantined, acked: current.acked, terminal: current.terminal, degraded: current.degraded, created: current.created, providerReceipt: current.receipt };
@@ -151,7 +156,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
   return ledger;
 }
 
-export function fakeStreamPort(options: { isolatesStaleUpdates: boolean; timeoutOn?: number; failFinalized?: boolean }): FakeStreamPort {
+export function fakeStreamPort(options: { isolatesStaleUpdates: boolean; timeoutOn?: number; failFinalized?: boolean; failUpdateOn?: number }): FakeStreamPort {
   const calls: FakeStreamCall[] = [];
   const port: FakeStreamPort = {
     calls,
@@ -174,6 +179,7 @@ export function fakeStreamPort(options: { isolatesStaleUpdates: boolean; timeout
     updateStream(input) {
       calls.push({ op: input.final ? "final" : "update", streamId: input.streamId, content: input.content });
       if (options.timeoutOn === calls.length) return new Promise<void>(() => {});
+      if (options.failUpdateOn === calls.length) return Promise.reject(new PrivateTaskSendRejected("stream update rejected", "robot_content_rejected"));
       activeLedger?.settleInflight(input.streamId, "updated");
       return Promise.resolve({ providerMessageId: `msg-${calls.length}`, mode: "proactive" });
     },
