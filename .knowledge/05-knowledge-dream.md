@@ -105,6 +105,27 @@ KnowLoom、LLM wiki、RAG 或任何 MCP server；VoxLoom 只消费返回的 mark
 - 实现方契约全文即：3 个 tool 名 + 上述参数 + text content 返回；检索策略
   （向量、词法、LLM wiki 等）完全由 server 自决，VoxLoom 透明消费。
 
+## 知识库来源与引用
+
+Agent 的 `knowloomKbs` 可以引用三类来源的 KB，由账号作用域代理按引用前缀路由：
+
+- `self`：本账号自己的 KnowLoom 租户，引用为裸 `kbId`（兼容既有数据）。
+- `p:<knowledgeId>`：管理员下发的源，引用为 `p:<knowledgeId>/<kbId>`。
+- `u:<sourceId>`：用户自加的 KnowLoom KB MCP（url + token，token 存凭据库），引用为 `u:<sourceId>/<kbId>`。
+
+其他写法在保存 Agent 时被拒绝（`kb_source_unknown` 等校验）。运行期可用的 KB 仍是
+Agent 配置、安装授权与源可见集合的交集，每次读取重算。
+
+下发是管理员到账号的单向流程：管理员建用户组并维护成员 → 在知识供给里把某账号租户的
+若干 KB 授权给用户组 → 根进程为每个成员账号向源租户签发一把只含该 KB 集合的受限 token
+（principal 为 `voxloom:<accountId>:<knowledgeId>`）→ 写入该账号根目录
+`provisions.json` 的 `knowledge` 段 → 账号的作用域代理读取并使用它。
+账号侧不能修改该段，也拿不到源租户的根 token；根侧状态只保存摘要。
+
+撤销：组成员变更、KB 集合变更、供给删除或账号禁用后，根进程重新对账，在源上撤销该
+principal 的 token（源返回 401）并清除账号侧条目。两者任一生效即读不到，
+不需要重启或重新发布 Agent；同一 scope 的下一次 `search` 会被拒绝。
+
 ## 动态沉淀（conversation observer）
 
 - 绑定 installation 保留 provider 实际投递的每条消息（含非 @ 群消息）。

@@ -126,7 +126,7 @@ KnowLoom has versioned control REST for sessions, KB registration, job submissio
 
 Its current catalog record has no application-user owner/ACL fields. The control token is process-level; catalog reads are not tenant-filtered. Some non-control upload/Gem routes have different guard coverage. Do not put that token or those routes directly behind an authenticated Console page and call it tenant isolation.
 
-VoxLoom currently integrates the MCP read side. External supervision already provisions per-account authenticated MCP children, but this is not the new self-service write boundary. The runtime currently installs the resolved MCP endpoint directly; a scope-proxy implementation exists but was not found wired into production. Agent KB selection text must not be described as an enforced read ACL without completing that wiring and testing it.
+VoxLoom currently integrates the MCP read side. External supervision already provisions per-account authenticated MCP children, but this is not the new self-service write boundary. The runtime currently installs the resolved MCP endpoint directly; the scope proxy is wired in `src/app.ts` and routes across the account's own tenant, administrator-provisioned sources and user-added sources. The KnowLoom MCP enforces per-token KB allowlists, so a token issued for one entitlement cannot read other KBs; the proxy additionally filters provisioned sources by their granted KB ids.
 
 KnowLoom imports raw files into workspaces and records partial provenance. Releases carry normalized content and build checksums, but do not automatically carry all original raw versions and source ledgers. Path-derived IDs and refresh deletion behavior are unsuitable as the identity/reconciliation model for a partially fetched DWS tree.
 
@@ -253,7 +253,7 @@ Aggregation windows have explicit timezone, inclusivity and denominators. Exclud
 
 | Object | Authority/owner | Must not imply |
 | --- | --- | --- |
-| KB and source manifest | Knowledge control plane, scoped to authenticated KB owner/delegate | Machine-wide catalog visibility grants every account access |
+| KB and source manifest | KB owner's tenant; platform admin assigns KBs to user groups via knowledge provisions; each entitled account receives a KnowLoom token restricted to those KB ids | A token for one entitlement grants any other KB; the account can widen its own grant |
 | Original document versions and stable links | KB | Agent/session lifetime owns the only copy |
 | Source scan scope and logical schedule | KB source | A routine prompt is the durable synchronization definition |
 | DWS OAuth material | Account connector vault | Credentials travel in KB manifests or reach the model |
