@@ -282,23 +282,19 @@ export class PersonalHttp {
       : Response.json(parsed.data, { status, headers: HEADERS });
   }
 
-  /** Owner- and release-checked paginated read of the task's run-event log; expired pages are 410, never empty. */
+  /** Owner- and release-checked paginated read of the task's run-event log; unknown tasks are 404, expired pages 410. */
   async #eventsPage(request: Request, userId: string, taskId: string, query: { after: number; limit: number }): Promise<Response> {
     const port = this.runEvents;
     if (port === null) fail("unavailable");
     this.#user(request, userId);
-    let view: PersonalTaskView | null = null;
+    let view: PersonalTaskView;
     try { view = await this.service.task(userId, taskId); }
     catch (error) {
-      const code = ownErrorCode(error, PersonalControlError.prototype);
-      if (code !== "NOT_FOUND" && code !== "INVALID_INPUT") throw error;
+      if (ownErrorCode(error, PersonalControlError.prototype) !== "NOT_FOUND") throw error;
+      return fail("not_found");
     }
     this.#user(request, userId);
     const forbidden = Response.json({ error: "events_forbidden" }, { status: 403, headers: HEADERS });
-    if (view === null) {
-      if (port.log.readPage(taskId, query.after, query.limit).expired) fail("not_found");
-      return forbidden;
-    }
     if (view.request.userId !== userId) return forbidden;
     if (!port.approvalActive(taskId)) return forbidden;
     const page = port.log.readPage(taskId, query.after, query.limit);

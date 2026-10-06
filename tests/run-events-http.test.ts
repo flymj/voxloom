@@ -13,7 +13,13 @@ test("events page requires owner and honours cursor", async () => {
     expect(other.status).toBe(403);
     const gone = await fx.request("GET", `/tasks/${fx.taskId}/events?after=0&limit=10`, fx.ownerToken, { revoked: true });
     expect(gone.status).toBe(403);
-    const expired = await fx.request("GET", `/tasks/missing-task/events?after=3&limit=10`, fx.ownerToken);
+    const strangerNoLog = await fx.request("GET", `/tasks/${fx.noLogTaskId}/events?after=0&limit=10`, fx.strangerToken);
+    expect(strangerNoLog.status).toBe(403);
+    const expired = await fx.request("GET", `/tasks/${fx.noLogTaskId}/events?after=3&limit=10`, fx.ownerToken);
     expect(expired.status).toBe(410);
+    const missing = await fx.request("GET", `/tasks/${fx.absentTaskId}/events?after=0&limit=10`, fx.ownerToken);
+    expect(missing.status).toBe(404);
+    const noncanonical = await fx.request("GET", `/tasks/${fx.noLogTaskId.toUpperCase()}/events?after=0&limit=10`, fx.ownerToken);
+    expect(noncanonical.status).toBe(400);
   } finally { await fx.close(); }
 });
