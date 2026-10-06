@@ -6,7 +6,7 @@ import {
 } from "@aerie/agent-core/general-personal-tools";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
-import type { GenericRunInput, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
+import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { buildPersonalAgentRun, type PersonalAgentLoader } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
@@ -15,7 +15,11 @@ import { DwsAccountLifecycle } from "./dws-auth.ts";
 import { createDwsActionDriver } from "./dws-driver.ts";
 import { DwsInflightRegistry } from "./dws-inflight.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
-import { createPersonalParentPort, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
+import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
+import { RunEventLog } from "./run-events/log-store.ts";
+import { ParentEventSink } from "./run-events/parent-sink.ts";
+import { RunEventProducer } from "./run-events/producer.ts";
+import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
@@ -128,6 +132,12 @@ interface Tracked {
   privateRoute: PrivateModelRoute | null;
   /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
   projector: RunTraceProjector;
+  /** Execution round counter: every dispatch and every reply resume increments it; the event source identity carries it. */
+  runRound: number;
+  /** Producer of the current round; null before the first execution opens a round. */
+  producer: RunEventProducer | null;
+  /** Parent sink of the current round: persists the producer's batches into the run-event log. */
+  sink: ParentEventSink | null;
 }
 
 export interface PersonalToolsServiceOptions {
@@ -249,6 +259,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #store: PersonalControlStore;
   readonly #resolveAgent: PersonalToolsServiceOptions["resolveAgent"];
   readonly #execution: PersonalExecutionWiring | null;
+  readonly #runEventLog: RunEventLog;
   readonly #tracked = new Map<string, Tracked>();
   readonly #byClient = new Map<string, Tracked>();
   /** Bounded record of final statuses of runs that ended in this process (oldest dropped first). */
@@ -277,6 +288,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
     this.#traces = traces;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
+    this.#runEventLog = new RunEventLog(options.platformRoot);
     this.#execution = options.execution ?? null;
     let dwsDriver: PersonalActionDriver | null = null;
     // Rehearsal never constructs the DWS runtime: no binary check, no credential directory, no driver.
@@ -585,6 +597,7 @@ export class PersonalToolsService implements PersonalHttpService {
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, projector: new RunTraceProjector(this.#traceMasks),
+      runRound: 0, producer: null, sink: null,
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -621,6 +634,8 @@ export class PersonalToolsService implements PersonalHttpService {
     let reason = "unexpected_error";
     try {
       if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; return; }
+      tracked.runRound += 1;
+      this.#openRunRound(tracked);
       const result = this.#inProcess !== null ? await this.#runInProcess(tracked, input) : await this.#runViaExecutor(tracked, input);
       if (result === null) { final = "cancelled"; reason = "owner_cancelled"; return; }
       tracked.runtimeRunId ??= result.runtimeRunId;
@@ -669,8 +684,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
-    }, onEvent: (event) => this.#noteSteps(tracked, tracked.projector.push(event)) });
+    }, onOutput: async (event) => { this.#pushOutput(tracked, event); },
+      onEvent: (event) => { this.#noteSteps(tracked, tracked.projector.push(event)); this.#pushEnvelope(tracked, event); } });
     this.#noteSteps(tracked, tracked.projector.flush());
+    await this.#drainProducer(tracked);
     return {
       runtimeRunId: result.runtimeRunId, status: result.status, resultText: result.resultText,
       waitingStatus: result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null,
@@ -737,11 +754,56 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     const runRef = tracked.runRef;
     const done = await link.awaitRun(runRef);
+    await this.#drainProducer(tracked);
     return {
       runtimeRunId: tracked.runtimeRunId ?? runRef, status: done.status, resultText: done.resultText ?? "",
       waitingStatus: done.waitingStatus ?? null,
       projectedStatus: async () => (await link.runStatus(runRef)).status,
     };
+  }
+
+  /** One producer and parent sink per execution round; a resume carries the previous round's checkpoint forward. */
+  #openRunRound(tracked: Tracked): void {
+    const sink = new ParentEventSink({ log: this.#runEventLog, taskId: tracked.requestId, userId: tracked.userId, isTerminal: () => tracked.final !== null });
+    const checkpoint = tracked.producer?.checkpoint() ?? null;
+    const producer = new RunEventProducer({
+      taskId: tracked.requestId, runRound: tracked.runRound,
+      sink: async (batch) => {
+        await sink.accept(batch);
+        producer.ackThrough(batch.source.at(-1)?.sourceSeq ?? 0);
+      },
+    });
+    if (checkpoint !== null) producer.restore(checkpoint);
+    tracked.sink = sink; tracked.producer = producer;
+  }
+
+  #pushOutput(tracked: Tracked, event: RuntimeOutputEvent): void {
+    tracked.producer?.push(projectOutputEvent(event));
+  }
+
+  #pushEnvelope(tracked: Tracked, envelope: Record<string, unknown>): void {
+    tracked.producer?.push(projectRunEnvelope(envelope));
+  }
+
+  /** Worker-returned `personal_run_user_events` envelope: the same producer entry as the in-process projections. */
+  #pushRunEvents(tracked: Tracked, envelope: unknown): void {
+    const parsed = parseRunUserEventsEnvelope(envelope);
+    if (parsed === null || parsed.taskId !== tracked.requestId || parsed.runRound !== tracked.runRound) return;
+    tracked.producer?.push(parsed.events);
+  }
+
+  /** Flush the round's producer; a failed write leaves its batches unacked for retransmit (degraded marking: Task 9). */
+  async #drainProducer(tracked: Tracked): Promise<void> {
+    try { await tracked.producer?.flush(); } catch { /* unacked batches retransmit on the next flush */ }
+  }
+
+  /**
+   * Production event-return port: executor workers hand their `personal_run_user_events` envelopes here (same entry
+   * as the in-process projections). Unknown runs, foreign tasks and foreign rounds are dropped.
+   */
+  pushRunUserEvents(runRef: string, envelope: unknown): void {
+    const tracked = this.#byRunRef.get(runRef);
+    if (tracked !== undefined) this.#pushRunEvents(tracked, envelope);
   }
 
   /**
@@ -947,6 +1009,9 @@ export class PersonalToolsService implements PersonalHttpService {
       return this.#view(userId, taskId);
     });
   }
+
+  /** The installation's run-event log; readers (event pages, delivery pump) share this one instance. */
+  get runEventLog(): RunEventLog { return this.#runEventLog; }
 
   /** Owner answer to the question the run is parked on. Resumes the SAME Runtime run in the same session scope. */
   async replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView> {

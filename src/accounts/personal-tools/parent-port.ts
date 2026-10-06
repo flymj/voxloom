@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { PersonalAction, PersonalAuthorityDecision, PersonalExecutionPort, PersonalRuntimeBinding } from "@aerie/agent-core/general-personal-tools";
+import { z } from "zod";
 import type { PersonalActionDriver, PersonalExecutionEvent } from "./action-driver.ts";
+import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES, type UserRunEvent } from "./run-events/model.ts";
 import { PersonalControlError, type PersonalControlStore } from "./control-store.ts";
 import { catalogAction } from "./control-validation.ts";
 import type { PersonalActionId, PersonalOperationView, PersonalRuntimeAssignment } from "./model.ts";
@@ -295,4 +297,35 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
   };
   Object.freeze(port);
   return { port, runs, waiters };
+}
+
+export const RUN_USER_EVENTS_ENVELOPE_TYPE = "personal_run_user_events";
+
+const userRunEventSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("status"), code: z.enum(STATUS_CODES) }).strict(),
+  z.object({ kind: z.literal("stage"), code: z.enum(STAGE_CODES) }).strict(),
+  z.object({ kind: z.literal("body.start"), outputId: z.string() }).strict(),
+  z.object({ kind: z.literal("body.delta"), outputId: z.string(), delta: z.string() }).strict(),
+  z.object({ kind: z.literal("body.reset"), outputId: z.string(), reasonCode: z.string() }).strict(),
+  z.object({ kind: z.literal("body.commit"), outputId: z.string(), text: z.string() }).strict(),
+  z.object({ kind: z.literal("question"), text: z.string() }).strict(),
+  z.object({ kind: z.literal("terminal"), code: z.enum(TERMINAL_CODES), resultOutputId: z.string().optional() }).strict(),
+]);
+
+/**
+ * Execution worker → parent run-user-event envelope. Strict: unknown or extra fields fail the parse, and the payload
+ * carries only Task 2 event JSON (no tool arguments, results or thinking text).
+ */
+export const personalRunUserEventsSchema = z.object({
+  type: z.literal(RUN_USER_EVENTS_ENVELOPE_TYPE),
+  taskId: z.string().min(1),
+  runRound: z.number().int().positive(),
+  events: z.array(userRunEventSchema),
+}).strict();
+
+export function parseRunUserEventsEnvelope(raw: unknown): { taskId: string; runRound: number; events: UserRunEvent[] } | null {
+  const parsed = personalRunUserEventsSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const { taskId, runRound, events } = parsed.data;
+  return { taskId, runRound, events: events as UserRunEvent[] };
 }
