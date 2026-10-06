@@ -12,19 +12,21 @@
 ## E0 verdict
 
 - 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 启动时读取，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
-- 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；人工按 gate 脚本联网验证通过后，改写同一路径再灰度。
+- 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；人工按 gate 脚本联网验证通过后，改写同一路径再灰度。verdict 在进程启动时读取一次，改写后需重启生效。
 
 ## 当前限制
 
-- `src/admin/console-server.ts` 构造 `ChannelTaskCoordinator` 尚未传入 streaming 端口与 `personalRunEventStreaming` 读取器：flag on 时生产仍不会进入 streaming（flag off 的 legacy 短路不受影响）。该装配属下一 stage 工作，灰度步骤在其完成前不可执行。
+- console 装配已向 `ChannelTaskCoordinator` 传入 streaming 端口与 `personalRunEventStreaming` 读取器（stage 2 S2-T1，`src/admin/channel-streaming-ports.ts`），灰度步骤可执行。
 
 ## 灰度步骤
 
 1. 单连接开启：仅在一个钉钉连接的部署上把 `personalRunEventStreaming` 置 `true` 并重启。
-2. 观察轨迹：任务 trace 中应出现 `channel.stream_mode_pending`（仅异常时）、`channel.delivery_queued` 且 `detail.mode = "streaming"`、`read_seq_from/read_seq_to` 区间连续；流式泵侧观察 `channel.stream_*` 轨迹步与卡片更新频率（受 verdict 的 `minUpdateIntervalMs` 节流）。
-3. 全量：单连接观察一个完整工作日无回退事件后，其余部署逐一开启。
+2. 观察轨迹：任务 trace 中应出现 `channel.delivery_queued` 且 `detail.mode = "streaming"`、`read_seq_from/read_seq_to` 区间连续；`channel.stream_mode_pending` 仅异常时出现；流式泵侧仅回退时出现 `channel.stream_fallback_visibility_failed` / `channel.stream_fallback_failed` 轨迹步；卡片更新频率受 verdict 的 `minUpdateIntervalMs` 节流。
+3. 观察账本：`voxloom channel intake` 的 stream 行给出每任务 mode、createState、target/acked/terminal 版本与 degraded（stream_record 不存失败码，失败码见上述 trace 步）。
+4. 全量：单连接观察一个完整工作日无回退事件后，其余部署逐一开启。
 
 ## 回退
 
 - 关开关（`personalRunEventStreaming = false`）并重启即回 legacy：新任务走现有 outbox 投递；已在流式模式下的在途任务重启后按 legacy 出口补发终态消息。
+- 核对点：重启后确认在途 streaming 任务的终态消息已按 legacy 补发（outbox 或 trace 可见成品消息），且 `voxloom channel intake` stream 行的 target/terminal 版本不再推进。
 - 流记录（ledger stream record）与事件日志保留不删，仅停止写入新版本，便于事后核对 readSeq 区间。
