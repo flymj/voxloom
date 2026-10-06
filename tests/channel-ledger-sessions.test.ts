@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ChannelLedgerError, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { ChannelLedgerError, ChannelTaskLedger, CHANNEL_LEDGER_SCHEMA_VERSION, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 
 const roots: string[] = [];
 const open: ChannelTaskLedger[] = [];
@@ -79,7 +79,7 @@ describe("ledger sessions", () => {
     expect(again.listIntake({ limit: 10 })).toHaveLength(1);
     expect(again.openSession(key()).epoch).toBe(1);
     again.close();
-    const raw2 = new Database(path); raw2.exec("PRAGMA user_version=5"); raw2.close();
+    const raw2 = new Database(path); raw2.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION + 1}`); raw2.close();
     expect(code(() => ChannelTaskLedger.open(root))).toBe("UNAVAILABLE");
   });
 });
