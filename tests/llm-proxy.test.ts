@@ -4,7 +4,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { MAX_REQUEST_BODY_BYTES, startLlmProxy, revokeLlmProxyToken } from "../src/admin/llm-proxy.ts";
+import { MAX_REQUEST_BODY_BYTES, ensureLlmProxy, startLlmProxy, revokeLlmProxyToken } from "../src/admin/llm-proxy.ts";
 import { readProvisionsRoot, withProviderProvision, writeProvisionsRoot } from "../src/config/provisions.ts";
 
 const roots: string[] = [];
@@ -583,4 +583,22 @@ test("truncated completion bodies never reach upstream and the proxy keeps servi
   const alive = await fetch(`${proxy.url}/p/shared/models`, { headers: { authorization: `Bearer ${token}` } });
   expect(alive.status).toBe(200);
   expect(seen).toEqual([]);
+});
+
+test("ensureLlmProxy never hands one root's proxy to a caller with another root", async () => {
+  const first = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-proxy-a-")));
+  const second = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-proxy-b-")));
+  const a = ensureLlmProxy(first);
+  const b = ensureLlmProxy(second);
+  try {
+    expect(b).not.toBe(a);
+    expect(ensureLlmProxy(first)).toBe(a);
+    expect(ensureLlmProxy(second)).toBe(b);
+    // Tokens are per root: one minted by the second root's proxy is unknown to the first root's.
+    const token = b.issueToken("someone");
+    expect(a.issueToken("someone")).not.toBe(token);
+  } finally {
+    await b.stop(); await a.stop();
+    rmSync(first, { recursive: true, force: true }); rmSync(second, { recursive: true, force: true });
+  }
 });

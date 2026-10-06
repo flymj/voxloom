@@ -63,7 +63,8 @@ describe("ledger v3", () => {
     first.close();
     const path = join(root, "control", "channel-tasks.sqlite");
     const db = new Database(path);
-    for (const c of ["result_robot_id", "result_robot_binding_id", "result_robot_note"]) db.exec(`ALTER TABLE intake DROP COLUMN ${c}`);
+    // A real v2 file has none of the later columns: drop them all, or the migration's ADD COLUMN meets a duplicate.
+    for (const c of ["result_robot_id", "result_robot_binding_id", "result_robot_note", "ingress_isolated"]) db.exec(`ALTER TABLE intake DROP COLUMN ${c}`);
     db.exec("PRAGMA user_version=2"); db.close();
     const again = ledgerOf(root);
     expect(again.getIntake(id)).toMatchObject({ resultRobot: null, resultRobotNote: null });
