@@ -30,6 +30,7 @@ export const workspaceRoutes = {
     label: "平台管理", defaultView: "accounts",
     views: [
       { view: "accounts", key: "accounts", label: "帐号管理" },
+      { view: "user-groups", key: "groups", label: "用户组" },
       { view: "shared-resources", key: "provisions", label: "共享资源" },
     ],
   },

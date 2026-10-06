@@ -13,7 +13,7 @@ const mappings = [
   ["robots", "resources/delivery-robots", "推送机器人"], ["workspaces", "resources/repositories", "代码仓库"],
   ["targets", "resources/machines", "执行机器"], ["extensions", "resources/skills", "技能"],
   ["settings", "resources/models", "模型与运行"],
-  ["accounts", "platform/accounts", "帐号管理"], ["provisions", "platform/shared-resources", "共享资源"],
+  ["accounts", "platform/accounts", "帐号管理"], ["groups", "platform/user-groups", "用户组"], ["provisions", "platform/shared-resources", "共享资源"],
 ] as const;
 const primary = (h: Awaited<ReturnType<typeof harness>>) => h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
 // The nav badge reads the summary on every navigation; it is shell chrome, not page data.
@@ -168,10 +168,10 @@ describe("navigation convergence", () => {
         expect(h.button(label!).getAttribute("aria-current")).toBe("page");
       }
     }
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(operator ? 18 : 16);
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(operator ? 19 : 16);
   });
 
-  test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#accounts", "#provisions"])("personal %s is denied before platform reads", async hash => {
+  test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#platform/user-groups", "#accounts", "#groups", "#provisions"])("personal %s is denied before platform reads", async hash => {
     const h = await harness(); await h.login(); const before = h.calls.length; h.location.hash = hash; await tick();
     expect(h.root.textContent).toContain("无权访问"); expect(mounted(h)).toEqual([]); expect(pageCalls(h, before)).toEqual([]);
     h.button("返回首页").click(); await tick(); expect(h.location.hash).toBe("#home");

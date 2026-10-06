@@ -23,6 +23,7 @@ import { createOpsPage } from "./features/ops/index.ts";
 import { createExecutionTargetsPage } from "./features/execution-targets/index.ts";
 import { createSettingsPage } from "./features/settings/index.ts";
 import { createAccountsPage } from "./features/accounts/index.ts";
+import { createGroupsPage } from "./features/groups/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
 import { createHomePage } from "./features/home/index.ts";
@@ -51,6 +52,7 @@ const features = {
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
   account: { label: "我的账号", create: createPersonalAccountPage, operatorOnly: false },
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
+  groups: { label: "用户组", create: createGroupsPage, operatorOnly: true },
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
 } satisfies Record<string, { label: string; operatorOnly: boolean; create(context: FeatureContext): FeaturePage }>;
 /** Home mounts through renderFeature for context, guards and dispose, but is not part of the workspace route table. */
