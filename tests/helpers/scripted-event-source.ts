@@ -1067,7 +1067,7 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
       globalThis.clearInterval = realClearInterval;
       try {
         ledger.close();
-      } catch { /* already closed */ }
+      } catch {}
       rmSync(root, { recursive: true, force: true });
     },
   };

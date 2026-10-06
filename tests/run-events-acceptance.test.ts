@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { STAGE_TEXT } from "../src/accounts/personal-tools/run-events/model.ts";
-import { PROGRESS_UNAVAILABLE_TEXT, createHarness } from "./helpers/scripted-event-source.ts";
+import { createHarness } from "./helpers/scripted-event-source.ts";
 
 const updates = (calls: { op: string }[]): number => calls.filter((c) => c.op === "update").length;
 const finals = (calls: { op: string }[]): number => calls.filter((c) => c.op === "final").length;
@@ -32,6 +32,8 @@ test("acceptance 1: first event starts card within 2000ms then stage and body up
     expect(sawStage).toBe(true);
     const sawBody = h.adapterCalls().some((c) => c.content?.includes("hello world") === true);
     expect(sawBody).toBe(true);
+    const bodyUpdates = h.adapterCalls().filter((c) => c.op === "update" && c.content?.includes("hello") === true);
+    expect(bodyUpdates.length).toBeGreaterThanOrEqual(2);
     await h.setStatus(t, "completed", { resultText: "hello world" });
     h.clock.advance(1000);
     await h.settle();
@@ -124,7 +126,7 @@ test("acceptance 3: failed cancelled and channel failure split with clean diagno
     const terms = channel.log.readPage(channel.task.taskId, 0, 100).events.map((e) => e.event).filter((e) => e.kind === "terminal");
     expect(terms).toHaveLength(1);
     if (terms[0]?.kind === "terminal") expect(terms[0].code).toBe("completed");
-    const all = JSON.stringify(channel.traces) + channel.logRaw(channel.task);
+    const all = JSON.stringify(channel.traces) + channel.logRaw(channel.task) + JSON.stringify(channel.ledger.streamRecord(channel.task.streamId));
     expect(all).not.toContain("sekrit-provider-raw-text");
   } finally {
     channel.close();
@@ -156,20 +158,26 @@ test("acceptance 4: five restarts resume or close cleanly with exactly one card"
     await h.settle();
     expect(h.createdCards()).toBe(1);
     h.restartServe();
-    h.clock.advance(1000);
-    await h.settle();
-    h.restartWorker();
     t.push([{ kind: "body.commit", outputId: "o2", text: "para2" }]);
     await t.drain();
     h.clock.advance(1000);
     await h.settle();
     expect(h.createdCards()).toBe(1);
-    h.restartProducer(t);
+    expect(h.adapterCalls().some((c) => c.op === "update" && c.content?.includes("para2") === true)).toBe(true);
+    h.restartWorker();
     t.push([{ kind: "body.commit", outputId: "o3", text: "para3" }]);
     await t.drain();
     h.clock.advance(1000);
     await h.settle();
     expect(h.createdCards()).toBe(1);
+    expect(h.adapterCalls().some((c) => c.op === "update" && c.content?.includes("para3") === true)).toBe(true);
+    h.restartProducer(t);
+    t.push([{ kind: "body.commit", outputId: "o4", text: "para4" }]);
+    await t.drain();
+    h.clock.advance(1000);
+    await h.settle();
+    expect(h.createdCards()).toBe(1);
+    expect(h.adapterCalls().some((c) => c.op === "update" && c.content?.includes("para4") === true)).toBe(true);
     await h.restartBetweenCommitAndDelivery(t, "final result");
     h.clock.advance(1000);
     await h.settle();
@@ -657,7 +665,6 @@ test("acceptance 17: slow channel does not starve another task updates", async (
     h.clock.advance(1000);
     await h.settle();
     expect(h.adapterCalls().filter((c) => c.op === "update" && c.streamId === slow.streamId).length).toBeGreaterThanOrEqual(1);
-    expect(PROGRESS_UNAVAILABLE_TEXT.length).toBeGreaterThan(0);
   } finally {
     h.close();
   }
