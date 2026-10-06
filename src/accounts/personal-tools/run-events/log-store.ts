@@ -6,9 +6,11 @@ export const RUN_EVENT_RETENTION_DAYS = 30;
 export const RUN_EVENT_MAX_TASKS_PER_USER = 500;
 
 export class RunEventLogWriteError extends Error {
-  constructor(message: string) {
+  readonly code: string | null;
+  constructor(message: string, code?: string) {
     super(message);
     this.name = "RunEventLogWriteError";
+    this.code = code ?? null;
   }
 }
 
@@ -31,6 +33,10 @@ export class RunEventLog {
     const jsonl = join(dir, `${taskId}.jsonl`);
     const metaPath = join(dir, `${taskId}.meta.json`);
     const at = this.now();
+    const prior = this.readMeta(metaPath);
+    if (prior !== null && prior.terminalAt !== null && !batch.some(item => item.event.kind === "terminal")) {
+      throw new RunEventLogWriteError(`appendBatch post_terminal_append for task ${taskId}`, "post_terminal_append");
+    }
     let seq = this.seqs.get(taskId) ?? this.maxSeq(jsonl) + 1;
     const written: LoggedEvent[] = [];
     const lines: string[] = [];
@@ -54,7 +60,7 @@ export class RunEventLog {
     } catch (cause) {
       throw new RunEventLogWriteError(`appendBatch failed for task ${taskId}: ${String(cause)}`);
     }
-    const meta: TaskMeta = this.readMeta(metaPath) ?? { userId, createdAt: at, updatedAt: at, terminalAt: null };
+    const meta: TaskMeta = prior ?? { userId, createdAt: at, updatedAt: at, terminalAt: null };
     meta.userId = userId;
     meta.updatedAt = at;
     if (terminal && meta.terminalAt === null) meta.terminalAt = at;
