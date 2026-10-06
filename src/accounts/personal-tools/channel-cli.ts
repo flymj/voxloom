@@ -10,9 +10,10 @@ import { readSettings, writeSettings } from "../../config/settings.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 
 export interface IntakeDeliveryRow { kind: string; targetKind: string; state: string; attempts: number; errorCode: string | null }
+export interface IntakeStreamRow { mode: string; createState: string; targetVersion: number; ackedVersion: number; terminalVersion: number | null; degraded: boolean }
 export interface IntakeRow {
   receivedAt: number; state: string; outcome: string | null; reason: string | null; conversationKind: string;
-  senderKind: string; agentId: string; taskId: string | null; deliveries: IntakeDeliveryRow[];
+  senderKind: string; agentId: string; taskId: string | null; deliveries: IntakeDeliveryRow[]; streams: IntakeStreamRow[];
 }
 export type IntakeReport =
   | { ledger: "absent" } | { ledger: "unavailable" } | { ledger: "ok"; rows: IntakeRow[] };
@@ -29,6 +30,10 @@ export function runPersonalIntake(input: { root: string; limit?: number | undefi
       conversationKind: view.conversationKind, senderKind: view.sender.subjectKind, agentId: view.agentId, taskId: view.requestId,
       deliveries: ledger.listDeliveries({ intakeId: view.intakeId }).map((d) => ({
         kind: d.kind, targetKind: d.targetKind, state: d.state, attempts: d.attempts, errorCode: d.errorCode,
+      })),
+      streams: ledger.listStreamRecords(view.intakeId).map((s) => ({
+        mode: s.mode, createState: s.createState, targetVersion: s.targetVersion, ackedVersion: s.ackedVersion,
+        terminalVersion: s.terminalVersion, degraded: s.degraded,
       })),
     }));
     return { ledger: "ok", rows };
@@ -50,6 +55,9 @@ export function renderPersonalIntake(report: IntakeReport): string {
     ].join("  "));
     for (const d of row.deliveries) {
       lines.push(`    delivery ${d.kind} -> ${d.targetKind}  state=${d.state}  attempts=${d.attempts}  error=${d.errorCode ?? "-"}`);
+    }
+    for (const s of row.streams) {
+      lines.push(`    stream ${s.mode}  create=${s.createState}  target=${s.targetVersion}  acked=${s.ackedVersion}  terminal=${s.terminalVersion ?? "-"}  degraded=${s.degraded}`);
     }
   }
   return lines.join("\n");
