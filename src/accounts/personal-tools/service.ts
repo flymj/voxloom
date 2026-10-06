@@ -1089,6 +1089,18 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The installation's run-event log; readers (event pages, delivery pump) share this one instance. */
   get runEventLog(): RunEventLog { return this.#runEventLog; }
 
+  /** Whether this installation executes runs at all; without execution wiring no run events are produced. */
+  get producesRunEvents(): boolean { return this.#execution !== null; }
+
+  /** The current round's parent sink of a tracked task; null when the task is unknown or has no open round. */
+  taskEventSink(taskId: string): ParentEventSink | null { return this.#tracked.get(taskId)?.sink ?? null; }
+
+  /** Whether the task's round producer holds no unacked batches; unknown tasks and missing rounds count as drained. */
+  taskProducerDrained(taskId: string): boolean {
+    const producer = this.#tracked.get(taskId)?.producer;
+    return (producer?.pendingBatches().length ?? 0) === 0;
+  }
+
   /** Owner answer to the question the run is parked on. Resumes the SAME Runtime run in the same session scope. */
   async replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView> {
     return guarded(() => {
