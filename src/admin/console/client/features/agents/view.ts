@@ -4,6 +4,7 @@ import { button, check, el, field, icon, input, note, select, status, tableScrol
 import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
 import { createSkillPicker, type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { parseCatalog } from "../extensions/model.ts";
+import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 
@@ -124,6 +125,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
   confirmInstructionReset?(): Promise<boolean>;
   skills?: SkillPickerContext;
+  /** Scope for GET /knowledge/visible; without it the plain textarea is used. */
+  kbs?: SkillPickerContext;
 }, initialSection = "basic") {
   const node = el("section", "page editor-page"); node.dataset.design = "v2";
   const header = el("header", "page-head");
@@ -164,7 +167,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     activeSection = id;
     for (const [key, section] of sectionNodes) section.hidden = key !== id;
     for (const [key, control] of navButtons) { control.className = key === id ? "active" : ""; control.setAttribute("aria-current", key === id ? "page" : "false"); }
-    if (id === "resources") void loadSkills();
+    if (id === "resources") { void loadSkills(); void loadKbs(); }
   }
   for (const [id, label] of sections) {
     const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control);
@@ -229,7 +232,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     change({ kind: next, ...(next === "local" ? localDraft : remoteDraft), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
     conversion.textContent = "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
     renderRemote(); renderCapabilities(); refreshModels(); renderSkills();
-    if (activeSection === "resources") void loadSkills();
+    if (activeSection === "resources") { void loadSkills(); void loadKbs(); }
   });
   basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, button("重新读取 QCA 目录", actions.reloadModels, "button small"), remote, conversion, el("h3", "", "基础能力"));
   const capabilities = el("div");
@@ -301,7 +304,23 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   instructions.append(field("Agent 指令", instruction, initial.objectId ? "编辑时指令不能为空。纯文本内容不会作为 HTML 执行。" : "创建时留空使用服务器默认指令。最多 64000 个字符。"), resetInstructions, note("恢复只更新当前草稿；替换已有文本前会请求确认，仍需点击保存配置。"));
   const knowledge = el("textarea"); knowledge.id = "field-knowloomKbs"; knowledge.value = draft.knowloomKbs.join("\n"); knowledge.rows = 5;
   knowledge.addEventListener("input", () => change({ knowloomKbs: knowledge.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) }));
-  resources.append(field("知识库标识", knowledge, "每行一个已授权知识库标识，最多 16 个，不可重复；这里只保存明确填写的绑定。"), el("h3", "", "已绑定技能"));
+  const knowledgeHost = el("div"), knowledgeNote = note("", "hint warning");
+  knowledgeHost.append(field("知识库标识", knowledge, "每行一个已授权知识库引用，最多 16 个，不可重复；这里只保存明确填写的绑定。"), knowledgeNote);
+  let kbPicker: KbPicker | null = null, kbLoaded = false;
+  async function loadKbs() {
+    const ctx = actions.kbs;
+    if (!ctx || kbLoaded || disposed || !node.isConnected) return;
+    kbLoaded = true;
+    try {
+      ctx.guard(); const rows = parseVisibleKbs(await ctx.request("/knowledge/visible")); ctx.guard();
+      if (disposed || !ctx.isCurrent()) return;
+      if (!rows) throw new Error("invalid");
+      const created = createKbPicker(rows, draft.knowloomKbs, refs => change({ knowloomKbs: refs }));
+      created.setBusy(fields.disabled); kbPicker = created;
+      knowledgeHost.replaceChildren(el("h3", "", "知识库"), created.node);
+    } catch { if (!disposed && ctx.isCurrent()) knowledgeNote.textContent = "可绑定知识库列表读取失败；可继续在文本框中手动填写，每行一个引用。"; }
+  }
+  resources.append(knowledgeHost, el("h3", "", "已绑定技能"));
   const skills = el("div"), skillMessage = note("", "hint warning");
   let picker: SkillPicker | null = null, loadedPicker: SkillPicker | null = null, pickerBusy = false;
   function disposePicker() { picker?.dispose(); picker = null; loadedPicker = null; }
@@ -376,7 +395,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   return {
     node,
     section: () => activeSection,
-    load: async () => { if (activeSection === "resources") await loadSkills(); },
+    load: async () => { if (activeSection === "resources") await Promise.all([loadSkills(), loadKbs()]); },
     dispose() { disposed = true; disposePicker(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;
@@ -395,7 +414,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       if (changedIdentity) {
         const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
         for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
-        renderSkills(); if (activeSection === "resources") void loadSkills(); }
+        renderSkills(); if (activeSection === "resources") { void loadSkills(); void loadKbs(); } }
+      if (kbPicker) { if (JSON.stringify(kbPicker.selected()) !== JSON.stringify(draft.knowloomKbs)) kbPicker.setSelected(draft.knowloomKbs); kbPicker.setBusy(saving); }
       if (picker && pickerBusy !== saving) { pickerBusy = saving; picker.setBusy(saving); }
       for (const control of navButtons.values()) control.disabled = saving;
       revision.textContent = next.objectId ? `${next.objectId} · 基于 v${next.revision}` : "新配置 · 尚未创建";

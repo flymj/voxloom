@@ -291,3 +291,30 @@ test("401 keeps permission drafts; stale write after account disposal cannot pub
   const h = await setup(async () => { throw { status: 401 }; }); await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-dreamTimeOverride", "12:00"); h.button("保存绑定").click(); await flush(); await h.page.refresh(); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(true); h.dispose();
   const wait = deferred<unknown>(); const late = await setup(() => wait.promise); await late.page.refresh(); await newBinding(late); late.button("保存绑定").click(); await flush(); late.dispose(); wait.resolve(installation); await flush(); expect(late.notices).toHaveLength(0); expect(late.calls.filter(c => c.path === "/installations")).toHaveLength(1);
 });
+
+test("binding editor uses the visible-KB picker and keeps the Agent PATCH payload an array of refs", async () => {
+  const visible = { kbs: [
+    { ref: "kb1", source: "self", sourceId: "self", label: "self", kbId: "kb1", name: "One", queryable: true, docs: 1 },
+    { ref: "p:k/kb9", source: "provisioned", sourceId: "p:k", label: "Platform", kbId: "kb9", name: "Nine", queryable: true, docs: 2 },
+  ], sources: [] };
+  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
+    if (path === "/knowledge/visible") return visible;
+    if (path === "/knowloom/kbs") throw new Error("legacy catalog must not be needed");
+    if (path === "/agents/a1") return { agentId: "a1", revision: 10, knowloomKbs: options.body.knowloomKbs };
+    if (options?.method) return installationResponse(path, options);
+    if (path === "/installations") return [installation];
+    if (path === "/conversations/discovered") return [{ provider: "feishu", connectionId: "c2", conversationId: "g2", displayName: "New" }];
+    if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: ["kb1"] }];
+    if (path === "/coding-workspaces") return [];
+    return [];
+  });
+  try {
+    await h.page.refresh(); await newBinding(h);
+    const boxes = h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
+    expect(boxes.map((b: TestNode) => b.value)).toEqual(["kb1", "p:k/kb9"]); expect(boxes[0]!.checked).toBe(true); expect(h.page.node.textContent).toContain("共享 · Platform");
+    boxes[1]!.checked = true; boxes[1]!.dispatch("change"); expect(h.page.isDirty()).toBe(true);
+    h.button("保存绑定").click(); await flush();
+    expect(writes(h)[0]).toEqual({ path: "/agents/a1", options: { method: "PATCH", body: { expectedRevision: 9, knowloomKbs: ["kb1", "p:k/kb9"] } } });
+    expect(writes(h)[1]?.path).toBe("/installations/bind");
+  } finally { h.dispose(); }
+});

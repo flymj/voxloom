@@ -829,6 +829,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       skills: { isCurrent: live, guard, request: async (path, options) => {
         guard(); const result = await request(path, options); guard(); return result;
       } },
+      kbs: { isCurrent: live, guard, request: async (path, options) => {
+        guard(); const result = await request(path, options); guard(); return result;
+      } },
       change: draft => { if (valid()) { instance.change(draft); notice(""); } },
       save: () => { if (valid()) void instance.save(); },
       back: () => { if (valid()) void navigate(returnHash); },

@@ -71,7 +71,7 @@ const file = (name = "notes.md", text = "abc") => ({ name, size: text.length, ar
 const writes = (h: Harness) => h.calls.filter(c => c.options?.method && c.options.method !== "GET");
 
 test("managed page is lazy, personal-only, and unavailable is not an empty catalog", async () => {
-  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(h.byId("managed-kb").value).toBe(""); expect(h.calls.every(c => c.path === P + "/capabilities" || c.path === P + "/kbs")).toBe(true); h.dispose();
+  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(h.byId("managed-kb").value).toBe(""); expect(h.calls.every(c => c.path === P + "/capabilities" || c.path === P + "/kbs" || c.path.startsWith("/knowledge/s") || c.path === "/knowledge/visible")).toBe(true); h.dispose();
   const op = await setup(undefined, true); await op.page.refresh(); expect(op.calls).toHaveLength(0); expect(op.page.node.textContent).toContain("个人账号"); op.dispose();
   const bad = await setup(async () => { throw { status: 503, message: "SECRET" }; }); await bad.page.refresh(); expect(bad.page.node.textContent).toContain("不可用"); expect(bad.page.node.textContent).not.toContain("暂无知识库"); expect(bad.page.node.textContent).not.toContain("SECRET"); bad.dispose();
 });
@@ -345,4 +345,72 @@ test("operator library page names the concrete path to personal knowledge", asyn
   expect(text).toContain("个人知识库需要个人账号登录");
   expect(text).toContain("帐号登录");
   h.dispose();
+});
+
+// --- 我的 KB 来源 / 平台共享给我的 ---
+const visibleRows = [
+  { ref: "self-kb", source: "self", sourceId: "self", label: "self", kbId: "self-kb", name: "Self", queryable: true, docs: 1 },
+  { ref: "p:k1/kb-a", source: "provisioned", sourceId: "p:k1", label: "Platform docs", kbId: "kb-a", name: "Shared A", queryable: true, docs: 7 },
+  { ref: "p:k1/kb-b", source: "provisioned", sourceId: "p:k1", label: "Platform docs", kbId: "kb-b", name: "Shared B", queryable: false, docs: 2 },
+];
+async function sourcesSetup(initial: any[] = [{ sourceId: "mine", label: "My KL", url: "https://kl.example.org:8443/mcp", tokenConfigured: true }], testResult: any = { ok: true, kbs: [{ kbId: "x", name: "Remote X", queryable: true, docs: 3 }] }) {
+  let list = [...initial]; const base = fixture().handler;
+  const h = await setup(async (path: string, options?: any) => {
+    if (path === "/knowledge/visible") return { kbs: visibleRows, sources: [] };
+    if (path === "/knowledge/sources") return { sources: list };
+    if (path.startsWith("/knowledge/sources/") && path.endsWith("/test")) return testResult;
+    if (path.startsWith("/knowledge/sources/")) {
+      const id = decodeURIComponent(path.split("/")[3]!);
+      if (options?.method === "DELETE") { list = list.filter(x => x.sourceId !== id); return {}; }
+      const exists = list.some(x => x.sourceId === id); list = [...list.filter(x => x.sourceId !== id), { sourceId: id, label: options.body.label, url: options.body.url, tokenConfigured: true }]; return { sourceId: id, created: !exists };
+    }
+    return base(path, options);
+  });
+  await h.page.refresh(); await flush(); return h;
+}
+test("sources section lists own sources and read-only platform shares grouped by label", async () => {
+  const h = await sourcesSetup();
+  const text = h.page.node.textContent;
+  expect(text).toContain("My KL"); expect(text).toContain("mine"); expect(text).toContain("kl.example.org:8443"); expect(text).not.toContain("/mcp"); expect(text).toContain("令牌已配置");
+  expect(text).toContain("Platform docs"); expect(text).toContain("Shared A · 7 篇"); expect(text).toContain("Shared B · 2 篇 · 不可检索"); expect(text).not.toContain("Self ·");
+  h.dispose();
+});
+test("add source sends PUT with token; edit keeps sourceId immutable and omits blank token", async () => {
+  const h = await sourcesSetup();
+  h.button("添加来源").click(); await flush();
+  h.input("managed-source-form-sourceId", "second"); h.input("managed-source-form-label", "Second"); h.input("managed-source-form-url", "https://two.example.org/mcp"); h.input("managed-source-form-token", "secret");
+  h.button("保存来源").click(); await flush();
+  expect(writes(h).at(-1)).toEqual({ path: "/knowledge/sources/second", options: { method: "PUT", body: { label: "Second", url: "https://two.example.org/mcp", token: "secret" } } });
+  expect(h.page.node.textContent).toContain("Second");
+  const editButtons = h.page.node.querySelectorAll("button").filter((b: any) => b.textContent === "编辑"); editButtons[0].click(); await flush();
+  expect(h.byId("managed-source-form-sourceId").disabled).toBe(true); expect(h.page.node.textContent).toContain("留空则保持不变");
+  h.input("managed-source-form-label", "Renamed"); h.button("保存来源").click(); await flush();
+  const last = writes(h).at(-1)!; expect(last.path).toBe("/knowledge/sources/mine"); expect(last.options.method).toBe("PUT"); expect(last.options.body).toEqual({ label: "Renamed", url: "https://kl.example.org:8443/mcp" });
+  h.dispose();
+});
+test("add source requires a token and a valid id client-side", async () => {
+  const h = await sourcesSetup([]);
+  h.button("添加来源").click(); await flush();
+  h.input("managed-source-form-sourceId", "Bad Id"); h.input("managed-source-form-label", "L"); h.input("managed-source-form-url", "https://x.example.org/mcp");
+  h.button("保存来源").click(); await flush(); expect(writes(h)).toHaveLength(0);
+  h.input("managed-source-form-sourceId", "good"); h.button("保存来源").click(); await flush(); expect(writes(h)).toHaveLength(0); expect(h.page.node.textContent).toContain("令牌");
+  h.dispose();
+});
+test("delete asks for confirmation and sends DELETE; cancel sends nothing", async () => {
+  const h = await sourcesSetup();
+  h.button("删除").click(); await flush(); h.button("取消").click(); await flush(); expect(writes(h)).toHaveLength(0);
+  h.button("删除").click(); await flush(); h.button("确认删除").click(); await flush();
+  expect(writes(h)).toEqual([{ path: "/knowledge/sources/mine", options: { method: "DELETE" } }]); expect(h.page.node.textContent).toContain("尚未添加自己的知识库来源");
+  h.dispose();
+});
+test("test connection renders the KB list or a reason text", async () => {
+  const ok = await sourcesSetup(); ok.button("测试连接").click(); await flush();
+  expect(writes(ok)[0]).toEqual({ path: "/knowledge/sources/mine/test", options: { method: "POST" } }); expect(ok.page.node.textContent).toContain("Remote X（3 篇）"); ok.dispose();
+  for (const [reason, text] of [["unauthorized", "令牌被拒绝"], ["unreachable", "无法连接"], ["invalid_response", "响应无效"]] as const) {
+    const h = await sourcesSetup(undefined, { ok: false, reason }); h.button("测试连接").click(); await flush(); expect(h.page.node.textContent).toContain(text); h.dispose();
+  }
+});
+test("an open source draft makes the page dirty", async () => {
+  const h = await sourcesSetup(); h.button("添加来源").click(); await flush(); expect(h.page.isDirty()).toBe(false);
+  h.input("managed-source-form-label", "typed"); expect(h.page.isDirty()).toBe(true); h.dispose();
 });
