@@ -281,8 +281,8 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
   // The trace is read only when Telemetry is first shown (or the owner asks why a task stopped), never on every list render.
   const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive, taskId: task.id }) : null;
-  // The waiting_for_input card shows the question next to the reply box; the panel must not say it a second time.
-  const stream = options.events && live && liveStates.includes(task.state) ? streamPanel(options.events.load, panelOptions(options.events, task.state !== "waiting_for_input")) : null;
+  // The waiting_for_input card shows the question next to the reply box; the panel must not say it a second time. A running task's card text area becomes the panel, so the panel seeds the card's copy and the first paint already names the state.
+  const stream = options.events && live && liveStates.includes(task.state) ? streamPanel(options.events.load, panelOptions(options.events, task.state !== "waiting_for_input", task.state === "running" ? stateEvents[task.state][0] : undefined)) : null;
   const resultBase = resultNodes(task, live, options.actions, options.trace);
   // A running task's static progress line says less than the live panel, so the panel takes the card's text area; the card shell and the owner actions keep their place. Queued and waiting states keep their copy: it names what the panel cannot.
   if (stream !== null && task.state === "running") resultBase[0]!.replaceChildren(stream.node);

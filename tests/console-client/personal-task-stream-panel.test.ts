@@ -44,15 +44,16 @@ const task = (status: string, extra: Record<string, unknown> = {}): any => ({
 const agentsValue = [{ ownerAccountId: other, agentId: "a-one", revision: 3, name: "周报助手", access: "use", serviceProfile: null }];
 const summary = { all: 1, attention: 0, running: 1, done: 0 };
 
-interface Setup { status?: string; statusNow?: () => string; pages?: Record<number, unknown>; pageNow?: (after: number) => unknown; extra?: Record<string, unknown> }
+interface Setup { status?: string; statusNow?: () => string; pages?: Record<number, unknown>; pageNow?: (after: number) => unknown; extra?: Record<string, unknown>; revisionNow?: () => number }
 const statusOf = (setup: Setup) => setup.statusNow?.() ?? setup.status ?? "running";
+const revise = (setup: Setup, value: any) => { const rev = setup.revisionNow?.(); if (rev !== undefined) value.request.revision = rev; return value; };
 async function openPage(setup: Setup = {}) {
   const handler = async (path: string, options?: any) => {
     if (options?.method) return undefined;
     if (path === "/api/auth/v1/agents") return agentsValue;
     if (path === "/api/auth/v1/personal-tasks/summary") return summary;
-    if (path.startsWith("/api/auth/v1/personal-tasks?")) return [task(statusOf(setup), setup.extra)];
-    if (path === "/api/auth/v1/personal-tasks/" + id) return task(statusOf(setup), setup.extra);
+    if (path.startsWith("/api/auth/v1/personal-tasks?")) return [revise(setup, task(statusOf(setup), setup.extra))];
+    if (path === "/api/auth/v1/personal-tasks/" + id) return revise(setup, task(statusOf(setup), setup.extra));
     if (path.startsWith("/api/auth/v1/personal-tasks/" + id + "/events")) {
       const after = Number(/after=(\d+)/.exec(path)?.[1] ?? 0);
       if (setup.pageNow) { const page = setup.pageNow(after); if (page instanceof Error) throw page; return page; }
@@ -128,6 +129,17 @@ describe("detail page live panel", () => {
     const before = taskCalls(h); expect(before).toBeGreaterThanOrEqual(3);
     round = 2; status = "running"; await h.page.refresh(); await flush(); await tick(20); await flush();
     expect(taskCalls(h)).toBeGreaterThanOrEqual(before + 2);
+    expect(panelText(h)).toContain("已完成");
+  });
+  test("a new round under a still-live server re-arms through the revision key", async () => {
+    let round = 1, revision = 5;
+    const h = await openPage({ revisionNow: () => revision, pageNow: () => round === 1
+      ? withSource({ events: [logged(1, { kind: "terminal", code: "completed" })], next: null })
+      : withSource({ events: [logged(1, { kind: "status", code: "running" }), logged(2, { kind: "terminal", code: "completed" })], next: null }) });
+    await tick(20); await flush();
+    expect(taskCalls(h)).toBe(2);
+    round = 2; revision = 6; await h.page.refresh(); await flush(); await tick(20); await flush();
+    expect(taskCalls(h)).toBeGreaterThanOrEqual(4);
     expect(panelText(h)).toContain("已完成");
   });
   test("a finished task mounts no panel and reads no events", async () => {
