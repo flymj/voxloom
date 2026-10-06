@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import {
   preparePersonalActionPolicy,
   type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalExecutionPort,
@@ -19,6 +20,7 @@ import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-cat
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
+  type PersonalTraceView,
 } from "./http-contract.ts";
 import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
 import type { PrivateModelRoute } from "../private-model-route.ts";
@@ -26,6 +28,8 @@ import type {
   PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
 } from "./model.ts";
 import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
+import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
+import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -119,6 +123,8 @@ interface Tracked {
   /** Rehearsal only: the dispatch asked for write capability, which is only valid while the boundary stays verified. */
   rehearsalWrite: boolean;
   privateRoute: PrivateModelRoute | null;
+  /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
+  projector: RunTraceProjector;
 }
 
 export interface PersonalToolsServiceOptions {
@@ -145,6 +151,11 @@ export interface PersonalToolsServiceOptions {
    * Off (the default): none of the above exists and behaviour is unchanged.
    */
   rehearsal?: boolean;
+  /**
+   * Step trace of every task (see src/trace): what the host, the executor and the Runtime did, kept as one local JSON
+   * Lines file per task under `platformRoot/traces/personal`. Default: on. `false` records nothing and reads as empty.
+   */
+  trace?: false;
 }
 
 
@@ -203,12 +214,16 @@ class OperationRecords {
 }
 
 /** Passes every event through unchanged and records the terminal one for the owner's task view. */
-function recordingDriver(inner: PersonalActionDriver, records: OperationRecords, rehearsal = false): PersonalActionDriver {
+function recordingDriver(inner: PersonalActionDriver, records: OperationRecords, rehearsal = false,
+  observe?: (input: { userId: string; requestId: string; actionId: string }, event: PersonalExecutionEvent | "started") => void): PersonalActionDriver {
   return {
     ...(inner.releasesOperation ? { releasesOperation: (action: Parameters<NonNullable<PersonalActionDriver["releasesOperation"]>>[0]) => inner.releasesOperation!(action) } : {}),
     async *execute(input) {
+      const seen = { userId: input.userId, requestId: input.requestId, actionId: input.action.actionId };
+      try { observe?.(seen, "started"); } catch { /* the trace is best effort */ }
       for await (const event of inner.execute(input)) {
         try { records.record(input.requestId, input.operation.operationId, input.action.actionId as PersonalOperationView["actionId"], event, Date.now(), rehearsal); } catch { /* the view is best effort */ }
+        try { observe?.(seen, event); } catch { /* the trace is best effort */ }
         yield event;
       }
     },
@@ -247,10 +262,17 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
   readonly #rehearsal: boolean;
+  readonly #traces: PersonalTraceStore | null;
+  /** Host locations that never appear in a trace step. */
+  readonly #traceMasks: TraceMasks;
   constructor(options: PersonalToolsServiceOptions) {
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
     this.#rehearsal = options.rehearsal === true;
+    this.#traceMasks = [[options.platformRoot, "$DATA_ROOT"] as const, [homedir(), "~"] as const].sort((a, b) => b[0].length - a[0].length);
+    let traces: PersonalTraceStore | null = null;
+    if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
+    this.#traces = traces;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#execution = options.execution ?? null;
     let dwsDriver: PersonalActionDriver | null = null;
@@ -273,12 +295,90 @@ export class PersonalToolsService implements PersonalHttpService {
     });
     if (this.#execution !== null) {
       const inner = this.#rehearsal ? createRehearsalActionDriver() : this.#execution.driver ?? dwsDriver ?? unavailablePersonalActionDriver;
-      const parent = createPersonalParentPort({ store: this.#store, driver: recordingDriver(inner, this.#operations, this.#rehearsal),
-        ...(this.#rehearsal ? { rehearsal: true } : {}) });
-      this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = parent.port;
-      if (this.#inProcess !== null) this.#hostOptions = { personalExecution: parent.port, generalPersonalTools: (run) => this.#hook(run) };
+      const parent = createPersonalParentPort({ store: this.#store, driver: recordingDriver(inner, this.#operations, this.#rehearsal, (seen, event) => this.#noteOperation(seen, event)),
+        ...(this.#rehearsal ? { rehearsal: true } : {}),
+        onHold: ({ requestId, kind }) => {
+          const tracked = this.#tracked.get(requestId);
+          if (tracked) this.#note(tracked, kind === "waiting_for_approval" ? "task.waiting_for_approval" : "task.waiting_for_account",
+            kind === "waiting_for_approval" ? "等待你确认一项操作" : "等待连接工作账号", undefined, "warn");
+        } });
+      const port = this.#tracedPort(parent.port);
+      this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = port;
+      if (this.#inProcess !== null) this.#hostOptions = { personalExecution: port, generalPersonalTools: (run) => this.#hook(run) };
     }
   }
+  // ------------------------------------------------------------------ step trace (debugging; see src/trace)
+
+  /** One host-side step. Best effort: never throws and never changes what the task does. */
+  #note(ids: { userId: string; requestId: string }, kind: string, title: string, detail?: Record<string, unknown>, level: TraceLevel = "info"): void {
+    if (this.#traces === null) return;
+    try {
+      const bounded = boundTraceDetail(detail, this.#traceMasks);
+      this.#traces.append(ids.userId, ids.requestId, [{ at: Date.now(), origin: "host", kind, level, title, ...(bounded === undefined ? {} : { detail: bounded }) }]);
+    } catch { /* best effort */ }
+  }
+  /** Steps another observer produced (the executor over the link, or the in-process projector). Re-bounded and masked by the store. */
+  #noteSteps(ids: { userId: string; requestId: string }, steps: readonly TraceStepInput[]): void {
+    if (this.#traces === null || steps.length === 0) return;
+    try { this.#traces.append(ids.userId, ids.requestId, steps.map(step => ({ ...step, origin: step.origin === "runtime" ? "runtime" as const : "executor" as const }))); } catch { /* best effort */ }
+  }
+  /** A caught failure as a step, so the reason survives the fixed `failed` status the views report. */
+  #noteFailure(ids: { userId: string; requestId: string }, kind: string, title: string, error: unknown, level: TraceLevel = "error"): string {
+    const failure = traceFailure(error);
+    this.#note(ids, kind, `${title}：${failure.code}`, { code: failure.code, ...(failure.message === undefined ? {} : { message: failure.message }) }, level);
+    return failure.code;
+  }
+  #noteOperation(seen: { userId: string; requestId: string; actionId: string }, event: PersonalExecutionEvent | "started"): void {
+    if (event === "started") { this.#note(seen, "operation.started", `个人操作开始 ${seen.actionId}`, { action: seen.actionId, ...(this.#rehearsal ? { rehearsal: true } : {}) }); return; }
+    const kind = String((event as { kind?: unknown }).kind);
+    if (kind === "progress") return;
+    const payload = (event as { payload?: Record<string, unknown> }).payload ?? {};
+    const code = typeof payload.error_code === "string" ? payload.error_code : undefined;
+    this.#note(seen, `operation.${kind}`, `个人操作 ${seen.actionId}：${kind}${code ? `（${code}）` : ""}`,
+      { action: seen.actionId, outcome: kind, ...(code === undefined ? {} : { error_code: code }), ...(payload.truncated === true ? { truncated: true } : {}) },
+      kind === "completed" ? "info" : kind === "cancelled" ? "warn" : "error");
+  }
+  /** The parent port with every authority decision recorded on the task it belongs to. Decisions are unchanged. */
+  #tracedPort(inner: PersonalExecutionPort): PersonalExecutionPort {
+    const owner = (binding: { admissionRef?: unknown }): Tracked | undefined => {
+      for (const tracked of this.#tracked.values()) if (tracked.ref !== null && tracked.ref === binding.admissionRef) return tracked;
+      return undefined;
+    };
+    const last = new WeakMap<Tracked, string>();
+    return {
+      bindRun: (...args) => inner.bindRun(...args),
+      execute: (...args) => inner.execute(...args),
+      authorize: async (...args) => {
+        const decision = await inner.authorize(...args);
+        try {
+          const [binding, , action, phase] = args;
+          const tracked = owner(binding as { admissionRef?: unknown });
+          if (tracked !== undefined) {
+            const status = String((decision as { status?: unknown }).status);
+            const why = status === "deny" ? String((decision as { code?: unknown }).code) : status === "wait" ? String((decision as { reason?: unknown }).reason) : "";
+            const key = `${action.actionId}:${phase}:${status}:${why}`;
+            // The Runtime re-asks while it waits; one step per distinct answer is enough.
+            if (last.get(tracked) !== key) {
+              last.set(tracked, key);
+              this.#note(tracked, `authorize.${status}`, status === "allow" ? `操作已放行 ${action.actionId}` : status === "wait" ? `操作等待${why === "approval" ? "你的确认" : "工作账号"} ${action.actionId}` : `操作被拒绝 ${action.actionId}：${why}`,
+                { action: action.actionId, phase, decision: status, ...(why === "" ? {} : status === "deny" ? { code: why } : { reason: why }) }, status === "deny" ? "error" : status === "wait" ? "warn" : "info");
+            }
+          }
+        } catch { /* best effort */ }
+        return decision;
+      },
+    };
+  }
+  /** The owner's own step trace of one task, oldest first. NOT_FOUND for a task that is not the caller's. */
+  async trace(userId: string, taskId: string, options: { after: number; limit: number }): Promise<PersonalTraceView> {
+    return guarded(() => {
+      this.#store.readRequest(userId, taskId);
+      let page: TracePage = { steps: [], nextAfter: options.after, hasMore: false, total: 0 };
+      if (this.#traces !== null) { try { page = this.#traces.read(userId, taskId, options); } catch { fail("UNAVAILABLE"); } }
+      return { taskId, steps: page.steps, nextAfter: page.nextAfter, hasMore: page.hasMore, total: page.total };
+    });
+  }
+
   /** Cached account readiness for one task, exactly as the Runtime's inspection reads it. */
   #readiness(tracked: Tracked | undefined, actionId: string): { state: "unknown" | PersonalAccountView["state"]; capabilityReady: boolean; reason: string | null } {
     if (!tracked) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
@@ -312,7 +412,7 @@ export class PersonalToolsService implements PersonalHttpService {
       onRunDropped: (runRef) => {
         // The session died with the run: nothing will answer it. A run that never finished dispatching is failed by its dispatch call.
         const tracked = this.#byRunRef.get(runRef);
-        if (tracked && tracked.final === null) this.#finish(tracked, "failed");
+        if (tracked && tracked.final === null) this.#finish(tracked, "failed", "executor_disconnected");
         else if (tracked) this.#byRunRef.delete(runRef);
       },
     };
@@ -373,7 +473,8 @@ export class PersonalToolsService implements PersonalHttpService {
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
-    const gateOpen = (await this.#gate()) === "open";
+    const gate = await this.#gate();
+    const gateOpen = gate === "open";
     // Rehearsal tasks read-write only when the boundary is verified; a real task's open gate already implies it.
     const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#boundaryOk());
     return guarded(() => {
@@ -391,30 +492,43 @@ export class PersonalToolsService implements PersonalHttpService {
           messageId: createHash("sha256").update(data.idempotencyKey).digest("hex") },
       });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate);
+      else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed"): void {
     const execution = this.#execution!;
+    const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
     // (replaying the same admission starts it once the gate opens) and reports `unavailable`. Nothing is reserved
     // and nothing runs in this process.
-    if (this.#inProcess === null && !gateOpen) return;
+    if (this.#inProcess === null && !gateOpen) {
+      this.#note(ids, "task.not_started", gate === PERSONAL_EXECUTOR_UNAVAILABLE ? "任务未开始：执行服务未连接" : gate === PERSONAL_BOUNDARY_UNVERIFIED ? "任务未开始：隔离边界未通过验证" : "任务未开始：执行功能不可用",
+        { reason: gate, hint: gate === PERSONAL_EXECUTOR_UNAVAILABLE ? "运行 voxloom trial check 查看执行服务状态" : gate === PERSONAL_BOUNDARY_UNVERIFIED ? "运行 scripts/verify-agent-boundary.sh 重新验证" : undefined }, "error");
+      return;
+    }
     let claim: PersonalRuntimeClaim;
     // One run per request, ever: any slot (reserved, interrupted by a restart, or closed after the run) means nothing is submitted.
     try {
       if (this.#store.runtimeSlotPhase(userId, request.requestId) !== null) return;
       claim = this.#store.reserveRuntimeStart(userId, request.requestId, request.revision);
-    } catch { return; }
+    } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：无法预留运行槽位", error); return; }
+    this.#note(ids, "task.admitted", this.#rehearsal ? "任务已接收（演练模式）" : "任务已接收，准备执行", {
+      agent: request.agent.agentId, agent_revision: request.agent.revision, source: request.source.provider,
+      actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified,
+      ...(this.#rehearsal ? { rehearsal: true } : {}),
+      // The owner's own words: kept so the record shows what was actually asked.
+      input: message,
+    });
     const correlationId = randomUUID().replaceAll("-", "");
     const tracked: Tracked = {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
-      privateRoute: null,
+      privateRoute: null, projector: new RunTraceProjector(this.#traceMasks),
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -426,7 +540,13 @@ export class PersonalToolsService implements PersonalHttpService {
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
       input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null;
-    } catch {
+      this.#note(ids, "run.prepared", "运行输入已准备", {
+        model: input.modelId, capabilities: input.requestedCapabilities, max_wall_seconds: built.maxWallSeconds,
+        private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: input.webAccessEnabled === true,
+      });
+    } catch (error) {
+      const code = this.#noteFailure(ids, "run.prepare_failed", "无法准备运行", error);
+      this.#note(ids, "task.finished", `任务失败：${code}`, { final: "failed", reason: code }, "error");
       tracked.final = "failed";
       try { this.#store.cancelReservedRuntime(claim); } catch { /* slot stays held; the request is already failed */ }
       return;
@@ -441,38 +561,49 @@ export class PersonalToolsService implements PersonalHttpService {
   async #execute(tracked: Tracked, input: GenericRunInput): Promise<void> {
     let final: Final = "failed";
     let parked = false;
+    // Why the task ended the way it did; recorded on the trace, never part of a view.
+    let reason = "unexpected_error";
     try {
-      if (this.#revoked(tracked)) { final = "cancelled"; return; }
+      if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; return; }
       const result = this.#inProcess !== null ? await this.#runInProcess(tracked, input) : await this.#runViaExecutor(tracked, input);
-      if (result === null) { final = "cancelled"; return; }
+      if (result === null) { final = "cancelled"; reason = "owner_cancelled"; return; }
       tracked.runtimeRunId ??= result.runtimeRunId;
       // A suspension is reported before the Run row's status projection, so the wait kind comes from the result.
       let status: string;
       try { status = result.waitingStatus !== null ? result.waitingStatus : await result.projectedStatus(); } catch { status = result.status; }
+      this.#note(tracked, "run.settled", result.waitingStatus !== null ? `运行已挂起（${status}）` : `运行结束（${status}）`,
+        { status, reported_status: result.status, ...(result.waitingStatus === null ? {} : { waiting_status: result.waitingStatus }) },
+        status === "completed" ? "info" : status.startsWith("waiting_") || status === "cancelled" ? "warn" : "error");
       if (status === "waiting_user" && !this.#revoked(tracked)) {
         // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
-        tracked.waitingForInput = true; tracked.question = safeQuestion(result.resultText); parked = true; return;
+        tracked.waitingForInput = true; tracked.question = safeQuestion(result.resultText); parked = true;
+        this.#note(tracked, "task.waiting_for_input", "等待你的回复", undefined, "warn");
+        return;
       }
       if (result.waitingStatus !== null || status.startsWith("waiting_")) {
         // waiting_approval / waiting_plan_approval / waiting_workspace(_binding) are Runtime-side waits that this
         // flow has no way to answer (personal confirmations go through the parent port, and tasks have no workspace
         // to bind). Leaving the run parked would hang the task forever, so end it explicitly as failed.
         await this.#cancelRun(tracked);
-        final = "failed";
+        final = "failed"; reason = `unanswerable_wait_${status}`;
         return;
       }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
+      // `partial` is how the Runtime reports a run cut short, most often by the wall-clock limit of the Agent definition.
+      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : `runtime_${status}`;
       if (final === "completed") {
         const text = safeResult(result.resultText);
         // Process memory only (the Runtime keeps the authoritative text): lost on restart, then the view reports no result.
         tracked.result = text === null ? null : { text, completedAt: Date.now() };
       }
-    } catch {
+    } catch (error) {
       final = "failed";
+      // A task already ended elsewhere (its session dropped) has recorded why; `task.finished` stays the last step.
+      reason = tracked.retired ? traceFailure(error).code : this.#noteFailure(tracked, "run.error", "运行出错", error);
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
       await this.#cancelRun(tracked);
     }
-    finally { if (!parked) this.#finish(tracked, final); }
+    finally { if (!parked) this.#finish(tracked, final, reason); }
   }
 
   /** TEST ONLY path. Null: the request was revoked before a run could start. */
@@ -482,7 +613,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
-    } });
+    }, onEvent: (event) => this.#noteSteps(tracked, tracked.projector.push(event)) });
+    this.#noteSteps(tracked, tracked.projector.flush());
     return {
       runtimeRunId: result.runtimeRunId, status: result.status, resultText: result.resultText,
       waitingStatus: result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null,
@@ -494,15 +626,25 @@ export class PersonalToolsService implements PersonalHttpService {
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
     const link = this.#executor!.link();
-    if (link === null || (await this.#gate()) !== "open") throw new Error("executor_unavailable");
+    const gate = link === null ? PERSONAL_EXECUTOR_UNAVAILABLE : await this.#gate();
+    if (link === null || gate !== "open") {
+      this.#note(tracked, "run.gate_closed", "执行闸门已关闭，无法派发运行", { reason: gate }, "error");
+      throw new Error("executor_unavailable");
+    }
     // A rehearsal run that holds write capability needs the boundary to still be verified, exactly like a real run (whose gate checks it).
-    if (tracked.rehearsalWrite && !(await this.#boundaryOk())) throw new Error("executor_unavailable");
+    if (tracked.rehearsalWrite && !(await this.#boundaryOk())) {
+      this.#note(tracked, "run.gate_closed", "隔离边界不再有效，无法派发运行", { reason: PERSONAL_BOUNDARY_UNVERIFIED }, "error");
+      throw new Error("executor_unavailable");
+    }
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     const { workspaceRoot: _root, workspaceId: _id, ...wire } = input;
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(tracked.userId, tracked.requestId);
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
+      this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId });
       const dispatch = link.dispatchRun({
+        // What the executor reports for this run lands on the task's trace; nothing else reads it.
+        trace: (steps) => this.#noteSteps(tracked, steps),
         input: wire,
         personal: {
           policyInput: generalPolicyInput(request.policy) as unknown as Record<string, unknown>,
@@ -524,10 +666,12 @@ export class PersonalToolsService implements PersonalHttpService {
       const started = await dispatch;
       tracked.runRef = started.runRef; tracked.runtimeRunId ??= started.runtimeRunId;
       this.#byRunRef.set(started.runRef, tracked);
+      this.#note(tracked, "run.dispatched", "执行服务已开始运行", { run_id: started.runtimeRunId });
       // Revoked (or already failed, e.g. its binding was refused) while the dispatch call was in flight.
       if (this.#revoked(tracked) || tracked.final !== null) await this.#cancelRun(tracked);
     } else {
       // replyTask refreshed tracked.deadlineAt for this execution; the link clamps the executor's clock to it.
+      this.#note(tracked, "run.resume", "把你的回复交给执行服务，继续同一运行");
       await link.resumeRun(tracked.runRef, wire, tracked.deadlineAt);
     }
     const runRef = tracked.runRef;
@@ -546,7 +690,10 @@ export class PersonalToolsService implements PersonalHttpService {
    * On any failure its own partial work is undone (slot fenced and closed, task failed, run cancelled).
    */
   async #bind(tracked: Tracked, ids: { runtimeRunId: string; executionRunId: string }): Promise<string> {
-    if (tracked.bound || tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
+    if (tracked.bound || tracked.final !== null || this.#revoked(tracked)) {
+      this.#note(tracked, "run.bind_refused", "运行绑定被拒绝", { reason: tracked.bound ? "already_bound" : tracked.final !== null ? "task_ended" : "request_revoked" }, "error");
+      throw new Error("personal_tools_unavailable");
+    }
     tracked.bound = true;
     try {
       this.#store.startReservedRuntime(tracked.claim, () => `vox-${this.#inProcess !== null ? "inprocess" : "executor"}-${randomUUID().replaceAll("-", "")}`);
@@ -554,20 +701,25 @@ export class PersonalToolsService implements PersonalHttpService {
       const { assignment } = this.#store.assertRuntimeConnection(tracked.claim, tracked.connection);
       const { admissionRef } = this.#runs!.register({ userId: tracked.userId, requestId: tracked.requestId, assignment });
       tracked.ref = admissionRef; tracked.runtimeRunId = ids.runtimeRunId;
+      this.#note(tracked, "run.bound", "运行已绑定到任务（个人工具可用）", { run_id: ids.runtimeRunId });
       return admissionRef;
     } catch (error) {
-      this.#finish(tracked, "failed");
+      const code = this.#noteFailure(tracked, "run.bind_failed", "运行绑定失败", error);
+      this.#finish(tracked, "failed", `bind_failed_${code}`);
       void this.#cancelRun(tracked);
       throw error;
     }
   }
 
   /** Terminal: nothing is decidable, resumable or answerable from here. Idempotent. */
-  #finish(tracked: Tracked, final: Final): void {
+  #finish(tracked: Tracked, final: Final, reason: string = final): void {
     if (tracked.retired) return;
     tracked.retired = true;
-    if (final !== "completed" && this.#revoked(tracked)) final = "cancelled";
+    if (final !== "completed" && this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; }
     tracked.final = final;
+    this.#note(tracked, "task.finished", final === "completed" ? "任务完成" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
+      { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
+      final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");
     tracked.waitingForInput = false; tracked.question = null;
     if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
     if (tracked.runRef !== null) {
@@ -663,6 +815,8 @@ export class PersonalToolsService implements PersonalHttpService {
         const request = this.#store.readRequest(userId, requestId);
         const assignment = this.#store.authoritativeRequest(userId, requestId).runtimeAssignment;
         this.#store.beginRuntimeRecovery(userId, requestId, assignment?.processGeneration ?? 1, request.revision);
+        this.#note({ userId, requestId }, "task.finished", "任务失败：console_restarted（Console 重启时运行仍在进行，已中断）",
+          { final: "failed", reason: "console_restarted", slot_phase: phase }, "error");
       }
       this.#store.clearOpenApprovals(userId, requestId);
       return true;
@@ -727,6 +881,7 @@ export class PersonalToolsService implements PersonalHttpService {
         }
       }
       if (!changed) fail("CONFLICT");
+      this.#note({ userId, requestId: taskId }, "task.resumed", "工作账号已就绪，继续任务");
       this.#waiters!.wake(taskId);
       return this.#view(userId, taskId);
     });
@@ -745,6 +900,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // The Runtime accepts at most 4000 characters for a question answer; refuse here so a long reply cannot fail the live task.
       if (answer === "" || Array.from(answer).length > 4_000) fail("INVALID_INPUT");
       tracked.replies += 1;
+      this.#note(tracked, "task.reply", `收到你的回复（第 ${tracked.replies} 次）`, { text: answer });
       tracked.waitingForInput = false; tracked.question = null; // Synchronously: a second reply sees a running task and conflicts.
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
       const base = tracked.input;
@@ -761,6 +917,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!live || live.final !== null) fail("CONFLICT"); // No live run will ever consume this approval.
       if (decision === "approve") this.#store.approve(userId, taskId, approvalId, expectedRevision);
       else this.#store.rejectApproval(userId, taskId, approvalId, expectedRevision);
+      this.#note({ userId, requestId: taskId }, `approval.${decision === "approve" ? "approved" : "rejected"}`, decision === "approve" ? "你批准了一项操作" : "你拒绝了一项操作", { approval: approvalId }, decision === "approve" ? "info" : "warn");
       this.#waiters!.wake(taskId);
       return this.#view(userId, taskId);
     });
@@ -768,12 +925,13 @@ export class PersonalToolsService implements PersonalHttpService {
 
   async cancelTask(userId: string, taskId: string): Promise<void> {
     this.#store.revokeRequest(userId, taskId);
+    this.#note({ userId, requestId: taskId }, "task.cancel_requested", "你取消了任务", undefined, "warn");
     this.#waiters?.rejectAll(taskId, ownerRevoked);
     const tracked = this.#tracked.get(taskId);
     if (tracked && tracked.final === null && (tracked.runtimeRunId !== null || tracked.runRef !== null) && this.#execution !== null) {
       await this.#cancelRun(tracked);
       // A parked run has no awaiting #execute to end the task: finish it here.
-      if (tracked.waitingForInput && tracked.final === null) this.#finish(tracked, "cancelled");
+      if (tracked.waitingForInput && tracked.final === null) this.#finish(tracked, "cancelled", "owner_cancelled");
     }
   }
 }

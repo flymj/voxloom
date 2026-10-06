@@ -5,7 +5,7 @@ import { PersonalControlError } from "./control-validation.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
   personalAgentsSchema, PERSONAL_AGENTS_MAX, personalDecisionSchema, personalEmptySchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
-  personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalUuidSchema,
+  personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
@@ -76,7 +76,7 @@ function input<T>(schema: z.ZodType<T>, value: unknown): T {
 type Route =
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
-  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "resumeTask" | "replyTask" | "cancelTask"; id: string }
+  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "resumeTask" | "replyTask" | "cancelTask"; id: string }
   | { kind: "decideApproval"; id: string; approvalId: string };
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
@@ -97,9 +97,10 @@ function route(path: string, method: string): Route {
       : method === "POST" ? "callback" : null;
     if (kind) return { kind, id: input(personalUuidSchema, session[1]) };
   }
-  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(resume|reply|cancel|approvals\/([^/]+)))?$/.exec(path);
+  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(trace|resume|reply|cancel|approvals\/([^/]+)))?$/.exec(path);
   if (task) {
     if (task[2] === undefined && method === "GET") return { kind: "task", id: input(personalUuidSchema, task[1]) };
+    if (task[2] === "trace") { if (method === "GET") return { kind: "taskTrace", id: input(personalUuidSchema, task[1]) }; return fail("not_found"); }
     if (method === "POST" && task[2] !== undefined) {
       const id = input(personalUuidSchema, task[1]);
       if (task[2] === "resume") return { kind: "resumeTask", id };
@@ -111,9 +112,28 @@ function route(path: string, method: string): Route {
   return fail("not_found");
 }
 
+/** The trace read takes `after` (a step sequence) and `limit` (1-500), each at most once, in canonical spelling. */
+function traceQuery(url: URL): { after: number; limit: number } {
+  const result = { after: 0, limit: PERSONAL_TRACE_PAGE.defaultLimit as number };
+  if (url.hash) fail("invalid_request");
+  if (!url.href.includes("?")) return result;
+  const seen = new Set<string>();
+  for (const part of url.search.slice(1).split("&")) {
+    const match = /^(after|limit)=(0|[1-9][0-9]{0,8})$/.exec(part);
+    if (!match || seen.has(match[1]!)) fail("invalid_request");
+    seen.add(match[1]!);
+    const value = Number(match[2]);
+    if (match[1] === "limit") { if (value < 1 || value > PERSONAL_TRACE_PAGE.maxLimit) fail("invalid_request"); result.limit = value; }
+    else result.after = value;
+  }
+  return result;
+}
+
 /** Only the task list takes a query: `limit` (1-100) and `filter`, each at most once, in canonical spelling. */
 function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter } {
   if (url.hash) fail("invalid_request");
+  // The trace read validates its own query (traceQuery).
+  if (selected.kind === "taskTrace") return { limit: 20 };
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
   if (selected.kind !== "tasks") fail("invalid_request");
@@ -267,6 +287,10 @@ export class PersonalHttp {
         case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
         case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return cappedAgents(this.agents(userId), userId); }, personalAgentsSchema);
         case "task": return await reply(() => this.service.task(userId, selected.id), taskSchema);
+        case "taskTrace": {
+          const page = traceQuery(url);
+          return await reply(() => this.service.trace(userId, selected.id, page), personalTraceSchema.refine(value => value.taskId === selected.id));
+        }
         case "resumeTask": {
           const data = input(personalResumeSchema, body);
           return await reply(() => this.service.resumeTask(userId, selected.id, data.expectedRevision), taskSchema);

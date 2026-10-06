@@ -199,6 +199,17 @@ describe("personal tasks over the executor link (real executor child)", () => {
       expect(bytes.includes(SECRET)).toBe(false);
     }
     expect(JSON.stringify(done)).not.toMatch(/admissionRef|proofDigest|runRef|vox-executor/);
+    // Step trace: host, executor and Runtime steps of the one run, in one owner-only record, with nothing secret in it.
+    const steps = (await f.service.trace(A, id, { after: 0, limit: 500 })).steps;
+    const kinds = steps.map((step) => step.kind);
+    for (const kind of ["task.admitted", "run.dispatch", "executor.run.accepted", "run.dispatched", "run.started", "model.tool.request.completed",
+      "run.bound", "operation.completed", "run.completed", "executor.run.settled", "run.settled", "task.finished"]) expect(kinds).toContain(kind);
+    expect(kinds.indexOf("executor.run.settled")).toBeLessThan(kinds.indexOf("run.settled"));
+    expect(kinds.at(-1)).toBe("task.finished");
+    expect(new Set(steps.map((step) => step.origin))).toEqual(new Set(["host", "executor", "runtime"]));
+    const traced = JSON.stringify(steps);
+    expect(traced).not.toMatch(/admissionRef|proofDigest|runRef|vox-executor/);
+    for (const hidden of [UPSTREAM_KEY, SECRET, f.root, f.executorRoot]) expect(traced).not.toContain(hidden);
     noInProcessRuntime();
   }, 180_000);
 
@@ -359,6 +370,8 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.server.isLive()).toBe(false);
     // Nothing else can be decided or answered, and no replacement run starts in this process.
     await expect(f.service.replyTask(A, id, failed.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
+    // The view says only `failed`; the trace says the executor went away.
+    expect((await f.service.trace(A, id, { after: 0, limit: 500 })).steps.at(-1)).toMatchObject({ kind: "task.finished", level: "error", detail: { final: "failed", reason: "executor_disconnected" } });
     noInProcessRuntime();
   }, 180_000);
 
@@ -384,6 +397,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(slotCount(f.root, id)).toBe(0);
     expect(f.calls.dispatch).toHaveLength(0);
     await expect(f.service.resumeTask(A, id, created.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect((await f.service.trace(A, id, { after: 0, limit: 10 })).steps).toMatchObject([{ kind: "task.not_started", level: "error", detail: { reason: PERSONAL_EXECUTOR_UNAVAILABLE } }]);
     noInProcessRuntime();
     await f.spawnExecutor();
     const replay = await f.service.createTask(A, body);
@@ -697,6 +711,8 @@ describe("bind lifecycle (stub link)", () => {
     await until(async () => (await f.service.task(A, id)).status === "failed");
     expect(f.state.binds).toHaveLength(0);
     expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    const kinds = (await f.service.trace(A, id, { after: 0, limit: 50 })).steps.map((step) => `${step.kind}:${String(step.detail?.reason ?? step.detail?.code ?? "")}`);
+    expect(kinds.slice(-3)).toEqual(["run.gate_closed:personal_boundary_unverified", "run.error:executor_unavailable", "task.finished:executor_unavailable"]);
   });
 
   test("the gate closing while a run is parked: the reply fails the task and cancels the executor-side run first", async () => {

@@ -8,7 +8,7 @@
 
 - 只支持一位用户（你自己，同时是管理员）。多个用户同时使用个人账号还没有开放：所有 Agent 运行共用同一个执行账号 `voxloom-agent`，彼此不隔离。
 - 先读后写：先做只读任务；每一个写操作都会弹出确认卡，你批准才会执行，没有“一次授权、长期有效”。
-- 任务结果和个人操作记录只保存在内存里：重启 Console 后，已完成任务显示「结果在此会话中不可用」，正在执行的任务会失败（不会自动重试）。
+- 任务结果和个人操作记录只保存在内存里：重启 Console 后，已完成任务显示「结果在此会话中不可用」，正在执行的任务会失败（不会自动重试）。任务的执行轨迹保存在本机文件里，重启后仍可查看（见 11.1）。
 - Linux 没有沙箱后端：`VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required` 在 Linux 上会显示未就绪（`dws_sandbox_unavailable`）。默认不加沙箱，DWS 以你的用户权限运行，只适合单用户。macOS 可选 Seatbelt 沙箱，本试用不要求。
 - a1 / acode 账号连接没有开放，页面上只有 DWS 能连接。
 - 「演练模式」是一个可选的预演开关：个人任务照常经执行服务运行、照常弹确认卡，但个人操作只返回示例数据，写操作确认后也不执行；不连接 DWS，不读任何凭据。它证明执行服务、模型、任务页面和确认流程是通的，不证明 DWS 真实输出、真实登录、隔离边界或真实写入。真实试用必须关闭它。
@@ -316,10 +316,51 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 
 ## 11. 出问题时
 
-先收集（不要包含密钥、令牌、授权码或 `home/` 授权目录）：
+### 11.1 先看执行轨迹
+
+任务页只显示「已停止」，原因在执行轨迹里。每件任务都有一份按时间记录的步骤：控制台做了什么（接收、派发、绑定、确认、结束原因）、执行服务做了什么、Agent 每一轮请求模型、调用了哪个工具（含参数）、工具结果、模型或运行的错误信息。
+
+- 页面：打开任务 →「执行过程」→「执行轨迹」。任务进行中会自动刷新；「只看异常」只留警告和错误。任务已停止时，「任务与结果」里的「查看原因」直接列出出错的步骤。
+- 命令行（只读，Console 运行时也能用）：
+
+  ```bash
+  voxloom --data-dir "$HOME/.voxloom" personal trace                      # 最近的轨迹文件，新的在前
+  voxloom --data-dir "$HOME/.voxloom" personal trace --task <任务 ID>      # 这件任务的全部步骤
+  voxloom --data-dir "$HOME/.voxloom" personal trace --task <任务 ID> --errors   # 只看警告和错误
+  ```
+
+  任务 ID 在「执行过程」的技术记录里；加 `--json` 输出 JSON。
+- 文件：`$HOME/.voxloom/traces/personal/<账号 ID>/<任务 ID>.jsonl`，每行一个步骤（JSON），可以直接 `tail -f`、`grep`、`jq`：
+
+  ```bash
+  tail -f "$HOME/.voxloom/traces/personal/<账号 ID>/<任务 ID>.jsonl" | jq -c '[.seq,.time,.level,.origin,.kind,.title]'
+  jq 'select(.level != "info")' "$HOME/.voxloom/traces/personal/<账号 ID>/<任务 ID>.jsonl"
+  ```
+
+怎么读：最后一步 `task.finished` 的 `reason` 是任务结束的原因，往上找最近的 `error` 步骤是直接原因。常见的 `reason`：
+
+| reason | 含义 | 怎么办 |
+|---|---|---|
+| `runtime_failed` | Agent 运行失败。往上看 `run.failed` / `model.error` 的 `code` 与 `message` | 多为模型供应商错误（鉴权、限流、超时）；看第 4 节 |
+| `runtime_partial` | 运行被截断，通常是超过了 Agent 的最长运行时间（默认 300 秒） | 看 `run.partial` 的详情；任务拆小，或调大 Agent 的任务运行时限 |
+| `executor_disconnected` | 执行服务断开或重启 | 看执行服务日志，`voxloom trial check` |
+| `executor_unavailable` / `run.gate_closed` | 派发时执行服务不在线，或隔离边界报告失效 | `voxloom trial check`，必要时重跑 `scripts/verify-agent-boundary.sh` |
+| `executor_run_failed` | 执行服务没能启动这次运行。往上看 `executor.*` 步骤里的 `error` | 按错误信息处理；常见为模型配置 |
+| `personal_agent_unavailable` / `personal_model_unavailable` | Agent 已被修改、停用，或它的模型没有下发给执行服务 | 重新选择 Agent 发起；检查「平台供给」 |
+| `unanswerable_wait_*` | Agent 进入了个人任务无法应答的等待（如计划确认） | 调整 Agent 指令后重试 |
+| `console_restarted` | 任务进行中 Console 重启 | 重新发起 |
+| `owner_cancelled` | 你取消了任务 | — |
+
+`task.not_started` 表示任务被保留但从未开始（执行服务未连接，或边界未验证），页面显示「执行尚不可用」。
+
+轨迹只保存在你的机器上（目录 0700、文件 0600），只有任务本人能在页面上读取。它包含你的请求原文、模型输出、工具参数和结果（可能含文档标题等业务内容）；常见形态的密钥、令牌和数据目录路径在写入前会被屏蔽，但发给别人前仍请自己看一遍。单个轨迹最多 5000 步 / 8 MiB，保留 30 天。重启 Console 不会丢轨迹。
+
+### 11.2 其他要收集的
+
+（不要包含密钥、令牌、授权码或 `home/` 授权目录）
 
 1. `voxloom --data-dir "$HOME/.voxloom" trial check --json`（先导入第 5 节的环境变量）。
-2. 页面截图：任务的「执行过程」，账号页的提示文字。
+2. 执行轨迹（`personal trace --task <任务 ID>` 的输出，已检查无敏感内容）和页面截图：任务的「执行过程」，账号页的提示文字。
 3. 日志，只取出问题时间附近的几十行并先浏览一遍：
    - Console / serve：`$HOME/Library/Logs/voxloom/console.out.log`、`console.err.log`、`serve.out.log`、`serve.err.log`
    - 执行服务（需要 sudo 才能读）：`/Library/Application Support/VoxLoom/agent/executor.out.log`、`executor.err.log`
@@ -345,6 +386,7 @@ launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.voxloom.console
 实际（页面原文、错误代码）：
 voxloom version --json 的 sourceRevision / sourceDirty：
 trial check --json：（附）
+personal trace --task <任务 ID>：（附，已检查无敏感内容）
 personal recover --dry-run 输出：（附）
 日志片段：（附，已检查无密钥）
 演练模式是否开启：

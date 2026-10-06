@@ -441,3 +441,40 @@ describe("lazy binding", () => {
     await expect(executor.channel.call("personal.bindRun", { runRef, ...IDS })).rejects.toMatchObject({ code: "personal_binding_invalid" });
   });
 });
+
+describe("run.trace (step trace, observation only)", () => {
+  const step = (kind: string, extra: Record<string, unknown> = {}) => ({ at: 1_700_000_000_000, origin: "runtime", kind, level: "info", title: kind, ...extra });
+  test("steps reach only the run they were reported for; unknown, released and foreign refs are ignored with the same answer", async () => {
+    const { server, dir, fp } = await startServer();
+    const executor = await connectReady(server, dir);
+    const first: unknown[] = [], second: unknown[] = [];
+    const a = await server.dispatchRun({ ...dispatchArgs(), trace: (steps) => { first.push(...steps); } });
+    const b = await server.dispatchRun({ ...dispatchArgs("other-admission-ref-0000000000000000"), trace: (steps) => { second.push(...steps); } });
+    const plain = await server.dispatchRun(dispatchArgs("third-admission-ref-00000000000000000"));
+    fp.log.length = 0;
+    expect(await executor.channel.call("run.trace", { runRef: a.runRef, steps: [step("run.started"), step("run.failed", { level: "error", detail: { code: "x" }, runtimeSequence: 9 })] })).toEqual({});
+    expect(await executor.channel.call("run.trace", { runRef: b.runRef, steps: [step("run.completed", { origin: "executor" })] })).toEqual({});
+    for (const runRef of ["never-issued-ref", ADMISSION, plain.runRef]) expect(await executor.channel.call("run.trace", { runRef, steps: [step("run.started")] })).toEqual({});
+    expect(first).toEqual([step("run.started"), step("run.failed", { level: "error", detail: { code: "x" }, runtimeSequence: 9 })]);
+    expect(second).toEqual([step("run.completed", { origin: "executor" })]);
+    server.releaseRun(a.runRef);
+    expect(await executor.channel.call("run.trace", { runRef: a.runRef, steps: [step("run.late")] })).toEqual({});
+    expect(first).toHaveLength(2);
+    // Tracing never reaches the parent port.
+    expect(fp.log).toEqual([]);
+  });
+  test("the wire shape is strict: no host origin, no extra fields, bounded batch; a throwing observer is contained", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const seen: unknown[] = [];
+    const run = await server.dispatchRun({ ...dispatchArgs(), trace: (steps) => { seen.push(...steps); throw new Error("observer bug"); } });
+    for (const steps of [
+      [step("task.finished", { origin: "host" })], [step("run.started", { admissionRef: ADMISSION })], [step("Bad Kind")], [],
+      Array.from({ length: 33 }, () => step("run.started")), [step("run.started", { detail: { big: "z".repeat(40_000) } })],
+    ]) await expect(executor.channel.call("run.trace", { runRef: run.runRef, steps })).rejects.toMatchObject({ code: "link_params_invalid" });
+    expect(seen).toEqual([]);
+    expect(await executor.channel.call("run.trace", { runRef: run.runRef, steps: [step("run.started")] })).toEqual({});
+    expect(seen).toHaveLength(1);
+    expect(server.isLive()).toBe(true);
+  });
+});

@@ -7,6 +7,7 @@ import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-t
 import { startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { defaultPersonalTaskPolicy, generalPolicyInput } from "../src/accounts/personal-tools/runtime-catalog.ts";
+import type { TraceWireStep } from "../src/trace/run-trace.ts";
 
 const SECRET = "executor-process-secret-0123456789abcdef";
 const GID = process.getgid!();
@@ -144,6 +145,45 @@ async function exited(proc: ReturnType<typeof Bun.spawn>, ms: number): Promise<n
 }
 
 describe("agent-executor process", () => {
+  test("step trace: the executor reports its own and the Runtime's steps for the run, all before the result, with no root path or token", async () => {
+    const f = await fixture({ script: [{ tool: "personal", args: READ }] });
+    const steps: TraceWireStep[] = [];
+    const started = await f.server.dispatchRun({ input: f.input(), personal: f.personal(), trace: (batch) => { steps.push(...batch); } });
+    const final = await finalOf(f, started.runRef);
+    expect(final.status).toBe("completed");
+    // Everything was delivered before `run.await` answered: nothing may trail the result.
+    const kinds = steps.map((step) => step.kind);
+    expect(kinds[0]).toBe("executor.run.accepted");
+    expect(kinds.at(-1)).toBe("executor.run.settled");
+    for (const kind of ["run.started", "model.requested", "model.tool.request.completed", "tool.completed", "model.text", "run.completed"]) expect(kinds).toContain(kind);
+    expect(steps[0]).toMatchObject({ origin: "executor", detail: { kind: "personal", capabilities: ["read"], model: "fixture:model" } });
+    expect(steps.at(-1)).toMatchObject({ origin: "executor", level: "info", detail: { status: "completed" } });
+    const call = steps.find((step) => step.kind === "model.tool.request.completed")!;
+    expect(call.origin).toBe("runtime");
+    expect((call.detail as { arguments: unknown }).arguments).toEqual(READ);
+    expect(steps.find((step) => step.kind === "model.text")!.detail).toEqual({ text: "Done." });
+    const sequences = steps.filter((step) => step.runtimeSequence !== undefined).map((step) => step.runtimeSequence!);
+    expect([...sequences].sort((a, b) => a - b)).toEqual(sequences);
+    const text = JSON.stringify(steps);
+    expect(text).not.toContain(f.root);
+    expect(text).not.toContain("proxy-token-AbCdEf123456");
+    expect(text).not.toContain(ADMISSION);
+    await tick(400);
+    expect(steps.map((step) => step.kind).at(-1)).toBe("executor.run.settled");
+  }, 120_000);
+
+  test("step trace: a run the model provider fails still delivers the Runtime's error before the final status", async () => {
+    const f = await fixture({ script: [], accept: () => "a-token-the-relay-never-has" });
+    const steps: TraceWireStep[] = [];
+    const started = await f.server.dispatchRun({ input: f.input(), personal: null, trace: (batch) => { steps.push(...batch); } });
+    const final = await finalOf(f, started.runRef);
+    expect(final.status).toBe("failed");
+    const failed = steps.find((step) => step.kind === "run.failed");
+    expect(failed).toMatchObject({ origin: "runtime", level: "error" });
+    expect(steps.at(-1)).toMatchObject({ kind: "executor.run.settled", level: "error", detail: { status: "failed" } });
+    expect(JSON.stringify(steps)).not.toContain("proxy-token-AbCdEf123456");
+  }, 120_000);
+
   test("personal read: bind/authorize/execute reach the parent port with the right ids; no token on disk; workspace is executor-owned", async () => {
     const f = await fixture({ script: [{ tool: "personal", args: READ }] });
     const binds: Array<{ runtimeRunId: string; executionRunId: string }> = [];

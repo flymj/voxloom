@@ -163,6 +163,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] trial check [--shell-env] [--json]  # read-only single-user trial preflight (uses the Console's own config; --shell-env forces the shell env); exit 0 only when ready
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
+  voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
@@ -2556,7 +2557,17 @@ export async function runCli(
       };
     }
     if (command === "personal") {
-      // Before the mkdir below: recover (notably --dry-run) must not create a missing data directory.
+      // Before the mkdir below: recover (notably --dry-run) and trace must not create a missing data directory.
+      if (args[0] === "trace") {
+        const options = parseOptions(args.slice(1), ["--task", "--user", "--after", "--limit"], ["--errors"]);
+        const { runPersonalTrace, renderPersonalTrace } = await import("./trace/trace-cli.ts");
+        const report = runPersonalTrace({
+          root: invocation.paths.root, taskId: options.values.get("--task"), userId: options.values.get("--user"),
+          after: integer(options, "--after", false) ?? undefined, limit: integer(options, "--limit", false) ?? undefined,
+          errorsOnly: options.flags.has("--errors"),
+        });
+        return success(invocation.json ? report : renderPersonalTrace(report), invocation.json);
+      }
       if (args[0] !== "recover") throw new Error("unknown personal command");
       const options = parseOptions(args.slice(1), ["--user", "--provider"], ["--dry-run"]);
       const { runPersonalRecover, renderPersonalRecover } = await import("./accounts/personal-tools/recover.ts");

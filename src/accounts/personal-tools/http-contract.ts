@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { agentServiceProfileSchema, type AgentServiceProfile } from "../../domain.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
+import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
 
 /** Cookie-only parent session lookup. Never bind this port to a model or worker. */
 export interface PersonalHttpAuth {
@@ -148,6 +149,8 @@ export interface PersonalHttpService {
   replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView>;
   decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView>;
   cancelTask(userId: string, taskId: string): Promise<void>;
+  /** The caller's own step trace of one task (debugging view): steps with `seq > after`, oldest first, at most `limit`. */
+  trace(userId: string, taskId: string, options: { after: number; limit: number }): Promise<PersonalTraceView>;
 }
 
 // Every object is strict, including nested DTOs. Serialize the parsed copy, not the port's
@@ -267,6 +270,13 @@ export const personalTaskSchema = z.object({
   && (value.question === null || value.status === "waiting_for_input")
   && (value.result === null || value.status === "completed")
   && value.attention === taskAttention(value.status)) satisfies z.ZodType<PersonalTaskView>;
+/** One page of a task's step trace. `steps` are already bounded and masked by the trace store. */
+export interface PersonalTraceView { taskId: string; steps: TraceStep[]; nextAfter: number; hasMore: boolean; total: number }
+export const PERSONAL_TRACE_PAGE = Object.freeze({ defaultLimit: 200, maxLimit: 500 });
+export const personalTraceSchema = z.object({
+  taskId: personalUuidSchema, steps: z.array(traceStepSchema).max(PERSONAL_TRACE_PAGE.maxLimit),
+  nextAfter: integer, hasMore: z.boolean(), total: integer,
+}).strict() satisfies z.ZodType<PersonalTraceView>;
 export const personalTaskFilterSchema = z.enum(PERSONAL_TASK_FILTERS);
 export const personalTaskSummarySchema = z.object({ all: integer, attention: integer, running: integer, done: integer, rehearsal: z.literal(true).optional() }).strict() satisfies z.ZodType<PersonalTaskSummary>;
 export const personalAgentSchema = z.object({

@@ -5,6 +5,7 @@ import { taskBadgeNode } from "./badge-view.ts";
 import type { TaskOperation, TaskView } from "./model.ts";
 import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from "./rehearsal.ts";
 import { sources } from "./view.ts";
+import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader, type TracePanel } from "./trace.ts";
 
 /** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
 export interface TaskActions {
@@ -36,7 +37,25 @@ function operation(approval: Approval): HTMLElement {
   return rows("operation", [["操作", actionLabel(approval.actionId)], ["目标", approval.target], ["执行账号", providerName(approval.provider)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
 }
 
-function stateCard(task: TaskView, live: boolean, actions: TaskActions): HTMLElement {
+/** "为什么停了": on request, the trace steps that explain a stopped or never-started task, with the way to the full trace. */
+function reasonNodes(trace: TraceInput | undefined): HTMLElement[] {
+  if (!trace) return [];
+  const box = el("div", "trace-reasons"), row = el("div", "buttons");
+  const show = button("查看原因", () => {
+    if (show.disabled) return;
+    show.disabled = true; box.replaceChildren(note("正在读取执行轨迹…"));
+    void loadTrace(trace.load).then(steps => {
+      if (!trace.alive()) return;
+      const reasons = traceReasons(steps), list = el("ol", "trace-steps");
+      for (const step of reasons) list.append(traceStepNode(step));
+      box.replaceChildren(...(reasons.length ? [list] : [note(steps.length ? "轨迹中没有记录到异常步骤。" : "这件任务没有记录到执行轨迹。")]), note("完整步骤见「执行过程」中的执行轨迹。"));
+    }, () => { if (trace.alive()) { box.replaceChildren(note("执行轨迹读取失败，请重试。")); show.disabled = false; } });
+  }, "button small");
+  row.append(show);
+  return [row, box];
+}
+
+function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput): HTMLElement {
   switch (task.state) {
     case "waiting_for_input": {
       const card = el("section", "action-needed");
@@ -90,15 +109,15 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions): HTMLEle
     }
     case "failed": case "cancelled": {
       const card = el("div", "result");
-      card.append(el("h3", "", "任务已停止"), el("p", "", task.state === "failed" ? "执行失败，未完成的操作不会自动重试。需要时可以重新提出请求。" : "执行已取消，未继续执行，也不会因为刷新页面而重试。需要时可以重新提出请求。")); return card;
+      card.append(el("h3", "", "任务已停止"), el("p", "", task.state === "failed" ? "执行失败，未完成的操作不会自动重试。需要时可以重新提出请求。" : "执行已取消，未继续执行，也不会因为刷新页面而重试。需要时可以重新提出请求。"), ...reasonNodes(trace)); return card;
     }
     case "unknown": {
       const card = el("div", "result");
-      card.append(el("h3", "", "状态未确认"), el("p", "", "无法确认此任务的执行状态，请重新读取；不能据此判断操作已执行或未执行。")); return card;
+      card.append(el("h3", "", "状态未确认"), el("p", "", "无法确认此任务的执行状态，请重新读取；不能据此判断操作已执行或未执行。"), ...reasonNodes(trace)); return card;
     }
     case "unavailable": {
       const card = el("div", "result");
-      card.append(el("h3", "", "请求已保留，执行尚不可用"), el("p", "", "执行功能暂不可用。保留请求不代表操作已执行；当前不能作出决定。"));
+      card.append(el("h3", "", "请求已保留，执行尚不可用"), el("p", "", "执行功能暂不可用。保留请求不代表操作已执行；当前不能作出决定。"), ...reasonNodes(trace));
       for (const approval of task.approvals.filter(item => item.state === "pending")) card.append(operation(approval));
       return card;
     }
@@ -172,8 +191,8 @@ function operationNodes(task: TaskView): HTMLElement[] {
   return [box];
 }
 
-function resultNodes(task: TaskView, live: boolean, actions: TaskActions): HTMLElement[] {
-  const nodes: HTMLElement[] = [stateCard(task, live, actions), ...operationNodes(task)];
+function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput): HTMLElement[] {
+  const nodes: HTMLElement[] = [stateCard(task, live, actions, trace), ...operationNodes(task)];
   if (task.revokedAt !== null) nodes.push(note("请求授权已撤销；此记录不能证明执行已取消或完成。", "hint revoked-note"));
   const request = el("details", "request"); request.append(el("summary", "", "查看我发出的原始请求"), el("p", "", task.input)); nodes.push(request);
   const scope = el("div", "scope-note"); scope.append(icon("user"), el("span", "", "结果仅本人可见")); nodes.push(scope);
@@ -201,7 +220,7 @@ function timeline(task: TaskView): HTMLElement {
   return list;
 }
 
-function processNodes(task: TaskView, caller: string, agentName: string | undefined): HTMLElement[] {
+function processNodes(task: TaskView, caller: string, agentName: string | undefined, steps: TracePanel | null): HTMLElement[] {
   const facts = section("技术记录");
   facts.append(rows("process-facts", [["任务 ID", task.id], ["发起人", caller + " · " + task.owner], ["Agent", task.agent.agentId + " · 版本 " + task.agent.revision + (agentName ? " · " + agentName : "")], ["Agent 所有者", task.agent.ownerAccountId], ["来源", sources[task.source]], ["请求版本", String(task.revision)], ["收到于", dateText(task.createdAt)]]));
   const accounts = section("本次请求的工作账号");
@@ -225,10 +244,12 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
     row.append(rows("process-facts", [["操作 ID", operation.operationId], ["结果", outcomeLabels[operation.outcome]], ["完成于", dateText(operation.completedAt)]])); operations.append(row);
   }
   const events = section("过程"); events.append(timeline(task));
-  return [facts, accounts, approvals, operations, events];
+  return [...(steps ? [steps.node] : []), facts, accounts, approvals, operations, events];
 }
 
-export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean }
+/** Reads this task's step trace; `alive` is false once this detail is no longer the one on screen. Absent: no trace UI. */
+export interface TraceInput { load: TraceLoader; alive(): boolean }
+export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput }
 /** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
   const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
@@ -236,13 +257,16 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   if (task.rehearsal) top.append(rehearsalBadge());
   top.append(el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
   const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
-  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions), process: processNodes(task, options.caller, options.agentName) };
+  // The trace is read only when 执行过程 is first shown (or the owner asks why a task stopped), never on every list render.
+  const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive }) : null;
+  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions, options.trace), process: processNodes(task, options.caller, options.agentName, steps) };
   const body = el("div", "task-body"), tabs = el("div", "detail-tabs");
   body.id = "task-tabpanel"; body.setAttribute("role", "tabpanel");
   tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "任务详情视图");
   const buttons = new Map<DetailTab, HTMLButtonElement>(), order: DetailTab[] = ["result", "process"];
   const show = (tab: DetailTab) => {
     body.replaceChildren(...panels[tab]); body.setAttribute("aria-labelledby", "task-tab-" + tab);
+    if (tab === "process") steps?.start();
     for (const [key, item] of buttons) { item.className = key === tab ? "active" : ""; item.setAttribute("aria-selected", String(key === tab)); item.setAttribute("tabindex", key === tab ? "0" : "-1"); }
   };
   for (const [key, label] of [["result", "任务与结果"], ["process", "执行过程"]] as const) {

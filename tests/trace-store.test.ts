@@ -1,0 +1,102 @@
+// Local trace files: one JSON Lines file per personal task.
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PersonalTraceStore, TRACE_STORE_LIMITS } from "../src/trace/trace-store.ts";
+import { renderPersonalTrace, runPersonalTrace } from "../src/trace/trace-cli.ts";
+import type { TraceStepInput } from "../src/trace/run-trace.ts";
+
+const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
+const T1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", T2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const root = () => { const dir = realpathSync(mkdtempSync(join(tmpdir(), "trace-store-"))); roots.push(dir); return dir; };
+const step = (kind: string, extra: Partial<TraceStepInput> = {}): TraceStepInput => ({ at: 1_700_000_000_000, origin: "host", kind, level: "info", title: kind, ...extra });
+
+describe("PersonalTraceStore", () => {
+  test("appends ordered JSON lines into an owner-only file and pages them back", () => {
+    const dir = root(), store = new PersonalTraceStore(dir);
+    expect(existsSync(join(dir, "traces"))).toBe(false); // nothing is created until a step is recorded
+    store.append(A, T1, [step("task.admitted", { detail: { input: "hello" } }), step("run.dispatch")]);
+    store.append(A, T1, [step("task.finished", { level: "error", title: "任务失败：runtime_failed" })]);
+    const file = store.file(A, T1);
+    expect(file).toBe(join(dir, "traces", "personal", A, `${T1}.jsonl`));
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, "traces", "personal", A)).mode & 0o777).toBe(0o700);
+    const lines = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(lines.map(line => [line.seq, line.kind])).toEqual([[1, "task.admitted"], [2, "run.dispatch"], [3, "task.finished"]]);
+    expect(lines[0].time).toBe("2023-11-14T22:13:20.000Z");
+    const first = store.read(A, T1, { limit: 2 });
+    expect(first).toMatchObject({ nextAfter: 2, hasMore: true, total: 3 });
+    expect(first.steps[0]).toEqual({ seq: 1, at: 1_700_000_000_000, origin: "host", kind: "task.admitted", level: "info", title: "task.admitted", detail: { input: "hello" } });
+    expect(store.read(A, T1, { after: 2 })).toMatchObject({ steps: [{ seq: 3, level: "error" }], nextAfter: 3, hasMore: false });
+    expect(store.read(A, T2)).toEqual({ steps: [], nextAfter: 0, hasMore: false, total: 0 });
+    expect(store.read(B, T1).steps).toEqual([]); // another user's directory
+  });
+
+  test("a new process continues the sequence; torn lines are skipped, never repaired", () => {
+    const dir = root();
+    new PersonalTraceStore(dir).append(A, T1, [step("task.admitted"), step("run.dispatch")]);
+    const file = new PersonalTraceStore(dir).file(A, T1);
+    appendFileSync(file, "{\"seq\":3,\"at\":");
+    appendFileSync(file, "\n");
+    const reopened = new PersonalTraceStore(dir);
+    reopened.append(A, T1, [step("task.finished")]);
+    expect(reopened.read(A, T1).steps.map(item => [item.seq, item.kind])).toEqual([[1, "task.admitted"], [2, "run.dispatch"], [3, "task.finished"]]);
+  });
+
+  test("a trace stops growing at its cap with one final marker", () => {
+    const store = new PersonalTraceStore(root(), { maxSteps: 5 });
+    for (let index = 0; index < 20; index++) store.append(A, T1, [step("model.requested")]);
+    const steps = store.read(A, T1).steps;
+    expect(steps).toHaveLength(5);
+    expect(steps.at(-1)).toMatchObject({ seq: 5, kind: "trace.truncated", level: "warn" });
+  });
+
+  test("masks apply on the way in; unusable steps and ids are ignored without throwing", () => {
+    const dir = root(), store = new PersonalTraceStore(dir, { masks: [[dir, "$DATA_ROOT"]] });
+    store.append(A, T1, [step("run.error", { title: `cannot open ${dir}/x`, detail: { message: `ENOENT ${dir}/control`, authorization: "Bearer abcdefgh12345678" } }), step("Bad Kind")]);
+    store.append("../../etc", T1, [step("task.admitted")]);
+    store.append(A, "not-a-uuid", [step("task.admitted")]);
+    const text = readFileSync(store.file(A, T1), "utf8");
+    expect(text).not.toContain(dir); expect(text).not.toContain("abcdefgh12345678"); expect(text).toContain("$DATA_ROOT/control");
+    expect(store.read(A, T1).total).toBe(1);
+    expect(() => store.file("../../etc", T1)).toThrow("trace_id_invalid");
+    expect(store.list().map(item => item.taskId)).toEqual([T1]);
+  });
+
+  test("files past the retention window are removed when a store opens", () => {
+    const dir = root(), store = new PersonalTraceStore(dir);
+    store.append(A, T1, [step("task.admitted")]); store.append(A, T2, [step("task.admitted")]);
+    const old = (Date.now() - TRACE_STORE_LIMITS.retentionMs - 60_000) / 1000;
+    utimesSync(store.file(A, T1), old, old);
+    const reopened = new PersonalTraceStore(dir);
+    expect(reopened.list(A).map(item => item.taskId)).toEqual([T2]);
+    // A read-only reader (the CLI) never prunes.
+    utimesSync(store.file(A, T2), old, old);
+    expect(new PersonalTraceStore(dir, { readonly: true }).list(A).map(item => item.taskId)).toEqual([T2]);
+  });
+});
+
+describe("voxloom personal trace", () => {
+  test("lists traces and prints one task's steps without creating anything", () => {
+    const dir = root();
+    expect(runPersonalTrace({ root: dir })).toEqual({ kind: "list", traces: [] });
+    expect(existsSync(join(dir, "traces"))).toBe(false);
+    const store = new PersonalTraceStore(dir);
+    store.append(A, T1, [step("task.admitted", { detail: { input: "hello" } }), step("run.failed", { origin: "runtime", level: "error", title: "运行失败：provider_stream_failed", detail: { code: "provider_stream_failed" } })]);
+    writeFileSync(join(dir, "traces", "personal", A, "notes.txt"), "ignored");
+    const list = runPersonalTrace({ root: dir });
+    expect(list.kind === "list" && list.traces.map(item => [item.userId, item.taskId])).toEqual([[A, T1]]);
+    expect(renderPersonalTrace(list)).toContain(store.file(A, T1));
+    const report = runPersonalTrace({ root: dir, taskId: T1 });
+    expect(report).toMatchObject({ kind: "trace", taskId: T1, userId: A, total: 2, hasMore: false });
+    const text = renderPersonalTrace(report);
+    expect(text).toContain("共 2 步，时间为 UTC"); expect(text).toContain("✗ runtime  run.failed"); expect(text).toContain("{\"code\":\"provider_stream_failed\"}");
+    const errors = runPersonalTrace({ root: dir, taskId: T1, errorsOnly: true });
+    expect(errors.kind === "trace" && errors.steps.map(item => item.kind)).toEqual(["run.failed"]);
+    expect(() => runPersonalTrace({ root: dir, taskId: T2 })).toThrow("no trace recorded for this task");
+    expect(() => runPersonalTrace({ root: dir, taskId: T1, userId: B })).toThrow("no trace recorded for this task");
+  });
+});
