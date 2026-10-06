@@ -257,3 +257,12 @@ describe("delivery", () => {
     expect(replies).toEqual([{ type: "private_task_delivery_result", requestId: "r", result: "rejected" }]);
   });
 });
+
+test("delivery IPC retains an allowlisted provider failure code without leaking error text", async () => {
+ const replies: any[] = [];
+ const handler = createWorkerDeliveryHandler({send: async () => {throw new ChannelSendError("permanent", "DingTalk proactive direct send failed: chatbotId.notAllow.sendOTO: SECRET", "dingtalk_oto_not_allowed");}}, m=>replies.push(m));
+ handler({type:"private_task_delivery",requestId:"diagnostic",delivery:{deliveryId:"d",targetKind:"direct",connectionId:"c",conversationId:"v",conversationKind:"direct",recipient:{subjectKind:"staff",subjectId:"u"},text:"reply"},intake:{subjectKind:"staff",subjectId:"u"}});
+ await new Promise(resolve=>setTimeout(resolve,10));
+ expect(replies).toEqual([{type:"private_task_delivery_result",requestId:"diagnostic",result:"rejected",code:"dingtalk_oto_not_allowed"}]);
+ expect(JSON.stringify(replies)).not.toContain("SECRET");
+});

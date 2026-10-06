@@ -348,7 +348,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       stringList(response.payload.flowControlledStaffIdList).length > 0
     ) {
       throw new DingTalkDeliveryError(
-        "transient",
+        response.payload.code === "chatbotId.notAllow.sendOTO" ? "permanent" : "transient",
         describeFailure("DingTalk proactive direct send", response),
       );
     }

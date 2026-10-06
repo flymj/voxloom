@@ -14,11 +14,14 @@ import { ChannelSendError, type MessageTarget, type SendReceipt } from "../chann
 import type { OutboundMessage } from "../domain.ts";
 import {
   createChannelDeliverySend,
-  ROBOT_DELIVERY_CODES,
+  CHANNEL_DELIVERY_CODES,
+  channelDeliveryCode,
+  type PrivateTaskChannelDeliveryPort,
   type RobotAnnouncementSend,
-  type RobotDeliveryCode,
+  type ChannelDeliveryCode,
   PrivateTaskDeliveryPump,
   PrivateTaskSendRejected,
+  PrivateTaskSendRetry,
   type PrivateTaskDeliveryPumpPorts,
 } from "../dispatch/private-task-delivery.ts";
 import type { PrivateTaskIntakePort } from "../dispatch/private-task-intake.ts";
@@ -46,7 +49,7 @@ export type PrivateTaskIntakeRefusal =
   | "intake_invalid" | "intake_unavailable" | "intake_account_mismatch"
   | "intake_connection_invalid" | "intake_installation_invalid" | "intake_failed";
 export type PrivateTaskDeliveryAnswer = "sent" | "retry" | "rejected";
-interface DeliveryAnswerWire { result: PrivateTaskDeliveryAnswer; code?: RobotDeliveryCode }
+interface DeliveryAnswerWire { result: PrivateTaskDeliveryAnswer; code?: ChannelDeliveryCode }
 
 const REQUEST_ID = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const TEXT = z.string().min(1).max(512);
@@ -83,7 +86,7 @@ const deliveryRequest = z.strictObject({
 });
 const deliveryResult = z.strictObject({
   type: z.literal(DELIVERY_RESULT), requestId: REQUEST_ID, result: z.enum(["sent", "retry", "rejected"]),
-  code: z.enum(ROBOT_DELIVERY_CODES).optional(),
+  code: z.enum(CHANNEL_DELIVERY_CODES).optional(),
 });
 
 function ours(message: unknown): boolean {
@@ -167,7 +170,7 @@ function permanent(error: unknown): boolean {
 
 /** Executes one delivery request from the parent with this worker's own channel adapter; never returns error text. */
 export function createWorkerDeliveryHandler(
-  channels: { send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> },
+  channels: PrivateTaskChannelDeliveryPort,
   reply: (message: unknown) => void,
   robot?: RobotAnnouncementSend,
 ): (message: unknown) => boolean {
@@ -177,7 +180,7 @@ export function createWorkerDeliveryHandler(
     const id = requestIdOf(message);
     const parsed = deliveryRequest.safeParse(message);
     if (id === null) return true;
-    const answer = (result: PrivateTaskDeliveryAnswer, code?: RobotDeliveryCode): void => {
+    const answer = (result: PrivateTaskDeliveryAnswer, code?: ChannelDeliveryCode): void => {
       try { reply({ type: DELIVERY_RESULT, requestId: id, result, ...(code === undefined ? {} : { code }) }); } catch { /* the parent times out and retries */ }
     };
     if (!parsed.success) { answer("rejected"); return true; }
@@ -186,14 +189,14 @@ export function createWorkerDeliveryHandler(
     const view = { sender: { subjectKind, subjectId }, agentId: rest.agentId ?? "", agentRevision: rest.agentRevision ?? 0, resultRobot: rest.resultRobot ?? null };
     void deliver({ ...delivery, robotId: delivery.robotId ?? null } as unknown as ClaimedDelivery, view as unknown as IntakeView)
       .then(() => answer("sent"), error => answer(permanent(error) ? "rejected" : "retry",
-        error instanceof PrivateTaskSendRejected ? error.code : undefined));
+        channelDeliveryCode(error)));
     return true;
   };
 }
 
 /** Wires intake and delivery on the worker's parent IPC. */
 export function attachWorkerPrivateTask(
-  channels: { send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> },
+  channels: PrivateTaskChannelDeliveryPort,
   ipc: PrivateTaskIpcPort = processPort(),
   options: { timeoutMs?: number; robot?: RobotAnnouncementSend } = {},
 ): { port: PrivateTaskIntakePort; close(): void } {
@@ -385,7 +388,7 @@ export class PrivateTaskParentLink {
       } catch { this.#fail(id, new Error("worker_unavailable")); }
     }).then(answer => {
       if (answer.result === "rejected") throw new PrivateTaskSendRejected("worker rejected the delivery", answer.code);
-      if (answer.result === "retry") throw new Error("worker_retry");
+      if (answer.result === "retry") throw new PrivateTaskSendRetry(answer.code);
     });
   }
 

@@ -2413,3 +2413,15 @@ test("ChannelEvent still parses stored events without identity fields and stays 
   expect(channelEventSchema.safeParse({ ...stored, senderCorpId: "a\u0001" }).success).toBe(false);
   expect(channelEventSchema.safeParse({ ...stored, senderCorpId: "c".repeat(257) }).success).toBe(false);
 });
+
+test("disabled proactive OTO is permanent so finalized delivery can use its card fallback", async () => {
+ const api = new DingTalkOpenApi(async () => ({status:400,text:async()=>JSON.stringify({code:"chatbotId.notAllow.sendOTO",message:"robot disabled"})}));
+ try {
+  await api.sendDirect({accessToken:"token",robotCode:"robot",senderId:"staff",message:{format:"text",text:"answer"}});
+  throw new Error("expected rejection");
+ } catch(error) {
+  expect(error).toBeInstanceOf(DingTalkDeliveryError);
+  expect((error as DingTalkDeliveryError).classification).toBe("permanent");
+  expect((error as Error).message).toContain("chatbotId.notAllow.sendOTO");
+ }
+});
