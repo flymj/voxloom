@@ -175,3 +175,48 @@ test("tasks without operations (lists, older servers) render no operation sectio
   const bad = await open(reading(task("completed", { operations: [op({ outcome: "failed", result: { leaked: 1 } })] })));
   expect(bad.page.node.querySelectorAll(".operations")).toHaveLength(0); bad.dispose();
 });
+
+test("failed task retry is an editable new request using the current agent revision, not resume", async () => {
+  const h = await open(async (p, o) => {
+    if (p === "/api/auth/v1/agents") return [{ ownerAccountId: owner, agentId: "agent-one", revision: 6, name: "助手" }];
+    if (o?.method) return task("queued");
+    return task("failed");
+  });
+  await click(h, "重新发起");
+  expect(posts(h)).toEqual([]);
+  expect(h.byId("personal-task-retry").value).toBe("Original private request");
+  h.input("personal-task-retry", "Only finish the missing summary");
+  await click(h, "提交新任务");
+  const sent = posts(h);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].path).toBe("/api/auth/v1/personal-tasks");
+  expect(sent[0].options.body.agent.revision).toBe(6);
+  expect(sent[0].options.body.input).toBe("Only finish the missing summary");
+  expect(typeof sent[0].options.body.idempotencyKey).toBe("string");
+  h.dispose();
+});
+
+test("an uncertain retry response keeps its idempotency key and the editable request", async () => {
+  const h = await open(async (p, o) => {
+    if (p === "/api/auth/v1/agents") return [{ ownerAccountId: owner, agentId: "agent-one", revision: 6, name: "助手" }];
+    if (o?.method) throw new Error("connection lost after submission");
+    return task("failed");
+  });
+  await click(h, "重新发起");
+  await click(h, "提交新任务");
+  expect(h.page.node.textContent).toContain("新任务提交未确认");
+  expect(h.byId("personal-task-retry").value).toBe("Original private request");
+  await click(h, "提交新任务");
+  expect(posts(h)).toHaveLength(2);
+  expect(posts(h)[1].options.body.idempotencyKey).toBe(posts(h)[0].options.body.idempotencyKey);
+  h.dispose();
+});
+
+test("unknown or revoked task offers no restart that could repeat an uncertain operation", async () => {
+  for (const value of [task("unknown"), task("failed", { request: { ...task("failed").request, revokedAt: 1700000000100 } })]) {
+    const h = await open(reading(value));
+    expect(buttons(h)).not.toContain("重新发起");
+    expect(posts(h)).toEqual([]);
+    h.dispose();
+  }
+});

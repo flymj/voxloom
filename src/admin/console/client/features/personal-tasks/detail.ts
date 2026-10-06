@@ -11,6 +11,7 @@ import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader } 
 export interface TaskActions {
   decide(approvalId: string, revision: number, decision: "approve" | "reject"): void;
   resume(): void; reply(message: string): void; cancel(): void;
+  retry?(message: string): void;
   /** Open another page of the Console (the account page). */
   go(hash: string): void;
 }
@@ -38,7 +39,7 @@ function operation(approval: Approval): HTMLElement {
 }
 
 /** "为什么停了": on request, the trace steps that explain a stopped or never-started task, with the way to the full trace. */
-function reasonNodes(trace: TraceInput | undefined): HTMLElement[] {
+function reasonNodes(trace: TraceInput | undefined, automatic = false): HTMLElement[] {
   if (!trace) return [];
   const box = el("div", "trace-reasons"), row = el("div", "buttons");
   const show = button("查看原因", () => {
@@ -52,6 +53,7 @@ function reasonNodes(trace: TraceInput | undefined): HTMLElement[] {
     }, () => { if (trace.alive()) { box.replaceChildren(note("执行轨迹读取失败，请重试。")); show.disabled = false; } });
   }, "button small");
   row.append(show);
+  if (automatic) queueMicrotask(() => { if (trace.alive()) show.click(); });
   return [row, box];
 }
 
@@ -109,7 +111,16 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: 
     }
     case "failed": case "cancelled": {
       const card = el("div", "result");
-      card.append(el("h3", "", "任务已停止"), el("p", "", task.state === "failed" ? "执行失败，未完成的操作不会自动重试。需要时可以重新提出请求。" : "执行已取消，未继续执行，也不会因为刷新页面而重试。需要时可以重新提出请求。"), ...reasonNodes(trace)); return card;
+      card.append(el("h3", "", "任务已停止"), el("p", "", task.state === "failed" ? "执行失败，未完成的操作不会自动重试。需要时可以重新提出请求。" : "执行已取消，未继续执行，也不会因为刷新页面而重试。需要时可以重新提出请求。"), ...reasonNodes(trace, task.state === "failed"));
+      if (live && task.state === "failed" && actions.retry) {
+        const retryBox = el("div"), edit = el("textarea"); edit.id = "personal-task-retry"; edit.rows = 5; edit.value = task.input;
+        const retry = button("重新发起", () => {
+          retry.hidden = true;
+          retryBox.append(note("这会创建新任务。请修改请求，只重做未完成的部分；已完成的操作可能再次执行，结果未知的操作请先核对。"), field("新的任务请求", edit), button("提交新任务", () => actions.retry?.(edit.value), "button primary"));
+        }, "button primary");
+        card.append(retry, retryBox);
+      }
+      return card;
     }
     case "unknown": {
       const card = el("div", "result");
