@@ -18,7 +18,7 @@ import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
-import { resolveKnowLoomEndpoint, resolveKnowLoomScopeConnection } from "./knowledge/endpoint.ts";
+import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "./knowledge/endpoint.ts";
 import { startup as startRunKnowledgeScopes, type RunKnowledgeScopeCoordinator } from "./knowledge/run-knowledge-scope.ts";
 import {
   CodingTaskService,
@@ -545,7 +545,7 @@ export class AppHost {
       knowledgeScopes = await startRunKnowledgeScopes({
         root: paths.root,
         registry,
-        connection: () => resolveKnowLoomScopeConnection(paths),
+        sources: () => resolveKnowLoomScopeSources(paths, credentials),
       });
       runtime = await RuntimeHost.start({
         paths,

@@ -2,7 +2,11 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { PROVISIONS_FILE, readSharedProvisionsRoot } from "../config/provisions.ts";
 import { readSettings } from "../config/settings.ts";
+import type { CredentialStore } from "../secrets/credential-store.ts";
+import { resolveUserKnowledgeSources } from "./knowledge-sources.ts";
+import type { KnowLoomScopeSource, KnowLoomScopeSources } from "./knowloom-scope-server.ts";
 
 export const KNOWLOOM_ENDPOINT_SCHEMA = "voxloom.knowloom.endpoint.v1";
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
@@ -50,48 +54,86 @@ export function resolveKnowLoomEndpoint(paths: VoxLoomPaths): KnowLoomResolvedEn
   return readTenantKnowLoomEndpoint(paths.root);
 }
 
+const SOURCE_PATHS = (paths: VoxLoomPaths) => [
+  { path: paths.root, directory: true, required: true },
+  { path: join(paths.root, "settings.json"), directory: false, required: false },
+  { path: join(paths.root, "knowloom"), directory: true, required: false },
+  { path: join(paths.root, "knowloom", "endpoint.json"), directory: false, required: false },
+  { path: join(paths.root, PROVISIONS_FILE), directory: false, required: false },
+  { path: paths.credentialsFile, directory: false, required: false },
+];
+
 /** Request-local source identity, not a credential or content-derived hash.
  * Atomic replacement and in-place rewrites change the filesystem identity even
  * when URL/token bytes later return to their old values. Directory stamps also
  * fence creation/deletion of a previously absent source. They may conservatively
  * invalidate a read after an unrelated directory change; a new read can retry.
+ *
+ * Each source carries its own version over only the files that feed it:
+ * self = settings.json + knowloom/endpoint.json, provisioned = the provisions
+ * file, user = settings.json + the credentials file. `version` covers all of them.
  */
+function stampVersions(paths: VoxLoomPaths): { self: string; provisioned: string; user: string; all: string } {
+  const sources = SOURCE_PATHS(paths);
+  const stamps = sources.map(source => {
+    try {
+      const stat = lstatSync(source.path, { bigint: true });
+      if (stat.isSymbolicLink() || (source.directory ? !stat.isDirectory() : !stat.isFile())) {
+        throw new Error("invalid connection source");
+      }
+      return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].map(String);
+    } catch (error) {
+      if (!source.required && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  });
+  // Existing files carry their own mutation stamps, and the creation or
+  // removal of settings.json / knowloom/ is already visible as their own
+  // null <-> full-stamp transition. Root therefore contributes identity only:
+  // keeping its mtime would fence live reads whenever another Run creates a
+  // sibling SQLite journal in the account root.
+  stamps[0] = stamps[0]!.slice(0, 2);
+  if (stamps[3] !== null) stamps[2] = stamps[2]!.slice(0, 2);
+  return {
+    self: JSON.stringify(stamps.slice(0, 4)),
+    provisioned: JSON.stringify([stamps[0], stamps[4]]),
+    user: JSON.stringify([stamps[0], stamps[1], stamps[5]]),
+    all: JSON.stringify(stamps),
+  };
+}
+
+export function resolveKnowLoomScopeSources(paths: VoxLoomPaths, credentials: CredentialStore): KnowLoomScopeSources {
+  try {
+    const before = stampVersions(paths);
+    const endpoint = resolveKnowLoomEndpoint(paths);
+    const self = endpoint.url === "" ? null : { url: endpoint.url, token: endpoint.token, version: before.self };
+    const sources = new Map<string, KnowLoomScopeSource>();
+    for (const entry of readSharedProvisionsRoot(paths.root).knowledge) {
+      sources.set(`p:${entry.knowledgeId}`, {
+        kind: "provisioned", label: entry.label, url: entry.url, token: entry.token,
+        kbIds: [...entry.kbIds], version: before.provisioned,
+      });
+    }
+    for (const entry of resolveUserKnowledgeSources(paths, credentials)) {
+      sources.set(`u:${entry.sourceId}`, {
+        kind: "user", label: entry.label, url: entry.url, token: entry.token, kbIds: null, version: before.user,
+      });
+    }
+    if (stampVersions(paths).all !== before.all) throw new Error("connection source changed");
+    return { self, sources, version: before.all };
+  } catch {
+    throw new Error("Knowledge connection unavailable");
+  }
+}
+
 export function resolveKnowLoomScopeConnection(
   paths: VoxLoomPaths,
 ): KnowLoomResolvedEndpoint & { version: string } {
-  const sources = [
-    { path: paths.root, directory: true, required: true },
-    { path: join(paths.root, "settings.json"), directory: false, required: false },
-    { path: join(paths.root, "knowloom"), directory: true, required: false },
-    { path: join(paths.root, "knowloom", "endpoint.json"), directory: false, required: false },
-  ];
-  const version = () => {
-    const stamps = sources.map(source => {
-      try {
-        const stat = lstatSync(source.path, { bigint: true });
-        if (stat.isSymbolicLink() || (source.directory ? !stat.isDirectory() : !stat.isFile())) {
-          throw new Error("invalid connection source");
-        }
-        return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].map(String);
-      } catch (error) {
-        if (!source.required && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw error;
-      }
-    });
-    // Existing files carry their own mutation stamps, and the creation or
-    // removal of settings.json / knowloom/ is already visible as their own
-    // null <-> full-stamp transition. Root therefore contributes identity only:
-    // keeping its mtime would fence live reads whenever another Run creates a
-    // sibling SQLite journal in the account root.
-    stamps[0] = stamps[0]!.slice(0, 2);
-    if (stamps[3] !== null) stamps[2] = stamps[2]!.slice(0, 2);
-    return JSON.stringify(stamps);
-  };
   try {
-    const before = version();
+    const before = stampVersions(paths);
     const connection = resolveKnowLoomEndpoint(paths);
-    if (version() !== before) throw new Error("connection source changed");
-    return { ...connection, version: before };
+    if (stampVersions(paths).self !== before.self) throw new Error("connection source changed");
+    return { ...connection, version: before.self };
   } catch {
     throw new Error("Knowledge connection unavailable");
   }

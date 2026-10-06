@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { AdminService } from "../src/admin/admin-service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
 import type { QcaReadinessReport } from "../src/qca/readiness.ts";
@@ -663,4 +664,24 @@ test("channel health reads stale once the sampler stops refreshing", () => {
     value.workspaces.close();
     value.registry.close();
   }
+});
+
+test("binding a non-self KB ref requires a source the account can resolve", () => {
+  const value = fixture();
+  const service = new AdminService({ registry: value.registry, workspaces: value.workspaces, credentials: value.credentials, paths: value.paths });
+  const base = { displayName: "KB agent", modelId: "fixture:model" };
+  expect(service.createAgent({ ...base, knowloomKbs: ["kb_bare"] }).knowloomKbs).toEqual(["kb_bare"]);
+  expect(() => service.createAgent({ ...base, knowloomKbs: ["p:eng/kb_1"] })).toThrow(/not available/);
+  try { service.createAgent({ ...base, knowloomKbs: ["u:mine/kb_1"] }); } catch (error) {
+    expect((error as { code?: string }).code).toBe("kb_source_unknown");
+  }
+  writeSettings(value.paths, { knowledgeSources: [{ sourceId: "mine", label: "Mine", url: "https://user.example.test/mcp" }] });
+  value.credentials.putKnowledgeSourceToken("mine", "u".repeat(40));
+  const agent = service.createAgent({ ...base, knowloomKbs: ["u:mine/kb_1"] });
+  expect(agent.knowloomKbs).toEqual(["u:mine/kb_1"]);
+  expect(() => service.updateAgent(agent.agentId, agent.revision, { knowloomKbs: ["u:mine/kb_1", "p:gone/kb_2"] })).toThrow(/not available/);
+  // A source that later disappears never strips or blocks an existing ref.
+  writeSettings(value.paths, { knowledgeSources: [] });
+  const renamed = service.updateAgent(agent.agentId, agent.revision, { displayName: "Renamed", knowloomKbs: ["u:mine/kb_1"] });
+  expect(renamed.knowloomKbs).toEqual(["u:mine/kb_1"]);
 });

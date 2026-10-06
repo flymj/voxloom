@@ -35,9 +35,9 @@ async function fixture(kbIds = ["kb_a", "kb_b"]) {
   cleanup.push(() => upstream.stop(true));
   let connectionReads = 0;
   let connectionVersion: string | undefined;
-  const connection = (): ReturnType<RunKnowledgeScopeOptions["connection"]> => {
+  const connection = (): ReturnType<NonNullable<RunKnowledgeScopeOptions["connection"]>> => {
     connectionReads++;
-    const source: ReturnType<RunKnowledgeScopeOptions["connection"]> = { url: `http://127.0.0.1:${upstream.port}/mcp?private=UPSTREAM-URL-SECRET`, token: "UPSTREAM-READ-SECRET" };
+    const source: ReturnType<NonNullable<RunKnowledgeScopeOptions["connection"]>> = { url: `http://127.0.0.1:${upstream.port}/mcp?private=UPSTREAM-URL-SECRET`, token: "UPSTREAM-READ-SECRET" };
     if (connectionVersion !== undefined) source.version = connectionVersion;
     return source;
   };
@@ -499,7 +499,10 @@ test("restart preserves token, port, private ID and project selection without up
 });
 
 test("unknown canonical catalog IDs and display-name/path lookalikes never fall back", async () => {
-  for (const kbId of ["kb_missing", "Alpha", "/tmp/kb_a"]) {
+  // Path-shaped ids are now rejected when the binding is saved (domain schema).
+  const rejected = await fixture();
+  expect(() => rejected.registry.updateAgent(rejected.a.agentId, rejected.a.revision, { knowloomKbs: ["/tmp/kb_a"] })).toThrow();
+  for (const kbId of ["kb_missing", "Alpha", "p:gone/kb_a"]) {
     const f = await fixture();
     const changed = f.registry.updateAgent(f.a.agentId, f.a.revision, { knowloomKbs: [kbId] });
     await expect(f.host.prepare(f.request({ revision: changed.revision, requestedKbIds: [kbId] }), f.adapter)).rejects.toThrow("Knowledge scope");

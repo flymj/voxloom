@@ -380,3 +380,14 @@ test("user-added KB MCP sources are account-owned in the worker and absent from 
   const rootView = await fetch(f.parent.origin + "/api/admin/v1/knowledge/sources", { headers: { authorization: `Bearer ${f.parent.token}` } });
   expect(rootView.status).toBe(404);
 });
+
+test("visible knowledge is served by the account worker and absent from the root console", async () => {
+  const f = await fixture();
+  const own = await f.call(f.alice, "/knowledge/visible");
+  expect(own.status).toBe(200);
+  const body = await own.json() as { kbs: unknown[]; sources: unknown[] };
+  expect(body.kbs).toEqual([]);
+  expect(Array.isArray(body.sources)).toBe(true);
+  const rootView = await fetch(f.parent.origin + "/api/admin/v1/knowledge/visible", { headers: { authorization: `Bearer ${f.parent.token}` } });
+  expect(rootView.status).toBe(404);
+});

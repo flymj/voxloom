@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { writeSettings } from "../src/config/settings.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
 import {
   KNOWLOOM_ENDPOINT_SCHEMA,
   readTenantKnowLoomEndpoint,
@@ -157,4 +159,41 @@ test("scope connection rejects symlinked authority sources with fixed public err
   writeSettings(resolvePaths(outside, {}), { knowloomMcpUrl: "http://127.0.0.1:49152/mcp/" });
   symlinkSync(join(outside, "settings.json"), join(root, "settings.json"));
   expect(() => resolveKnowLoomScopeConnection(paths)).toThrow("Knowledge connection unavailable");
+});
+
+test("scope sources combine self, provisioned and user entries and version on provisions changes", () => {
+  const root = tenant();
+  writeFileSync(join(root, "knowloom", "endpoint.json"), `${JSON.stringify({
+    schema: KNOWLOOM_ENDPOINT_SCHEMA, url: "http://127.0.0.1:49152/mcp/", token: "a".repeat(32),
+  })}\n`, { mode: 0o600 });
+  const paths = resolvePaths(root, {});
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  writeSettings(paths, { knowloomMcpUrl: "" });
+  const provision = (kbIds: string[]) => writeSharedProvisionsRoot(root, {
+    schemaVersion: 1, revision: 1, providers: [], channels: [],
+    knowledge: [{ knowledgeId: "eng", label: "Eng", url: "https://prov.example.test/mcp/", token: "p".repeat(40), kbIds }],
+  } as never);
+  provision(["kb1"]);
+  writeSettings(paths, { knowloomMcpUrl: "", knowledgeSources: [{ sourceId: "mine", label: "Mine", url: "https://user.example.test/mcp" }] });
+  credentials.putKnowledgeSourceToken("mine", "u".repeat(40));
+  const first = endpoints.resolveKnowLoomScopeSources(paths, credentials);
+  expect(first.self).toMatchObject({ url: "http://127.0.0.1:49152/mcp/", token: "a".repeat(32) });
+  expect([...first.sources.keys()]).toEqual(["p:eng", "u:mine"]);
+  expect(first.sources.get("p:eng")).toMatchObject({ kind: "provisioned", label: "Eng", token: "p".repeat(40), kbIds: ["kb1"] });
+  expect(first.sources.get("u:mine")).toMatchObject({ kind: "user", token: "u".repeat(40), kbIds: null });
+  expect(endpoints.resolveKnowLoomScopeSources(paths, credentials).version).toBe(first.version);
+  provision(["kb1"]);
+  const second = endpoints.resolveKnowLoomScopeSources(paths, credentials);
+  expect(second.version).not.toBe(first.version);
+  expect(second.sources.get("p:eng")!.version).not.toBe(first.sources.get("p:eng")!.version);
+  expect(second.sources.get("u:mine")!.version).toBe(first.sources.get("u:mine")!.version);
+});
+
+test("scope sources: no tenant endpoint means no self source", () => {
+  const root = tenant();
+  const paths = resolvePaths(root, {});
+  writeSettings(paths, { knowloomMcpUrl: "" });
+  const resolved = endpoints.resolveKnowLoomScopeSources(paths, CredentialStore.open(paths.credentialsFile));
+  expect(resolved.self).toBeNull();
+  expect(resolved.sources.size).toBe(0);
 });

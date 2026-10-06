@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
-import { ScopeGrantStore, isScopeKbId, type IssuedScope, type ScopeGrant } from "./scope-grants.ts";
+import { ScopeGrantStore, isBareKbId, isScopeKbId, parseKbRef, type IssuedScope, type ScopeGrant } from "./scope-grants.ts";
 import { BodyLimitError, isObject, postScopeRpc, readBoundedText, requestFence, type JsonObject, type ScopeFetch } from "./scope-mcp-transport.ts";
 
 // Tenant knowledge traffic must never traverse an inherited HTTP(S) proxy: the
@@ -22,10 +22,29 @@ export interface KnowLoomScopeConnection {
   /** Host-supplied file/generation identity, not a hash of credentials. Never forwarded. */
   version?: string;
 }
+/** One non-self upstream. `kbIds` is the proxy-side allowlist (provisioned sources); null means unrestricted. */
+export interface KnowLoomScopeSource {
+  kind: "provisioned" | "user";
+  label: string;
+  url: string;
+  token: string;
+  kbIds: readonly string[] | null;
+  /** Per-source file/generation identity, never forwarded. */
+  version?: string;
+}
+export interface KnowLoomScopeSources {
+  self: KnowLoomScopeConnection | null;
+  /** Keyed `p:<knowledgeId>` / `u:<sourceId>`. */
+  sources: ReadonlyMap<string, KnowLoomScopeSource>;
+  version: string;
+}
 export interface KnowLoomScopeServerOptions {
   /** A distinct, trusted storage root for this account, not the global VoxLoom root. */
   root: string;
-  connection: () => KnowLoomScopeConnection;
+  /** Lazy upstream sources: the account's own KnowLoom plus provisioned and user-added ones. */
+  sources?: () => KnowLoomScopeSources;
+  /** Compatibility: a single self upstream. Exactly one of `sources` / `connection` is required. */
+  connection?: () => KnowLoomScopeConnection;
   /** Synchronous authority read: null for stale agent/revision/installation/account. */
   resolveScope: (grant: ScopeGrant) => readonly string[] | null;
   /** Current Agent + installation revisions; independent of the grant's pinned revision. */
@@ -59,7 +78,8 @@ interface Property {
   items?: Property;
 }
 const text: Property = { type: "string", minLength: 1, maxLength: 32768 };
-const kb: Property = { type: "string", minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" };
+// A bare KB id (self) or `p:<knowledgeId>/<kbId>` / `u:<sourceId>/<kbId>`.
+const kb: Property = { type: "string", minLength: 1, maxLength: 512, pattern: "^(?:[pu]:[a-z0-9][a-z0-9-]{0,63}/)?[A-Za-z0-9][A-Za-z0-9_-]*$" };
 const format: Property = { type: "string", enum: ["markdown", "json"] };
 const selectors = {
   kb,
@@ -121,6 +141,7 @@ function validateTool(params: JsonObject): { name: string; args: JsonObject; ids
     if (!property || !validProperty(value, property)) throw new Error("invalid argument");
   }
   if (definition.explicitSelector && (("kb" in args) === ("kbs" in args))) throw new Error("explicit selector required");
+  if (!(Array.isArray(args.kbs) ? args.kbs : "kb" in args ? [args.kb] : []).every(isScopeKbId)) throw new Error("invalid argument");
   if (definition.name === "get_document" && "section_id" in args && Number(args.max_chars ?? 1000) > 100000) throw new Error("invalid section bound");
   const ids = typeof args.kb === "string" ? [args.kb] : Array.isArray(args.kbs) ? args.kbs as string[] : [];
   return { name: definition.name, args: { ...args }, ids };
@@ -155,6 +176,8 @@ function textContent(result: JsonObject): Array<{ type: "text"; text: string }> 
 interface CatalogRecord {
   kb_id: string; name: string; document_count: number; state: string; queryable: boolean;
   reason_codes: string[]; active_job_id: string | null;
+  /** Present only on merged multi-source listings. */
+  source?: string;
 }
 function parseCatalog(result: JsonObject): CatalogRecord[] {
   const content = textContent(result);
@@ -165,7 +188,7 @@ function parseCatalog(result: JsonObject): CatalogRecord[] {
   }
   const seen = new Set<string>();
   return value.knowledge_bases.map((row: unknown) => {
-    if (!isObject(row) || !isScopeKbId(row.kb_id) || seen.has(row.kb_id)
+    if (!isObject(row) || !isBareKbId(row.kb_id) || seen.has(row.kb_id)
       || typeof row.name !== "string" || !Number.isSafeInteger(row.document_count) || Number(row.document_count) < 0
       || typeof row.state !== "string" || typeof row.queryable !== "boolean"
       || !Array.isArray(row.reason_codes) || !row.reason_codes.every((code) => typeof code === "string")
@@ -180,9 +203,14 @@ function parseCatalog(result: JsonObject): CatalogRecord[] {
 function catalogText(rows: CatalogRecord[], responseFormat: unknown): string {
   if (responseFormat === "json") return JSON.stringify({ schema: "knowloom.kb-list.v1", status: "completed", knowledge_bases: rows });
   const cell = (value: string) => value.replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
+  if (rows.some((row) => row.source !== undefined)) {
+    return ["| KB ID | Source | Name | Documents | State | Queryable |", "| --- | --- | --- | --- | --- | --- |",
+      ...rows.map((row) => `| ${cell(row.kb_id)} | ${cell(row.source ?? "")} | ${cell(row.name)} | ${row.document_count} | ${cell(row.state)} | ${row.queryable} |`)].join("\n");
+  }
   return ["| KB ID | Name | Documents | State | Queryable |", "| --- | --- | --- | --- | --- |",
     ...rows.map((row) => `| ${cell(row.kb_id)} | ${cell(row.name)} | ${row.document_count} | ${cell(row.state)} | ${row.queryable} |`)].join("\n");
 }
+class InvalidParamsError extends Error {}
 function json(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 }
@@ -194,28 +222,60 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
   const timeoutMs = options.timeoutMs ?? 30000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw new Error("invalid scope request timeout");
   if (options.port !== undefined && (!Number.isSafeInteger(options.port) || options.port < 0 || options.port > 65535)) throw new Error("invalid listener port");
+  if ((options.sources === undefined) === (options.connection === undefined)) throw new Error("exactly one of sources or connection is required");
   const store = ScopeGrantStore.open(options.root);
   let closed = false;
   const active = new Set<AbortController>();
   // These epochs invalidate in-flight requests, not durable tokens or later requests.
   const grantEpochs = new Map<string, number>();
-  let connectionEpoch = 0;
-  let observedConnection: KnowLoomScopeConnection | null = null;
-  const observeConnection = (): KnowLoomScopeConnection => {
-    let current: KnowLoomScopeConnection;
+  // Per-source epochs: a request is fenced only by the sources it actually touches.
+  interface Upstream { url: string; token: string | null; version: string | undefined; kbIds: readonly string[] | null; label: string }
+  let globalEpoch = 0;
+  const sourceEpochs = new Map<string, number>();
+  const observed = new Map<string, Upstream>();
+  const sameUpstream = (a: Upstream, b: Upstream) => a.url === b.url && a.token === b.token && a.version === b.version
+    && a.label === b.label && (a.kbIds === null ? b.kbIds === null : b.kbIds !== null && a.kbIds.join("\n") === b.kbIds.join("\n"));
+  const readSources = (): Map<string, Upstream> => {
+    const result = new Map<string, Upstream>();
+    if (options.sources) {
+      const resolved = options.sources();
+      if (resolved.self !== null) {
+        result.set("self", { url: resolved.self.url, token: resolved.self.token, version: resolved.self.version ?? resolved.version, kbIds: null, label: "self" });
+      }
+      for (const [key, source] of resolved.sources) {
+        if (!parseKbRef(`${key}/x`) || key === "self") throw new Error("invalid source key");
+        result.set(key, { url: source.url, token: source.token, version: source.version ?? resolved.version,
+          kbIds: source.kbIds === null ? null : [...source.kbIds], label: source.label });
+      }
+    } else {
+      const source = options.connection!();
+      result.set("self", { url: source.url, token: source.token, version: source.version, kbIds: null, label: "self" });
+    }
+    return result;
+  };
+  const observeSources = (): Map<string, Upstream> => {
+    let current: Map<string, Upstream>;
     try {
-      const source = options.connection();
-      const version = source.version;
-      current = { url: source.url, token: source.token, ...(version === undefined ? {} : { version }) };
+      current = readSources();
     } catch {
-      observedConnection = null;
-      connectionEpoch++;
+      observed.clear();
+      globalEpoch++;
       throw new Error("upstream connection unavailable");
     }
-    if (observedConnection && (current.url !== observedConnection.url || current.token !== observedConnection.token
-      || current.version !== observedConnection.version)) connectionEpoch++;
-    observedConnection = current;
+    for (const [key, entry] of observed) {
+      const next = current.get(key);
+      if (next === undefined || !sameUpstream(entry, next)) sourceEpochs.set(key, (sourceEpochs.get(key) ?? 0) + 1);
+      if (next === undefined) observed.delete(key);
+    }
+    for (const [key, entry] of current) observed.set(key, entry);
     return current;
+  };
+  const validUpstream = (entry: Upstream): boolean => {
+    let url: URL;
+    try { url = new URL(entry.url); } catch { return false; }
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.hash
+      && !(entry.token !== null && (typeof entry.token !== "string" || !entry.token || /[\r\n]/.test(entry.token)))
+      && !(entry.version !== undefined && (typeof entry.version !== "string" || !entry.version));
   };
   // Without a host version this sees only observed changes, never unobserved A→B→A.
   let server: ReturnType<typeof Bun.serve> | undefined;
@@ -257,12 +317,10 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
         let id: string | number | null = null;
         try {
           // Copy primitives, including the host's generation identity. Never refresh this snapshot.
-          const connection = observeConnection();
-          const capturedConnectionEpoch = connectionEpoch;
-          const upstreamUrl = new URL(connection.url);
-          if (!["http:", "https:"].includes(upstreamUrl.protocol) || upstreamUrl.username || upstreamUrl.password
-            || upstreamUrl.hash || (connection.token !== null && (typeof connection.token !== "string" || !connection.token || /[\r\n]/.test(connection.token)))
-            || (connection.version !== undefined && (typeof connection.version !== "string" || !connection.version))) throw new Error("invalid upstream connection");
+          const captured = observeSources();
+          const capturedGlobalEpoch = globalEpoch;
+          const capturedEpochs = new Map([...captured.keys()].map((key) => [key, sourceEpochs.get(key) ?? 0]));
+          let touched = new Set(captured.keys());
           const capturedGrantEpoch = grantEpochs.get(grant.scopeId) ?? 0;
           const denyScope = (): never => {
             grantEpochs.set(grant!.scopeId, (grantEpochs.get(grant!.scopeId) ?? 0) + 1);
@@ -277,23 +335,38 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
           };
           const capturedScopeVersion = readScopeVersion();
           let required: readonly string[] = [];
-          const currentIds = (): Set<string> => {
+          // Allowed refs: grant ∩ live authority, minus refs whose source is gone or
+          // (for provisioned sources) outside that entry's own allowlist.
+          const currentIds = (sources: ReadonlyMap<string, Upstream> = observed): Set<string> => {
             let live: readonly string[] | null;
             try { live = options.resolveScope(grant!); } catch { return denyScope(); }
             if (!Array.isArray(live) || ![...live].every(isScopeKbId)) return denyScope();
-            const allowed = new Set(grant!.kbIds.filter((kbId) => live.includes(kbId)));
-            if (allowed.size === 0 || required.some((kbId) => !allowed.has(kbId))) return denyScope();
+            const allowed = new Set<string>();
+            for (const ref of grant!.kbIds) {
+              if (!live.includes(ref)) continue;
+              const parsedRef = parseKbRef(ref);
+              const entry = parsedRef === null ? undefined : sources.get(parsedRef.sourceId);
+              if (parsedRef === null || entry === undefined) continue;
+              if (entry.kbIds !== null && !entry.kbIds.includes(parsedRef.kbId)) continue;
+              allowed.add(ref);
+            }
+            if (allowed.size === 0 || required.some((ref) => !allowed.has(ref))) return denyScope();
             return allowed;
           };
           const fence = requestFence(() => {
             if (closed) throw new Error("scope closed");
-            const current = observeConnection();
-            if (connectionEpoch !== capturedConnectionEpoch || current.url !== connection.url || current.token !== connection.token
-              || current.version !== connection.version) throw new Error("connection changed");
+            const current = observeSources();
+            if (globalEpoch !== capturedGlobalEpoch) throw new Error("connection changed");
+            for (const key of touched) {
+              const now = current.get(key);
+              const before = captured.get(key);
+              if (now === undefined || before === undefined || !sameUpstream(now, before)
+                || (sourceEpochs.get(key) ?? 0) !== capturedEpochs.get(key)) throw new Error("connection changed");
+            }
             // A stale request must not itself increment epochs and invalidate newer valid requests.
             if ((grantEpochs.get(grant!.scopeId) ?? 0) !== capturedGrantEpoch) throw new Error("scope invalidated");
             if (readScopeVersion() !== capturedScopeVersion) throw new Error("scope version changed");
-            currentIds();
+            currentIds(current);
           }, controller.signal);
           fence.check();
           const body = await readBoundedText(request, MAX_REQUEST_BYTES, fence);
@@ -308,21 +381,56 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
           const params = parsed.params === undefined ? {} : parsed.params;
           if (!isObject(params)) return rpcError(id, -32602, "Invalid parameters");
           const call = parsed.method === "tools/call" ? validateTool(params) : null;
-          if (call && call.name !== "list_kbs") required = call.ids;
+          let targetSource: string | null = null;
+          if (call && call.name !== "list_kbs") {
+            required = call.ids;
+            // One tool call is answered by exactly one upstream; mixed sources are rejected.
+            const sourceIds = new Set(call.ids.map((ref) => parseKbRef(ref)!.sourceId));
+            if (sourceIds.size !== 1) throw new InvalidParamsError("mixed knowledge sources");
+            targetSource = [...sourceIds][0]!;
+          }
           fence.check();
-          const post = (name: string, args: JsonObject) => postScopeRpc({
-            url: connection.url, token: connection.token,
-            id: randomUUID(), name, args, fetchImpl: options.fetchImpl ?? directUpstreamFetch,
-            fence, signal: controller.signal,
-          });
-          const catalogResult = await fence.wait(() => post("list_kbs", { response_format: "json" }));
+          const post = (key: string, name: string, args: JsonObject) => {
+            const entry = captured.get(key);
+            if (entry === undefined || !validUpstream(entry)) throw new Error("invalid upstream connection");
+            return postScopeRpc({
+              url: entry.url, token: entry.token,
+              id: randomUUID(), name, args, fetchImpl: options.fetchImpl ?? directUpstreamFetch,
+              fence, signal: controller.signal,
+            });
+          };
+          const allowed = currentIds(captured);
+          const groups = new Map<string, Set<string>>();
+          for (const ref of allowed) {
+            const { sourceId, kbId } = parseKbRef(ref)!;
+            if (targetSource !== null && sourceId !== targetSource) continue;
+            let group = groups.get(sourceId);
+            if (group === undefined) groups.set(sourceId, group = new Set());
+            group.add(kbId);
+          }
+          const refOf = (key: string, kbId: string) => key === "self" ? kbId : `${key}/${kbId}`;
+          // Query each source's catalog; a failing source contributes nothing unless
+          // it is the only one in play. Fence failures are sticky and rethrown below.
+          const queried = await Promise.all([...groups].map(async ([key, ids]) => {
+            try {
+              const catalog = await fence.wait(() => post(key, "list_kbs", { response_format: "json" }));
+              return { key, rows: parseCatalog(catalog).filter((row) => ids.has(row.kb_id)) };
+            } catch (error) {
+              if (groups.size === 1) throw error;
+              return { key, rows: null };
+            }
+          }));
           fence.check();
-          const allowed = currentIds();
-          const rows = parseCatalog(catalogResult).filter((row) => allowed.has(row.kb_id));
+          const live = queried.filter((entry): entry is { key: string; rows: CatalogRecord[] } => entry.rows !== null);
+          const multi = groups.size > 1 || (groups.size === 1 && !groups.has("self"));
+          const rows: CatalogRecord[] = live.flatMap(({ key, rows: sourceRows }) => sourceRows.map((row) => ({
+            ...row, kb_id: refOf(key, row.kb_id), ...(multi ? { source: captured.get(key)!.label } : {}),
+          })));
           // A catalog denial is an observed revocation: it must also retire any
           // older in-flight request for this grant, so a later catalog
           // restoration cannot revive that response body.
-          if (rows.length === 0 || required.some((kbId) => !rows.some((row) => row.kb_id === kbId))) return denyScope();
+          if (rows.length === 0 || required.some((ref) => !rows.some((row) => row.kb_id === ref))) return denyScope();
+          touched = new Set(live.map((entry) => entry.key));
           // Metadata methods also retain their proven catalog intersection until
           // emission; another captured-but-absent KB cannot keep them authorized.
           if (!call || call.name === "list_kbs") required = rows.map((row) => row.kb_id);
@@ -330,13 +438,16 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
           if (call?.name === "list_kbs") {
             result = { content: [{ type: "text", text: catalogText(rows, call.args.response_format) }] };
           } else if (call) {
-            const upstream = await fence.wait(() => post(call.name, call.args));
+            const upstreamArgs: JsonObject = { ...call.args };
+            if (typeof upstreamArgs.kb === "string") upstreamArgs.kb = parseKbRef(upstreamArgs.kb)!.kbId;
+            if (Array.isArray(upstreamArgs.kbs)) upstreamArgs.kbs = (upstreamArgs.kbs as string[]).map((ref) => parseKbRef(ref)!.kbId);
+            const upstream = await fence.wait(() => post(targetSource!, call.name, upstreamArgs));
             fence.check();
             // Account catalog removal while a read was in flight must also suppress its body.
-            const latest = await fence.wait(() => post("list_kbs", { response_format: "json" }));
+            const latest = await fence.wait(() => post(targetSource!, "list_kbs", { response_format: "json" }));
             fence.check();
-            const latestIds = new Set(parseCatalog(latest).map((row) => row.kb_id));
-            if (required.some((kbId) => !latestIds.has(kbId))) return denyScope();
+            const latestIds = new Set(parseCatalog(latest).map((row) => refOf(targetSource!, row.kb_id)));
+            if (required.some((ref) => !latestIds.has(ref))) return denyScope();
             result = { content: textContent(upstream) };
           } else if (parsed.method === "initialize") {
             result = {
@@ -354,6 +465,7 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
           return response;
         } catch (error) {
           if (error instanceof BodyLimitError) return json({ error: "body limit exceeded" }, 413);
+          if (error instanceof InvalidParamsError) return rpcError(id, -32602, "Invalid parameters");
           return rpcError(id, -32001, "Knowledge scope request denied or unavailable");
         } finally {
           clearTimeout(deadline);
@@ -391,7 +503,7 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
       for (const controller of active) controller.abort();
       active.clear();
       grantEpochs.clear();
-      observedConnection = null;
+      observed.clear();
       store.close();
       await listener.stop(true);
     },

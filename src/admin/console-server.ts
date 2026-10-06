@@ -60,6 +60,7 @@ import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
+import { handleKnowledgeVisibleRequest } from "../knowledge/knowledge-visible-api.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
@@ -80,6 +81,7 @@ import {
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
+  AdminKnowledgeSourceError,
   AdminRevisionConflictError,
   AdminService,
   type RuntimeConfigDispatch,
@@ -919,6 +921,8 @@ async function handleRequest(
       // User-added KB MCP sources live in the account; the root console never serves them.
       const sourcesResponse = await handleKnowledgeSourcesRequest(request, accounts.sources);
       if (sourcesResponse !== null) return sourcesResponse;
+      const visibleResponse = await handleKnowledgeVisibleRequest(request, accounts.sources);
+      if (visibleResponse !== null) return visibleResponse;
     }
     const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry, {
       onAccountDisabled: (userId) => {
@@ -942,6 +946,9 @@ async function handleRequest(
   } catch (error) {
     if (error instanceof AgentSkillCatalogAdminError) {
       return jsonResponse(error.status, error.toJSON());
+    }
+    if (error instanceof AdminKnowledgeSourceError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
     }
     if (error instanceof RoutineServiceError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
