@@ -485,6 +485,10 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
       };
     case "run.output.accepted":
       return { ...base, kind: "accepted" };
+    case "run.output.progress":
+      // Tool-turn prose is progress, not a final answer. The raw event remains
+      // available to tracing; it must neither abort the run nor accept output.
+      return null;
     default:
       throw runtimeContractError(
         `Runtime returned an unsupported public output event: ${type}`,

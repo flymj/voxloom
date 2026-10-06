@@ -1304,3 +1304,83 @@ test("projects Runtime run-stream occurred_at seconds into domain milliseconds",
     },
   ]);
 });
+
+test("tool-turn output progress does not abort the run or publish a final answer", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-output-units-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const outputs: RuntimeOutputEvent[] = [];
+  const handle = {
+    async dispatch(method: string) {
+      const result = (() => {
+        switch (method) {
+          case "runtime.coding.register_repository":
+            return { repository: { repository_id: "repo-units" } };
+          case "runtime.coding.create_session":
+            return {
+              session: { session_id: "session-units", capability_defaults: ["read"] },
+            };
+          case "runtime.coding.lookup_submission":
+            return {
+              receipt: { run_id: "run-units" },
+              run: { run_id: "run-units", session_id: "session-units" },
+            };
+          case "runtime.coding.get_run":
+            return {
+              task: { task_id: "task-units", status: "completed", message: "完成", error: "" },
+            };
+          default:
+            throw new Error(`Unexpected Runtime dispatch: ${method}`);
+        }
+      })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents(_runId: string, afterSequence: number) {
+      if (afterSequence < 3) {
+        yield {
+          type: "run.output.progress", sequence: 2, occurred_at: 1_788_031_230.4,
+          data: { output_id: "model-turn-5" },
+        };
+        yield {
+          type: "run.output.delta",
+          sequence: 3,
+          occurred_at: 1_788_031_230.5,
+          data: { output_id: "output-units", delta: "你好" },
+        };
+      }
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined]) as RuntimeHost;
+  try {
+    const result = await host.run(
+      {
+        correlationId: "inbox-units",
+        sessionScopeId: "scope-units",
+        workspaceId: "workspace-units",
+        instructionRevision: 1,
+        requestedCapabilities: ["read"],
+        instructions: [],
+        modelId: "fixture:model",
+        message: "问候",
+      },
+      {
+        onOutput: async (event) => {
+          outputs.push(event);
+        },
+      },
+    );
+    expect(result.status).toBe("completed");
+  } finally {
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+  expect(outputs).toEqual([
+    {
+      sequence: 3,
+      outputId: "output-units",
+      occurredAt: 1_788_031_230_500,
+      kind: "delta",
+      delta: "你好",
+    },
+  ]);
+});
