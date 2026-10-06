@@ -1,5 +1,6 @@
 import {
   mkdirSync,
+  readFileSync,
 } from "node:fs";
 import type { MemoryStatus, MemoryTier } from "./knowledge/memory-lifecycle.ts";
 import type { RobotSecurityMode } from "./notify/dingtalk-robot.ts";
@@ -51,6 +52,12 @@ import {
   type CliResult,
   type ParsedOptions,
 } from "./cli-support.ts";
+import {
+  listUserKnowledgeSources,
+  removeUserKnowledgeSource,
+  testUserKnowledgeSource,
+  upsertUserKnowledgeSource,
+} from "./knowledge/knowledge-sources.ts";
 import { skillCommand } from "./skills/cli-skill.ts";
 import { agentSkillCommand } from "./skills/agent-skill-cli.ts";
 import { runAutomationTick } from "./automation/tick-host.ts";
@@ -119,6 +126,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
+  voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]
+  voxloom [--data-dir PATH] knowledge source add --id ID --label TEXT --url URL (--token TOKEN | --token-file PATH) [--json]
   voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject|retire|supersede|restore|forget|promote [options] [--json]
   voxloom [--data-dir PATH] knowledge candidate confirm --installation ID --candidate ID --expected-revision N [--use profile|retrieval] [--json]
   voxloom [--data-dir PATH] knowledge candidate promote --installation ID --candidate ID [--use profile|retrieval] [--json]
@@ -1998,6 +2007,47 @@ function memoryTier(value: string): MemoryTier {
   return value as MemoryTier;
 }
 
+async function knowledgeSourceCommand(
+  paths: VoxLoomPaths,
+  credentials: CredentialStore,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "list") {
+    parseOptions(args.slice(1), []);
+    return success(listUserKnowledgeSources(paths, credentials), json);
+  }
+  if (action === "add") {
+    const options = parseOptions(args.slice(1), ["--id", "--label", "--url", "--token", "--token-file"]);
+    const inlineToken = options.values.get("--token");
+    const tokenFile = options.values.get("--token-file");
+    if ((inlineToken === undefined) === (tokenFile === undefined)) {
+      throw new Error("knowledge source add requires exactly one of --token or --token-file");
+    }
+    const token = inlineToken ?? readFileSync(tokenFile as string, "utf8").trim();
+    return success(upsertUserKnowledgeSource(paths, credentials, {
+      sourceId: required(options, "--id"),
+      label: required(options, "--label"),
+      url: required(options, "--url"),
+      token,
+    }), json);
+  }
+  if (action === "remove") {
+    const options = parseOptions(args.slice(1), ["--id"]);
+    const sourceId = required(options, "--id");
+    removeUserKnowledgeSource(paths, credentials, sourceId);
+    return success({ removed: sourceId }, json);
+  }
+  if (action === "test") {
+    const options = parseOptions(args.slice(1), ["--id"]);
+    const result = await testUserKnowledgeSource(paths, credentials, required(options, "--id"));
+    const rendered = success(result, json);
+    return result.ok ? rendered : { ...rendered, code: 1 };
+  }
+  throw new Error("unknown knowledge source command");
+}
+
 async function knowledgeCommand(
   admin: AdminService,
   args: readonly string[],
@@ -2705,6 +2755,9 @@ export async function runCli(
       }
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);
+      }
+      if (command === "knowledge" && args[0] === "source") {
+        return await knowledgeSourceCommand(invocation.paths, credentials, args.slice(1), invocation.json);
       }
       if (command === "knowledge") {
         return await knowledgeCommand(admin, args, invocation.json);

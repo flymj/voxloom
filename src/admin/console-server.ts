@@ -59,6 +59,7 @@ import { readManagedProviderProvisions } from "../accounts/provision-connection.
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
+import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
@@ -541,7 +542,10 @@ export async function startAdminConsole(options: {
   // Personal tasks run only in the agent executor behind this link; null (not configured / refused) means `unavailable`.
   let executorLink: ExecutorLinkServer | null = null;
   let stopServer: (() => Promise<void>) | null = null;
-  const accountContext: ConsoleAccountContext = { auth: null, personal: null, workers: null, worker: options.accountWorker === true };
+  const accountContext: ConsoleAccountContext = {
+    auth: null, personal: null, workers: null, worker: options.accountWorker === true,
+    ...(options.accountWorker === true ? { sources: { paths: options.paths, credentials } } : {}),
+  };
   try {
     if (accountContext.worker) {
       await applyTenantProvisions({
@@ -817,6 +821,8 @@ interface ConsoleAccountContext {
   workers: AccountWorkerPool | null;
   worker: boolean;
   knowledge?: { provisioner: KnowledgeProvisioner; reconcile: () => void; listKbs?: KnowledgeCatalogLister } | null;
+  /** Account-worker only: the user's own KB MCP sources (settings + credential store). */
+  sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -908,6 +914,11 @@ async function handleRequest(
     }
     if (accounts.worker && /^\/api\/admin\/v1\/(?:provisions|knowledge\/catalog)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform provisions are unavailable in account workers." });
+    }
+    if (accounts.worker && accounts.sources !== undefined) {
+      // User-added KB MCP sources live in the account; the root console never serves them.
+      const sourcesResponse = await handleKnowledgeSourcesRequest(request, accounts.sources);
+      if (sourcesResponse !== null) return sourcesResponse;
     }
     const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry, {
       onAccountDisabled: (userId) => {

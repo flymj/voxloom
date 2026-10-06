@@ -365,3 +365,18 @@ test("service profile create and PATCH remain account-owned, strict and revision
   expect(f.stores.get(f.alice.user.userId)!.getAgentRevision(created.agentId, 1)).toHaveProperty("serviceProfile", profile);
   expect(await (await f.call(f.bob, "/agents")).json()).toEqual([]);
 });
+
+test("user-added KB MCP sources are account-owned in the worker and absent from the root console", async () => {
+  const f = await fixture();
+  const token = "a".repeat(40);
+  const created = await f.call(f.alice, "/knowledge/sources/mine", "PUT", { label: "My KB", url: "https://kb.example.test/mcp", token });
+  expect(created.status).toBe(201);
+  const listed = await (await f.call(f.alice, "/knowledge/sources")).json() as { sources: Array<Record<string, unknown>> };
+  expect(listed.sources.map((s) => s.sourceId)).toEqual(["mine"]);
+  expect(listed.sources[0]!.tokenConfigured).toBe(true);
+  expect(JSON.stringify(listed)).not.toContain(token);
+  const bobView = await (await f.call(f.bob, "/knowledge/sources")).json() as { sources: unknown[] };
+  expect(bobView.sources).toEqual([]);
+  const rootView = await fetch(f.parent.origin + "/api/admin/v1/knowledge/sources", { headers: { authorization: `Bearer ${f.parent.token}` } });
+  expect(rootView.status).toBe(404);
+});
