@@ -341,6 +341,9 @@ export function ensureLlmProxy(root: string): LlmProxyHandle {
     singleton = startLlmProxy(root);
     singletonRoot = root;
   }
+  // One process normally serves one root. A caller with another root must never be handed the first root's proxy
+  // (its providers and tokens are different: every model request would 404); it gets the proxy of its own root.
+  if (singletonRoot !== root) return liveProxies.get(root) ?? startLlmProxy(root);
   return singleton;
 }
 
