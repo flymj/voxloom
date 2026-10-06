@@ -74,8 +74,12 @@ function accountFixture() {
   return { accounts, ids, paths: resolvePaths(root, {}) };
 }
 
-async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true) {
+async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true, localExecution?: "disabled") {
   const { accounts, ids, paths } = accountFixture();
+  if (localExecution !== undefined) {
+    const { writeSettings } = await import("../src/config/settings.ts");
+    writeSettings(paths, { localExecution });
+  }
   // Fake children exercise lifecycle behavior without launching a platform sandbox.
   const command = spyOn(tenantLayout, "accountWorkerCommand").mockImplementation((layout, workerKind) => [
     "fake-account-worker", "--data-dir", layout.root, "account-worker", "--kind", workerKind,
@@ -104,6 +108,17 @@ async function until(predicate: () => boolean) {
 }
 
 describe("account worker manager", () => {
+  for (const kind of ["serve", "console"] as const) {
+    test(`${kind} manager passes its own disabled local execution to workers, and only then`, async () => {
+      const off = await fixture(kind, true, "disabled");
+      await off.manager.ensure(off.ids[0]!);
+      expect(off.children[0]!.options.env.VOXLOOM_LOCAL_EXECUTION).toBe("disabled");
+      const on = await fixture(kind);
+      await on.manager.ensure(on.ids[0]!);
+      expect(on.children[0]!.options.env).not.toHaveProperty("VOXLOOM_LOCAL_EXECUTION");
+    });
+  }
+
   test("coalesces startup per live account and isolates environment and roots", async () => {
     const { manager, children, ids, paths } = await fixture();
     const handles = await Promise.all([manager.ensure(ids[0]!), manager.ensure(ids[0]!), manager.ensure(ids[1]!)]);

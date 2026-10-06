@@ -75,6 +75,17 @@ describe("storage", () => {
 });
 
 describe("submitIntake", () => {
+  test("findIntakeByRequest returns the task intake that admitted the request", () => {
+    const l = ledger(tmp());
+    const requestId = randomUUID();
+    const a = l.submitIntake(intake()).intakeId;
+    const claimed = l.claimIntake("o", { limit: 1, staleAfterMs: 1000 });
+    expect(claimed).toHaveLength(1);
+    expect(l.findIntakeByRequest(requestId)).toBeNull();
+    l.settleIntake("o", a, { outcome: "task", userId: randomUUID(), requestId });
+    expect(l.findIntakeByRequest(requestId)).toMatchObject({ intakeId: a, requestId, outcome: "task" });
+    expect(l.findIntakeByRequest(randomUUID())).toBeNull();
+  });
   test("idempotent, digest and identity conflicts, separate Agents", () => {
     const l = ledger(tmp());
     const first = l.submitIntake(intake());
@@ -395,4 +406,104 @@ test("ordering is per destination stream: a retrying robot push does not hold ba
     ledger.settleDelivery("pump", first.find((d) => d.dedupeKey === "ack")!.deliveryId, { status: "sent" });
     expect(ledger.claimDeliveries("pump", { hostAccountId: host, limit: 10 }).map((d) => d.dedupeKey)).toEqual(["result"]);
   } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+describe("parked intake (pending_binding)", () => {
+  const TTL = 900_000;
+  const rawRow = (root: string, id: string) => { const db = raw(root); try { return db.query<{ body: string | null; state: string; outcome: string | null; reason: string | null; expires_at: number | null; claim_owner: string | null }, [string]>("SELECT body,state,outcome,reason,expires_at,claim_owner FROM intake WHERE intake_id=?").get(id)!; } finally { db.close(); } };
+  function parked(l: ChannelTaskLedger, over: Partial<SubmitIntakeInput> = {}, owner = "w1"): string {
+    const { intakeId } = l.submitIntake(intake(over));
+    const [c] = l.claimIntake(owner, { limit: 1, staleAfterMs: 60_000 });
+    expect(c!.intakeId).toBe(intakeId);
+    l.parkIntake(owner, intakeId, { expiresAt: clock + TTL });
+    return intakeId;
+  }
+
+  test("park keeps the body, is claim-owner checked and never shows in views", () => {
+    const root = tmp(); const l = ledger(root);
+    const { intakeId } = l.submitIntake(intake({ messageId: "p1" }));
+    expect(code(() => l.parkIntake("w1", intakeId, { expiresAt: clock + TTL }))).toBe("CONFLICT"); // still queued
+    l.claimIntake("w1", { limit: 1, staleAfterMs: 60_000 });
+    expect(code(() => l.parkIntake("other", intakeId, { expiresAt: clock + TTL }))).toBe("CONFLICT");
+    expect(code(() => l.parkIntake("w1", intakeId, { expiresAt: -1 }))).toBe("INVALID_INPUT");
+    expect(code(() => l.parkIntake("w1", randomUUID(), { expiresAt: clock + TTL }))).toBe("NOT_FOUND");
+    l.parkIntake("w1", intakeId, { expiresAt: clock + TTL });
+    expect(rawRow(root, intakeId)).toMatchObject({ body: "hello secret body", state: "settled", outcome: "pending_binding", expires_at: clock + TTL });
+    const view = l.getIntake(intakeId)!;
+    expect(view).toMatchObject({ state: "settled", outcome: "pending_binding", expiresAt: clock + TTL });
+    expect(JSON.stringify(view)).not.toContain("secret");
+    expect(JSON.stringify(l.listIntake({ limit: 10 }))).not.toContain("secret");
+  });
+
+  test("settleIntake refuses pending_binding", () => {
+    const l = ledger(tmp());
+    l.submitIntake(intake({ messageId: "s1" }));
+    const [c] = l.claimIntake("w1", { limit: 1, staleAfterMs: 60_000 });
+    expect(code(() => l.settleIntake("w1", c!.intakeId, { outcome: "pending_binding", expiresAt: clock + TTL }))).toBe("INVALID_INPUT");
+    expect(l.getIntake(c!.intakeId)).toMatchObject({ state: "claimed" });
+  });
+
+  test("claimParked returns unexpired parked rows with text; release keeps the original expiry; a final settle clears the body", () => {
+    const root = tmp(); const l = ledger(root);
+    const a = parked(l, { messageId: "a" });
+    clock += 1000;
+    const b = parked(l, { messageId: "b" });
+    const got = l.claimParkedIntake("w2", { limit: 1, now: clock });
+    expect(got.map((r) => [r.intakeId, r.text, r.state, r.claimOwner])).toEqual([[a, "hello secret body", "claimed", "w2"]]);
+    expect(rawRow(root, a)).toMatchObject({ state: "claimed", body: "hello secret body" });
+    expect(l.claimParkedIntake("w3", { limit: 5, now: clock }).map((r) => r.intakeId)).toEqual([b]);
+    expect(code(() => l.releaseParkedIntake("w3", a))).toBe("CONFLICT");
+    l.releaseParkedIntake("w2", a);
+    expect(rawRow(root, a)).toMatchObject({ state: "settled", outcome: "pending_binding", expires_at: clock - 1000 + TTL, body: "hello secret body" });
+    const again = l.claimParkedIntake("w2", { limit: 5, now: clock });
+    expect(again.map((r) => r.intakeId)).toEqual([a]);
+    l.settleIntake("w2", a, { outcome: "rejected", reason: "sender_not_allowed" });
+    expect(rawRow(root, a)).toMatchObject({ state: "settled", outcome: "rejected", body: null });
+    expect(l.claimParkedIntake("w2", { limit: 5, now: clock })).toEqual([]);
+  });
+
+  test("two instances never claim the same parked row", () => {
+    const root = tmp(); const l1 = ledger(root); const l2 = ledger(root);
+    for (let i = 0; i < 4; i += 1) parked(l1, { messageId: `m${i}` });
+    const first = l1.claimParkedIntake("a", { limit: 3, now: clock });
+    const second = l2.claimParkedIntake("b", { limit: 3, now: clock });
+    expect(first).toHaveLength(3);
+    expect(second).toHaveLength(1);
+    expect(new Set([...first, ...second].map((r) => r.intakeId)).size).toBe(4);
+  });
+
+  test("expired rows are not claimable; expire rejects them with binding_expired and clears the body", () => {
+    const root = tmp(); const l = ledger(root);
+    const a = parked(l, { messageId: "a" });
+    clock += TTL - 1;
+    expect(l.expireParkedIntake({ now: clock, limit: 10 })).toEqual([]);
+    clock += 1;
+    expect(l.claimParkedIntake("w", { limit: 10, now: clock })).toEqual([]);
+    const gone = l.expireParkedIntake({ now: clock, limit: 10 });
+    expect(gone.map((v) => v.intakeId)).toEqual([a]);
+    expect(JSON.stringify(gone)).not.toContain("secret");
+    expect(rawRow(root, a)).toMatchObject({ state: "settled", outcome: "rejected", reason: "binding_expired", body: null });
+    expect(l.expireParkedIntake({ now: clock, limit: 10 })).toEqual([]);
+  });
+
+  test("keeps only the newest 5 parked rows per exact identity; the older ones expire without a notice", () => {
+    const root = tmp(); const l = ledger(root);
+    const ids: string[] = [];
+    for (let i = 0; i < 7; i += 1) { clock += 10; ids.push(parked(l, { messageId: `c${i}` })); }
+    const other = parked(l, { messageId: "o", sender: { clientId: "ding-app", corpId: "corp-1", subjectKind: "open", subjectId: "staff-1", displayName: "Ada" } });
+    for (const id of ids.slice(0, 2)) expect(rawRow(root, id)).toMatchObject({ outcome: "rejected", reason: "binding_expired", body: null });
+    for (const id of [...ids.slice(2), other]) expect(rawRow(root, id)).toMatchObject({ outcome: "pending_binding" });
+    for (const id of ids) expect(l.listDeliveries({ intakeId: id })).toEqual([]);
+  });
+
+  test("prune keeps parked rows until they expire", () => {
+    const l = ledger(tmp());
+    const a = parked(l, { messageId: "a" });
+    clock += 10;
+    expect(l.prune({ olderThanMs: 0 })).toEqual({ intake: 0, deliveries: 0 });
+    expect(l.getIntake(a)).not.toBeNull();
+    clock += TTL;
+    l.expireParkedIntake({ now: clock, limit: 10 });
+    expect(l.prune({ olderThanMs: 0 }).intake).toBe(1);
+  });
 });

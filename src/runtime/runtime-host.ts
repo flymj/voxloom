@@ -282,6 +282,8 @@ export function runtimeRequestedMode(
 export function conversationRunAuthority(input: {
   hasCoding: boolean;
   codingWorkspaceRoot?: string | null;
+  /** Multi-user mode: no write authority in an administrator-account process. */
+  localExecutionDisabled?: boolean;
 }): {
   requestedCapabilities: readonly RuntimeCapability[];
   repositoryRoot?: string;
@@ -291,6 +293,7 @@ export function conversationRunAuthority(input: {
   // write even when the user question is read-only. requiresWrite remains a
   // prompt/TaskSpec fence on derived coding_task runs.
   const root = input.codingWorkspaceRoot?.trim() ?? "";
+  if (input.localExecutionDisabled === true) return { requestedCapabilities: ["read"] };
   if (input.hasCoding && root !== "") {
     return { requestedCapabilities: ["read", "write"], repositoryRoot: root };
   }
@@ -393,6 +396,12 @@ export interface RuntimeHostOptions {
   /** Host-only personal execution port and per-run hook (both or neither); never an RPC input. */
   personalExecution?: inProcess.InProcessRuntimeOptions["personalExecution"];
   generalPersonalTools?: inProcess.InProcessRuntimeOptions["generalPersonalTools"];
+  /**
+   * Multi-user mode in a process running under the administrator's OS account: refuse every run that
+   * requests `write` and every coding run before anything reaches the embedded Runtime. The agent
+   * executor's own host never sets this.
+   */
+  localExecutionDisabled?: boolean;
 }
 
 export interface WebAccessBinding {
@@ -694,6 +703,8 @@ export class RuntimeHost implements CodingRuntimePort {
   onAfterManifest?: ((correlationId: string) => void) | undefined;
   onBeforeBind?: ((correlationId: string) => void) | undefined;
 
+  readonly #localExecutionDisabled: boolean;
+
   private constructor(
     handle: inProcess.InProcessRuntimeHandle,
     options: RuntimeHostOptions,
@@ -709,6 +720,15 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#knowledgeScopes = options.knowledgeScopes;
     this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
+    this.#localExecutionDisabled = options.localExecutionDisabled === true;
+  }
+
+  #refuseLocalExecution(): never {
+    throw new RuntimeHostError(
+      "local_execution_disabled",
+      "Local execution is disabled in this process",
+      false,
+    );
   }
 
   static async start(options: RuntimeHostOptions): Promise<RuntimeHost> {
@@ -1030,6 +1050,7 @@ export class RuntimeHost implements CodingRuntimePort {
     options: RuntimeRunOptions = {},
   ): Promise<RuntimeRunResult> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    if (this.#localExecutionDisabled && input.requestedCapabilities.includes("write")) this.#refuseLocalExecution();
     if (input.chatIsolation === true) return await this.#runIsolatedChat(input, options);
     const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
     const foregroundEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
@@ -1526,6 +1547,7 @@ export class RuntimeHost implements CodingRuntimePort {
   async runCodingTask(
     input: CodingRuntimeTaskInput,
   ): Promise<CodingRuntimeTaskResult> {
+    if (this.#localExecutionDisabled) this.#refuseLocalExecution();
     const latestInput = input.attemptInputs?.at(-1);
     const waitingReply = latestInput?.kind === "waiting_reply" ? latestInput : undefined;
     const result = await this.run({
@@ -1612,6 +1634,7 @@ export class RuntimeHost implements CodingRuntimePort {
     runtimeTaskId: string;
     childRunId: string;
   }): Promise<Record<string, unknown>> {
+    if (this.#localExecutionDisabled) this.#refuseLocalExecution();
     if (input.installationId.trim() === "") {
       throw new Error("coding integration installation is required");
     }

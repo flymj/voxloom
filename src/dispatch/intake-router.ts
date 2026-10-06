@@ -2,6 +2,7 @@ import type {
   AgentDefinition,
   ConversationInstallation,
 } from "../domain.ts";
+import { LOCAL_EXECUTION_DISABLED_NOTICE } from "../config/local-execution.ts";
 import { RuntimeHostError } from "../runtime/runtime-host.ts";
 import type {
   CodingTaskScheduleRecord,
@@ -185,6 +186,7 @@ export class IntakeRouter {
       maxInboxAttempts?: number;
     } = {},
     delegateProbe?: QcaDelegateProbe,
+    private readonly options: { localExecutionDisabled?: boolean } = {},
   ) {
     this.delegateProbe = delegateProbe;
   }
@@ -421,6 +423,11 @@ export class IntakeRouter {
         message: acknowledgement,
         sourceForgetEpoch: decisionEpoch,
       };
+    }
+    // Every local (Runtime or Aerie) coding task is admitted below; remote delegates returned above run
+    // on another machine. Multi-user mode never runs model-controlled commands under the admin account.
+    if (this.options.localExecutionDisabled === true) {
+      return { kind: "refusal", message: LOCAL_EXECUTION_DISABLED_NOTICE, sourceForgetEpoch: decisionEpoch };
     }
     if (decision.schemaVersion === "voxloom.intake-decision.v3") {
       const selected = decision.repositories;

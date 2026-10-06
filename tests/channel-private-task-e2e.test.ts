@@ -136,6 +136,7 @@ async function harness(scripts: Record<string, Step[]>) {
     loadAgent: (ref) => registry.getAgent(ref.agentId),
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
   });
+  service.setChannelPublisher(coordinator);
   const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, send: createChannelDeliverySend(dispatch.channel), owner: "e2e-pump" });
   const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
   let n = 0;
@@ -156,7 +157,7 @@ async function harness(scripts: Record<string, Step[]>) {
   const trace = async (user: string, id: string) => (await service.trace(user, id, { after: 0, limit: 500 })).steps.map((s) => s.kind);
   const user = (who: string, userId: string, allow = true) => { known.set(identKey({ clientId: connection.clientId, corpId: "corp", subjectKind: "staff", subjectId: who, displayName: who }), userId); if (allow) allowed.add(userId); };
   void clientId;
-  return { dispatch, registry, service, ledger, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, allowed, dispatcher };
+  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, allowed, dispatcher };
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
@@ -212,10 +213,17 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     h.say("d-dave", "direct", "dave", "M-HELLO");
     h.say("d-carol", "direct", "carol", "M-HELLO");
     await h.settle(() => results("d-dave").length >= 2 && results("d-carol").length >= 2);
-    expect(results("d-dave").join("\n")).toContain("绑定");
+    expect(results("d-dave").join("\n")).toContain("15 分钟");
+    expect(results("d-dave").join("\n")).toContain("自动继续");
     expect(results("d-carol").join("\n")).toContain("尚未开放");
     expect(h.taskIds().length).toBe(tasksBefore);
     expect(results("d-dave").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ state: "settled", outcome: "pending_binding" });
+    // dave binds (same exact identity) and the parked request continues by itself, for the bound user
+    h.user("dave", U2);
+    await h.settle(() => results("d-dave").some((t) => t.includes("Done M-HELLO")));
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ outcome: "task", userId: U2 });
+    expect(h.taskIds().length).toBe(tasksBefore + 1);
 
     // two users in the same group each get their own task and delivery
     h.say("g1", "group", "alice", "M-TWO-A", true);
@@ -246,6 +254,23 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     expect(toGroup.length).toBeGreaterThan(0);
     for (const s of toGroup) { expect(s.text).not.toContain("Done M-SEARCH"); expect(s.text).not.toContain("M-SEARCH"); expect(s.text).not.toContain("roadmap"); }
     expect(toGroup.some((s) => s.text.includes("完整结果已私信"))).toBe(true);
+
+    // the initiator's explicit Console decision (a digest of the exact text) is the only way that text reaches the group
+    const searchRequest = h.intakes().find((r) => r.requestId !== null && r.conversationId === "g1" && h.ledger.listDeliveries({ intakeId: r.intakeId }).some((d) => d.dedupeKey === "result:private" && d.bodyDigest.length > 0) && r.state === "settled")!.requestId!;
+    const held = (await h.service.channelTaskOutcome(U1, searchRequest)).resultText!;
+    const digest = new Bun.CryptoHasher("sha256").update(held).digest("hex");
+    const offered = await h.service.channelPublishState(U1, searchRequest);
+    expect(offered).toMatchObject({ available: true, tainted: true, digest });
+    await expect(h.service.publishChannelResult(U1, searchRequest, { target: "conversation", digest: "0".repeat(64) })).rejects.toMatchObject({ code: "CONFLICT" });
+    const beforePublish = h.sends().length;
+    await h.service.publishChannelResult(U1, searchRequest, { target: "conversation", digest });
+    await h.settle(() => h.sends().slice(beforePublish).some((s) => s.kind === "group" && s.text === held));
+    expect(h.sends().slice(beforePublish).filter((s) => s.text === held)).toHaveLength(1);
+    await h.quiet();
+    const kinds = await h.trace(U1, searchRequest);
+    expect(kinds).toContain("channel.published");
+    expect(kinds.filter((k) => k === "channel.delivered").length).toBeGreaterThanOrEqual(3);
+    expect(h.coordinator.publishState(U1, searchRequest)!.targets).toEqual([{ target: "conversation", state: "sent" }]);
 
     // conversation mode is untouched: no intake row, the conversation runtime is called
     const rows = h.intakes().length;

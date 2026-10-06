@@ -96,7 +96,7 @@ export class PrivateTaskDeliveryPump {
     if (intake === null) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_rejected" });
     try {
       // Taint wins: re-read at send time, because the session may have touched personal data after the delivery was queued.
-      if (delivery.targetKind === "robot") this.#assertSessionPublic(intake);
+      if (delivery.targetKind === "robot" && !delivery.dedupeKey.startsWith("publish:")) this.#assertSessionPublic(intake);
       await this.#p.send(delivery, intake);
     } catch (error) {
       const max = this.#p.maxAttempts ?? 5;

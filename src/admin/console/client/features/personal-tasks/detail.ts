@@ -5,6 +5,7 @@ import { taskBadgeNode } from "./badge-view.ts";
 import type { TaskOperation, TaskView } from "./model.ts";
 import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from "./rehearsal.ts";
 import { sources } from "./view.ts";
+import { publishSection, type PublishInput } from "./publish.ts";
 import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader } from "./trace.ts";
 
 /** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
@@ -202,8 +203,9 @@ function operationNodes(task: TaskView): HTMLElement[] {
   return [box];
 }
 
-function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput): HTMLElement[] {
+function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput, publish?: PublishInput): HTMLElement[] {
   const nodes: HTMLElement[] = [stateCard(task, live, actions, trace), ...operationNodes(task)];
+  const publishing = live ? publishSection(task, publish) : null; if (publishing) nodes.push(publishing);
   if (task.revokedAt !== null) nodes.push(note("请求授权已撤销；此记录不能证明执行已取消或完成。", "hint revoked-note"));
   const request = el("details", "request"); request.append(el("summary", "", "查看我发出的原始请求"), el("p", "", task.input)); nodes.push(request);
   const scope = el("div", "scope-note"); scope.append(icon("user"), el("span", "", "结果仅本人可见")); nodes.push(scope);
@@ -260,7 +262,7 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
 
 /** Reads this task's step trace; `alive` is false once this detail is no longer the one on screen. Absent: no trace UI. */
 export interface TraceInput { load: TraceLoader; alive(): boolean }
-export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput }
+export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; publish?: PublishInput }
 /** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
   const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
@@ -270,7 +272,7 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
   // The trace is read only when Telemetry is first shown (or the owner asks why a task stopped), never on every list render.
   const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive, taskId: task.id }) : null;
-  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions, options.trace), process: processNodes(task, options.caller, options.agentName), telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };
+  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions, options.trace, options.publish), process: processNodes(task, options.caller, options.agentName), telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };
   const body = el("div", "task-body"), tabs = el("div", "detail-tabs");
   body.id = "task-tabpanel"; body.setAttribute("role", "tabpanel");
   tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "任务详情视图");

@@ -1,3 +1,4 @@
+import { RuntimeHostError } from "../runtime/runtime-host.ts";
 import type { CodingTaskExecutor } from "./task-scheduler.ts";
 import type { CodingTaskRecord } from "./task-model.ts";
 
@@ -10,12 +11,16 @@ export class CodingTaskExecutorRouter implements CodingTaskExecutor {
   readonly #runtime: ExecutorBinding;
   readonly #aerie: ExecutorBinding | null;
   readonly #qca: ExecutorBinding | null;
+  readonly #localExecutionDisabled: boolean;
 
   constructor(options: {
     runtime: ExecutorBinding;
     aerie?: ExecutorBinding | null;
     qca?: ExecutorBinding | null;
+    /** Multi-user mode: the local Runtime and Aerie executors never start (QCA runs remotely). */
+    localExecutionDisabled?: boolean;
   }) {
+    this.#localExecutionDisabled = options.localExecutionDisabled === true;
     this.#runtime = options.runtime;
     this.#aerie = options.aerie ?? null;
     this.#qca = options.qca ?? null;
@@ -24,6 +29,14 @@ export class CodingTaskExecutorRouter implements CodingTaskExecutor {
   async execute(
     input: Parameters<CodingTaskExecutor["execute"]>[0],
   ): ReturnType<CodingTaskExecutor["execute"]> {
+    if (this.#localExecutionDisabled && input.task.executorKind !== "qca") {
+      // Non-retryable: the coordinator settles the attempt as failed instead of requeueing it.
+      throw new RuntimeHostError(
+        "local_execution_disabled",
+        "Local execution is disabled in this process",
+        false,
+      );
+    }
     return await this.#binding(input.task).executor.execute(input);
   }
 

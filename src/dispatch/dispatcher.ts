@@ -183,6 +183,8 @@ export interface DispatcherDependencies {
   knowledge?: KnowledgeContextPort;
   codingExecutor?: CodingTaskExecutor;
   codingExecutorKind?: CodingTaskRecord["executorKind"];
+  /** Multi-user mode: conversation runs are read-only and local coding tasks are refused. */
+  localExecutionDisabled?: boolean;
   codingExecutorIdentity?: string;
   codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
   codingBriefTimeoutMs?: number;
@@ -296,6 +298,7 @@ export class Dispatcher {
   readonly #admitInbox: DispatcherDependencies["admitInbox"];
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
+  readonly #localExecutionDisabled: boolean;
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
@@ -328,6 +331,7 @@ export class Dispatcher {
     this.#admitInbox = dependencies.admitInbox;
     this.#onRuntimeStarted = dependencies.onRuntimeStarted;
     this.#privateTaskIntake = dependencies.privateTaskIntake;
+    this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
@@ -368,6 +372,7 @@ export class Dispatcher {
                   }),
             },
             dependencies.qcaDelegateProbe,
+            { localExecutionDisabled: dependencies.localExecutionDisabled === true },
           );
   }
 
@@ -1181,6 +1186,7 @@ export class Dispatcher {
           ? null
           : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
         const authority = conversationRunAuthority({
+          localExecutionDisabled: this.#localExecutionDisabled,
           hasCoding: event.provider !== "chat" && agent.capabilityPacks.includes("coding") && installation.repositoryBindings.length <= 1,
           codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
             ? codingWorkspace.rootPath

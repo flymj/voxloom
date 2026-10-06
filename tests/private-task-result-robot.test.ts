@@ -169,6 +169,23 @@ describe("robot delivery in the pump", () => {
     expect(f.state(id)).toMatchObject({ state: "failed", errorCode: "robot_session_tainted" });
     expect(f.registry.announcements().list()).toHaveLength(0);
   });
+  test("an explicit publish:robot delivery is sent even for a tainted session, still cleaned; a normal one is not", async () => {
+    const f = pumpFixture({ reject: true });
+    f.ledger.markSessionTainted(f.ledger.openSession(f.scope).scopeKey, 1);
+    const normal = f.enqueue("个人数据摘要");
+    const published = f.ledger.enqueueDelivery({ intakeId: f.intakeId, dedupeKey: "publish:robot", kind: "result", audience: "public", targetKind: "robot", robotId: f.robot.robotId, text: "sk-live-0123456789abcdef" }).deliveryId;
+    await f.pump.tick();
+    await f.pump.tick();
+    expect(f.state(normal)).toMatchObject({ state: "failed", errorCode: "robot_session_tainted" });
+    // Not blocked by taint; the public-content cleaning still applies (the rejecting policy fixture proves it ran).
+    expect(f.state(published)).toMatchObject({ state: "failed", errorCode: "robot_content_rejected" });
+    const ok = pumpFixture();
+    ok.ledger.markSessionTainted(ok.ledger.openSession(ok.scope).scopeKey, 1);
+    const id = ok.ledger.enqueueDelivery({ intakeId: ok.intakeId, dedupeKey: "publish:robot", kind: "result", audience: "public", targetKind: "robot", robotId: ok.robot.robotId, text: "构建完成" }).deliveryId;
+    await ok.pump.tick();
+    expect(ok.state(id).state).toBe("sent");
+    expect(ok.registry.announcements().list()).toHaveLength(1);
+  });
   test("content the public policy rejects fails robot_content_rejected", async () => {
     const f = pumpFixture({ reject: true });
     const id = f.enqueue("sk-live-0123456789abcdef");

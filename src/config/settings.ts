@@ -115,6 +115,11 @@ const settingsSchema = z
       .max(MAX_CHANNEL_TASK_USERS)
       .default([])
       .refine((items) => new Set(items).size === items.length, "channel task users must be unique"),
+    /**
+     * Multi-user mode: `disabled` forbids every model-controlled write or command in processes running under
+     * the administrator's OS account (read-only conversation runs and no coding executors). Read once at start.
+     */
+    localExecution: z.enum(["allowed", "disabled"]).default("allowed"),
   })
   .strict();
 
@@ -163,6 +168,7 @@ export function writeSettings(
     webAccessEnabled?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
     channelTaskUsers?: string[] | undefined;
+    localExecution?: "allowed" | "disabled" | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -187,6 +193,9 @@ export function writeSettings(
   }
   if (patch.channelTaskUsers !== undefined) {
     next.channelTaskUsers = patch.channelTaskUsers;
+  }
+  if (patch.localExecution !== undefined) {
+    next.localExecution = patch.localExecution;
   }
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);

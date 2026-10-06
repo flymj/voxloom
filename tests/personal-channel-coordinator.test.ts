@@ -1,6 +1,8 @@
 // C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { llmGateway } from "@aerie/agent-core";
@@ -18,7 +20,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 type Step = "ask" | "ask2" | "fail" | "hold";
 const stop = (delta: string): llmGateway.ModelStreamEvent[] => [{ kind: "model.content.delta", payload: { delta } }, { kind: "model.stop", payload: { reason: "stop" } }];
 
-async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}) {
+async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}, clock?: { t: number }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "channel-coordinator-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
@@ -69,13 +71,14 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
   const inner = service.hostOptions()!;
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools });
   cleanups.push(() => host!.close());
-  const ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
+  const ledger = ChannelTaskLedger.open(root, clock === undefined ? {} : { now: () => clock.t }); cleanups.push(() => ledger.close());
 
   // The identity table: exact (client, corp, kind, id) tuples only.
+  const key = (s: { clientId: string; corpId: string; subjectKind: string; subjectId: string }) => [s.clientId, s.corpId, s.subjectKind, s.subjectId].join("|");
   const known = new Map<string, string>([[["app", "corpA", "staff", "id1"].join("|"), U1], [["app", "corpA", "staff", "id2"].join("|"), U2]]);
   const allowed = new Set([U1, U2]);
   const ports = (over: Partial<ChannelTaskCoordinatorPorts> = {}): ChannelTaskCoordinatorPorts => ({
-    ledger, tasks: service,
+    ledger, tasks: service, ...(clock === undefined ? {} : { now: () => clock.t }),
     resolveSender: (s: ChannelSender) => { const u = known.get([s.clientId, s.corpId, s.subjectKind, s.subjectId].join("|")); return u === undefined ? null : { userId: u }; },
     admission: ({ userId }) => allowed.has(userId) ? { allowed: true } : { allowed: false, reason: "sender_not_allowed" },
     loadAgent: (ref) => registry.getAgent(ref.agentId),
@@ -106,7 +109,7 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
     if (hit === undefined) throw new Error("no delivery " + dedupe);
     return hit;
   };
-  return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release };
+  return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release, key };
 }
 const fresh = (p: ChannelTaskCoordinatorPorts) => new ChannelTaskCoordinator({ ...p, owner: "t" });
 
@@ -146,9 +149,8 @@ test("a duplicate intake for the same message and a reprocessed intake yield one
   expect(f.deliveries(id)).toHaveLength(1);
 }, 60_000);
 
-test("rejections: unbound, not allowed, Agent disabled, Agent revision changed", async () => {
+test("rejections: not allowed, Agent disabled, Agent revision changed", async () => {
   const f = await fixture();
-  const unbound = f.submit("a", { sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "nobody", displayName: "X" } });
   f.allowed.delete(U2);
   const denied = f.submit("b", { sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id2", displayName: "Y" } });
   const stale = f.submit("c", { agentRevision: f.agent.revision + 7 });
@@ -161,7 +163,6 @@ test("rejections: unbound, not allowed, Agent disabled, Agent revision changed",
     expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "rejected", targetKind: "conversation", audience: "conversation" });
     expect(f.bodyOf(id, "rejected")).toMatch(text);
   };
-  expectRejected(unbound, "sender_unbound", /钉钉绑定.*绑定 vlb_/);
   expectRejected(denied, "sender_not_allowed", /多人使用尚未开放/);
   expectRejected(stale, "agent_changed", /请重发/);
   const disabled = f.registry.setAgentEnabled(f.agent.agentId, false, f.agent.revision);
@@ -176,7 +177,7 @@ test("identity is exact: another corp or another subject kind with the same id i
   const otherCorp = f.submit("a", { sender: { clientId: "app", corpId: "corpB", subjectKind: "staff", subjectId: "id1", displayName: "A" } });
   const otherKind = f.submit("b", { sender: { clientId: "app", corpId: "corpA", subjectKind: "open", subjectId: "id1", displayName: "A" } });
   await fresh(f.ports()).tick();
-  for (const id of [otherCorp, otherKind]) expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "sender_unbound" });
+  for (const id of [otherCorp, otherKind]) expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "pending_binding" });
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
 });
 
@@ -552,3 +553,187 @@ test("replyChannelTask reads the revision itself; another user gets NOT_FOUND", 
   await expect(f.service.replyChannelTask(U1, requestId, "again")).rejects.toMatchObject({ code: "CONFLICT" });
   await f.pump(c, results(f, id));
 }, 60_000);
+
+// C11: the initiator's explicit Console decision is the only way a tainted result leaves for a group or robot.
+test("publish: state, enqueue, idempotence, conflict and a trace step without the text", async () => {
+  const f = await fixture({}, { "TAINT-P": "SECRET-PUBLISH", "OPEN-P": "OPEN-RESULT" });
+  const w = watched(f);
+  const robot = { robotId: "robot-1", bindingId: "binding-1" };
+  const clean = f.submit("OPEN-P", { ...GROUP, sender: ID2 });
+  const touched = f.submit("TAINT-P", { ...GROUP, resultRobot: robot });
+  const direct = f.submit("TAINT-P", { conversationId: "dm", conversationKind: "direct" });
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(c, results(f, clean, touched, direct));
+  const rid = (id: string) => f.ledger.getIntake(id)!.requestId!;
+  expect(f.ledger.findIntakeByRequest(rid(touched))!.intakeId).toBe(touched);
+  expect(c.publishState(U2, rid(clean))).toMatchObject({ tainted: false, targets: [] });
+  expect(c.publishState(U1, rid(clean))).toBeNull();
+  expect(c.publishState(U2, rid(touched))).toBeNull();
+  expect(c.publishState(U1, rid(direct))).toMatchObject({ conversationKind: "direct", targets: [] });
+  expect(c.publishState(U1, rid(touched))).toEqual({ conversationKind: "group", tainted: true,
+    targets: [{ target: "conversation", state: "available" }, { target: "robot", state: "available" }] });
+  const first = c.publish(U1, rid(touched), { target: "conversation", text: "SECRET-PUBLISH" });
+  expect(c.publish(U1, rid(touched), { target: "conversation", text: "SECRET-PUBLISH" })).toEqual({ deliveryId: first.deliveryId, created: false });
+  expect(() => c.publish(U1, rid(touched), { target: "conversation", text: "other" })).toThrow(expect.objectContaining({ code: "CONFLICT" }));
+  expect(() => c.publish(U2, rid(touched), { target: "conversation", text: "x" })).toThrow(expect.objectContaining({ code: "NOT_FOUND" }));
+  expect(() => c.publish(U1, rid(clean), { target: "conversation", text: "x" })).toThrow();
+  const published = f.deliveries(touched).filter((d) => d.dedupeKey.startsWith("publish:"));
+  expect(published).toHaveLength(1);
+  expect(published[0]).toMatchObject({ dedupeKey: "publish:conversation", kind: "result", audience: "public", targetKind: "conversation" });
+  expect(f.bodyOf(touched, "publish:conversation")).toBe("SECRET-PUBLISH");
+  c.publish(U1, rid(touched), { target: "robot", text: "SECRET-PUBLISH" });
+  expect(f.deliveries(touched).find((d) => d.dedupeKey === "publish:robot")).toMatchObject({ targetKind: "robot", robotId: "robot-1", audience: "public" });
+  await c.tick();
+  expect(c.publishState(U1, rid(touched))!.targets).toEqual([{ target: "conversation", state: "sent" }, { target: "robot", state: "queued" }]);
+  const steps = (await f.service.trace(U1, rid(touched), { after: 0, limit: 500 })).steps.filter((s) => s.kind === "channel.published");
+  expect(steps.length).toBeGreaterThanOrEqual(2);
+  expect(steps[0]).toMatchObject({ level: "warn", detail: { target: "conversation", chars: 14, digest: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+  expect(JSON.stringify(steps)).not.toMatch(/SECRET-PUBLISH/);
+}, 60_000);
+
+test("service publish: digest of the server-held text, owner scope, state checks and the wired publisher", async () => {
+  const f = await fixture({ "HOLD-S": "hold" }, { "TAINT-S": "SECRET-S-TEXT" });
+  const w = watched(f);
+  const touched = f.submit("TAINT-S", { ...GROUP });
+  const held = f.submit("HOLD-S", { ...GROUP, conversationId: "grp2" });
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  await f.pump(c, results(f, touched));
+  const rid = f.ledger.getIntake(touched)!.requestId!;
+  const heldId = f.ledger.getIntake(held)!.requestId!;
+  const digest = createHash("sha256").update("SECRET-S-TEXT", "utf8").digest("hex");
+  await expect(f.service.channelPublishState(U1, rid)).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  await expect(f.service.publishChannelResult(U1, rid, { target: "conversation", digest })).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  const calls: Array<{ target: string; text: string }> = [];
+  f.service.setChannelPublisher({ publishState: (u, r) => c.publishState(u, r), publish: (u, r, input) => { calls.push(input); return c.publish(u, r, input); } });
+  expect(await f.service.channelPublishState(U1, rid)).toMatchObject({ available: true, tainted: true, digest, conversationKind: "group" });
+  await expect(f.service.channelPublishState(U2, rid)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.publishChannelResult(U2, rid, { target: "conversation", digest })).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.publishChannelResult(U1, rid, { target: "conversation", digest: "0".repeat(64) })).rejects.toMatchObject({ code: "CONFLICT" });
+  await expect(f.service.publishChannelResult(U1, heldId, { target: "conversation", digest })).rejects.toMatchObject({ code: "CONFLICT" });
+  expect(calls).toEqual([]);
+  const after = await f.service.publishChannelResult(U1, rid, { target: "conversation", digest });
+  expect(calls).toEqual([{ target: "conversation", text: "SECRET-S-TEXT" }]);
+  expect(after.targets).toEqual([{ target: "conversation", state: "queued" }]);
+  expect(after.available).toBe(false);
+  f.release();
+}, 60_000);
+
+// ---- 6A.4: parked intake of a sender that is not bound yet ----
+const TTL = 15 * 60_000;
+const STRANGER = { clientId: "app", corpId: "corpA", subjectKind: "staff" as const, subjectId: "newbie", displayName: "New" };
+const rowBody = (root: string, id: string): string | null => {
+  const db = new Database(join(root, "control", "channel-tasks.sqlite"), { readonly: true });
+  try { return db.query<{ body: string | null }, [string]>("SELECT body FROM intake WHERE intake_id=?").get(id)!.body; } finally { db.close(); }
+};
+const traceKinds = async (f: Awaited<ReturnType<typeof fixture>>, user: string, requestId: string) =>
+  (await f.service.trace(user, requestId, { after: 0, limit: 500 })).steps.map((s) => s.kind);
+
+test("unbound sender: parked with one notice, the text kept, no task", async () => {
+  const clock = { t: 5_000_000 };
+  const f = await fixture({}, {}, clock);
+  const id = f.submit("secret ask", { sender: STRANGER });
+  const c = fresh(f.ports());
+  await c.tick(); await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "pending_binding", expiresAt: clock.t + TTL, userId: null, requestId: null });
+  expect(rowBody(f.root, id)).toBe("secret ask");
+  const out = f.deliveries(id);
+  expect(out).toHaveLength(1);
+  expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "pending_binding", targetKind: "conversation", audience: "conversation" });
+  expect(f.bodyOf(id, "pending_binding")).toMatch(/15 分钟.*「设置」.*「钉钉身份绑定」.*自动继续/);
+  expect((await f.service.tasks(U1, 50)).length).toBe(0);
+  // a second message of the same unbound sender is parked on its own
+  clock.t += 1000;
+  const second = f.submit("again", { sender: STRANGER });
+  await c.tick();
+  expect(f.ledger.getIntake(second)).toMatchObject({ outcome: "pending_binding", expiresAt: clock.t + TTL });
+  expect(f.ledger.getIntake(id)!.expiresAt).toBe(5_000_000 + TTL);
+});
+
+test("binding that exact identity admits the parked request once, for that user, with the original text", async () => {
+  const clock = { t: 5_000_000 };
+  const f = await fixture({}, { "MARK-P": "PARKED-DONE" }, clock);
+  const id = f.submit("please MARK-P", { sender: STRANGER });
+  const a = fresh(f.ports()), b = new ChannelTaskCoordinator({ ...f.ports(), owner: "t2" });
+  await a.tick(); await b.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
+  f.known.set(f.key(STRANGER), U2);
+  for (let i = 0; i < 300 && !f.deliveries(id).some((d) => d.kind === "result"); i += 1) { await (i % 2 === 0 ? a : b).tick(); await Bun.sleep(25); }
+  const view = f.ledger.getIntake(id)!;
+  expect(view).toMatchObject({ state: "settled", outcome: "task", userId: U2 });
+  expect(rowBody(f.root, id)).toBeNull();
+  expect(f.bodyOf(id, "result")).toContain("PARKED-DONE");
+  expect(await f.service.tasks(U2, 50)).toHaveLength(1);
+  expect(await f.service.tasks(U1, 50)).toHaveLength(0);
+  expect(await traceKinds(f, U2, view.requestId!)).toContain("channel.binding_claimed");
+  expect(f.deliveries(id).filter((d) => d.dedupeKey === "result")).toHaveLength(1);
+});
+
+test("a resolver answer for another corp, kind or id never claims the parked intake", async () => {
+  const clock = { t: 5_000_000 };
+  const f = await fixture({}, {}, clock);
+  const id = f.submit("hello", { sender: STRANGER });
+  const c = fresh(f.ports());
+  await c.tick();
+  for (const other of [{ ...STRANGER, corpId: "corpB" }, { ...STRANGER, subjectKind: "open" as const }, { ...STRANGER, subjectId: "someone-else" }, { ...STRANGER, clientId: "app2" }]) f.known.set(f.key(other), U1);
+  await c.tick(); await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "pending_binding", expiresAt: clock.t + TTL });
+  expect(rowBody(f.root, id)).toBe("hello");
+  expect((await f.service.tasks(U1, 50)).length).toBe(0);
+});
+
+test("claimed after binding but not allowed: rejected with the admission reason and its notice", async () => {
+  const clock = { t: 5_000_000 };
+  const f = await fixture({}, {}, clock);
+  const id = f.submit("hello", { sender: STRANGER });
+  const c = fresh(f.ports());
+  await c.tick();
+  f.known.set(f.key(STRANGER), "33333333-3333-4333-8333-333333333333");
+  await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed" });
+  expect(rowBody(f.root, id)).toBeNull();
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["pending_binding", "rejected"]);
+  expect(f.bodyOf(id, "rejected")).toMatch(/多人使用尚未开放/);
+  expect((await f.service.tasks(U1, 50)).length).toBe(0);
+});
+
+test("expiry: one notice, the text cleared, and a later binding does not revive it", async () => {
+  const clock = { t: 5_000_000 };
+  const f = await fixture({}, {}, clock);
+  const id = f.submit("secret ask", { sender: STRANGER });
+  const c = fresh(f.ports());
+  await c.tick();
+  clock.t += TTL - 1;
+  await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
+  clock.t += 1;
+  await c.tick(); await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "binding_expired" });
+  expect(rowBody(f.root, id)).toBeNull();
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["binding_expired", "pending_binding"]);
+  expect(f.bodyOf(id, "binding_expired")).toBe("绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。");
+  f.known.set(f.key(STRANGER), U1);
+  await c.tick(); await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "binding_expired" });
+  expect((await f.service.tasks(U1, 50)).length).toBe(0);
+});
+
+test("more than five parked rows of one identity: the oldest expire without a notice", async () => {
+  const clock = { t: 5_000_000 };
+  const f = await fixture({}, {}, clock);
+  const c = fresh(f.ports());
+  const ids: string[] = [];
+  for (let i = 0; i < 7; i += 1) { clock.t += 10; ids.push(f.submit(`m${i}`, { sender: STRANGER })); await c.tick(); }
+  for (const id of ids.slice(0, 2)) { expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "binding_expired" }); expect(rowBody(f.root, id)).toBeNull(); expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["pending_binding"]); }
+  for (const id of ids.slice(2)) expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
+});
+
+test("a parked request is not a live task for the same sender once bound", async () => {
+  const clock = { t: 5_000_000 };
+  const f = await fixture({}, { "MARK-Q": "Q-DONE" }, clock);
+  const id = f.submit("MARK-Q first", { sender: STRANGER });
+  const c = fresh(f.ports());
+  await c.tick();
+  f.known.set(f.key(STRANGER), U2); f.allowed.add(U2);
+  for (let i = 0; i < 300 && !f.deliveries(id).some((d) => d.kind === "result"); i += 1) { await c.tick(); await Bun.sleep(25); }
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "task", userId: U2 });
+});

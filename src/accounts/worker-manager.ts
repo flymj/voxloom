@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../config/account-integrations.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { LOCAL_EXECUTION_ENV, resolveLocalExecution } from "../config/local-execution.ts";
 import {
   accountProvisionsDigest,
   distributeProvisions,
@@ -146,6 +147,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   readonly #provisions: boolean;
   readonly #proxyRoot: string;
   readonly #chatOnly: boolean;
+  readonly #localExecutionDisabled: boolean;
   readonly #knowledge: ((accountId: string) => SharedKnowledgeProvision[]) | null;
   readonly #ledger: (() => ChannelTaskLedger | null) | null;
   readonly #workers = new Map<string, Worker>();
@@ -166,6 +168,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     this.#provisions = options.provisions ?? true;
     this.#proxyRoot = options.proxyRoot ?? options.paths.root;
     this.#chatOnly = options.chatOnly ?? false;
+    this.#localExecutionDisabled = resolveLocalExecution(options.paths, process.env).disabled;
     this.#knowledge = options.knowledge ?? null;
     this.#ledger = this.#kind === "serve" && !this.#chatOnly ? options.privateTaskLedger ?? null : null;
   }
@@ -340,6 +343,8 @@ export class AccountWorkerManager implements AccountWorkerPool {
       }
       const environment = accountWorkerEnvironment(layout);
       if (this.#chatOnly) environment.VOXLOOM_CHAT_WORKER = "1";
+      // A worker is never more permissive than this process.
+      if (this.#localExecutionDisabled) environment[LOCAL_EXECUTION_ENV] = "disabled";
       const proxy = ensureLlmProxy(this.#proxyRoot);
       environment[LLM_PROXY_ENVIRONMENT.url] = proxy.url;
       environment[LLM_PROXY_ENVIRONMENT.token] = proxy.issueToken(worker.userId);

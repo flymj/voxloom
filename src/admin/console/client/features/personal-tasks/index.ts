@@ -7,6 +7,7 @@ import { agentKey, homeAgents } from "../home/model.ts";
 import { TASK_LIST_MAX, taskCounts, taskList, taskRehearsalMode, taskView, type TaskCounts, type TaskView } from "./model.ts";
 import { rehearsalBanner } from "./rehearsal.ts";
 import { taskDetail, type DetailTab, type TaskActions } from "./detail.ts";
+import type { PublishInput } from "./publish.ts";
 import { TRACE_PAGE_LIMIT, tracePage } from "./trace.ts";
 import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type TaskFilter } from "./view.ts";
 
@@ -126,7 +127,13 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       if (!current() || !alive()) throw new Error("Trace view closed");
       return tracePage(value, traceId);
     } };
-    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: true, trace }));
+    const publish: PublishInput = {
+      alive,
+      load: async () => { if (!current() || !alive()) throw new Error("Publish view closed"); return await ctx.request(base + "/" + traceId + "/publish"); },
+      confirm: async (target, text) => await ctx.dialogs.ask("确认发布结果", "发布到：" + (target === "robot" ? "机器人" : "群") + "\n\n将发送的原文（一字不改）：\n" + text, [["cancel", "返回"], ["yes", "确认发布"]] as const, "cancel") === "yes",
+      send: async (target, digest) => { if (!current() || !alive()) throw new Error("Publish view closed"); return await ctx.request(base + "/" + traceId + "/publish", { method: "POST", body: { target, digest } }); },
+    };
+    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: true, trace, publish }));
   }
   function render() {
     scrub(content); content.replaceChildren(); rowsBox = foot = detailBox = null; shownDetail = null;

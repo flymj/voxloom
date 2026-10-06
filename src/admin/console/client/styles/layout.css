@@ -439,3 +439,5 @@
 .telemetry-fields .telemetry-fields { margin: 0; }
 .telemetry-raw { max-height: 55dvh; overflow: auto; font: 11px/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas); padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); }
 @media (max-width: 800px) { .trace-bar { flex-wrap: wrap; } .trace-bar .trace-status { flex-basis: 100%; } .telemetry-fields { grid-template-columns: 80px minmax(0, 1fr); } }
+
+.publish-result .publish-state { align-self: center; color: var(--muted, inherit); font-size: 0.9em; }

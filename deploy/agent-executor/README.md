@@ -288,3 +288,40 @@ What it does **not** prove:
   plist is detected by its digest.
 - Group membership and `/proc` visibility (`hidepid`) are host properties: a hidden `/proc` entry
   reports ENOENT and is treated as not passed.
+
+## Per-user dedicated executors (by hand)
+
+> Written from the code (design 6A.3), **not yet verified on a real host**. The installers do not create
+> these; every step below is manual. The shared executor above keeps working unchanged.
+
+Each user that should run in isolation from other users gets its own executor process under its own OS
+account, with its own link directory, link group and secret. Once `<admin-root>/control/executor-pool.json`
+exists (even when it is invalid), the shared executor is no longer used for tasks: a user without a pool
+entry cannot start tasks (`personal_dedicated_executor_required`), and an invalid pool file closes everyone.
+
+1. Create a second OS account (for example `voxloom-agent-u1`) and a link group; install nothing new: the
+   code copy in `/usr/local/lib/voxloom-agent` is shared and read-only. The console account joins the link
+   group; the executor account must not be able to read the admin root (same rules as the shared account).
+2. Create a link directory owned by the console account, group = the link group, mode 0750, and a secret file
+   (0600, console-owned) holding a new random value. Run an executor service as the new account with that
+   link directory and the same secret (copy the shared unit, change `User=`, the link path and the secret
+   credential).
+3. Write the pool file (regular file, owned by the console account, mode 0600, absolute canonical paths,
+   unique `userId` and `linkDir`, at most 64 entries). Restart the console.
+
+   ```json
+   { "version": 1, "executors": [
+     { "userId": "<user uuid>", "linkDir": "/run/voxloom-link-u1", "linkGroup": "voxloom-link-u1", "secretFile": "/etc/voxloom/link-secret-u1" }
+   ] }
+   ```
+4. Verify each executor as the admin user, naming its account and link socket:
+
+   ```bash
+   scripts/verify-agent-boundary.sh --admin-root ~/.voxloom/data \
+     --for-user <user uuid> --agent-user voxloom-agent-u1 --link /run/voxloom-link-u1/executor.sock
+   ```
+
+   The report is stored as `control/executor-boundary-report.<user uuid>.json`. A dedicated executor counts as
+   verified only when its own report is valid AND every pool entry's executor uid differs from every other
+   entry's, from the shared executor's report uid and from the admin uid. The installed-unit digest comparison
+   of the shared report is not applied to dedicated reports.

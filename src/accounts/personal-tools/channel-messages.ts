@@ -22,6 +22,13 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   reply_refused: "这条回复没能送达：任务的状态刚刚变了。请稍后再发。",
 };
 
+/**
+ * Notices for a sender whose DingTalk identity is not bound yet. Labels are literal Console labels: page 「设置」, panel 「钉钉身份绑定」,
+ * button 「生成绑定码」.
+ */
+export const PENDING_BINDING_TEXT = "你还没有把钉钉身份绑定到 VoxLoom 账号。请在 15 分钟内到 Console 的「设置」页完成「钉钉身份绑定」（点「生成绑定码」，把完整指令私聊发送给机器人，再在 Console 确认），绑定完成后这条请求会自动继续。";
+export const BINDING_EXPIRED_TEXT = "绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。";
+
 export function rejectionText(code: string): string {
   return Object.hasOwn(REJECTIONS, code) ? REJECTIONS[code as ChannelRejectionCode] : `无法处理这条消息（${code}）。`;
 }
