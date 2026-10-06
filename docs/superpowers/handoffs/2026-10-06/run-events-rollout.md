@@ -34,8 +34,8 @@
 ## Console 接口契约（E4）
 
 - 路由与 query 规范形：`GET /api/auth/v1/personal-tasks/:id/events?after=<int>&limit=<int>`（`src/accounts/personal-tools/http.ts:110,144,284-307`）；成功响应 `{ events, next }`，`next` 为续读 cursor 或 `null`。
-- 页形状：`events` 条目为 `{ readSeq, at, event }`；`event` 种类八种（status / stage / body.start / body.delta / body.reset / body.commit / question / terminal，见 `src/accounts/personal-tools/run-events/model.ts:13-21`）。
+- 页形状：`events` 条目服务端为 `{ readSeq, source, at, event }`（`source` 为产出来源标识）；客户端 `eventPage` 解析器丢弃 `source`，面板仅用 `{ readSeq, at, event }`；`event` 种类八种（status / stage / body.start / body.delta / body.reset / body.commit / question / terminal，见 `src/accounts/personal-tools/run-events/model.ts:13-21`）。
 - 状态码语义：404 `not_found` 任务不存在；403 `events_forbidden` 非 owner 或授权失效（`approvalActive` 为假）；410 `events_expired` 页被淘汰，或空日志且 `after > 0`；空日志且非终态且 `after = 0` 返回 200 空页（活任务首事件前的轮询不误判过期）。
 - 客户端 follow 规则（`features/personal-tasks/event-stream.ts`）：以 `readSeq <= cursor` 跳过重复/乱序；单次 refresh 页上限 12（`MAX_PAGES_PER_REFRESH`）；轮询间隔 `followMs` 默认 2500；terminal 到达即停止 follow 并经 `onTerminal` 触发详情一次重读；403/410/瞬态错误三类上报 `onPageError` 且停止 follow；停止后无自动重试，重试入口为用户重开/刷新详情页；响应经 `eventPage` 严格解析器校验形状后再 fold，接线不直信响应。
-- 面板文案清单（`features/personal-tasks/stream-view.ts` / `event-stream.ts`）：标题「实时进度」与提示「执行中的阶段与回答草稿，仅本人可见。」；阶段文案 `STAGE_LABELS` 四码（run_started「已开始执行」、tool_batch「正在调用工具」、tool_batch_done「工具调用完成」、reply_started「正在整理回答」，未知码显示原码）；终态行「已结束 · 」+ `TERMINAL_LABELS`（未知码显示原码）；错误文案 forbidden「无权读取此任务的实时事件。」、expired「实时事件已过期，请读取任务结果与执行轨迹。」；测试以逐码同文断言防客户端与服务端文案漂移。
+- 面板文案清单（`features/personal-tasks/stream-view.ts` / `event-stream.ts`）：标题「实时进度」与提示「执行中的阶段与回答草稿，仅本人可见。」；阶段文案 `STAGE_LABELS` 四码（run_started「已开始执行」、tool_batch「正在调用工具」、tool_batch_done「工具调用完成」、reply_started「正在整理回答」，未知码显示原码）；终态行「已结束 · 」+ `TERMINAL_LABELS`（未知码显示原码）；错误文案 forbidden「无权读取此任务的实时事件。」、expired「实时事件已过期，已停止自动刷新，请读取任务结果与执行轨迹。」、failed「实时事件读取失败，已停止自动刷新。」；测试以逐码同文断言防客户端与服务端文案漂移。
 - 事件读取只查 owner 与 `approvalActive`，不查灰度开关与投递模式：flag off / legacy 投递下网页仍可读事件流。
