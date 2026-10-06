@@ -25,7 +25,7 @@ import {
 import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
 import type { PrivateModelRoute } from "../private-model-route.ts";
 import type {
-  PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
+  PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRequestSource, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
 } from "./model.ts";
 import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
 import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
@@ -96,6 +96,7 @@ interface ExecutionOutcome {
   /** The Run row's status projection, consulted when the execution is not parked. */
   projectedStatus: () => Promise<string>;
 }
+const SESSION_KEY = /^[a-f0-9]{32,64}$/;
 interface Tracked {
   userId: string; requestId: string; clientRequestId: string;
   claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number;
@@ -122,6 +123,8 @@ interface Tracked {
   replies: number;
   /** Rehearsal only: the dispatch asked for write capability, which is only valid while the boundary stays verified. */
   rehearsalWrite: boolean;
+  /** Executor mode, channel tasks: the opaque private-session key sent with the first dispatch only. Never traced. */
+  sessionKey: string | null;
   privateRoute: PrivateModelRoute | null;
   /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
   projector: RunTraceProjector;
@@ -472,6 +475,65 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
+    return this.#admitAndStart(userId, input, (data) => {
+      const policy = this.#resolveAgent(userId, data.agent);
+      if (policy === null) fail("UNAVAILABLE");
+      // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
+      return { policy, source: { provider: "web", connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + "web:" + userId, conversationId: userId,
+        messageId: createHash("sha256").update(data.idempotencyKey).digest("hex") } };
+    });
+  }
+
+  /**
+   * Admits a task a channel (DingTalk) sender asked for. The caller has already resolved the sender to `userId`, validated the
+   * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
+   */
+  async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; session?: { key: string } }): Promise<PersonalTaskView> {
+    if (input.source.provider !== "dingtalk") fail("INVALID_INPUT");
+    if (this.#rehearsal) fail("UNAVAILABLE");
+    let session: { key: string } | undefined;
+    if (input.session !== undefined) {
+      const key = (input.session as { key?: unknown } | null)?.key;
+      if (typeof key !== "string" || !SESSION_KEY.test(key)) fail("INVALID_INPUT");
+      session = { key };
+    }
+    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session);
+  }
+
+  /** One host trace step on a channel task. The kind is always in the `channel.` namespace. */
+  recordChannelStep(userId: string, taskId: string, step: { kind: string; title: string; detail?: Record<string, unknown>; level?: "info" | "warn" | "error" }): void {
+    if (typeof step.kind !== "string" || !step.kind.startsWith("channel.")) fail("INVALID_INPUT");
+    guarded(() => this.#store.readRequest(userId, taskId));
+    this.#note({ userId, requestId: taskId }, step.kind, step.title, step.detail, step.level ?? "info");
+  }
+
+  /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
+  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean }> {
+    const view = this.#view(userId, taskId, false);
+    // Durable: true as soon as the first operation was released, whatever the task's fate afterwards.
+    const usedPersonalData = guarded(() => this.#store.countReleasedOperations(userId, taskId)) > 0;
+    let reason: string | null = null;
+    // Callers poll this while a task runs: the trace is only read once the task has stopped without completing.
+    if (this.#traces !== null && ["failed", "cancelled", "unavailable", "unknown"].includes(view.status)) {
+      try {
+        for (let after = 0, guard = 0; guard < 40; guard++) {
+          const page = this.#traces.read(userId, taskId, { after, limit: 500 });
+          for (const step of page.steps) {
+            if (step.kind !== "task.finished" && step.kind !== "task.not_started") continue;
+            const value = (step.detail as Record<string, unknown> | undefined)?.reason;
+            reason = typeof value === "string" ? value : null;
+          }
+          if (!page.hasMore) break;
+          after = page.nextAfter;
+        }
+      } catch { /* the reason is best effort */ }
+    }
+    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData };
+  }
+
+  /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
+  async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const gate = await this.#gate();
     const gateOpen = gate === "open";
@@ -483,22 +545,16 @@ export class PersonalToolsService implements PersonalHttpService {
       const parsed = personalTaskCreateSchema.safeParse(input);
       if (!parsed.success) fail("INVALID_INPUT");
       const data = parsed.data;
-      const policy = this.#resolveAgent(userId, data.agent);
-      if (policy === null) fail("UNAVAILABLE");
-      const request = this.#store.admitRequest(userId, {
-        agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy,
-        // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
-        source: { provider: "web", connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + "web:" + userId, conversationId: userId,
-          messageId: createHash("sha256").update(data.idempotencyKey).digest("hex") },
-      });
+      const { policy, source } = choose(data);
+      const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed"): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -528,7 +584,7 @@ export class PersonalToolsService implements PersonalHttpService {
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
-      privateRoute: null, projector: new RunTraceProjector(this.#traceMasks),
+      sessionKey: session?.key ?? null, privateRoute: null, projector: new RunTraceProjector(this.#traceMasks),
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -637,15 +693,20 @@ export class PersonalToolsService implements PersonalHttpService {
       throw new Error("executor_unavailable");
     }
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
-    const { workspaceRoot: _root, workspaceId: _id, ...wire } = input;
+    // The executor's RuntimeHost has no knowledge coordinator and rejects any non-empty binding, which would fail every such task: send none.
+    const { workspaceRoot: _root, workspaceId: _id, knowloomKbs: ignoredKbs, ...rest } = input;
+    const wire = { ...rest, knowloomKbs: [] as string[] };
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(tracked.userId, tracked.requestId);
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
-      this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId });
+      // Once per task (a reply resumes through the other branch). Counts only: ids and names stay out of the trace.
+      if ((ignoredKbs?.length ?? 0) > 0) this.#note(tracked, "run.capability_unavailable", `执行服务暂不支持知识库，已忽略 ${ignoredKbs!.length} 个知识库绑定`, { capability: "knowledge", ignored: ignoredKbs!.length }, "warn");
+      this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const dispatch = link.dispatchRun({
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => this.#noteSteps(tracked, steps),
         input: wire,
+        ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
           policyInput: generalPolicyInput(request.policy) as unknown as Record<string, unknown>,
           deadlineAt: tracked.deadlineAt,
@@ -907,6 +968,12 @@ export class PersonalToolsService implements PersonalHttpService {
       void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
     });
+  }
+
+  /** A channel message answering the question the task is parked on: reads the current revision itself, then replies as the owner. */
+  async replyChannelTask(userId: string, taskId: string, message: string): Promise<PersonalTaskView> {
+    const revision = guarded(() => this.#store.readRequest(userId, taskId)).revision;
+    return this.replyTask(userId, taskId, revision, message);
   }
 
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {

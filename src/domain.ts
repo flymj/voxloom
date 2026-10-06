@@ -277,6 +277,10 @@ export const channelEventSchema = z
     conversationTitle: z.string().max(500).default(""),
     senderId: z.string().min(1).max(512),
     senderDisplayName: z.string().max(500).default(""),
+    // DingTalk only: full sender identity for account-binding lookup. The empty
+    // corp is a real namespace, so "" is valid and absent means "unusable".
+    senderCorpId: z.string().max(256).refine(value => !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value)).optional(),
+    senderSubjectKind: z.enum(["staff", "open"]).optional(),
     // PZone actors carry their kind; IM providers omit it and stay human.
     senderKind: z.enum(["human", "bot", "unknown"]).optional(),
     mentioned: z.boolean(),
@@ -458,6 +462,7 @@ export interface ConversationInstallation {
   // definition; the column stays for migration provenance only.
   knowloomKb: string | null;
   replyMode: "mention_only" | "adaptive";
+  taskMode: "conversation" | "private_task";
   webAccessEnabled: boolean;
   dreamTimeOverride: string | null;
   enabled: boolean;

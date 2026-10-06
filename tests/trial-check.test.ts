@@ -5,12 +5,13 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { requiredProbeIds } from "../src/executor/boundary-check.ts";
 import { runCli } from "../src/cli.ts";
 import {
-  parseDwsVersion, parseSystemdEnvironment, probeLinkSocket, renderTrialReport, runTrialCheck, type TrialDeps, type TrialItem, type TrialReport, type TrialRunOptions, type TrialRunResult,
+  parseDwsVersion, parseSystemdEnvironment, probeLinkSocket, readChannelTaskSnapshot, renderTrialReport, runTrialCheck, type ChannelTaskSnapshot, type TrialDeps, type TrialItem, type TrialReport, type TrialRunOptions, type TrialRunResult,
 } from "../src/trial/check.ts";
 
 const cleanups: Array<() => void> = [];
@@ -88,14 +89,14 @@ const item = (report: TrialReport, id: string): TrialItem => {
   return found;
 };
 const IDS = ["config_source", "executor_code", "executor_unit", "executor_console_config", "executor_link_dir", "executor_secret", "executor_session",
-  "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "model_provisions", "dws_account", "personal_gate"];
+  "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "model_provisions", "dws_account", "channel_users", "channel_installation", "channel_ledger", "personal_gate"];
 
 describe("healthy installation", () => {
   test("every required item passes; the session is the one honest warning; ready", async () => {
     const r = rig();
     const report = await runTrialCheck(r.root, r.deps);
     expect(report.items.map((i) => i.id)).toEqual(IDS);
-    for (const i of report.items) expect(["ok", "warn"]).toContain(i.status);
+    for (const i of report.items) expect(["ok", "warn", "skip"]).toContain(i.status);
     expect(report.items.filter((i) => i.status === "warn").map((i) => i.id)).toEqual(["config_source", "executor_session", "personal_gate"]); // no Console config under the rig home: the shell env is used, and says so
     expect(report.ready).toBe(true);
     const text = renderTrialReport(report);
@@ -712,5 +713,74 @@ describe("parseSystemdEnvironment", () => {
   test("handles quotes, escapes, several assignments, and skips malformed tokens", () => {
     expect(parseSystemdEnvironment('A=1 "B=two words" C="x y" \'D=e f\' 9bad=1 noequals E=')).toEqual([["A", "1"], ["B", "two words"], ["C", "x y"], ["D", "e f"], ["E", ""]]);
     expect(parseSystemdEnvironment("P=/a\\ b/c")).toEqual([["P", "/a b/c"]]);
+  });
+});
+
+describe("DingTalk private tasks section", () => {
+  const A = "11111111-1111-4111-8111-111111111111";
+  const NOW = Date.now();
+  const snap = (over: Partial<ChannelTaskSnapshot> = {}): ChannelTaskSnapshot =>
+    ({ users: 0, installations: 0, ledger: { kind: "absent" }, ...over });
+  const run = async (snapshot: ChannelTaskSnapshot) => {
+    const r = rig();
+    const report = await runTrialCheck(r.root, { ...r.deps, now: () => NOW, channelTasks: () => snapshot });
+    return { report, ids: ["channel_users", "channel_installation", "channel_ledger"].map((id) => item(report, id)) };
+  };
+  test("not set up: every item is informational (skip) and never turns the verdict red", async () => {
+    const { report, ids } = await run(snap());
+    for (const i of ids) { expect(i.status).toBe("skip"); expect(i.detail).toContain("未启用"); }
+    expect(report.ready).toBe(true);
+  });
+  test("set up and healthy: ok, missing ledger is fine before first use", async () => {
+    const { report, ids } = await run(snap({ users: 1, installations: 1 }));
+    expect(ids.map((i) => i.status)).toEqual(["ok", "ok", "ok"]);
+    expect(report.ready).toBe(true);
+  });
+  test("private-task installation without an allow list fails, with the CLI command as the fix", async () => {
+    const { report, ids } = await run(snap({ users: 0, installations: 1 }));
+    expect(ids[0]!.status).toBe("fail");
+    expect(ids[0]!.fix).toContain("personal channel-users add");
+    expect(report.ready).toBe(false);
+  });
+  test("allow list without a private-task installation warns only", async () => {
+    const { report, ids } = await run(snap({ users: 1, installations: 0 }));
+    expect(ids[1]!.status).toBe("warn");
+    expect(report.ready).toBe(true);
+  });
+  test("intake queued for more than 60 s, or a delivery stuck for more than 5 min, fails; fresher is fine", async () => {
+    const stale = await run(snap({ users: 1, installations: 1, ledger: { kind: "ok", oldestQueuedIntakeAt: NOW - 61_000, oldestStuckDeliveryAt: null } }));
+    expect(stale.ids[2]!.status).toBe("fail");
+    expect(stale.ids[2]!.detail).toContain("60");
+    expect(stale.report.ready).toBe(false);
+    const stuck = await run(snap({ users: 1, installations: 1, ledger: { kind: "ok", oldestQueuedIntakeAt: null, oldestStuckDeliveryAt: NOW - 301_000 } }));
+    expect(stuck.ids[2]!.status).toBe("fail");
+    const fresh = await run(snap({ users: 1, installations: 1, ledger: { kind: "ok", oldestQueuedIntakeAt: NOW - 59_000, oldestStuckDeliveryAt: NOW - 299_000 } }));
+    expect(fresh.ids[2]!.status).toBe("ok");
+  });
+  test("unreadable inputs warn, never fail", async () => {
+    const { ids } = await run(snap({ users: null, installations: null, ledger: { kind: "unavailable" } }));
+    expect(ids.map((i) => i.status)).toEqual(["warn", "warn", "warn"]);
+  });
+  test("a stuck ledger alone (nothing else set up) still reports broken", async () => {
+    const { ids } = await run(snap({ ledger: { kind: "ok", oldestQueuedIntakeAt: NOW - 120_000, oldestStuckDeliveryAt: null } }));
+    expect(ids[2]!.status).toBe("fail");
+  });
+  test("the real reader: settings, registry and ledger are read without creating anything", async () => {
+    const root = join(tmp("trial-chan-"), "data");
+    const before = await readChannelTaskSnapshot(root, NOW);
+    expect(before).toEqual({ users: 0, installations: null, ledger: { kind: "absent" } });
+    expect(() => statSync(root)).toThrow();
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "settings.json"), JSON.stringify({ channelTaskUsers: [A] }));
+    const ledger = ChannelTaskLedger.open(root, { now: () => NOW - 120_000 });
+    ledger.submitIntake({
+      provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "c", installationId: "i", conversationId: "x",
+      conversationKind: "direct", messageId: "m", sender: { clientId: "a", corpId: "b", subjectKind: "staff", subjectId: "s", displayName: "d" },
+      agentOwnerId: A, agentId: "assistant", agentRevision: 1, text: "hi",
+    });
+    ledger.close();
+    const after = await readChannelTaskSnapshot(root, NOW);
+    expect(after.users).toBe(1);
+    expect(after.ledger).toEqual({ kind: "ok", oldestQueuedIntakeAt: NOW - 120_000, oldestStuckDeliveryAt: null });
   });
 });

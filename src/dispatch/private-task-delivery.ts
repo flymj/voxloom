@@ -1,0 +1,208 @@
+/**
+ * Serve-process side of the channel ledger outbox: sends what the Console-side producer queued, to the target the
+ * producer chose, and records only fixed codes in the ledger. The pump never interprets or rewrites the text and
+ * never decides who sees it.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import type { ChannelTaskLedger, ClaimedDelivery, IntakeView } from "../accounts/personal-tools/channel-ledger.ts";
+import { ChannelSendError, type MessageTarget, type SendReceipt } from "../channels/contracts.ts";
+import type { OutboundMessage } from "../domain.ts";
+import { robotPublicContent, robotPublicPolicy, type RobotPublicPolicy } from "../notify/robot-presentation.ts";
+import type { Registry } from "../storage/registry.ts";
+
+export const CONSOLE_UNREACHABLE_TEXT = "执行功能暂时没有响应，你的请求已排队；恢复后会继续处理。";
+const BACKOFF_MS = [2_000, 10_000, 30_000, 120_000] as const;
+const CLAIM_LIMIT = 10;
+const UNREACHABLE_SCAN = 200;
+
+export interface PrivateTaskDeliveryPumpPorts {
+  ledger: ChannelTaskLedger;
+  hostAccountId: string;
+  /** Throws on failure; an error may carry `retryable: boolean` (false fails the delivery at once). */
+  send(delivery: ClaimedDelivery, intake: IntakeView): Promise<void>;
+  owner?: string;
+  now?: () => number;
+  pollMs?: number;
+  maxAttempts?: number;
+  staleAfterMs?: number;
+  unreachableAfterMs?: number;
+}
+
+/** Fixed, non-retryable robot outcomes; the only error codes a send may put into the ledger besides `send_rejected`. */
+export const ROBOT_DELIVERY_CODES = ["robot_binding_inactive", "robot_content_rejected", "robot_session_tainted", "robot_session_unknown"] as const;
+export type RobotDeliveryCode = typeof ROBOT_DELIVERY_CODES[number];
+
+export class PrivateTaskSendRejected extends Error {
+  readonly retryable = false;
+  constructor(message: string, readonly code?: RobotDeliveryCode) { super(message); this.name = "PrivateTaskSendRejected"; }
+}
+
+function rejectionCode(error: unknown): string {
+  const code = error instanceof PrivateTaskSendRejected ? error.code : undefined;
+  return code !== undefined && (ROBOT_DELIVERY_CODES as readonly string[]).includes(code) ? code : "send_rejected";
+}
+
+function retryable(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && (error as { retryable?: unknown }).retryable === false) return false;
+  return !(error instanceof ChannelSendError && error.classification === "permanent");
+}
+
+export class PrivateTaskDeliveryPump {
+  readonly #p: PrivateTaskDeliveryPumpPorts;
+  readonly #owner: string;
+  readonly #noticed = new Set<string>();
+  #timer: ReturnType<typeof setInterval> | null = null;
+  #running = false;
+  #warned = false;
+
+  constructor(ports: PrivateTaskDeliveryPumpPorts) {
+    this.#p = ports;
+    this.#owner = ports.owner ?? `serve:${randomUUID()}`;
+  }
+
+  start(): void {
+    if (this.#timer !== null) return;
+    const timer = setInterval(() => { void this.tick(); }, this.#p.pollMs ?? 1_000);
+    (timer as { unref?: () => void }).unref?.();
+    this.#timer = timer;
+  }
+  stop(): void {
+    if (this.#timer !== null) clearInterval(this.#timer);
+    this.#timer = null;
+  }
+
+  /** One bounded pass. Never throws and never overlaps itself. */
+  async tick(): Promise<void> {
+    if (this.#running) return;
+    this.#running = true;
+    try {
+      const now = (this.#p.now ?? Date.now)();
+      this.#noticePass(now);
+      // Any owner: a serve process that crashed mid-send had a different random owner, and its rows must not stay
+      // stuck. The threshold is far longer than a send, so a row that is still being sent is not released.
+      this.#p.ledger.releaseStale(undefined, { staleAfterMs: this.#p.staleAfterMs ?? 120_000 });
+      const claimed = this.#p.ledger.claimDeliveries(this.#owner, { hostAccountId: this.#p.hostAccountId, limit: CLAIM_LIMIT, now });
+      for (const delivery of claimed) {
+        try { await this.#deliver(delivery); } catch { /* settle failed; the stale release re-queues it */ }
+      }
+    } catch {
+      if (!this.#warned) { this.#warned = true; console.warn("VoxLoom private_task_delivery_tick_failed"); }
+    } finally { this.#running = false; }
+  }
+
+  async #deliver(delivery: ClaimedDelivery): Promise<void> {
+    const ledger = this.#p.ledger;
+    const intake = ledger.getIntake(delivery.intakeId);
+    if (intake === null) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_rejected" });
+    try {
+      // Taint wins: re-read at send time, because the session may have touched personal data after the delivery was queued.
+      if (delivery.targetKind === "robot") this.#assertSessionPublic(intake);
+      await this.#p.send(delivery, intake);
+    } catch (error) {
+      const max = this.#p.maxAttempts ?? 5;
+      if (!retryable(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) });
+      if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_failed" });
+      const delay = BACKOFF_MS[Math.min(delivery.attempts, BACKOFF_MS.length) - 1]!;
+      return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay });
+    }
+    ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "sent" });
+  }
+
+  #assertSessionPublic(intake: IntakeView): void {
+    if (intake.userId === null) throw new PrivateTaskSendRejected("session unknown", "robot_session_unknown");
+    let tainted: boolean;
+    try {
+      const session = this.#p.ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId });
+      tainted = session.taintedAt !== null;
+    } catch { throw new PrivateTaskSendRejected("session unreadable", "robot_session_unknown"); }
+    if (tainted) throw new PrivateTaskSendRejected("session tainted", "robot_session_tainted");
+  }
+
+  /** Intake nobody has claimed for a while: tell the conversation once that the request is queued. */
+  #noticePass(now: number): void {
+    const after = this.#p.unreachableAfterMs ?? 30_000;
+    for (const intake of this.#p.ledger.listIntake({ limit: UNREACHABLE_SCAN, state: "queued" })) {
+      if (intake.hostAccountId !== this.#p.hostAccountId || intake.receivedAt > now - after || this.#noticed.has(intake.intakeId)) continue;
+      try {
+        // The dedupe key makes this idempotent across restarts; the set only avoids re-asking every tick.
+        this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "console_unreachable", kind: "notice", audience: "conversation", targetKind: "conversation", text: CONSOLE_UNREACHABLE_TEXT });
+        this.#noticed.add(intake.intakeId);
+      } catch { /* retried next tick */ }
+    }
+    if (this.#noticed.size > 1_000) this.#noticed.clear();
+  }
+}
+
+/**
+ * Maps a stored delivery to the channel send target. `conversation` goes to the conversation the intake came from
+ * (a direct conversation is the 1:1 chat with the intake's sender); `direct` goes 1:1 to the recipient. An open id
+ * cannot be addressed by a proactive 1:1 send, so that is a non-retryable rejection.
+ */
+export function privateTaskSendTarget(delivery: ClaimedDelivery, intake: IntakeView): MessageTarget {
+  const base = { connectionId: delivery.connectionId, conversationId: delivery.conversationId, inboundTransportEventId: `private-task:${delivery.deliveryId}`, replyToMessageId: null, addressing: "conversation" as const };
+  if (delivery.targetKind === "conversation" && delivery.conversationKind === "group") return { ...base, conversationKind: "group", senderId: intake.sender.subjectId };
+  const to = delivery.targetKind === "direct" ? delivery.recipient : { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId };
+  if (to === null || delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
+  if (to.subjectKind !== "staff") throw new PrivateTaskSendRejected("recipient cannot be addressed");
+  return { ...base, conversationKind: "direct", senderId: to.subjectId };
+}
+
+export interface RobotAnnouncementInput {
+  deliveryId: string; robotId: string; bindingId: string; agentId: string; agentRevision: number; text: string;
+}
+export type RobotAnnouncementSend = (input: RobotAnnouncementInput) => Promise<void>;
+
+/**
+ * Host-code push of a private-task result to a bound group robot, through the announcements path exactly like a routine
+ * result (`automation/effects.ts`): a draft targeted at the robot binding, content cleaned with the robot public policy,
+ * then confirm. The model never reaches this: the robot and binding were fixed at intake from the person's words.
+ *
+ * Idempotency: the announcement id and both command ids derive from the delivery id. `createDraft` returns the existing
+ * announcement for a repeated command id and `confirm` is only issued while it is still a draft, so a retry after a crash
+ * (before or after the confirm) never creates a second announcement and therefore never a second robot message.
+ */
+export function createRobotAnnouncementSend(ports: { registry: Registry; knownSecrets?: () => readonly string[]; now?: () => number; /** Test seam; defaults to the robot public policy of the Agent revision. */ policyFor?: (subject: { agentId: string; agentRevision: number }) => RobotPublicPolicy }): RobotAnnouncementSend {
+  return async (input) => {
+    const { registry } = ports;
+    const found = registry.notifyRobots().activeRobotsForAgent(input.agentId)
+      .find(item => item.robot.robotId === input.robotId && item.binding.bindingId === input.bindingId);
+    if (found === undefined) throw new PrivateTaskSendRejected("robot binding inactive", "robot_binding_inactive");
+    const agent = registry.getAgentRevision(input.agentId, input.agentRevision);
+    if (agent === null) throw new PrivateTaskSendRejected("agent revision unavailable", "robot_binding_inactive");
+    const subject = { agentId: input.agentId, agentRevision: input.agentRevision };
+    const policy = ports.policyFor?.(subject) ?? robotPublicPolicy(registry, subject, ports.knownSecrets?.() ?? []);
+    let title: string; let body: string;
+    try {
+      title = policy.sanitize(`${agent.displayName} · 任务结果`).slice(0, 120).replace(/[\uD800-\uDBFF]$/u, "");
+      body = policy.sanitize(input.text);
+      if (body.trim() === "") throw new Error("empty");
+      robotPublicContent({ title, body, links: [], origin: "operator", request: null, agentDisplayName: agent.displayName }, policy);
+    } catch { throw new PrivateTaskSendRejected("robot content rejected", "robot_content_rejected"); }
+    const announcementId = `private-task-${createHash("sha256").update(input.deliveryId).digest("hex").slice(0, 32)}`;
+    const store = registry.announcements();
+    const now = (ports.now ?? Date.now)();
+    const target = { kind: "robot" as const, targetId: `private-task-target:${announcementId}`, bindingId: found.binding.bindingId, robotId: input.robotId, displayName: found.robot.displayName };
+    const created = store.createDraft({
+      commandId: `${announcementId}:draft`, announcementId, agentId: input.agentId, agentRevision: input.agentRevision,
+      agentDisplayName: agent.displayName, prompt: "私有任务结果", title, body, targets: [target], now,
+    });
+    if (created.status === "draft") store.confirm({ commandId: `${announcementId}:confirm`, announcementId, expectedRevision: created.revision, now });
+  };
+}
+
+/** The `send` port over a channel adapter: plain text exactly as stored. `robot` handles `robot` deliveries. */
+export function createChannelDeliverySend(
+  channels: { send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> },
+  robot?: RobotAnnouncementSend,
+): PrivateTaskDeliveryPumpPorts["send"] {
+  return async (delivery, intake) => {
+    if (delivery.targetKind === "robot") {
+      const chosen = intake.resultRobot;
+      if (robot === undefined || delivery.robotId === null || chosen === null || chosen === undefined || chosen.robotId !== delivery.robotId) {
+        throw new PrivateTaskSendRejected("robot binding inactive", "robot_binding_inactive");
+      }
+      return robot({ deliveryId: delivery.deliveryId, robotId: delivery.robotId, bindingId: chosen.bindingId, agentId: intake.agentId, agentRevision: intake.agentRevision, text: delivery.text });
+    }
+    await channels.send(privateTaskSendTarget(delivery, intake), { format: "text", text: delivery.text });
+  };
+}

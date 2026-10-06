@@ -38,8 +38,8 @@ import { registerVoxPersonalInspection, type PersonalReadinessView } from "../ac
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../config/provisions.ts";
 import { LinkError } from "./link-protocol.ts";
-import { RuntimeHost, type GenericRunInput, type RuntimeRunResult, type RuntimeSessionStore } from "../runtime/runtime-host.ts";
-import type { RuntimeSessionRecord } from "../storage/registry.ts";
+import { RuntimeHost, type GenericRunInput, type RuntimeRunResult } from "../runtime/runtime-host.ts";
+import { DURABLE_SESSION_PREFIX, ExecutorSessionStore } from "./session-store.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import type { z } from "zod";
 import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
@@ -159,31 +159,6 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
   return text;
 }
 
-// ------------------------------------------------------------------ in-memory session store
-
-/** Executor-local RuntimeSessionStore: no registry, no foreground epochs, no host capabilities. Lost on restart. */
-class MemorySessionStore implements RuntimeSessionStore {
-  readonly #sessions = new Map<string, RuntimeSessionRecord>();
-  getForegroundBindingEpoch(): number | null { return null; }
-  getRuntimeSession(scope: string): RuntimeSessionRecord | null { return this.#sessions.get(scope) ?? null; }
-  recordRuntimeSession(record: RuntimeSessionRecord): RuntimeSessionRecord {
-    const existing = this.#sessions.get(record.sessionScopeId);
-    if (existing) return existing;
-    this.#sessions.set(record.sessionScopeId, { ...record });
-    return record;
-  }
-  replaceRuntimeSession(record: RuntimeSessionRecord, expectedGeneration: number): RuntimeSessionRecord {
-    const existing = this.#sessions.get(record.sessionScopeId);
-    if (!existing || existing.generation !== expectedGeneration || record.generation !== expectedGeneration + 1) throw new Error("session_conflict");
-    this.#sessions.set(record.sessionScopeId, { ...record });
-    return record;
-  }
-  invalidateRuntimeSession(scope: string, now: number): void {
-    const existing = this.#sessions.get(scope);
-    if (existing && existing.invalidatedAt === null) existing.invalidatedAt = now;
-  }
-}
-
 // ------------------------------------------------------------------ runs
 
 type Settled = { ok: true; result: RuntimeRunResult } | { ok: false };
@@ -200,6 +175,10 @@ interface RunRecord {
   current: Promise<Settled> | null;
   policy: GeneralPersonalToolsRequest["policy"] | null;
   privateModel: PrivateModelWire | null;
+  /** Durable private session key (personal runs only); set by the dispatch, never by run input. */
+  sessionKey: string | null;
+  /** True once the current execution ended in a non-waiting state (or died): the session key is free again. */
+  final: boolean;
   /** Step trace pushed to the parent for the owner's debugging view; observation only. */
   tracer: RunTracer;
 }
@@ -289,12 +268,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       if (typeof input.correlationId !== "string" || input.correlationId === "" || typeof input.modelId !== "string" || typeof input.message !== "string") {
         throw new Error("run_failed");
       }
-      const dir = join(paths.workspacesDir, record.kind, record.runRef);
+      // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
+      const leaf = record.sessionKey === null ? record.runRef : `s-${record.sessionKey}`;
+      const dir = join(paths.workspacesDir, record.kind, leaf);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const st = lstatSync(dir);
       if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("run_failed");
       chmodSync(dir, 0o700);
-      const base: Record<string, unknown> = { ...input, workspaceId: `${record.kind}-${record.runRef}`, sessionScopeId: `executor:${record.runRef}` };
+      const base: Record<string, unknown> = { ...input, workspaceId: `${record.kind}-${leaf}`, sessionScopeId: record.sessionKey === null ? `executor:${record.runRef}` : `${DURABLE_SESSION_PREFIX}${record.sessionKey}` };
       if (record.privateModel !== null) {
         base.modelId = `private:${record.runRef}`;
       }
@@ -321,6 +302,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       record.clientRequestIds.add(`voxloom:${input.correlationId}`);
       byClient.set(`voxloom:${input.correlationId}`, record);
       record.hookSeen = Promise.withResolvers<void>();
+      record.final = false;
       const started = Promise.withResolvers<string>();
       const execution = runtime.run(input, {
         onStarted: async ({ runtimeRunId }) => {
@@ -330,6 +312,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         },
         onEvent: (event) => record.tracer.event(event),
       });
+      let rejected = false;
       // The trace reaches the parent before the result does: `run.await` answers only after this settles.
       const settled: Promise<Settled> = execution.then(async (result) => {
         const waiting = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null;
@@ -337,8 +320,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           { status: result.status, ...(waiting === null ? {} : { waiting_status: waiting }), ...(result.errorText ? { error: result.errorText } : {}) },
           waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
         await record.tracer.flush();
+        record.final = waiting === null && !result.status.startsWith("waiting_");
         return { ok: true as const, result };
       }, async (error) => {
+        rejected = true;
+        record.final = true;
         await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
         return { ok: false as const };
       });
@@ -347,7 +333,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       started.promise.catch(() => {});
       let runtimeRunId: string;
       try { runtimeRunId = await bounded(started.promise, RUNTIME_START_WAIT_MS); }
-      catch { await traceFailure(record, "executor.run.start_failed", `Runtime 未能在 ${RUNTIME_START_WAIT_MS / 1000} 秒内开始运行`); throw new Error("run_failed"); }
+      catch {
+        // A rejected run has already said why; only a run that is still pending here actually timed out.
+        if (!rejected) await traceFailure(record, "executor.run.start_failed", `Runtime 未能在 ${RUNTIME_START_WAIT_MS / 1000} 秒内开始运行`);
+        throw new Error("run_failed");
+      }
       await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
       return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
     };
@@ -392,13 +382,22 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.dispatchParams, result: linkSchemas.dispatched, codes,
         async handler(p) {
           if (runs.has(p.runRef)) throw new Error("run_failed");
+          const sessionKey = p.session?.key ?? null;
+          if (sessionKey !== null && p.personal === null) throw new Error("run_failed");
+          const tracer = tracerFor(p.runRef);
+          // One live run per session: a run that has not reached a final state (parked on a question included) holds it.
+          if (sessionKey !== null && [...runs.values()].some((r) => r.sessionKey === sessionKey && !r.final)) {
+            tracer.note("executor.session_busy", "同一私有会话已有运行未结束", undefined, "error");
+            await tracer.flush();
+            throw new Error("run_failed");
+          }
           const now = Date.now();
           const record: RunRecord = {
             runRef: p.runRef, kind: p.personal === null ? "general" : "personal",
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
-            privateModel: p.privateModel ?? null, tracer: tracerFor(p.runRef),
+            privateModel: p.privateModel ?? null, sessionKey, final: false, tracer,
           };
           runs.set(p.runRef, record);
           try {
@@ -481,7 +480,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     }
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
-        paths, sessionStore: new MemorySessionStore(), personalExecution: portProxy, generalPersonalTools: hook,
+        paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

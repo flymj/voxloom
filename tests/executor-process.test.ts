@@ -24,9 +24,11 @@ async function until(check: () => boolean, ms = 20_000): Promise<void> {
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanup.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
 // ---- fake LLM proxy: OpenAI-compatible chat completions, scripted by the number of tool results already in the conversation
-type Step = { tool: "personal" | "ask"; args: Record<string, unknown> };
-function fakeLlm(script: Step[], accept: () => string) {
-  const log = { auth: [] as string[], requests: 0, unauthorized: 0, seen: [] as string[][] };
+type Step = { tool: "personal" | "ask" | "named"; args: Record<string, unknown>; name?: string };
+/** `bySession`: scripts keyed by a marker in the latest user message; a step is chosen by the tool results after that message (a continued conversation carries older tool results). */
+type SessionScripts = Record<string, Step[]>;
+function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScripts, slow?: { hold: boolean }) {
+  const log = { auth: [] as string[], requests: 0, unauthorized: 0, seen: [] as string[][], bodies: [] as Array<Array<{ role: string; content?: unknown }>> };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -37,9 +39,18 @@ function fakeLlm(script: Step[], accept: () => string) {
       if (auth !== `Bearer ${accept()}`) { log.unauthorized += 1; return Response.json({ error: { message: "bad token" } }, { status: 401 }); }
       log.requests += 1;
       const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
-      const step = script[body.messages.filter((m) => m.role === "tool").length];
+      const messages = body.messages as Array<{ role: string; content?: unknown }>;
+      log.bodies.push(messages);
+      let step = script[body.messages.filter((m) => m.role === "tool").length];
+      if (bySession !== undefined) {
+        const lastUser = messages.map((m) => m.role).lastIndexOf("user");
+        const text = JSON.stringify(messages[lastUser]?.content ?? "");
+        const marker = Object.keys(bySession).find((k) => text.includes(k));
+        step = marker === undefined ? undefined : bySession[marker]![messages.slice(lastUser).filter((m) => m.role === "tool").length];
+      }
+      if (slow?.hold) await new Promise<void>((resolve) => { const t = setInterval(() => { if (!slow.hold) { clearInterval(t); resolve(); } }, 20); });
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
-      const name = step === undefined ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
+      const name = step === undefined ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "named" ? step.name : "ask_user_question";
       log.seen.push(body.messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m)));
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = step !== undefined && name !== undefined
@@ -78,13 +89,13 @@ function fakePort() {
   return { port, log, state };
 }
 
-async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean } = { script: [] }) {
+async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean } } = { script: [] }) {
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const root = tmp("exe-root-"); chmodSync(root, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, SECRET, { mode: 0o400 });
   const tokens = options.modelTokens ?? ["proxy-token-AbCdEf123456"];
   let tokenCalls = 0;
-  const llm = fakeLlm(options.script, options.accept ?? (() => tokens[tokens.length - 1]!));
+  const llm = fakeLlm(options.script, options.accept ?? (() => tokens[tokens.length - 1]!), options.bySession, options.slow);
   const fp = fakePort();
   const ended: string[] = [];
   const server = await startExecutorLinkServer({
@@ -108,12 +119,20 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
   const env = { PATH: process.env.PATH ?? "", HOME: root, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1", ...(options.env ?? {}) };
   let proc: ReturnType<typeof Bun.spawn> | null = null;
   const stderr = { text: "" };
-  if (!options.skipSpawn) {
-    proc = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
-    cleanup.push(() => { proc!.kill("SIGKILL"); });
-    void (async () => { for await (const c of proc!.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
+  const spawn = async () => {
+    const child = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
+    proc = child;
+    cleanup.push(() => { child.kill("SIGKILL"); });
+    void (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
     await until(() => server.isLive(), 60_000);
-  }
+  };
+  if (!options.skipSpawn) await spawn();
+  /** SIGKILL the executor (no clean shutdown) and start a new one on the same root. */
+  const restart = async () => {
+    proc!.kill("SIGKILL"); await proc!.exited;
+    await until(() => !server.isLive(), 20_000);
+    await spawn();
+  };
   const input = (extra: Record<string, unknown> = {}) => ({
     correlationId: "c" + Math.random().toString(16).slice(2, 14), sessionScopeId: "personal:req-1", workspaceId: "personal-req-1",
     workspaceRoot: "/nonexistent/admin/resource-workspaces/personal/req-1", instructionRevision: 1, telemetry: { source: "analysis" },
@@ -125,7 +144,7 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
     deadlineAt: Date.now() + 120_000,
     bind: async (ids: { runtimeRunId: string; executionRunId: string }) => { binds.push(ids); return ADMISSION; },
   });
-  return { server, root, linkDir, secretFile, llm, fp, ended, proc, stderr, input, personal, args, env, tokenCalls: () => tokenCalls };
+  return { server, root, linkDir, secretFile, llm, fp, ended, get proc() { return proc; }, restart, stderr, input, personal, args, env, tokenCalls: () => tokenCalls };
 }
 /** awaitRun with a diagnostic on timeout (never prints secrets: ops and counts only). */
 async function finalOf(f: Awaited<ReturnType<typeof fixture>>, runRef: string, ms = 60_000) {
@@ -293,6 +312,102 @@ describe("agent-executor process", () => {
     expect(Date.now() - stopped).toBeLessThan(15_000);
     expect(f.stderr.text).toContain("executor_link_lost");
   }, 120_000);
+});
+
+describe("agent-executor private sessions", () => {
+  const KEY_A = "a".repeat(32), KEY_B = "c".repeat(40);
+  const named = (name: string, args: Record<string, unknown>): Step => ({ tool: "named", name, args });
+  const WRITE = (path: string, content: string) => named("write_file", { path, content });
+  const READFILE = (path: string) => named("read_file", { path });
+  const writeCaps = { requestedCapabilities: ["read", "write"] };
+  const run = async (f: Awaited<ReturnType<typeof fixture>>, message: string, key: string | null, extra: Record<string, unknown> = {}) => {
+    const started = await f.server.dispatchRun({ input: f.input({ message, ...writeCaps, ...extra }), personal: f.personal(), ...(key === null ? {} : { session: { key } }) });
+    return { started, final: await finalOf(f, started.runRef) };
+  };
+  const lastRequestText = (f: Awaited<ReturnType<typeof fixture>>) => JSON.stringify(f.llm.log.bodies[f.llm.log.bodies.length - 1]);
+  const workspaces = (f: Awaited<ReturnType<typeof fixture>>) => readdirSync(join(f.root, "workspaces", "personal"));
+
+  test("the same key continues the conversation and the working directory; a different key and no key do not", async () => {
+    const f = await fixture({ script: [], bySession: { "MARK-ONE": [WRITE("note.txt", "from-run-one")], "MARK-TWO": [READFILE("note.txt")], "MARK-OTHER": [READFILE("note.txt")], "MARK-PLAIN": [READFILE("note.txt")] } });
+    expect((await run(f, "MARK-ONE", KEY_A)).final.status).toBe("completed");
+    expect(readFileSync(join(f.root, "workspaces", "personal", `s-${KEY_A}`, "note.txt"), "utf8")).toBe("from-run-one");
+    expect(lstatSync(join(f.root, "workspaces", "personal", `s-${KEY_A}`)).mode & 0o777).toBe(0o700);
+    expect((await run(f, "MARK-TWO", KEY_A)).final.status).toBe("completed");
+    const second = lastRequestText(f);
+    expect(second).toContain("MARK-ONE");
+    expect(second).toContain("Done.");
+    expect(second).toContain("from-run-one"); // read_file saw the earlier file
+    // another key: no history, no file
+    await run(f, "MARK-OTHER", KEY_B);
+    expect(lastRequestText(f)).not.toContain("MARK-ONE");
+    expect(lastRequestText(f)).not.toContain("from-run-one");
+    // no key: per-run directory, no history
+    const plain = await run(f, "MARK-PLAIN", null);
+    expect(lastRequestText(f)).not.toContain("MARK-ONE");
+    expect(lastRequestText(f)).not.toContain("from-run-one");
+    expect(workspaces(f).filter((n) => n.startsWith("s-")).sort()).toEqual([`s-${KEY_A}`, `s-${KEY_B}`]);
+    expect(workspaces(f).filter((n) => !n.startsWith("s-"))).toHaveLength(1);
+    expect(plain.final.status).toBe("completed");
+    expect(lstatSync(join(f.root, "runtime", "executor-sessions.json")).mode & 0o777).toBe(0o600);
+    expect(readFileSync(join(f.root, "runtime", "executor-sessions.json"), "utf8")).not.toContain("executor:" + plain.started.runRef);
+  }, 240_000);
+
+  test("the session survives an executor restart", async () => {
+    const f = await fixture({ script: [], bySession: { "MARK-ONE": [WRITE("note.txt", "persisted-text")], "MARK-TWO": [READFILE("note.txt")] } });
+    await run(f, "MARK-ONE", KEY_A);
+    await f.restart();
+    expect((await run(f, "MARK-TWO", KEY_A)).final.status).toBe("completed");
+    const second = lastRequestText(f);
+    expect(second).toContain("MARK-ONE");
+    expect(second).toContain("persisted-text");
+  }, 240_000);
+
+  test("a second dispatch on a key whose run is parked on a question is refused and the first run is unaffected", async () => {
+    const f = await fixture({ script: [], bySession: { "MARK-ASK": [{ tool: "ask", args: { prompt: "Which project?" } }], "MARK-BUSY": [] } });
+    const input = f.input({ message: "MARK-ASK", ...writeCaps });
+    const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY_A } });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    const steps: TraceWireStep[] = [];
+    await expect(f.server.dispatchRun({ input: f.input({ message: "MARK-BUSY", ...writeCaps }), personal: f.personal(), session: { key: KEY_A }, trace: (s) => steps.push(...s) })).rejects.toThrow("executor_run_failed");
+    await until(() => steps.some((s) => s.kind === "executor.session_busy"));
+    expect(steps.find((s) => s.kind === "executor.session_busy")).toMatchObject({ level: "error" });
+    expect(await f.server.runStatus(first.runRef)).toEqual({ status: "waiting_user" });
+    // another key is not blocked; the parked run can still be answered
+    expect((await run(f, "MARK-BUSY", KEY_B)).final.status).toBe("completed");
+    await f.server.resumeRun(first.runRef, { ...input, correlationId: `${String(input.correlationId)}:reply:1`, message: "Project X", allowQuestionReply: true });
+    expect((await finalOf(f, first.runRef)).status).toBe("completed");
+    // once the run is final the key is free again
+    expect((await run(f, "MARK-BUSY", KEY_A)).final.status).toBe("completed");
+  }, 240_000);
+
+  test("a run still executing holds its key", async () => {
+    const slow = { hold: true };
+    const f = await fixture({ script: [], slow, bySession: { "MARK-SLOW": [] } });
+    const first = await f.server.dispatchRun({ input: f.input({ message: "MARK-SLOW", ...writeCaps }), personal: f.personal(), session: { key: KEY_A } }).catch(() => null);
+    // dispatch itself may wait for the Runtime start; the run is held inside the LLM call either way
+    const second = f.server.dispatchRun({ input: f.input({ message: "MARK-SLOW", ...writeCaps }), personal: f.personal(), session: { key: KEY_A } });
+    await expect(second).rejects.toThrow("executor_run_failed");
+    slow.hold = false;
+    expect(first).not.toBeNull();
+    expect((await finalOf(f, first!.runRef)).status).toBe("completed");
+  }, 240_000);
+
+  test("run input cannot choose a session or a workspace", async () => {
+    const f = await fixture({ script: [], bySession: { "MARK-ONE": [WRITE("note.txt", "victim-data")], "MARK-TWO": [READFILE("note.txt")] } });
+    await run(f, "MARK-ONE", KEY_A);
+    const forged = await run(f, "MARK-TWO", null, { sessionScopeId: `executor:s:${KEY_A}`, workspaceId: `personal-s-${KEY_A}` });
+    expect(forged.final.status).toBe("completed");
+    expect(lastRequestText(f)).not.toContain("MARK-ONE");
+    expect(lastRequestText(f)).not.toContain("victim-data");
+    expect(workspaces(f).filter((n) => !n.startsWith("s-"))).toContain(forged.started.runRef);
+  }, 240_000);
+
+  test("the link server rejects a session on a general dispatch and a malformed key, before sending", async () => {
+    const f = await fixture({ script: [], skipSpawn: true });
+    await expect(f.server.dispatchRun({ input: f.input(), personal: null, session: { key: KEY_A } })).rejects.toThrow("executor_call_failed");
+    await expect(f.server.dispatchRun({ input: f.input(), personal: f.personal(), session: { key: "../x" } })).rejects.toThrow("executor_call_failed");
+    await expect(f.server.dispatchRun({ input: f.input(), personal: f.personal(), session: { key: "A".repeat(32) } })).rejects.toThrow("executor_call_failed");
+  }, 60_000);
 });
 
 describe("agent-executor startup refusals", () => {

@@ -69,7 +69,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 56;
+export const REGISTRY_SCHEMA_VERSION = 57;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -431,6 +431,7 @@ CREATE TABLE IF NOT EXISTS installations(
   coding_workspace_id TEXT,
   knowloom_kb TEXT,
   reply_mode TEXT NOT NULL DEFAULT 'mention_only',
+  task_mode TEXT NOT NULL DEFAULT 'conversation',
   web_access_enabled INTEGER NOT NULL DEFAULT 0,
   dream_time_override TEXT,
   enabled INTEGER NOT NULL,
@@ -1134,6 +1135,7 @@ interface InstallationRow {
   coding_workspace_id: string | null;
   knowloom_kb: string | null;
   reply_mode: string;
+  task_mode: string;
   web_access_enabled: number;
   dream_time_override: string | null;
   enabled: number;
@@ -1540,6 +1542,7 @@ function installationFromRow(
     repositoryBindings,
     knowloomKb: row.knowloom_kb,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
+    taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccessEnabled: row.web_access_enabled === 1,
     dreamTimeOverride: row.dream_time_override,
     enabled: row.state === "active" && row.enabled === 1,
@@ -2935,6 +2938,12 @@ export class Registry {
               `TEXT NOT NULL DEFAULT '{"portrait":"engineering","specialty":"","tagline":"","intro":"","example":""}'`);
           }
           current = 56;
+        }
+        if (current === 56) {
+          // Administrator-only installation task mode; existing rows keep today's
+          // conversation behaviour through the column default.
+          addColumnIfMissing(db, "installations", "task_mode", "TEXT NOT NULL DEFAULT 'conversation'");
+          current = 57;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -4881,6 +4890,38 @@ export class Registry {
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.reply_mode", "installation", installationId, {
         replyMode,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
+  setInstallationTaskMode(
+    installationId: string,
+    taskMode: "conversation" | "private_task",
+    expectedRevision: number,
+  ): ConversationInstallation {
+    if (taskMode !== "conversation" && taskMode !== "private_task") {
+      throw new Error("installation task mode is invalid");
+    }
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET task_mode=?,revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(taskMode, Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("installation.task_mode", "installation", installationId, {
+        taskMode,
         revision: installation.revision,
       });
       return installation;

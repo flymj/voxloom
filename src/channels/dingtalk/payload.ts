@@ -63,6 +63,23 @@ function optionalString(value: unknown, maximum = 500): string {
   return [...value.trim()].slice(0, maximum).join("");
 }
 
+// Same rule as the adapter's binding observation: a present-but-invalid corp
+// makes the identity unusable (undefined), it is never coerced to "". The kind
+// describes the id that became `senderId`, and that id must itself be a valid
+// binding subject; otherwise the identity is unusable too.
+function senderIdentity(payload: Record<string, unknown>):
+  { senderCorpId: string; senderSubjectKind: "staff" | "open" } | undefined {
+  const field = (value: unknown): string => typeof value === "string"
+    && value.trim().length > 0 && value.trim().length <= 256
+    && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value.trim()) ? value.trim() : "";
+  const corp = field(payload.senderCorpId);
+  const absent = payload.senderCorpId === undefined || payload.senderCorpId === null || payload.senderCorpId === "";
+  if (!absent && corp === "") return undefined;
+  const staff = payload.senderStaffId !== undefined && payload.senderStaffId !== null;
+  if (field(staff ? payload.senderStaffId : payload.senderId) === "") return undefined;
+  return { senderCorpId: corp, senderSubjectKind: staff ? "staff" : "open" };
+}
+
 function nonnegativeTimestamp(value: unknown, fallback: number): number {
   const numeric = Number(value);
   return Number.isSafeInteger(numeric) && numeric >= 0 ? numeric : fallback;
@@ -225,6 +242,7 @@ export function normalizeDingTalkCallback(
     // that those APIs reject, so it is only the fallback.
     senderId: requiredString(payload.senderStaffId ?? payload.senderId, "senderId"),
     senderDisplayName: optionalString(payload.senderNick),
+    ...senderIdentity(payload),
     mentioned: payload.isInAtList === true,
     messageType: message.messageType,
     text,

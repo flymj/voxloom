@@ -1,0 +1,398 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ChannelLedgerError, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID,
+  type ChannelLedgerErrorCode, type SubmitIntakeInput,
+} from "../src/accounts/personal-tools/channel-ledger.ts";
+
+const roots: string[] = [];
+const open: ChannelTaskLedger[] = [];
+afterEach(() => {
+  for (const l of open.splice(0)) { try { l.close(); } catch { /* already closed */ } }
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+function tmp(): string { const r = mkdtempSync(join(tmpdir(), "channel-ledger-")); roots.push(r); return r; }
+let clock = 1_000_000;
+function ledger(root: string): ChannelTaskLedger {
+  const l = ChannelTaskLedger.open(root, { now: () => clock });
+  open.push(l);
+  return l;
+}
+const dbPath = (root: string): string => join(root, "control", "channel-tasks.sqlite");
+const OWNER = randomUUID();
+const { displayName: _name, ...SENDER_KEY } = { clientId: "ding-app", corpId: "corp-1", subjectKind: "staff" as const, subjectId: "staff-1", displayName: "Ada" };
+function intake(over: Partial<SubmitIntakeInput> = {}): SubmitIntakeInput {
+  return {
+    provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn-1", installationId: "inst-1",
+    conversationId: "cid-1", conversationKind: "direct", messageId: "m-1",
+    sender: { clientId: "ding-app", corpId: "corp-1", subjectKind: "staff", subjectId: "staff-1", displayName: "Ada" },
+    agentOwnerId: OWNER, agentId: "assistant", agentRevision: 3, text: "hello secret body", ...over,
+  };
+}
+function code(fn: () => unknown): ChannelLedgerErrorCode | undefined {
+  try { fn(); } catch (e) { if (e instanceof ChannelLedgerError) return e.code; throw e; }
+  return undefined;
+}
+function raw(root: string): Database { return new Database(dbPath(root), { readonly: true }); }
+const mode = (p: string): number => statSync(p).mode & 0o777;
+
+describe("storage", () => {
+  test("directory 0700, files 0600, pragmas", () => {
+    const root = tmp();
+    const l = ledger(root);
+    l.submitIntake(intake());
+    expect(mode(join(root, "control"))).toBe(0o700);
+    expect(mode(dbPath(root))).toBe(0o600);
+    for (const s of ["-wal", "-shm"]) if (existsSync(dbPath(root) + s)) expect(mode(dbPath(root) + s)).toBe(0o600);
+    const db = raw(root);
+    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(3);
+    expect(db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
+    db.close();
+  });
+  test("symlinked control/ and symlinked database are refused", () => {
+    const root = tmp(); const other = tmp();
+    symlinkSync(other, join(root, "control"));
+    expect(code(() => ChannelTaskLedger.open(root))).toBe("UNSAFE_STORAGE");
+    const root2 = tmp(); mkdirSync(join(root2, "control"), { mode: 0o700 });
+    symlinkSync(join(other, "x.sqlite"), dbPath(root2));
+    expect(code(() => ChannelTaskLedger.open(root2))).toBe("UNSAFE_STORAGE");
+  });
+  test("unknown higher user_version is refused", () => {
+    const root = tmp();
+    ledger(root).close();
+    const db = new Database(dbPath(root)); db.exec("PRAGMA user_version=4"); db.close();
+    expect(code(() => ChannelTaskLedger.open(root))).toBe("UNAVAILABLE");
+  });
+  test("reopening keeps data", () => {
+    const root = tmp();
+    const a = ledger(root); const { intakeId } = a.submitIntake(intake()); a.close();
+    expect(ledger(root).getIntake(intakeId)?.state).toBe("queued");
+  });
+});
+
+describe("submitIntake", () => {
+  test("idempotent, digest and identity conflicts, separate Agents", () => {
+    const l = ledger(tmp());
+    const first = l.submitIntake(intake());
+    expect(first.created).toBe(true);
+    const again = l.submitIntake(intake());
+    expect(again).toEqual({ intakeId: first.intakeId, created: false });
+    expect(code(() => l.submitIntake(intake({ text: "different" })))).toBe("CONFLICT");
+    expect(code(() => l.submitIntake(intake({ sender: { ...intake().sender, subjectId: "staff-2" } })))).toBe("CONFLICT");
+    expect(code(() => l.submitIntake(intake({ agentRevision: 4 })))).toBe("CONFLICT");
+    const other = l.submitIntake(intake({ agentId: "other-agent" }));
+    expect(other.created).toBe(true);
+    expect(other.intakeId).not.toBe(first.intakeId);
+    const view = l.getIntake(first.intakeId)!;
+    expect(view.connectionScope).toBe("dingtalk:ding-app:corp-1");
+    expect(JSON.parse(view.sourceKey)).toEqual(["dingtalk", "dingtalk:ding-app:corp-1", "cid-1", "m-1", OWNER, "assistant"]);
+    expect(view.state).toBe("queued");
+  });
+  test("empty corp id is accepted", () => {
+    const l = ledger(tmp());
+    const r = l.submitIntake(intake({ sender: { ...intake().sender, corpId: "" } }));
+    expect(l.getIntake(r.intakeId)?.connectionScope).toBe("dingtalk:ding-app:");
+  });
+  test("strict validation without echoing input", () => {
+    const l = ledger(tmp());
+    const secret = "SECRET-VALUE-XYZ";
+    const bad: Array<Partial<SubmitIntakeInput>> = [
+      { agentOwnerId: `${secret}-not-a-uuid` }, { hostAccountId: "ABCDEF00-0000-4000-8000-000000000000" },
+      { conversationId: `${secret}\u0007` }, { messageId: "" }, { messageId: "x".repeat(513) },
+      { text: "   " }, { text: "" }, { text: "a".repeat(64 * 1024 + 1) }, { text: `${secret}\ud800` },
+      { conversationKind: `${secret}` as never }, { provider: "slack" as never }, { agentRevision: -1 }, { agentRevision: 1.5 },
+      { sender: { ...intake().sender, subjectKind: "x" as never } }, { sender: { ...intake().sender, clientId: `a\nb${secret}` } },
+      { ...({ extra: secret } as object) },
+    ];
+    for (const b of bad) {
+      try { l.submitIntake(intake(b)); throw new Error("accepted"); } catch (e) {
+        expect(e).toBeInstanceOf(ChannelLedgerError);
+        expect((e as ChannelLedgerError).code).toBe("INVALID_INPUT");
+        expect((e as Error).message).not.toContain("SECRET");
+        expect((e as Error).message).not.toContain("hello");
+      }
+    }
+    expect(l.listIntake({ limit: 10 })).toHaveLength(0);
+    expect(code(() => l.submitIntake(intake({ text: "a".repeat(64 * 1024) })))).toBeUndefined();
+  });
+});
+
+describe("claim and settle", () => {
+  test("body on claim, NULL after settle, owner checks, no reclaim of settled", () => {
+    const root = tmp();
+    const l = ledger(root);
+    const { intakeId } = l.submitIntake(intake());
+    const [claimed] = l.claimIntake("serve-a", { limit: 5, staleAfterMs: 60_000 });
+    expect(claimed!.text).toBe("hello secret body");
+    expect(claimed!.state).toBe("claimed");
+    const db = raw(root);
+    const body = (): string | null => db.query<{ body: string | null }, [string]>("SELECT body FROM intake WHERE intake_id=?").get(intakeId)!.body;
+    expect(body()).toBe("hello secret body");
+    expect(code(() => l.settleIntake("someone-else", intakeId, { outcome: "reply" }))).toBe("CONFLICT");
+    const userId = randomUUID(); const requestId = randomUUID();
+    l.settleIntake("serve-a", intakeId, { outcome: "task", userId, requestId, reason: "ok_started", expiresAt: clock + 10 });
+    expect(body()).toBeNull();
+    const view = l.getIntake(intakeId)!;
+    expect(view).toMatchObject({ state: "settled", outcome: "task", userId, requestId, reason: "ok_started" });
+    expect(view.bodyDigest).toHaveLength(64);
+    // identical settle is a no-op; different is CONFLICT
+    l.settleIntake("serve-a", intakeId, { outcome: "task", userId, requestId, reason: "ok_started", expiresAt: clock + 10 });
+    expect(code(() => l.settleIntake("serve-a", intakeId, { outcome: "rejected" }))).toBe("CONFLICT");
+    expect(l.claimIntake("serve-b", { limit: 5, staleAfterMs: 0 })).toHaveLength(0);
+    expect(code(() => l.settleIntake("serve-a", randomUUID(), { outcome: "reply" }))).toBe("NOT_FOUND");
+    expect(code(() => l.settleIntake("serve-a", intakeId, { outcome: "bogus" as never }))).toBe("INVALID_INPUT");
+    expect(code(() => l.settleIntake("serve-a", intakeId, { outcome: "task", userId: "nope" }))).toBe("INVALID_INPUT");
+    db.close();
+  });
+  test("user id is not accepted at submit", () => {
+    const l = ledger(tmp());
+    expect(code(() => l.submitIntake({ ...intake(), userId: randomUUID() } as never))).toBe("INVALID_INPUT");
+  });
+  test("claim order, limit and stale re-claim", () => {
+    const l = ledger(tmp());
+    clock += 1; l.submitIntake(intake({ messageId: "a" }));
+    clock += 1; l.submitIntake(intake({ messageId: "b" }));
+    clock += 1; l.submitIntake(intake({ messageId: "c" }));
+    const first = l.claimIntake("w1", { limit: 2, staleAfterMs: 1000 });
+    expect(first.map((r) => r.messageId)).toEqual(["a", "b"]);
+    expect(l.claimIntake("w2", { limit: 5, staleAfterMs: 1000 }).map((r) => r.messageId)).toEqual(["c"]);
+    expect(l.claimIntake("w2", { limit: 5, staleAfterMs: 1000 })).toHaveLength(0);
+    clock += 1001;
+    const re = l.claimIntake("w3", { limit: 5, staleAfterMs: 1000 });
+    expect(re.map((r) => r.messageId).sort()).toEqual(["a", "b", "c"]);
+    expect(re.every((r) => r.claimOwner === "w3" && r.text === "hello secret body")).toBe(true);
+    // the crashed owner can no longer settle
+    expect(code(() => l.settleIntake("w1", re[0]!.intakeId, { outcome: "reply" }))).toBe("CONFLICT");
+  });
+  test("two instances on one file (as two processes)", () => {
+    const root = tmp();
+    const a = ledger(root); const b = ledger(root);
+    for (let n = 0; n < 6; n++) a.submitIntake(intake({ messageId: `m${n}` }));
+    const dup = b.submitIntake(intake({ messageId: "m0" }));
+    expect(dup.created).toBe(false);
+    const seen: string[] = [];
+    for (let n = 0; n < 4; n++) {
+      for (const [name, inst] of [["a", a], ["b", b]] as const) seen.push(...inst.claimIntake(name, { limit: 1, staleAfterMs: 60_000 }).map((r) => r.messageId));
+    }
+    expect(seen).toHaveLength(6);
+    expect(new Set(seen).size).toBe(6);
+    expect(b.listIntake({ limit: 10, state: "claimed" })).toHaveLength(6);
+  });
+});
+
+describe("outbox", () => {
+  const settled = (l: ChannelTaskLedger, over: Partial<SubmitIntakeInput> = {}): string => {
+    const { intakeId } = l.submitIntake(intake(over));
+    return intakeId;
+  };
+  test("idempotent enqueue, seq, defaults from the intake", () => {
+    const l = ledger(tmp());
+    const id = settled(l);
+    const a = l.enqueueDelivery({ intakeId: id, dedupeKey: "ack", kind: "ack", audience: "initiator", text: "got it" });
+    expect(a.created).toBe(true);
+    expect(l.enqueueDelivery({ intakeId: id, dedupeKey: "ack", kind: "ack", audience: "initiator", text: "got it" })).toEqual({ deliveryId: a.deliveryId, created: false });
+    expect(code(() => l.enqueueDelivery({ intakeId: id, dedupeKey: "ack", kind: "ack", audience: "initiator", text: "other" }))).toBe("CONFLICT");
+    l.enqueueDelivery({ intakeId: id, dedupeKey: "result", kind: "result", audience: "initiator", text: "done", targetKind: "direct" });
+    const [d1, d2] = l.listDeliveries({ intakeId: id });
+    expect([d1!.seq, d2!.seq]).toEqual([1, 2]);
+    expect(d1).toMatchObject({ targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn-1", conversationId: "cid-1", conversationKind: "direct", recipient: null, state: "queued", attempts: 0 });
+    expect(d2!.recipient).toEqual({ subjectKind: "staff", subjectId: "staff-1" });
+    expect(code(() => l.enqueueDelivery({ intakeId: randomUUID(), dedupeKey: "x", kind: "ack", audience: "public", text: "t" }))).toBe("NOT_FOUND");
+  });
+  test("target requirements", () => {
+    const l = ledger(tmp());
+    const id = settled(l);
+    const base = { intakeId: id, kind: "notice" as const, audience: "public" as const, text: "t" };
+    expect(code(() => l.enqueueDelivery({ ...base, dedupeKey: "r1", targetKind: "robot" }))).toBe("INVALID_INPUT");
+    expect(code(() => l.enqueueDelivery({ ...base, dedupeKey: "r2", targetKind: "conversation", robotId: "bot" }))).toBe("INVALID_INPUT");
+    expect(code(() => l.enqueueDelivery({ ...base, dedupeKey: "r3", targetKind: "conversation", recipient: { subjectKind: "staff", subjectId: "s" } }))).toBe("INVALID_INPUT");
+    expect(code(() => l.enqueueDelivery({ ...base, dedupeKey: "r4", targetKind: "direct", recipient: { subjectKind: "bad" as never, subjectId: "s" } }))).toBe("INVALID_INPUT");
+    l.enqueueDelivery({ ...base, dedupeKey: "ok1", targetKind: "robot", robotId: "bot-1" });
+    l.enqueueDelivery({ ...base, dedupeKey: "ok2", targetKind: "direct", recipient: { subjectKind: "open", subjectId: "o-9" } });
+    const rows = l.listDeliveries({ intakeId: id });
+    expect(rows[0]).toMatchObject({ targetKind: "robot", robotId: "bot-1", recipient: null });
+    expect(rows[1]!.recipient).toEqual({ subjectKind: "open", subjectId: "o-9" });
+    expect(code(() => l.enqueueDelivery({ ...base, text: "x".repeat(400_001), dedupeKey: "big" }))).toBe("INVALID_INPUT");
+    expect(code(() => l.enqueueDelivery({ ...base, text: " ", dedupeKey: "blank" }))).toBe("INVALID_INPUT");
+  });
+  test("ordering, retry scheduling, body clearing, owner checks", () => {
+    const root = tmp();
+    const l = ledger(root);
+    const id = settled(l);
+    const mk = (key: string, text: string): string => l.enqueueDelivery({ intakeId: id, dedupeKey: key, kind: "status", audience: "initiator", text }).deliveryId;
+    const d1 = mk("a", "one"); const d2 = mk("b", "two"); const d3 = mk("c", "three");
+    const db = raw(root);
+    const body = (d: string): string | null => db.query<{ body: string | null }, [string]>("SELECT body FROM outbox WHERE delivery_id=?").get(d)!.body;
+    const claim = (now?: number) => l.claimDeliveries("pump", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 10, ...(now === undefined ? {} : { now }) });
+    const first = claim();
+    expect(first.map((r) => r.deliveryId)).toEqual([d1]);
+    expect(first[0]).toMatchObject({ text: "one", attempts: 1, state: "sending" });
+    expect(claim()).toHaveLength(0);
+    expect(code(() => l.settleDelivery("intruder", d1, { status: "sent" }))).toBe("CONFLICT");
+    // retry keeps the body and blocks later seqs until due
+    l.settleDelivery("pump", d1, { status: "retry", errorCode: "send_timeout", nextAttemptAt: clock + 5000 });
+    expect(body(d1)).toBe("one");
+    expect(l.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "queued", errorCode: "send_timeout", nextAttemptAt: clock + 5000 });
+    expect(claim()).toHaveLength(0);
+    expect(claim(clock + 4999)).toHaveLength(0);
+    const again = claim(clock + 5000);
+    expect(again.map((r) => [r.deliveryId, r.attempts])).toEqual([[d1, 2]]);
+    l.settleDelivery("pump", d1, { status: "sent" });
+    expect(body(d1)).toBeNull();
+    expect(l.listDeliveries({ intakeId: id })[0]!.sentAt).toBe(clock);
+    l.settleDelivery("pump", d1, { status: "sent" }); // no-op
+    expect(code(() => l.settleDelivery("pump", d1, { status: "failed", errorCode: "x" }))).toBe("CONFLICT");
+    // seq 2 failing terminally also releases seq 3 and clears its body
+    expect(claim().map((r) => r.deliveryId)).toEqual([d2]);
+    l.settleDelivery("pump", d2, { status: "failed", errorCode: "recipient_gone" });
+    expect(body(d2)).toBeNull();
+    expect(claim().map((r) => r.deliveryId)).toEqual([d3]);
+    expect(code(() => l.settleDelivery("pump", d3, { status: "retry", errorCode: "x" } as never))).toBe("INVALID_INPUT");
+    expect(code(() => l.settleDelivery("pump", d3, { status: "failed", errorCode: "Bad Code" }))).toBe("INVALID_INPUT");
+    db.close();
+  });
+  test("host account filter and limit", () => {
+    const l = ledger(tmp());
+    const other = randomUUID();
+    const a = settled(l, { messageId: "a" });
+    const b = settled(l, { messageId: "b", hostAccountId: other });
+    l.enqueueDelivery({ intakeId: a, dedupeKey: "k", kind: "ack", audience: "initiator", text: "for owner" });
+    l.enqueueDelivery({ intakeId: b, dedupeKey: "k", kind: "ack", audience: "initiator", text: "for other" });
+    expect(l.claimDeliveries("p", { hostAccountId: other, limit: 5 }).map((r) => r.text)).toEqual(["for other"]);
+    expect(l.claimDeliveries("p", { hostAccountId: other, limit: 5 })).toHaveLength(0);
+    expect(l.claimDeliveries("p", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 5 }).map((r) => r.text)).toEqual(["for owner"]);
+  });
+  test("two intakes proceed independently; limit applies", () => {
+    const l = ledger(tmp());
+    const ids = ["a", "b", "c"].map((m) => settled(l, { messageId: m }));
+    for (const id of ids) for (const k of ["x", "y"]) l.enqueueDelivery({ intakeId: id, dedupeKey: k, kind: "ack", audience: "initiator", text: k });
+    const got = l.claimDeliveries("p", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 2 });
+    expect(got).toHaveLength(2);
+    expect(got.every((r) => r.seq === 1)).toBe(true);
+  });
+  test("releaseStale returns crashed sends to the queue", () => {
+    const l = ledger(tmp());
+    const id = settled(l);
+    l.enqueueDelivery({ intakeId: id, dedupeKey: "k", kind: "ack", audience: "initiator", text: "t" });
+    l.claimDeliveries("p1", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 });
+    expect(l.releaseStale(undefined, { staleAfterMs: 1000 })).toBe(0);
+    clock += 1000;
+    expect(l.releaseStale("p2", { staleAfterMs: 1000 })).toBe(0);
+    expect(l.releaseStale("p1", { staleAfterMs: 1000 })).toBe(1);
+    expect(l.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "queued", claimOwner: null, attempts: 1 });
+    const again = l.claimDeliveries("p3", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 });
+    expect(again[0]).toMatchObject({ attempts: 2, text: "t" });
+    expect(code(() => l.settleDelivery("p1", again[0]!.deliveryId, { status: "sent" }))).toBe("CONFLICT");
+  });
+});
+
+describe("views and prune", () => {
+  test("views never expose a body", () => {
+    const l = ledger(tmp());
+    const { intakeId } = l.submitIntake(intake());
+    l.enqueueDelivery({ intakeId, dedupeKey: "k", kind: "ack", audience: "initiator", text: "private outbound" });
+    const dump = JSON.stringify([l.getIntake(intakeId), l.listIntake({ limit: 5 }), l.listDeliveries({ intakeId })]);
+    expect(dump).not.toContain("hello secret body");
+    expect(dump).not.toContain("private outbound");
+    expect(JSON.stringify(l.findOpenIntakeBySender({ ...SENDER_KEY, conversationId: "cid-1", agentOwnerId: OWNER, agentId: "assistant" }))).not.toContain("secret");
+    expect(l.getIntake(randomUUID())).toBeNull();
+  });
+  test("findOpenIntakeBySender matches only the exact identity, newest first, max 20", () => {
+    const l = ledger(tmp());
+    const settle = (over: Partial<SubmitIntakeInput>): string => {
+      clock += 1;
+      const { intakeId } = l.submitIntake(intake(over));
+      l.claimIntake("w", { limit: 100, staleAfterMs: 1e9 });
+      l.settleIntake("w", intakeId, { outcome: "task" });
+      return intakeId;
+    };
+    const key = { ...SENDER_KEY, conversationId: "cid-1", agentOwnerId: OWNER, agentId: "assistant" };
+    const mine1 = settle({ messageId: "1" });
+    const mine2 = settle({ messageId: "2" });
+    settle({ messageId: "3", sender: { ...intake().sender, corpId: "corp-2" } });
+    settle({ messageId: "4", sender: { ...intake().sender, subjectKind: "open" } });
+    settle({ messageId: "5", conversationId: "cid-2" });
+    settle({ messageId: "6", agentId: "other" });
+    settle({ messageId: "7", agentOwnerId: randomUUID() });
+    l.submitIntake(intake({ messageId: "8" })); // unsettled
+    expect(l.findOpenIntakeBySender(key).map((r) => r.intakeId)).toEqual([mine2, mine1]);
+    expect(l.findOpenIntakeBySender({ ...key, corpId: "" })).toHaveLength(0);
+    for (let n = 10; n < 40; n++) settle({ messageId: `m${n}` });
+    expect(l.findOpenIntakeBySender(key)).toHaveLength(20);
+  });
+  test("prune removes old settled rows and keeps rows with non-terminal deliveries", () => {
+    const root = tmp();
+    const l = ledger(root);
+    const mk = (m: string): string => {
+      const { intakeId } = l.submitIntake(intake({ messageId: m }));
+      return intakeId;
+    };
+    const done = mk("done"); const pending = mk("pending"); const live = mk("live");
+    l.claimIntake("w", { limit: 2, staleAfterMs: 1e9 }); // done, pending
+    l.settleIntake("w", done, { outcome: "reply" });
+    l.settleIntake("w", pending, { outcome: "reply" });
+    l.enqueueDelivery({ intakeId: done, dedupeKey: "k", kind: "ack", audience: "initiator", text: "t" });
+    l.enqueueDelivery({ intakeId: pending, dedupeKey: "k", kind: "ack", audience: "initiator", text: "t" });
+    const [d] = l.claimDeliveries("p", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 }); // whichever sorts first
+    l.settleDelivery("p", d!.deliveryId, { status: "sent" });
+    clock += 10_000;
+    expect(l.prune({ olderThanMs: 20_000 })).toEqual({ intake: 0, deliveries: 0 });
+    const result = l.prune({ olderThanMs: 5_000 });
+    expect(result).toEqual({ intake: 1, deliveries: 1 }); // the one whose delivery is terminal; the other still queued
+    expect(l.getIntake(live)?.state).toBe("queued");
+    const remaining = l.listIntake({ limit: 10 }).map((r) => r.intakeId).sort();
+    expect(remaining).toHaveLength(2);
+    expect(remaining).toContain(live);
+    // once its delivery is terminal the other can go too
+    const left = remaining.find((x) => x !== live)!;
+    const [d2] = l.claimDeliveries("p", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 });
+    expect(d2!.intakeId).toBe(left);
+    l.settleDelivery("p", d2!.deliveryId, { status: "failed", errorCode: "gone" });
+    expect(l.prune({ olderThanMs: 5_000 })).toEqual({ intake: 1, deliveries: 1 });
+  });
+});
+
+test("openReadOnly creates nothing, exposes the views without bodies, and cannot write", () => {
+  const root = mkdtempSync(join(tmpdir(), "channel-ledger-ro-"));
+  try {
+    expect(ChannelTaskLedger.openReadOnly(root)).toBeNull();
+    expect(existsSync(join(root, "control"))).toBe(false);
+    const ledger = ChannelTaskLedger.open(root);
+    const { intakeId } = ledger.submitIntake({
+      provider: "dingtalk", hostAccountId: "00000000-0000-4000-8000-000000000000", connectionId: "conn-1", installationId: "inst-1",
+      conversationId: "conv-1", conversationKind: "direct", messageId: "msg-ro", agentOwnerId: "00000000-0000-4000-8000-000000000000",
+      agentId: "agent-1", agentRevision: 1, text: "private words",
+      sender: { clientId: "client-1", corpId: "corp-1", subjectKind: "staff", subjectId: "staff-1", displayName: "Alice" },
+    });
+    const reader = ChannelTaskLedger.openReadOnly(root)!;
+    try {
+      const rows = reader.listIntake({ limit: 10 });
+      expect(rows.map((row) => row.intakeId)).toEqual([intakeId]);
+      expect(JSON.stringify(rows)).not.toContain("private words");
+      expect(() => reader.claimIntake("reader", { limit: 1, staleAfterMs: 1000 })).toThrow();
+      expect(ledger.getIntake(intakeId)?.state).toBe("queued");
+    } finally { reader.close(); ledger.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("ordering is per destination stream: a retrying robot push does not hold back the conversation message queued after it", () => {
+  const root = mkdtempSync(join(tmpdir(), "channel-ledger-stream-"));
+  const ledger = ChannelTaskLedger.open(root);
+  try {
+    const { intakeId } = ledger.submitIntake(intake({ messageId: "msg-stream" }));
+    const host = intake().hostAccountId;
+    const robot = ledger.enqueueDelivery({ intakeId, dedupeKey: "result:robot", kind: "result", audience: "public", targetKind: "robot", robotId: "bot-1", text: "R" });
+    ledger.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "conversation", text: "A" });
+    ledger.enqueueDelivery({ intakeId, dedupeKey: "result", kind: "result", audience: "conversation", text: "B" });
+    const first = ledger.claimDeliveries("pump", { hostAccountId: host, limit: 10 });
+    // The robot push and the first conversation message go out together; the second conversation message waits for the first only.
+    expect(first.map((d) => d.dedupeKey).sort()).toEqual(["ack", "result:robot"]);
+    ledger.settleDelivery("pump", robot.deliveryId, { status: "retry", errorCode: "send_failed", nextAttemptAt: Date.now() + 60_000 });
+    ledger.settleDelivery("pump", first.find((d) => d.dedupeKey === "ack")!.deliveryId, { status: "sent" });
+    expect(ledger.claimDeliveries("pump", { hostAccountId: host, limit: 10 }).map((d) => d.dedupeKey)).toEqual(["result"]);
+  } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
+});

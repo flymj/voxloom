@@ -28,6 +28,7 @@ import {
   DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
   type ChannelConnection,
 } from "../src/domain.ts";
+import { channelEventSchema } from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
 import rich from "./fixtures/dingtalk/rich-text.json";
 import mentioned from "./fixtures/dingtalk/text-mentioned.json";
@@ -2353,4 +2354,62 @@ test("keeps local images inline when no media roots are configured", async () =>
     else process.env.VOXLOOM_DINGTALK_MEDIA_ROOTS = previous;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const senderIdentity = (patch: Record<string, unknown>) =>
+  normalizeDingTalkCallback("c1", JSON.stringify({ ...mentioned, ...patch }), 1_787_155_201_000).event;
+
+test("carries the sender corp and staff kind on a group event", () => {
+  const event = senderIdentity({ senderCorpId: "corp-1" });
+  expect(event.senderCorpId).toBe("corp-1");
+  expect(event.senderSubjectKind).toBe("staff");
+  expect(event.senderId).toBe("staff-1");
+});
+
+test("marks a sender without senderStaffId as an open id", () => {
+  const { senderStaffId: _drop, ...direct } = mentioned;
+  const event = normalizeDingTalkCallback("c1", JSON.stringify({ ...direct, conversationType: "1", senderCorpId: "corp-1" }), 1).event;
+  expect(event.senderSubjectKind).toBe("open");
+  expect(event.senderId).toBe("sender-1");
+  expect(event.senderCorpId).toBe("corp-1");
+});
+
+test("an absent, null or empty corp is the empty namespace, not unknown", () => {
+  for (const patch of [{}, { senderCorpId: null }, { senderCorpId: "" }]) {
+    const event = senderIdentity(patch);
+    expect(event.senderCorpId).toBe("");
+    expect(event.senderSubjectKind).toBe("staff");
+  }
+});
+
+test("an invalid corp omits both identity fields and leaves the event otherwise intact", () => {
+  const baseline = senderIdentity({});
+  for (const bad of ["corp\u0000x", "corp\nx", "c".repeat(257), 42, {}, ["a"]]) {
+    const event = senderIdentity({ senderCorpId: bad });
+    expect(event).not.toHaveProperty("senderCorpId");
+    expect(event).not.toHaveProperty("senderSubjectKind");
+    const { senderCorpId: _a, senderSubjectKind: _b, ...rest } = baseline;
+    expect(event).toEqual(rest);
+  }
+});
+
+test("a sender id that is not a valid binding subject makes the identity unusable, whichever kind it is", () => {
+  // The event itself is still accepted (senderId allows more than a binding subject does); only the identity is withheld.
+  const staff = senderIdentity({ senderStaffId: "staff\u200b1", senderCorpId: "corp-1" });
+  expect(staff.senderId).toBe("staff\u200b1");
+  expect(staff).not.toHaveProperty("senderCorpId"); expect(staff).not.toHaveProperty("senderSubjectKind");
+  const { senderStaffId: _drop, ...direct } = mentioned;
+  const open = normalizeDingTalkCallback("c1", JSON.stringify({ ...direct, senderId: "o".repeat(300), senderCorpId: "corp-1" }), 1).event;
+  expect(open.senderId).toBe("o".repeat(300));
+  expect(open).not.toHaveProperty("senderCorpId"); expect(open).not.toHaveProperty("senderSubjectKind");
+});
+
+test("ChannelEvent still parses stored events without identity fields and stays strict", () => {
+  const { senderCorpId: _a, senderSubjectKind: _b, ...stored } = senderIdentity({ senderCorpId: "corp-1" });
+  expect(channelEventSchema.safeParse(stored).success).toBe(true);
+  expect(channelEventSchema.safeParse({ ...stored, extra: 1 }).success).toBe(false);
+  expect(channelEventSchema.safeParse({ ...stored, senderCorpId: "", senderSubjectKind: "open" }).success).toBe(true);
+  expect(channelEventSchema.safeParse({ ...stored, senderSubjectKind: "user" }).success).toBe(false);
+  expect(channelEventSchema.safeParse({ ...stored, senderCorpId: "a\u0001" }).success).toBe(false);
+  expect(channelEventSchema.safeParse({ ...stored, senderCorpId: "c".repeat(257) }).success).toBe(false);
 });

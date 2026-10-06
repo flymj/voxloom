@@ -1,0 +1,128 @@
+/**
+ * Hand-off of a human message addressed to a `private_task` installation's Agent to the platform channel ledger.
+ * The decision is a pure function of the event; the dispatcher owns every side effect (reply, completion). A message
+ * taken here never starts the in-process conversation run and is never written into the shared workspace transcript.
+ */
+import {
+  type ChannelTaskLedger,
+  type ResultRobotNote,
+  type SubmitIntakeInput,
+} from "../accounts/personal-tools/channel-ledger.ts";
+import type { ChannelEvent } from "../domain.ts";
+import { ROBOT_PUSH_DESTINATIONS, ROBOT_PUSH_VERBS, robotPushIntentAnchor } from "../notify/robot-push-broker.ts";
+import type { AgentRobotBinding, NotifyRobot } from "../notify/robot-store.ts";
+import { humanTriggeredEvent } from "../runtime/host-grant.ts";
+
+export const PRIVATE_TASK_TEXT_ONLY_TEXT = "私有任务目前只支持文字消息。";
+export const PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT = "无法确认你的钉钉身份，暂时不能创建私有任务。";
+export const PRIVATE_TASK_ACK_TEXT = "已接收，正在为你处理。";
+export const PRIVATE_TASK_UNAVAILABLE_TEXT = "此会话的私有任务暂不可用。";
+
+export type PrivateTaskRefusalCode =
+  | "private_task_provider_unsupported"
+  | "private_task_text_only"
+  | "private_task_identity_unavailable"
+  | "private_task_connection_unavailable"
+  | "private_task_conversation_unsupported";
+
+export type PrivateTaskIntakeDecision =
+  | { action: "ignore" }
+  | { action: "refuse"; code: PrivateTaskRefusalCode; text: string }
+  | { action: "submit"; input: SubmitIntakeInput };
+
+export interface PrivateTaskIntakePort {
+  /** Throws on failure. `created: false` means the same message was already taken. */
+  submit(input: SubmitIntakeInput): Promise<{ created: boolean }>;
+}
+
+export function createLedgerIntakePort(ledger: ChannelTaskLedger): PrivateTaskIntakePort {
+  return { submit: async input => ({ created: ledger.submitIntake(input).created }) };
+}
+
+export interface PrivateTaskIntakeContext {
+  event: ChannelEvent;
+  hostAccountId: string;
+  installationId: string;
+  agentId: string;
+  agentRevision: number;
+  /** The connection's DingTalk client id; null when the connection record is missing. */
+  clientId: string | null;
+  /** The Agent's ACTIVE robot bindings (enabled binding and enabled robot); empty when it has none. */
+  robots?: ReadonlyArray<{ binding: Pick<AgentRobotBinding, "bindingId">; robot: Pick<NotifyRobot, "robotId" | "displayName" | "aliases"> }>;
+}
+
+export interface ResultRobotDecision { resultRobot: { robotId: string; bindingId: string } | null; resultRobotNote: ResultRobotNote | null }
+
+/**
+ * Whether the person's own words ask for the result to go to a bound robot, by the same intent-anchor rules as `robot_push`:
+ * a robot named (or aliased) in the text, or a push verb with a group destination word when the Agent has exactly one active
+ * binding. Several candidates is `robot_ambiguous` and no active robot at all is `robot_unknown`; the system never guesses.
+ * No push words and no robot name: nothing, and no note.
+ */
+export function decideResultRobot(text: string, robots: NonNullable<PrivateTaskIntakeContext["robots"]>): ResultRobotDecision {
+  const none: ResultRobotDecision = { resultRobot: null, resultRobotNote: null };
+  const names = robots.map(item => item.robot);
+  const anchors = robots.map(item => robotPushIntentAnchor(text, item.robot, names));
+  const pick = (index: number): ResultRobotDecision =>
+    ({ resultRobot: { robotId: robots[index]!.robot.robotId, bindingId: robots[index]!.binding.bindingId }, resultRobotNote: null });
+  const named = anchors.flatMap((anchor, index) => anchor === "robot_name" ? [index] : []);
+  if (named.length === 1) return pick(named[0]!);
+  if (named.length > 1) return { resultRobot: null, resultRobotNote: "robot_ambiguous" };
+  if (robots.length === 0) {
+    // Without any active robot the anchor cannot name one; the push words alone still mean the person expects a push.
+    const lower = text.toLowerCase();
+    const wantsPush = ROBOT_PUSH_VERBS.some(verb => lower.includes(verb)) && ROBOT_PUSH_DESTINATIONS.some(word => lower.includes(word));
+    return wantsPush ? { resultRobot: null, resultRobotNote: "robot_unknown" } : none;
+  }
+  if (!anchors.includes("push_verb")) return none;
+  return robots.length === 1 ? pick(0) : { resultRobot: null, resultRobotNote: "robot_ambiguous" };
+}
+
+const refuse = (code: PrivateTaskRefusalCode, text: string): PrivateTaskIntakeDecision => ({ action: "refuse", code, text });
+
+export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): PrivateTaskIntakeDecision {
+  const { event } = context;
+  if (event.provider !== "dingtalk") {
+    return refuse("private_task_provider_unsupported", PRIVATE_TASK_UNAVAILABLE_TEXT);
+  }
+  if (!humanTriggeredEvent(event)) return { action: "ignore" };
+  if (event.conversationKind === "unknown") {
+    return refuse("private_task_conversation_unsupported", PRIVATE_TASK_UNAVAILABLE_TEXT);
+  }
+  if (event.conversationKind === "group" && !event.mentioned) return { action: "ignore" };
+  if (event.messageType !== "text" || event.text.trim() === "" || (event.attachments ?? []).length > 0) {
+    return refuse("private_task_text_only", PRIVATE_TASK_TEXT_ONLY_TEXT);
+  }
+  if (event.senderCorpId === undefined || event.senderSubjectKind === undefined) {
+    return refuse("private_task_identity_unavailable", PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT);
+  }
+  if (context.clientId === null || context.clientId.trim() === "") {
+    return refuse("private_task_connection_unavailable", PRIVATE_TASK_UNAVAILABLE_TEXT);
+  }
+  const robot = decideResultRobot(event.text, context.robots ?? []);
+  return {
+    action: "submit",
+    input: {
+      provider: "dingtalk",
+      hostAccountId: context.hostAccountId,
+      connectionId: event.connectionId,
+      installationId: context.installationId,
+      conversationId: event.conversationId,
+      conversationKind: event.conversationKind,
+      messageId: event.transportEventId,
+      sender: {
+        clientId: context.clientId,
+        corpId: event.senderCorpId,
+        subjectKind: event.senderSubjectKind,
+        subjectId: event.senderId,
+        displayName: event.senderDisplayName,
+      },
+      agentOwnerId: context.hostAccountId,
+      agentId: context.agentId,
+      agentRevision: context.agentRevision,
+      text: event.text,
+      ...(robot.resultRobot === null ? {} : { resultRobot: robot.resultRobot }),
+      ...(robot.resultRobotNote === null ? {} : { resultRobotNote: robot.resultRobotNote }),
+    },
+  };
+}

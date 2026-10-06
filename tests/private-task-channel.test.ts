@@ -1,0 +1,259 @@
+import { robotTokenFingerprint } from "../src/notify/robot-store.ts";
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AdminService } from "../src/admin/admin-service.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
+import { ChannelTaskLedger, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
+import {
+  createWorkerDeliveryHandler, createWorkerIntakePort, handlePrivateTaskIntake, PrivateTaskParentLink,
+} from "../src/accounts/private-task-channel.ts";
+import { ChannelSendError, type MessageTarget } from "../src/channels/contracts.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const c of cleanups.splice(0).reverse()) { try { c(); } catch { /* closed */ } } });
+const OTHER = "99999999-9999-4999-8999-999999999999";
+const sender = { clientId: "app", corpId: "corp", subjectKind: "staff" as const, subjectId: "staff-1", displayName: "Ada" };
+
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-ptc-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root, {});
+  const accountId = crypto.randomUUID();
+  const layout = prepareAccountTenant(paths, accountId);
+  const registry = Registry.open(layout.paths.registryDb);
+  const workspaces = new WorkspaceManager(layout.paths.workspacesDir);
+  const admin = new AdminService({ registry, workspaces, paths: layout.paths, credentials: CredentialStore.open(layout.paths.credentialsFile) });
+  const agent = admin.createAgent({ displayName: "Worker", modelId: "fixture:model" });
+  registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  registry.createConnection({ connectionId: "c2", displayName: "Other", clientId: "app2", robotCode: "robot2", secretRef: "unused", secretGeneration: 1 });
+  for (const g of ["g1", "g2", "g3"]) registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: g, conversationKind: "group", displayName: g, seenAt: 1 });
+  registry.discover({ provider: "dingtalk", connectionId: "c2", conversationId: "g1", conversationKind: "group", displayName: "g1", seenAt: 1 });
+  const bind = (connection: string, group: string, mode: boolean) => {
+    const inst = registry.bindGroup(connection, group, agent.agentId, null);
+    if (mode) admin.setInstallationTaskMode(inst.installationId, "private_task", inst.revision);
+    return inst.installationId;
+  };
+  const inst = bind("c1", "g1", true);
+  const plain = bind("c1", "g2", false);
+  const otherConn = bind("c2", "g1", true);
+  workspaces.close(); registry.close();
+  const sql = (q: string, ...args: string[]) => { const db = new Database(layout.paths.registryDb); db.query(q).run(...args); db.close(); };
+  const ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
+  const input = (over: Partial<SubmitIntakeInput> = {}): SubmitIntakeInput => ({
+    provider: "dingtalk", hostAccountId: accountId, connectionId: "c1", installationId: inst, conversationId: "g1",
+    conversationKind: "group", messageId: `m-${Math.random()}`, sender, agentOwnerId: accountId, agentId: agent.agentId,
+    agentRevision: 1, text: "hello", ...over,
+  });
+  const sent: unknown[] = [];
+  const ctx = (allowed = true) => ({ accountId, layout, allowed: () => allowed, ledger: () => ledger, send: (m: unknown) => { sent.push(m); } });
+  const ask = (i: unknown, allowed = true, id = "r1") => { sent.length = 0; handlePrivateTaskIntake({ type: "private_task_intake", requestId: id, input: i }, ctx(allowed)); return sent[0] as Record<string, unknown>; };
+  return { root, layout, accountId, ledger, agent, inst, plain, otherConn, input, ask, sql, sent, ctx };
+}
+
+describe("result robot over the worker IPC", () => {
+  function withRobot(f: ReturnType<typeof fixture>) {
+    const registry = Registry.open(f.layout.paths.registryDb);
+    const robot = registry.notifyRobots().createRobot({ displayName: "运维群", securityMode: "sign", secretRef: `notify-robot:${crypto.randomUUID()}`, secretGeneration: 1, tokenFingerprint: robotTokenFingerprint(crypto.randomUUID()), ratePerMinute: 15 });
+    const binding = registry.notifyRobots().bind({ agentId: f.agent.agentId, robotId: robot.robotId });
+    registry.close();
+    return { robot, binding };
+  }
+  test("a verified binding survives the round trip and is stored", () => {
+    const f = fixture();
+    const { robot, binding } = withRobot(f);
+    expect(f.ask(f.input({ resultRobot: { robotId: robot.robotId, bindingId: binding.bindingId } }))).toMatchObject({ result: "ok", created: true });
+    expect(f.ledger.listIntake({ limit: 10 })[0]).toMatchObject({ resultRobot: { robotId: robot.robotId, bindingId: binding.bindingId }, resultRobotNote: null });
+  });
+  test("an unverifiable binding is dropped to robot_unknown", () => {
+    const f = fixture();
+    const { robot } = withRobot(f);
+    expect(f.ask(f.input({ resultRobot: { robotId: robot.robotId, bindingId: "not-a-binding" } }))).toMatchObject({ result: "ok" });
+    expect(f.ledger.listIntake({ limit: 10 })[0]).toMatchObject({ resultRobot: null, resultRobotNote: "robot_unknown" });
+  });
+  test("a disabled binding is dropped too", () => {
+    const f = fixture();
+    const { robot, binding } = withRobot(f);
+    f.sql("UPDATE agent_robot_bindings SET enabled=0 WHERE binding_id=?", binding.bindingId);
+    f.ask(f.input({ resultRobot: { robotId: robot.robotId, bindingId: binding.bindingId } }));
+    expect(f.ledger.listIntake({ limit: 10 })[0]).toMatchObject({ resultRobot: null, resultRobotNote: "robot_unknown" });
+  });
+});
+
+describe("parent intake handler", () => {
+  test("happy path writes one ledger row for the worker's account", () => {
+    const f = fixture();
+    const msg = f.input();
+    expect(f.ask(msg)).toEqual({ type: "private_task_intake_result", requestId: "r1", result: "ok", created: true });
+    expect(f.ask(msg)).toMatchObject({ result: "ok", created: false });
+    const rows = f.ledger.listIntake({ limit: 10 });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ hostAccountId: f.accountId, agentOwnerId: f.accountId, installationId: f.inst });
+  });
+
+  test("a message claiming another account never writes a row", () => {
+    const f = fixture();
+    for (const over of [{ hostAccountId: OTHER }, { agentOwnerId: OTHER }, { hostAccountId: OTHER, agentOwnerId: OTHER }]) {
+      expect(f.ask(f.input(over))).toMatchObject({ result: "refused", code: "intake_account_mismatch" });
+    }
+    expect(f.ledger.listIntake({ limit: 10 })).toHaveLength(0);
+  });
+
+  test("refusals use fixed codes and write nothing", () => {
+    const f = fixture();
+    const cases: Array<[string, SubmitIntakeInput | Record<string, unknown>, string]> = [
+      ["unknown connection", f.input({ connectionId: "nope" }), "intake_connection_invalid"],
+      ["client id mismatch", f.input({ sender: { ...sender, clientId: "evil" } }), "intake_connection_invalid"],
+      ["unknown installation", f.input({ installationId: "nope" }), "intake_installation_invalid"],
+      ["not private_task", f.input({ installationId: f.plain, conversationId: "g2" }), "intake_installation_invalid"],
+      ["other connection's installation", f.input({ installationId: f.otherConn }), "intake_installation_invalid"],
+      ["other conversation", f.input({ conversationId: "g3" }), "intake_installation_invalid"],
+      ["wrong agent", f.input({ agentId: "someone-else" }), "intake_installation_invalid"],
+      ["extra field", { ...f.input(), userId: "u" }, "intake_invalid"],
+      ["bad provider", { ...f.input(), provider: "feishu" }, "intake_invalid"],
+    ];
+    for (const [name, input, code] of cases) expect([name, f.ask(input)]).toEqual([name, { type: "private_task_intake_result", requestId: "r1", result: "refused", code }]);
+    expect(f.ledger.listIntake({ limit: 10 })).toHaveLength(0);
+  });
+
+  test("disabled connection or installation, non-DingTalk connection, and a stopped worker are refused", () => {
+    const f = fixture();
+    f.sql("UPDATE installations SET enabled=0 WHERE installation_id=?", f.inst);
+    expect(f.ask(f.input())).toMatchObject({ code: "intake_installation_invalid" });
+    f.sql("UPDATE installations SET enabled=1 WHERE installation_id=?", f.inst);
+    expect(f.ask(f.input())).toMatchObject({ result: "ok" });
+    f.sql("UPDATE connections SET enabled=0 WHERE connection_id='c1'");
+    expect(f.ask(f.input({ messageId: "m2" }))).toMatchObject({ code: "intake_connection_invalid" });
+    f.sql("UPDATE connections SET enabled=1, provider='feishu' WHERE connection_id='c1'");
+    expect(f.ask(f.input({ messageId: "m3" }))).toMatchObject({ code: "intake_connection_invalid" });
+    f.sql("UPDATE connections SET provider='dingtalk' WHERE connection_id='c1'");
+    expect(f.ask(f.input({ messageId: "m4" }), false)).toMatchObject({ code: "intake_unavailable" });
+    expect(f.ledger.listIntake({ limit: 10 })).toHaveLength(1);
+  });
+
+  test("malformed envelopes are ignored or answered with a fixed code, foreign types pass through", () => {
+    const f = fixture();
+    expect(handlePrivateTaskIntake({ type: "ready" }, f.ctx())).toBe(false);
+    expect(handlePrivateTaskIntake({ type: "private_task_intake", requestId: "bad id!", input: f.input() }, f.ctx())).toBe(true);
+    expect(f.sent).toHaveLength(0);
+    expect(f.ask("junk")).toMatchObject({ code: "intake_invalid" });
+  });
+});
+
+describe("worker intake port", () => {
+  const ok = { created: true };
+  test("resolves on ok, rejects on refusal, ignores malformed answers until timeout", async () => {
+    const sentUp: Array<{ requestId: string }> = [];
+    const w = createWorkerIntakePort(m => { sentUp.push(m as { requestId: string }); }, { timeoutMs: 40 });
+    const f = fixture();
+    const first = w.port.submit(f.input());
+    w.receive({ type: "private_task_intake_result", requestId: sentUp[0]!.requestId, result: "ok", created: true, extra: 1 });
+    w.receive({ type: "private_task_intake_result", requestId: sentUp[0]!.requestId, result: "ok" });
+    w.receive({ type: "private_task_intake_result", requestId: "other", result: "ok", created: true });
+    await expect(first).rejects.toThrow("intake_timeout");
+    const second = w.port.submit(f.input());
+    w.receive({ type: "private_task_intake_result", requestId: sentUp[1]!.requestId, result: "ok", created: true });
+    expect(await second).toEqual(ok);
+    const third = w.port.submit(f.input());
+    w.receive({ type: "private_task_intake_result", requestId: sentUp[2]!.requestId, result: "refused", code: "intake_failed" });
+    await expect(third).rejects.toThrow("intake_failed");
+    w.close();
+    await expect(w.port.submit(f.input())).rejects.toThrow();
+  });
+
+  test("a failing send rejects", async () => {
+    const w = createWorkerIntakePort(() => { throw new Error("pipe closed"); });
+    await expect(w.port.submit(fixture().input())).rejects.toThrow("intake_unavailable");
+  });
+});
+
+describe("delivery", () => {
+  function worker(f: ReturnType<typeof fixture>, behavior: (t: MessageTarget, text: string) => void | Promise<void>, answer = true) {
+    const targets: Array<{ target: MessageTarget; text: string }> = [];
+    let link!: PrivateTaskParentLink;
+    const handler = createWorkerDeliveryHandler({
+      send: async (target, message) => { targets.push({ target, text: message.format === "text" ? message.text : "" }); await behavior(target, targets.at(-1)!.text); return { messageId: "x" } as never; },
+    }, m => { link.handle(m); });
+    link = new PrivateTaskParentLink({ ...f.ctx(), ledger: () => f.ledger, deliveryTimeoutMs: 30, pump: { pollMs: 60_000 },
+      send: m => { if (answer) handler(m); } });
+    cleanups.push(() => link.stop());
+    return { link, targets };
+  }
+  const intake = (f: ReturnType<typeof fixture>, over: Partial<SubmitIntakeInput> = {}) =>
+    f.ledger.submitIntake(f.input(over)).intakeId;
+  const enqueue = (f: ReturnType<typeof fixture>, intakeId: string, key = "k", text = "reply") =>
+    f.ledger.enqueueDelivery({ intakeId, dedupeKey: key, kind: "result", audience: "initiator", text }).deliveryId;
+  const state = (f: ReturnType<typeof fixture>, intakeId: string) => f.ledger.listDeliveries({ intakeId })[0]!;
+
+  test("a row for account X goes only to X's worker; sent settles it; group maps to the conversation id", async () => {
+    const x = fixture();
+    const id = intake(x);
+    enqueue(x, id, "k", "SECRET");
+    // Y is another account's worker over the SAME ledger.
+    const y = fixture();
+    const wy = worker({ ...y, ledger: x.ledger } as never, () => {});
+    const wx = worker(x, () => {});
+    wy.link.startPump(); wx.link.startPump();
+    await wy.link.tick();
+    expect(wy.targets).toHaveLength(0);
+    await wx.link.tick();
+    expect(wx.targets).toHaveLength(1);
+    expect(wx.targets[0]).toMatchObject({ text: "SECRET", target: { connectionId: "c1", conversationId: "g1", conversationKind: "group" } });
+    expect(state(x, id)).toMatchObject({ state: "sent" });
+  });
+
+  test("direct conversation goes to the intake's sender; an open id is rejected", async () => {
+    const f = fixture();
+    const direct = intake(f, { conversationKind: "direct", conversationId: "d1" });
+    enqueue(f, direct);
+    const w = worker(f, () => {});
+    w.link.startPump(); await w.link.tick();
+    expect(w.targets[0]!.target).toMatchObject({ conversationKind: "direct", senderId: "staff-1" });
+    const open = intake(f, { conversationKind: "direct", conversationId: "d2", sender: { ...sender, subjectKind: "open", subjectId: "open-1" } });
+    enqueue(f, open);
+    await w.link.tick();
+    expect(state(f, open)).toMatchObject({ state: "failed", errorCode: "send_rejected" });
+    expect(w.targets).toHaveLength(1);
+  });
+
+  test("retry reschedules, a permanent channel error is rejected", async () => {
+    const f = fixture();
+    const a = intake(f); enqueue(f, a);
+    const w = worker(f, () => { throw new Error("secret transport failure"); });
+    w.link.startPump(); await w.link.tick();
+    expect(state(f, a)).toMatchObject({ state: expect.not.stringMatching(/^(sent|failed)$/), errorCode: "send_failed", attempts: 1 });
+    const b = fixture();
+    const c = intake(b); enqueue(b, c);
+    const w2 = worker(b, () => { throw new ChannelSendError("permanent", "no"); });
+    w2.link.startPump(); await w2.link.tick();
+    expect(state(b, c)).toMatchObject({ state: "failed", errorCode: "send_rejected" });
+  });
+
+  test("a worker that never answers is a retry; with no worker the row stays queued", async () => {
+    const f = fixture();
+    const a = intake(f); enqueue(f, a);
+    const w = worker(f, () => {}, false);
+    w.link.startPump(); await w.link.tick();
+    expect(state(f, a)).toMatchObject({ errorCode: "send_failed", attempts: 1 });
+    const g = fixture();
+    const b = intake(g); enqueue(g, b);
+    expect(state(g, b)).toMatchObject({ state: "queued", attempts: 0 });
+    const idle = new PrivateTaskParentLink({ ...g.ctx(), pump: { pollMs: 60_000 } });
+    await idle.tick();
+    expect(state(g, b)).toMatchObject({ state: "queued", attempts: 0 });
+  });
+
+  test("malformed delivery requests are rejected without text and foreign messages pass", async () => {
+    const replies: unknown[] = [];
+    const h = createWorkerDeliveryHandler({ send: async () => { throw new Error("must not send"); } }, m => replies.push(m));
+    expect(h({ type: "ready" })).toBe(false);
+    expect(h({ type: "private_task_delivery", requestId: "r", delivery: {}, intake: {} })).toBe(true);
+    expect(replies).toEqual([{ type: "private_task_delivery_result", requestId: "r", result: "rejected" }]);
+  });
+});

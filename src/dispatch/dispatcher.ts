@@ -72,6 +72,12 @@ import { CodingDeliveryCommandService } from "../coding/delivery-command-service
 import { handleRobotPushCommand } from "../notify/robot-push-commands.ts";
 import { handleRoutineCommand } from "../automation/routine-commands.ts";
 import { humanTriggeredEvent } from "../runtime/host-grant.ts";
+import {
+  PRIVATE_TASK_ACK_TEXT,
+  PRIVATE_TASK_UNAVAILABLE_TEXT,
+  decidePrivateTaskIntake,
+  type PrivateTaskIntakePort,
+} from "./private-task-intake.ts";
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
 import type { CodingTaskRecord } from "../coding/task-model.ts";
 import { IntakeRouter } from "./intake-router.ts";
@@ -187,6 +193,8 @@ export interface DispatcherDependencies {
   maxConcurrentInbox?: number | (() => number);
   admitInbox?: (inboxId: string) => boolean;
   onRuntimeStarted?: (inboxId: string, started: { runtimeSessionId: string; runtimeRunId: string }) => Promise<void>;
+  /** Where messages for `private_task` installations go; absent means such installations answer "unavailable". */
+  privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string };
 }
 
 function errorText(error: unknown): string {
@@ -287,6 +295,7 @@ export class Dispatcher {
   readonly #workbench: WorkbenchCollaboration | undefined;
   readonly #admitInbox: DispatcherDependencies["admitInbox"];
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
+  readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
@@ -318,6 +327,7 @@ export class Dispatcher {
     this.#workbench = dependencies.workbench;
     this.#admitInbox = dependencies.admitInbox;
     this.#onRuntimeStarted = dependencies.onRuntimeStarted;
+    this.#privateTaskIntake = dependencies.privateTaskIntake;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
@@ -635,6 +645,10 @@ export class Dispatcher {
         : this.#registry.getAgentRevision(admission.agentId, admission.agentRevision);
       if (!installation.enabled || agent === null || !agent.enabled) {
         this.#registry.completeInbox(inbox.inboxId);
+        return;
+      }
+      if (installation.taskMode === "private_task" && admission === null) {
+        await this.#handlePrivateTaskInbox(inbox, installation, agent, now);
         return;
       }
       const workspace = this.#workspaces?.open(installation);
@@ -2051,6 +2065,43 @@ export class Dispatcher {
       memoryRefs: [candidate.candidateId],
       promptInboxId: inbox.inboxId,
     });
+  }
+
+  /**
+   * A `private_task` installation never runs the conversation. The reply row is keyed by inbox (one outbound per
+   * inbox; an identical replay returns the existing row), so a re-run of the same inbox cannot send a second reply.
+   */
+  async #handlePrivateTaskInbox(
+    inbox: InboxRecord,
+    installation: ConversationInstallation,
+    agent: { agentId: string; revision: number },
+    now: number,
+  ): Promise<void> {
+    const event = inbox.event;
+    const configured = this.#privateTaskIntake;
+    const decision = decidePrivateTaskIntake({
+      event,
+      hostAccountId: configured?.hostAccountId ?? "",
+      installationId: installation.installationId,
+      agentId: agent.agentId,
+      agentRevision: agent.revision,
+      clientId: this.#registry.getConnection(event.connectionId)?.clientId ?? null,
+      robots: this.#registry.notifyRobots().activeRobotsForAgent(agent.agentId),
+    });
+    if (decision.action === "refuse") {
+      this.#enqueuePlain(inbox, decision.text, now);
+    } else if (decision.action === "submit") {
+      let created: boolean | null = null;
+      try {
+        if (configured !== undefined) created = (await configured.port.submit(decision.input)).created;
+      } catch {
+        created = null;
+      }
+      // Acknowledge every successful submit, not only the creating one: a crash between the ledger write and this row
+      // must not lose the acknowledgement, and the per-inbox outbound row already makes a re-run a no-op.
+      this.#enqueuePlain(inbox, created === null ? PRIVATE_TASK_UNAVAILABLE_TEXT : PRIVATE_TASK_ACK_TEXT, now);
+    }
+    this.#registry.completeInbox(inbox.inboxId);
   }
 
   #enqueuePlain(

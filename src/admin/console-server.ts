@@ -48,6 +48,10 @@ import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks } from "../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
+import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
+import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
+import { loadTenantAgentDefinition } from "../accounts/personal-tools/agent-run.ts";
+import { readSettings } from "../config/settings.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
@@ -541,6 +545,14 @@ export async function startAdminConsole(options: {
     void knowledgeProvisioner.reconcile();
   };
   let personalService: PersonalToolsService | null = null;
+  let channelCoordinator: ChannelTaskCoordinator | null = null;
+  let channelLedger: ChannelTaskLedger | null = null;
+  const closeChannelTasks = (): void => {
+    channelCoordinator?.stop();
+    channelCoordinator = null;
+    try { channelLedger?.close(); } catch { /* already closed */ }
+    channelLedger = null;
+  };
   // Personal tasks run only in the agent executor behind this link; null (not configured / refused) means `unavailable`.
   let executorLink: ExecutorLinkServer | null = null;
   let stopServer: (() => Promise<void>) | null = null;
@@ -598,6 +610,26 @@ export async function startAdminConsole(options: {
       const callbacks = personalService.executorCallbacks();
       if (callbacks !== null) {
         executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root });
+      }
+      // Channel (DingTalk) private tasks: only the root console consumes the ledger; account workers never do.
+      try {
+        const ledger = channelLedger = ChannelTaskLedger.open(personalRoot);
+        const coordinator = channelCoordinator = new ChannelTaskCoordinator({
+          ledger, tasks: personalService,
+          resolveSender: (sender) => {
+            const user = registry.accounts().dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId, subjectKind: sender.subjectKind, subjectId: sender.subjectId });
+            return user === null ? null : { userId: user.userId };
+          },
+          // Single-user first release: the allow list is the whole policy, read on every decision.
+          admission: ({ userId }) => readSettings(options.paths).channelTaskUsers.includes(userId) ? { allowed: true } : { allowed: false, reason: "sender_not_allowed" },
+          // The loader ignores the revision; the coordinator compares the loaded revision itself.
+          loadAgent: (ref) => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
+          policyFor: () => defaultPersonalTaskPolicy(),
+        });
+        coordinator.start();
+      } catch {
+        console.warn("VoxLoom channel_tasks_unavailable");
+        closeChannelTasks();
       }
     }
     const server = Bun.serve({
@@ -682,6 +714,7 @@ export async function startAdminConsole(options: {
         const closingKnowledge = knowledge?.close();
         await server.stop(true);
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
+        closeChannelTasks();
         executorLink?.stop();
         await personalService?.drain().catch(() => {});
         personalService?.close();
@@ -696,6 +729,7 @@ export async function startAdminConsole(options: {
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await stopServer?.();
+    closeChannelTasks();
     executorLink?.stop();
     await personalService?.drain().catch(() => {});
     personalService?.close();
@@ -1733,6 +1767,20 @@ async function routeRequest(
     return jsonResponse(200, admin.setInstallationReplyMode(
       decodeURIComponent(installationReplyMode[1]!),
       body.replyMode,
+      body.expectedRevision,
+    ));
+  }
+  const installationTaskMode = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/task-mode$/u,
+  );
+  if (installationTaskMode !== null && request.method === "POST") {
+    const body = z.object({
+      taskMode: z.enum(["conversation", "private_task"]),
+      expectedRevision: z.number(),
+    }).parse(await requestBody(request));
+    return jsonResponse(200, admin.setInstallationTaskMode(
+      decodeURIComponent(installationTaskMode[1]!),
+      body.taskMode,
       body.expectedRevision,
     ));
   }

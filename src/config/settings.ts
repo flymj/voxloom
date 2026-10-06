@@ -17,6 +17,7 @@ export const DEFAULT_CODING_BRIEF_TIMEOUT_MS = 30_000;
 export const DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS = 5_000;
 export const DEFAULT_MAX_CONCURRENT_INBOX = 4;
 export const MAX_CONCURRENT_INBOX = 32;
+export const MAX_CHANNEL_TASK_USERS = 100;
 
 export const KNOWLEDGE_SOURCE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 export const MAX_KNOWLEDGE_SOURCES = 32;
@@ -105,6 +106,15 @@ const settingsSchema = z
         (items) => new Set(items.map((item) => item.sourceId)).size === items.length,
         "knowledge source ids must be unique",
       ),
+    /**
+     * Admission policy of channel (DingTalk) private tasks: the account user ids allowed to start tasks from a chat.
+     * Empty means channel tasks are closed. Lowercase UUIDs.
+     */
+    channelTaskUsers: z
+      .array(z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u))
+      .max(MAX_CHANNEL_TASK_USERS)
+      .default([])
+      .refine((items) => new Set(items).size === items.length, "channel task users must be unique"),
   })
   .strict();
 
@@ -152,6 +162,7 @@ export function writeSettings(
     maxConcurrentInbox?: number | undefined;
     webAccessEnabled?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
+    channelTaskUsers?: string[] | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -173,6 +184,9 @@ export function writeSettings(
   }
   if (patch.knowledgeSources !== undefined) {
     next.knowledgeSources = patch.knowledgeSources;
+  }
+  if (patch.channelTaskUsers !== undefined) {
+    next.channelTaskUsers = patch.channelTaskUsers;
   }
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);

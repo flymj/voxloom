@@ -80,7 +80,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; boundary?: PersonalBoundaryVerifier } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[] } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -91,7 +91,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const proxy = ensureLlmProxy(root);
   cleanups.push(() => proxy.stop());
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
+  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: options.knowloomKbs }) });
 
   const driverCalls: Array<{ userId: string; action: unknown }> = [];
   const driver: PersonalActionDriver = {
@@ -153,7 +153,11 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
     for (;;) {
       const view = await service.task(A, id);
       if (pick(view)) return view;
-      if (Date.now() > end) throw new Error(`timeout: ${view.status} stderr=${stderr.text.slice(0, 300)}`);
+      if (Date.now() > end) {
+        // Say why: the task's own trace holds the reason a bare status never shows.
+        const why = await service.trace(A, id, { after: 0, limit: 500 }).then((page) => page.steps.filter((step) => step.level !== "info").map((step) => `${step.kind}:${JSON.stringify(step.detail ?? {})}`).join(" | "), () => "trace unavailable");
+        throw new Error(`timeout: ${view.status} stderr=${stderr.text.slice(0, 300)} trace=${why.slice(0, 1500)}`);
+      }
       await Bun.sleep(25);
     }
   };
@@ -199,6 +203,8 @@ describe("personal tasks over the executor link (real executor child)", () => {
       expect(bytes.includes(SECRET)).toBe(false);
     }
     expect(JSON.stringify(done)).not.toMatch(/admissionRef|proofDigest|runRef|vox-executor/);
+    // The released personal read is a durable host fact: this is what marks a channel session as having touched personal data.
+    expect((await f.service.channelTaskOutcome(A, id)).usedPersonalData).toBe(true);
     // Step trace: host, executor and Runtime steps of the one run, in one owner-only record, with nothing secret in it.
     const steps = (await f.service.trace(A, id, { after: 0, limit: 500 })).steps;
     const kinds = steps.map((step) => step.kind);
@@ -213,6 +219,37 @@ describe("personal tasks over the executor link (real executor child)", () => {
     noInProcessRuntime();
   }, 180_000);
 
+
+  test("an Agent with knowledge bases still completes over the executor: no binding is sent, one warn step records the ignored count", async () => {
+    const f = await fixture({ scripts: { "MARK-KB": [SEARCH] }, knowloomKbs: ["kb-one", "kb-two"] });
+    const created = await f.service.createTask(A, f.input("MARK-KB"));
+    const id = created.request.requestId;
+    const done = await f.until(id, (v) => ["completed", "failed", "cancelled"].includes(v.status));
+    const steps = (await f.service.trace(A, id, { after: 0, limit: 500 })).steps;
+    expect(done.status).toBe("completed");
+    expect(f.calls.dispatch).toHaveLength(1);
+    const sent = f.calls.dispatch[0]!.knowloomKbs as unknown[] | undefined;
+    expect(sent === undefined || sent.length === 0).toBe(true);
+    const unavailable = steps.filter((s) => s.kind === "run.capability_unavailable");
+    expect(unavailable).toHaveLength(1);
+    expect(unavailable[0]).toMatchObject({ level: "warn", origin: "host", detail: { capability: "knowledge", ignored: 2 } });
+    expect(JSON.stringify(unavailable)).not.toContain("kb-one");
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("capability inventory: tools the model is offered inside an executor run (read+write, verified boundary)", async () => {
+    const f = await fixture({ scripts: { "MARK-INV": [SEARCH] } });
+    const created = await f.service.createTask(A, f.input("MARK-INV"));
+    const done = await f.until(created.request.requestId, (v) => ["completed", "failed", "cancelled"].includes(v.status));
+    expect(done.status).toBe("completed");
+    expect(f.calls.dispatch[0]!.requestedCapabilities).toEqual(["read", "write"]);
+    const names = [...f.upstream.log.toolNames].filter((n) => !n.startsWith("NO_MATCH:")).sort();
+    if (process.env.PRINT_TOOL_INVENTORY === "1") console.log("TOOLS " + JSON.stringify(names));
+    for (const n of ["read_file", "write_file", "bash"]) expect(names).toContain(n);
+    expect(names.some((n) => n.startsWith("personal_tools_execute"))).toBe(true);
+    expect(names).toContain("ask_user_question");
+    noInProcessRuntime();
+  }, 180_000);
 
   const named = (match: RegExp, args: Record<string, unknown>): Step => ({ tool: "named", match, args: () => args });
   const WRITE = (path: string, content: string) => named(/^write_file$/, { path, content });
@@ -662,11 +699,11 @@ describe("bind lifecycle (stub link)", () => {
     ] });
     const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
     const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
-    const state = { live: true, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, cancelled: 0, released: 0, ended: [] as string[],
+    const state = { live: true, dispatches: [] as Array<{ session?: { key: string } | null }>, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, cancelled: 0, released: 0, ended: [] as string[],
       await: Promise.withResolvers<{ status: string; waitingStatus?: string; resultText?: string }>() };
     const link: PersonalExecutorLink = {
       isLive: () => state.live,
-      dispatchRun: async ({ personal }) => { state.binds.push(personal!.bind); return { runRef: "run-ref-1", runtimeRunId: "rt-run-1", taskId: "task-1" }; },
+      dispatchRun: async (args) => { const { personal } = args; state.dispatches.push(args); state.binds.push(personal!.bind); return { runRef: "run-ref-1", runtimeRunId: "rt-run-1", taskId: "task-1" }; },
       resumeRun: async () => ({ runtimeRunId: "rt-run-1", taskId: "task-1" }),
       runStatus: async () => ({ status: "completed" }),
       cancelRun: async () => { state.cancelled += 1; },
@@ -686,6 +723,44 @@ describe("bind lifecycle (stub link)", () => {
   }
   const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 400; i += 1) { if (await check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
   const ids = { runtimeRunId: "rt-run-1", executionRunId: "task-1" };
+
+  const channelInput = (f: ReturnType<typeof stubFixture>, session?: { key: string }) => ({
+    source: { provider: "dingtalk" as const, connectionScope: "dingtalk:app:corp", conversationId: "cid", messageId: randomUUID() },
+    agent: f.input().agent, input: "Task", policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as never }, idempotencyKey: randomUUID(),
+    ...(session === undefined ? {} : { session }),
+  });
+
+  test("a private session key reaches dispatchRun for a channel task only; web tasks send none; a bad key is refused", async () => {
+    const f = stubFixture();
+    const key = "ab".repeat(32);
+    const view = await f.service.admitChannelTask(A, channelInput(f, { key }));
+    await until(() => f.state.dispatches.length === 1);
+    expect(f.state.dispatches[0]!.session).toEqual({ key });
+    const trace = await f.service.trace(A, view.request.requestId, { after: 0, limit: 100 });
+    const dispatch = trace.steps.find((s) => s.kind === "run.dispatch")!;
+    expect(dispatch.detail).toMatchObject({ private_session: true });
+    expect(JSON.stringify(trace.steps)).not.toContain(key);
+    await f.service.createTask(A, f.input());
+    await until(() => f.state.dispatches.length === 2);
+    expect(f.state.dispatches[1]!.session ?? null).toBeNull();
+    for (const bad of ["short", "XY".repeat(32), "ab".repeat(33)]) await expect(f.service.admitChannelTask(A, channelInput(f, { key: bad }))).rejects.toThrow();
+  });
+
+  test("channelTaskOutcome.usedPersonalData is false until an operation is released, then true", async () => {
+    const f = stubFixture();
+    const view = await f.service.admitChannelTask(A, channelInput(f));
+    const id = view.request.requestId;
+    expect((await f.service.channelTaskOutcome(A, id)).usedPersonalData).toBe(false);
+    const raw = new Database(join(f.root, "control", "personal-tools.sqlite"));
+    raw.exec("PRAGMA foreign_keys=OFF");
+    raw.query(`INSERT INTO personal_operations (operation_id,request_id,call_id,admission_json,action_id,provider,catalog_revision,descriptor_json,runtime_json,arguments_json,digest,
+      approval_class,target_summary,effect_summary,revision,created_at,released_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run("op-1", id, "call-1", "{}", "dws.doc.search", "dws", 1, "{}", "{}", "{}", "d", "admission", "t", "e", 1, 1, null);
+    expect((await f.service.channelTaskOutcome(A, id)).usedPersonalData).toBe(false);
+    raw.query("UPDATE personal_operations SET released_at=2 WHERE operation_id='op-1'").run();
+    raw.close();
+    expect((await f.service.channelTaskOutcome(A, id)).usedPersonalData).toBe(true);
+  });
 
   test("bind runs the slot sequence once and returns an admissionRef; a second bind is refused", async () => {
     const f = stubFixture();

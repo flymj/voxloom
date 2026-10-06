@@ -94,6 +94,8 @@ export const linkSchemas = {
       label: z.string().min(1).max(420).optional(),
       entry: boundedRecord(64, z.unknown()),
     }).strict().nullable().optional(),
+    /** Durable private session (personal runs only): the parent-generated opaque key selects the executor's workspace and Runtime session. */
+    session: z.object({ key: z.string().regex(/^[a-f0-9]{32,64}$/) }).strict().nullable().optional(),
   }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
   runRefParams: z.object({ runRef }).strict(),
@@ -262,6 +264,12 @@ export interface ExecutorLinkServer {
      * its session ends. Untrusted, schema-checked data for the owner's debugging view only; never an input to a decision.
      */
     trace?: (steps: TraceWireStep[]) => void;
+    /**
+     * Run inside this durable private session (same Runtime session and working directory across runs and executor
+     * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
+     * accepts every non-session dispatch; against such an executor a session dispatch fails `executor_call_failed`.
+     */
+    session?: { key: string } | null;
     /** User-owned model information: when present, a private proxy grant is minted and sent to the executor. */
     privateModel?: {
       route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model">;
@@ -543,7 +551,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   return {
     isLive: () => current !== null && current.live && !current.ended,
-    async dispatchRun({ input, personal, privateModel, trace }) {
+    async dispatchRun({ input, personal, privateModel, trace, session: privateSession }) {
+      if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
+        throw new ExecutorLinkError("executor_call_failed");
+      }
       const session = liveSession();
       const ref = randomBytes(24).toString("base64url");
       let grantId: string | null = null;
@@ -557,6 +568,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         const started = await rpc(session, "run.dispatch", {
           runRef: ref, input,
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
+          ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
           privateModel: grantId === null || privateModel === undefined || privateModel === null ? null : {
             grantId,
             modelId: privateModel.route.modelId,

@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, el, note, status } from "../../ui/dom.ts";
+import { button, el, field, note, select, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker, type VisibleKb } from "../../ui/kb-picker.ts";
 import { parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
@@ -138,6 +138,14 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     dialog.append(bar, note("每个会话独立保存历史、知识与任务。仓库权限默认不授权；仅显式选择后生效。"));
     if (!spaces.length) dialog.append(note("尚未登记代码仓库：本次绑定不含仓库授权。"), button("前往编程工作区", () => { close(); ctx.navigate("#workspaces"); }));
     dialog.append(form.node);
+    if (item) {
+      // Administrator-only setting with its own route and CAS write; it never
+      // travels through the binding body shared with the contextual editor.
+      const saved = item, modes = select("installation-taskMode", [["conversation", "普通对话"], ["private_task", "私有任务（发起人身份）"]], saved.taskMode);
+      const section = el("div", "form-section");
+      section.append(field("任务模式", modes, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。"), button("保存任务模式", () => { if (modes.value !== saved.taskMode) void action(saved, "task-mode", modes.value as Installation["taskMode"]); }));
+      dialog.append(section);
+    }
     // Esc must not discard a draft or abandon an in-flight write silently.
     dialog.addEventListener("cancel", (event) => { event.preventDefault(); void attemptClose(); });
     node.append(dialog);
@@ -163,7 +171,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       get("conversationId").addEventListener("change", () => { if (validEvent()) { get("agentId").value = ""; clearRepositories(); updatePin(); } });
     }
   }
-  async function action(item: Installation, kind: string) {
+  async function action(item: Installation, kind: string, taskMode?: Installation["taskMode"]) {
     if (form && !(await beforeLeave())) return;
     if (!current() || !writable() || isBusy() || blocked) return;
     const latest = rows.find(row => row.installationId === item.installationId); if (!latest) return; item = latest;
@@ -173,8 +181,8 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
         const who = item.conversationId; const answer = await ctx.dialogs.ask(kind === "unbind" ? "解绑" : "扩大外网访问", kind === "unbind" ? `解绑 ${who}（${item.installationId}）后保留历史，但不再接收新消息。` : `允许 ${who}（${item.installationId}）网页搜索和访问外网；查询可能发送至外部服务。`, [["no", "取消"], ["yes", kind === "unbind" ? "确认解绑" : "确认扩大外网访问"]], "no");
         guard(e); if (answer !== "yes") return;
       }
-      const body = { expectedRevision: item.revision, ...(kind === "reply-mode" ? { replyMode: item.replyMode === "adaptive" ? "mention_only" : "adaptive" } : {}), ...(kind === "web-access" ? { enabled: !item.webAccessEnabled } : {}) };
-      const fields = kind === "reply-mode" ? { replyMode: body.replyMode } : kind === "web-access" ? { webAccessEnabled: body.enabled } : { state: kind === "pause" ? "paused" : kind === "resume" ? "active" : "unbound_retained" };
+      const body = { expectedRevision: item.revision, ...(kind === "reply-mode" ? { replyMode: item.replyMode === "adaptive" ? "mention_only" : "adaptive" } : {}), ...(kind === "task-mode" ? { taskMode } : {}), ...(kind === "web-access" ? { enabled: !item.webAccessEnabled } : {}) };
+      const fields = kind === "reply-mode" ? { replyMode: body.replyMode } : kind === "task-mode" ? { taskMode } : kind === "web-access" ? { webAccessEnabled: body.enabled } : { state: kind === "pause" ? "paused" : kind === "resume" ? "active" : "unbound_retained" };
       await write("/installations/" + encodeURIComponent(item.installationId) + "/" + kind, body, e, value => parseInstallationMutation(value, { installationId: item.installationId, revision: item.revision, connectionId: item.connectionId, conversationId: item.conversationId, fields: { agentId: item.agentId, ...fields } })); close(); await load();
     } catch { /* write owns safe diagnostics */ } finally { busy = false; }
   }

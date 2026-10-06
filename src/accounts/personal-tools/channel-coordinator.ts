@@ -1,0 +1,375 @@
+/**
+ * Console-process side of the channel ledger: turns queued intake (what a DingTalk sender asked an installed Agent) into
+ * personal tasks owned by the bound user, then watches those tasks and queues the host-authored messages to send back.
+ * Everything it needs from the outside is an injected port, so nothing here assumes one user or one account: the
+ * single-user restriction of the first release lives only in the `admission` port.
+ */
+import { randomUUID } from "node:crypto";
+import type { AgentDefinition } from "../../domain.ts";
+import type { ChannelSender, ChannelTaskLedger, ConversationKind, DeliveryAudience, DeliveryKind, DeliveryTargetKind, DeliveryView, IntakeView, ResultRobotNote, SessionScope, SessionView } from "./channel-ledger.ts";
+import { accountNeededText, approvalNeededText, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { PersonalControlError } from "./control-store.ts";
+import type { PersonalTaskPolicy } from "./model.ts";
+import type { PersonalToolsService } from "./service.ts";
+
+export type DeliveryContentKind = "question" | "approval_needed" | "account_needed" | "result" | "failure";
+export interface DeliveryPlan { targetKind: DeliveryTargetKind; audience: DeliveryAudience; text: string; dedupeSuffix: "" | ":private" | ":robot"; robotId?: string }
+export type RobotDecision = "queued" | "skipped_tainted" | "none";
+
+/**
+ * Who sees what, decided by the host alone. A direct chat gets the full text. In a group, host-authored texts go to the
+ * conversation as they are; model text goes there in full only while the private session has never touched personal data.
+ * Once it has, the conversation gets the safe status and the full text goes only to the initiator's own chat (when they can be
+ * messaged directly). Model text must never sit in a `conversation` delivery of a tainted session.
+ */
+export function deliveryPlan(input: { conversationKind: ConversationKind; kind: DeliveryContentKind; tainted: boolean; recipientAddressable: boolean; content: { text: string; safeText: string }; robot?: { robotId: string | null; note: ResultRobotNote | null } }): DeliveryPlan[] {
+  return deliveryPlanWithRobot(input).plans;
+}
+
+/**
+ * The same plan plus the robot decision. A bound robot may receive a result only when the session never touched personal data;
+ * the robot copy carries the plain result text and goes last in the array (the caller enqueues in reverse, so it is queued before
+ * the `result` delivery). Explanation lines (tainted / unclear robot) go only into texts the initiator alone sees; in an untainted
+ * group the conversation text is the initiator's text, so only the robot-note lines (never the taint line) are added there.
+ */
+export function deliveryPlanWithRobot(input: { conversationKind: ConversationKind; kind: DeliveryContentKind; tainted: boolean; recipientAddressable: boolean; content: { text: string; safeText: string }; robot?: { robotId: string | null; note: ResultRobotNote | null } }): { plans: DeliveryPlan[]; robot: RobotDecision } {
+  const { conversationKind, kind, tainted, recipientAddressable, content } = input;
+  const base = basePlan({ conversationKind, kind, tainted, recipientAddressable, content });
+  const wantsRobot = kind === "result" && input.robot !== undefined && input.robot.robotId !== null;
+  const lines: string[] = [];
+  if (kind === "result" && input.robot !== undefined) {
+    if (wantsRobot && tainted) lines.push(ROBOT_SKIPPED_TAINTED_LINE);
+    if (input.robot.note !== null) lines.push(robotNoteLine(input.robot.note));
+  }
+  const noteOnly = lines.filter((l) => l !== ROBOT_SKIPPED_TAINTED_LINE);
+  const plans = base.map((p) => {
+    const extra = p.audience === "initiator" ? lines : p.audience === "conversation" && !tainted && modelTextKind(kind) ? noteOnly : [];
+    return extra.length === 0 ? p : { ...p, text: `${p.text}\n\n${extra.join("\n")}` };
+  });
+  if (wantsRobot && !tainted) {
+    plans.push({ targetKind: "robot", audience: "public", text: content.text, dedupeSuffix: ":robot", robotId: input.robot!.robotId! });
+    return { plans, robot: "queued" };
+  }
+  return { plans, robot: wantsRobot ? "skipped_tainted" : "none" };
+}
+
+const modelTextKind = (kind: DeliveryContentKind): boolean => kind === "question" || kind === "result";
+
+function basePlan(input: { conversationKind: ConversationKind; kind: DeliveryContentKind; tainted: boolean; recipientAddressable: boolean; content: { text: string; safeText: string } }): DeliveryPlan[] {
+  const { conversationKind, kind, tainted, recipientAddressable, content } = input;
+  if (conversationKind === "direct") return [{ targetKind: "direct", audience: "initiator", text: content.text, dedupeSuffix: "" }];
+  const modelText = kind === "question" || kind === "result";
+  if (!modelText || !tainted) return [{ targetKind: "conversation", audience: "conversation", text: content.text, dedupeSuffix: "" }];
+  const plans: DeliveryPlan[] = [{ targetKind: "conversation", audience: "conversation", text: content.safeText, dedupeSuffix: "" }];
+  if (recipientAddressable) plans.push({ targetKind: "direct", audience: "initiator", text: content.text, dedupeSuffix: ":private" });
+  return plans;
+}
+
+export interface ChannelTaskCoordinatorPorts {
+  ledger: ChannelTaskLedger;
+  resolveSender(sender: ChannelSender): { userId: string } | null;
+  admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string };
+  loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
+  policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
+  tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">;
+  owner?: string;
+  now?: () => number;
+  pollMs?: number;
+  staleAfterMs?: number;
+}
+
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean }
+const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
+const CLAIM_LIMIT = 20;
+const WATCH_LIMIT = 200;
+const REBUILD_SCAN = 500;
+const RECEIPT_LIMIT = 500;
+
+/** A queued delivery whose outcome (sent / failed) is still to be written to the task trace. */
+interface PendingReceipt { intakeId: string; userId: string; requestId: string; kind: DeliveryKind }
+
+export class ChannelTaskCoordinator {
+  readonly #p: ChannelTaskCoordinatorPorts;
+  readonly #owner: string;
+  readonly #watch = new Map<string, Watch>();
+  readonly #receipts = new Map<string, PendingReceipt>();
+  #rebuilt = false;
+  /** A task could not be watched because the list was full; the ledger still has it, so it is picked up by a later rebuild. */
+  #overflow = false;
+  #timer: ReturnType<typeof setInterval> | null = null;
+  #running = false;
+  #warned = false;
+
+  constructor(ports: ChannelTaskCoordinatorPorts) {
+    this.#p = ports;
+    this.#owner = ports.owner ?? `console:${randomUUID()}`;
+  }
+
+  start(): void {
+    if (this.#timer !== null) return;
+    const timer = setInterval(() => { void this.tick(); }, this.#p.pollMs ?? 1_000);
+    (timer as { unref?: () => void }).unref?.();
+    this.#timer = timer;
+  }
+  stop(): void {
+    if (this.#timer !== null) clearInterval(this.#timer);
+    this.#timer = null;
+  }
+
+  /** One bounded pass. Never throws and never overlaps itself. */
+  async tick(): Promise<void> {
+    if (this.#running) return;
+    this.#running = true;
+    try {
+      if (!this.#rebuilt || (this.#overflow && this.#watch.size < WATCH_LIMIT)) { this.#overflow = false; this.#rebuild(); this.#rebuilt = true; }
+      await this.#claimPass();
+      await this.#watchPass();
+      this.#receiptPass();
+    } catch {
+      if (!this.#warned) { this.#warned = true; console.warn("VoxLoom channel_coordinator_tick_failed"); }
+    } finally { this.#running = false; }
+  }
+
+  // ---- A. intake ----
+  async #claimPass(): Promise<void> {
+    const rows = this.#p.ledger.claimIntake(this.#owner, { limit: CLAIM_LIMIT, staleAfterMs: this.#p.staleAfterMs ?? 60_000 });
+    for (const row of rows) {
+      try { await this.#handle(row, row.text); } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
+    }
+  }
+
+  #notice(intake: IntakeView, textCode: string): void {
+    this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "rejected", kind: "notice", audience: "conversation", targetKind: "conversation", text: rejectionText(textCode) });
+  }
+
+  #reject(intake: IntakeView, reason: string, textCode: string = reason): void {
+    this.#notice(intake, textCode);
+    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason });
+  }
+
+  /**
+   * The sender's live task here: the newest `task` intake of this exact sender, conversation and Agent whose task belongs to the
+   * freshly resolved user and has not ended. Identity is never loosened: another member, kind or corp never matches.
+   */
+  async #liveTask(intake: IntakeView, userId: string): Promise<{ requestId: string; status: string } | null> {
+    const s = intake.sender;
+    const rows = this.#p.ledger.findOpenIntakeBySender({ clientId: s.clientId, corpId: s.corpId, subjectKind: s.subjectKind, subjectId: s.subjectId,
+      conversationId: intake.conversationId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId });
+    const last = rows.find((r) => r.intakeId !== intake.intakeId && r.outcome === "task");
+    if (last === undefined || last.userId !== userId || last.requestId === null) return null;
+    const { status } = await this.#p.tasks.channelTaskOutcome(userId, last.requestId);
+    return TERMINAL.has(status) ? null : { requestId: last.requestId, status };
+  }
+
+  /** Commands and follow-ups of a conversation with a live task. True when the message was dealt with. */
+  async #followUp(intake: IntakeView, userId: string, text: string): Promise<boolean> {
+    const t = text.trim();
+    const cancel = t === "取消" || t === "取消任务";
+    const fresh = t === "新会话" || t === "新对话";
+    let live: { requestId: string; status: string } | null;
+    try { live = await this.#liveTask(intake, userId); } catch { this.#reject(intake, "service_unavailable"); return true; }
+    const settle = (outcome: "command" | "reply", reason?: string, requestId?: string): void => {
+      this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome, ...(reason === undefined ? {} : { reason }), userId, ...(requestId === undefined ? {} : { requestId }) });
+    };
+    if (cancel) {
+      if (live === null) { this.#notice(intake, "nothing_to_cancel"); settle("command", "nothing_to_cancel"); return true; }
+      try { await this.#p.tasks.cancelTask(userId, live.requestId); } catch { this.#reject(intake, "service_unavailable"); return true; }
+      settle("command", "cancelled", live.requestId);
+      return true;
+    }
+    if (live !== null && !fresh && live.status === "waiting_for_input") {
+      try { await this.#p.tasks.replyChannelTask(userId, live.requestId, text); } catch (error) {
+        const code = error instanceof PersonalControlError ? error.code : null;
+        if (code === "INVALID_INPUT") this.#reject(intake, "input_invalid");
+        else this.#reject(intake, "reply_refused");
+        return true;
+      }
+      settle("reply", undefined, live.requestId);
+      this.#step(userId, live.requestId, "channel.reply", "钉钉消息作为回复送达任务", { chars: Array.from(t).length });
+      return true;
+    }
+    if (live !== null) {
+      const code = live.status === "waiting_for_approval" ? "task_in_progress_approval" : live.status === "waiting_for_account" ? "task_in_progress_account" : "task_in_progress";
+      this.#reject(intake, "task_in_progress", code);
+      return true;
+    }
+    if (fresh) {
+      try { this.#p.ledger.resetSession(this.#p.ledger.openSession(this.#sessionScope(userId, intake)).scopeKey); } catch { this.#reject(intake, "service_unavailable"); return true; }
+      this.#notice(intake, "session_reset");
+      settle("command", "session_reset");
+      return true;
+    }
+    return false;
+  }
+
+  async #handle(intake: IntakeView, text: string): Promise<void> {
+    const who = this.#p.resolveSender(intake.sender);
+    if (who === null) return this.#reject(intake, "sender_unbound");
+    const gate = this.#p.admission({ userId: who.userId, intake });
+    if (!gate.allowed) return this.#reject(intake, gate.reason);
+    const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
+    if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+    if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
+    if (await this.#followUp(intake, who.userId, text)) return;
+    let requestId: string;
+    let session: SessionView;
+    try {
+      session = this.#p.ledger.openSession(this.#sessionScope(who.userId, intake));
+      const view = await this.#p.tasks.admitChannelTask(who.userId, {
+        source: { provider: "dingtalk", connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
+        agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
+        input: text, policy: this.#p.policyFor({ userId: who.userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
+      });
+      requestId = view.request.requestId;
+    } catch (error) {
+      const code = error instanceof PersonalControlError ? error.code : null;
+      return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : "service_unavailable");
+    }
+    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId: who.userId, requestId });
+    this.#step(who.userId, requestId, "channel.ingress", "钉钉消息已转为任务",
+      { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
+    this.#addWatch(intake, who.userId, requestId, session);
+  }
+
+  #sessionScope(userId: string, intake: IntakeView): SessionScope {
+    return { userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId };
+  }
+
+  #addWatch(intake: IntakeView, userId: string, requestId: string, session: SessionView): void {
+    if (this.#watch.has(intake.intakeId)) return;
+    if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false });
+  }
+
+  /** Settled `task` intakes with no terminal delivery yet. */
+  #rebuild(): void {
+    for (const intake of this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "settled" })) {
+      if (intake.outcome !== "task" || intake.userId === null || intake.requestId === null) continue;
+      const keys = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId }).map((d) => d.dedupeKey);
+      if (keys.includes("result") || keys.includes("failure")) continue;
+      // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
+      try { this.#addWatch(intake, intake.userId, intake.requestId, this.#p.ledger.openSession(this.#sessionScope(intake.userId, intake))); } catch { this.#overflow = true; }
+    }
+  }
+
+  // ---- B. watch ----
+  async #watchPass(): Promise<void> {
+    for (const [id, w] of [...this.#watch]) {
+      try { if (await this.#observe(w)) this.#watch.delete(id); } catch { /* retried next tick */ }
+    }
+  }
+
+  /** True when the task is terminal and its message is queued. */
+  async #observe(w: Watch): Promise<boolean> {
+    if (!w.seeded) {
+      // After a restart, deliveries already queued for earlier states must not be queued again.
+      for (const d of this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })) {
+        const [prefix] = d.dedupeKey.split(":");
+        if (d.dedupeKey.endsWith(":private")) continue; // the copy of a numbered delivery, not another one
+        if (prefix === "question" || prefix === "approval" || prefix === "account") w.counts[prefix] += 1;
+      }
+      w.seeded = true;
+    }
+    const outcome = await this.#p.tasks.channelTaskOutcome(w.userId, w.requestId);
+    // Taint goes from unset to set within an epoch and is checked on every observation, not only when the status changes.
+    if (outcome.usedPersonalData) {
+      const current = this.#p.ledger.getSession(w.scopeKey);
+      if (current !== null && current.epoch === w.epoch && current.taintedAt === null) this.#p.ledger.markSessionTainted(w.scopeKey, w.epoch);
+      if (!w.taintNoted) {
+        w.taintNoted = true;
+        this.#step(w.userId, w.requestId, "channel.session_tainted", "任务触及个人数据，此会话的回复不再对群公开", { epoch: w.epoch }, "warn");
+      }
+    }
+    if (outcome.status === w.last) return false;
+    const shortId = w.requestId.slice(0, 8);
+    const kind = w.intake.conversationKind;
+    const status = outcome.status;
+    // Read after the marking above, so the result of the task that first touched personal data is already private.
+    const tainted = outcome.usedPersonalData || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
+    const addressable = w.intake.sender.subjectKind === "staff";
+    const safeStatus = (what: "question" | "result"): string => groupSafeStatus(what, shortId, addressable ? "private" : "console");
+    let queued: { key: string; kind: DeliveryContentKind; plans: DeliveryPlan[] } | null = null;
+    let terminal = false;
+    const restart = w.last === null;
+    const next = (counter: "question" | "approval" | "account"): { n: number; fresh: boolean } => {
+      // First sight of a waiting state after a restart with an earlier delivery of this kind: that one is the current state's.
+      if (restart && w.counts[counter] > 0) return { n: w.counts[counter], fresh: false };
+      return { n: w.counts[counter] + 1, fresh: true };
+    };
+    let robotDecision: RobotDecision = "none";
+    const plan = (what: DeliveryContentKind, text: string, safeText: string): DeliveryPlan[] => {
+      const robot = what === "result" ? { robotId: w.intake.resultRobot?.robotId ?? null, note: w.intake.resultRobotNote } : undefined;
+      const decided = deliveryPlanWithRobot({ conversationKind: kind, kind: what, tainted, recipientAddressable: addressable, content: { text, safeText }, ...(robot === undefined ? {} : { robot }) });
+      robotDecision = decided.robot;
+      return decided.plans;
+    };
+    if (status === "waiting_for_input") {
+      const { n, fresh } = next("question");
+      if (fresh) queued = { key: `question:${n}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
+      w.counts.question = n;
+    } else if (status === "waiting_for_approval") {
+      const { n, fresh } = next("approval");
+      if (fresh) queued = { key: `approval:${n}`, kind: "approval_needed", plans: plan("approval_needed", approvalNeededText(shortId), approvalNeededText(shortId)) };
+      w.counts.approval = n;
+    } else if (status === "waiting_for_account") {
+      const { n, fresh } = next("account");
+      if (fresh) queued = { key: `account:${n}`, kind: "account_needed", plans: plan("account_needed", accountNeededText(shortId), accountNeededText(shortId)) };
+      w.counts.account = n;
+    } else if (status === "completed") {
+      terminal = true;
+      // A result without text has nothing to push, so it never goes to a robot.
+      const text = outcome.resultText === null ? safeStatus("result") : resultText(outcome.resultText);
+      queued = { key: "result", kind: "result", plans: plan("result", text, safeStatus("result")) };
+      if (outcome.resultText === null) { queued.plans = queued.plans.filter((p) => p.targetKind !== "robot"); robotDecision = "none"; }
+    } else if (status === "failed" || status === "cancelled" || status === "unavailable" || status === "unknown") {
+      terminal = true;
+      // A cancelled task's trace reason can land after its status flips; only the owner can cancel, so that is the reason.
+      const text = failureText(outcome.reason ?? (status === "cancelled" ? "owner_cancelled" : status), shortId);
+      queued = { key: "failure", kind: "failure", plans: plan("failure", text, text) };
+    }
+    if (queued !== null) {
+      // The conversation-facing delivery (no suffix) goes in LAST: a restart treats `result` / `failure` as "finished", so the
+      // private copy must already exist by then. Delivery order to the people is therefore: private copy, then the group status.
+      for (const p of [...queued.plans].reverse()) {
+        const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${queued.key}${p.dedupeSuffix}`, kind: queued.kind as DeliveryKind,
+          audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
+        this.#remember(deliveryId, { intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: queued.kind as DeliveryKind });
+        this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
+          { kind: queued.kind, target_kind: p.targetKind, audience: p.audience, chars: p.text.length, tainted, ...(queued.kind === "result" ? { robot: robotDecision } : {}) });
+      }
+    }
+    w.last = status;
+    return terminal;
+  }
+
+  // ---- C. delivery receipts ----
+  #remember(deliveryId: string, receipt: PendingReceipt): void {
+    this.#receipts.set(deliveryId, receipt);
+    while (this.#receipts.size > RECEIPT_LIMIT) this.#receipts.delete(this.#receipts.keys().next().value as string);
+  }
+
+  /** The serve process settles deliveries; the trace learns about it here, also after the task is terminal and unwatched. */
+  #receiptPass(): void {
+    if (this.#receipts.size === 0) return;
+    const byIntake = new Map<string, DeliveryView[]>();
+    for (const [id, r] of [...this.#receipts]) {
+      try {
+        let rows = byIntake.get(r.intakeId);
+        if (rows === undefined) { rows = this.#p.ledger.listDeliveries({ intakeId: r.intakeId }); byIntake.set(r.intakeId, rows); }
+        const d = rows.find((x) => x.deliveryId === id);
+        if (d === undefined) { this.#receipts.delete(id); continue; }
+        if (d.state === "sent") {
+          this.#receipts.delete(id);
+          this.#step(r.userId, r.requestId, "channel.delivered", "已回复钉钉", { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts });
+        } else if (d.state === "failed") {
+          this.#receipts.delete(id);
+          this.#step(r.userId, r.requestId, "channel.delivery_failed", "回复钉钉失败", { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts, error_code: d.errorCode }, "error");
+        }
+      } catch { /* retried next tick */ }
+    }
+  }
+
+  #step(userId: string, taskId: string, kind: string, title: string, detail: Record<string, unknown>, level?: "info" | "warn" | "error"): void {
+    try { this.#p.tasks.recordChannelStep(userId, taskId, { kind, title, detail, ...(level === undefined ? {} : { level }) }); } catch { /* the trace is best effort */ }
+  }
+}
