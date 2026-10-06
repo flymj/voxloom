@@ -14,6 +14,7 @@ import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import type { AccountStore } from "./store.ts";
 import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts";
 import { PrivateTaskParentLink } from "./private-task-channel.ts";
+import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
 import {
   accountWorkerCommand,
@@ -339,6 +340,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
           allowed: () => !this.#closed && !worker.stopped && this.#workers.get(worker.userId) === worker
             && this.#enabled(worker.userId) && typeof worker.child?.send === "function",
           send: response => { if (!worker.stopped) worker.child?.send?.(response); },
+          runEvents: envelope => { parentLinkRunEventsSinkBound()?.(envelope); },
         });
       }
       const environment = accountWorkerEnvironment(layout);

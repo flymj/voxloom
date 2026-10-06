@@ -455,10 +455,11 @@ export function projectWorkerRunEvents(base: RuntimePort, link: { sendRunEvents(
     ...options,
     onOutput: async (event) => {
       await options?.onOutput?.(event);
+      const route = workerRunEventRoute(input);
       link.sendRunEvents({
         type: RUN_USER_EVENTS_ENVELOPE_TYPE,
-        taskId: input.correlationId,
-        runRound: 1,
+        taskId: route.taskId,
+        runRound: route.runRound,
         events: projectOutputEvent(event),
       });
     },
@@ -470,10 +471,33 @@ export function projectWorkerRunEvents(base: RuntimePort, link: { sendRunEvents(
   });
 }
 
+/**
+ * The dispatch wire is the round carrier: a fresh dispatch carries the bare correlationId (round 1) and a reply
+ * resume carries `<correlationId>:reply:<n>` (round n+1); the task id rides in the `personal:<taskId>` session scope.
+ * The root service's round filter drops any other round.
+ */
+function workerRunEventRoute(input: { correlationId: string; sessionScopeId?: string }): { taskId: string; runRound: number } {
+  const [base, ...replies] = input.correlationId.split(":reply:");
+  const runRound = base !== "" && replies.length > 0 && replies.every(part => /^[0-9]+$/.test(part))
+    ? Number(replies[replies.length - 1]) + 1
+    : 1;
+  const scope = input.sessionScopeId ?? "";
+  return { taskId: scope.startsWith("personal:") ? scope.slice("personal:".length) : base ?? "", runRound };
+}
+
 export function parentLinkRunEventsSink(service: { pushRunUserEvents(runRef: string, envelope: unknown): void }) {
   return (envelope: { taskId: string; runRound: number; events: unknown }): void => {
     service.pushRunUserEvents(envelope.taskId, envelope);
   };
+}
+
+let runEventsSinkBound: ReturnType<typeof parentLinkRunEventsSink> | null = null;
+/** The serve root binds this once its personal service exists; account-worker envelopes then reach pushRunUserEvents. */
+export function bindParentLinkRunEventsSink(service: { pushRunUserEvents(runRef: string, envelope: unknown): void } | null): void {
+  runEventsSinkBound = service === null ? null : parentLinkRunEventsSink(service);
+}
+export function parentLinkRunEventsSinkBound(): ReturnType<typeof parentLinkRunEventsSink> | null {
+  return runEventsSinkBound;
 }
 
 export class AppHost {

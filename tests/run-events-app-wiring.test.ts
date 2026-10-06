@@ -1,13 +1,23 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parentLinkRunEventsSink, projectWorkerRunEvents } from "../src/app.ts";
+import { bindParentLinkRunEventsSink, parentLinkRunEventsSink, projectWorkerRunEvents } from "../src/app.ts";
+import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
+import { AccountWorkerManager, type AccountWorkerProcess, type AccountWorkerSpawnOptions } from "../src/accounts/worker-manager.ts";
+import * as tenantLayout from "../src/accounts/tenant-layout.ts";
+import * as proxyModule from "../src/admin/llm-proxy.ts";
 import { attachWorkerPrivateTask, PrivateTaskParentLink } from "../src/accounts/private-task-channel.ts";
+import { RUN_USER_EVENTS_ENVELOPE_TYPE } from "../src/accounts/personal-tools/parent-port.ts";
+import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
+import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import { createCachedSyncStreamPort, type StreamCapabilities } from "../src/accounts/personal-tools/run-events/stream-port-cache.ts";
 import type { DingTalkBindingIpcPort } from "../src/accounts/dingtalk-binding-channel.ts";
 import type { FinalizedSend, MessageTarget, StreamStart, StreamUpdate } from "../src/channels/contracts.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import type { RuntimeOutputEvent } from "../src/domain.ts";
 import type { RuntimePort } from "../src/dispatch/dispatcher.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
@@ -90,6 +100,114 @@ test("worker onOutput projects through sendRunEvents into the root service sink"
   });
   workerLink.close();
   rootLink.stop();
+});
+
+class FakeChild implements AccountWorkerProcess {
+  pid = 123456789; stderr = null; finished = Promise.withResolvers<number>(); exited = this.finished.promise; sent: unknown[] = [];
+  constructor(readonly options: AccountWorkerSpawnOptions) {}
+  send(message: unknown) { this.sent.push(message); }
+  disconnect() { this.options.onDisconnect(); this.finished.resolve(0); }
+  kill() { this.finished.resolve(0); }
+}
+
+test("worker-manager ParentLink forwards worker run-event envelopes into the bound root sink", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-rew-mgr-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const db = new Database(":memory:"); db.exec(ACCOUNT_SCHEMA);
+  cleanups.push(() => db.close());
+  const accounts = new AccountStore(db);
+  const id = crypto.randomUUID();
+  db.query("INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES(?,?,?,?,1,0)").run(id, "tenant", "Test", "unused");
+  const command = spyOn(tenantLayout, "accountWorkerCommand").mockImplementation(() => ["fake-worker"]);
+  const proxy = spyOn(proxyModule, "ensureLlmProxy").mockReturnValue({
+    url: "http://127.0.0.1:1", issueToken: () => "synthetic", revokeToken() {}, grantPrivateModel: () => "synthetic", revokePrivateModel() {}, async stop() {},
+  } as never);
+  cleanups.push(() => { command.mockRestore(); proxy.mockRestore(); });
+  const received: Array<{ runRef: string; envelope: unknown }> = [];
+  bindParentLinkRunEventsSink({ pushRunUserEvents(runRef, envelope) { received.push({ runRef, envelope }); } });
+  cleanups.push(() => bindParentLinkRunEventsSink(null));
+  const children: FakeChild[] = [];
+  const manager = new AccountWorkerManager({ paths: resolvePaths(root, {}), accounts, kind: "serve", provisions: false, privateTaskLedger: () => null,
+    spawn(options) {
+      const child = new FakeChild(options);
+      children.push(child);
+      queueMicrotask(() => options.ipc({ type: "ready", origin: "http://127.0.0.1:12345", token: "a".repeat(32) }));
+      return child;
+    } });
+  cleanups.push(() => manager.close());
+  await manager.ensure(id);
+  children[0]!.options.ipc({ type: RUN_USER_EVENTS_ENVELOPE_TYPE, taskId: "task-77", runRound: 2, events: [{ kind: "body.delta", outputId: "o1", delta: "hi" }] });
+  await new Promise<void>(r => setTimeout(r, 20));
+  expect(received.length).toBe(1);
+  expect(received[0]?.runRef).toBe("task-77");
+  expect(received[0]?.envelope).toEqual({ taskId: "task-77", runRound: 2, events: [{ kind: "body.delta", outputId: "o1", delta: "hi" }] });
+});
+
+test("resume round 2 worker envelope survives the service round filter", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-rew-round-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+    { providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:9", apiKey: "k".repeat(24), apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+  ] });
+  const paths = resolvePaths(root, {});
+  const wires: GenericRunInput[] = [];
+  const round1 = Promise.withResolvers<{ status: string; waitingStatus: string; resultText: string }>();
+  const round2 = Promise.withResolvers<{ status: string; resultText: string }>();
+  let awaits = 0;
+  const link: PersonalExecutorLink = {
+    isLive: () => true,
+    dispatchRun: async ({ input }) => {
+      wires.push(input as unknown as GenericRunInput);
+      return { runRef: String(input.sessionScopeId).slice("personal:".length), runtimeRunId: "rt-1", taskId: "tk-1" };
+    },
+    resumeRun: async (_ref, input) => { wires.push(input as unknown as GenericRunInput); return { runtimeRunId: "rt-1", taskId: "tk-1" }; },
+    runStatus: async () => ({ status: "completed" }),
+    cancelRun: async () => {},
+    awaitRun: async () => {
+      awaits += 1;
+      return awaits === 1 ? round1.promise : round2.promise;
+    },
+    releaseRun: () => {},
+  };
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }) as never,
+    execution: { paths, executor: { link: () => link, boundaryVerified: () => true }, loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", capabilityPacks: ["assistant"], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never },
+  });
+  cleanups.push(() => service.close());
+  const user = crypto.randomUUID();
+  const created = await service.createTask(user, { agent: { ownerAccountId: user, agentId: "agent-1", revision: 1 }, input: "Task MARK-R", idempotencyKey: randomUUID() });
+  const taskId = created.request.requestId;
+  const until = async (pick: (view: PersonalTaskView) => boolean): Promise<PersonalTaskView> => {
+    for (let i = 0; i < 200; i += 1) { const view = await service.task(user, taskId); if (pick(view)) return view; await Bun.sleep(10); }
+    throw new Error("timeout: " + (await service.task(user, taskId)).status);
+  };
+  await until(() => wires.length === 1);
+  const envelopes: Array<{ type: string; taskId: string; runRound: number; events: unknown }> = [];
+  const sink = parentLinkRunEventsSink(service);
+  const workerLink = { sendRunEvents: (envelope: unknown) => { envelopes.push(envelope as never); sink(envelope as never); return true; } };
+  const base: RuntimePort = {
+    resolveIntake: async () => { throw new Error("unused"); },
+    run: async (input, options) => {
+      await options?.onOutput?.({ kind: "delta", outputId: `out-${wires.length}`, delta: `hello-r${wires.length}`, sequence: 1, occurredAt: 1 });
+      return { correlationId: input.correlationId, runtimeSessionId: "s1", runtimeRunId: "rt-1", status: "completed", resultText: "", errorText: "" };
+    },
+  };
+  await projectWorkerRunEvents(base, workerLink).run(wires[0]!, { onOutput: async () => {} });
+  expect(envelopes[0]).toEqual({ type: RUN_USER_EVENTS_ENVELOPE_TYPE, taskId, runRound: 1, events: [{ kind: "body.delta", outputId: "out-1", delta: "hello-r1" }] });
+  round1.resolve({ status: "waiting", waitingStatus: "waiting_user", resultText: "Which project?" });
+  await until(view => view.status === "waiting_for_input");
+  void service.replyChannelTask(user, taskId, "the blue one");
+  await until(() => wires.length === 2);
+  expect(wires[1]?.correlationId).toBe(`${wires[0]?.correlationId}:reply:1`);
+  await projectWorkerRunEvents(base, workerLink).run(wires[1]!, { onOutput: async () => {} });
+  expect(envelopes[1]).toEqual({ type: RUN_USER_EVENTS_ENVELOPE_TYPE, taskId, runRound: 2, events: [{ kind: "body.delta", outputId: "out-2", delta: "hello-r2" }] });
+  round2.resolve({ status: "completed", resultText: "Done." });
+  await until(view => view.status === "completed");
+  const page = service.runEventLog.readPage(taskId, 0, 100);
+  const blob = JSON.stringify(page.events);
+  expect(blob).toContain("hello-r1");
+  expect(blob).toContain("hello-r2");
 });
 
 test("cached sync stream port prefetches over IPC and invalidates on verdict mtime change", async () => {
