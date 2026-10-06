@@ -44,13 +44,16 @@ export const dreamTimeOverrideSchema = dreamTimeSchema
   .or(z.literal("none"))
   .nullable();
 
+// Legacy values (names, paths) stay accepted for compatibility with stored Agents;
+// the run-scope authority already ignores anything that is not a catalog kb_id or
+// a source ref. Only source-prefixed values must be well-formed refs.
 const knowloomKbIdSchema = z
   .string()
   .trim()
   .min(1)
   .max(512)
-  .refine((value) => parseKbRef(value) !== null, {
-    message: "KnowLoom knowledge base must be a KB id or <p:|u:>source/KB id",
+  .refine((value) => !/^[pu]:/u.test(value) || parseKbRef(value) !== null, {
+    message: "Source-prefixed KnowLoom refs must be p:<knowledgeId>/<kbId> or u:<sourceId>/<kbId>",
   });
 export const knowloomKbsSchema = z
   .array(knowloomKbIdSchema)
