@@ -18,6 +18,58 @@ export const DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS = 5_000;
 export const DEFAULT_MAX_CONCURRENT_INBOX = 4;
 export const MAX_CONCURRENT_INBOX = 32;
 
+export const KNOWLEDGE_SOURCE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/u;
+export const MAX_KNOWLEDGE_SOURCES = 32;
+
+/**
+ * Normalize a user KB source MCP URL. http is only for loopback hosts; every
+ * other host must use https. No credentials, query or hash; the path must end
+ * with /mcp (normalized to /mcp/).
+ */
+export function normalizeKnowledgeSourceUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new Error("knowledge source URL must be a valid URL");
+  }
+  const host = url.hostname.replace(/^\[|\]$/gu, "");
+  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  if (url.protocol === "http:") {
+    if (!loopback) throw new Error("knowledge source URL must use https unless it is loopback");
+  } else if (url.protocol !== "https:") {
+    throw new Error("knowledge source URL must use http or https");
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new Error("knowledge source URL must not contain credentials");
+  }
+  if (url.search !== "" || url.hash !== "") {
+    throw new Error("knowledge source URL must not contain a query or fragment");
+  }
+  if (!/\/mcp\/?$/u.test(url.pathname)) {
+    throw new Error("knowledge source URL path must end with /mcp");
+  }
+  url.pathname = url.pathname.replace(/\/mcp\/?$/u, "/mcp/");
+  return url.toString();
+}
+
+const knowledgeSourceSchema = z
+  .object({
+    sourceId: z.string().regex(KNOWLEDGE_SOURCE_ID_PATTERN),
+    label: z.string().trim().min(1).max(200),
+    url: z.string().max(2_000).transform((value, context) => {
+      try {
+        return normalizeKnowledgeSourceUrl(value);
+      } catch (error) {
+        context.addIssue({ code: "custom", message: (error as Error).message });
+        return z.NEVER;
+      }
+    }),
+  })
+  .strict();
+
+export type KnowledgeSourceSetting = z.output<typeof knowledgeSourceSchema>;
+
 const settingsSchema = z
   .object({
     schemaVersion: z.literal(1).default(1),
@@ -45,6 +97,14 @@ const settingsSchema = z
       .max(MAX_CONCURRENT_INBOX)
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
     webAccessEnabled: z.boolean().default(false),
+    knowledgeSources: z
+      .array(knowledgeSourceSchema)
+      .max(MAX_KNOWLEDGE_SOURCES)
+      .default([])
+      .refine(
+        (items) => new Set(items.map((item) => item.sourceId)).size === items.length,
+        "knowledge source ids must be unique",
+      ),
   })
   .strict();
 
@@ -91,6 +151,7 @@ export function writeSettings(
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
     webAccessEnabled?: boolean | undefined;
+    knowledgeSources?: KnowledgeSourceSetting[] | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -109,6 +170,9 @@ export function writeSettings(
   }
   if (patch.webAccessEnabled !== undefined) {
     next.webAccessEnabled = patch.webAccessEnabled;
+  }
+  if (patch.knowledgeSources !== undefined) {
+    next.knowledgeSources = patch.knowledgeSources;
   }
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);

@@ -76,6 +76,15 @@ function parseDocument(text: string): CredentialDocument {
   return { schemaVersion: 1, values };
 }
 
+export const KNOWLEDGE_SOURCE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/u;
+
+function knowledgeSourceRef(sourceId: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(sourceId)) {
+    throw new Error("knowledge source id is invalid");
+  }
+  return `knowledge-source:${sourceId}`;
+}
+
 export class CredentialStore {
   private constructor(private readonly path: string) {}
 
@@ -147,6 +156,36 @@ export class CredentialStore {
       const document = this.read();
       if (!(normalizedRef in document.values)) return;
       delete document.values[normalizedRef];
+      this.writeDocument(document);
+    });
+  }
+
+  /** Per-source KB MCP bearer tokens live under `knowledge-source:<sourceId>`. */
+  putKnowledgeSourceToken(sourceId: string, token: string): number {
+    const ref = knowledgeSourceRef(sourceId);
+    const normalized = token.trim();
+    if (!KNOWLEDGE_SOURCE_TOKEN_PATTERN.test(normalized)) {
+      throw new Error("knowledge source token is invalid");
+    }
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[ref]?.generation ?? 0) + 1;
+      document.values[ref] = { value: normalized, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getKnowledgeSourceToken(sourceId: string): string | null {
+    return this.read().values[knowledgeSourceRef(sourceId)]?.value ?? null;
+  }
+
+  deleteKnowledgeSourceToken(sourceId: string): void {
+    const ref = knowledgeSourceRef(sourceId);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(ref in document.values)) return;
+      delete document.values[ref];
       this.writeDocument(document);
     });
   }
