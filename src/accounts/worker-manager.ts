@@ -351,7 +351,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         });
         worker.privateTask = new PrivateTaskParentLink({
           streams: worker.privateStreams,
-          accountId: worker.userId, layout: prepared, ledger,
+          accountId: worker.userId, layout: prepared, ledger, ingressIsolated: this.#localExecutionDisabled,
           allowed: () => !this.#closed && !worker.stopped && this.#workers.get(worker.userId) === worker
             && this.#enabled(worker.userId) && typeof worker.child?.send === "function",
           send: response => { if (!worker.stopped) worker.child?.send?.(response); },

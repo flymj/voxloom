@@ -166,6 +166,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
   voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes and deliveries, never message text or ids
   voxloom [--data-dir PATH] personal channel-users list|add --user UUID|remove --user UUID [--json]  # the single-user-phase gate for DingTalk private tasks (channelTaskUsers); empty means closed
+  voxloom [--data-dir PATH] personal channel-access show|set --mode allowlist|bound_users [--json]  # multi-user DingTalk private tasks (design 6A); bound_users needs every hard gate; restart serve and Console after set
+  voxloom [--data-dir PATH] personal local-execution show|set --mode allowed|disabled [--json]  # disabled turns off coding tasks and write-capable conversations under the admin account; restart every instance
+  voxloom [--data-dir PATH] personal task-mode list|approve --account UUID --installation ID|revoke --account UUID --installation ID [--json]  # approve another account's Agent (pins its revision) for private tasks
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
@@ -2583,6 +2586,29 @@ export async function runCli(
         const { runChannelUsers, renderChannelUsers } = await import("./accounts/personal-tools/channel-cli.ts");
         const report = runChannelUsers({ paths: invocation.paths, action, user: options.values.get("--user") });
         return success(invocation.json ? report : renderChannelUsers(report), invocation.json);
+      }
+      if (args[0] === "channel-access" || args[0] === "local-execution") {
+        const access = args[0] === "channel-access";
+        const action = args[1];
+        if (action !== "show" && action !== "set") throw new Error(`usage: personal ${args[0]} show|set --mode ${access ? "allowlist|bound_users" : "allowed|disabled"}`);
+        const options = parseOptions(args.slice(2), ["--mode"], []);
+        const mod = await import("./accounts/personal-tools/channel-access-cli.ts");
+        const mode = options.values.get("--mode");
+        if (action === "set" && mode === undefined) throw new Error("--mode is required for set");
+        if (access) {
+          const report = mod.runChannelAccess({ paths: invocation.paths, action, mode });
+          return success(invocation.json ? report : mod.renderChannelAccess(report), invocation.json);
+        }
+        const report = mod.runLocalExecution({ paths: invocation.paths, action, mode });
+        return success(invocation.json ? report : mod.renderLocalExecution(report), invocation.json);
+      }
+      if (args[0] === "task-mode") {
+        const action = args[1];
+        if (action !== "list" && action !== "approve" && action !== "revoke") throw new Error("usage: personal task-mode list|approve --account UUID --installation ID|revoke --account UUID --installation ID");
+        const options = parseOptions(args.slice(2), ["--account", "--installation"], []);
+        const mod = await import("./accounts/personal-tools/channel-access-cli.ts");
+        const report = mod.runTaskMode({ paths: invocation.paths, action, account: options.values.get("--account"), installation: options.values.get("--installation") });
+        return success(invocation.json ? report : mod.renderTaskMode(report), invocation.json);
       }
       if (args[0] !== "recover") throw new Error("unknown personal command");
       const options = parseOptions(args.slice(1), ["--user", "--provider"], ["--dry-run"]);

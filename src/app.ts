@@ -949,10 +949,10 @@ export class AppHost {
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         ...(channelLedger === null ? {} : {
-          privateTaskIntake: { port: createLedgerIntakePort(channelLedger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+          privateTaskIntake: { port: createLedgerIntakePort(channelLedger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
         }),
         ...(privateTaskWorker === null || workerAccountId === undefined ? {} : {
-          privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId },
+          privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId, ingressIsolated: localExecutionDisabled },
         }),
         registry,
         runtime: privateTaskWorker === null ? runtime : projectWorkerRunEvents(runtime, privateTaskWorker),

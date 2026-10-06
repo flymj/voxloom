@@ -14,6 +14,7 @@
  * endpoint (none is added), so the command cannot prove the session; it reports a warning together with the probes it could
  * do (service state, a connect-only socket probe that writes nothing).
  */
+import { runChannelAccess } from "../accounts/personal-tools/channel-access-cli.ts";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -147,6 +148,12 @@ export interface ChannelTaskSnapshot {
   users: number | null;
   /** Enabled installations in `private_task` mode. */
   installations: number | null;
+  /** Multi-user gates; absent or null in `allowlist` mode (the items are then skipped). `null` fields mean "could not be read". */
+  multiUser?: null | {
+    localExecution: "allowed" | "disabled" | null;
+    pool: { reason: string | null; entries: Array<{ report: string }>; isolation: string } | null;
+    approvals: { count: number; reason: string | null } | null;
+  };
   ledger: { kind: "absent" } | { kind: "unavailable" } | { kind: "ok"; oldestQueuedIntakeAt: number | null; oldestStuckDeliveryAt: number | null };
 }
 const INTAKE_STALE_MS = 60_000;
@@ -156,6 +163,13 @@ const DELIVERY_STUCK_MS = 5 * 60_000;
 export function readChannelTaskSnapshot(root: string, now: number): ChannelTaskSnapshot {
   let users: number | null;
   try { users = readSettings(resolvePaths(root, {})).channelTaskUsers.length; } catch { users = null; }
+  let multiUser: ChannelTaskSnapshot["multiUser"] = null;
+  try {
+    const report = runChannelAccess({ paths: resolvePaths(root, {}), action: "show" });
+    if (report.gates !== null) multiUser = { localExecution: report.gates.localExecution, pool: report.gates.pool, approvals: report.gates.approvals };
+  } catch {
+    try { multiUser = readSettings(resolvePaths(root, {})).channelTaskAccess === "bound_users" ? { localExecution: null, pool: null, approvals: null } : null; } catch { multiUser = null; }
+  }
   let installations: number | null = null;
   let registry: Registry | null = null;
   try {
@@ -633,7 +647,27 @@ function checkChannelTasks(root: string, deps: TrialDeps): TrialItem[] {
       `${stale ? "有入口消息排队超过 60 秒（Console 可能没有在消费）" : ""}${stale && stuck ? "；" : ""}${stuck ? "有投递停在待发/发送中超过 5 分钟（serve 可能没有在发送）" : ""}。`,
       "确认 Console 与 serve 都在运行；用 voxloom personal intake 查看原因码。")
     : item("channel_ledger", titles[2], "ok", "没有积压的入口消息或停滞的投递。");
-  return [users, installs, ledgerItem];
+    return [users, installs, ledgerItem, ...checkMultiUserGates(snap.multiUser ?? null)];
+}
+
+function checkMultiUserGates(multi: NonNullable<ChannelTaskSnapshot["multiUser"]> | null): TrialItem[] {
+  const titles = ["多人模式：本机执行", "多人模式：专属执行服务", "多人模式：任务模式批准"] as const;
+  // Allowlist mode: the gates do not apply, so nothing is shown and the section stays exactly as before.
+  if (multi === null) return [];
+  const local = multi.localExecution === null ? item("channel_access_local", titles[0], "warn", "无法读取 settings.json。", "确认 settings.json 是合法 JSON。")
+    : multi.localExecution === "disabled" ? item("channel_access_local", titles[0], "ok", "localExecution 已是 disabled（serve 与 Console 仍须在此设置下重启过）。")
+    : item("channel_access_local", titles[0], "fail", "bound_users 模式要求 localExecution 为 disabled（local_execution_enabled），现在是 allowed，所有请求都会被拒绝。",
+      "voxloom personal local-execution set --mode disabled，然后重启 serve 和 Console。");
+  const p = multi.pool;
+  const bad = p === null ? null : p.reason ?? (p.isolation === "ok" && p.entries.every((e) => e.report === "ok") ? null : p.isolation !== "ok" ? p.isolation : (p.entries.find((e) => e.report !== "ok")?.report ?? "unknown"));
+  const pool = p === null ? item("channel_access_pool", titles[1], "warn", "无法只读读取专属执行服务池。", "确认 control/executor-pool.json 存在且权限为 0600。")
+    : bad === null ? item("channel_access_pool", titles[1], "ok", `${p.entries.length} 个专属执行服务，边界报告全部有效且 OS 账号两两不同。`)
+    : item("channel_access_pool", titles[1], "fail", `专属执行服务池未通过检查（${bad}）。`, "按 deploy/agent-executor/README.md 为每位用户配置独立执行服务并生成边界报告。");
+  const a = multi.approvals;
+  const approvals = a === null ? item("channel_access_approvals", titles[2], "warn", "无法只读读取任务模式批准。", "确认 control/task-mode-approvals.json 权限为 0600。")
+    : a.reason !== null ? item("channel_access_approvals", titles[2], "fail", `任务模式批准文件不可用（${a.reason}），他人的 Agent 都不会被批准。`, "修复或删除该文件后用 voxloom personal task-mode approve 重新批准。")
+    : item("channel_access_approvals", titles[2], "ok", `${a.count} 条任务模式批准（只有使用他人 Agent 时才需要）。`);
+  return [local, pool, approvals];
 }
 
 /** What blocks a personal task, read from the (real, un-relaxed) item statuses. */

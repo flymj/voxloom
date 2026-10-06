@@ -196,7 +196,8 @@ export interface DispatcherDependencies {
   admitInbox?: (inboxId: string) => boolean;
   onRuntimeStarted?: (inboxId: string, started: { runtimeSessionId: string; runtimeRunId: string }) => Promise<void>;
   /** Where messages for `private_task` installations go; absent means such installations answer "unavailable". */
-  privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string };
+  /** `ingressIsolated`: this process resolved `localExecution` as disabled at its own start; stamped on every intake row. */
+  privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string; ingressIsolated?: boolean };
 }
 
 function errorText(error: unknown): string {
@@ -2103,7 +2104,7 @@ export class Dispatcher {
     } else if (decision.action === "submit") {
       let created: boolean | null = null;
       try {
-        if (configured !== undefined) created = (await configured.port.submit(decision.input)).created;
+        if (configured !== undefined) created = (await configured.port.submit({ ...decision.input, ingressIsolated: configured.ingressIsolated === true })).created;
       } catch {
         created = null;
       }

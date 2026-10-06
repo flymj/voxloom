@@ -67,6 +67,28 @@ describe("storage", () => {
     const db = new Database(dbPath(root)); db.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION + 1}`); db.close();
     expect(code(() => ChannelTaskLedger.open(root))).toBe("UNAVAILABLE");
   });
+  test("ingress_isolated: default 0, stamped, first write wins on redelivery, v3 database migrates", () => {
+    const root = tmp();
+    const l = ledger(root);
+    const plain = l.submitIntake(intake({ messageId: "a" })).intakeId;
+    const stamped = l.submitIntake(intake({ messageId: "b", ingressIsolated: true })).intakeId;
+    expect(l.getIntake(plain)?.ingressIsolated).toBe(false);
+    expect(l.getIntake(stamped)?.ingressIsolated).toBe(true);
+    expect(l.submitIntake(intake({ messageId: "b", ingressIsolated: false })).created).toBe(false);
+    expect(l.submitIntake(intake({ messageId: "a", ingressIsolated: true })).created).toBe(false);
+    expect(l.getIntake(stamped)?.ingressIsolated).toBe(true);
+    expect(l.getIntake(plain)?.ingressIsolated).toBe(false);
+    expect(code(() => l.submitIntake(intake({ messageId: "c", ingressIsolated: "yes" as never })))).toBe("INVALID_INPUT");
+    l.close();
+    const db = new Database(dbPath(root));
+    db.exec("DROP TABLE stream_record; ALTER TABLE intake DROP COLUMN images_json; ALTER TABLE intake DROP COLUMN ingress_isolated; PRAGMA user_version=3");
+    db.close();
+    const again = ledger(root);
+    expect(again.getIntake(plain)?.ingressIsolated).toBe(false);
+    expect(again.submitIntake(intake({ messageId: "d", ingressIsolated: true })).created).toBe(true);
+    expect(raw(root).query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
+    again.close();
+  });
   test("reopening keeps data", () => {
     const root = tmp();
     const a = ledger(root); const { intakeId } = a.submitIntake(intake()); a.close();
@@ -531,4 +553,60 @@ describe("parked intake (pending_binding)", () => {
     l.expireParkedIntake({ now: clock, limit: 10 });
     expect(l.prune({ olderThanMs: 0 }).intake).toBe(1);
   });
+});
+
+
+describe("independent release-line migrations", () => {
+  // GitLab v4/v5/v6 added streams/fallback/images; Origin v4/v5/v6 added
+  // ingress isolation/streams/fallback. Equal versions do not mean equal schemas.
+  for (const line of ["GitLab", "Origin"] as const) for (const version of [1, 2, 3, 4, 5, 6]) {
+    test(`${line} v${version} upgrades to v7 preserving queued requests, sessions and stream state`, () => {
+      const root = tmp(); const l = ledger(root);
+      const hasIngress = line === "Origin" && version >= 4;
+      const hasStreams = version >= (line === "GitLab" ? 4 : 5);
+      const hasFallback = version >= (line === "GitLab" ? 5 : 6);
+      const hasImages = line === "GitLab" && version >= 6;
+      const image = { mime: "image/png", filename: "private.png", dataBase64: "AQID" };
+      const input = intake({ ingressIsolated: hasIngress, ...(hasImages ? { images: [image] } : {}) });
+      const { intakeId } = l.submitIntake(input);
+      const { deliveryId } = l.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "conversation", text: "queued receipt" });
+      const sessionKey = { userId: OWNER, agentOwnerId: OWNER, agentId: input.agentId, connectionScope: "dingtalk:app:corp", conversationId: input.conversationId };
+      const session = l.openSession(sessionKey);
+      l.markSessionTainted(session.scopeKey, session.epoch);
+      l.ensureStreamRecord({ streamId: "retained-stream", intakeId, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
+      l.publishStreamVersion("retained-stream", 3, "draft");
+      l.close();
+      const db = new Database(dbPath(root));
+      if (version === 1) db.exec("DROP TABLE sessions;");
+      if (version < 3) for (const name of ["result_robot_id", "result_robot_binding_id", "result_robot_note"]) db.exec(`ALTER TABLE intake DROP COLUMN ${name};`);
+      if (!hasIngress) db.exec("ALTER TABLE intake DROP COLUMN ingress_isolated;");
+      if (!hasImages) db.exec("ALTER TABLE intake DROP COLUMN images_json;");
+      if (!hasStreams) db.exec("DROP TABLE stream_record;");
+      else if (!hasFallback) db.exec("ALTER TABLE stream_record DROP COLUMN fallback_state;");
+      else db.exec("UPDATE stream_record SET fallback_state='required';");
+      db.exec(`PRAGMA user_version=${version}`);
+      db.close();
+
+      const upgraded = ledger(root);
+      expect(upgraded.getIntake(intakeId)).toMatchObject({ state: "queued", ingressIsolated: hasIngress });
+      expect(JSON.stringify(upgraded.listIntake({ limit: 10 }))).not.toContain("AQID");
+      expect(upgraded.submitIntake(input)).toEqual({ intakeId, created: false });
+      const [claimed] = upgraded.claimIntake("upgrade", { limit: 1, staleAfterMs: 1000 });
+      expect(claimed).toMatchObject({ intakeId, text: input.text, ingressIsolated: hasIngress });
+      expect(claimed?.images ?? []).toEqual(hasImages ? [image] : []);
+      expect(upgraded.listDeliveries({ intakeId })).toMatchObject([{ deliveryId, state: "queued" }]);
+      const restored = upgraded.openSession(sessionKey);
+      expect(restored.epoch).toBe(session.epoch);
+      expect(restored.taintedAt).toBe(version === 1 ? null : clock);
+      if (hasStreams) expect(upgraded.streamRecord("retained-stream")).toMatchObject({ targetVersion: 3, fallbackState: hasFallback ? "required" : "none" });
+      else expect(upgraded.streamRecord("retained-stream")).toBeNull();
+      upgraded.ensureStreamRecord({ streamId: "new-stream", intakeId, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
+      expect(upgraded.streamRecord("new-stream")?.fallbackState).toBe("none");
+      const raw = new Database(dbPath(root), { readonly: true });
+      expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(7);
+      expect(raw.query<{ images_json: string | null }, [string]>("SELECT images_json FROM intake WHERE intake_id=?").get(intakeId)?.images_json).toBe(hasImages ? JSON.stringify([image]) : null);
+      raw.close(); upgraded.close();
+      expect(ledger(root).getIntake(intakeId)?.state).toBe("claimed");
+    });
+  }
 });

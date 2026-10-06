@@ -121,6 +121,11 @@ const settingsSchema = z
      * the administrator's OS account (read-only conversation runs and no coding executors). Read once at start.
      */
     localExecution: z.enum(["allowed", "disabled"]).default("allowed"),
+    /**
+     * Who may start channel private tasks: `allowlist` (default) uses `channelTaskUsers`; `bound_users` admits any bound,
+     * enabled user but only while every multi-user gate holds (see channel-admission.ts). Read on every decision.
+     */
+    channelTaskAccess: z.enum(["allowlist", "bound_users"]).default("allowlist"),
   })
   .strict();
 
@@ -171,6 +176,7 @@ export function writeSettings(
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
     channelTaskUsers?: string[] | undefined;
     localExecution?: "allowed" | "disabled" | undefined;
+    channelTaskAccess?: "allowlist" | "bound_users" | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -201,6 +207,9 @@ export function writeSettings(
   }
   if (patch.localExecution !== undefined) {
     next.localExecution = patch.localExecution;
+  }
+  if (patch.channelTaskAccess !== undefined) {
+    next.channelTaskAccess = patch.channelTaskAccess;
   }
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);

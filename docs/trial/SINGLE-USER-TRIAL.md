@@ -362,6 +362,24 @@ voxloom trial check                     # 其中「钉钉私有任务」一节�
 - Agent 配置的知识库在执行服务里不可用。
 - 重启 Console 或执行服务时正在运行的任务会如实失败；给同一聊天再发一条消息即可继续。
 
+### 10.2 多人模式（尚需在真实主机上验证）
+
+多人模式（`channelTaskAccess` 设为 `bound_users`）让任何已绑定且启用的用户都能用钉钉发起私有任务，但每条请求都要同时满足全部硬条件，缺一就按固定原因码拒绝并如实回复到对话里。它没有任何绕过开关，唯一的退路是切回默认的 `allowlist`。
+
+**开启步骤（按顺序）**
+
+1. `voxloom personal local-execution set --mode disabled`：关闭管理员账号下的本机执行。
+2. 为每位要用的用户配置一个专属执行服务（独立 OS 账号、独立边界报告），写入 `control/executor-pool.json`，步骤见 `deploy/agent-executor/README.md`。
+3. 如果有人要用别人账号下的 Agent：`voxloom personal task-mode approve --account UUID --installation ID`。命令会打印 Agent 名称、版本和指令摘要，请确认后再批准；指令一改，版本变化，批准自动失效。自己账号的 Agent 和平台自有的安装不需要批准。
+4. `voxloom personal channel-access set --mode bound_users`，再用 `voxloom personal channel-access show` 和 `trial check` 核对每一项。
+5. 重启 serve 和 Console。运行中改设置不会让已启动的进程生效，未重启的进程会以 `ingress_not_isolated` 或 `console_not_isolated` 拒绝请求。
+
+**代价**：`localExecution` 为 `disabled` 时，管理员账号下的编码任务和带写权限的对话都不可用，`voxloom doctor --deep` 也会拒绝运行。
+
+**未绑定的同事**：请求会保留 15 分钟，并提示对方去绑定；绑定完成后请求自动继续，超时则作废，需要绑定后重发。
+
+**验证状态**：这个模式目前只通过本仓库的测试验证，没有在真实的多用户主机上跑过。上线前请先用两位真实用户按上面的步骤走一遍。
+
 ## 11. 出问题时
 
 ### 11.1 先看执行轨迹

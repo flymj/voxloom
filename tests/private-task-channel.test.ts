@@ -57,6 +57,20 @@ function fixture() {
   return { root, layout, accountId, ledger, agent, inst, plain, otherConn, input, ask, sql, sent, ctx };
 }
 
+describe("ingress stamp over the worker IPC", () => {
+  test("the root stamps from its own flag and ignores the worker message", () => {
+    for (const [root, claimed, expected] of [[false, true, false], [true, false, true], [undefined, true, false]] as const) {
+      const f = fixture();
+      const sent: unknown[] = [];
+      const ctx = { ...f.ctx(), send: (m: unknown) => { sent.push(m); }, ...(root === undefined ? {} : { ingressIsolated: root }) };
+      const input = f.input({ messageId: `m-${String(root)}`, ingressIsolated: claimed });
+      handlePrivateTaskIntake({ type: "private_task_intake", requestId: "r1", input }, ctx);
+      expect(sent[0]).toMatchObject({ result: "ok", created: true });
+      expect(f.ledger.listIntake({ limit: 5 }).map((row) => row.ingressIsolated)).toEqual([expected]);
+    }
+  });
+});
+
 describe("result robot over the worker IPC", () => {
   function withRobot(f: ReturnType<typeof fixture>) {
     const registry = Registry.open(f.layout.paths.registryDb);

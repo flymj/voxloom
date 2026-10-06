@@ -1,4 +1,5 @@
 import { llmGateway } from "@aerie/agent-core";
+import { resolveLocalExecution } from "./config/local-execution.ts";
 import {
   existsSync,
   mkdirSync,
@@ -2175,6 +2176,10 @@ export async function runDoctor(
   credentials: CredentialStore,
   deep: boolean,
 ): Promise<DoctorReport> {
+  // Deep doctor runs model-controlled commands in this (administrator) process: refuse before any fixture when local execution is off.
+  if (deep && resolveLocalExecution(paths, process.env).disabled) {
+    throw new Error("doctor --deep is refused: localExecution is disabled, and the deep check runs model-controlled commands locally. Run plain `doctor`, or set localExecution to allowed first.");
+  }
   const connectionReadiness = collectConnectionReadiness(registry, credentials);
   const issues = [...connectionReadiness.issues];
   const workspaceInspection = inspectWorkspaceSummary(paths, registry);

@@ -28,7 +28,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 6;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 7;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
 export const PARKED_PER_IDENTITY = 5;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
@@ -62,6 +62,8 @@ export interface SubmitIntakeInput {
   /** Host-decided at ingress from the person's own words; never model output. First write wins on redelivery. */
   resultRobot?: { robotId: string; bindingId: string } | null;
   resultRobotNote?: ResultRobotNote | null;
+  /** Stamped by the process that took the message: it had resolved `localExecution` as disabled at its own start. First write wins. */
+  ingressIsolated?: boolean;
 }
 export const RESULT_ROBOT_NOTES = ["robot_ambiguous", "robot_unknown"] as const;
 export type ResultRobotNote = typeof RESULT_ROBOT_NOTES[number];
@@ -94,6 +96,7 @@ export interface IntakeView {
   expiresAt: number | null;
   resultRobot: { robotId: string; bindingId: string } | null;
   resultRobotNote: ResultRobotNote | null;
+  ingressIsolated: boolean;
 }
 export interface ClaimedIntake extends IntakeView { text: string; images?: readonly RuntimeImageAttachment[] }
 export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number }
@@ -266,7 +269,8 @@ CREATE TABLE intake (
   expires_at INTEGER,
   result_robot_id TEXT,
   result_robot_binding_id TEXT,
-  result_robot_note TEXT
+  result_robot_note TEXT,
+  ingress_isolated INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
 CREATE INDEX intake_sender ON intake(client_id, corp_id, subject_kind, subject_id, conversation_id, agent_owner_id, agent_id, updated_at);
@@ -341,12 +345,8 @@ CREATE TABLE sessions (
 ) STRICT;
 `;
 /** v3: the host-decided robot the final result may also go to (nullable), and a fixed note code for the person. */
-const RESULT_ROBOT_MIGRATION = `
-ALTER TABLE intake ADD COLUMN result_robot_id TEXT;
-ALTER TABLE intake ADD COLUMN result_robot_binding_id TEXT;
-ALTER TABLE intake ADD COLUMN result_robot_note TEXT;
-`;
-/** v4: one durable record per task stream; the version barrier keeps card updates monotonic and terminal-final. */
+const RESULT_ROBOT_COLUMNS = ["result_robot_id", "result_robot_binding_id", "result_robot_note"] as const;
+/** GitLab v4 / Origin v5: one durable record per task stream; the version barrier keeps card updates monotonic and terminal-final. */
 const STREAM_RECORD_MIGRATION = `
 CREATE TABLE IF NOT EXISTS stream_record (
   stream_id TEXT PRIMARY KEY NOT NULL,
@@ -371,6 +371,24 @@ CREATE TABLE IF NOT EXISTS stream_record (
 CREATE INDEX IF NOT EXISTS stream_record_intake ON stream_record(intake_id);
 `;
 const STREAM_FALLBACK_MIGRATION = "ALTER TABLE stream_record ADD COLUMN fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent'));";
+/** Origin v4 / GitLab v7: whether the ingress process had local execution disabled at its start (the multi-user gate evidence). */
+const INGRESS_ISOLATED_MIGRATION = `
+ALTER TABLE intake ADD COLUMN ingress_isolated INTEGER NOT NULL DEFAULT 0;
+`;
+/** The independent release lines used v4–v6 for different additions. Inspect the actual
+ * schema inside the migration transaction, preserving existing image and stream data. */
+function migrateLegacySchema(db: Database): void {
+  const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
+  if (!tables.has("intake") || !tables.has("outbox")) fail("UNAVAILABLE");
+  if (!tables.has("sessions")) db.exec(SESSIONS_SCHEMA);
+  const intakeColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name));
+  for (const column of RESULT_ROBOT_COLUMNS) if (!intakeColumns.has(column)) db.exec(`ALTER TABLE intake ADD COLUMN ${column} TEXT;`);
+  if (!intakeColumns.has("ingress_isolated")) db.exec(INGRESS_ISOLATED_MIGRATION);
+  if (!intakeColumns.has("images_json")) db.exec("ALTER TABLE intake ADD COLUMN images_json TEXT;");
+  if (!tables.has("stream_record")) db.exec(STREAM_RECORD_MIGRATION);
+  const streamColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(stream_record)").all().map(row => row.name));
+  if (!streamColumns.has("fallback_state")) db.exec(STREAM_FALLBACK_MIGRATION);
+}
 interface SessionRow { scope_key: string; epoch: number; tainted_at: number | null }
 const SCOPE_KEY = /^[a-f0-9]{64}$/;
 function sessionView(r: SessionRow): SessionView {
@@ -386,6 +404,7 @@ interface IntakeRow {
   state: IntakeState; claim_owner: string | null; claimed_at: number | null; outcome: IntakeOutcome | null; reason: string | null;
   user_id: string | null; request_id: string | null; received_at: number; updated_at: number; expires_at: number | null;
   result_robot_id: string | null; result_robot_binding_id: string | null; result_robot_note: ResultRobotNote | null;
+  ingress_isolated: number;
 }
 interface OutboxRow {
   delivery_id: string; intake_id: string; request_id: string | null; seq: number; dedupe_key: string; kind: DeliveryKind;
@@ -413,6 +432,7 @@ function intakeView(r: IntakeRow): IntakeView {
     userId: r.user_id, requestId: r.request_id, receivedAt: r.received_at, updatedAt: r.updated_at, expiresAt: r.expires_at,
     resultRobot: r.result_robot_id !== null && r.result_robot_binding_id !== null ? { robotId: r.result_robot_id, bindingId: r.result_robot_binding_id } : null,
     resultRobotNote: r.result_robot_note,
+    ingressIsolated: r.ingress_isolated === 1,
   };
 }
 function deliveryView(r: OutboxRow): DeliveryView {
@@ -439,7 +459,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note";
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated";
 const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at";
 
 function guarded<T>(fn: () => T): T {
@@ -487,7 +507,7 @@ export class ChannelTaskLedger {
         const database = db;
         database.exec("PRAGMA busy_timeout=5000;");
         const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
-        if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+        if (!Number.isInteger(version) || version < 0 || version > CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         database.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
         database.transaction(() => {
           const again = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
@@ -496,12 +516,8 @@ export class ChannelTaskLedger {
             database.exec(SCHEMA);
             database.exec(SESSIONS_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
-          } else if (again === 1 || again === 2 || again === 3 || again === 4 || again === 5) {
-            if (again === 1) database.exec(SESSIONS_SCHEMA);
-            if (again === 1 || again === 2) database.exec(RESULT_ROBOT_MIGRATION);
-            if (again < 4) database.exec(STREAM_RECORD_MIGRATION);
-            if (again < 5) database.exec(STREAM_FALLBACK_MIGRATION);
-            database.exec("ALTER TABLE intake ADD COLUMN images_json TEXT;");
+          } else if (again >= 1 && again < CHANNEL_LEDGER_SCHEMA_VERSION) {
+            migrateLegacySchema(database);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         }).immediate();
@@ -552,7 +568,7 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote"]);
+      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated"]);
     const provider = oneOf(i.provider, PROVIDERS);
     const who = sender(i.sender);
     const row = {
@@ -568,6 +584,8 @@ export class ChannelTaskLedger {
     const resultRobot = robot === null ? null : { robotId: ident(robot.robotId), bindingId: ident(robot.bindingId) };
     const robotNote = i.resultRobotNote === undefined || i.resultRobotNote === null ? null : oneOf(i.resultRobotNote, RESULT_ROBOT_NOTES);
     if (resultRobot !== null && robotNote !== null) fail("INVALID_INPUT");
+    if (i.ingressIsolated !== undefined && typeof i.ingressIsolated !== "boolean") fail("INVALID_INPUT");
+    const ingressIsolated = i.ingressIsolated === true ? 1 : 0;
     const scope = connectionScope(provider, who);
     const sourceKey = JSON.stringify([provider, scope, row.conversation, row.message, row.owner, row.agent]);
     const bodyDigest = digest(imagesJson === null ? body : JSON.stringify([body, images]));
@@ -586,11 +604,11 @@ export class ChannelTaskLedger {
       const intakeId = randomUUID();
       this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
         conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
-        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)`).run(
+        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)`).run(
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
-        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote);
+        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated);
       return { intakeId, created: true };
     });
   }
