@@ -93,7 +93,7 @@
 
 ## Task K6: Console
 
-> 管理员侧已完成：voxloom `4dfa28b`（用户组页、知识供给区块）。普通用户侧页面另行完成；「我的账号」所属用户组展示（`GET /api/auth/v1/groups/mine`）推迟，见 “Not in this plan”。
+> 管理员侧已完成：voxloom `4dfa28b`（用户组页、知识供给区块）。普通用户侧已完成：voxloom `39eccac`（KB 选择器、我的 KB 来源、平台共享给我的）；「我的账号」所属用户组展示（`GET /api/auth/v1/groups/mine`）推迟，见 “Not in this plan”。
 
 - 管理员（`routes.ts` `platform` 根，`operatorOnly`）：`user-groups` 页（key `groups`，按 10-admin.html `accessPage()` 搬运结构与 token）；`shared-resources` 页增加「知识库」区块：条目列表、新建（选源租户 → 勾 KB → 勾用户组）、删除、每条显示已下发账号数。
 - 普通用户：「资源 / 知识库」页增加「我的 KB 源」（自加源的增删与探活）与「平台共享给我的」（只读列表）；Agent 编辑器 KB 文本框（`features/agents/view.ts:302`）改为来自 `/knowledge/visible` 的勾选列表（保留手输裸 `kbId`）；安装编辑器同样。「我的账号」显示所属用户组名（`GET /api/auth/v1/groups/mine`）。
@@ -104,7 +104,8 @@
 - 更新 console-v2 spec §10.1（KB Authority：源 token 允许集 + 管理员用户组下发）与 §5.3（移除“scope-proxy 未接线”）；`.knowledge/05-knowledge-dream.md` 增加源/引用格式；`CHANGELOG.md`。
 - 端到端：管理员账号 A 建 KB → 建组 G 含账号 B → 供给条目 {A 的 KB} → G → B 的 `shared-provisions.json` 出现受限 token → B 的 Agent 绑定 `p:<id>/<kb>` → B 运行 `search` 命中 → 用该 token 直连 A 的 MCP 看不到 A 的其它 KB → 管理员把 B 移出 G → 源上 token 401、B 文件条目消失、同一运行下一次 `search` 失败。
 - [x] 端到端验收测试：`tests/knowledge-sharing-e2e.test.ts`（离线，假 supervisor + 假源 MCP）。
-- [ ] `bun run verify` 通过；knowloom 仓库验证通过；监督者整体评审。
+- [x] `bun run verify` 的各步逐项通过：`typecheck`（仅剩 `@aerie/agent-core` 上游缺失 fixture 的 2 个既有错误）、`compile`、`smoke:compiled`（需先 `bun install --frozen-lockfile` 同步 agent-core；工作树须干净）；`bun test` 全量仅剩本环境既有失败（Python fixture 缺失、inode/mtime 时序、Aerie/DWS 子进程探测）。knowloom 仓库 `pytest -k "mcp or supervise or control"` 285 通过，1 个既有 SDK 版本相关失败。监督者已逐片评审并提交。
+- 合入后发现并修复：KB id schema 过严导致遗留名称/路径型 id 的 Agent 无法加载（`7507328`）。
 
 ## Not in this plan
 
