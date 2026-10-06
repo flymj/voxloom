@@ -6,15 +6,24 @@ const invitationSchema = z.object({
   maxUses: z.number().int().min(1).max(1000).optional(),
   expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
 }).strict();
+const groupCreateSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  description: z.string().max(200).optional(),
+}).strict();
+const groupPatchSchema = groupCreateSchema.partial().strict();
+const groupMembersSchema = z.object({
+  userIds: z.array(z.string().min(1).max(128)).max(1000)
+    .refine((ids) => new Set(ids).size === ids.length, "userIds must be unique"),
+}).strict();
 const emptySchema = z.object({}).strict();
 
 export async function handleAccountAdminRequest(
   request: Request,
   registry: Registry,
-  options: { onAccountDisabled?: (userId: string) => void } = {},
+  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void } = {},
 ): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!/^\/api\/admin\/v1\/(users|invitations)(?:\/|$)/u.test(path)) return null;
+  if (!/^\/api\/admin\/v1\/(users|invitations|groups)(?:\/|$)/u.test(path)) return null;
   try {
     const accounts = registry.accounts();
     if (request.method === "GET" && path === "/api/admin/v1/users") {
@@ -28,6 +37,45 @@ export async function handleAccountAdminRequest(
           ...(body.maxUses === undefined ? {} : { maxUses: body.maxUses }),
           ...(body.expiresAt === undefined ? {} : { expiresAt: body.expiresAt }),
         }));
+      }
+    }
+    if (path === "/api/admin/v1/groups") {
+      if (request.method === "GET") return accountJson(200, accounts.listGroups());
+      if (request.method === "POST") {
+        const body = groupCreateSchema.parse(await readAccountJson(request, 8 * 1024));
+        return accountJson(201, accounts.createGroup({
+          name: body.name,
+          ...(body.description === undefined ? {} : { description: body.description }),
+        }));
+      }
+    }
+    const groupMembers = path.match(/^\/api\/admin\/v1\/groups\/([^/]+)\/members$/u);
+    if (groupMembers !== null && request.method === "PUT") {
+      const groupId = decodeURIComponent(groupMembers[1]!);
+      const body = groupMembersSchema.parse(await readAccountJson(request, 128 * 1024));
+      const group = accounts.setGroupMembers(groupId, body.userIds);
+      options.onGroupMembersChanged?.(groupId);
+      return accountJson(200, group);
+    }
+    const groupMatch = path.match(/^\/api\/admin\/v1\/groups\/([^/]+)$/u);
+    if (groupMatch !== null) {
+      const groupId = decodeURIComponent(groupMatch[1]!);
+      const missing = () => accountJson(404, { code: "not_found", message: "Group not found." });
+      if (request.method === "GET") {
+        const group = accounts.getGroup(groupId);
+        return group === null ? missing() : accountJson(200, group);
+      }
+      if (request.method === "PATCH") {
+        const body = groupPatchSchema.parse(await readAccountJson(request, 8 * 1024));
+        return accountJson(200, accounts.updateGroup(groupId, {
+          ...(body.name === undefined ? {} : { name: body.name }),
+          ...(body.description === undefined ? {} : { description: body.description }),
+        }));
+      }
+      if (request.method === "DELETE") {
+        if (!accounts.deleteGroup(groupId)) return missing();
+        options.onGroupMembersChanged?.(groupId);
+        return accountJson(200, { deleted: true });
       }
     }
     const invitation = path.match(/^\/api\/admin\/v1\/invitations\/([^/]+)\/revoke$/u);

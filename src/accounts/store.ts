@@ -39,8 +39,30 @@ CREATE TABLE IF NOT EXISTS account_access_tokens (
   revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id);
+CREATE TABLE IF NOT EXISTS account_groups (
+  group_id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) BETWEEN 1 AND 80),
+  description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 200),
+  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991)
+);
+CREATE TABLE IF NOT EXISTS account_group_members (
+  group_id TEXT NOT NULL REFERENCES account_groups(group_id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+  added_at INTEGER NOT NULL CHECK (typeof(added_at) = 'integer' AND added_at BETWEEN 0 AND 9007199254740991),
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS account_group_members_user ON account_group_members(user_id);
 ${DINGTALK_BINDING_SCHEMA}
 `;
+
+export interface AccountGroup {
+  groupId: string;
+  name: string;
+  description: string;
+  createdAt: number;
+  memberCount: number;
+  memberIds?: string[];
+}
 
 export interface AccountUser {
   userId: string;
@@ -78,6 +100,9 @@ const ERRORS = {
   INVALID_INVITATION: { status: 400, message: "Invitation is invalid or unavailable." },
   USERNAME_TAKEN: { status: 409, message: "Username is unavailable." },
   INVALID_CREDENTIALS: { status: 401, message: "Invalid username or password." },
+  GROUP_NOT_FOUND: { status: 404, message: "Group not found." },
+  GROUP_NAME_TAKEN: { status: 409, message: "Group name is unavailable." },
+  GROUP_MEMBER_UNKNOWN: { status: 400, message: "One or more group members do not exist." },
   USER_NOT_FOUND: { status: 404, message: "Account not found." },
   TOKEN_NOT_FOUND: { status: 404, message: "Access token not found." },
   ACCOUNT_OPERATION_FAILED: { status: 500, message: "Account operation failed." },
@@ -200,6 +225,38 @@ function invitationFromRow(row: InvitationRow): InvitationMetadata {
   };
 }
 
+interface GroupRow {
+  group_id: string;
+  name: string;
+  description: string;
+  created_at: number;
+  member_count: number;
+}
+
+function groupFromRow(row: GroupRow, memberIds?: string[]): AccountGroup {
+  return {
+    groupId: row.group_id, name: row.name, description: row.description,
+    createdAt: row.created_at, memberCount: row.member_count,
+    ...(memberIds === undefined ? {} : { memberIds }),
+  };
+}
+
+function groupName(value: unknown): string {
+  if (typeof value !== "string") throw new AccountError("INVALID_INPUT");
+  const name = value.trim();
+  if (name.length < 1 || name.length > 80) throw new AccountError("INVALID_INPUT");
+  return name;
+}
+
+function groupDescription(value: unknown): string {
+  if (typeof value !== "string" || value.length > 200) throw new AccountError("INVALID_INPUT");
+  return value;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Error && /UNIQUE constraint failed/u.test(error.message);
+}
+
 // The owner of this Database installs ACCOUNT_SCHEMA and enables foreign_keys.
 // Authentication/registration rate limiting belongs to the HTTP caller, not this store.
 export class AccountStore {
@@ -240,6 +297,97 @@ export class AccountStore {
     guarded(() => {
       this.db.query("UPDATE account_invitations SET revoked=1 WHERE invitation_id=?").run(identifier(invitationId));
     });
+  }
+
+  listGroups(): AccountGroup[] {
+    return guarded(() => (this.db.query(
+      `SELECT g.group_id,g.name,g.description,g.created_at,
+         (SELECT count(*) FROM account_group_members m WHERE m.group_id=g.group_id) AS member_count
+       FROM account_groups g ORDER BY g.name COLLATE NOCASE,g.group_id`,
+    ).all() as GroupRow[]).map((row) => groupFromRow(row)));
+  }
+
+  getGroup(groupId: string): AccountGroup | null {
+    return guarded(() => {
+      const row = this.db.query(
+        `SELECT g.group_id,g.name,g.description,g.created_at,
+           (SELECT count(*) FROM account_group_members m WHERE m.group_id=g.group_id) AS member_count
+         FROM account_groups g WHERE g.group_id=?`,
+      ).get(identifier(groupId)) as GroupRow | null;
+      if (row === null) return null;
+      const ids = this.db.query(
+        "SELECT user_id FROM account_group_members WHERE group_id=? ORDER BY user_id",
+      ).all(row.group_id) as Array<{ user_id: string }>;
+      return groupFromRow(row, ids.map((item) => item.user_id));
+    });
+  }
+
+  createGroup(input: { name: string; description?: string }, now = Date.now()): AccountGroup {
+    return guarded(() => {
+      timestamp(now);
+      if (!isObject(input)) throw new AccountError("INVALID_INPUT");
+      const name = groupName(input.name);
+      const description = groupDescription(input.description ?? "");
+      const groupId = randomUUID();
+      try {
+        this.db.query("INSERT INTO account_groups(group_id,name,description,created_at) VALUES(?,?,?,?)")
+          .run(groupId, name, description, now);
+      } catch (error) {
+        if (isUniqueViolation(error)) throw new AccountError("GROUP_NAME_TAKEN");
+        throw error;
+      }
+      return this.getGroup(groupId)!;
+    });
+  }
+
+  updateGroup(groupId: string, input: { name?: string; description?: string }): AccountGroup {
+    return guarded(() => {
+      if (!isObject(input)) throw new AccountError("INVALID_INPUT");
+      const current = this.getGroup(groupId);
+      if (current === null) throw new AccountError("GROUP_NOT_FOUND");
+      const name = input.name === undefined ? current.name : groupName(input.name);
+      const description = input.description === undefined ? current.description : groupDescription(input.description);
+      try {
+        this.db.query("UPDATE account_groups SET name=?,description=? WHERE group_id=?").run(name, description, groupId);
+      } catch (error) {
+        if (isUniqueViolation(error)) throw new AccountError("GROUP_NAME_TAKEN");
+        throw error;
+      }
+      return this.getGroup(groupId)!;
+    });
+  }
+
+  deleteGroup(groupId: string): boolean {
+    return guarded(() => this.db.query("DELETE FROM account_groups WHERE group_id=?").run(identifier(groupId)).changes > 0);
+  }
+
+  setGroupMembers(groupId: string, userIds: string[], now = Date.now()): AccountGroup {
+    return guarded(() => {
+      timestamp(now);
+      if (!Array.isArray(userIds)) throw new AccountError("INVALID_INPUT");
+      const unique = [...new Set(userIds.map(identifier))];
+      this.db.transaction(() => {
+        if (this.db.query("SELECT 1 FROM account_groups WHERE group_id=?").get(identifier(groupId)) === null) {
+          throw new AccountError("GROUP_NOT_FOUND");
+        }
+        const exists = this.db.query("SELECT 1 FROM app_users WHERE user_id=?");
+        for (const userId of unique) {
+          if (exists.get(userId) === null) throw new AccountError("GROUP_MEMBER_UNKNOWN");
+        }
+        this.db.query("DELETE FROM account_group_members WHERE group_id=?").run(groupId);
+        const insert = this.db.query("INSERT INTO account_group_members(group_id,user_id,added_at) VALUES(?,?,?)");
+        for (const userId of unique) insert.run(groupId, userId, now);
+      }).immediate();
+      return this.getGroup(groupId)!;
+    });
+  }
+
+  groupsOf(userId: string): Array<{ groupId: string; name: string }> {
+    return guarded(() => (this.db.query(
+      `SELECT g.group_id,g.name FROM account_group_members m JOIN account_groups g ON g.group_id=m.group_id
+       WHERE m.user_id=? ORDER BY g.name COLLATE NOCASE,g.group_id`,
+    ).all(identifier(userId)) as Array<{ group_id: string; name: string }>)
+      .map((row) => ({ groupId: row.group_id, name: row.name })));
   }
 
   async register(input: {

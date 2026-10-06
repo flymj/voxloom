@@ -883,7 +883,7 @@ async function handleRequest(
     if (request.method === "GET" && url.pathname === "/api/admin/v1/session") {
       return jsonResponse(200, { operator: true, user: null });
     }
-    if (accounts.worker && /^\/api\/admin\/v1\/(users|invitations)(?:\/|$)/u.test(url.pathname)) {
+    if (accounts.worker && /^\/api\/admin\/v1\/(users|invitations|groups)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
     }
     if (accounts.worker && /^\/api\/admin\/v1\/provisions(?:\/|$)/u.test(url.pathname)) {
