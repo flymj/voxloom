@@ -19,6 +19,14 @@ const baseArgs = ["--admin-user", "alice", "--admin-data-root", "/home/alice/.vo
 const lines = (text: string) => text.split("\n").map((line) => line.replace(/^\|   /u, "").trim());
 
 describe("agent executor deployment scripts", () => {
+  test("system Bash renders paths with spaces without introducing literal quotes", () => {
+    const result = spawnSync("/bin/bash", ["-c", 'set -euo pipefail; source "$1"; ae_render "$2" AGENT_USER=voxloom-agent CODE_DIR=/usr/local/lib/voxloom-agent "EXECUTOR_ROOT=/Library/Application Support/VoxLoom/agent" "LINK_DIR=/Library/Application Support/VoxLoom/link" "SECRET_FILE=/Library/Application Support/VoxLoom/agent-secret/link-secret"', "sh", join(dir, "common.sh"), join(dir, "macos", "com.voxloom.agent-executor.plist")], { encoding: "utf8" });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("<string>/usr/local/lib/voxloom-agent/voxloom</string>");
+    expect(result.stdout).toContain("<string>/Library/Application Support/VoxLoom/agent</string>");
+    expect(result.stdout).toContain("<string>voxloom-agent</string>");
+  });
+
   test("every script parses with bash -n", () => {
     for (const script of scripts) {
       const result = spawnSync("bash", ["-n", script], { encoding: "utf8" });
@@ -64,7 +72,7 @@ describe("agent executor deployment scripts", () => {
     // Admin-owned paths are written as the admin, never by root.
     expect(text).toContain("+ write /home/alice/.voxloom/data/control/executor-link-secret (mode 0600, written as alice)");
     expect(text).toContain("+ runuser -u alice -- mkdir -p -- /home/alice/.voxloom/data/control");
-    expect(text).toContain("+ runuser -u alice -- chmod 0700 -- /home/alice/.voxloom/data/control");
+    expect(text).toContain("+ runuser -u alice -- chmod 0700 /home/alice/.voxloom/data/control");
     expect(text).toContain("+ runuser -u alice -- mkdir -p -- /home/alice/.config/systemd/user/voxloom-console.service.d");
     expect(text.some((line) => /^\+ (install|chown|chmod) .*\/home\/alice/u.test(line))).toBe(false);
     expect(text).toContain("+ systemd-tmpfiles --create /etc/tmpfiles.d/voxloom-link.conf");

@@ -257,7 +257,8 @@ ae_admin_mkdirs() { (umask 022; ae_as_user "$AE_ADMIN_USER" mkdir -p -- "$@"); }
 # ae_admin_private_dir <dir>: create it and set mode 0700.
 ae_admin_private_dir() {
   (umask 077; ae_as_user "$AE_ADMIN_USER" mkdir -p -- "$1")
-  ae_as_user "$AE_ADMIN_USER" chmod 0700 -- "$1"
+  # BSD chmod treats -- after the mode as a filename; installer paths are absolute.
+  ae_as_user "$AE_ADMIN_USER" chmod 0700 "$1"
 }
 # ae_admin_put <path> <mode>: stdin -> <path>, atomically, as the admin.
 ae_admin_put() {
@@ -297,7 +298,8 @@ ae_render() {
   for pair in "$@"; do
     name="${pair%%=*}"
     value="${pair#*=}"
-    text="${text//"@$name@"/"$value"}"
+    # Bash 3.2 preserves quotes inside this substitution as literal output.
+    text="${text//@$name@/$value}"
   done
   if [[ "$text" =~ @[A-Z_]+@ ]]; then ae_die "unrendered token in $file: ${BASH_REMATCH[0]}"; fi
   printf '%s' "$text"

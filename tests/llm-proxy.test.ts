@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { startLlmProxy, revokeLlmProxyToken } from "../src/admin/llm-proxy.ts";
+import { MAX_REQUEST_BODY_BYTES, startLlmProxy, revokeLlmProxyToken } from "../src/admin/llm-proxy.ts";
 import { readProvisionsRoot, withProviderProvision, writeProvisionsRoot } from "../src/config/provisions.ts";
 
 const roots: string[] = [];
@@ -260,4 +261,326 @@ test("proxy routes /u/<grantId> calls using owner tenant credentials and revokes
     body: JSON.stringify({ model: "upstream-v1", messages: [] }),
   });
   expect(revoked.status).toBe(404);
+});
+
+test("anthropic private grants accept the Runtime's /v1 messages suffix and list their model", async () => {
+  const root = fixture();
+  const tenantRoot = join(root, "users", "alice");
+  mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+  const seen: Array<{ path: string; apiKey: string | null }> = [];
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      seen.push({ path: new URL(request.url).pathname, apiKey: request.headers.get("x-api-key") });
+      return Response.json({ ok: true });
+    },
+  });
+  servers.push(upstream);
+  writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+    providers: { "user-a": { base_url: `http://127.0.0.1:${upstream.port}`, credential_ref: "file:key", api_format: "anthropic" } },
+    catalog: { "user-a.custom": { provider: "user-a", model: "upstream-claude", api_format: "anthropic" } },
+  }));
+  writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: "sk-owner-anthropic-1" }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("agent-executor");
+  const grantId = proxy.grantPrivateModel({
+    principal: "agent-executor",
+    route: { tenantRoot, modelId: "user-a.custom", providerId: "user-a", model: "upstream-claude" },
+  });
+  for (const suffix of ["/v1/messages", "/messages"]) {
+    const res = await fetch(`${proxy.url}/u/${grantId}${suffix}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "upstream-claude", messages: [] }),
+    });
+    expect(res.status).toBe(200);
+  }
+  expect(seen.map((item) => item.path)).toEqual(["/v1/messages", "/v1/messages"]);
+  expect(seen.map((item) => item.apiKey)).toEqual(["sk-owner-anthropic-1", "sk-owner-anthropic-1"]);
+  for (const suffix of ["/models", "/v1/models"]) {
+    const list = await fetch(`${proxy.url}/u/${grantId}${suffix}`, { headers: { authorization: `Bearer ${token}` } });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toEqual({ object: "list", data: [{ id: "upstream-claude", object: "model" }] });
+  }
+  const other = await fetch(`${proxy.url}/u/${grantId}/v1/files`, { headers: { authorization: `Bearer ${token}` } });
+  expect(other.status).toBe(404);
+  const stranger = proxy.issueToken("mallory");
+  for (const suffix of ["/models", "/v1/models"]) {
+    const denied = await fetch(`${proxy.url}/u/${grantId}${suffix}`, { headers: { authorization: `Bearer ${stranger}` } });
+    expect(denied.status).toBe(404);
+    expect(await denied.json()).toEqual({ error: { message: "Unknown private model grant", type: "proxy_error" } });
+  }
+  expect(seen).toHaveLength(2);
+  proxy.revokePrivateModel(grantId);
+  const revokedList = await fetch(`${proxy.url}/u/${grantId}/models`, { headers: { authorization: `Bearer ${token}` } });
+  expect(revokedList.status).toBe(404);
+  expect(await revokedList.json()).toEqual({ error: { message: "Unknown private model grant", type: "proxy_error" } });
+  expect(seen).toHaveLength(2);
+});
+
+test("shared providers list their shared models for connection probes", async () => {
+  const root = fixture();
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { return Response.json({ ok: true }); } });
+  servers.push(upstream);
+  writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "claude", label: "Claude", baseUrl: upstream.url.origin,
+    apiKey: "sk-ant", apiFormat: "anthropic", models: ["claude-sonnet", "claude-hidden"], sharedModels: ["claude-sonnet"],
+  }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("alice");
+  for (const suffix of ["/models", "/v1/models"]) {
+    const list = await fetch(`${proxy.url}/p/claude${suffix}`, { headers: { authorization: `Bearer ${token}` } });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toEqual({ object: "list", data: [{ id: "claude-sonnet", object: "model" }] });
+  }
+  const denied = await fetch(`${proxy.url}/p/claude/models`);
+  expect(denied.status).toBe(401);
+});
+
+test("completion bodies above the request cap are refused before reaching any upstream", async () => {
+  const root = fixture();
+  const seen: string[] = [];
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { seen.push(new URL(request.url).pathname); return Response.json({ ok: true }); } });
+  servers.push(upstream);
+  writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "shared", label: "Shared", baseUrl: upstream.url.origin,
+    apiKey: "k", apiFormat: "openai", models: ["gpt-4o"], sharedModels: ["gpt-4o"],
+  }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("alice");
+  const body = JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "x".repeat(MAX_REQUEST_BODY_BYTES) }] });
+  const res = await fetch(`${proxy.url}/p/shared/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body,
+  });
+  expect(res.status).toBe(413);
+  expect(seen).toEqual([]);
+});
+
+test("shared providers forward both route spellings to one canonical upstream path", async () => {
+  const root = fixture();
+  const seen: string[] = [];
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { seen.push(new URL(request.url).pathname); return Response.json({ ok: true }); } });
+  servers.push(upstream);
+  writeProvisionsRoot(root, withProviderProvision(withProviderProvision(withProviderProvision(withProviderProvision(readProvisionsRoot(root), {
+    providerId: "claude", label: "Claude", baseUrl: upstream.url.origin,
+    apiKey: "sk-ant", apiFormat: "anthropic", models: ["claude-sonnet"], sharedModels: ["claude-sonnet"],
+  }), {
+    providerId: "gpt", label: "GPT", baseUrl: `${upstream.url.origin}/v1`,
+    apiKey: "sk-openai", apiFormat: "openai", models: ["gpt-4o"], sharedModels: ["gpt-4o"],
+  }), {
+    providerId: "claude-v1", label: "Claude V1", baseUrl: `${upstream.url.origin}/v1`,
+    apiKey: "sk-ant", apiFormat: "anthropic", models: ["claude-sonnet"], sharedModels: ["claude-sonnet"],
+  }), {
+    providerId: "bare", label: "Bare", baseUrl: upstream.url.origin,
+    apiKey: "sk-openai", apiFormat: "openai", models: ["gpt-4o"], sharedModels: ["gpt-4o"],
+  }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("alice");
+  for (const suffix of ["/v1/messages", "/messages"]) {
+    const res = await fetch(`${proxy.url}/p/claude${suffix}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet", messages: [] }),
+    });
+    expect(res.status).toBe(200);
+  }
+  for (const suffix of ["/v1/chat/completions", "/chat/completions"]) {
+    const res = await fetch(`${proxy.url}/p/gpt${suffix}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+    });
+    expect(res.status).toBe(200);
+  }
+  for (const suffix of ["/v1/messages", "/messages"]) {
+    const res = await fetch(`${proxy.url}/p/claude-v1${suffix}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet", messages: [] }),
+    });
+    expect(res.status).toBe(200);
+  }
+  for (const suffix of ["/v1/chat/completions", "/chat/completions"]) {
+    const res = await fetch(`${proxy.url}/p/bare${suffix}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+    });
+    expect(res.status).toBe(200);
+  }
+  expect(seen).toEqual([
+    "/v1/messages", "/v1/messages",
+    "/v1/chat/completions", "/v1/chat/completions",
+    "/v1/messages", "/v1/messages",
+    "/chat/completions", "/chat/completions",
+  ]);
+});
+
+test("private grant bodies above the request cap are refused before reaching the owner upstream", async () => {
+  const root = fixture();
+  const tenantRoot = join(root, "users", "alice");
+  mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+  const seen: string[] = [];
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { seen.push(new URL(request.url).pathname); return Response.json({ ok: true }); } });
+  servers.push(upstream);
+  writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+    providers: { "user-a": { base_url: `http://127.0.0.1:${upstream.port}`, credential_ref: "file:key", api_format: "anthropic" } },
+    catalog: { "user-a.custom": { provider: "user-a", model: "upstream-claude", api_format: "anthropic" } },
+  }));
+  writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: "sk-owner-anthropic-1" }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("agent-executor");
+  const grantId = proxy.grantPrivateModel({
+    principal: "agent-executor",
+    route: { tenantRoot, modelId: "user-a.custom", providerId: "user-a", model: "upstream-claude" },
+  });
+  const body = JSON.stringify({ model: "upstream-claude", messages: [{ role: "user", content: "x".repeat(MAX_REQUEST_BODY_BYTES) }] });
+  const res = await fetch(`${proxy.url}/u/${grantId}/v1/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body,
+  });
+  expect(res.status).toBe(413);
+  expect(seen).toEqual([]);
+});
+
+test("revoking a grant while its body is still uploading stops the forward", async () => {
+  const root = fixture();
+  const tenantRoot = join(root, "users", "alice");
+  mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+  const seen: string[] = [];
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { seen.push(new URL(request.url).pathname); return Response.json({ ok: true }); } });
+  servers.push(upstream);
+  writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+    providers: { "user-a": { base_url: `http://127.0.0.1:${upstream.port}`, credential_ref: "file:key", api_format: "anthropic" } },
+    catalog: { "user-a.custom": { provider: "user-a", model: "upstream-claude", api_format: "anthropic" } },
+  }));
+  writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: "sk-owner-anthropic-1" }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("agent-executor");
+  const grantId = proxy.grantPrivateModel({
+    principal: "agent-executor",
+    route: { tenantRoot, modelId: "user-a.custom", providerId: "user-a", model: "upstream-claude" },
+  });
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      await gate;
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ model: "upstream-claude", messages: [] })));
+      controller.close();
+    },
+  });
+  const pending = fetch(`${proxy.url}/u/${grantId}/v1/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body,
+  });
+  const control = await fetch(`${proxy.url}/u/${grantId}/models`, { headers: { authorization: `Bearer ${token}` } });
+  expect(control.status).toBe(200);
+  proxy.revokePrivateModel(grantId);
+  release();
+  const res = await pending;
+  expect(res.status).toBe(404);
+  expect(await res.json()).toEqual({ error: { message: "Unknown private model grant", type: "proxy_error" } });
+  expect(seen).toEqual([]);
+});
+
+test("private and shared error branches keep the proxy error envelope", async () => {
+  const root = fixture();
+  const tenantRoot = join(root, "users", "alice");
+  mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+  const redirecting = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:1/" } }); } });
+  servers.push(redirecting);
+  const dead = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { return Response.json({ ok: true }); } });
+  const deadPort = dead.port;
+  await dead.stop(true);
+  writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+    providers: {
+      redir: { base_url: `http://127.0.0.1:${redirecting.port}`, credential_ref: "file:key", api_format: "anthropic" },
+      dead: { base_url: `http://127.0.0.1:${deadPort}`, credential_ref: "file:key", api_format: "anthropic" },
+    },
+    catalog: {
+      "redir.m": { provider: "redir", model: "upstream-claude", api_format: "anthropic" },
+      "dead.m": { provider: "dead", model: "upstream-claude", api_format: "anthropic" },
+    },
+  }));
+  writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: "sk-owner-anthropic-1" }));
+  writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "broken", label: "Broken", baseUrl: "not a url",
+    apiKey: "k", apiFormat: "openai", models: ["gpt-4o"], sharedModels: ["gpt-4o"],
+  }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("agent-executor");
+  const grant = (modelId: string) => proxy.grantPrivateModel({
+    principal: "agent-executor",
+    route: { tenantRoot, modelId, providerId: modelId.split(".")[0]!, model: "upstream-claude" },
+  });
+  const post = (grantId: string, body: string) => fetch(`${proxy.url}/u/${grantId}/v1/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body,
+  });
+  const redirId = grant("redir.m");
+  const nonJson = await post(redirId, "not json");
+  expect(nonJson.status).toBe(400);
+  expect(await nonJson.json()).toEqual({ error: { message: "Proxy request body must be JSON", type: "proxy_error" } });
+  const redirected = await post(redirId, JSON.stringify({ model: "upstream-claude", messages: [] }));
+  expect(redirected.status).toBe(502);
+  expect(await redirected.json()).toEqual({ error: { message: "Upstream private model redirected", type: "proxy_error" } });
+  const unreachable = await post(grant("dead.m"), JSON.stringify({ model: "upstream-claude", messages: [] }));
+  expect(unreachable.status).toBe(502);
+  expect(await unreachable.json()).toEqual({ error: { message: "Upstream private model unreachable", type: "proxy_error" } });
+  rmSync(join(tenantRoot, "runtime", "runtime-models.json"));
+  const unavailable = await post(redirId, JSON.stringify({ model: "upstream-claude", messages: [] }));
+  expect(unavailable.status).toBe(500);
+  expect(await unavailable.json()).toEqual({ error: { message: "Private model configuration unavailable", type: "proxy_error" } });
+  const invalidUrl = await fetch(`${proxy.url}/p/broken/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+  });
+  expect(invalidUrl.status).toBe(502);
+  expect(await invalidUrl.json()).toEqual({ error: { message: "Invalid upstream URL", type: "proxy_error" } });
+});
+
+test("truncated completion bodies never reach upstream and the proxy keeps serving", async () => {
+  const root = fixture();
+  const seen: string[] = [];
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { seen.push(new URL(request.url).pathname); return Response.json({ ok: true }); } });
+  servers.push(upstream);
+  writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "shared", label: "Shared", baseUrl: upstream.url.origin,
+    apiKey: "k", apiFormat: "openai", models: ["gpt-4o"], sharedModels: ["gpt-4o"],
+  }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("alice");
+  const port = Number(new URL(proxy.url).port);
+  const socket = connect({ host: "127.0.0.1", port });
+  await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+  socket.write("POST /p/shared/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+  socket.write(`Authorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 128\r\n\r\n`);
+  socket.write('{"model": "gpt-4o"');
+  socket.end();
+  const head = await new Promise<string>((resolve, reject) => {
+    socket.once("data", (chunk) => resolve(chunk.toString("utf8")));
+    socket.once("error", reject);
+    socket.once("close", () => resolve(""));
+  });
+  socket.destroy();
+  expect(head === "" || head.includes("413")).toBe(true);
+  const alive = await fetch(`${proxy.url}/p/shared/models`, { headers: { authorization: `Bearer ${token}` } });
+  expect(alive.status).toBe(200);
+  expect(seen).toEqual([]);
 });

@@ -29,6 +29,9 @@ export interface LlmProxyHandle {
   stop(): Promise<void>;
 }
 
+/** Completion bodies carry whole conversations and tool schemas; anything larger is not a tenant request. */
+export const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+
 const SECRET_FILE = "llm-proxy-secret";
 const TOKEN_FILE = "llm-proxy-tokens.json";
 const PURPOSE = "voxloom-llm-proxy-v1";
@@ -91,6 +94,15 @@ const ALLOWED_ROUTES: Record<ProviderProvision["apiFormat"], string> = {
   anthropic: "/messages",
 };
 
+// Connection probes and model discovery list models before any completion; both spellings appear because the
+// Runtime prefixes anthropic base URLs with `/v1`.
+const MODEL_LIST_SUFFIXES = new Set(["/models", "/v1/models"]);
+
+/** The Runtime prefixes anthropic base URLs with `/v1` before appending the route, so both spellings are one route. */
+function matchesRoute(suffix: string, route: string): boolean {
+  return suffix === route || suffix === `/v1${route}`;
+}
+
 const FORWARDED_REQUEST_HEADERS = new Set(["content-type", "accept"]);
 const FORWARDED_RESPONSE_HEADERS = new Set([
   "content-type", "retry-after", "x-request-id", "request-id",
@@ -118,6 +130,7 @@ export function startLlmProxy(root: string): LlmProxyHandle {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
     async fetch(request) {
       const url = new URL(request.url);
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "")
@@ -139,11 +152,27 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         } catch {
           return jsonError(500, "Private model configuration unavailable");
         }
+        if (request.method === "GET" && MODEL_LIST_SUFFIXES.has(suffix)) {
+          return Response.json({ object: "list", data: [{ id: grant.route.model, object: "model" }] });
+        }
         const route = ALLOWED_ROUTES[upstream.apiFormat];
-        if (request.method !== "POST" || suffix !== route) {
+        if (request.method !== "POST" || !matchesRoute(suffix, route)) {
           return jsonError(404, "Unknown proxy route");
         }
-        const buffer = await request.arrayBuffer();
+        let buffer: ArrayBuffer;
+        try {
+          buffer = await request.arrayBuffer();
+        } catch {
+          console.warn(`VoxLoom llm-proxy private body read failed for grant ${grantId}`);
+          return jsonError(413, "Request body too large or incomplete");
+        }
+        if (!privateGrants.has(grantId)) return jsonError(404, "Unknown private model grant");
+        if (!(userId in tokens)) return jsonError(401, "Invalid proxy token");
+        try {
+          upstream = resolvePrivateModelUpstream(grant.route);
+        } catch {
+          return jsonError(500, "Private model configuration unavailable");
+        }
         let requestedModel: unknown;
         try {
           requestedModel = (JSON.parse(Buffer.from(buffer).toString("utf8")) as { model?: unknown }).model;
@@ -197,11 +226,21 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         return jsonError(500, "Platform provisions unavailable");
       }
       if (provider === undefined) return jsonError(404, `Unknown shared provider ${providerId}`);
+      if (request.method === "GET" && MODEL_LIST_SUFFIXES.has(suffix)) {
+        return Response.json({ object: "list", data: provider.sharedModels.map((model) => ({ id: model, object: "model" })) });
+      }
       const route = ALLOWED_ROUTES[provider.apiFormat];
-      if (request.method !== "POST" || suffix !== route) {
+      if (request.method !== "POST" || !matchesRoute(suffix, route)) {
         return jsonError(404, "Unknown proxy route");
       }
-      const buffer = await request.arrayBuffer();
+      let buffer: ArrayBuffer;
+      try {
+        buffer = await request.arrayBuffer();
+      } catch {
+        console.warn(`VoxLoom llm-proxy shared body read failed for provider ${providerId}`);
+        return jsonError(413, "Request body too large or incomplete");
+      }
+      if (!(userId in tokens)) return jsonError(401, "Invalid proxy token");
       let requestedModel: unknown;
       try {
         requestedModel = (JSON.parse(Buffer.from(buffer).toString("utf8")) as { model?: unknown }).model;
@@ -211,9 +250,17 @@ export function startLlmProxy(root: string): LlmProxyHandle {
       if (typeof requestedModel !== "string" || !provider.sharedModels.includes(requestedModel)) {
         return jsonError(403, "Model is not shared through the platform proxy");
       }
-      const upstream = new URL(`${provider.baseUrl.replace(/\/+$/u, "")}${suffix}${url.search}`);
-      if (upstream.protocol !== "https:" && upstream.protocol !== "http:") {
-        return jsonError(502, "Unsupported upstream protocol");
+      const canonical = suffix.startsWith("/v1/") ? suffix.slice("/v1".length) : suffix;
+      let baseUrl = provider.baseUrl.replace(/\/+$/u, "");
+      if (provider.apiFormat === "anthropic" && !baseUrl.endsWith("/v1")) baseUrl = `${baseUrl}/v1`;
+      let upstream: URL;
+      try {
+        upstream = new URL(`${baseUrl}${canonical}${url.search}`);
+        if (upstream.protocol !== "https:" && upstream.protocol !== "http:") {
+          return jsonError(502, "Unsupported upstream protocol");
+        }
+      } catch {
+        return jsonError(502, "Invalid upstream URL");
       }
       const anthropic = provider.apiFormat === "anthropic";
       const headers = forwardHeaders(
