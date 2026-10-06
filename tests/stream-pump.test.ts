@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { StreamDeliveryPump, PROGRESS_UNAVAILABLE_TEXT, buildCardPayload } from "../src/dispatch/stream-pump.ts";
+import { StreamDeliveryPump, PROGRESS_UNAVAILABLE_TEXT, buildCardPayload, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
 import { fakeStreamLedger, fakeStreamPort } from "./helpers/stream-pump-fixture.ts";
 test("creates within throttle then updates and finalises on one card", async () => {
   const led = fakeStreamLedger();
@@ -12,24 +12,93 @@ test("creates within throttle then updates and finalises on one card", async () 
   led.advance(1000);
   led.publishTerminal(3);
   led.advance(1000);
+  await Promise.resolve();
   expect(port.calls.map(c => c.op)).toEqual(["start", "update", "final"]);
   expect(port.streamIds()).toEqual(["s1"]);
+  expect(led.record("s1").terminal).toBe(3);
+  expect(led.record("s1").providerReceipt).toBe("msg-3");
   pump.stop();
 });
 test("stale-request isolation: non-isolating channel quarantines stream and falls back", async () => {
   const led = fakeStreamLedger();
   const port = fakeStreamPort({ isolatesStaleUpdates: false, timeoutOn: 2 });
   const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, throttleMs: 1000, updateTimeoutMs: 500 });
-  led.publish({ version: 1, body: "a" }); led.publish({ version: 2, body: "b" }); led.publishTerminal(3);
+  led.publish({ version: 1, body: "a" });
   pump.start();
+  led.advance(500);
+  led.publish({ version: 2, body: "b" });
   led.advance(5000);
   expect(port.calls.filter(c => c.op === "update")).toHaveLength(1);
   expect(port.finalizedCount).toBe(1);
   expect(led.record("s1").quarantined).toBe(true);
+  expect(led.record("s1").degraded).toBe(true);
   pump.stop();
 });
 test("degraded flag shows fixed copy without body", async () => {
   const payload = buildCardPayload({ committed: [], candidate: "secret", degraded: true, stageText: "正在调用工具" });
   expect(payload).not.toContain("secret");
   expect(payload).toContain(PROGRESS_UNAVAILABLE_TEXT);
+});
+test("card snapshot is tail-anchored and terminal content uses finalBody", async () => {
+  const led = fakeStreamLedger();
+  const port = fakeStreamPort({ isolatesStaleUpdates: true });
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, throttleMs: 1000 });
+  pump.start();
+  led.publish({ version: 1, body: "FIRST-PAGE-ONLY" });
+  for (let version = 2; version <= 600; version += 1) led.publish({ version, body: "filler" });
+  led.publish({ version: 601, body: "fresh-tail" });
+  led.advance(1000);
+  const start = port.calls[0];
+  expect(start?.content).toContain("fresh-tail");
+  expect(start?.content).not.toContain("FIRST-PAGE-ONLY");
+  led.publish({ version: 602, body: "final-body" });
+  led.publishTerminal(603);
+  for (let round = 0; round < 602; round += 1) led.advance(1000);
+  await Promise.resolve();
+  const finalCall = port.calls.at(-1);
+  expect(finalCall?.op).toBe("final");
+  expect(finalCall?.content).toContain("final-body");
+  expect(finalCall?.content).not.toContain("fresh-tail");
+  expect(led.record("s1").terminal).toBe(603);
+  pump.stop();
+});
+test("recheck failure stops body updates but terminal fixed copy still closes the card", async () => {
+  const led = fakeStreamLedger();
+  const port = fakeStreamPort({ isolatesStaleUpdates: true });
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, throttleMs: 1000 });
+  pump.start();
+  led.publish({ version: 1, body: "hi" });
+  led.advance(1000);
+  led.facts = { ...led.facts, tainted: true };
+  led.publish({ version: 2, body: "secret-body" });
+  led.advance(2000);
+  expect(port.calls.map(c => c.op)).toEqual(["start"]);
+  led.publishTerminal(3);
+  led.advance(1000);
+  await Promise.resolve();
+  const finalCall = port.calls.at(-1);
+  expect(finalCall?.op).toBe("final");
+  expect(finalCall?.content).toContain(PROGRESS_UNAVAILABLE_TEXT);
+  expect(finalCall?.content).not.toContain("secret-body");
+  expect(led.record("s1").terminal).toBe(3);
+  pump.stop();
+});
+test("fallback failure records a trace step and marks the stream degraded", async () => {
+  const led = fakeStreamLedger();
+  const port = fakeStreamPort({ isolatesStaleUpdates: false, timeoutOn: 2, failFinalized: true });
+  const steps: StreamTraceStep[] = [];
+  const pump = new StreamDeliveryPump({
+    ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, throttleMs: 1000, updateTimeoutMs: 500,
+    trace: (step) => { steps.push(step); },
+  });
+  led.publish({ version: 1, body: "a" });
+  pump.start();
+  led.advance(500);
+  led.publish({ version: 2, body: "b" });
+  led.publishTerminal(3);
+  led.advance(5000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(steps.some(step => step.kind === "channel.stream_fallback_failed")).toBe(true);
+  expect(led.record("s1").degraded).toBe(true);
+  pump.stop();
 });

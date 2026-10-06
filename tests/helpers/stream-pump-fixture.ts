@@ -4,8 +4,8 @@ import type { LoggedEvent, UserRunEvent } from "../../src/accounts/personal-tool
 import type { VisibilityFacts } from "../../src/accounts/personal-tools/run-events/visibility.ts";
 import type { ChannelCapabilities, FinalizedSend, SendReceipt, StreamStart, StreamUpdate } from "../../src/channels/contracts.ts";
 
-export interface FakeStreamCall { op: "start" | "update" | "final"; streamId?: string }
-export interface FakeStreamRecord { quarantined: boolean; acked: number; terminal: number | null; degraded: boolean; created: boolean }
+export interface FakeStreamCall { op: "start" | "update" | "final"; streamId?: string; content?: string }
+export interface FakeStreamRecord { quarantined: boolean; acked: number; terminal: number | null; degraded: boolean; created: boolean; providerReceipt: string | null }
 export type FakeStreamClock = (() => number) & { subscribe(listener: () => void): () => void };
 
 interface StreamState {
@@ -16,6 +16,7 @@ interface StreamState {
   degraded: boolean;
   quarantined: boolean;
   created: boolean;
+  receipt: string | null;
 }
 
 export interface FakeStreamLedger {
@@ -40,8 +41,8 @@ export interface FakeStreamPort {
   finalizedCount: number;
   streamIds(): string[];
   capabilities(connectionId: string): ChannelCapabilities & { isolatesStaleUpdates: boolean };
-  startStream(input: StreamStart): Promise<void>;
-  updateStream(input: StreamUpdate): Promise<void>;
+  startStream(input: StreamStart): Promise<SendReceipt | void>;
+  updateStream(input: StreamUpdate): Promise<SendReceipt | void>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
 }
 
@@ -57,7 +58,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
   const state = (streamId: string): StreamState => {
     const existing = streams.get(streamId);
     if (existing !== undefined) return existing;
-    const created: StreamState = { versions: [], acked: 0, inflight: null, terminal: null, degraded: false, quarantined: false, created: false };
+    const created: StreamState = { versions: [], acked: 0, inflight: null, terminal: null, degraded: false, quarantined: false, created: false, receipt: null };
     streams.set(streamId, created);
     return created;
   };
@@ -74,7 +75,10 @@ export function fakeStreamLedger(): FakeStreamLedger {
       readPage(taskId, after, limit) {
         const all: LoggedEvent[] = events.map((event, index) => ({ readSeq: index + 1, source: { taskId, runRound: 1, sourceSeq: index + 1 }, event, at: 0 }));
         const remaining = all.filter(entry => entry.readSeq > after);
-        return { events: remaining.slice(0, limit), next: null, expired: false };
+        const page = remaining.slice(0, limit);
+        const last = page[page.length - 1];
+        const next = remaining.length > page.length && last !== undefined ? last.readSeq : null;
+        return { events: page, next, expired: false };
       },
       finalBody(taskId) {
         void taskId;
@@ -97,20 +101,18 @@ export function fakeStreamLedger(): FakeStreamLedger {
       events.push({ kind: "body.commit", outputId: `o${version}`, text: body });
     },
     publishTerminal(version) {
-      const current = state(STREAM_ID);
-      current.versions.push({ version, terminal: true });
-      current.terminal = version;
+      state(STREAM_ID).versions.push({ version, terminal: true });
       events.push({ kind: "terminal", code: "completed" });
     },
     record(streamId) {
       const current = state(streamId);
-      return { quarantined: current.quarantined, acked: current.acked, terminal: current.terminal, degraded: current.degraded, created: current.created };
+      return { quarantined: current.quarantined, acked: current.acked, terminal: current.terminal, degraded: current.degraded, created: current.created, providerReceipt: current.receipt };
     },
     claimStreamSend(owner, streamId) {
       const current = streams.get(streamId);
       if (current === undefined || current.quarantined || current.inflight !== null) return null;
-      const next = current.versions.find(entry => entry.version > current.acked);
-      if (next === undefined) return null;
+      const next = current.versions.at(-1);
+      if (next === undefined || next.version <= current.acked) return null;
       current.inflight = { owner, version: next.version };
       return { streamId, version: next.version, mode: "streaming", degraded: current.degraded, terminal: next.terminal };
     },
@@ -120,6 +122,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
       if (result.status === "created" || result.status === "updated") {
         current.acked = Math.max(current.acked, version);
         if (result.status === "created") current.created = true;
+        if (result.receipt !== undefined) current.receipt = result.receipt;
       } else if (result.status === "failed") {
         current.quarantined = true;
         current.acked = Math.max(current.acked, version);
@@ -138,7 +141,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
       return {
         streamId, intakeId: TASK_ID, targetKind: "direct", hostAccountId: "host", connectionId: "c1", conversationId: "cv1",
         conversationKind: "direct", recipient: null, mode: "streaming", createState: current.created ? "created" : "none",
-        providerReceipt: null, targetVersion: current.versions.at(-1)?.version ?? 0, ackedVersion: current.acked,
+        providerReceipt: current.receipt, targetVersion: current.versions.at(-1)?.version ?? 0, ackedVersion: current.acked,
         inflightOwner: current.inflight?.owner ?? null, terminalVersion: current.terminal, degraded: current.degraded, updatedAt: time,
       };
     },
@@ -148,7 +151,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
   return ledger;
 }
 
-export function fakeStreamPort(options: { isolatesStaleUpdates: boolean; timeoutOn?: number }): FakeStreamPort {
+export function fakeStreamPort(options: { isolatesStaleUpdates: boolean; timeoutOn?: number; failFinalized?: boolean }): FakeStreamPort {
   const calls: FakeStreamCall[] = [];
   const port: FakeStreamPort = {
     calls,
@@ -164,21 +167,21 @@ export function fakeStreamPort(options: { isolatesStaleUpdates: boolean; timeout
       };
     },
     startStream(input) {
-      calls.push({ op: "start", streamId: input.streamId });
+      calls.push({ op: "start", streamId: input.streamId, content: input.content });
       activeLedger?.settleInflight(input.streamId, "created");
-      return Promise.resolve();
+      return Promise.resolve({ providerMessageId: `msg-${calls.length}`, mode: "proactive" });
     },
     updateStream(input) {
-      calls.push({ op: input.final ? "final" : "update", streamId: input.streamId });
+      calls.push({ op: input.final ? "final" : "update", streamId: input.streamId, content: input.content });
       if (options.timeoutOn === calls.length) return new Promise<void>(() => {});
       activeLedger?.settleInflight(input.streamId, "updated");
-      return Promise.resolve();
+      return Promise.resolve({ providerMessageId: `msg-${calls.length}`, mode: "proactive" });
     },
     sendFinalized(input) {
-      void input;
       port.finalizedCount += 1;
-      calls.push({ op: "final" });
-      return Promise.resolve({ providerMessageId: "final-1", mode: "proactive" });
+      calls.push({ op: "final", content: input.presentation.kind === "text" ? input.presentation.text : "" });
+      if (options.failFinalized === true) return Promise.reject(new Error("finalized send unavailable"));
+      return Promise.resolve({ providerMessageId: `msg-${calls.length}`, mode: "proactive" });
     },
   };
   return port;
