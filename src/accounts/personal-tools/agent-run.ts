@@ -4,13 +4,16 @@
  * added authority and they come from the parent port, never from this input.
  */
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { readSettings } from "../../config/settings.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import type { GenericRunInput } from "../../runtime/runtime-host.ts";
 import { Registry } from "../../storage/registry.ts";
+import { readManagedProviderProvisions } from "../provision-connection.ts";
+import { buildExecutorModelConfig } from "../../executor/link-server.ts";
+import { readPrivateModelRoute, type PrivateModelRoute } from "../private-model-route.ts";
 import type { PersonalRequestAgent } from "./model.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
@@ -27,7 +30,11 @@ export const loadTenantAgentDefinition: PersonalAgentLoader = (paths, agent) => 
   try { return registry.getAgent(agent.agentId); } catch { return null; } finally { registry.close(); }
 };
 
-export interface PersonalAgentRun { input: GenericRunInput; maxWallSeconds: number }
+export interface PersonalAgentRun {
+  input: GenericRunInput;
+  maxWallSeconds: number;
+  privateRoute?: PrivateModelRoute | null;
+}
 
 /** Throws a fixed-code Error (never a path or definition text) when the admitted revision is not runnable. */
 export function buildPersonalAgentRun(options: {
@@ -59,8 +66,35 @@ export function buildPersonalAgentRun(options: {
   const workspaceRoot = join(options.paths.resourceWorkspacesDir, "personal", options.requestId);
   if (options.adminWorkspace !== false) mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
   const maxWallSeconds = definition.limits.maxTaskRuntimeSeconds ?? 300;
+  let modelId = definition.modelId;
+  let privateRoute: PrivateModelRoute | null = null;
+  if (options.adminWorkspace === false) {
+    const file = tenantRegistryFile(options.paths, options.agent.ownerAccountId);
+    const tenantRoot = file === null ? null : dirname(file);
+    let foundShared = false;
+    const catalog = buildExecutorModelConfig(options.paths.root).runtimeModels.catalog;
+    if (Object.hasOwn(catalog, modelId)) {
+      foundShared = true;
+    } else {
+      for (const managed of tenantRoot === null ? [] : readManagedProviderProvisions(tenantRoot)) {
+        const upstream = Object.entries(managed.state.modelIds ?? {}).find(([, id]) => id === modelId)?.[0];
+        if (upstream === undefined) continue;
+        const target = Object.values(catalog).find(row => row.provider === managed.provision.providerId && row.model === upstream);
+        if (!target) throw new Error("personal_model_unavailable");
+        modelId = target.id;
+        foundShared = true;
+        break;
+      }
+    }
+    if (!foundShared) {
+      if (tenantRoot === null) throw new Error("personal_model_unavailable");
+      privateRoute = readPrivateModelRoute(tenantRoot, definition.modelId);
+      if (privateRoute === null) throw new Error("personal_model_unavailable");
+    }
+  }
   return {
     maxWallSeconds,
+    privateRoute,
     input: {
       correlationId: options.correlationId,
       sessionScopeId: `personal:${options.requestId}`,
@@ -73,7 +107,7 @@ export function buildPersonalAgentRun(options: {
       // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
       requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
       instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE],
-      modelId: definition.modelId,
+      modelId,
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,
       webAccessEnabled: readSettings(options.paths).webAccessEnabled,

@@ -47,6 +47,17 @@ export function readManagedProviderProvisions(root: string): ManagedProviderProv
   }
 }
 
+export function isPrivateProxyBinding(baseUrl: string): string | null {
+  try {
+    const url = new URL(baseUrl);
+    const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+    const match = /^\/u\/([A-Za-z0-9_-]{1,128})$/u.exec(url.pathname.replace(/\/+$/u, ""));
+    return loopback && match ? match[1]! : null;
+  } catch {
+    return null;
+  }
+}
+
 export function provisionModelProviderConnection(root: string) {
   // Capture this parent's connection once. Other parents can rewrite the shared
   // Runtime config, but cannot redirect this Runtime to their listener/token.
@@ -58,7 +69,22 @@ export function provisionModelProviderConnection(root: string) {
     // late and revoked providers stop receiving the platform connection.
     const managed = readManagedProviderProvisions(root).find(item =>
       (item.state.runtimeProviderId ?? item.provision.providerId) === providerId);
-    if (managed === undefined) return undefined;
-    return { baseUrl: `${url}/p/${managed.provision.providerId}`, apiKey: token };
+    if (managed !== undefined) {
+      return { baseUrl: `${url}/p/${managed.provision.providerId}`, apiKey: token };
+    }
+    // User-owned private models connect through the owner's private proxy route.
+    try {
+      const config = JSON.parse(readFileSync(join(root, "runtime", "runtime-models.json"), "utf8")) as { providers?: Record<string, unknown> };
+      const raw = config.providers?.[providerId];
+      const provider = typeof raw === "object" && raw !== null ? raw as Record<string, unknown> : undefined;
+      const baseUrl = typeof provider?.base_url === "string" ? provider.base_url : "";
+      const grantId = isPrivateProxyBinding(baseUrl);
+      if (grantId !== null) {
+        return { baseUrl: `${url}/u/${grantId}`, apiKey: token };
+      }
+    } catch {
+      // Private provider without proxy binding stays unchanged.
+    }
+    return undefined;
   };
 }

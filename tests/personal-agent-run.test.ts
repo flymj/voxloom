@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPersonalAgentRun, PERSONAL_TASK_HOST_NOTE } from "../src/accounts/personal-tools/agent-run.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { writeProvisionsRoot, writeSharedProvisionsRoot, writeProvisionsStateRoot } from "../src/config/provisions.ts";
 
 const OWNER = "11111111-1111-4111-8111-111111111111";
 const cleanups: Array<() => void> = [];
@@ -14,7 +15,11 @@ function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-agent-run-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
-  mkdirSync(join(root, "users", OWNER), { recursive: true });
+  mkdirSync(join(root, "users", OWNER, "runtime"), { recursive: true });
+  writeFileSync(join(root, "users", OWNER, "runtime", "runtime-models.json"), JSON.stringify({
+    providers: { "fixture-provider": { base_url: "https://example.invalid/v1", api_format: "openai" } },
+    catalog: { "fixture:model": { provider: "fixture-provider", model: "model", api_format: "openai" } },
+  }));
   const tenant = Registry.open(join(root, "users", OWNER, "registry.sqlite"));
   const agent = tenant.createAgent({ displayName: "Mine", modelId: "fixture:model", instructions: "Owner instructions." });
   tenant.close();
@@ -22,6 +27,23 @@ function fixture() {
     paths, requestId, correlationId: "corr-1", agent: { ownerAccountId: OWNER, agentId: agent.agentId, revision }, message: "hello" });
   return { root, paths, agent, build };
 }
+
+test("executor dispatch translates the owner's shared model alias and refuses a revoked model", () => {
+  const f = fixture(), tenant = join(f.root, "users", OWNER), alias = "voxloom-shared-tenant", modelId = `${alias}.model`;
+  const provider = { providerId: "genius", label: "Genius", apiFormat: "openai" as const, models: ["model"] };
+  writeProvisionsRoot(f.root, { schemaVersion: 1, revision: 1, providers: [{ ...provider, baseUrl: "https://example.invalid/v1", apiKey: "", sharedModels: ["model"] }], channels: [] });
+  writeSharedProvisionsRoot(tenant, { schemaVersion: 1, revision: 1, providers: [provider], channels: [] });
+  writeProvisionsStateRoot(tenant, { digest: "fixture", appliedAt: new Date().toISOString(), errors: [], providers: { genius: { digest: "fixture", models: ["model"], runtimeProviderId: alias, modelIds: { model: modelId } } }, channels: {} });
+  mkdirSync(join(tenant, "runtime"), { recursive: true });
+  writeFileSync(join(tenant, "runtime", "runtime-models.json"), JSON.stringify({ providers: { [alias]: { base_url: "http://127.0.0.1:1234/p/genius" } } }));
+  const registry = Registry.open(join(tenant, "registry.sqlite"));
+  const agent = registry.updateAgent(f.agent.agentId, f.agent.revision, { modelId }); registry.close();
+  const base = { paths: f.paths, requestId: "alias", correlationId: "alias", agent: { ownerAccountId: OWNER, agentId: agent.agentId, revision: agent.revision }, message: "hello" };
+  expect(buildPersonalAgentRun(base).input.modelId).toBe(modelId);
+  expect(buildPersonalAgentRun({ ...base, adminWorkspace: false }).input.modelId).toBe("genius.model");
+  writeProvisionsRoot(f.root, { schemaVersion: 1, revision: 2, providers: [], channels: [] });
+  expect(() => buildPersonalAgentRun({ ...base, adminWorkspace: false })).toThrow("personal_model_unavailable");
+});
 
 test("builds a read-only, grant-free general run from the owner's pinned definition with a private workspace", () => {
   const f = fixture();
@@ -62,6 +84,7 @@ test("registry is read without writing: current schema loads, old schema or miss
   expect(handle).not.toBeNull();
   handle!.close();
   expect(f.build().input.agentId).toBe(f.agent.agentId);
+  Bun.gc(true);
   const db = new Database(file); db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); db.exec("PRAGMA journal_mode=DELETE");
   db.query("UPDATE schema_meta SET version=version-1 WHERE singleton=1").run(); db.close();
   const snapshot = () => ({ bytes: readFileSync(file), names: readdirSync(join(f.root, "users", OWNER)).sort(), mtime: statSync(file).mtimeMs });

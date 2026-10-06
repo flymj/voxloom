@@ -775,12 +775,15 @@ export async function startPersonalExecutorLink(input: {
   if (config === null) return null;
   try {
     const secret = readExecutorSecret(config.secretFile);
+    const proxyHandle = () => ensureLlmProxy(input.platformRoot);
     return await startExecutorLinkServer({
       linkDir: config.linkDir, linkGroupGid: config.linkGroupGid, secret,
       parentPort: input.callbacks.parentPort, endRun: input.callbacks.endRun, readiness: input.callbacks.readiness,
       onRunDropped: input.callbacks.onRunDropped,
       modelConfig: () => buildExecutorModelConfig(input.platformRoot),
-      ...createExecutorTokenSource(() => ensureLlmProxy(input.platformRoot)),
+      ...createExecutorTokenSource(proxyHandle),
+      grantPrivateModel: (g) => proxyHandle().grantPrivateModel(g),
+      revokePrivateModel: (id) => proxyHandle().revokePrivateModel(id),
     });
   } catch (error) {
     const code = error instanceof Error && /^executor_[a-z_]+$/u.test(error.message) ? error.message : "executor_link_failed";

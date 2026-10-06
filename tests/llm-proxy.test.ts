@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -201,4 +201,63 @@ test("proxy refuses models the platform did not share", async () => {
   });
   expect(response.status).toBe(403);
   expect(seen).toEqual([]);
+});
+
+test("proxy routes /u/<grantId> calls using owner tenant credentials and revokes cleanly", async () => {
+  const root = fixture();
+  const tenantRoot = join(root, "users", "alice");
+  mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+  const seen: Array<{ auth: string | null; body: Record<string, unknown> }> = [];
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      seen.push({ auth: request.headers.get("authorization"), body: await request.json() as Record<string, unknown> });
+      return Response.json({ id: "resp-1", choices: [{ message: { content: "hello" } }] });
+    },
+  });
+  servers.push(upstream);
+
+  writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+    providers: { "user-p": { base_url: `http://127.0.0.1:${upstream.port}/v1`, credential_ref: "file:key", api_format: "openai" } },
+    catalog: { "user-p.custom": { provider: "user-p", model: "upstream-v1", api_format: "openai" } },
+  }));
+  writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: "sk-owner-secret-999" }));
+
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const executorToken = proxy.issueToken("agent-executor");
+
+  const grantId = proxy.grantPrivateModel({
+    principal: "agent-executor",
+    route: { tenantRoot, modelId: "user-p.custom", providerId: "user-p", model: "upstream-v1" },
+  });
+
+  // Call with correct model
+  const res = await fetch(`${proxy.url}/u/${grantId}/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${executorToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "upstream-v1", messages: [{ role: "user", content: "hi" }] }),
+  });
+  expect(res.status).toBe(200);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.auth).toBe("Bearer sk-owner-secret-999");
+  expect(seen[0]!.body.model).toBe("upstream-v1");
+
+  // Call with mismatching model returns 403
+  const badModel = await fetch(`${proxy.url}/u/${grantId}/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${executorToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "other-model", messages: [] }),
+  });
+  expect(badModel.status).toBe(403);
+
+  // Revoke grant
+  proxy.revokePrivateModel(grantId);
+  const revoked = await fetch(`${proxy.url}/u/${grantId}/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${executorToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "upstream-v1", messages: [] }),
+  });
+  expect(revoked.status).toBe(404);
 });

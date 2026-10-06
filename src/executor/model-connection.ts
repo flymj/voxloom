@@ -33,7 +33,7 @@ export interface ModelRelayOptions {
 
 /** Same rule the parent applies before sending: http, loopback host, explicit port, no path. */
 export const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}$/u;
-const ROUTE = /^\/p\/[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._\-/]*$/u;
+const ROUTE = /^\/(?:p|u)\/[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._\-/]*$/u;
 const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "anthropic-version", "anthropic-beta"];
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", "x-request-id", "request-id"];
 

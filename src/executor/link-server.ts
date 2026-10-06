@@ -35,6 +35,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { entryDigest, isSharedProvider, provisionsDigest, readProvisionsRoot, sharedProviderView, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
+import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
+import type { PrivateModelApiFormat, PrivateModelRoute } from "../accounts/private-model-route.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import { LinkError } from "./link-protocol.ts";
 
@@ -80,6 +82,15 @@ export const linkSchemas = {
   dispatchParams: z.object({
     runRef, input: jsonObject,
     personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite() }).strict().nullable(),
+    privateModel: z.object({
+      grantId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+      modelId: z.string().min(1).max(128),
+      providerId: z.string().min(1).max(128),
+      apiFormat: apiFormat,
+      model: z.string().min(1).max(200),
+      label: z.string().min(1).max(420).optional(),
+      entry: boundedRecord(64, z.unknown()),
+    }).strict().nullable().optional(),
   }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
   runRefParams: z.object({ runRef }).strict(),
@@ -214,6 +225,10 @@ export interface ExecutorLinkServerOptions {
    * {@link buildExecutorModelConfig}. When absent the method is not registered and the executor keeps whatever its root holds.
    */
   modelConfig?: () => ExecutorModelConfig | Promise<ExecutorModelConfig>;
+  /** Mints a private model grant on the LLM proxy for runs using a user-owned model. */
+  grantPrivateModel?: (grant: PrivateModelGrant) => string;
+  /** Revokes a private model grant when the run ends, is released or drops with session end. */
+  revokePrivateModel?: (grantId: string) => void;
   /**
    * Called once per run lost to session end, bound or not, after `endRun` (if bound). It is the only signal for a run
    * that never bound: E4 releases that run's store slot here. Runs the owner releases or whose dispatch fails are not reported.
@@ -237,6 +252,12 @@ export interface ExecutorLinkServer {
       policyInput: Record<string, unknown>; deadlineAt: number;
       bind: (ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>;
     } | null;
+    /** User-owned model information: when present, a private proxy grant is minted and sent to the executor. */
+    privateModel?: {
+      route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model">;
+      apiFormat: PrivateModelApiFormat;
+      entry: Record<string, unknown>;
+    } | null;
   }): Promise<{ runRef: string; runtimeRunId: string; taskId: string }>;
   /** Continue a parked run (same runRef/admission). */
   resumeRun(runRef: string, input: Record<string, unknown>, deadlineAt?: number): Promise<{ runtimeRunId: string; taskId: string }>;
@@ -258,6 +279,7 @@ interface RunEntry {
   refused: boolean;
   /** The parent's own deadline for this run (personal runs); the executor's deadlineAt is clamped to it. null: no personal deadline. */
   deadlineAt: number | null;
+  grantId: string | null;
 }
 interface Session {
   channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
@@ -306,6 +328,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       tombstones.set(ref, "executor_disconnected");
       if (tombstones.size > MAX_TOMBSTONES) tombstones.delete(tombstones.keys().next().value!);
       entry.refused = true;
+      if (entry.grantId !== null) {
+        try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
+        entry.grantId = null;
+      }
       if (entry.bound !== null) { try { options.endRun(entry.bound.admissionRef); } catch { /* the registry is best effort here */ } }
       try { options.onRunDropped?.(ref); } catch { /* observer failure never blocks teardown */ }
     }
@@ -497,17 +523,35 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   return {
     isLive: () => current !== null && current.live && !current.ended,
-    async dispatchRun({ input, personal }) {
+    async dispatchRun({ input, personal, privateModel }) {
       const session = liveSession();
       const ref = randomBytes(24).toString("base64url");
-      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null };
+      let grantId: string | null = null;
+      if (privateModel !== undefined && privateModel !== null) {
+        if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
+        grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
+      }
+      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId };
       session.runs.set(ref, entry);
       try {
         const started = await rpc(session, "run.dispatch", {
-          runRef: ref, input, personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
+          runRef: ref, input,
+          personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
+          privateModel: grantId === null || privateModel === undefined || privateModel === null ? null : {
+            grantId,
+            modelId: privateModel.route.modelId,
+            providerId: privateModel.route.providerId,
+            apiFormat: privateModel.apiFormat,
+            model: privateModel.route.model,
+            entry: privateModel.entry,
+          },
         }, linkSchemas.dispatched);
         return { runRef: ref, ...started };
       } catch (error) {
+        if (entry.grantId !== null) {
+          try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
+          entry.grantId = null;
+        }
         if (!session.ended) {
           session.runs.delete(ref);
           entry.refused = true;
@@ -536,7 +580,14 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       const { session } = ownRun(ref);
       return await rpc(session, "run.await", { runRef: ref }, linkSchemas.final);
     },
-    releaseRun(ref) { current?.runs.delete(ref); },
+    releaseRun(ref) {
+      const entry = current?.runs.get(ref);
+      if (entry?.grantId) {
+        try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
+        entry.grantId = null;
+      }
+      current?.runs.delete(ref);
+    },
     failureOf: (ref) => tombstones.get(ref) ?? null,
     stop() {
       const session = current;

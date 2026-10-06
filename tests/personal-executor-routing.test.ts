@@ -5,9 +5,10 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadTenantAgentDefinition } from "../src/accounts/personal-tools/agent-run.ts";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
@@ -111,7 +112,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
-    execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
+    execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
   cleanups.push(() => service.close());
 
@@ -433,6 +434,74 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(models.catalog["fixture.model"]).toMatchObject({ model: "model", api_format: "openai", provider: "fixture" });
     noInProcessRuntime();
   }, 180_000);
+
+  test("personal task using a user-owned private model routes via /u/<grantId>, uses owner credentials, and never leaks them to the executor", async () => {
+    const f = await fixture({ scripts: {} });
+    const userSecretKey = "sk-user-secret-test-key-5555";
+    const userUpstreamSeen: Array<{ auth: string | null; body: Record<string, unknown> }> = [];
+    const userUpstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method !== "POST") return new Response("no", { status: 404 });
+        userUpstreamSeen.push({ auth: req.headers.get("authorization"), body: await req.json() as Record<string, unknown> });
+        const chunk = (delta: Record<string, unknown>, finish: string | null) => ({
+          id: "c1", object: "chat.completion.chunk", created: 1, model: "custom-model",
+          choices: [{ index: 0, delta, finish_reason: finish }],
+        });
+        const chunks = [
+          chunk({ role: "assistant", content: "Done with private model." }, null),
+          chunk({}, "stop"),
+        ];
+        return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    cleanups.push(() => userUpstream.stop(true));
+
+    const tenantRoot = join(f.root, "users", A);
+    mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+    writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+      providers: { "my-custom-provider": { base_url: `http://127.0.0.1:${userUpstream.port}/v1`, credential_ref: "file:key", api_format: "openai" } },
+      catalog: { "my-custom-provider.my-model": { provider: "my-custom-provider", model: "custom-model", api_format: "openai" } },
+    }));
+    writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: userSecretKey }));
+
+    const tenantRegistry = Registry.open(join(tenantRoot, "registry.sqlite"));
+    const privateAgent = tenantRegistry.createAgent({ displayName: "Private Agent", modelId: "my-custom-provider.my-model", instructions: "Owner instructions." });
+    tenantRegistry.close();
+
+    const created = await f.service.createTask(A, {
+      agent: { ownerAccountId: A, agentId: privateAgent.agentId, revision: privateAgent.revision },
+      input: "Task with private model",
+      idempotencyKey: randomUUID(),
+    });
+    const id = created.request.requestId;
+
+    const done = await f.until(id, (v) => v.status === "completed" || v.status === "failed");
+    expect(done.status).toBe("completed");
+    expect(done.result?.text).toContain("Done with private model.");
+
+    // Upstream received request with user credentials and upstream model name
+    expect(userUpstreamSeen.length).toBeGreaterThanOrEqual(1);
+    expect(userUpstreamSeen[0]!.auth).toBe(`Bearer ${userSecretKey}`);
+    expect(userUpstreamSeen[0]!.body.model).toBe("custom-model");
+
+    // Credentials never exist on the executor filesystem
+    const executorFiles = [...readdirSync(f.executorRoot, { recursive: true })].map(String);
+    for (const rel of executorFiles) {
+      const full = join(f.executorRoot, rel);
+      try {
+        const stat = statSync(full);
+        if (stat.isFile()) {
+          const content = readFileSync(full, "utf8");
+          expect(content).not.toContain(userSecretKey);
+        }
+      } catch { /* ignore non-files / unreadable */ }
+    }
+    noInProcessRuntime();
+  }, 180_000);
 });
 
 describe("model.token origin validation (parent schema and executor relay use the same rule)", () => {
@@ -500,6 +569,9 @@ describe("bind lifecycle (stub link)", () => {
   function stubFixture(boundaryVerified: () => boolean = () => true) {
     const root = tmp("personal-stub-");
     const paths = resolvePaths(root);
+    writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+      { providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:1", apiKey: "key", apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+    ] });
     const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
     const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
     const state = { live: true, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, cancelled: 0, released: 0, ended: [] as string[],
