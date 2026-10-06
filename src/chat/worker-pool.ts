@@ -115,7 +115,7 @@ function project(paths: VoxLoomPaths, sandboxPaths: VoxLoomPaths, userId: string
   const managed = readManagedProviderProvisions(source.root)
     .filter(item => Object.hasOwn(models.providers, item.state.runtimeProviderId ?? item.provision.providerId));
   const provisions: SharedVoxLoomProvisions = {
-    schemaVersion: 1, revision: 1, providers: managed.map(item => item.provision), channels: [],
+    schemaVersion: 1, revision: 1, providers: managed.map(item => item.provision), channels: [], knowledge: [],
   };
   const provisionsState: ProvisionsState = {
     digest: provisionsDigest(provisions), appliedAt: "projected", errors: [], channels: {},

@@ -59,7 +59,7 @@ test("normal accounts retain the existing full console route surface but cannot 
     expect(response.status).toBe(200);
   }
   const before = f.requests.length;
-  for (const path of ["/users", "/invitations", "/users/other/disable", "/groups", "/groups/g1/members"]) {
+  for (const path of ["/users", "/invitations", "/users/other/disable", "/groups", "/groups/g1/members", "/provisions", "/provisions/knowledge/x", "/knowledge/catalog"]) {
     const response = await proxyAccountRequest(f.request(f.alice, "/api/admin/v1" + path), { auth: f.auth, workers: f.workers, kind: "console" });
     expect(response.status).toBe(403);
   }

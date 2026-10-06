@@ -57,6 +57,9 @@ import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
+import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
+import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
+import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
 import { isManagedKnowledgePath, proxyManagedKnowledgeRequest } from "../knowledge/managed-control.ts";
@@ -524,6 +527,16 @@ export async function startAdminConsole(options: {
   let pumpPending: Promise<void> | null = null;
   let workerReconcile: Promise<void> | null = null;
   const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
+  const knowledgeProvisioner = options.accountWorker === true ? null : new KnowledgeProvisioner({
+    paths: options.paths,
+    registry,
+    issue: (accountId, principal, kbIds) => issueKnowLoomTenantToken(accountId, principal, kbIds),
+    revoke: (accountId, principal) => revokeKnowLoomTenantToken(accountId, principal),
+  });
+  const reconcileKnowledgeProvisions = () => {
+    if (closed || knowledgeProvisioner === null) return;
+    void knowledgeProvisioner.reconcile();
+  };
   let personalService: PersonalToolsService | null = null;
   // Personal tasks run only in the agent executor behind this link; null (not configured / refused) means `unavailable`.
   let executorLink: ExecutorLinkServer | null = null;
@@ -541,7 +554,11 @@ export async function startAdminConsole(options: {
     if (!accountContext.worker) {
       accountContext.workers = options.accountWorkers ?? new (await import("../accounts/worker-manager.ts")).AccountWorkerManager({
         paths: options.paths, accounts: registry.accounts(), kind: "console",
+        ...(knowledgeProvisioner === null ? {} : { knowledge: (accountId: string) => knowledgeProvisioner.entitlements(accountId) }),
       });
+      if (knowledgeProvisioner !== null) {
+        accountContext.knowledge = { provisioner: knowledgeProvisioner, reconcile: reconcileKnowledgeProvisions };
+      }
     }
     let agentDirectory: TenantAgentDirectory | null = null;
     if (!accountContext.worker) {
@@ -601,6 +618,8 @@ export async function startAdminConsole(options: {
       const reconcile = () => {
         if (closed) return;
         void knowledge?.reconcile();
+        // Startup pass and periodic retry of rows left pending by supervisor failures.
+        reconcileKnowledgeProvisions();
         if (workerReconcile !== null) return;
         const pending = Promise.resolve().then(async () => {
           if (!closed) await accountContext.workers!.reconcile();
@@ -797,6 +816,7 @@ interface ConsoleAccountContext {
   personal: PersonalHttp | null;
   workers: AccountWorkerPool | null;
   worker: boolean;
+  knowledge?: { provisioner: KnowledgeProvisioner; reconcile: () => void; listKbs?: KnowledgeCatalogLister } | null;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -886,13 +906,27 @@ async function handleRequest(
     if (accounts.worker && /^\/api\/admin\/v1\/(users|invitations|groups)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
     }
-    if (accounts.worker && /^\/api\/admin\/v1\/provisions(?:\/|$)/u.test(url.pathname)) {
+    if (accounts.worker && /^\/api\/admin\/v1\/(?:provisions|knowledge\/catalog)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform provisions are unavailable in account workers." });
     }
     const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry, {
-      onAccountDisabled: (userId) => revokeLlmProxyToken(provisionsRoot, userId),
+      onAccountDisabled: (userId) => {
+        revokeLlmProxyToken(provisionsRoot, userId);
+        accounts.knowledge?.reconcile();
+      },
+      onGroupMembersChanged: () => accounts.knowledge?.reconcile(),
     });
     if (accountResponse !== null) return accountResponse;
+    if (!accounts.worker && accounts.knowledge != null) {
+      const knowledgeResponse = await handleKnowledgeAdminRequest(request, {
+        registry,
+        provisionsRoot,
+        provisioner: accounts.knowledge.provisioner,
+        onChanged: accounts.knowledge.reconcile,
+        ...(accounts.knowledge.listKbs === undefined ? {} : { listKbs: accounts.knowledge.listKbs }),
+      });
+      if (knowledgeResponse !== null) return knowledgeResponse;
+    }
     return await routeRequest(request, url, admin, provisionsRoot, accounts.worker, dataRoot);
   } catch (error) {
     if (error instanceof AgentSkillCatalogAdminError) {

@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../config/account-integrations.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { distributeProvisions, provisionsDigest, readProvisionsRoot } from "../config/provisions.ts";
+import {
+  accountProvisionsDigest,
+  distributeProvisions,
+  readProvisionsRoot,
+  type SharedKnowledgeProvision,
+} from "../config/provisions.ts";
 import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
 import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import type { AccountStore } from "./store.ts";
@@ -138,6 +143,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   readonly #provisions: boolean;
   readonly #proxyRoot: string;
   readonly #chatOnly: boolean;
+  readonly #knowledge: ((accountId: string) => SharedKnowledgeProvision[]) | null;
   readonly #workers = new Map<string, Worker>();
   readonly #failures = new Map<string, { count: number; retryAt: number; integrationDigest: string | null }>();
   #closed = false;
@@ -145,7 +151,8 @@ export class AccountWorkerManager implements AccountWorkerPool {
   #reconciling: Promise<void> | null = null;
 
   constructor(options: { paths: VoxLoomPaths; accounts: AccountStore; kind: AccountWorkerKind; spawn?: AccountWorkerSpawn;
-    provisions?: boolean; proxyRoot?: string; chatOnly?: boolean }) {
+    provisions?: boolean; proxyRoot?: string; chatOnly?: boolean;
+    knowledge?: (accountId: string) => SharedKnowledgeProvision[] }) {
     this.#paths = options.paths;
     this.#accounts = options.accounts;
     this.#kind = options.kind;
@@ -153,6 +160,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     this.#provisions = options.provisions ?? true;
     this.#proxyRoot = options.proxyRoot ?? options.paths.root;
     this.#chatOnly = options.chatOnly ?? false;
+    this.#knowledge = options.knowledge ?? null;
   }
 
   async ensure(userId: string): Promise<AccountWorkerHandle> {
@@ -228,7 +236,12 @@ export class AccountWorkerManager implements AccountWorkerPool {
   async #reloadProvisions(worker: Worker): Promise<boolean> {
     if (worker.provisionsDigest === null) return false;
     let digest: string;
-    try { digest = provisionsDigest(readProvisionsRoot(this.#paths.root)); }
+    try {
+      digest = accountProvisionsDigest(
+        readProvisionsRoot(this.#paths.root),
+        this.#knowledge === null ? null : this.#knowledge(worker.userId),
+      );
+    }
     catch { return false; }
     if (digest === worker.provisionsDigest) return false;
     await this.#reconfigure(worker);
@@ -322,7 +335,11 @@ export class AccountWorkerManager implements AccountWorkerPool {
       }
       try {
         if (this.#provisions) {
-          worker.provisionsDigest = provisionsDigest(distributeProvisions(this.#paths.root, layout.root));
+          const knowledge = this.#knowledge;
+          const distributed = distributeProvisions(this.#paths.root, layout.root,
+            { accountId: worker.userId, ...(knowledge === null ? {} : { knowledge }) });
+          // Same input kind as #reloadProvisions: the digest covers exactly what was written.
+          worker.provisionsDigest = accountProvisionsDigest(distributed, knowledge === null ? null : distributed.knowledge);
         }
       } catch {
         this.#fail(worker, "Invalid platform provisions");

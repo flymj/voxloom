@@ -69,6 +69,78 @@ async function request(config: { origin: string; token: string }, path: string, 
   }
 }
 
+export interface SuperviseJsonResponse {
+  status: number;
+  body: unknown;
+}
+
+/**
+ * JSON request to the tenant supervisor. Returns null when the supervisor is
+ * not configured or unreachable (logged with a bounded message); never logs
+ * request or response bodies because they may carry tokens.
+ */
+async function requestJson(
+  method: "POST" | "GET" | "DELETE",
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<SuperviseJsonResponse | null> {
+  const config = superviseConfig();
+  if (config === null || signal?.aborted) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const headers: Record<string, string> = { [SUPERVISE_TOKEN_HEADER]: config.token };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const response = await fetchDirectLoopback(`${config.origin}${path}`, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]),
+      redirect: "error",
+    });
+    let parsed: unknown = null;
+    try { parsed = await response.json(); } catch { /* empty or non-JSON body */ }
+    if (!response.ok && response.status !== 404) warn(`request failed with status ${response.status}`);
+    return { status: response.status, body: parsed };
+  } catch {
+    if (!signal?.aborted) warn(controller.signal.aborted ? "request timed out" : "request unavailable");
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Issues (or replaces) a KB-allowlisted token for `principal`; null when unavailable or refused. */
+export async function issueKnowLoomTenantToken(
+  accountId: string,
+  principal: string,
+  kbIds: readonly string[] | "*",
+  signal?: AbortSignal,
+): Promise<string | null> {
+  if (!ACCOUNT_ID.test(accountId)) return null;
+  const result = await requestJson(
+    "POST", `/v1/tenants/${accountId}/tokens`, { principal, kb_ids: kbIds === "*" ? "*" : [...kbIds] }, signal,
+  );
+  if (result === null || result.status !== 201) return null;
+  const token = typeof result.body === "object" && result.body !== null
+    ? (result.body as { token?: unknown }).token : undefined;
+  return typeof token === "string" && token !== "" ? token : null;
+}
+
+/** True when the principal's token is gone at the source (revoked now or already absent). */
+export async function revokeKnowLoomTenantToken(
+  accountId: string,
+  principal: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!ACCOUNT_ID.test(accountId)) return false;
+  const result = await requestJson(
+    "DELETE", `/v1/tenants/${accountId}/tokens/${encodeURIComponent(principal)}`, undefined, signal,
+  );
+  return result !== null && (result.status === 200 || result.status === 404);
+}
+
 export function ensureKnowLoomTenant(accountId: string, signal?: AbortSignal): Promise<void> {
   return supervise(accountId, "ensure", signal);
 }
