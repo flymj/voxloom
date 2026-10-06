@@ -116,7 +116,7 @@ describe("tasks structure", () => {
     expect(childOf(first(detail, "detail-top"), "detail")).toBe(true);
     expect(within(first(first(detail, "detail-top"), "badge"), "detail-top")).toBe(true);
     const tabs = first(detail, "detail-tabs"); expect(tabs.tagName.toLowerCase()).toBe("div"); expect(tabs.getAttribute("role")).toBe("tablist");
-    expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["任务与结果", "执行过程"]);
+    expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["任务与结果", "执行过程", "Telemetry"]);
     expect(hasClass(tabs.querySelectorAll("button")[0], "active")).toBe(true);
     const body = first(detail, "task-body"); expect(childOf(body, "detail")).toBe(true);
     expect(detail.children.indexOf(tabs)).toBeLessThan(detail.children.indexOf(body));

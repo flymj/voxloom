@@ -5,7 +5,7 @@ import { taskBadgeNode } from "./badge-view.ts";
 import type { TaskOperation, TaskView } from "./model.ts";
 import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from "./rehearsal.ts";
 import { sources } from "./view.ts";
-import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader, type TracePanel } from "./trace.ts";
+import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader } from "./trace.ts";
 
 /** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
 export interface TaskActions {
@@ -14,7 +14,7 @@ export interface TaskActions {
   /** Open another page of the Console (the account page). */
   go(hash: string): void;
 }
-export type DetailTab = "result" | "process";
+export type DetailTab = "result" | "process" | "telemetry";
 type Approval = TaskView["approvals"][number];
 
 const approvalStates = { pending: "待确认", approved: "已批准", consumed: "已使用", rejected: "已拒绝" };
@@ -48,7 +48,7 @@ function reasonNodes(trace: TraceInput | undefined): HTMLElement[] {
       if (!trace.alive()) return;
       const reasons = traceReasons(steps), list = el("ol", "trace-steps");
       for (const step of reasons) list.append(traceStepNode(step));
-      box.replaceChildren(...(reasons.length ? [list] : [note(steps.length ? "轨迹中没有记录到异常步骤。" : "这件任务没有记录到执行轨迹。")]), note("完整步骤见「执行过程」中的执行轨迹。"));
+      box.replaceChildren(...(reasons.length ? [list] : [note(steps.length ? "轨迹中没有记录到异常步骤。" : "这件任务没有记录到执行轨迹。")]), note("完整步骤见「Telemetry」。"));
     }, () => { if (trace.alive()) { box.replaceChildren(note("执行轨迹读取失败，请重试。")); show.disabled = false; } });
   }, "button small");
   row.append(show);
@@ -220,7 +220,7 @@ function timeline(task: TaskView): HTMLElement {
   return list;
 }
 
-function processNodes(task: TaskView, caller: string, agentName: string | undefined, steps: TracePanel | null): HTMLElement[] {
+function processNodes(task: TaskView, caller: string, agentName: string | undefined): HTMLElement[] {
   const facts = section("技术记录");
   facts.append(rows("process-facts", [["任务 ID", task.id], ["发起人", caller + " · " + task.owner], ["Agent", task.agent.agentId + " · 版本 " + task.agent.revision + (agentName ? " · " + agentName : "")], ["Agent 所有者", task.agent.ownerAccountId], ["来源", sources[task.source]], ["请求版本", String(task.revision)], ["收到于", dateText(task.createdAt)]]));
   const accounts = section("本次请求的工作账号");
@@ -244,7 +244,7 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
     row.append(rows("process-facts", [["操作 ID", operation.operationId], ["结果", outcomeLabels[operation.outcome]], ["完成于", dateText(operation.completedAt)]])); operations.append(row);
   }
   const events = section("过程"); events.append(timeline(task));
-  return [...(steps ? [steps.node] : []), facts, accounts, approvals, operations, events];
+  return [facts, accounts, approvals, operations, events];
 }
 
 /** Reads this task's step trace; `alive` is false once this detail is no longer the one on screen. Absent: no trace UI. */
@@ -257,19 +257,19 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   if (task.rehearsal) top.append(rehearsalBadge());
   top.append(el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
   const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
-  // The trace is read only when 执行过程 is first shown (or the owner asks why a task stopped), never on every list render.
-  const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive }) : null;
-  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions, options.trace), process: processNodes(task, options.caller, options.agentName, steps) };
+  // The trace is read only when Telemetry is first shown (or the owner asks why a task stopped), never on every list render.
+  const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive, taskId: task.id }) : null;
+  const panels: Record<DetailTab, HTMLElement[]> = { result: resultNodes(task, live, options.actions, options.trace), process: processNodes(task, options.caller, options.agentName), telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };
   const body = el("div", "task-body"), tabs = el("div", "detail-tabs");
   body.id = "task-tabpanel"; body.setAttribute("role", "tabpanel");
   tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "任务详情视图");
-  const buttons = new Map<DetailTab, HTMLButtonElement>(), order: DetailTab[] = ["result", "process"];
+  const buttons = new Map<DetailTab, HTMLButtonElement>(), order: DetailTab[] = ["result", "process", "telemetry"];
   const show = (tab: DetailTab) => {
     body.replaceChildren(...panels[tab]); body.setAttribute("aria-labelledby", "task-tab-" + tab);
-    if (tab === "process") steps?.start();
+    if (tab === "telemetry") steps?.start();
     for (const [key, item] of buttons) { item.className = key === tab ? "active" : ""; item.setAttribute("aria-selected", String(key === tab)); item.setAttribute("tabindex", key === tab ? "0" : "-1"); }
   };
-  for (const [key, label] of [["result", "任务与结果"], ["process", "执行过程"]] as const) {
+  for (const [key, label] of [["result", "任务与结果"], ["process", "执行过程"], ["telemetry", "Telemetry"]] as const) {
     const item = button(label, () => { options.onTab(key); show(key); }, "");
     item.id = "task-tab-" + key; item.setAttribute("role", "tab"); item.setAttribute("aria-controls", body.id);
     item.addEventListener("keydown", (event: KeyboardEvent) => {

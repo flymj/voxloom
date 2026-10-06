@@ -4,7 +4,7 @@ import { integer, oneOf, record, text, uuid } from "../personal-account/metadata
 /** One recorded step of a task: what the host, the executor or the Runtime did. Owner-only, read from the server's trace file. */
 export interface TraceStepView {
   seq: number; at: number; origin: "host" | "executor" | "runtime"; kind: string;
-  level: "info" | "warn" | "error"; title: string; detail: Record<string, unknown> | null;
+  level: "info" | "warn" | "error"; title: string; detail: Record<string, unknown> | null; runtimeSequence?: number;
 }
 export interface TracePageView { steps: TraceStepView[]; nextAfter: number; hasMore: boolean; total: number }
 export const TRACE_PAGE_LIMIT = 500;
@@ -24,7 +24,7 @@ export function tracePage(value: unknown, taskId: string): TracePageView {
     const detail = row.detail === undefined || row.detail === null ? null : record(row.detail);
     if (detail !== null && JSON.stringify(detail).length > DETAIL_JSON_MAX) throw new Error("Invalid trace");
     return { seq, at: integer(row.at), origin: oneOf(row.origin, ["host", "executor", "runtime"] as const), kind,
-      level: oneOf(row.level, ["info", "warn", "error"] as const), title: text(row.title, 400), detail };
+      level: oneOf(row.level, ["info", "warn", "error"] as const), title: text(row.title, 400), detail, ...(row.runtimeSequence === undefined ? {} : { runtimeSequence: integer(row.runtimeSequence, 1) }) };
   });
   return { steps, nextAfter: integer(dto.nextAfter), hasMore: dto.hasMore, total: integer(dto.total) };
 }
@@ -65,17 +65,63 @@ export function traceStepNode(step: TraceStepView): HTMLElement {
   return item;
 }
 
+const levels: Record<TraceStepView["level"], string> = { info: "记录", warn: "提醒", error: "异常" };
+const detailLabels: Record<string, string> = {
+  code: "错误代码", error_code: "错误代码", error: "错误信息", message: "说明", text: "内容", input: "任务请求",
+  name: "工具", arguments: "调用参数", result: "返回结果", reason: "结束原因", final: "任务状态", status: "运行状态",
+  run_id: "运行 ID", output_id: "输出 ID", model: "模型", tool_name: "工具", path: "路径", replies: "回复次数",
+};
+function detailFields(value: unknown, depth = 0): HTMLElement {
+  if (value === null || typeof value !== "object" || depth >= 6) return el("p", "telemetry-value", value === null ? "—" : typeof value === "object" ? "嵌套内容请查看事件 JSON。" : String(value));
+  const fields = el("dl", "telemetry-fields");
+  for (const [key, item] of Object.entries(value)) {
+    const body = el("dd"); body.append(detailFields(item, depth + 1));
+    fields.append(el("dt", "", Array.isArray(value) ? "第 " + (Number(key) + 1) + " 项" : detailLabels[key] ?? key), body);
+  }
+  return fields;
+}
+function stage(step: TraceStepView): string {
+  const prefix = step.kind.split(".")[0];
+  return ({ model: "模型", tool: "工具", operation: "个人操作", approval: "操作确认", task: "任务", executor: "执行服务", run: "运行" } as Record<string, string>)[prefix!] ?? origins[step.origin];
+}
 export interface TracePanel { node: HTMLElement; /** Loads the trace once; later calls are no-ops. */ start(): void }
-/**
- * 执行轨迹: the full step list of one task. Loads on `start` (when its tab is first shown), then only fetches steps it
- * has not seen. While the task is live and the panel is still the current one, it follows along by itself.
- */
-export function tracePanel(load: TraceLoader, options: { live: boolean; alive(): boolean; followMs?: number }): TracePanel {
-  const node = el("section", "process-section trace-panel"), bar = el("div", "trace-bar"), status = el("span", "trace-status", "尚未读取"), list = el("ol", "trace-steps");
+/** Task telemetry: bounded event table, owner-only details, and the complete recorded trace. */
+export function tracePanel(load: TraceLoader, options: { live: boolean; alive(): boolean; followMs?: number; taskId?: string }): TracePanel {
+  const node = el("section", "process-section trace-panel"), bar = el("div", "trace-bar"), status = el("span", "trace-status", "尚未读取");
+  const scroll = el("div", "telemetry-scroll"), table = el("table", "telemetry-table"), head = el("thead"), header = el("tr"), list = el("tbody");
+  for (const label of ["序号", "时间", "阶段", "事件", "摘要", "状态"]) { const cell = el("th", "", label); cell.setAttribute("scope", "col"); header.append(cell); }
+  head.append(header); table.append(head, list); scroll.append(table);
+  scroll.setAttribute("tabindex", "0"); scroll.setAttribute("aria-label", "任务事件表，可滚动");
   let started = false, busy = false, cursor = 0, count = 0, onlyIssues = false, follow = options.live;
+  let opened: HTMLDialogElement | null = null;
   const steps: TraceStepView[] = [];
+  function modal(title: string, content: HTMLElement, focus?: HTMLElement) {
+    if (!options.alive()) return;
+    if (opened) { opened.close(); opened.remove(); }
+    const dialog = el("dialog", "confirm-dialog telemetry-dialog"), heading = el("h2", "", title), body = el("div", "dialog-content"), actions = el("div", "dialog-actions");
+    heading.id = "telemetry-dialog-title"; dialog.setAttribute("aria-labelledby", heading.id);
+    const close = () => { if (dialog.open) dialog.close(); dialog.remove(); if (opened === dialog) opened = null; if (focus?.isConnected) focus.focus(); };
+    dialog.addEventListener("cancel", event => { event.preventDefault(); close(); }); dialog.addEventListener("close", close);
+    body.append(heading, content); actions.append(button("关闭", close)); dialog.append(body, actions); node.append(dialog); opened = dialog; dialog.showModal();
+  }
+  const row = (step: TraceStepView) => {
+    const item = el("tr", "telemetry-row " + step.level);
+    item.setAttribute("tabindex", "0"); item.setAttribute("aria-label", "查看事件 " + step.seq + "：" + step.title);
+    const summary = el("td", "telemetry-summary", step.title); summary.title = step.title;
+    item.append(el("td", "mono", String(step.seq)), el("td", "mono", clock(step.at)), el("td", "", stage(step)), el("td", "telemetry-kind", step.kind), summary, el("td", "telemetry-level " + step.level, levels[step.level]));
+    const show = () => {
+      const content = el("div", "telemetry-event");
+      content.append(note(clock(step.at) + " · " + origins[step.origin] + " · " + step.kind), el("p", "telemetry-value", step.title));
+      if (step.detail) content.append(detailFields(step.detail)); else content.append(note("此事件没有附加详情。"));
+      const raw = el("div");
+      content.append(button("事件 JSON", () => { raw.replaceChildren(el("pre", "telemetry-raw", JSON.stringify(step, null, 2))); }, "text-btn"), raw);
+      modal("事件 #" + step.seq, content, item);
+    };
+    item.addEventListener("click", show); item.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); show(); } });
+    return item;
+  };
   const render = () => {
-    list.replaceChildren(...steps.filter(step => !onlyIssues || step.level !== "info").map(traceStepNode));
+    list.replaceChildren(...steps.filter(step => !onlyIssues || step.level !== "info").map(row));
     status.textContent = count === 0 ? "还没有记录到步骤" : "共 " + count + " 步" + (onlyIssues ? "，仅显示异常" : "") + (follow ? " · 自动刷新中" : "");
   };
   async function refresh() {
@@ -86,7 +132,6 @@ export function tracePanel(load: TraceLoader, options: { live: boolean; alive():
       if (!options.alive()) return;
       for (const step of fresh) if (step.seq > cursor) { steps.push(step); cursor = step.seq; }
       count = steps.length;
-      // A terminal step ends the follow: nothing more will be recorded.
       if (steps.some(step => step.kind === "task.finished")) follow = false;
       render();
     } catch { if (options.alive()) { status.textContent = "轨迹读取失败，请重试。"; follow = false; } }
@@ -95,8 +140,13 @@ export function tracePanel(load: TraceLoader, options: { live: boolean; alive():
   }
   const filter = button("只看异常", () => { onlyIssues = !onlyIssues; filter.setAttribute("aria-pressed", String(onlyIssues)); render(); }, "text-btn");
   filter.setAttribute("aria-pressed", "false");
-  bar.append(status, button("刷新轨迹", () => { void refresh(); }, "text-btn"), filter);
-  node.append(el("h3", "", "执行轨迹"), note("按时间记录控制台、执行服务和 Agent 的每一步：模型请求、工具调用、操作确认和失败原因。仅本人可见。"), bar, list);
+  const complete = button("完整 trace", () => {
+    const content = el("div");
+    content.append(note("已记录的全部 " + steps.length + " 个事件，不受表格筛选影响。"), el("pre", "telemetry-raw", steps.map(step => JSON.stringify(step)).join("\n")));
+    modal("完整 trace", content, complete);
+  }, "text-btn");
+  bar.append(status, button("刷新轨迹", () => { void refresh(); }, "text-btn"), filter, complete);
+  node.append(el("h3", "", "任务 Telemetry"), note(options.taskId ? "任务 " + options.taskId + " · 仅本人可见" : "仅本人可见"), note("一行一个事件，点击查看详情。运行中的任务自动刷新。"), bar, scroll);
   return { node, start() { if (started) return; started = true; status.textContent = "正在读取轨迹…"; void refresh(); } };
 }
 
