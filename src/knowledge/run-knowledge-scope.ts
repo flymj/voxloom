@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Registry } from "../storage/registry.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../web/access-config.ts";
 import { KNOWLOOM_SERVER_NAME, knowloomMcpServerConfig, warnKnowloomMcpBounded } from "./knowloom-runtime.ts";
-import { startKnowloomScopeServer, type KnowLoomScopeConnection, type KnowLoomScopeServerHandle } from "./knowloom-scope-server.ts";
+import { startKnowloomScopeServer, type KnowLoomScopeConnection, type KnowLoomScopeServerHandle, type KnowLoomScopeSources } from "./knowloom-scope-server.ts";
 import { isScopeKbId, isScopeServerId, type ScopeGrant } from "./scope-grants.ts";
 
 export interface RunKnowledgeScopeIdentity {
@@ -69,7 +69,9 @@ export interface RunKnowledgeScopeOptions {
   registry: Registry;
   /** Lazy upstream connection, including optional source version. Forwarded unchanged
    * to the proxy; neither credentials nor generation metadata are persisted here. */
-  connection: () => KnowLoomScopeConnection;
+  connection?: () => KnowLoomScopeConnection;
+  /** Lazy upstream sources (own + provisioned + user). Exactly one of `sources` / `connection`. */
+  sources?: () => KnowLoomScopeSources;
 }
 
 const SCOPE_SCHEMA = "flyclaw.runtime.mcp-scope.v1";
@@ -250,7 +252,8 @@ export async function startup(options: RunKnowledgeScopeOptions): Promise<RunKno
       );`);
     // Detect a closed Registry before opening a listener. No upstream access here.
     options.registry.getAgent("");
-    proxy = await startKnowloomScopeServer({ root: options.root, connection: options.connection,
+    proxy = await startKnowloomScopeServer({ root: options.root,
+      ...(options.sources === undefined ? { connection: options.connection! } : { sources: options.sources }),
       scopeVersion: (grant: ScopeGrant) => readAuthority(grant)?.version ?? null,
       resolveScope: grant => {
       const live = authority(grant);

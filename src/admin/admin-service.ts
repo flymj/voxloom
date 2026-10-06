@@ -70,7 +70,8 @@ import {
   type KnowLoomRelease,
   type KnowLoomStatus,
 } from "../knowledge/knowloom-bridge.ts";
-import { resolveKnowLoomEndpoint } from "../knowledge/endpoint.ts";
+import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "../knowledge/endpoint.ts";
+import { parseKbRef } from "../knowledge/kb-ref.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { CodingTelemetryProjection } from "../coding/coding-telemetry.ts";
 import { codingEventProjector } from "../coding/coding-projection.ts";
@@ -145,6 +146,15 @@ export class AdminRevisionConflictError extends Error {
   constructor(readonly currentRevision: number) {
     super("administration revision conflict");
     this.name = "AdminRevisionConflictError";
+  }
+}
+
+export class AdminKnowledgeSourceError extends Error {
+  readonly status = 400;
+  readonly code = "kb_source_unknown";
+  constructor(readonly sourceId: string) {
+    super(`Knowledge source ${sourceId} is not available to this account.`);
+    this.name = "AdminKnowledgeSourceError";
   }
 }
 
@@ -356,7 +366,28 @@ export class AdminService {
     if ((input.skills?.length ?? 0) > 0) {
       throw new Error("Create the Agent before installing and selecting its skills");
     }
+    this.#assertKnowledgeSources(input.knowloomKbs ?? [], []);
     return this.#registry.createAgent(input);
+  }
+
+  /** Newly bound non-self KB refs must name a source this account can currently resolve.
+   * Refs already on the Agent are never re-checked or removed here. */
+  #assertKnowledgeSources(refs: readonly string[], existing: readonly string[]): void {
+    const fresh = refs.filter((ref) => !existing.includes(ref));
+    const needed = new Set<string>();
+    for (const ref of fresh) {
+      const parsed = parseKbRef(ref);
+      if (parsed !== null && parsed.sourceId !== "self") needed.add(parsed.sourceId);
+    }
+    if (needed.size === 0) return;
+    let known = new Set<string>();
+    if (this.#paths !== null) {
+      try {
+        const resolved = resolveKnowLoomScopeSources(this.#paths, this.#credentials);
+        known = new Set(resolved.sources.keys());
+      } catch { /* unresolved sources are unknown */ }
+    }
+    for (const sourceId of needed) if (!known.has(sourceId)) throw new AdminKnowledgeSourceError(sourceId);
   }
 
   updateAgent(
@@ -367,6 +398,9 @@ export class AdminService {
     if (patch.skills !== undefined && patch.skills.length > 0) {
       this.agent(agentId);
       new AgentSkillStore(this.#requirePaths().root).scope(agentId, patch.skills);
+    }
+    if (patch.knowloomKbs !== undefined) {
+      this.#assertKnowledgeSources(patch.knowloomKbs, this.agent(agentId).knowloomKbs);
     }
     return revisionChecked(
       () => this.#registry.updateAgent(agentId, expectedRevision, patch),

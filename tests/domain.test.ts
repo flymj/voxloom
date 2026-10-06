@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
+import { parseKbRef } from "../src/knowledge/kb-ref.ts";
+
 import {
   agentCreateSchema,
   channelEventSchema,
@@ -447,4 +449,22 @@ test("inbound attachment markers number images and files separately", () => {
     { kind: "file", filename: "a\nb.pdf" },
   ])).toBe("[图片 1]\n[文件 1] report.pdf\n[图片 2]\n[文件 2] a b.pdf");
   expect(inboundAttachmentMarkers([{ kind: "file", filename: "  " }])).toBe("[文件 1]");
+});
+
+describe("KnowLoom KB reference grammar", () => {
+  const parse = (knowloomKbs: string[]) => agentCreateSchema.safeParse({ displayName: "H", modelId: "m:x", knowloomKbs });
+  test("accepts bare ids and p:/u: source refs", () => {
+    expect(parse(["kb_1", "p:eng-docs/kb_0123", "u:mine/KB-2"]).success).toBe(true);
+  });
+  test("rejects anything else", () => {
+    for (const bad of ["", "p:eng-docs", "p:Eng/kb", "x:eng/kb", "p:eng/", "p:/kb", "p:eng/kb/extra", "p:eng/-kb", "a b", "../kb", "self/kb", "u:a_b/kb", `p:${"a".repeat(65)}/kb`]) {
+      expect(parse([bad]).success).toBe(false);
+    }
+  });
+  test("parseKbRef returns source and bare id", () => {
+    expect(parseKbRef("kb_a")).toEqual({ sourceId: "self", kbId: "kb_a" });
+    expect(parseKbRef("p:eng/kb_a")).toEqual({ sourceId: "p:eng", kbId: "kb_a" });
+    expect(parseKbRef("u:mine/kb_a")).toEqual({ sourceId: "u:mine", kbId: "kb_a" });
+    expect(parseKbRef("x/kb_a")).toBeNull();
+  });
 });

@@ -583,3 +583,96 @@ test("the proxy keeps KnowLoom's answer mode and its retrieval guidance", async 
   expect(result.result.content[0].text).toBe("answered");
   expect(seen[0]).toMatchObject({ mode: "answer" });
 });
+
+// ---- multi-source routing ----
+async function mixed(kbGrant: readonly string[], options: { pKbIds?: string[]; failUser?: boolean } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "vox-scope-mixed-"));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const seen: Record<string, Array<{ name: string; args: Record<string, unknown>; auth: string }>> = { self: [], p: [], u: [] };
+  const upstream = (key: string, ids: string[]) => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const body = await req.json() as Rpc;
+      seen[key]!.push({ name: body.params.name, args: body.params.arguments, auth: req.headers.get("authorization") ?? "" });
+      if (key === "u" && options.failUser) return new Response("down", { status: 503 });
+      const text = body.params.name === "list_kbs"
+        ? JSON.stringify({ ...catalog(), knowledge_bases: [...ids, "kb_hidden"].map((id) => record(id, `${key}-${id}`)) })
+        : `ok:${key}`;
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: textResult(text) });
+    } });
+    cleanup.push(() => server.stop(true));
+    return `http://127.0.0.1:${server.port}/mcp`;
+  };
+  const selfUrl = upstream("self", ["kb_a"]);
+  const pUrl = upstream("p", ["kb_p1", "kb_p2"]);
+  const uUrl = upstream("u", ["kb_u1"]);
+  let sources: Map<string, { kind: "provisioned" | "user"; label: string; url: string; token: string; kbIds: readonly string[] | null; version: string }> = new Map([
+    ["p:eng", { kind: "provisioned", label: "Eng docs", url: pUrl, token: "provisioned-token", kbIds: options.pKbIds ?? ["kb_p1"], version: "p1" }],
+    ["u:mine", { kind: "user", label: "Mine", url: uUrl, token: "user-token", kbIds: null, version: "u1" }],
+  ]);
+  const proxy = await startKnowloomScopeServer({
+    root, sources: () => ({ self: { url: selfUrl, token: "self-token", version: "s1" }, sources, version: "all" }),
+    resolveScope: () => ["kb_a", "p:eng/kb_p1", "p:eng/kb_p2", "u:mine/kb_u1", "p:eng/kb_hidden"],
+  });
+  cleanup.push(() => proxy.close());
+  const issued = proxy.issueScope({ scopeId: "scope-m", agentId: "agent-m", revision: 1, kbIds: kbGrant });
+  const tool = async (name: string, args: unknown = {}) => (await fetch(proxy.url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${issued.token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) })).json() as Promise<{ result?: { content: [{ text: string }] }; error?: { code: number } }>;
+  return { seen, tool, setSources: (next: typeof sources) => { sources = next; }, getSources: () => sources };
+}
+const ALL = ["kb_a", "p:eng/kb_p1", "p:eng/kb_p2", "u:mine/kb_u1", "p:eng/kb_hidden"];
+
+test("list_kbs merges every source, prefixes refs, labels the source and filters provisioned ids", async () => {
+  const f = await mixed(ALL);
+  const out = await f.tool("list_kbs", { response_format: "json" });
+  const rows = JSON.parse(out.result!.content[0].text).knowledge_bases as Array<{ kb_id: string; source: string }>;
+  expect(rows.map((r) => [r.kb_id, r.source])).toEqual([["kb_a", "self"], ["p:eng/kb_p1", "Eng docs"], ["u:mine/kb_u1", "Mine"]]);
+  expect(f.seen.p!.every((c) => c.auth === "Bearer provisioned-token")).toBe(true);
+  expect(f.seen.u!.every((c) => c.auth === "Bearer user-token")).toBe(true);
+  const md = await f.tool("list_kbs");
+  expect(md.result!.content[0].text).toContain("| KB ID | Source |");
+});
+
+test("a failing source contributes nothing but the others still list", async () => {
+  const f = await mixed(ALL, { failUser: true });
+  const out = await f.tool("list_kbs", { response_format: "json" });
+  const rows = JSON.parse(out.result!.content[0].text).knowledge_bases as Array<{ kb_id: string }>;
+  expect(rows.map((r) => r.kb_id)).toEqual(["kb_a", "p:eng/kb_p1"]);
+});
+
+test("search on a provisioned ref goes to that url with its token and the bare kb id", async () => {
+  const f = await mixed(ALL);
+  const out = await f.tool("search", { question: "q", kb: "p:eng/kb_p1" });
+  expect(out.result!.content[0].text).toBe("ok:p");
+  const call = f.seen.p!.find((c) => c.name === "search")!;
+  expect(call.args.kb).toBe("kb_p1");
+  expect(call.auth).toBe("Bearer provisioned-token");
+  expect(f.seen.self!.some((c) => c.name === "search")).toBe(false);
+  const multi = await f.tool("search", { question: "q", kbs: ["u:mine/kb_u1"] });
+  expect(multi.result!.content[0].text).toBe("ok:u");
+  expect(f.seen.u!.find((c) => c.name === "search")!.args.kbs).toEqual(["kb_u1"]);
+});
+
+test("a provisioned ref outside the entry's kbIds is denied and never forwarded", async () => {
+  const f = await mixed(ALL);
+  for (const kb of ["p:eng/kb_p2", "p:eng/kb_hidden"]) {
+    const out = await f.tool("search", { question: "q", kb });
+    expect(out.error?.code).toBe(-32001);
+  }
+  expect(f.seen.p!.some((c) => c.name === "search")).toBe(false);
+});
+
+test("mixed-source ids in one call are rejected with -32602", async () => {
+  const f = await mixed(ALL);
+  const out = await f.tool("search", { question: "q", kbs: ["kb_a", "p:eng/kb_p1"] });
+  expect(out.error?.code).toBe(-32602);
+  expect(f.seen.p!.length + f.seen.self!.length + f.seen.u!.length).toBe(0);
+});
+
+test("a source that disappears between requests denies reads on its refs", async () => {
+  const f = await mixed(ALL);
+  expect((await f.tool("search", { question: "q", kb: "u:mine/kb_u1" })).result).toBeDefined();
+  const next = new Map(f.getSources()); next.delete("u:mine");
+  f.setSources(next);
+  expect((await f.tool("search", { question: "q", kb: "u:mine/kb_u1" })).error?.code).toBe(-32001);
+  const rows = JSON.parse((await f.tool("list_kbs", { response_format: "json" })).result!.content[0].text).knowledge_bases as Array<{ kb_id: string }>;
+  expect(rows.map((r) => r.kb_id)).toEqual(["kb_a", "p:eng/kb_p1"]);
+});

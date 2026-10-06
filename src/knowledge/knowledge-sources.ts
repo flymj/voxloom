@@ -194,6 +194,15 @@ export async function testUserKnowledgeSource(
   }
   const token = credentials.getKnowledgeSourceToken(sourceId);
   if (token === null) return { ok: false, reason: "unauthorized" };
+  return await probeKnowledgeSource({ url: source.url, token }, fetchImpl);
+}
+
+/** initialize + list_kbs against one MCP endpoint with a bounded per-request timeout. */
+export async function probeKnowledgeSource(
+  source: { url: string; token: string | null },
+  fetchImpl: FetchLike = defaultFetch(),
+): Promise<KnowledgeSourceTestResult> {
+  const token = source.token;
   let sessionId: string | null = null;
   let requestId = 0;
 
@@ -202,8 +211,8 @@ export async function testUserKnowledgeSource(
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       "mcp-protocol-version": MCP_PROTOCOL_VERSION,
-      authorization: `Bearer ${token}`,
     };
+    if (token !== null) headers.authorization = `Bearer ${token}`;
     if (sessionId !== null) headers["mcp-session-id"] = sessionId;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS);

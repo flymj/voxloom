@@ -3,6 +3,8 @@ import { randomBytes } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 
+import { isBareKbId, parseKbRef } from "./kb-ref.ts";
+
 /** Host-derived correlation identity and immutable captured authority. Never a credential bag. */
 export interface ScopeGrant {
   readonly scopeId: string;
@@ -21,8 +23,9 @@ export interface IssuedScope {
 // Syntax only: canonical identity is established by exact catalog kb_id membership,
 // never by matching a display name, path, or a default knowledge base.
 export function isScopeKbId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/.test(value);
+  return parseKbRef(value) !== null;
 }
+export { isBareKbId, parseKbRef };
 
 /** VoxLoom mints every private run-scoped server id itself (see issueScope).
  * The id shape is therefore a local backstop: an inventory row carrying it can

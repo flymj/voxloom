@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
+import { parseKbRef } from "./knowledge/kb-ref.ts";
 
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
@@ -43,7 +44,14 @@ export const dreamTimeOverrideSchema = dreamTimeSchema
   .or(z.literal("none"))
   .nullable();
 
-const knowloomKbIdSchema = z.string().trim().min(1).max(512);
+const knowloomKbIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(512)
+  .refine((value) => parseKbRef(value) !== null, {
+    message: "KnowLoom knowledge base must be a KB id or <p:|u:>source/KB id",
+  });
 export const knowloomKbsSchema = z
   .array(knowloomKbIdSchema)
   .max(16)
