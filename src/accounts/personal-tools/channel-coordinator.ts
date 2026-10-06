@@ -84,6 +84,7 @@ export interface ChannelTaskCoordinatorPorts {
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">;
   streaming?: ChannelStreamingPorts;
+  personalRunEventStreaming?: () => boolean;
   owner?: string;
   now?: () => number;
   pollMs?: number;
@@ -266,6 +267,7 @@ export class ChannelTaskCoordinator {
   #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
     const streamId = intake.intakeId;
     try {
+      if (this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
       if (persisted !== null) return { mode: persisted.mode, streamId };
       const s = this.#p.streaming;

@@ -973,7 +973,7 @@ export class AppHost {
         });
         deliveryPump.start();
       }
-      if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true) {
+      if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true && settings.personalRunEventStreaming) {
         const ledger = channelLedger;
         const log = runEventLog;
         const send: StreamSendPort = await createCachedSyncStreamPort({

@@ -98,6 +98,7 @@ const settingsSchema = z
       .max(MAX_CONCURRENT_INBOX)
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
     webAccessEnabled: z.boolean().default(false),
+    personalRunEventStreaming: z.boolean().default(false),
     knowledgeSources: z
       .array(knowledgeSourceSchema)
       .max(MAX_KNOWLEDGE_SOURCES)
@@ -161,6 +162,7 @@ export function writeSettings(
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
     webAccessEnabled?: boolean | undefined;
+    personalRunEventStreaming?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
     channelTaskUsers?: string[] | undefined;
   },
@@ -181,6 +183,9 @@ export function writeSettings(
   }
   if (patch.webAccessEnabled !== undefined) {
     next.webAccessEnabled = patch.webAccessEnabled;
+  }
+  if (patch.personalRunEventStreaming !== undefined) {
+    next.personalRunEventStreaming = patch.personalRunEventStreaming;
   }
   if (patch.knowledgeSources !== undefined) {
     next.knowledgeSources = patch.knowledgeSources;
