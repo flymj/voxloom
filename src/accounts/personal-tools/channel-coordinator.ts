@@ -90,7 +90,7 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode; streamId: string }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode | null; streamId: string; lastReadSeq: number }
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 const CLAIM_LIMIT = 20;
 const WATCH_LIMIT = 200;
@@ -254,26 +254,30 @@ export class ChannelTaskCoordinator {
   #addWatch(intake: IntakeView, userId: string, requestId: string, session: SessionView): void {
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, lastReadSeq: 0, ...this.#modeFor(intake, userId, requestId) });
   }
 
-  /** The task's durable delivery mode: chosen once when the task first enters watch and persisted on its stream record. */
-  #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode; streamId: string } {
+  /**
+   * The task's durable delivery mode: chosen once when the task first enters watch and persisted on its stream record.
+   * Sink availability is part of the choice BEFORE anything is persisted, so the persisted mode and the live exit never
+   * disagree: with the sink missing a `streaming` choice stays undecided (null), no stream record is written and the
+   * selection is retried on a later tick instead of silently falling back to the legacy exit.
+   */
+  #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
     const streamId = intake.intakeId;
-    let mode: DeliveryMode = "legacy";
     try {
+      const persisted = this.#p.ledger.streamRecord(streamId);
+      if (persisted !== null) return { mode: persisted.mode, streamId };
       const s = this.#p.streaming;
-      if (s !== undefined) {
-        mode = chooseDeliveryMode(s.modeInput({ userId, intake }));
-        this.#p.ledger.ensureStreamRecord({ streamId, intakeId: intake.intakeId, targetKind: intake.conversationKind === "direct" ? "direct" : "conversation",
-          hostAccountId: intake.hostAccountId, connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
-          ...(intake.conversationKind === "direct" ? { recipient: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId } } : {}), mode });
-        const persisted = this.#p.ledger.streamRecord(streamId);
-        if (persisted !== null) mode = persisted.mode;
-        if (mode === "streaming" && s.sink({ userId, taskId: requestId }) === null) mode = "legacy";
-      }
-    } catch { mode = "legacy"; }
-    return { mode, streamId };
+      if (s === undefined) return { mode: "legacy", streamId };
+      const chosen = chooseDeliveryMode(s.modeInput({ userId, intake }));
+      if (chosen === "streaming" && s.sink({ userId, taskId: requestId }) === null) return { mode: null, streamId };
+      this.#p.ledger.ensureStreamRecord({ streamId, intakeId: intake.intakeId, targetKind: intake.conversationKind === "direct" ? "direct" : "conversation",
+        hostAccountId: intake.hostAccountId, connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
+        ...(intake.conversationKind === "direct" ? { recipient: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId } } : {}), mode: chosen });
+      const stored = this.#p.ledger.streamRecord(streamId);
+      return { mode: stored !== null ? stored.mode : chosen, streamId };
+    } catch { return { mode: "legacy", streamId }; }
   }
 
   /** Settled `task` intakes with no terminal delivery yet. */
@@ -299,6 +303,12 @@ export class ChannelTaskCoordinator {
 
   /** True when the task is terminal and its message is queued. */
   async #observe(w: Watch): Promise<boolean> {
+    if (w.mode === null) {
+      const settled = this.#modeFor(w.intake, w.userId, w.requestId);
+      w.mode = settled.mode;
+      w.streamId = settled.streamId;
+      if (w.mode === null) return false;
+    }
     if (!w.seeded) {
       if (w.mode === "streaming") {
         // After a restart, states already written to the event log must not be published again.
@@ -380,11 +390,14 @@ export class ChannelTaskCoordinator {
         published = "terminal";
       }
       if (logged !== null && published !== null) {
+        const readSeqTo = logged.readSeq;
+        const readSeqFrom = Math.min(w.lastReadSeq + 1, readSeqTo);
         const version = (this.#p.ledger.streamRecord(w.streamId)?.targetVersion ?? 0) + 1;
-        this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest(published, logged.readSeq, logged.readSeq));
+        this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest(published, readSeqFrom, readSeqTo));
         if (terminal) this.#p.ledger.markStreamTerminal(w.streamId, version);
         this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
-          { kind: published, mode: "streaming", stream_version: version, read_seq_from: logged.readSeq, read_seq_to: logged.readSeq });
+          { kind: published, mode: "streaming", stream_version: version, read_seq_from: readSeqFrom, read_seq_to: readSeqTo });
+        w.lastReadSeq = readSeqTo;
       }
       w.last = status;
       return terminal;
