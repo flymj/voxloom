@@ -25,7 +25,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 3;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 4;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
 export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
 
@@ -138,6 +138,38 @@ export type DeliveryResult =
   | { status: "sent" }
   | { status: "retry"; errorCode: string; nextAttemptAt: number }
   | { status: "failed"; errorCode: string };
+export interface EnsureStreamRecordInput {
+  streamId: string;
+  intakeId: string;
+  targetKind: DeliveryTargetKind;
+  hostAccountId: string;
+  connectionId: string;
+  conversationId: string;
+  conversationKind: ConversationKind;
+  recipient?: { subjectKind: SubjectKind; subjectId: string } | null;
+  mode: "legacy" | "streaming";
+}
+export interface StreamRecordView {
+  streamId: string;
+  intakeId: string;
+  targetKind: DeliveryTargetKind;
+  hostAccountId: string;
+  connectionId: string;
+  conversationId: string;
+  conversationKind: ConversationKind;
+  recipient: { subjectKind: SubjectKind; subjectId: string } | null;
+  mode: "legacy" | "streaming";
+  createState: "none" | "creating" | "created";
+  providerReceipt: string | null;
+  targetVersion: number;
+  ackedVersion: number;
+  inflightOwner: string | null;
+  terminalVersion: number | null;
+  degraded: boolean;
+  updatedAt: number;
+}
+export interface StreamClaimView { streamId: string; version: number; mode: "legacy" | "streaming"; degraded: boolean; terminal: boolean }
+export interface SettleStreamSendInput { status: "created" | "updated" | "retry" | "failed"; receipt?: string; errorCode?: string }
 export interface FindSenderInput {
   clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string;
   conversationId: string; agentOwnerId: string; agentId: string;
@@ -262,6 +294,27 @@ CREATE TABLE outbox (
   CHECK (target_kind <> 'robot' OR robot_id IS NOT NULL)
 ) STRICT;
 CREATE INDEX outbox_ready ON outbox(host_account_id, state, next_attempt_at);
+CREATE TABLE stream_record (
+  stream_id TEXT PRIMARY KEY NOT NULL,
+  intake_id TEXT NOT NULL REFERENCES intake(intake_id),
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('conversation','direct','robot')),
+  host_account_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
+  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open')),
+  recipient_subject_id TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('legacy','streaming')),
+  create_state TEXT NOT NULL CHECK (create_state IN ('none','creating','created')),
+  provider_receipt TEXT,
+  target_version INTEGER NOT NULL DEFAULT 0,
+  acked_version INTEGER NOT NULL DEFAULT 0,
+  inflight_owner TEXT,
+  terminal_version INTEGER,
+  degraded INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX stream_record_intake ON stream_record(intake_id);
 `;
 /** v2: one row per (user, Agent, connection scope, conversation); `epoch` advances on a reset, `tainted_at` is set once per epoch. */
 const SESSIONS_SCHEMA = `
@@ -283,6 +336,30 @@ const RESULT_ROBOT_MIGRATION = `
 ALTER TABLE intake ADD COLUMN result_robot_id TEXT;
 ALTER TABLE intake ADD COLUMN result_robot_binding_id TEXT;
 ALTER TABLE intake ADD COLUMN result_robot_note TEXT;
+`;
+/** v4: one durable record per task stream; the version barrier keeps card updates monotonic and terminal-final. */
+const STREAM_RECORD_MIGRATION = `
+CREATE TABLE IF NOT EXISTS stream_record (
+  stream_id TEXT PRIMARY KEY NOT NULL,
+  intake_id TEXT NOT NULL REFERENCES intake(intake_id),
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('conversation','direct','robot')),
+  host_account_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
+  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open')),
+  recipient_subject_id TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('legacy','streaming')),
+  create_state TEXT NOT NULL CHECK (create_state IN ('none','creating','created')),
+  provider_receipt TEXT,
+  target_version INTEGER NOT NULL DEFAULT 0,
+  acked_version INTEGER NOT NULL DEFAULT 0,
+  inflight_owner TEXT,
+  terminal_version INTEGER,
+  degraded INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS stream_record_intake ON stream_record(intake_id);
 `;
 interface SessionRow { scope_key: string; epoch: number; tainted_at: number | null }
 const SCOPE_KEY = /^[a-f0-9]{64}$/;
@@ -308,6 +385,13 @@ interface OutboxRow {
   claim_owner: string | null; claimed_at: number | null; attempts: number; next_attempt_at: number; error_code: string | null;
   created_at: number; sent_at: number | null;
 }
+interface StreamRecordRow {
+  stream_id: string; intake_id: string; target_kind: DeliveryTargetKind; host_account_id: string; connection_id: string;
+  conversation_id: string; conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null;
+  recipient_subject_id: string | null; mode: "legacy" | "streaming"; create_state: "none" | "creating" | "created";
+  provider_receipt: string | null; target_version: number; acked_version: number; inflight_owner: string | null;
+  terminal_version: number | null; degraded: number; updated_at: number;
+}
 function intakeView(r: IntakeRow): IntakeView {
   return {
     intakeId: r.intake_id, sourceKey: r.source_key, provider: r.provider, connectionScope: r.connection_scope,
@@ -331,6 +415,17 @@ function deliveryView(r: OutboxRow): DeliveryView {
     robotId: r.robot_id, audience: r.audience, bodyDigest: r.body_digest, state: r.state, claimOwner: r.claim_owner,
     claimedAt: r.claimed_at, attempts: r.attempts, nextAttemptAt: r.next_attempt_at, errorCode: r.error_code,
     createdAt: r.created_at, sentAt: r.sent_at,
+  };
+}
+function streamRecordView(r: StreamRecordRow): StreamRecordView {
+  return {
+    streamId: r.stream_id, intakeId: r.intake_id, targetKind: r.target_kind, hostAccountId: r.host_account_id,
+    connectionId: r.connection_id, conversationId: r.conversation_id, conversationKind: r.conversation_kind,
+    recipient: r.recipient_subject_kind !== null && r.recipient_subject_id !== null
+      ? { subjectKind: r.recipient_subject_kind, subjectId: r.recipient_subject_id } : null,
+    mode: r.mode, createState: r.create_state, providerReceipt: r.provider_receipt, targetVersion: r.target_version,
+    ackedVersion: r.acked_version, inflightOwner: r.inflight_owner, terminalVersion: r.terminal_version,
+    degraded: r.degraded === 1, updatedAt: r.updated_at,
   };
 }
 // Column lists without `body`, so a view can never leak it.
@@ -382,7 +477,7 @@ export class ChannelTaskLedger {
         const database = db;
         database.exec("PRAGMA busy_timeout=5000;");
         const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
-        if (version !== 0 && version !== 1 && version !== 2 && version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+        if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         database.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
         database.transaction(() => {
           const again = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
@@ -391,9 +486,10 @@ export class ChannelTaskLedger {
             database.exec(SCHEMA);
             database.exec(SESSIONS_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
-          } else if (again === 1 || again === 2) {
+          } else if (again === 1 || again === 2 || again === 3) {
             if (again === 1) database.exec(SESSIONS_SCHEMA);
-            database.exec(RESULT_ROBOT_MIGRATION);
+            if (again === 1 || again === 2) database.exec(RESULT_ROBOT_MIGRATION);
+            database.exec(STREAM_RECORD_MIGRATION);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         }).immediate();
@@ -629,6 +725,123 @@ export class ChannelTaskLedger {
       return who === undefined
         ? this.#db.query(sql).run(now - stale).changes
         : this.#db.query(`${sql} AND claim_owner=?`).run(now - stale, who).changes;
+    });
+  }
+
+  // ---- stream records ----
+  /** Idempotent: an existing stream row keeps its mode, versions and terminal state. */
+  ensureStreamRecord(input: EnsureStreamRecordInput): void {
+    const i = obj(input, ["streamId", "intakeId", "targetKind", "hostAccountId", "connectionId", "conversationId",
+      "conversationKind", "recipient", "mode"]);
+    const streamId = ident(i.streamId);
+    const intakeId = uuid(i.intakeId);
+    const targetKind = oneOf(i.targetKind, ["conversation", "direct", "robot"] as const);
+    const host = ident(i.hostAccountId);
+    const connection = ident(i.connectionId);
+    const conversation = ident(i.conversationId);
+    const convKind = oneOf(i.conversationKind, ["direct", "group"] as const);
+    let recipient: { subjectKind: SubjectKind; subjectId: string } | null = null;
+    if (i.recipient !== undefined && i.recipient !== null) {
+      const r = obj(i.recipient, ["subjectKind", "subjectId"]);
+      recipient = { subjectKind: oneOf(r.subjectKind, ["staff", "open"] as const), subjectId: ident(r.subjectId) };
+    }
+    const mode = oneOf(i.mode, ["legacy", "streaming"] as const);
+    this.#tx((now) => {
+      if (!this.#db.query("SELECT 1 AS one FROM intake WHERE intake_id=?").get(intakeId)) fail("NOT_FOUND");
+      this.#db.query(`INSERT OR IGNORE INTO stream_record (stream_id,intake_id,target_kind,host_account_id,connection_id,
+        conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,mode,create_state,target_version,
+        acked_version,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'none',0,0,?)`).run(
+        streamId, intakeId, targetKind, host, connection, conversation, convKind,
+        recipient?.subjectKind ?? null, recipient?.subjectId ?? null, mode, now);
+    });
+  }
+
+  setStreamMode(streamId: string, mode: "legacy" | "streaming"): void {
+    const id = ident(streamId);
+    const m = oneOf(mode, ["legacy", "streaming"] as const);
+    this.#tx((now) => {
+      if (this.#db.query("UPDATE stream_record SET mode=?,updated_at=? WHERE stream_id=?").run(m, now, id).changes === 0) fail("NOT_FOUND");
+    });
+  }
+
+  streamRecord(streamId: string): StreamRecordView | null {
+    const id = ident(streamId);
+    return this.#read(() => {
+      const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
+      return row ? streamRecordView(row) : null;
+    });
+  }
+
+  /** Monotonic target version; a settled terminal version closes the barrier and later publishes fail CONFLICT. */
+  publishStreamVersion(streamId: string, version: number, payloadDigest: string): void {
+    const id = ident(streamId);
+    const v = int(version, 1);
+    ident(payloadDigest);
+    this.#tx((now) => {
+      const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.terminal_version !== null || v <= row.target_version) fail("CONFLICT");
+      this.#db.query("UPDATE stream_record SET target_version=?,updated_at=? WHERE stream_id=?").run(v, now, id);
+    });
+  }
+
+  /** Hands the newest unpublished target version to one owner at a time; null when nothing is claimable. */
+  claimStreamSend(owner: string, streamId: string): StreamClaimView | null {
+    const who = ident(owner);
+    const id = ident(streamId);
+    return this.#tx((now) => {
+      const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
+      if (row === null || row.inflight_owner !== null || row.target_version <= row.acked_version) return null;
+      this.#db.query("UPDATE stream_record SET inflight_owner=?,updated_at=? WHERE stream_id=? AND inflight_owner IS NULL").run(who, now, id);
+      return { streamId: row.stream_id, version: row.target_version, mode: row.mode, degraded: row.degraded === 1, terminal: row.terminal_version !== null };
+    });
+  }
+
+  settleStreamSend(owner: string, streamId: string, version: number, result: SettleStreamSendInput): void {
+    const who = ident(owner);
+    const id = ident(streamId);
+    const v = int(version, 0);
+    const r = obj(result, ["status", "receipt", "errorCode"]);
+    const status = oneOf(r.status, ["created", "updated", "retry", "failed"] as const);
+    if ((status === "created" || status === "updated") && r.errorCode !== undefined) fail("INVALID_INPUT");
+    if ((status === "retry" || status === "failed") && r.receipt !== undefined) fail("INVALID_INPUT");
+    const receipt = r.receipt === undefined ? null : ident(r.receipt);
+    if (r.errorCode !== undefined) code(r.errorCode);
+    this.#tx((now) => {
+      const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.inflight_owner !== who) fail("CONFLICT");
+      if (status === "created" || status === "updated") {
+        this.#db.query(`UPDATE stream_record SET create_state='created',provider_receipt=?,acked_version=MAX(acked_version,?),
+          inflight_owner=NULL,updated_at=? WHERE stream_id=?`).run(receipt ?? row.provider_receipt, v, now, id);
+      } else if (status === "retry") {
+        this.#db.query("UPDATE stream_record SET inflight_owner=NULL,updated_at=? WHERE stream_id=?").run(now, id);
+      } else {
+        this.#db.query("UPDATE stream_record SET acked_version=MAX(acked_version,?),inflight_owner=NULL,updated_at=? WHERE stream_id=?").run(v, now, id);
+      }
+    });
+  }
+
+  /** Terminal barrier: the final version becomes the claimable target and no later version can be published. */
+  markStreamTerminal(streamId: string, version: number): void {
+    const id = ident(streamId);
+    const v = int(version, 1);
+    this.#tx((now) => {
+      const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.terminal_version !== null) {
+        if (row.terminal_version === v) return;
+        fail("CONFLICT");
+      }
+      this.#db.query("UPDATE stream_record SET terminal_version=?,target_version=MAX(target_version,?),updated_at=? WHERE stream_id=?").run(v, v, now, id);
+    });
+  }
+
+  setStreamDegraded(streamId: string, degraded: boolean): void {
+    const id = ident(streamId);
+    if (typeof degraded !== "boolean") fail("INVALID_INPUT");
+    this.#tx((now) => {
+      if (this.#db.query("UPDATE stream_record SET degraded=?,updated_at=? WHERE stream_id=?").run(degraded ? 1 : 0, now, id).changes === 0) fail("NOT_FOUND");
     });
   }
 
