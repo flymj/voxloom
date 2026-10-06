@@ -91,6 +91,7 @@ export function buildCardPayload(input: {
 interface InflightSend {
   version: number;
   startedAt: number;
+  terminal: boolean;
 }
 
 export class StreamDeliveryPump {
@@ -173,7 +174,7 @@ export class StreamDeliveryPump {
           this.#inflight.delete(streamId);
           this.#created.add(streamId);
         } else if (now - inflight.startedAt > this.#updateTimeoutMs) {
-          this.#staleTimeout(streamId, inflight, record);
+          void this.#staleTimeout(streamId, inflight, record);
         }
         continue;
       }
@@ -190,7 +191,7 @@ export class StreamDeliveryPump {
         this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry" });
         continue;
       }
-      this.#inflight.set(streamId, { version: claim.version, startedAt: now });
+      this.#inflight.set(streamId, { version: claim.version, startedAt: now, terminal: claim.terminal });
       const content = this.#cardContent(record, claim, facts, blocked);
       if (!created) {
         void this.#deliver(streamId, claim, this.#send.startStream({
@@ -249,7 +250,7 @@ export class StreamDeliveryPump {
     }
   }
 
-  #staleTimeout(streamId: string, inflight: InflightSend, record: StreamRecordView): void {
+  async #staleTimeout(streamId: string, inflight: InflightSend, record: StreamRecordView): Promise<void> {
     const capabilities = this.#send.capabilities(record.connectionId);
     this.#inflight.delete(streamId);
     if (capabilities.isolatesStaleUpdates) {
@@ -259,15 +260,26 @@ export class StreamDeliveryPump {
     this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" });
     this.#quarantined.add(streamId);
     this.#degrade(streamId);
-    void this.#fallback(streamId);
+    await this.#fallback(streamId);
+    if (inflight.terminal) this.#markTerminal(streamId, inflight.version);
   }
 
   async #fallback(streamId: string): Promise<SendReceipt | null> {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null) return null;
-    const facts = this.#visibility(streamId);
-    const bodyAllowed = !this.#bodyBlocked.has(streamId) &&
-      eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+    let bodyAllowed = false;
+    try {
+      const facts = this.#visibility(streamId);
+      bodyAllowed = !this.#bodyBlocked.has(streamId) &&
+        eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+    } catch {
+      this.#trace({
+        kind: "channel.stream_fallback_visibility_failed",
+        title: "流式回退可见性复核失败，按受限处理",
+        detail: { stream_id: streamId },
+        level: "warn",
+      });
+    }
     const body = bodyAllowed ? this.#log.finalBody(record.intakeId) : null;
     const text = DEFAULT_PUBLIC_PATH_POLICY.sanitize(body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body);
     try {

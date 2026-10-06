@@ -150,3 +150,78 @@ test("terminal delivery failure still sets the terminal barrier", async () => {
   expect(led.record("s1").terminal).toBe(2);
   pump.stop();
 });
+test("non-isolating stale timeout on a terminal claim sets the terminal barrier after fallback", async () => {
+  const led = fakeStreamLedger();
+  const port = fakeStreamPort({ isolatesStaleUpdates: false, timeoutOn: 2 });
+  const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, throttleMs: 1000, updateTimeoutMs: 500 });
+  led.publish({ version: 1, body: "public-body" });
+  pump.start();
+  led.advance(500);
+  led.publishTerminal(2);
+  led.advance(5000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(port.finalizedCount).toBe(1);
+  expect(led.record("s1").quarantined).toBe(true);
+  expect(led.record("s1").terminal).toBe(2);
+  pump.stop();
+});
+test("stale-timeout fallback survives a throwing visibility recheck and still sets the barrier", async () => {
+  const led = fakeStreamLedger();
+  const port = fakeStreamPort({ isolatesStaleUpdates: false, timeoutOn: 2 });
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown): void => { rejections.push(reason); };
+  process.on("unhandledRejection", onRejection);
+  const pump = new StreamDeliveryPump({
+    ledger: led, log: led.log, send: port,
+    visibility: () => {
+      if (led.record("s1").quarantined) throw new Error("visibility wiring down");
+      return led.facts;
+    },
+    now: led.now, throttleMs: 1000, updateTimeoutMs: 500,
+  });
+  led.publish({ version: 1, body: "public-body" });
+  pump.start();
+  led.advance(500);
+  led.publishTerminal(2);
+  led.advance(5000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  process.off("unhandledRejection", onRejection);
+  const finalCall = port.calls.at(-1);
+  expect(finalCall?.op).toBe("final");
+  expect(finalCall?.content).toContain(PROGRESS_UNAVAILABLE_TEXT);
+  expect(finalCall?.content).not.toContain("public-body");
+  expect(port.finalizedCount).toBe(1);
+  expect(led.record("s1").terminal).toBe(2);
+  expect(rejections).toEqual([]);
+  pump.stop();
+});
+test("delivery-failure fallback survives a throwing visibility recheck and still sets the barrier", async () => {
+  const led = fakeStreamLedger();
+  const port = fakeStreamPort({ isolatesStaleUpdates: true, failUpdateOn: 2 });
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown): void => { rejections.push(reason); };
+  process.on("unhandledRejection", onRejection);
+  const pump = new StreamDeliveryPump({
+    ledger: led, log: led.log, send: port,
+    visibility: () => {
+      if (led.record("s1").quarantined) throw new Error("visibility wiring down");
+      return led.facts;
+    },
+    now: led.now, throttleMs: 1000,
+  });
+  led.publish({ version: 1, body: "public-body" });
+  pump.start();
+  led.advance(500);
+  led.publishTerminal(2);
+  led.advance(1000);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  process.off("unhandledRejection", onRejection);
+  const finalCall = port.calls.at(-1);
+  expect(finalCall?.op).toBe("final");
+  expect(finalCall?.content).toContain(PROGRESS_UNAVAILABLE_TEXT);
+  expect(finalCall?.content).not.toContain("public-body");
+  expect(port.finalizedCount).toBe(1);
+  expect(led.record("s1").terminal).toBe(2);
+  expect(rejections).toEqual([]);
+  pump.stop();
+});
