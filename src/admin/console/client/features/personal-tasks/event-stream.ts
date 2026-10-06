@@ -104,8 +104,12 @@ export function followEventStream(load: EventLoader, options: StreamFollowOption
     if (stopped || !options.alive()) return;
     try {
       for (let pages = 0; ; pages++) {
-        const page = await load(state.cursor);
+        const after = state.cursor;
+        const page = await load(after);
         if (stopped || !options.alive()) return;
+        // A next cursor that does not advance past this request would re-page the same events forever: a protocol violation, fail closed.
+        if (page.next !== null && page.next <= after) throw new Error("Invalid events");
+        if (page.events.length && page.events[0]!.readSeq <= after) throw new Error("Invalid events");
         if (page.events.length) {
           state = foldPage(state, page.events);
           options.onState(state);
@@ -125,4 +129,51 @@ export function followEventStream(load: EventLoader, options: StreamFollowOption
   }
   void refresh();
   return { stop };
+}
+
+export const EVENT_PAGE_LIMIT = 200;
+const CODE_MAX = 64, OUTPUT_ID_MAX = 128, BODY_MAX = 65_536, QUESTION_MAX = 4_000;
+const EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal"] as const;
+
+/** This module stays DOM-free so pure tests can import it under the server tsconfig; the validators are local on purpose. */
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+function int(value: unknown, min: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) throw new Error("Invalid events");
+  return value;
+}
+function str(value: unknown, max: number): string {
+  if (typeof value !== "string" || value.length > max) throw new Error("Invalid events");
+  return value;
+}
+
+function streamEvent(value: unknown): StreamEventView {
+  if (!isRecord(value)) throw new Error("Invalid events");
+  const kind = str(value.kind, 32);
+  if (!(EVENT_KINDS as readonly string[]).includes(kind)) throw new Error("Invalid events");
+  switch (kind as typeof EVENT_KINDS[number]) {
+    case "status": return { kind: "status", code: str(value.code, CODE_MAX) };
+    case "stage": return { kind: "stage", code: str(value.code, CODE_MAX) };
+    case "body.start": return { kind: "body.start", outputId: str(value.outputId, OUTPUT_ID_MAX) };
+    case "body.delta": return { kind: "body.delta", outputId: str(value.outputId, OUTPUT_ID_MAX), delta: str(value.delta, BODY_MAX) };
+    case "body.reset": return { kind: "body.reset", outputId: str(value.outputId, OUTPUT_ID_MAX), reasonCode: str(value.reasonCode, CODE_MAX) };
+    case "body.commit": return { kind: "body.commit", outputId: str(value.outputId, OUTPUT_ID_MAX), text: str(value.text, BODY_MAX) };
+    case "question": return { kind: "question", text: str(value.text, QUESTION_MAX) };
+    case "terminal": return { kind: "terminal", code: str(value.code, CODE_MAX), ...(value.resultOutputId === undefined ? {} : { resultOutputId: str(value.resultOutputId, OUTPUT_ID_MAX) }) };
+  }
+}
+
+/** Strict read of GET /personal-tasks/:id/events. A malformed answer is an error, never a guess. */
+export function eventPage(value: unknown): { events: LoggedEventView[]; next: number | null } {
+  if (!isRecord(value) || !Array.isArray(value.events) || value.events.length > EVENT_PAGE_LIMIT) throw new Error("Invalid events");
+  let previous = 0;
+  const events = value.events.map(item => {
+    if (!isRecord(item)) throw new Error("Invalid events");
+    const readSeq = int(item.readSeq, 1);
+    if (readSeq <= previous) throw new Error("Invalid events");
+    previous = readSeq;
+    return { readSeq, at: int(item.at, 0), event: streamEvent(item.event) };
+  });
+  const next = value.next === null ? null : int(value.next, 1);
+  if (next !== null && (events.length === 0 || next < previous)) throw new Error("Invalid events");
+  return { events, next };
 }

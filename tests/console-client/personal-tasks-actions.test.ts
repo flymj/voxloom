@@ -12,7 +12,7 @@ async function open(handler: (path: string, options?: any) => Promise<unknown>) 
 const posts = (h: any) => h.calls.filter((c: any) => c.options?.method === "POST");
 const buttons = (h: any) => h.page.node.querySelectorAll("button").map((b: any) => b.textContent);
 async function click(h: any, text: string) { h.button(text).click(); await flush(); }
-const reading = (value: any) => async (_p: string, o?: any) => o?.method ? undefined : value;
+const reading = (value: any) => async (p: string, o?: any) => o?.method ? undefined : p.includes("/events?") ? { events: [], next: null } : p.includes("personal-tasks?") ? [value] : p.endsWith("/summary") ? { all: 1, attention: 0, running: 1, done: 0 } : p === "/api/auth/v1/agents" ? [] : value;
 
 const copy: Record<string, string> = { waiting_for_account: "工作账号", waiting_for_approval: "具体操作等待你确认", waiting_for_input: "需要你回复", queued: "已排队", running: "执行中", completed: "执行已完成", failed: "执行失败", cancelled: "执行已取消", unknown: "无法确认", unavailable: "执行功能暂不可用" };
 for (const status of Object.keys(copy)) test(`status ${status} has its own copy; only unavailable keeps the unavailable note`, async () => {
@@ -25,7 +25,7 @@ for (const status of Object.keys(copy)) test(`status ${status} has its own copy;
 });
 
 /** The only buttons the read-only task page has: head, filters and detail tabs. No owner command is among them. */
-const layoutButtons = ["重新读取我的任务", "开始新任务", "全部", "待我处理", "进行中", "已完成", "任务与结果", "执行过程", "Telemetry"];
+const layoutButtons = ["重新读取我的任务", "开始新任务", "全部1", "待我处理0", "进行中1", "已完成0", "任务与结果", "执行过程", "Telemetry"];
 test("pending approval shows frozen facts and approve/reject send the APPROVAL revision", async () => {
   const h = await open(reading(task("waiting_for_approval", { approvals: [approval()] })));
   for (const text of ["创建我的待办", "DWS", "Exact destination", "Create the TODO", "待确认", "到期"]) expect(h.page.node.textContent).toContain(text);
@@ -78,7 +78,7 @@ test("cancel asks first, then posts an empty body; declining sends nothing", asy
 
 test("every control is disabled while an action is in flight and a second click is ignored", async () => {
   const gate = deferred<unknown>(); let first = true;
-  const h = await open(async (_p, o) => o?.method ? (first = false, gate.promise) : task("waiting_for_approval", { approvals: [approval()] }));
+  const h = await open(async (p, o) => o?.method ? (first = false, gate.promise) : p.includes("/events?") ? { events: [], next: null } : task("waiting_for_approval", { approvals: [approval()] }));
   const approve = h.button("批准"); approve.click(); await flush(); void first;
   expect(approve.disabled).toBe(true); expect(h.button("拒绝").disabled).toBe(true); expect(h.button("取消任务").disabled).toBe(true); expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
   approve.dispatch("click"); await flush(); expect(posts(h)).toHaveLength(1);
@@ -87,7 +87,7 @@ test("every control is disabled while an action is in flight and a second click 
 
 const session = Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } });
 async function app(onPost: () => Response, read: () => unknown) {
-  return (harness as any)({ hash: "#tasks/" + taskId, stored: { "voxloom.console.auth-mode": "" }, transport: (p: string, init: any) => p.endsWith("/session") ? Promise.resolve(session.clone()) : p.includes("/personal-tasks/" + taskId) ? Promise.resolve(init.method === "POST" ? onPost() : Response.json(read())) : undefined }) as any;
+  return (harness as any)({ hash: "#tasks/" + taskId, stored: { "voxloom.console.auth-mode": "" }, transport: (p: string, init: any) => p.endsWith("/session") ? Promise.resolve(session.clone()) : p.includes("/events?") ? Promise.resolve(Response.json({ events: [], next: null })) : p.includes("/personal-tasks/" + taskId) ? Promise.resolve(init.method === "POST" ? onPost() : Response.json(read())) : undefined }) as any;
 }
 const appPosts = (h: any) => h.calls.filter((c: any) => c.init.method === "POST");
 

@@ -23,6 +23,7 @@ async function open(setup: Setup = {}) {
       if (setup.listFails) throw new Error("PRIVATE");
       const filter = /filter=(\w+)/.exec(path)?.[1] ?? "all"; return (setup.byFilter?.[filter] ?? tasks).slice(0, Number(/limit=(\d+)/.exec(path)?.[1] ?? 20));
     }
+    if (path.includes("/events?")) return { events: [], next: null };
     const id = path.split("/").at(-1); const found = setup.detail ?? tasks.find(t => t.request.requestId === id); if (found) return found;
     throw new Error("unexpected " + path);
   };
@@ -87,7 +88,8 @@ describe("search and list", () => {
     const { h } = await open(); const before = h.calls.length;
     h.input("task-search", "流水线"); expect(rows(h)).toHaveLength(1); expect(rows(h)[0].textContent).toContain("分析流水线失败原因");
     h.input("task-search", "没有这个"); expect(rows(h)).toHaveLength(0); expect(cls(h, "list-empty")[0].textContent).toContain("没有匹配的任务");
-    h.input("task-search", ""); expect(rows(h)).toHaveLength(3); expect(h.calls.length).toBe(before);
+    h.input("task-search", ""); expect(rows(h)).toHaveLength(3);
+    expect(h.calls.slice(before).filter((c: any) => !c.path.includes("/events?"))).toHaveLength(0);
   });
   test("search also matches the request body, not only the title", async () => {
     const { h } = await open({ tasks: [task(ids[0]!, "running", { title: "短标题" }, "短标题\n正文里有 Orion 项目")] });
