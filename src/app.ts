@@ -20,6 +20,10 @@ import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
 import { createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
+import { StreamDeliveryPump, type StreamSendPort } from "./dispatch/stream-pump.ts";
+import { RunEventLog } from "./accounts/personal-tools/run-events/log-store.ts";
+import { loadTaskCardVerdict, taskCardPolicy } from "./accounts/personal-tools/run-events/e0-verdict.ts";
+import { fileURLToPath } from "node:url";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
 import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "./knowledge/endpoint.ts";
@@ -463,6 +467,7 @@ export class AppHost {
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
   readonly #bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
   readonly #channelLedger: ChannelTaskLedger | null;
+  readonly #streamPump: StreamDeliveryPump | null;
   readonly #deliveryPump: PrivateTaskDeliveryPump | null;
   readonly #privateTaskWorker: { close(): void } | null;
   #closed = false;
@@ -488,6 +493,7 @@ export class AppHost {
     knowledgeScopes: RunKnowledgeScopeCoordinator;
     bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
     channelLedger?: ChannelTaskLedger | null;
+    streamPump?: StreamDeliveryPump | null;
     deliveryPump?: PrivateTaskDeliveryPump | null;
     privateTaskWorker?: { close(): void } | null;
     workbenchOpenUrl?: string | null;
@@ -509,6 +515,7 @@ export class AppHost {
     this.#workspaces = options.workspaces;
     this.#webAccessServer = options.webAccessServer ?? null;
     this.#channelLedger = options.channelLedger ?? null;
+    this.#streamPump = options.streamPump ?? null;
     this.#deliveryPump = options.deliveryPump ?? null;
     this.#privateTaskWorker = options.privateTaskWorker ?? null;
     this.#knowledgeScopes = options.knowledgeScopes;
@@ -525,6 +532,8 @@ export class AppHost {
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
     let channelLedger: ChannelTaskLedger | null = null;
+    let runEventLog: RunEventLog | null = null;
+    let streamPump: StreamDeliveryPump | null = null;
     let deliveryPump: PrivateTaskDeliveryPump | null = null;
     let privateTaskWorker: ReturnType<typeof attachWorkerPrivateTask> | null = null;
     let taskScheduler: CodingTaskScheduler | null = null;
@@ -554,6 +563,19 @@ export class AppHost {
         try { channelLedger = ChannelTaskLedger.open(paths.root); }
         catch { console.warn("private_task_ledger_unavailable"); }
       }
+      if (options.accountWorker !== true) {
+        try { runEventLog = new RunEventLog(realpathSync(paths.root)); }
+        catch { console.warn("run_event_log_unavailable"); }
+      }
+      const taskCardVerdict = loadTaskCardVerdict(fileURLToPath(new URL("../docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json", import.meta.url)));
+      const taskCardStreaming = taskCardVerdict === null ? null : taskCardPolicy(taskCardVerdict);
+      const streamReceiptLedger = channelLedger;
+      const streamReceipts = streamReceiptLedger === null ? null : {
+        streamRecord: (streamId: string) => {
+          const record = streamReceiptLedger.streamRecord(streamId);
+          return record === null ? null : { connectionId: record.connectionId, createState: record.createState, providerReceipt: record.providerReceipt };
+        },
+      };
       const knownSecrets = () => credentials.redactionSecrets();
       const webAccessConfig = (): WebAccessConfig =>
         resolveWebAccessConfig({
@@ -643,7 +665,7 @@ export class AppHost {
         },
       });
       channels = new ChannelRouter({
-        dingtalk: new DingTalkAdapter({ ...adapterOptions, observeBinding: bindingChannel.observe }),
+        dingtalk: new DingTalkAdapter({ ...adapterOptions, observeBinding: bindingChannel.observe, taskCardVerdict, streams: streamReceipts }),
         feishu: new FeishuAdapter(adapterOptions),
         pzone: new PzoneAdapter({ ...adapterOptions, cursors: registry }),
         chat: chatAdapter,
@@ -861,6 +883,37 @@ export class AppHost {
         });
         deliveryPump.start();
       }
+      if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true) {
+        const ledger = channelLedger;
+        const log = runEventLog;
+        const send: StreamSendPort = {
+          capabilities: (connectionId) => ({ ...adapter.capabilities(connectionId), isolatesStaleUpdates: taskCardStreaming?.isolatesStaleUpdates ?? false }),
+          startStream: (input) => adapter.startStream(input),
+          updateStream: (input) => adapter.updateStream(input),
+          sendFinalized: (input) => adapter.sendFinalized(input),
+        };
+        streamPump = new StreamDeliveryPump({
+          ledger,
+          log,
+          send,
+          visibility: (streamId) => {
+            const record = ledger.streamRecord(streamId);
+            if (record === null) return { conversationKind: "direct", tainted: true, epoch: 0, approvalActive: false, recipientAddressable: false };
+            const recipientAddressable = record.recipient !== null;
+            const intake = ledger.getIntake(record.intakeId);
+            if (intake === null || intake.userId === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
+            const session = ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId });
+            return {
+              conversationKind: record.conversationKind,
+              tainted: session.taintedAt !== null,
+              epoch: session.epoch,
+              approvalActive: intake.state === "settled" && intake.outcome === "task",
+              recipientAddressable,
+            };
+          },
+        });
+        streamPump.start();
+      }
       if (options.chatWorker !== true) {
         taskScheduler.start();
         notificationScheduler.start();
@@ -889,12 +942,14 @@ export class AppHost {
         knowledgeScopes,
         bindingChannel,
         channelLedger,
+        streamPump,
         deliveryPump,
         privateTaskWorker,
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
       deliveryPump?.stop();
+      streamPump?.stop();
       privateTaskWorker?.close();
       bindingChannel.close();
       await workbenchAdapter?.stopListening();
@@ -923,6 +978,7 @@ export class AppHost {
     if (this.#closed) return;
     this.#closed = true;
     this.#deliveryPump?.stop();
+    this.#streamPump?.stop();
     this.#privateTaskWorker?.close();
     this.#bindingChannel.close();
     if (this.#healthTimer !== null) clearInterval(this.#healthTimer);
