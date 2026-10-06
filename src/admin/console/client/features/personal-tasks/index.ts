@@ -1,5 +1,6 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
+import { newCommandId } from "../../core/command-id.ts";
 import { ApiError } from "../../core/errors.ts";
 import { scrub, uuid } from "../personal-account/metadata.ts";
 import { agentKey, homeAgents } from "../home/model.ts";
@@ -59,7 +60,33 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
     } finally { acting = false; if (current()) lock(false); }
   }
   const revision = () => selected()?.revision ?? 0;
+  // Keep the key after an uncertain response: the same submit cannot create two tasks.
+  let retryDraft: { signature: string; key: string } | null = null;
+  async function restart(messageText: string) {
+    const task = selected(), input = messageText.trim();
+    if (!current() || acting || loading || !task || task.state !== "failed" || task.revokedAt !== null || !owner || operator) return;
+    if (!input || new TextEncoder().encode(input).length > 65536) { message.textContent = "请输入任务内容，最多 65536 字节。"; return; }
+    acting = true; lock(true);
+    message.textContent = "正在检查助手并提交新任务…";
+    const ticket = epoch;
+    try {
+      const agents = homeAgents(await ctx.request(agentsPath));
+      if (!current() || ticket !== epoch) return;
+      const agent = agents.find(item => item.key === agentKey(task.agent));
+      if (!agent) { message.textContent = "原助手已不可用，请回首页选择其他助手。"; return; }
+      const ref = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId, revision: agent.revision };
+      const signature = JSON.stringify([task.id, ref, input]);
+      if (retryDraft?.signature !== signature) retryDraft = { signature, key: newCommandId() };
+      const value = await ctx.request(base, { method: "POST", body: { agent: ref, input, idempotencyKey: retryDraft.key } });
+      if (!current() || ticket !== epoch) return;
+      const created = taskView(value, owner);
+      ctx.navigate("#tasks/" + created.id);
+    } catch {
+      if (current()) message.textContent = "新任务提交未确认，请先查看任务列表；再次提交相同内容会使用同一个请求标识。";
+    } finally { acting = false; if (current()) lock(false); }
+  }
   const actions: TaskActions = {
+    retry: text => { void restart(text); },
     decide: (approvalId, expected, decision) => { void command("/approvals/" + approvalId, { expectedRevision: expected, decision }); },
     resume: () => { void command("/resume", { expectedRevision: revision() }); },
     reply: text => { const answer = text.trim(); void command("/reply", { expectedRevision: revision(), message: answer }, () => !answer ? "请输入回复内容。" : Array.from(answer).length > 4000 ? "回复不能超过 4000 个字符。" : null); },

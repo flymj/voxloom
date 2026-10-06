@@ -59,8 +59,8 @@ describe("执行轨迹", () => {
     expect(cls(h, "telemetry-dialog")).toHaveLength(0);
   });
 
-  test("is not read until Telemetry is opened; event rows filter by severity and refresh incrementally", async () => {
-    const h = await open("failed", after => page(failedSteps.filter(item => item.seq > after)));
+  test("running task is not read until Telemetry is opened; event rows filter by severity and refresh incrementally", async () => {
+    const h = await open("running", after => page(failedSteps.filter(item => item.seq > after)));
     expect(traceCalls(h)).toEqual([]);
     tab(h, "Telemetry").click(); await flush();
     expect(traceCalls(h)).toEqual(["?after=0&limit=500"]);
@@ -120,4 +120,11 @@ describe("执行轨迹", () => {
     expect(traceCalls(h)).toHaveLength(calls); // the finished trace is not polled again
     h.dispose();
   }, 15_000);
+});
+
+ test("failure reason is visible without clicking a diagnostics button", async () => {
+  const h = await open("failed", () => page(failedSteps));
+  expect(cls(h, "trace-reasons")[0].textContent).toContain("upstream 502 bad gateway");
+  expect(traceCalls(h)).toEqual(["?after=0&limit=500"]);
+  h.dispose();
 });
