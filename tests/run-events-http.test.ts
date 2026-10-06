@@ -23,3 +23,15 @@ test("events page requires owner and honours cursor", async () => {
     expect(noncanonical.status).toBe(400);
   } finally { await fx.close(); }
 });
+test("empty live log yields empty page not expired", async () => {
+  const fx = await personalHttpFixture();
+  try {
+    const empty = await fx.request("GET", `/tasks/${fx.noLogTaskId}/events?after=0&limit=10`, fx.ownerToken);
+    expect(empty.status).toBe(200);
+    const body = (await empty.json()) as { events: unknown[]; next: unknown };
+    expect(body.events).toHaveLength(0);
+    expect(body.next).toBeNull();
+    const terminalEmpty = await fx.request("GET", `/tasks/${fx.terminalTaskId}/events?after=0&limit=10`, fx.ownerToken);
+    expect(terminalEmpty.status).toBe(410);
+  } finally { await fx.close(); }
+});

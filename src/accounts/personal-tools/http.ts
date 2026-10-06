@@ -10,6 +10,7 @@ import {
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
+import { TERMINAL_CODES } from "./run-events/model.ts";
 
 const ACCOUNTS = "/api/auth/v1/personal-accounts";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
@@ -296,7 +297,11 @@ export class PersonalHttp {
     if (view.request.userId !== userId) return forbidden;
     if (!port.approvalActive(taskId)) return forbidden;
     const page = port.log.readPage(taskId, query.after, query.limit);
-    if (page.expired) return Response.json({ error: "events_expired" }, { status: 410, headers: HEADERS });
+    if (page.expired) {
+      const terminal = (TERMINAL_CODES as readonly string[]).includes(view.status);
+      if (!terminal && query.after === 0) return Response.json({ events: [], next: null }, { status: 200, headers: HEADERS });
+      return Response.json({ error: "events_expired" }, { status: 410, headers: HEADERS });
+    }
     this.#user(request, userId);
     return Response.json({ events: page.events, next: page.next }, { status: 200, headers: HEADERS });
   }
