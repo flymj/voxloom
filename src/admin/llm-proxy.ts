@@ -3,16 +3,29 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { dirname, join } from "node:path";
 
 import { readProvisionsRoot, type ProviderProvision } from "../config/provisions.ts";
+import { PRIVATE_MODEL_ROUTES, resolvePrivateModelUpstream, type PrivateModelRoute } from "../accounts/private-model-route.ts";
 
 export const LLM_PROXY_ENVIRONMENT = Object.freeze({
   url: "VOXLOOM_LLM_PROXY_URL",
   token: "VOXLOOM_LLM_PROXY_TOKEN",
 } as const);
 
+/**
+ * One run's access to its owner's private model route (`/u/<grantId>/...`). Only `principal`'s proxy token can use
+ * it, only for this owner's model, and only until it is revoked (the run ends). Memory only.
+ */
+export interface PrivateModelGrant {
+  principal: string;
+  route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model">;
+}
+
 export interface LlmProxyHandle {
   readonly url: string;
   issueToken(userId: string): string;
   revokeToken(userId: string): void;
+  /** Mints an opaque grant id for one run's private model route. */
+  grantPrivateModel(grant: PrivateModelGrant): string;
+  revokePrivateModel(grantId: string): void;
   stop(): Promise<void>;
 }
 
@@ -98,6 +111,7 @@ export function startLlmProxy(root: string): LlmProxyHandle {
   if (previous !== undefined) void previous.stop();
   const secret = readSecret(root);
   const tokens = readTokens(root);
+  const privateGrants = new Map<string, PrivateModelGrant>();
   const mint = (userId: string) =>
     createHmac("sha256", secret).update(`${PURPOSE}:${userId}:${randomBytes(16).toString("hex")}`).digest("hex");
 
@@ -106,16 +120,76 @@ export function startLlmProxy(root: string): LlmProxyHandle {
     port: 0,
     async fetch(request) {
       const url = new URL(request.url);
-      const match = /^\/p\/([A-Za-z0-9._-]{1,128})(\/.*)?$/.exec(url.pathname);
-      if (match === null) return jsonError(404, "Unknown proxy route");
-      const providerId = match[1]!;
-      const suffix = match[2] ?? "/";
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "")
         ?? request.headers.get("x-api-key");
       const userId = supplied === null || supplied === ""
         ? null
         : Object.entries(tokens).find(([, token]) => equalHex(token, supplied))?.[0] ?? null;
       if (userId === null) return jsonError(401, "Invalid proxy token");
+
+      const privateMatch = /^\/u\/([A-Za-z0-9_-]{1,128})(\/.*)?$/.exec(url.pathname);
+      if (privateMatch !== null) {
+        const grantId = privateMatch[1]!;
+        const suffix = privateMatch[2] ?? "/";
+        const grant = privateGrants.get(grantId);
+        if (grant === undefined || grant.principal !== userId) return jsonError(404, "Unknown private model grant");
+        let upstream;
+        try {
+          upstream = resolvePrivateModelUpstream(grant.route);
+        } catch {
+          return jsonError(500, "Private model configuration unavailable");
+        }
+        const route = ALLOWED_ROUTES[upstream.apiFormat];
+        if (request.method !== "POST" || suffix !== route) {
+          return jsonError(404, "Unknown proxy route");
+        }
+        const buffer = await request.arrayBuffer();
+        let requestedModel: unknown;
+        try {
+          requestedModel = (JSON.parse(Buffer.from(buffer).toString("utf8")) as { model?: unknown }).model;
+        } catch {
+          return jsonError(400, "Proxy request body must be JSON");
+        }
+        if (typeof requestedModel !== "string" || requestedModel !== grant.route.model) {
+          return jsonError(403, "Model does not match private model grant");
+        }
+        const upstreamUrl = new URL(upstream.url);
+        upstreamUrl.search = url.search;
+        if (upstreamUrl.protocol !== "https:" && upstreamUrl.protocol !== "http:") {
+          return jsonError(502, "Unsupported upstream protocol");
+        }
+        const anthropic = upstream.apiFormat === "anthropic";
+        const headers = forwardHeaders(
+          request.headers,
+          anthropic ? "x-api-key" : "authorization",
+          upstream.apiKey === "" ? null : anthropic ? upstream.apiKey : `Bearer ${upstream.apiKey}`,
+        );
+        let response: Response;
+        try {
+          response = await fetch(upstreamUrl, {
+            method: request.method,
+            headers,
+            body: buffer,
+            redirect: "manual",
+          });
+        } catch {
+          return jsonError(502, "Upstream private model unreachable");
+        }
+        if (response.status >= 300 && response.status < 400) {
+          return jsonError(502, "Upstream private model redirected");
+        }
+        const headersOut = new Headers();
+        for (const [name, value] of response.headers.entries()) {
+          if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
+          headersOut.set(name, value);
+        }
+        return new Response(response.body, { status: response.status, statusText: response.statusText, headers: headersOut });
+      }
+
+      const match = /^\/p\/([A-Za-z0-9._-]{1,128})(\/.*)?$/.exec(url.pathname);
+      if (match === null) return jsonError(404, "Unknown proxy route");
+      const providerId = match[1]!;
+      const suffix = match[2] ?? "/";
       let provider: ProviderProvision | undefined;
       try {
         provider = readProvisionsRoot(root).providers.find((item) => item.providerId === providerId);
@@ -189,7 +263,16 @@ export function startLlmProxy(root: string): LlmProxyHandle {
       delete tokens[userId];
       writeTokens(root, tokens);
     },
+    grantPrivateModel(grant: PrivateModelGrant): string {
+      const grantId = randomBytes(24).toString("base64url");
+      privateGrants.set(grantId, grant);
+      return grantId;
+    },
+    revokePrivateModel(grantId: string): void {
+      privateGrants.delete(grantId);
+    },
     stop: async () => {
+      privateGrants.clear();
       if (liveProxies.get(root) === handle) liveProxies.delete(root);
       if (singleton === handle) {
         singleton = null;

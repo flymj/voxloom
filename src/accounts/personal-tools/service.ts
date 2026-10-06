@@ -21,6 +21,7 @@ import {
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
 } from "./http-contract.ts";
 import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
+import type { PrivateModelRoute } from "../private-model-route.ts";
 import type {
   PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
 } from "./model.ts";
@@ -117,6 +118,7 @@ interface Tracked {
   replies: number;
   /** Rehearsal only: the dispatch asked for write capability, which is only valid while the boundary stays verified. */
   rehearsalWrite: boolean;
+  privateRoute: PrivateModelRoute | null;
 }
 
 export interface PersonalToolsServiceOptions {
@@ -412,6 +414,7 @@ export class PersonalToolsService implements PersonalHttpService {
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
+      privateRoute: null,
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
@@ -422,7 +425,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
-      input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input;
+      input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null;
     } catch {
       tracked.final = "failed";
       try { this.#store.cancelReservedRuntime(claim); } catch { /* slot stays held; the request is already failed */ }
@@ -499,10 +502,24 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(tracked.userId, tracked.requestId);
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
-      const dispatch = link.dispatchRun({ input: wire, personal: {
-        policyInput: generalPolicyInput(request.policy) as unknown as Record<string, unknown>, deadlineAt: tracked.deadlineAt,
-        bind: (ids) => this.#bind(tracked, ids),
-      } });
+      const dispatch = link.dispatchRun({
+        input: wire,
+        personal: {
+          policyInput: generalPolicyInput(request.policy) as unknown as Record<string, unknown>,
+          deadlineAt: tracked.deadlineAt,
+          bind: (ids) => this.#bind(tracked, ids),
+        },
+        privateModel: tracked.privateRoute ? {
+          route: {
+            tenantRoot: tracked.privateRoute.tenantRoot,
+            modelId: tracked.privateRoute.modelId,
+            providerId: tracked.privateRoute.providerId,
+            model: tracked.privateRoute.model,
+          },
+          apiFormat: tracked.privateRoute.apiFormat,
+          entry: tracked.privateRoute.entry,
+        } : null,
+      });
       tracked.dispatching = dispatch.then(() => undefined, () => undefined);
       const started = await dispatch;
       tracked.runRef = started.runRef; tracked.runtimeRunId ??= started.runtimeRunId;

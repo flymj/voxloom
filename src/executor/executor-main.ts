@@ -41,6 +41,7 @@ import { LinkError } from "./link-protocol.ts";
 import { RuntimeHost, type GenericRunInput, type RuntimeRunResult, type RuntimeSessionStore } from "../runtime/runtime-host.ts";
 import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
+import type { z } from "zod";
 import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
 import { bindRuntimeProxyEnvironment, startModelRelay, type ModelRelay } from "./model-connection.ts";
 import { createPortProxy } from "./port-proxy.ts";
@@ -70,6 +71,54 @@ function writeModelConfig(paths: VoxLoomPaths, config: ExecutorModelConfig): voi
   renameSync(temporary, target);
   writeSharedProvisionsRoot(paths.root, config.provisions);
   writeProvisionsStateRoot(paths.root, config.provisionsState);
+}
+
+function registerPrivateModel(paths: VoxLoomPaths, runRef: string, model: PrivateModelWire): void {
+  const target = join(paths.runtimeDataDir, "runtime-models.json");
+  let data: Record<string, unknown> = {};
+  try { data = JSON.parse(readFileSync(target, "utf8")) as Record<string, unknown>; } catch { /* start empty */ }
+  const providers = (typeof data.providers === "object" && data.providers !== null ? data.providers : {}) as Record<string, unknown>;
+  const catalog = (typeof data.catalog === "object" && data.catalog !== null ? data.catalog : {}) as Record<string, unknown>;
+  const providerKey = `private:${runRef}`;
+  const modelKey = `private:${runRef}`;
+  providers[providerKey] = {
+    label: model.label ?? model.providerId,
+    base_url: `http://127.0.0.1/u/${model.grantId}`,
+    api_format: model.apiFormat,
+  };
+  catalog[modelKey] = {
+    ...model.entry,
+    id: modelKey,
+    provider: providerKey,
+    model: model.model,
+    api_format: model.apiFormat,
+    label: (model.entry.label as string | undefined) ?? `${model.providerId} ${model.model}`,
+    capabilities: Array.isArray(model.entry.capabilities) && model.entry.capabilities.length > 0
+      ? model.entry.capabilities : ["text_generation", "streaming", "tool_use"],
+  };
+  data.providers = providers;
+  data.catalog = catalog;
+  data.schema_version = data.schema_version ?? "flyclaw.runtime.models.v1";
+  const temporary = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(temporary, target);
+}
+
+function unregisterPrivateModel(paths: VoxLoomPaths, runRef: string): void {
+  const target = join(paths.runtimeDataDir, "runtime-models.json");
+  let data: Record<string, unknown> = {};
+  try { data = JSON.parse(readFileSync(target, "utf8")) as Record<string, unknown>; } catch { return; }
+  const providers = (typeof data.providers === "object" && data.providers !== null ? data.providers : {}) as Record<string, unknown>;
+  const catalog = (typeof data.catalog === "object" && data.catalog !== null ? data.catalog : {}) as Record<string, unknown>;
+  delete providers[`private:${runRef}`];
+  delete catalog[`private:${runRef}`];
+  data.providers = providers;
+  data.catalog = catalog;
+  const temporary = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    renameSync(temporary, target);
+  } catch { /* best effort cleanup */ }
 }
 
 // ------------------------------------------------------------------ arguments and startup checks
@@ -136,6 +185,7 @@ class MemorySessionStore implements RuntimeSessionStore {
 // ------------------------------------------------------------------ runs
 
 type Settled = { ok: true; result: RuntimeRunResult } | { ok: false };
+type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
 interface RunRecord {
   runRef: string;
   kind: "personal" | "general";
@@ -147,6 +197,7 @@ interface RunRecord {
   hookSeen: PromiseWithResolvers<void>;
   current: Promise<Settled> | null;
   policy: GeneralPersonalToolsRequest["policy"] | null;
+  privateModel: PrivateModelWire | null;
 }
 
 const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
@@ -220,7 +271,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const st = lstatSync(dir);
       if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("run_failed");
       chmodSync(dir, 0o700);
-      const base = { ...input, workspaceId: `${record.kind}-${record.runRef}`, sessionScopeId: `executor:${record.runRef}` };
+      const base: Record<string, unknown> = { ...input, workspaceId: `${record.kind}-${record.runRef}`, sessionScopeId: `executor:${record.runRef}` };
+      if (record.privateModel !== null) {
+        base.modelId = `private:${record.runRef}`;
+      }
       // Write is granted only to a personal run dispatched through the link (the parent decided it at dispatch time and
       // asks for exactly read+write); everything else, including every general run, is forced read-only. A write
       // Runtime session cannot use an assistant allocation root, so the executor-owned per-run directory becomes the
@@ -263,6 +317,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
 
     /** Forget a run that reached a final state, so `runs` and `byClient` stay bounded by live runs. */
     const prune = (record: RunRecord): void => {
+      if (record.privateModel !== null) {
+        unregisterPrivateModel(paths, record.runRef);
+      }
       if (runs.get(record.runRef) === record) runs.delete(record.runRef);
       for (const id of record.clientRequestIds) if (byClient.get(id) === record) byClient.delete(id);
     };
@@ -272,6 +329,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     const cancelAll = async (): Promise<void> => {
+      for (const record of runs.values()) {
+        if (record.privateModel !== null) unregisterPrivateModel(paths, record.runRef);
+      }
       const runtime = host;
       if (runtime === null) return;
       await Promise.race([sleep(2_000), Promise.allSettled([...runs.values()].map(async (record) => {
@@ -295,10 +355,21 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
+            privateModel: p.privateModel ?? null,
           };
           runs.set(p.runRef, record);
-          try { return await execute(record, p.input); }
-          catch (error) { runs.delete(p.runRef); for (const id of record.clientRequestIds) byClient.delete(id); throw error; }
+          try {
+            if (record.privateModel !== null) {
+              registerPrivateModel(paths, record.runRef, record.privateModel);
+            }
+            return await execute(record, p.input);
+          }
+          catch (error) {
+            if (record.privateModel !== null) {
+              unregisterPrivateModel(paths, record.runRef);
+            }
+            runs.delete(p.runRef); for (const id of record.clientRequestIds) byClient.delete(id); throw error;
+          }
         },
       });
       created.register(EXECUTOR_METHODS.resume, {

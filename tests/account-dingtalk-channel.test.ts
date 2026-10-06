@@ -368,7 +368,7 @@ async function parentFixture(chatOnly = false) {
   cleanups.push(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
   const command = spyOn(tenantLayout, "accountWorkerCommand").mockImplementation(() => ["fake-worker"]);
   const proxy = spyOn(proxyModule, "ensureLlmProxy").mockReturnValue({
-    url: "http://127.0.0.1:1", issueToken: () => "synthetic", revokeToken() {}, async stop() {},
+    url: "http://127.0.0.1:1", issueToken: () => "synthetic", revokeToken() {}, grantPrivateModel: () => "synthetic", revokePrivateModel() {}, async stop() {},
   });
   cleanups.push(() => command.mockRestore(), () => proxy.mockRestore());
   const children: FakeChild[] = [];
