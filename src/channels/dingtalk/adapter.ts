@@ -48,6 +48,10 @@ import {
   type DingTalkAccessTokenInput,
 } from "./ipv4-transport.ts";
 import {
+  taskCardPolicy,
+  type TaskCardVerdict,
+} from "../../accounts/personal-tools/run-events/e0-verdict.ts";
+import {
   fetchDingTalkMessageFile,
   type MessageFileFetcher,
 } from "./media.ts";
@@ -129,6 +133,17 @@ export interface DingTalkAdapterOptions {
   // separated); without it local uploads are disabled.
   localMediaRoots?: readonly string[];
   mediaMaxBytes?: number;
+  taskCardVerdict?: TaskCardVerdict | null;
+  streams?: TaskStreamReceiptStore | null;
+}
+
+export interface TaskStreamReceiptStore {
+  streamRecord(streamId: string): {
+    connectionId: string;
+    createState: string;
+    providerReceipt: string | null;
+  } | null;
+  pendingStreamIds?(): readonly string[];
 }
 
 interface ConnectionState {
@@ -417,6 +432,11 @@ function streamMediaSignature(attachments: readonly string[]): string {
   return JSON.stringify(attachments);
 }
 
+function mergeTaskContent(previous: string | null, input: StreamUpdate, maxChars: number): string {
+  const merged = previous === null || input.full ? input.content : previous + input.content;
+  return merged.length <= maxChars ? merged : merged.slice(merged.length - maxChars);
+}
+
 export class DingTalkAdapter implements ChannelAdapter {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
@@ -437,6 +457,11 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #connections = new Map<string, ConnectionState>();
   readonly #tokens = new Map<string, CachedToken>();
   readonly #health = new Map<string, ChannelHealth>();
+  readonly #taskStreams = new Map<string, string>();
+  readonly #taskUpdateAt = new Map<string, number>();
+  readonly #taskPending = new Map<string, StreamUpdate>();
+  readonly #taskCardVerdict: TaskCardVerdict | null;
+  readonly #streams: TaskStreamReceiptStore | null;
 
   constructor(options: DingTalkAdapterOptions) {
     this.#credentials = options.credentials;
@@ -457,6 +482,8 @@ export class DingTalkAdapter implements ChannelAdapter {
       ? options.localMediaRoots.map(expandLocalPath)
       : defaultDingTalkLocalMediaRoots();
     this.#mediaMaxBytes = options.mediaMaxBytes ?? DINGTALK_MEDIA_MAX_BYTES;
+    this.#taskCardVerdict = options.taskCardVerdict ?? null;
+    this.#streams = options.streams ?? null;
   }
 
   async connect(connection: ChannelConnection): Promise<void> {
@@ -485,6 +512,7 @@ export class DingTalkAdapter implements ChannelAdapter {
       const client = this.#clientFactory(connection, clientSecret);
       state = { connection, client, clientSecret };
       this.#connections.set(connection.connectionId, state);
+      this.#restoreTaskStreams(connection.connectionId);
       client.registerCallbackListener(TOPIC_ROBOT, async (frame) => {
         // This authenticated Stream entry is the only source of binding identity.
         // Intercept before normalizing/persisting: even malformed binding input is private.
@@ -646,6 +674,15 @@ export class DingTalkAdapter implements ChannelAdapter {
     for (const key of this.#streamQueues.keys()) {
       if (key.startsWith(prefix)) this.#streamQueues.delete(key);
     }
+    for (const key of this.#taskStreams.keys()) {
+      if (key.startsWith(prefix)) this.#taskStreams.delete(key);
+    }
+    for (const key of this.#taskUpdateAt.keys()) {
+      if (key.startsWith(prefix)) this.#taskUpdateAt.delete(key);
+    }
+    for (const key of this.#taskPending.keys()) {
+      if (key.startsWith(prefix)) this.#taskPending.delete(key);
+    }
     this.#setHealth(connectionId, "stopped", "");
   }
 
@@ -773,6 +810,11 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async startStream(input: StreamStart): Promise<void> {
     const state = this.#activeState(input.target.connectionId);
+    const taskTemplate = effectiveCodingCardTemplateId(state.connection);
+    if (input.target.replyToMessageId === null && taskTemplate !== null) {
+      await this.#startTaskCard(input, state, taskTemplate);
+      return;
+    }
     const allowedTemplateIds = new Set([
       effectiveStreamingCardTemplateId(state.connection),
       effectiveCodingCardTemplateId(state.connection),
@@ -835,8 +877,15 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async updateStream(input: StreamUpdate): Promise<void> {
     const state = this.#activeState(input.connectionId);
-    const accessToken = await this.#accessToken(input.connectionId, state);
     const streamKey = `${input.connectionId}\0${input.streamId}`;
+    if (
+      this.#taskStreams.has(streamKey) ||
+      this.#restoreTaskStream(input.connectionId, input.streamId)
+    ) {
+      await this.#updateTaskCard(input, state, streamKey);
+      return;
+    }
+    const accessToken = await this.#accessToken(input.connectionId, state);
     await this.#withStreamLock(streamKey, async () => {
       this.#assertSameConnection(input.connectionId, state);
       let previous = this.#streamMedia.get(streamKey);
@@ -901,6 +950,111 @@ export class DingTalkAdapter implements ChannelAdapter {
       }
       this.#rememberStreamMedia(streamKey, attachments, published);
     });
+  }
+
+  taskStreamReceipt(streamId: string): SendReceipt | null {
+    for (const [key, receipt] of this.#taskStreams) {
+      if (key.endsWith(`\0${streamId}`)) return { providerMessageId: receipt, mode: "proactive" };
+    }
+    return null;
+  }
+
+  async #startTaskCard(
+    input: StreamStart,
+    state: ConnectionState,
+    templateId: string,
+  ): Promise<void> {
+    const streamKey = `${input.target.connectionId}\0${input.streamId}`;
+    if (this.#taskStreams.has(streamKey)) return;
+    if (this.#restoreTaskStream(input.target.connectionId, input.streamId)) return;
+    const createTaskCard = this.#openApi.createTaskCard;
+    const deliverTaskCard = this.#openApi.deliverTaskCard;
+    if (createTaskCard === undefined || deliverTaskCard === undefined) {
+      throw new Error("DingTalk task card openapi port is incomplete");
+    }
+    const accessToken = await this.#accessToken(input.target.connectionId, state);
+    try {
+      await createTaskCard.call(this.#openApi, {
+        accessToken,
+        streamId: input.streamId,
+        templateId,
+        contentKey: input.contentKey,
+        content: input.content,
+        title: input.title,
+        feedbackEnabled: input.feedbackEnabled,
+      });
+      this.#assertSameConnection(input.target.connectionId, state);
+      await deliverTaskCard.call(this.#openApi, {
+        accessToken,
+        streamId: input.streamId,
+        userId: input.target.senderId,
+        robotCode: state.connection.robotCode,
+      });
+    } catch (error) {
+      if (error instanceof ChannelSendError) throw error;
+      throw new ChannelSendError(
+        error instanceof DingTalkDeliveryError ? error.classification : "transient",
+        this.#redactError(error, state, [accessToken]),
+      );
+    }
+    this.#taskStreams.set(streamKey, input.streamId);
+  }
+
+  async #updateTaskCard(
+    input: StreamUpdate,
+    state: ConnectionState,
+    streamKey: string,
+  ): Promise<void> {
+    const policy = this.#taskCardVerdict === null ? null : taskCardPolicy(this.#taskCardVerdict);
+    const now = this.#now();
+    const previous = this.#taskPending.get(streamKey)?.content ?? null;
+    if (
+      policy !== null && !input.final &&
+      now - (this.#taskUpdateAt.get(streamKey) ?? 0) < policy.minUpdateIntervalMs
+    ) {
+      this.#taskPending.set(streamKey, {
+        ...input,
+        content: mergeTaskContent(previous, input, policy.maxUpdateChars),
+      });
+      return;
+    }
+    this.#taskUpdateAt.set(streamKey, now);
+    this.#taskPending.delete(streamKey);
+    const content = policy === null
+      ? input.content
+      : mergeTaskContent(previous, input, policy.maxUpdateChars);
+    const accessToken = await this.#accessToken(input.connectionId, state);
+    await this.#withStreamLock(streamKey, async () => {
+      this.#assertSameConnection(input.connectionId, state);
+      try {
+        await this.#openApi.updateStream({
+          accessToken,
+          ...input,
+          content,
+          attachments: input.attachments ?? [],
+        });
+      } catch (error) {
+        throw new Error(this.#redactError(error, state, [accessToken]));
+      }
+    });
+  }
+
+  #restoreTaskStreams(connectionId: string): void {
+    for (const streamId of this.#streams?.pendingStreamIds?.() ?? []) {
+      this.#restoreTaskStream(connectionId, streamId);
+    }
+  }
+
+  #restoreTaskStream(connectionId: string, streamId: string): boolean {
+    const streamKey = `${connectionId}\0${streamId}`;
+    if (this.#taskStreams.has(streamKey)) return true;
+    const record = this.#streams?.streamRecord(streamId) ?? null;
+    if (
+      record === null || record.connectionId !== connectionId ||
+      (record.createState !== "created" && record.providerReceipt === null)
+    ) return false;
+    this.#taskStreams.set(streamKey, record.providerReceipt ?? streamId);
+    return true;
   }
 
   async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {

@@ -81,6 +81,23 @@ export interface DingTalkStreamUpdate {
   attachments?: readonly string[];
 }
 
+export interface DingTalkTaskCardCreate {
+  accessToken: string;
+  streamId: string;
+  templateId: string;
+  contentKey: string;
+  content: string;
+  title: string;
+  feedbackEnabled: boolean;
+}
+
+export interface DingTalkTaskCardDeliver {
+  accessToken: string;
+  streamId: string;
+  userId: string;
+  robotCode: string;
+}
+
 export interface DingTalkFinalizedCardSend {
   accessToken: string;
   robotCode: string;
@@ -112,6 +129,8 @@ export interface DingTalkOpenApiPort {
   replyEmotion(input: DingTalkReaction): Promise<void>;
   recallEmotion(input: DingTalkReaction): Promise<void>;
   createStream(input: DingTalkStreamCreate): Promise<void>;
+  createTaskCard?(input: DingTalkTaskCardCreate): Promise<{ outTrackId: string; created: boolean }>;
+  deliverTaskCard?(input: DingTalkTaskCardDeliver): Promise<string>;
   updateStream(input: DingTalkStreamUpdate): Promise<void>;
   sendFinalizedCard(input: DingTalkFinalizedCardSend): Promise<string>;
   uploadMedia(input: DingTalkMediaUploadInput): Promise<string>;
@@ -195,6 +214,12 @@ export function loopArrayParam(
   return {
     loopArray: JSON.stringify(attachments.map((mediaId) => ({ mediaId }))),
   };
+}
+
+function isDuplicateCardInstance(payload: Record<string, unknown>): boolean {
+  const code = String(payload.code ?? "").toLowerCase();
+  const message = String(payload.message ?? "").toLowerCase();
+  return code.includes("duplicate") || message.includes("already exist");
 }
 
 export class DingTalkOpenApi implements DingTalkOpenApiPort {
@@ -451,6 +476,65 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           : `DingTalk streaming card delivery failed: ${firstError}`,
       );
     }
+  }
+
+  async createTaskCard(input: DingTalkTaskCardCreate): Promise<{ outTrackId: string; created: boolean }> {
+    const created = await this.#post("/v1.0/card/instances", input.accessToken, {
+      cardTemplateId: input.templateId,
+      outTrackId: input.streamId,
+      callbackType: "STREAM",
+      cardData: {
+        cardParamMap: {
+          [input.contentKey]: input.content,
+          title: input.title,
+          feedbackEnabled: input.feedbackEnabled ? "true" : "false",
+          flowStatus: "2",
+          ...aiCardLayoutParams(input.contentKey),
+        },
+      },
+      imRobotOpenSpaceModel: { supportForward: true },
+    });
+    if (created.status !== 200) {
+      if (isDuplicateCardInstance(created.payload)) {
+        return { outTrackId: input.streamId, created: false };
+      }
+      throw new DingTalkDeliveryError(
+        "transient",
+        describeFailure("DingTalk task card creation", created),
+      );
+    }
+    return { outTrackId: input.streamId, created: true };
+  }
+
+  async deliverTaskCard(input: DingTalkTaskCardDeliver): Promise<string> {
+    const delivered = await this.#post("/v1.0/card/instances/deliver", input.accessToken, {
+      outTrackId: input.streamId,
+      userIdType: 1,
+      openSpaceId: `dtv1.card//IM_ROBOT.${input.userId}`,
+      imRobotOpenDeliverModel: {
+        spaceType: "IM_ROBOT",
+        robotCode: input.robotCode,
+        extension: { dynamicSummary: "true" },
+      },
+    });
+    const result = delivered.payload.result;
+    const deliveries = Array.isArray(result)
+      ? result
+      : isRecord(result) && Array.isArray(result.deliverResults)
+        ? result.deliverResults
+        : [];
+    if (
+      delivered.status !== 200 ||
+      delivered.payload.success === false ||
+      deliveries.length === 0 ||
+      deliveries.some((item) => isRecord(item) && item.success !== true)
+    ) {
+      throw new DingTalkDeliveryError(
+        "transient",
+        describeFailure("DingTalk task card delivery", delivered),
+      );
+    }
+    return input.streamId;
   }
 
   async updateStream(input: DingTalkStreamUpdate): Promise<void> {
