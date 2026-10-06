@@ -7,6 +7,15 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Knowledge base sharing across accounts, admin to account only:
+  - KnowLoom MCP supports per-token KB allowlists (`endpoint.tokens.json`, supervisor token API in the knowloom repo); a revoked token gets 401.
+  - Platform user groups with member management (`/api/admin/v1/groups`).
+  - Admin knowledge provisions assign KBs of a source account to user groups. The root process issues each member account a token restricted to those KB ids and writes it to the account's `provisions.json` `knowledge` section; leaving the group, changing the KB set, deleting the provision or disabling the account revokes it at the source and removes the entry.
+  - Users can add their own KnowLoom KB MCP sources (`voxloom knowledge source add|remove|list`, `/api/admin/v1/knowledge/sources`); tokens stay in the credential store.
+  - The scope proxy routes across the account's own tenant, provisioned and user sources, and `GET /api/admin/v1/knowledge/visible` lists what an account can bind.
+  - KB ref grammar: `kbId`, `p:<knowledgeId>/<kbId>`, `u:<sourceId>/<kbId>`. Binding an unknown source is rejected with `kb_source_unknown`.
+  - Admin console pages for user groups and the knowledge section of shared resources.
+  - Behaviour change: Agent KB ids must now be a bare KB id or a prefixed ref. Other strings are rejected on the next save.
 - DingTalk group robots are announcement delivery targets. Register them with `voxloom robot add`, bind them to Agents, and send operator announcements to them. Webhook credentials stay in the 0600 credential store.
 - Agents with a bound robot can push to it when a member asks, through the `robot_push` tool. The requester confirms with `确认推送 CODE` unless their own message named the robot or asked for a push. Sends are rate-limited per robot, and DingTalk bans and rejections are handled. Requires `@aerie/agent-core` 0.1.7.
 - Host Skill management and robot pushes are granted only to runs a person triggered. Dream, observer, team and routine runs no longer receive them.
