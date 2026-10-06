@@ -27,8 +27,8 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = "result";
   let names = new Map<string, string>(), namesLoaded = false;
   let rowsBox: HTMLElement | null = null, foot: HTMLElement | null = null, detailBox: HTMLElement | null = null, shownDetail: string | null = null;
-  // A task whose event log reached its terminal event is reloaded once; a later return to a live state re-arms it, and the set stops a refresh loop if the server still calls it live.
-  const terminalTasks = new Set<string>();
+  // A task whose event log reached its terminal event is reloaded once per request revision: the key carries the revision, so a later round of the same task is a new key. The two deletes (non-live render, live re-entry) re-arm it; the set stops a refresh loop if the server still calls it live.
+  const terminalTasks = new Set<string>(), lastLive = new Map<string, boolean>();
   function dispose() { if (disposed) return; disposed = true; epoch++; renderEpoch++; loading = false; scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || ctx.session.user?.userId !== owner || ctx.session.operator !== operator) { dispose(); return false; } return true; }
   const retry = button("重新读取我的任务", () => { if (current()) void refresh(); }, "button small"); retry.hidden = true;
@@ -114,7 +114,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   function renderRegion(forceDetail: boolean) {
     if (!rowsBox || !foot || !detailBox) return;
     const visible = (list ?? []).filter(item => matchesQuery(item, memory.query)), task = selected(), viewEpoch = renderEpoch;
-    if (task !== null && !liveStates.includes(task.state)) terminalTasks.delete(task.id);
+    if (task !== null && !liveStates.includes(task.state)) terminalTasks.delete(task.id + "@" + task.revision);
     scrub(rowsBox); rowsBox.replaceChildren();
     if (listFailed) rowsBox.append(listEmpty("任务列表暂时无法读取", "请点击右上角“重新读取我的任务”。"));
     else if (!visible.length) rowsBox.append(listEmpty("没有匹配的任务", "换个关键词，或切换任务筛选。"));
@@ -125,6 +125,9 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
     if (!task) { detailBox.append(listEmpty("选择一件任务", "在这里查看进度、处理授权和阅读结果。")); return; }
     // The trace reads belong to this rendering of this task: a newer render or a disposed page ends them.
     const traceId = task.id, alive = () => !disposed && viewEpoch === renderEpoch && shownDetail === traceId;
+    const liveNow = liveStates.includes(task.state);
+    if (liveNow && lastLive.get(traceId) === false) terminalTasks.delete(traceId + "@" + task.revision);
+    lastLive.set(traceId, liveNow);
     const trace = { alive, load: async (after: number) => {
       if (!current() || !alive()) throw new Error("Trace view closed");
       const value = await ctx.request(base + "/" + traceId + "/trace?after=" + after + "&limit=" + TRACE_PAGE_LIMIT);
@@ -142,7 +145,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       const value = await ctx.request(base + "/" + traceId + "/events?after=" + after + "&limit=" + EVENT_PAGE_LIMIT);
       if (!current() || !alive()) throw new Error("Stream view closed");
       return eventPage(value);
-    }, onTerminal: () => { if (terminalTasks.has(traceId)) return; terminalTasks.add(traceId); void refresh("任务已结束，已刷新。"); } };
+    }, onTerminal: () => { const key = traceId + "@" + task.revision; if (terminalTasks.has(key)) return; terminalTasks.add(key); void refresh("任务已结束，已刷新。"); } };
     detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: true, trace, events, publish }));
   }
   function render() {
