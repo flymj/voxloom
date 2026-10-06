@@ -1,0 +1,295 @@
+import type {
+  SettleStreamSendInput,
+  StreamClaimView,
+  StreamRecordView,
+} from "../accounts/personal-tools/channel-ledger.ts";
+import type { ReadPage } from "../accounts/personal-tools/run-events/log-store.ts";
+import { STAGE_TEXT, type StageCode } from "../accounts/personal-tools/run-events/model.ts";
+import {
+  eventAudience,
+  recheckAllows,
+  type VisibilityFacts,
+} from "../accounts/personal-tools/run-events/visibility.ts";
+import type {
+  ChannelCapabilities,
+  FinalizedSend,
+  MessageTarget,
+  SendReceipt,
+  StreamStart,
+  StreamUpdate,
+} from "../channels/contracts.ts";
+import { DEFAULT_PUBLIC_PATH_POLICY } from "../presentation/public-path-policy.ts";
+import { channelDeliveryCode } from "./private-task-delivery.ts";
+
+export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
+
+const OWNER = "stream-delivery-pump";
+const DEFAULT_THROTTLE_MS = 1000;
+const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
+const CARD_BODY_LIMIT = 2000;
+const SNAPSHOT_PAGE_LIMIT = 500;
+
+export interface StreamSendPort {
+  capabilities(connectionId: string): ChannelCapabilities & { isolatesStaleUpdates: boolean };
+  startStream(input: StreamStart): Promise<void>;
+  updateStream(input: StreamUpdate): Promise<void>;
+  sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
+}
+
+export interface StreamLedgerPort {
+  claimStreamSend(owner: string, streamId: string): StreamClaimView | null;
+  settleStreamSend(owner: string, streamId: string, version: number, result: SettleStreamSendInput): void;
+  markStreamTerminal(streamId: string, version: number): void;
+  streamRecord(streamId: string): StreamRecordView | null;
+  setStreamDegraded(streamId: string, degraded: boolean): void;
+  pendingStreamIds?(): readonly string[];
+}
+
+export interface RunEventLogProjection {
+  readPage(taskId: string, after: number, limit: number): ReadPage;
+  finalBody(taskId: string): string | null;
+}
+
+export interface StreamDeliveryPumpPorts {
+  ledger: StreamLedgerPort;
+  log: RunEventLogProjection;
+  send: StreamSendPort;
+  visibility: (streamId: string) => VisibilityFacts;
+  now?: () => number;
+  throttleMs?: number;
+  updateTimeoutMs?: number;
+  consoleUrl?: string;
+}
+
+export function buildCardPayload(input: {
+  committed: readonly string[];
+  candidate: string | null;
+  degraded: boolean;
+  stageText: string;
+}): string {
+  const lines: string[] = [];
+  if (input.stageText !== "") lines.push(input.stageText);
+  if (input.degraded) {
+    lines.push(PROGRESS_UNAVAILABLE_TEXT);
+    return lines.join("\n");
+  }
+  for (const paragraph of input.committed) {
+    if (paragraph.trim() !== "") lines.push(paragraph);
+  }
+  if (input.candidate !== null && input.candidate.trim() !== "") lines.push(input.candidate);
+  return lines.join("\n");
+}
+
+interface InflightSend {
+  version: number;
+  startedAt: number;
+}
+
+export class StreamDeliveryPump {
+  readonly #ledger: StreamLedgerPort;
+  readonly #log: RunEventLogProjection;
+  readonly #send: StreamSendPort;
+  readonly #visibility: (streamId: string) => VisibilityFacts;
+  readonly #now: () => number;
+  readonly #throttleMs: number;
+  readonly #updateTimeoutMs: number;
+  readonly #consoleUrl: string;
+  readonly #inflight = new Map<string, InflightSend>();
+  readonly #lastUpdateAt = new Map<string, number>();
+  readonly #facts = new Map<string, VisibilityFacts>();
+  readonly #quarantined = new Set<string>();
+  readonly #created = new Set<string>();
+  readonly #known = new Set<string>();
+  #unsubscribe: (() => void) | null = null;
+  #timer: ReturnType<typeof setInterval> | null = null;
+  #cursor = 0;
+
+  constructor(ports: StreamDeliveryPumpPorts) {
+    this.#ledger = ports.ledger;
+    this.#log = ports.log;
+    this.#send = ports.send;
+    this.#visibility = ports.visibility;
+    this.#now = ports.now ?? (() => Date.now());
+    this.#throttleMs = ports.throttleMs ?? DEFAULT_THROTTLE_MS;
+    this.#updateTimeoutMs = ports.updateTimeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
+    this.#consoleUrl = ports.consoleUrl ?? "/console";
+  }
+
+  start(): void {
+    if (this.#unsubscribe !== null || this.#timer !== null) return;
+    const clock = this.#now as { subscribe?: (listener: () => void) => () => void };
+    if (typeof clock.subscribe === "function") {
+      this.#unsubscribe = clock.subscribe(() => this.#tick());
+      return;
+    }
+    this.#timer = setInterval(() => this.#tick(), Math.min(250, this.#throttleMs));
+    this.#timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.#unsubscribe !== null) {
+      this.#unsubscribe();
+      this.#unsubscribe = null;
+    }
+    if (this.#timer !== null) {
+      clearInterval(this.#timer);
+      this.#timer = null;
+    }
+  }
+
+  #rotated(): string[] {
+    for (const streamId of this.#ledger.pendingStreamIds?.() ?? []) this.#known.add(streamId);
+    const ids = [...this.#known].sort();
+    if (ids.length === 0) return ids;
+    const offset = this.#cursor % ids.length;
+    this.#cursor += 1;
+    return ids.slice(offset).concat(ids.slice(0, offset));
+  }
+
+  #tick(): void {
+    const now = this.#now();
+    for (const streamId of this.#rotated()) {
+      const record = this.#ledger.streamRecord(streamId);
+      if (record === null || record.mode !== "streaming") continue;
+      if (this.#quarantined.has(streamId)) continue;
+      const facts = this.#visibility(streamId);
+      const previous = this.#facts.get(streamId);
+      if (previous !== undefined && !recheckAllows(previous, facts)) continue;
+      this.#facts.set(streamId, facts);
+      const inflight = this.#inflight.get(streamId);
+      if (inflight !== undefined) {
+        if (record.inflightOwner === null && record.ackedVersion >= inflight.version) {
+          this.#inflight.delete(streamId);
+          this.#created.add(streamId);
+        } else if (now - inflight.startedAt > this.#updateTimeoutMs) {
+          this.#staleTimeout(streamId, inflight, record);
+        }
+        continue;
+      }
+      const claim = this.#ledger.claimStreamSend(OWNER, streamId);
+      if (claim === null) continue;
+      const created = this.#created.has(streamId) || record.createState === "created";
+      const lastUpdate = this.#lastUpdateAt.get(streamId);
+      if (!claim.terminal && created && lastUpdate !== undefined && now - lastUpdate < this.#throttleMs) {
+        this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry" });
+        continue;
+      }
+      this.#inflight.set(streamId, { version: claim.version, startedAt: now });
+      const content = this.#cardContent(record, claim, facts);
+      if (!created) {
+        void this.#deliver(streamId, claim, this.#send.startStream({
+          target: this.#target(record),
+          streamId,
+          templateId: "run-event-card",
+          contentKey: "content",
+          content,
+          title: content.split("\n")[0]?.slice(0, 40) || PROGRESS_UNAVAILABLE_TEXT,
+          feedbackEnabled: false,
+        }), "created");
+      } else {
+        this.#lastUpdateAt.set(streamId, now);
+        void this.#deliver(streamId, claim, this.#send.updateStream({
+          connectionId: record.connectionId,
+          streamId,
+          operationId: `${streamId}:${claim.version}`,
+          contentKey: "content",
+          content,
+          full: true,
+          final: claim.terminal,
+          error: false,
+        }), "updated");
+      }
+    }
+  }
+
+  async #deliver(
+    streamId: string,
+    claim: StreamClaimView,
+    call: Promise<void>,
+    status: "created" | "updated",
+  ): Promise<void> {
+    try {
+      await call;
+      this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status, receipt: streamId });
+      this.#inflight.delete(streamId);
+      if (status === "created") this.#created.add(streamId);
+    } catch (error) {
+      const code = channelDeliveryCode(error);
+      this.#inflight.delete(streamId);
+      if (code === undefined) {
+        this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry" });
+        return;
+      }
+      this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: code });
+      this.#quarantined.add(streamId);
+      await this.#fallback(streamId);
+    }
+  }
+
+  #staleTimeout(streamId: string, inflight: InflightSend, record: StreamRecordView): void {
+    const capabilities = this.#send.capabilities(record.connectionId);
+    this.#inflight.delete(streamId);
+    if (capabilities.isolatesStaleUpdates) {
+      this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "retry" });
+      return;
+    }
+    this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" });
+    this.#quarantined.add(streamId);
+    void this.#fallback(streamId);
+  }
+
+  async #fallback(streamId: string): Promise<void> {
+    const record = this.#ledger.streamRecord(streamId);
+    if (record === null) return;
+    const body = this.#log.finalBody(record.intakeId);
+    const text = DEFAULT_PUBLIC_PATH_POLICY.sanitize(body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body);
+    await this.#send.sendFinalized({
+      target: this.#target(record),
+      idempotencyKey: `${streamId}:finalized`,
+      replyToMessageId: record.intakeId,
+      presentation: { kind: "text", text, format: "markdown" },
+    });
+  }
+
+  #target(record: StreamRecordView): MessageTarget {
+    return {
+      connectionId: record.connectionId,
+      conversationId: record.conversationId,
+      inboundTransportEventId: record.intakeId,
+      conversationKind: record.conversationKind,
+      senderId: record.recipient?.subjectId ?? record.hostAccountId,
+      replyToMessageId: null,
+    };
+  }
+
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts): string {
+    const page = this.#log.readPage(record.intakeId, 0, SNAPSHOT_PAGE_LIMIT);
+    const committed: string[] = [];
+    let candidate: string | null = null;
+    let stage: StageCode | null = null;
+    for (const logged of page.events) {
+      const event = logged.event;
+      if (event.kind === "body.commit") {
+        committed.push(event.text);
+        candidate = null;
+      } else if (event.kind === "body.delta") {
+        candidate = `${candidate ?? ""}${event.delta}`;
+      } else if (event.kind === "body.reset") {
+        candidate = null;
+      } else if (event.kind === "stage") {
+        stage = event.code;
+      }
+    }
+    const allowsCommitted = eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+    const allowsCandidate = eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
+    const payload = buildCardPayload({
+      committed: allowsCommitted ? committed : [],
+      candidate: allowsCandidate ? candidate : null,
+      degraded: claim.degraded,
+      stageText: stage === null ? "" : STAGE_TEXT[stage],
+    });
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
+    if (clean.length <= CARD_BODY_LIMIT) return clean;
+    return `${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#consoleUrl}/tasks/${record.intakeId}`;
+  }
+}
