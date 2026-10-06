@@ -50,6 +50,8 @@ import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecu
 import { bindParentLinkRunEventsSink, stampPersonalRunRound } from "../app.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
+import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
+import { fileURLToPath } from "node:url";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
 import { loadTenantAgentDefinition } from "../accounts/personal-tools/agent-run.ts";
 import { readSettings } from "../config/settings.ts";
@@ -361,6 +363,8 @@ function persistentConsoleToken(root: string): string {
   return minted;
 }
 
+const TASK_CARD_VERDICT_PATH = fileURLToPath(new URL("../../docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json", import.meta.url));
+
 export async function startAdminConsole(options: {
   paths: VoxLoomPaths;
   hostname?: string;
@@ -627,6 +631,12 @@ export async function startAdminConsole(options: {
           // The loader ignores the revision; the coordinator compares the loaded revision itself.
           loadAgent: (ref) => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
           policyFor: () => defaultPersonalTaskPolicy(),
+          personalRunEventStreaming: () => readSettings(options.paths).personalRunEventStreaming,
+          streaming: createChannelStreamingPorts({
+            service: personalService,
+            getConnection: (connectionId) => registry.getConnection(connectionId),
+            verdictPath: TASK_CARD_VERDICT_PATH,
+          }),
         });
         coordinator.start();
       } catch {
