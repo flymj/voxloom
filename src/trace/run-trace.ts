@@ -1,0 +1,270 @@
+/**
+ * Step trace of one Agent run: what the host, the executor and the Runtime did, in order.
+ *
+ * This is a debugging record, not telemetry. `src/telemetry` keeps metadata only (identifiers, counters, codes) so it
+ * can be aggregated safely; a trace keeps the content a person needs to see why a run stopped: the model's text, the
+ * tool calls with their arguments, tool results and error messages. Everything is bounded and passes the secret
+ * masks below before it is stored, and a trace is only ever read by the owner of the task it belongs to.
+ */
+import { z } from "zod";
+
+export type TraceLevel = "info" | "warn" | "error";
+/** Who observed the step: the trusted parent, the executor process, or the Runtime's own run stream. */
+export type TraceOrigin = "host" | "executor" | "runtime";
+export type TraceJson = null | boolean | number | string | TraceJson[] | { [key: string]: TraceJson };
+/** What a producer supplies. The store assigns `seq`. */
+export interface TraceStepInput {
+  /** Unix milliseconds. */
+  at: number;
+  origin: TraceOrigin;
+  /** Stable machine name, e.g. `run.failed`, `tool.completed`, `task.finished`. */
+  kind: string;
+  level: TraceLevel;
+  /** One short human line. */
+  title: string;
+  detail?: Record<string, TraceJson> | undefined;
+  /** The Runtime run-stream sequence the step was projected from (runtime origin only). */
+  runtimeSequence?: number | undefined;
+}
+export interface TraceStep extends TraceStepInput { seq: number }
+
+export const TRACE_LIMITS = Object.freeze({
+  /** Characters kept of one string value. */
+  stringChars: 4_000,
+  titleChars: 300,
+  depth: 6,
+  /** Items kept of one array, keys kept of one object. */
+  items: 40,
+  /** Serialized bytes of one step's detail. */
+  detailBytes: 16 * 1024,
+  /** Steps in one executor -> parent batch. */
+  batchSteps: 32,
+});
+
+const KIND = /^[a-z][a-z0-9_.]{0,95}$/;
+const SECRET_KEY = /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|passwd|authorization|proxy-authorization|cookie|set-cookie|token)$/i;
+/** `[literal, label]` pairs replaced before the pattern masks, longest literal first (host paths, known secrets). */
+export type TraceMasks = ReadonlyArray<readonly [string, string]>;
+
+/** Pattern masks for credentials that commonly appear in provider errors, URLs and tool output. Not a guarantee. */
+export function maskSecrets(text: string, masks: TraceMasks = []): string {
+  let out = text;
+  for (const [literal, label] of masks) if (literal.length >= 4) out = out.split(literal).join(label);
+  return out
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [masked]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, "[masked-jwt]")
+    .replace(/\b(?:sk|pk|rk|ak)-[A-Za-z0-9_-]{16,}/g, "[masked-key]")
+    .replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|passwd|authorization|token)["']?\s*[:=]\s*["']?)(?!\[masked)([^\s"',;&]{6,})/gi, "$1[masked]");
+}
+
+function boundString(value: string, max: number, masks: TraceMasks): string {
+  const clean = maskSecrets(value.toWellFormed().replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, ""), masks);
+  const chars = Array.from(clean);
+  return chars.length <= max ? clean : `${chars.slice(0, max).join("")}…[+${chars.length - max} chars]`;
+}
+function boundValue(value: unknown, depth: number, stringMax: number, masks: TraceMasks): TraceJson | undefined {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "string") return boundString(value, stringMax, masks);
+  if (typeof value !== "object") return undefined;
+  if (depth >= TRACE_LIMITS.depth) return "[…]";
+  if (Array.isArray(value)) {
+    const items = value.slice(0, TRACE_LIMITS.items).map(item => boundValue(item, depth + 1, stringMax, masks) ?? null);
+    if (value.length > TRACE_LIMITS.items) items.push(`…[+${value.length - TRACE_LIMITS.items} items]`);
+    return items;
+  }
+  if (value instanceof Error) return boundString(`${value.name}: ${value.message}`, stringMax, masks);
+  const out: { [key: string]: TraceJson } = {};
+  let kept = 0, dropped = 0;
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (key === "__proto__") continue;
+    if (kept >= TRACE_LIMITS.items) { dropped += 1; continue; }
+    const name = boundString(key, 128, []);
+    if (SECRET_KEY.test(key) && item !== null && item !== undefined && item !== "") { out[name] = "[masked]"; kept += 1; continue; }
+    const bounded = boundValue(item, depth + 1, stringMax, masks);
+    if (bounded === undefined) continue;
+    out[name] = bounded; kept += 1;
+  }
+  if (dropped > 0) out["…"] = `+${dropped} keys`;
+  return out;
+}
+
+/**
+ * A plain, bounded, masked JSON copy of `detail`. Never throws: anything that cannot be represented is dropped, and a
+ * detail that is still too large after shrinking its strings is replaced by a `truncated` marker.
+ */
+export function boundTraceDetail(detail: unknown, masks: TraceMasks = []): Record<string, TraceJson> | undefined {
+  if (detail === null || typeof detail !== "object" || Array.isArray(detail)) return undefined;
+  try {
+    for (const stringMax of [TRACE_LIMITS.stringChars, 1_000, 200]) {
+      const bounded = boundValue(detail, 0, stringMax, masks) as Record<string, TraceJson>;
+      if (Object.keys(bounded).length === 0) return undefined;
+      if (Buffer.byteLength(JSON.stringify(bounded), "utf8") <= TRACE_LIMITS.detailBytes) return bounded;
+    }
+  } catch { /* fall through to the marker */ }
+  return { truncated: true };
+}
+export function boundTraceTitle(title: string, masks: TraceMasks = []): string {
+  const line = boundString(title, TRACE_LIMITS.titleChars, masks).replace(/\s+/gu, " ").trim();
+  return line === "" ? "(untitled)" : line;
+}
+/** Normalizes any producer's step into what the store keeps. Returns null for a step that cannot be kept. */
+export function boundTraceStep(step: TraceStepInput, masks: TraceMasks = []): TraceStepInput | null {
+  if (typeof step.kind !== "string" || !KIND.test(step.kind)) return null;
+  const at = typeof step.at === "number" && Number.isFinite(step.at) && step.at >= 0 ? Math.round(step.at) : Date.now();
+  const detail = boundTraceDetail(step.detail, masks);
+  return {
+    at, origin: step.origin === "executor" || step.origin === "runtime" ? step.origin : "host", kind: step.kind,
+    level: step.level === "warn" || step.level === "error" ? step.level : "info", title: boundTraceTitle(String(step.title ?? ""), masks),
+    ...(detail === undefined ? {} : { detail }),
+    ...(typeof step.runtimeSequence === "number" && Number.isSafeInteger(step.runtimeSequence) && step.runtimeSequence > 0 ? { runtimeSequence: step.runtimeSequence } : {}),
+  };
+}
+
+function plainJson(value: unknown, depth = 0): boolean {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object" || depth > TRACE_LIMITS.depth + 1) return false;
+  if (Array.isArray(value)) return value.every(item => plainJson(item, depth + 1));
+  return Object.getPrototypeOf(value) === Object.prototype
+    && Object.entries(value as object).every(([key, item]) => key !== "__proto__" && plainJson(item, depth + 1));
+}
+const detailSchema = z.custom<Record<string, TraceJson>>(value => value !== null && typeof value === "object" && !Array.isArray(value)
+  && plainJson(value) && Buffer.byteLength(JSON.stringify(value), "utf8") <= 2 * TRACE_LIMITS.detailBytes);
+/**
+ * One step as the executor sends it over the link. The executor is the untrusted side: the shape is strict, the origin
+ * can never be `host`, and the parent bounds and masks every step again before storing it.
+ */
+export const traceWireStepSchema = z.object({
+  at: z.number().finite().nonnegative(),
+  origin: z.enum(["executor", "runtime"]),
+  kind: z.string().regex(KIND),
+  level: z.enum(["info", "warn", "error"]),
+  title: z.string().min(1).max(4 * TRACE_LIMITS.titleChars),
+  detail: detailSchema.optional(),
+  runtimeSequence: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+}).strict();
+export type TraceWireStep = z.infer<typeof traceWireStepSchema>;
+
+/** A stored step as readers (HTTP, CLI) return it. */
+export const traceStepSchema = z.object({
+  seq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  at: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  origin: z.enum(["host", "executor", "runtime"]),
+  kind: z.string().regex(KIND),
+  level: z.enum(["info", "warn", "error"]),
+  title: z.string().min(1).max(TRACE_LIMITS.titleChars + 32),
+  detail: detailSchema.optional(),
+  runtimeSequence: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+}).strict() satisfies z.ZodType<TraceStep>;
+
+// ------------------------------------------------------------------ Runtime run stream -> steps
+
+/** High-volume or bookkeeping events that say nothing a reader needs; text deltas are coalesced instead. */
+const DROPPED = new Set([
+  "harness.snapshot.saved", "run.output.started", "run.output.delta", "run.output.accepted", "run.output.discarded", "run.output.control",
+  "model.request.started", "model.request.receipt", "model.tool.request.started", "model.tool.arguments.delta", "model.provider.continuation",
+]);
+const NOISE_KEY = /(?:^|_)digest$|_handles?$|^attestation|^checkpoint_id$|^transition$/;
+const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const label = (value: unknown, fallback = ""): string => typeof value === "string" && value !== "" ? value : typeof value === "number" ? String(value) : fallback;
+/** Payload without digests, handles and empty values. */
+function tidy(data: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (NOISE_KEY.test(key) || value === null || value === undefined || value === "" || (Array.isArray(value) && value.length === 0)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+function parsedArguments(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value) as unknown; } catch { return value; }
+}
+function describe(type: string, data: Record<string, unknown>): { level: TraceLevel; title: string; detail: Record<string, unknown> } {
+  const detail = tidy(data);
+  const tool = label(data.projected_tool_name, label(data.tool_id, label(data.name, "?")));
+  switch (type) {
+    case "run.started": return { level: "info", title: `运行开始（模型 ${label(data.model_binding, "?")}）`, detail: { model: data.model_binding, harness: record(data.harness).id, algorithm: data.algorithm } };
+    case "model.requested": return { level: "info", title: `第 ${label(data.turn, "?")} 轮：请求模型`, detail };
+    case "model.tool.request.completed": return { level: "info", title: `模型调用工具 ${label(data.name, "?")}`, detail: { name: data.name, call_id: data.call_id, arguments: parsedArguments(data.arguments) } };
+    case "model.usage": return { level: "info", title: "模型用量", detail };
+    case "model.stop": return { level: "info", title: `模型本轮结束（${label(data.reason, "?")}）`, detail };
+    case "model.error": return { level: "error", title: `模型错误：${label(data.code, "unknown")}`, detail };
+    case "model.request.attempt.failed": return { level: "warn", title: `模型请求失败，将重试：${label(data.code, label(data.status, "unknown"))}`, detail };
+    case "tool.requested": return { level: "info", title: `工具请求 ${tool}`, detail };
+    case "tool.started": return { level: "info", title: `工具开始 ${tool}`, detail };
+    case "tool.completed": return { level: "info", title: `工具完成 ${tool}`, detail };
+    case "tool.failed": return { level: "warn", title: `工具失败 ${tool}：${label(data.error_code, "unknown")}`, detail };
+    case "tool.cancelled": return { level: "warn", title: `工具已取消 ${tool}`, detail };
+    case "tool.waiting_approval": return { level: "warn", title: `工具等待确认 ${tool}`, detail };
+    case "run.suspended": return { level: "warn", title: `运行挂起（${label(data.status, "?")}）`, detail };
+    case "run.completed": return { level: "info", title: "运行完成", detail };
+    case "run.partial": return { level: "warn", title: `运行未完成（partial${data.reason || data.code ? `：${label(data.reason, label(data.code))}` : ""}）`, detail };
+    case "run.cancelled": return { level: "warn", title: "运行已取消", detail };
+    case "run.failed": return { level: "error", title: `运行失败：${label(data.code, "unknown")}`, detail };
+    default: {
+      const level: TraceLevel = /\.(?:failed|error)$/.test(type) ? "error" : /\.(?:cancelled|partial|suspended|denied|rejected)$|waiting/.test(type) ? "warn" : "info";
+      return { level, title: type, detail };
+    }
+  }
+}
+
+/**
+ * Turns the Runtime's public run-stream envelopes (`runtime.coding.run_events`) into trace steps. Text and reasoning
+ * deltas are coalesced into one step each per model turn; bookkeeping events are dropped; every other event becomes
+ * one step, including event types this code has never seen. Replayed envelopes (a resumed run is followed from the
+ * start again) are skipped by sequence.
+ */
+export class RunTraceProjector {
+  #lastSequence = 0;
+  #text = ""; #reasoning = ""; #textAt = 0; #reasoningAt = 0; #pendingSequence = 0;
+  constructor(private readonly masks: TraceMasks = []) {}
+
+  push(envelope: unknown): TraceStepInput[] {
+    const event = record(envelope);
+    const sequence = typeof event.sequence === "number" && Number.isSafeInteger(event.sequence) ? event.sequence : 0;
+    const type = typeof event.type === "string" ? event.type : "";
+    if (sequence <= this.#lastSequence || !KIND.test(type)) return [];
+    this.#lastSequence = sequence;
+    // The Runtime journal stamps events with Unix seconds (float).
+    const at = typeof event.occurred_at === "number" && Number.isFinite(event.occurred_at) && event.occurred_at >= 0 ? Math.round(event.occurred_at * 1000) : Date.now();
+    const data = record(event.data);
+    if (type === "model.content.delta" || type === "model.reasoning.delta") {
+      const delta = typeof data.delta === "string" ? data.delta : "";
+      if (type === "model.content.delta") { if (this.#text === "") this.#textAt = at; this.#text = (this.#text + delta).slice(0, 4 * TRACE_LIMITS.stringChars); }
+      else { if (this.#reasoning === "") this.#reasoningAt = at; this.#reasoning = (this.#reasoning + delta).slice(0, 4 * TRACE_LIMITS.stringChars); }
+      this.#pendingSequence = sequence;
+      return [];
+    }
+    if (DROPPED.has(type)) return [];
+    const steps = this.flush();
+    const { level, title, detail } = describe(type, data);
+    const step = boundTraceStep({ at, origin: "runtime", kind: type, level, title, detail: detail as Record<string, TraceJson>, runtimeSequence: sequence }, this.masks);
+    if (step !== null) steps.push(step);
+    return steps;
+  }
+
+  /** Emits the coalesced text of the turn in progress, if any. Call when the stream ends or parks. */
+  flush(): TraceStepInput[] {
+    const steps: TraceStepInput[] = [];
+    const emit = (kind: string, title: string, text: string, at: number) => {
+      const step = boundTraceStep({ at, origin: "runtime", kind, level: "info", title, detail: { text }, ...(this.#pendingSequence > 0 ? { runtimeSequence: this.#pendingSequence } : {}) }, this.masks);
+      if (step !== null) steps.push(step);
+    };
+    if (this.#reasoning.trim() !== "") emit("model.reasoning", "模型思考", this.#reasoning, this.#reasoningAt);
+    if (this.#text.trim() !== "") emit("model.text", "模型输出", this.#text, this.#textAt);
+    this.#reasoning = ""; this.#text = "";
+    return steps;
+  }
+}
+
+/** A fixed machine code and, for anything that is not one, a bounded message: what a caught error means for a trace. */
+export function traceFailure(error: unknown): { code: string; message?: string } {
+  const own = error !== null && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (/^[a-z][a-z0-9_]{0,63}$/.test(message)) return { code: message };
+  if (typeof own === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(own)) return { code: own.toLowerCase(), ...(message !== "" && message !== own ? { message } : {}) };
+  return { code: "unexpected_error", message: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+}

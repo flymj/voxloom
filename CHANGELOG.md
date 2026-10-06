@@ -7,6 +7,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Personal tasks keep a step trace, so a task that shows only 「已停止」 can be diagnosed:
+  - Every task records, in order, what the Console did (admission, gate, dispatch, binding, confirmations, operations, the reason it ended), what the agent executor did, and the Agent's own run: each model turn, the model's text, every tool call with its arguments, tool results, and model or run errors with their messages. Each failure path now records a reason code (`runtime_failed`, `runtime_partial`, `executor_disconnected`, `personal_model_unavailable`, …) instead of only `failed`.
+  - Web: task detail → 「执行过程」→「执行轨迹」 (follows a running task, 「只看异常」 filter); a stopped task offers 「查看原因」. API: `GET /api/auth/v1/personal-tasks/:id/trace?after=N&limit=M`, owner only.
+  - Local file: `<data dir>/traces/personal/<userId>/<taskId>.jsonl`, one JSON step per line (0600), kept across restarts for 30 days, at most 5000 steps / 8 MiB per task. CLI: `voxloom personal trace [--task UUID] [--errors] [--json]` (read-only).
+  - The executor reports its steps to the Console over a new link method `run.trace` (observation only; an older Console or executor simply yields a host-only trace). Update the executor's code copy together with the Console to get executor and Agent steps.
+  - Step content is bounded and common credential shapes and the data directory path are masked before writing; a trace still contains the task's own request, model output and tool data.
 - Knowledge base sharing across accounts, admin to account only:
   - KnowLoom MCP supports per-token KB allowlists (`endpoint.tokens.json`, supervisor token API in the knowloom repo); a revoked token gets 401.
   - Platform user groups with member management (`/api/admin/v1/groups`).

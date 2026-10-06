@@ -27,7 +27,9 @@
  *   Errors the executor may throw (declared codes): run_unknown, run_failed.
  * Parent-side methods the executor calls (see {@link PARENT_METHODS}): personal.bindRun, personal.authorize,
  *   personal.execute (stream), inspection.readiness, model.token, model.config (non-secret Runtime model config the
- *   executor writes into its own root; see {@link buildExecutorModelConfig}).
+ *   executor writes into its own root; see {@link buildExecutorModelConfig}), run.trace (a batch of step-trace
+ *   steps of one run, for debugging; observation only: it grants nothing, always answers `{}`, and a parent that does
+ *   not know the method makes the executor stop sending).
  */
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, chownSync, lstatSync, unlinkSync } from "node:fs";
@@ -39,13 +41,14 @@ import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
 import type { PrivateModelApiFormat, PrivateModelRoute } from "../accounts/private-model-route.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import { LinkError } from "./link-protocol.ts";
+import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
   dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
-  readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config",
+  readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config", trace: "run.trace",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
 export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed"] as const;
@@ -113,6 +116,7 @@ export const linkSchemas = {
     action: personalAction,
   }).strict(),
   event: z.object({ kind: z.enum(["progress", "completed", "failed", "cancelled", "unknown_outcome"]), payload: jsonObject }).strict(),
+  traceParams: z.object({ runRef, steps: z.array(traceWireStepSchema).min(1).max(TRACE_LIMITS.batchSteps) }).strict(),
   readinessParams: z.object({ runRef, actionId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/) }).strict(),
   readiness: z.object({ state: z.string().min(1).max(64), capabilityReady: z.boolean(), reason: z.string().max(256).nullable() }),
   /** `url` is the console LLM proxy's current origin: loopback http only (checked on both ends). */
@@ -253,6 +257,11 @@ export interface ExecutorLinkServer {
       policyInput: Record<string, unknown>; deadlineAt: number;
       bind: (ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>;
     } | null;
+    /**
+     * Receives the step trace the executor reports for this run, in order, from dispatch until the run is released or
+     * its session ends. Untrusted, schema-checked data for the owner's debugging view only; never an input to a decision.
+     */
+    trace?: (steps: TraceWireStep[]) => void;
     /** User-owned model information: when present, a private proxy grant is minted and sent to the executor. */
     privateModel?: {
       route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model">;
@@ -281,6 +290,7 @@ interface RunEntry {
   /** The parent's own deadline for this run (personal runs); the executor's deadlineAt is clamped to it. null: no personal deadline. */
   deadlineAt: number | null;
   grantId: string | null;
+  trace: ((steps: TraceWireStep[]) => void) | null;
 }
 interface Session {
   channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
@@ -432,6 +442,15 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         catch { throw new Error("inspection_readiness_failed"); }
       },
     });
+    channel.register("run.trace", {
+      params: linkSchemas.traceParams, result: linkSchemas.empty, codes: [],
+      async handler(p) {
+        // Observation only. An unknown or released run is ignored and the answer never varies, so it tells the executor nothing.
+        const sink = session.ended ? null : session.runs.get(p.runRef)?.trace ?? null;
+        if (sink !== null) { try { sink(p.steps); } catch { /* a failing observer never reaches the executor */ } }
+        return {};
+      },
+    });
     if (options.modelConfig !== undefined) {
       const provide = options.modelConfig;
       channel.register("model.config", {
@@ -524,7 +543,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   return {
     isLive: () => current !== null && current.live && !current.ended,
-    async dispatchRun({ input, personal, privateModel }) {
+    async dispatchRun({ input, personal, privateModel, trace }) {
       const session = liveSession();
       const ref = randomBytes(24).toString("base64url");
       let grantId: string | null = null;
@@ -532,7 +551,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId };
+      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null };
       session.runs.set(ref, entry);
       try {
         const started = await rpc(session, "run.dispatch", {

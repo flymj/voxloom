@@ -80,6 +80,7 @@ async function fixture() {
     replyTask: async (...args) => record("replyTask", args, { ...task, status: "waiting_for_input", approvals: [], question: "Which project?", attention: "reply" }),
     decideApproval: async (...args) => record("decideApproval", args, task),
     cancelTask: async (...args) => record("cancelTask", args, undefined),
+    trace: async (...args) => record("trace", args, { taskId, steps: [], nextAfter: 0, hasMore: false, total: 0 }),
   };
   const http = new PersonalHttp({ origin, auth: accountHttp, service });
   return { store, alice, bob, accountHttp, account, authSession, approval, task, service, calls, recorder, http };
@@ -792,4 +793,35 @@ test("authorize and poll return the DWS device step with exactly the owner-facin
   expect((await response(f.http, request(f.alice, sessions + `/${sessionId}`))).status).toBe(503);
   f.recorder.reply = () => ({ ...view, status: "failed", step: null, errorCode: "dws_device_code_renewed" });
   expect(await (await response(f.http, request(f.alice, sessions + `/${sessionId}`))).json()).toMatchObject({ status: "failed", errorCode: "dws_device_code_renewed" });
+});
+
+test("the trace read is owner-scoped, takes only canonical after/limit, and returns a strict page", async () => {
+  const f = await fixture();
+  const step = { seq: 3, at: 1_700_000_000_000, origin: "runtime", kind: "run.failed", level: "error", title: "运行失败：provider_stream_failed", detail: { code: "provider_stream_failed", message: "upstream 502" }, runtimeSequence: 35 };
+  const page = { taskId, steps: [step], nextAfter: 3, hasMore: false, total: 3 };
+  f.recorder.reply = (call) => call.method === "trace" ? page : undefined;
+  const path = tasks + `/${taskId}/trace`;
+  for (const [query, options] of [["", { after: 0, limit: 200 }], ["?after=2", { after: 2, limit: 200 }], ["?limit=500&after=0", { after: 0, limit: 500 }]] as const) {
+    const before = f.calls.length;
+    const result = await response(f.http, request(f.alice, path + query));
+    expect(result.status).toBe(200);
+    expect(result.headers.get("cache-control")).toBe("no-store");
+    expect(await result.json()).toEqual(page);
+    expect(f.calls.slice(before)).toEqual([{ method: "trace", args: [f.alice.user.userId, taskId, options] }]);
+  }
+  const before = f.calls.length;
+  for (const query of ["?", "?limit=0", "?limit=501", "?after=-1", "?after=01", "?after=1&after=2", "?limit=5&code=secret", "?filter=all", "?after=1.5", "?%61fter=1"]) {
+    expect((await response(f.http, request(f.alice, path + query))).status).toBe(400);
+  }
+  expect((await response(f.http, request(f.alice, path, "POST", {}))).status).toBe(404);
+  expect((await response(f.http, request(f.alice, tasks + "/NOT-A-UUID/trace"))).status).toBe(400);
+  expect((await response(f.http, request(null, path))).status).toBe(401);
+  expect(f.calls.length).toBe(before);
+  // A page for another task, a host-origin forgery of the shape, or any extra field fails closed.
+  for (const wrong of [{ ...page, taskId: otherId }, { ...page, steps: [{ ...step, admissionRef: "x" }] }, { ...page, steps: [{ ...step, kind: "Bad Kind" }] }, { ...page, path: "/root/traces" }]) {
+    f.recorder.reply = (call) => call.method === "trace" ? wrong : undefined;
+    const result = await response(f.http, request(f.alice, path));
+    expect(result.status).toBe(503);
+    expect(await result.text()).not.toMatch(/admissionRef|\/root/);
+  }
 });

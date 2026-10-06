@@ -6,6 +6,7 @@ import { agentKey, homeAgents } from "../home/model.ts";
 import { TASK_LIST_MAX, taskCounts, taskList, taskRehearsalMode, taskView, type TaskCounts, type TaskView } from "./model.ts";
 import { rehearsalBanner } from "./rehearsal.ts";
 import { taskDetail, type DetailTab, type TaskActions } from "./detail.ts";
+import { TRACE_PAGE_LIMIT, tracePage } from "./trace.ts";
 import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type TaskFilter } from "./view.ts";
 
 const pageSize = 20;
@@ -90,7 +91,15 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
     if (!forceDetail && (task?.id ?? null) === shownDetail) return;
     scrub(detailBox); detailBox.replaceChildren(); shownDetail = task?.id ?? null;
     if (!task) { detailBox.append(listEmpty("选择一件任务", "在这里查看进度、处理授权和阅读结果。")); return; }
-    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: true }));
+    // The trace reads belong to this rendering of this task: a newer render or a disposed page ends them.
+    const traceId = task.id, alive = () => !disposed && viewEpoch === renderEpoch && shownDetail === traceId;
+    const trace = { alive, load: async (after: number) => {
+      if (!current() || !alive()) throw new Error("Trace view closed");
+      const value = await ctx.request(base + "/" + traceId + "/trace?after=" + after + "&limit=" + TRACE_PAGE_LIMIT);
+      if (!current() || !alive()) throw new Error("Trace view closed");
+      return tracePage(value, traceId);
+    } };
+    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: true, trace }));
   }
   function render() {
     scrub(content); content.replaceChildren(); rowsBox = foot = detailBox = null; shownDetail = null;

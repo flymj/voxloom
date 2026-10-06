@@ -3,7 +3,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { llmGateway } from "@aerie/agent-core";
@@ -24,7 +24,7 @@ const SEED = "SEED-CONTENT-7f3a";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-type Step = { tool: "read_file" | "personal" | "ask"; args: Record<string, unknown> };
+type Step = { tool: "read_file" | "personal" | "ask" | "fail"; args: Record<string, unknown> };
 const READ_FILE: Step = { tool: "read_file", args: { path: "seed.txt" } };
 const SEARCH: Step = { tool: "personal", args: { actionId: "dws.doc.search", arguments: { query: "roadmap" } } };
 const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
@@ -73,6 +73,7 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
       const index = request.messages.filter((m) => m.role === "tool").length;
       const step = options.scripts[marker]![index];
       if (!step) { yield* last; return; }
+      if (step.tool === "fail") throw new Error(String(step.args.message));
       const names = request.tool_schemas.map(schemaName);
       const name = step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "ask" ? "ask_user_question" : "read_file";
       expect(name).toBeDefined();
@@ -503,4 +504,110 @@ test("16 filters and summary count only the caller's tasks", async () => {
   expect(await f.service.taskSummary(A)).toEqual({ all: 4, attention: 2, running: 0, done: 2 });
   expect(await f.service.taskSummary(B)).toEqual({ all: 1, attention: 0, running: 0, done: 1 });
   expect(await f.service.taskSummary("33333333-3333-4333-8333-333333333333")).toEqual({ all: 0, attention: 0, running: 0, done: 0 });
+}, 60_000);
+
+// ---- step trace (src/trace): the debugging record of what a task did and why it stopped
+
+const kinds = (steps: Array<{ kind: string }>) => steps.map((step) => step.kind);
+/** `expected` appear in this order (other steps may sit between them). */
+function inOrder(actual: string[], expected: string[]) {
+  let at = -1;
+  for (const kind of expected) { const next = actual.indexOf(kind, at + 1); expect(`${kind}@${next > at}`).toBe(`${kind}@true`); at = next; }
+}
+const traceOf = async (f: Awaited<ReturnType<typeof fixture>>, id: string, user = A) => (await f.service.trace(user, id, { after: 0, limit: 500 })).steps;
+
+test("17 trace: a completed task records host, Runtime and operation steps in order, in an owner-only local file", async () => {
+  const f = await fixture({ scripts: { "MARK-17": [READ_FILE, SEARCH] } });
+  const created = await f.service.createTask(A, f.input("MARK-17"));
+  const id = created.request.requestId;
+  await f.until(id, (v) => v.status === "completed");
+  const steps = await traceOf(f, id);
+  inOrder(kinds(steps), ["task.admitted", "run.prepared", "run.bound", "run.started", "model.requested", "model.tool.request.completed", "tool.completed",
+    "authorize.allow", "operation.started", "operation.completed", "run.completed", "run.settled", "task.finished"]);
+  expect(steps.map((step) => step.seq)).toEqual(steps.map((_, index) => index + 1));
+  expect(steps[0]).toMatchObject({ origin: "host", kind: "task.admitted", detail: { input: "Task MARK-17", mode: "in_process" } });
+  const call = steps.find((step) => step.kind === "model.tool.request.completed")!;
+  expect(call).toMatchObject({ origin: "runtime", detail: { name: "read_file", arguments: { path: "seed.txt" } } });
+  expect(steps.find((step) => step.kind === "operation.completed")).toMatchObject({ origin: "host", level: "info", detail: { action: "dws.doc.search", outcome: "completed" } });
+  expect(steps.at(-1)).toMatchObject({ kind: "task.finished", level: "info", title: "任务完成", detail: { final: "completed", reason: "completed" } });
+  expect(steps.filter((step) => step.level === "error")).toEqual([]);
+  // The same steps are a plain local file, readable without the service.
+  const file = join(f.root, "traces", "personal", A, `${id}.jsonl`);
+  const lines = readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { seq: number; kind: string });
+  expect(lines.map((line) => line.kind)).toEqual(kinds(steps));
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  // Paging, and nobody else's task.
+  const page = await f.service.trace(A, id, { after: 2, limit: 3 });
+  expect(page).toMatchObject({ taskId: id, nextAfter: 5, hasMore: true, total: steps.length });
+  expect(page.steps.map((step) => step.seq)).toEqual([3, 4, 5]);
+  await expect(f.service.trace(B, id, { after: 0, limit: 10 })).rejects.toMatchObject({ code: "NOT_FOUND" });
+  // No admission ref or proof digest ever reaches the trace, and the data root is masked.
+  const text = readFileSync(file, "utf8");
+  for (const secret of f.captured) expect(text).not.toContain(secret);
+  expect(text).not.toMatch(/admissionRef|proofDigest|vox-inprocess/);
+  expect(text).not.toContain(f.root);
+}, 60_000);
+
+test("18 trace: a failing run keeps its reason: the Runtime's error, the masked message and the final reason code", async () => {
+  const f = await fixture({ scripts: { "MARK-18": [READ_FILE, { tool: "fail", args: { message: "upstream 502 for Bearer abcdefgh12345678XYZ" } }] } });
+  const created = await f.service.createTask(A, f.input("MARK-18"));
+  const id = created.request.requestId;
+  const view = await f.until(id, (v) => v.status === "failed");
+  f.clean(view); // the view still says only `failed`
+  const steps = await traceOf(f, id);
+  inOrder(kinds(steps), ["task.admitted", "run.started", "model.error", "run.failed", "run.settled", "task.finished"]);
+  const failed = steps.find((step) => step.kind === "run.failed")!;
+  expect(failed).toMatchObject({ origin: "runtime", level: "error", title: "运行失败：provider_stream_failed" });
+  expect(String(failed.detail!.message)).toContain("upstream 502");
+  expect(JSON.stringify(steps)).not.toContain("abcdefgh12345678XYZ");
+  expect(steps.at(-1)).toMatchObject({ kind: "task.finished", level: "error", title: "任务失败：runtime_failed", detail: { final: "failed", reason: "runtime_failed" } });
+}, 60_000);
+
+test("19 trace: a task that cannot start says why (Agent revision no longer runnable)", async () => {
+  const f = await fixture({ scripts: {} });
+  const input = f.input("MARK-19");
+  const created = await f.service.createTask(A, { ...input, agent: { ...input.agent, revision: input.agent.revision + 7 } });
+  expect(created.status).toBe("failed");
+  const steps = await traceOf(f, created.request.requestId);
+  expect(kinds(steps)).toEqual(["task.admitted", "run.prepare_failed", "task.finished"]);
+  expect(steps[1]).toMatchObject({ level: "error", title: "无法准备运行：personal_agent_unavailable", detail: { code: "personal_agent_unavailable" } });
+  expect(steps[2]).toMatchObject({ level: "error", detail: { final: "failed", reason: "personal_agent_unavailable" } });
+});
+
+test("20 trace: question, reply and cancel are recorded; a resumed run adds no duplicate Runtime steps", async () => {
+  const f = await fixture({ scripts: { "MARK-20": [ASK, SEARCH], "MARK-21": [ASK] } });
+  const created = await f.service.createTask(A, f.input("MARK-20"));
+  const id = created.request.requestId;
+  const waiting = await f.until(id, (v) => v.status === "waiting_for_input");
+  inOrder(kinds(await traceOf(f, id)), ["run.suspended", "run.settled", "task.waiting_for_input"]);
+  await f.service.replyTask(A, id, waiting.request.revision, "Project Apollo");
+  await f.until(id, (v) => v.status === "completed");
+  const steps = await traceOf(f, id);
+  inOrder(kinds(steps), ["task.waiting_for_input", "task.reply", "operation.completed", "run.completed", "task.finished"]);
+  expect(steps.find((step) => step.kind === "task.reply")).toMatchObject({ detail: { text: "Project Apollo" } });
+  const sequences = steps.filter((step) => step.origin === "runtime" && step.runtimeSequence !== undefined).map((step) => `${step.kind}:${step.runtimeSequence}`);
+  expect(new Set(sequences).size).toBe(sequences.length);
+  expect(steps.filter((step) => step.kind === "run.suspended")).toHaveLength(1);
+
+  const second = await f.service.createTask(A, f.input("MARK-21"));
+  await f.until(second.request.requestId, (v) => v.status === "waiting_for_input");
+  await f.service.cancelTask(A, second.request.requestId);
+  await f.until(second.request.requestId, (v) => v.status === "cancelled");
+  const cancelled = await traceOf(f, second.request.requestId);
+  inOrder(kinds(cancelled), ["task.cancel_requested", "task.finished"]);
+  expect(cancelled.at(-1)).toMatchObject({ level: "warn", detail: { final: "cancelled", reason: "owner_cancelled" } });
+}, 60_000);
+
+test("21 trace: a failed personal operation and the approval around it are recorded", async () => {
+  const f = await fixture({ scripts: { "MARK-22": [create("MARK-22")] }, driver: "default" });
+  const created = await f.service.createTask(A, f.input("MARK-22"));
+  const id = created.request.requestId;
+  const waiting = await f.until(id, waitingApproval);
+  expect(kinds(await traceOf(f, id))).toContain("task.waiting_for_approval");
+  const approval = waiting.approvals[0]!;
+  await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+  await f.until(id, (v) => v.status === "completed" || v.status === "failed");
+  const steps = await traceOf(f, id);
+  inOrder(kinds(steps), ["task.waiting_for_approval", "approval.approved", "authorize.allow", "operation.started", "operation.failed", "task.finished"]);
+  expect(steps.find((step) => step.kind === "operation.failed")).toMatchObject({ level: "error", detail: { action: "dws.todo.self.create", error_code: "personal_provider_unavailable" } });
 }, 60_000);

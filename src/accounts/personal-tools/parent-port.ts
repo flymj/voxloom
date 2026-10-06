@@ -45,6 +45,8 @@ export interface PersonalParentPortOptions {
    * revision CAS, the single release and the `executed` fence are unchanged.
    */
   rehearsal?: boolean;
+  /** Observation only (the step trace): an authorization of this request started waiting. Throwing changes nothing. */
+  onHold?: (input: { requestId: string; kind: PersonalWaitKind }) => void;
 }
 
 type Hold = { type: "wake" } | { type: "reject"; code: string } | { type: "abort" } | { type: "deadline" };
@@ -132,6 +134,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
       };
       let set = held.get(requestId); if (!set) { set = new Set(); held.set(requestId, set); }
       set.add(waiter);
+      try { options.onHold?.({ requestId, kind }); } catch { /* observation only */ }
       signal.addEventListener("abort", onAbort, { once: true });
       if (deadlineAt !== null) arm(deadlineAt, { type: "deadline" });
       if (!done && expiresAt !== null) arm(expiresAt, { type: "wake" });

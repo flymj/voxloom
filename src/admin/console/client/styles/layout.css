@@ -318,6 +318,19 @@
 .event-dot.wait { background: #bf9758; box-shadow: 0 0 0 1px #eadfc9; }
 .timeline-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; font-weight: 550; }
 .timeline-head time { font: 400 9px var(--mono); color: #92a0a9; }
+.event-dot.fail { background: #b42318; box-shadow: 0 0 0 1px #f0d0cc; }
+.trace-bar { display: flex; align-items: center; gap: 12px; margin: 6px 0 10px; font-size: 10px; color: var(--muted); }
+.trace-bar .trace-status { flex: 1; }
+.trace-bar .text-btn[aria-pressed="true"] { font-weight: 600; text-decoration: underline; }
+.trace-steps { list-style: none; margin: 3px 0 0; padding: 0; }
+.trace-steps li { position: relative; min-height: 30px; margin-left: 6px; padding: 0 0 12px 25px; border-left: 1px solid var(--line); }
+.trace-steps li:last-child { padding-bottom: 0; border-left-color: transparent; }
+.trace-step.error .timeline-head span { color: #b42318; }
+.trace-step.warn .timeline-head span { color: #8a5a12; }
+.trace-meta { margin-top: 2px; font: 400 9px var(--mono); color: #92a0a9; overflow-wrap: anywhere; }
+.trace-text { margin: 5px 0 0; font-size: 11px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
+.trace-step .operation-json { margin-top: 4px; font-size: 10px; }
+.trace-reasons { margin-top: 10px; }
 .participant-tasks .first-use { max-width: 540px; }
 @media (max-width: 800px) {
   .task-workspace { display: block; min-height: 0; }

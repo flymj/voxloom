@@ -342,6 +342,12 @@ export interface RuntimeRunOptions {
     runtimeRunId: string;
   }) => Promise<void>;
   onOutput?: (event: RuntimeOutputEvent) => Promise<void>;
+  /**
+   * Observes every raw run-stream envelope (the public `runtime.coding.run_events` mapping) as it is followed, for
+   * step tracing. Best effort and synchronous: a throwing observer is ignored and can never fail or delay the run.
+   * A resumed run is followed from `afterSequence` again, so an observer may see a sequence more than once.
+   */
+  onEvent?: (event: Record<string, unknown>) => void;
 }
 
 export interface RuntimeSessionStore {
@@ -1166,6 +1172,7 @@ export class RuntimeHost implements CodingRuntimePort {
         );
       }
       lastSequence = sequence;
+      if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
       if (envelope.type === "run.suspended") {
         const data = record(envelope.data, "suspension data");
         if (isHostInputWait(data.status)) {

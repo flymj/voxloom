@@ -45,6 +45,8 @@ import type { z } from "zod";
 import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
 import { bindRuntimeProxyEnvironment, startModelRelay, type ModelRelay } from "./model-connection.ts";
 import { createPortProxy } from "./port-proxy.ts";
+import { RunTracer } from "./run-tracer.ts";
+import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
 
 export const EXECUTOR_EXIT = Object.freeze({ ok: 0, failed: 1, linkLost: 75, linkUnavailable: 76, refused: 78 } as const);
 export const SAME_UID_LINK_ENV = "VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK";
@@ -198,6 +200,8 @@ interface RunRecord {
   current: Promise<Settled> | null;
   policy: GeneralPersonalToolsRequest["policy"] | null;
   privateModel: PrivateModelWire | null;
+  /** Step trace pushed to the parent for the owner's debugging view; observation only. */
+  tracer: RunTracer;
 }
 
 const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
@@ -219,6 +223,25 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     let channel: LinkChannel | null = null;
     const runs = new Map<string, RunRecord>();
     const byClient = new Map<string, RunRecord>();
+
+    // ---- step trace (debugging only): the executor's own root never appears in a step, and an older parent without
+    // `run.trace` turns sending off for the session.
+    let traceSupported = true;
+    const traceMasks: TraceMasks = [[paths.root, "$EXECUTOR_ROOT"]];
+    const tracerFor = (runRef: string): RunTracer => new RunTracer({
+      masks: traceMasks,
+      enabled: () => traceSupported && channel !== null && !channel.isClosed,
+      send: async (steps: TraceWireStep[]) => {
+        if (channel === null || channel.isClosed) throw new Error("link_closed");
+        try { await channel.call(PARENT_METHODS.trace, { runRef, steps }, { result: linkSchemas.empty }); }
+        catch (error) { if (error instanceof LinkError && error.code === "link_method_unknown") traceSupported = false; throw error; }
+      },
+    });
+    /** Records why a run could not start or continue, and gets it to the parent before the fixed `run_failed` does. */
+    const traceFailure = async (record: RunRecord, kind: string, title: string, error?: unknown): Promise<void> => {
+      record.tracer.note(kind, title, error === undefined ? undefined : { error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) }, "error");
+      await record.tracer.flush();
+    };
 
     const fetchToken = async (): Promise<{ token: string; url: string }> => {
       if (channel === null || channel.isClosed) throw new Error("model_token_unavailable");
@@ -285,9 +308,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {
-      const runtime = await runtimeFor();
+      let runtime: RuntimeHost;
+      try { runtime = await runtimeFor(); }
+      catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
       let input: GenericRunInput;
-      try { input = sanitize(raw, record); } catch { throw new Error("run_failed"); }
+      try { input = sanitize(raw, record); }
+      catch (error) { await traceFailure(record, "executor.input_rejected", "执行服务拒绝了运行输入", error); throw new Error("run_failed"); }
+      record.tracer.note("executor.run.accepted", record.current === null ? "执行服务已接收运行" : "执行服务继续运行（收到回复）", {
+        kind: record.kind, capabilities: input.requestedCapabilities, model: input.modelId, private_model: record.privateModel !== null,
+        max_wall_seconds: (input.limits as { max_wall_seconds?: unknown } | undefined)?.max_wall_seconds,
+      });
       record.clientRequestIds.add(`voxloom:${input.correlationId}`);
       byClient.set(`voxloom:${input.correlationId}`, record);
       record.hookSeen = Promise.withResolvers<void>();
@@ -298,13 +328,26 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           record.runtimeRunId = runtimeRunId;
           started.resolve(runtimeRunId);
         },
+        onEvent: (event) => record.tracer.event(event),
       });
-      const settled: Promise<Settled> = execution.then((result) => ({ ok: true as const, result }), () => ({ ok: false as const }));
+      // The trace reaches the parent before the result does: `run.await` answers only after this settles.
+      const settled: Promise<Settled> = execution.then(async (result) => {
+        const waiting = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null;
+        record.tracer.note("executor.run.settled", waiting !== null ? `运行已挂起（${waiting}）` : `运行结束（${result.status}）`,
+          { status: result.status, ...(waiting === null ? {} : { waiting_status: waiting }), ...(result.errorText ? { error: result.errorText } : {}) },
+          waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
+        await record.tracer.flush();
+        return { ok: true as const, result };
+      }, async (error) => {
+        await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
+        return { ok: false as const };
+      });
       record.current = settled;
       void settled.then((value) => { if (!value.ok) started.reject(new Error("run_failed")); });
       started.promise.catch(() => {});
       let runtimeRunId: string;
-      try { runtimeRunId = await bounded(started.promise, RUNTIME_START_WAIT_MS); } catch { throw new Error("run_failed"); }
+      try { runtimeRunId = await bounded(started.promise, RUNTIME_START_WAIT_MS); }
+      catch { await traceFailure(record, "executor.run.start_failed", `Runtime 未能在 ${RUNTIME_START_WAIT_MS / 1000} 秒内开始运行`); throw new Error("run_failed"); }
       await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
       return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
     };
@@ -355,7 +398,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
-            privateModel: p.privateModel ?? null,
+            privateModel: p.privateModel ?? null, tracer: tracerFor(p.runRef),
           };
           runs.set(p.runRef, record);
           try {
@@ -394,6 +437,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.runRefParams, result: linkSchemas.empty, codes,
         async handler(p) {
           const record = find(p.runRef);
+          record.tracer.note("executor.run.cancel", "执行服务收到取消请求", undefined, "warn");
           if (record.runtimeRunId === null) return {};
           const runtime = await runtimeFor();
           try { await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); } catch { throw new Error("run_failed"); }
