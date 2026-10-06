@@ -225,10 +225,30 @@ export class TaskRunner implements CodingTaskExecutor {
       // Aerie resumes a waiting run under the same external run id. A terminal
       // observation after that resume is a new execution generation, not a
       // mutation of the already-terminal waiting generation.
-      const existing = record.role === "parent"
-        ? matchingRuns.find((item) => item.status === "running")
-        : matchingRuns[0];
       const previousSameRuntime = matchingRuns[0] ?? null;
+      // Lease-expiry re-claims can race two executors onto one runtime run. The
+      // first finisher settles the Run; a late start or terminal observation
+      // from the second executor must replay against that terminal record
+      // instead of opening a fresh generation (startRun would reject the
+      // non-queued attempt and fail an already-settled task). waiting_input
+      // stays excluded: resuming a waiting run under the same external run id
+      // is a legitimate new generation.
+      const terminalReplay =
+        previousSameRuntime !== null &&
+        [
+          "succeeded",
+          "failed",
+          "timed_out",
+          "cancelled",
+          "lost",
+        ].includes(previousSameRuntime.status) &&
+        previousSameRuntime.runtimeSessionId === record.runtimeSessionId &&
+        previousSameRuntime.authorityDigest === permission.snapshotDigest &&
+        previousSameRuntime.effectiveInputDigest === effectiveInputDigest;
+      const existing = record.role === "parent"
+        ? matchingRuns.find((item) => item.status === "running") ??
+          (terminalReplay ? previousSameRuntime : undefined)
+        : matchingRuns[0];
       const replayedTerminal = eventSourced &&
         record.role === "parent" &&
         record.status !== "running" &&
