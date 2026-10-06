@@ -7,12 +7,12 @@
 - 读取落点：
   - `src/accounts/personal-tools/channel-coordinator.ts` 的 `#modeFor`：读取器返回 `false` 时新任务的投递模式直接短路为 `legacy`，不写流记录；开启条件 = 开关 on 且 Task 10 的 `chooseDeliveryMode` 判定通过（verdict、连接模板、producer 三者齐备）。
   - `src/app.ts` 的 `StreamDeliveryPump` 装配处：开关 off 时不创建流式泵与缓存同步端口，流式版本不会发往钉钉卡片。
-- 开关在进程启动时读取一次，改开关后需重启生效。
+- 读取时机按消费方区分：console 装配的读取器（`src/admin/console-server.ts`）每次准入决策 fresh `readSettings`，改开关对新任务立即生效；`src/app.ts` 的泵装配为启动读，改开关需重启才影响泵侧。操作上建议改开关后统一重启，保证各路径一致。
 
 ## E0 verdict
 
-- 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 启动时读取，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
-- 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；人工按 gate 脚本联网验证通过后，改写同一路径再灰度。verdict 在进程启动时读取一次，改写后需重启生效。
+- 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 启动快照与 console 装配准入路径同读此路径，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
+- 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；人工按 gate 脚本联网验证通过后，改写同一路径再灰度。verdict 读取时机按消费方区分：console 准入路径（`src/admin/channel-streaming-ports.ts`）每次准入 fresh 读，改写自下一次准入生效；`src/app.ts` 启动快照需重启更新。
 
 ## 当前限制
 
