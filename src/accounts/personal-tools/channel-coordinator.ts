@@ -11,6 +11,10 @@ import { accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, failureTex
 import { PersonalControlError } from "./control-store.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
+import type { ReadPage } from "./run-events/log-store.ts";
+import type { LoggedEvent } from "./run-events/model.ts";
+import { chooseDeliveryMode, type DeliveryMode, type DeliveryModeInput } from "./run-events/mode.ts";
+import type { ParentEventSink } from "./run-events/parent-sink.ts";
 
 export type DeliveryContentKind = "question" | "approval_needed" | "account_needed" | "result" | "failure";
 export interface DeliveryPlan { targetKind: DeliveryTargetKind; audience: DeliveryAudience; text: string; dedupeSuffix: "" | ":private" | ":robot"; robotId?: string }
@@ -67,6 +71,13 @@ function basePlan(input: { conversationKind: ConversationKind; kind: DeliveryCon
   return plans;
 }
 
+/** Wiring for the per-task streaming exit: mode inputs, the parent-process event sink, log reads and producer drain state. */
+export interface ChannelStreamingPorts {
+  modeInput(ctx: { userId: string; intake: IntakeView }): DeliveryModeInput;
+  sink(ctx: { userId: string; taskId: string }): ParentEventSink | null;
+  readPage(taskId: string, after: number, limit: number): ReadPage;
+  producerDrained(taskId: string): boolean;
+}
 export interface ChannelTaskCoordinatorPorts {
   ledger: ChannelTaskLedger;
   resolveSender(sender: ChannelSender): { userId: string } | null;
@@ -74,6 +85,7 @@ export interface ChannelTaskCoordinatorPorts {
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">;
+  streaming?: ChannelStreamingPorts;
   owner?: string;
   now?: () => number;
   /** How long an intake of a not-yet-bound sender waits for the binding (default 15 minutes). */
@@ -82,7 +94,7 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode; streamId: string }
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 const CLAIM_LIMIT = 20;
 /** An intake of a sender with no bound user waits this long for the binding (6A.4). */
@@ -91,6 +103,10 @@ const PARKED_LIMIT = 50;
 const WATCH_LIMIT = 200;
 const REBUILD_SCAN = 500;
 const RECEIPT_LIMIT = 500;
+const STREAM_SEED_PAGES = 20;
+
+const streamPayloadDigest = (kind: string, readSeqFrom: number, readSeqTo: number): string =>
+  createHash("sha256").update(JSON.stringify({ kind, readSeqFrom, readSeqTo }), "utf8").digest("hex");
 
 /** A queued delivery whose outcome (sent / failed) is still to be written to the task trace. */
 interface PendingReceipt { intakeId: string; userId: string; requestId: string; kind: DeliveryKind }
@@ -278,7 +294,26 @@ export class ChannelTaskCoordinator {
   #addWatch(intake: IntakeView, userId: string, requestId: string, session: SessionView): void {
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, ...this.#modeFor(intake, userId, requestId) });
+  }
+
+  /** The task's durable delivery mode: chosen once when the task first enters watch and persisted on its stream record. */
+  #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode; streamId: string } {
+    const streamId = intake.intakeId;
+    let mode: DeliveryMode = "legacy";
+    try {
+      const s = this.#p.streaming;
+      if (s !== undefined) {
+        mode = chooseDeliveryMode(s.modeInput({ userId, intake }));
+        this.#p.ledger.ensureStreamRecord({ streamId, intakeId: intake.intakeId, targetKind: intake.conversationKind === "direct" ? "direct" : "conversation",
+          hostAccountId: intake.hostAccountId, connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
+          ...(intake.conversationKind === "direct" ? { recipient: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId } } : {}), mode });
+        const persisted = this.#p.ledger.streamRecord(streamId);
+        if (persisted !== null) mode = persisted.mode;
+        if (mode === "streaming" && s.sink({ userId, taskId: requestId }) === null) mode = "legacy";
+      }
+    } catch { mode = "legacy"; }
+    return { mode, streamId };
   }
 
   /** Settled `task` intakes with no terminal delivery yet. */
@@ -287,6 +322,9 @@ export class ChannelTaskCoordinator {
       if (intake.outcome !== "task" || intake.userId === null || intake.requestId === null) continue;
       const keys = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId }).map((d) => d.dedupeKey);
       if (keys.includes("result") || keys.includes("failure")) continue;
+      // A streaming task never queues terminal deliveries; its stream record's terminal version is the finished mark.
+      const stream = this.#p.ledger.streamRecord(intake.intakeId);
+      if (stream !== null && stream.terminalVersion !== null) continue;
       // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
       try { this.#addWatch(intake, intake.userId, intake.requestId, this.#p.ledger.openSession(this.#sessionScope(intake.userId, intake))); } catch { this.#overflow = true; }
     }
@@ -302,11 +340,20 @@ export class ChannelTaskCoordinator {
   /** True when the task is terminal and its message is queued. */
   async #observe(w: Watch): Promise<boolean> {
     if (!w.seeded) {
-      // After a restart, deliveries already queued for earlier states must not be queued again.
-      for (const d of this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })) {
-        const [prefix] = d.dedupeKey.split(":");
-        if (d.dedupeKey.endsWith(":private")) continue; // the copy of a numbered delivery, not another one
-        if (prefix === "question" || prefix === "approval" || prefix === "account") w.counts[prefix] += 1;
+      if (w.mode === "streaming") {
+        // After a restart, states already written to the event log must not be published again.
+        for (const e of this.#loggedEvents(w)) {
+          if (e.event.kind === "question") w.counts.question += 1;
+          else if (e.event.kind === "status" && e.event.code === "waiting_approval") w.counts.approval += 1;
+          else if (e.event.kind === "status" && e.event.code === "waiting_account") w.counts.account += 1;
+        }
+      } else {
+        // After a restart, deliveries already queued for earlier states must not be queued again.
+        for (const d of this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })) {
+          const [prefix] = d.dedupeKey.split(":");
+          if (d.dedupeKey.endsWith(":private")) continue; // the copy of a numbered delivery, not another one
+          if (prefix === "question" || prefix === "approval" || prefix === "account") w.counts[prefix] += 1;
+        }
       }
       w.seeded = true;
     }
@@ -343,6 +390,45 @@ export class ChannelTaskCoordinator {
       robotDecision = decided.robot;
       return decided.plans;
     };
+    if (w.mode === "streaming") {
+      // Questions and terminal states leave only through the stream record: the parent sink writes the event log first and
+      // the published payload is a digest of the snapshot reference (kind plus the log readSeq range it covers).
+      const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
+      if (sink === null) throw new Error("stream_sink_missing");
+      const drained = this.#p.streaming?.producerDrained(w.requestId) ?? false;
+      let logged: LoggedEvent | null = null;
+      let published: "question" | "status" | "terminal" | null = null;
+      if (status === "waiting_for_input") {
+        const { n, fresh } = next("question");
+        if (fresh) { logged = await sink.writeParentEvent({ kind: "question", text: outcome.question ?? "" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 }); published = "question"; }
+        w.counts.question = n;
+      } else if (status === "waiting_for_approval") {
+        const { n, fresh } = next("approval");
+        if (fresh) { logged = await sink.writeParentEvent({ kind: "status", code: "waiting_approval" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 }); published = "status"; }
+        w.counts.approval = n;
+      } else if (status === "waiting_for_account") {
+        const { n, fresh } = next("account");
+        if (fresh) { logged = await sink.writeParentEvent({ kind: "status", code: "waiting_account" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 }); published = "status"; }
+        w.counts.account = n;
+      } else if (status === "completed") {
+        terminal = true;
+        logged = await sink.writeTerminal("completed", { producerDrained: drained });
+        published = "terminal";
+      } else if (status === "failed" || status === "cancelled" || status === "unavailable" || status === "unknown") {
+        terminal = true;
+        logged = await sink.writeTerminal(status === "failed" ? "failed" : status === "cancelled" ? "cancelled" : "stream_lost", { producerDrained: drained });
+        published = "terminal";
+      }
+      if (logged !== null && published !== null) {
+        const version = (this.#p.ledger.streamRecord(w.streamId)?.targetVersion ?? 0) + 1;
+        this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest(published, logged.readSeq, logged.readSeq));
+        if (terminal) this.#p.ledger.markStreamTerminal(w.streamId, version);
+        this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
+          { kind: published, mode: "streaming", stream_version: version, read_seq_from: logged.readSeq, read_seq_to: logged.readSeq });
+      }
+      w.last = status;
+      return terminal;
+    }
     if (status === "waiting_for_input") {
       const { n, fresh } = next("question");
       if (fresh) queued = { key: `question:${n}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
@@ -441,6 +527,21 @@ export class ChannelTaskCoordinator {
     try {
       return this.#p.ledger.openSession(this.#sessionScope(intake.userId!, intake)).taintedAt !== null;
     } catch { return false; }
+  }
+
+  /** Everything the event log already holds for this task, oldest first; bounded so one bad task cannot stall a pass. */
+  #loggedEvents(w: Watch): LoggedEvent[] {
+    const s = this.#p.streaming;
+    if (s === undefined) return [];
+    const out: LoggedEvent[] = [];
+    let after = 0;
+    for (let page = 0; page < STREAM_SEED_PAGES; page += 1) {
+      const read = s.readPage(w.requestId, after, 500);
+      out.push(...read.events);
+      if (read.next === null) break;
+      after = read.next;
+    }
+    return out;
   }
 
   // ---- C. delivery receipts ----
