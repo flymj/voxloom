@@ -49,7 +49,7 @@ describe("storage", () => {
     expect(mode(dbPath(root))).toBe(0o600);
     for (const s of ["-wal", "-shm"]) if (existsSync(dbPath(root) + s)) expect(mode(dbPath(root) + s)).toBe(0o600);
     const db = raw(root);
-    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(3);
+    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(4);
     expect(db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
     db.close();
   });
@@ -64,8 +64,30 @@ describe("storage", () => {
   test("unknown higher user_version is refused", () => {
     const root = tmp();
     ledger(root).close();
-    const db = new Database(dbPath(root)); db.exec("PRAGMA user_version=4"); db.close();
+    const db = new Database(dbPath(root)); db.exec("PRAGMA user_version=5"); db.close();
     expect(code(() => ChannelTaskLedger.open(root))).toBe("UNAVAILABLE");
+  });
+  test("ingress_isolated: default 0, stamped, first write wins on redelivery, v3 database migrates", () => {
+    const root = tmp();
+    const l = ledger(root);
+    const plain = l.submitIntake(intake({ messageId: "a" })).intakeId;
+    const stamped = l.submitIntake(intake({ messageId: "b", ingressIsolated: true })).intakeId;
+    expect(l.getIntake(plain)?.ingressIsolated).toBe(false);
+    expect(l.getIntake(stamped)?.ingressIsolated).toBe(true);
+    expect(l.submitIntake(intake({ messageId: "b", ingressIsolated: false })).created).toBe(false);
+    expect(l.submitIntake(intake({ messageId: "a", ingressIsolated: true })).created).toBe(false);
+    expect(l.getIntake(stamped)?.ingressIsolated).toBe(true);
+    expect(l.getIntake(plain)?.ingressIsolated).toBe(false);
+    expect(code(() => l.submitIntake(intake({ messageId: "c", ingressIsolated: "yes" as never })))).toBe("INVALID_INPUT");
+    l.close();
+    const db = new Database(dbPath(root));
+    db.exec("ALTER TABLE intake DROP COLUMN ingress_isolated; PRAGMA user_version=3");
+    db.close();
+    const again = ledger(root);
+    expect(again.getIntake(plain)?.ingressIsolated).toBe(false);
+    expect(again.submitIntake(intake({ messageId: "d", ingressIsolated: true })).created).toBe(true);
+    expect(raw(root).query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(4);
+    again.close();
   });
   test("reopening keeps data", () => {
     const root = tmp();

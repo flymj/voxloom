@@ -73,13 +73,13 @@ describe("ledger sessions", () => {
     l.close();
     const path = join(root, "control", "channel-tasks.sqlite");
     const raw = new Database(path);
-    raw.exec("DROP TABLE sessions; ALTER TABLE intake DROP COLUMN result_robot_id; ALTER TABLE intake DROP COLUMN result_robot_binding_id; ALTER TABLE intake DROP COLUMN result_robot_note; PRAGMA user_version=1");
+    raw.exec("DROP TABLE sessions; ALTER TABLE intake DROP COLUMN result_robot_id; ALTER TABLE intake DROP COLUMN result_robot_binding_id; ALTER TABLE intake DROP COLUMN result_robot_note; ALTER TABLE intake DROP COLUMN ingress_isolated; PRAGMA user_version=1");
     raw.close();
     const again = ledger(root);
     expect(again.listIntake({ limit: 10 })).toHaveLength(1);
     expect(again.openSession(key()).epoch).toBe(1);
     again.close();
-    const raw2 = new Database(path); raw2.exec("PRAGMA user_version=4"); raw2.close();
+    const raw2 = new Database(path); raw2.exec("PRAGMA user_version=5"); raw2.close();
     expect(code(() => ChannelTaskLedger.open(root))).toBe("UNAVAILABLE");
   });
 });

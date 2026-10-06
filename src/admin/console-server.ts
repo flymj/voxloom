@@ -44,6 +44,8 @@ import { ensureLlmProxy, revokeLlmProxyToken, type LlmProxyHandle } from "./llm-
 import { createDedicatedBoundaryVerifier, createReportBoundaryVerifier } from "../executor/boundary-check.ts";
 import { readExecutorPool } from "../executor/executor-pool.ts";
 import { resolveLocalExecution } from "../config/local-execution.ts";
+import { computeRequireDedicated, decideChannelAdmission } from "../accounts/personal-tools/channel-admission.ts";
+import { TaskModeApprovals } from "../accounts/personal-tools/task-mode-approvals.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
@@ -561,6 +563,8 @@ export async function startAdminConsole(options: {
   // Per-user dedicated executors (design §6A.3). A pool that is present but unreadable/invalid is empty AND closes the
   // shared executor (fail closed): nothing half-loaded, and no silent fall back to the one shared account.
   const executorPool = readExecutorPool(options.paths.root);
+  const consoleLocalExecutionDisabled = resolveLocalExecution(options.paths, process.env).disabled;
+  const taskModeApprovals = new TaskModeApprovals(options.paths.root);
   if (executorPool.reason !== null) console.warn(`VoxLoom executor pool disabled: ${executorPool.reason}`);
   const dedicatedLinks = new Map<string, ExecutorLinkServer>();
   const poolUserIds = executorPool.executors.map((entry) => entry.userId);
@@ -608,7 +612,7 @@ export async function startAdminConsole(options: {
             const verifier = dedicatedVerifiers.get(userId);
             return verifier === undefined ? null : { link: () => dedicatedLinks.get(userId) ?? null, boundaryVerified: verifier };
           },
-          requireDedicated: () => executorPool.reason !== null || executorPool.executors.length > 0,
+          requireDedicated: () => computeRequireDedicated({ channelTaskAccess: readSettings(options.paths).channelTaskAccess, poolReason: executorPool.reason }),
         } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         resolveAgent: (userId, selected) => {
@@ -646,8 +650,17 @@ export async function startAdminConsole(options: {
             const user = registry.accounts().dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId, subjectKind: sender.subjectKind, subjectId: sender.subjectId });
             return user === null ? null : { userId: user.userId };
           },
-          // Single-user first release: the allow list is the whole policy, read on every decision.
-          admission: ({ userId }) => readSettings(options.paths).channelTaskUsers.includes(userId) ? { allowed: true } : { allowed: false, reason: "sender_not_allowed" },
+          // `allowlist` (default): the allow list is the whole policy. `bound_users`: every hard gate of design §6A. Settings,
+          // isolation and approvals are read on every decision; only the Console's own isolation flag is fixed at its start.
+          admission: async ({ userId, intake }) => {
+            const settings = readSettings(options.paths);
+            const bound = settings.channelTaskAccess === "bound_users";
+            return decideChannelAdmission({
+              userId, intake, settings, consoleIsolated: consoleLocalExecutionDisabled,
+              isolation: bound && personalService !== null ? await personalService.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
+              approved: bound && taskModeApprovals.isApproved({ hostAccountId: intake.hostAccountId, installationId: intake.installationId, agentId: intake.agentId, agentRevision: intake.agentRevision }),
+            });
+          },
           // The loader ignores the revision; the coordinator compares the loaded revision itself.
           loadAgent: (ref) => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
           policyFor: () => defaultPersonalTaskPolicy(),

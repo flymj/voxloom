@@ -4,11 +4,20 @@
  */
 export type ChannelRejectionCode =
   | "sender_unbound" | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
+  | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
+  | "dedicated_executor_unavailable" | "dedicated_executor_unverified" | "task_mode_not_approved"
   | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused";
 
 const REJECTIONS: Record<ChannelRejectionCode, string> = {
   sender_unbound: "你还没有绑定 VoxLoom 账号。请打开 Console → 设置 → 钉钉绑定，获取绑定码，再在与机器人的私聊中发送“绑定 vlb_…”。",
   sender_not_allowed: "多人使用尚未开放，暂时无法通过钉钉发起任务。",
+  local_execution_enabled: "多人使用所需的隔离条件尚未满足：管理员账号下仍允许本机执行（local_execution_enabled）。请联系管理员。",
+  console_not_isolated: "多人使用所需的隔离条件尚未满足：Console 启动时没有处于隔离状态（console_not_isolated）。请联系管理员。",
+  ingress_not_isolated: "多人使用所需的隔离条件尚未满足：这条消息的接收进程没有处于隔离状态（ingress_not_isolated）。请联系管理员。",
+  dedicated_executor_required: "你还没有专属的执行服务，暂时无法发起任务（dedicated_executor_required）。请联系管理员。",
+  dedicated_executor_unavailable: "你的专属执行服务当前不在线，暂时无法发起任务（dedicated_executor_unavailable）。请联系管理员。",
+  dedicated_executor_unverified: "你的专属执行服务的隔离边界尚未通过验证，暂时无法发起任务（dedicated_executor_unverified）。请联系管理员。",
+  task_mode_not_approved: "这个 Agent 还没有被管理员批准给其他人使用私有任务（task_mode_not_approved）。请联系管理员。",
   agent_unavailable: "这个 Agent 当前不可用，请稍后再试或联系管理员。",
   agent_changed: "Agent 配置刚更新，请重发。",
   input_invalid: "这条消息无法作为任务提交（内容为空或过长）。",

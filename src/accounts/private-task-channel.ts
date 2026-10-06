@@ -59,6 +59,8 @@ const intakeInput = z.strictObject({
   agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), text: z.string().max(CHANNEL_INTAKE_BODY_MAX_BYTES),
   resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   resultRobotNote: z.enum(["robot_ambiguous", "robot_unknown"]).nullable().optional(),
+  // Accepted so a worker running the same dispatcher code can send it, but never believed: the root restamps it.
+  ingressIsolated: z.boolean().optional(),
 });
 const intakeRequest = z.strictObject({ type: z.literal(INTAKE), requestId: REQUEST_ID, input: intakeInput });
 const intakeResult = z.union([
@@ -278,6 +280,8 @@ export interface PrivateTaskIntakeContext {
   accountId: string;
   layout: AccountTenantLayout;
   allowed(): boolean;
+  /** The serve ROOT's own resolved `localExecution` flag (disabled at its start). Whatever the worker sends is overwritten. Default false. */
+  ingressIsolated?: boolean;
   ledger: () => Pick<ChannelTaskLedger, "submitIntake"> | null;
   send(message: unknown): void;
 }
@@ -294,7 +298,7 @@ export function handlePrivateTaskIntake(message: unknown, context: PrivateTaskIn
     if (!parsed.success) answer = { result: "refused", code: "intake_invalid" };
     else if (ledger === null) answer = { result: "refused", code: "intake_unavailable" };
     else {
-      let input = parsed.data.input as SubmitIntakeInput;
+      let input = { ...(parsed.data.input as SubmitIntakeInput), ingressIsolated: context.ingressIsolated === true };
       if (input.hostAccountId !== context.accountId || input.agentOwnerId !== context.accountId) {
         answer = { result: "refused", code: "intake_account_mismatch" };
       } else {

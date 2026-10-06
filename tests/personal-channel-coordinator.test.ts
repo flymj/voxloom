@@ -1,5 +1,6 @@
 // C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
-import { afterEach, expect, test } from "bun:test";
+import { decideChannelAdmission, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -736,4 +737,63 @@ test("a parked request is not a live task for the same sender once bound", async
   f.known.set(f.key(STRANGER), U2); f.allowed.add(U2);
   for (let i = 0; i < 300 && !f.deliveries(id).some((d) => d.kind === "result"); i += 1) { await c.tick(); await Bun.sleep(25); }
   expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "task", userId: U2 });
+});
+
+
+describe("bound_users admission through the coordinator (real decideChannelAdmission)", () => {
+  const gates = (over: Partial<ChannelAdmissionInput> = {}, settings: Partial<ChannelAdmissionInput["settings"]> = {}) =>
+    ({ userId, intake }: { userId: string; intake: Parameters<ChannelTaskCoordinatorPorts["admission"]>[0]["intake"] }) =>
+      decideChannelAdmission({
+        userId, intake, consoleIsolated: true, isolation: { dedicated: true, live: true, boundaryVerified: true }, approved: false,
+        settings: { channelTaskAccess: "bound_users", channelTaskUsers: [], localExecution: "disabled", ...settings }, ...over,
+      });
+  const OWN = { ingressIsolated: true };
+
+  test("a bound user with every gate satisfied is admitted without being in channelTaskUsers", async () => {
+    const f = await fixture();
+    const id = f.submit("hello", { agentOwnerId: U1, ingressIsolated: true });
+    const c = fresh(f.ports({ admission: gates() }));
+    await c.tick();
+    expect(f.ledger.getIntake(id)).not.toMatchObject({ outcome: "rejected" });
+    expect((await f.service.tasks(U1, 50)).length).toBe(1);
+  });
+
+  const failing: Array<[string, Partial<ChannelAdmissionInput>, Partial<ChannelAdmissionInput["settings"]>, boolean, RegExp]> = [
+    ["local_execution_enabled", {}, { localExecution: "allowed" }, true, /管理员账号下仍允许本机执行/],
+    ["console_not_isolated", { consoleIsolated: false }, {}, true, /Console 启动时/],
+    ["ingress_not_isolated", {}, {}, false, /接收进程/],
+    ["dedicated_executor_required", { isolation: { dedicated: false, live: true, boundaryVerified: true } }, {}, true, /专属的执行服务/],
+    ["dedicated_executor_unavailable", { isolation: { dedicated: true, live: false, boundaryVerified: true } }, {}, true, /不在线/],
+    ["dedicated_executor_unverified", { isolation: { dedicated: true, live: true, boundaryVerified: false } }, {}, true, /尚未通过验证/],
+  ];
+  for (const [reason, over, settings, stamp, text] of failing) {
+    test(`gate ${reason}: rejected with that reason and its text, no task`, async () => {
+      const f = await fixture();
+      const id = f.submit("hello", { agentOwnerId: U1, ingressIsolated: stamp && OWN.ingressIsolated });
+      await fresh(f.ports({ admission: gates(over, settings) })).tick();
+      expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason });
+      expect(f.bodyOf(id, "rejected")).toMatch(text);
+      expect(f.bodyOf(id, "rejected")).toContain(`（${reason}）`);
+      expect((await f.service.tasks(U1, 50)).length).toBe(0);
+    });
+  }
+
+  test("another account's Agent without an approval is rejected as task_mode_not_approved", async () => {
+    const f = await fixture();
+    const id = f.submit("hello", { hostAccountId: U2, agentOwnerId: U1, ingressIsolated: true });
+    await fresh(f.ports({ admission: gates() })).tick();
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "task_mode_not_approved" });
+  });
+
+  test("allowlist mode behaves as before: the list decides, isolation facts are irrelevant", async () => {
+    const f = await fixture();
+    const outsider = gates({ consoleIsolated: false }, { channelTaskAccess: "allowlist", localExecution: "allowed", channelTaskUsers: [U2] });
+    const id = f.submit("hello", { agentOwnerId: U1 });
+    await fresh(f.ports({ admission: outsider })).tick();
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "sender_not_allowed" });
+    const listed = gates({ consoleIsolated: false }, { channelTaskAccess: "allowlist", localExecution: "allowed", channelTaskUsers: [U1] });
+    const ok = f.submit("again", { agentOwnerId: U1 });
+    await fresh(f.ports({ admission: listed })).tick();
+    expect(f.ledger.getIntake(ok)).not.toMatchObject({ outcome: "rejected" });
+  });
 });

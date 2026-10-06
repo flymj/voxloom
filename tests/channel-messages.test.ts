@@ -8,6 +8,16 @@ const REASONS = ["runtime_failed", "runtime_partial", "runtime_cancelled", "exec
   "owner_cancelled", "execution_not_configured", "personal_executor_unavailable", "personal_boundary_unverified", "unexpected_error"];
 const GENERIC = failureText("zzz_unknown", "abcd1234").replace("zzz_unknown", "");
 
+test("multi-user gate reasons have fixed honest texts ending with the code and the contact line", () => {
+  for (const code of ["local_execution_enabled", "console_not_isolated", "ingress_not_isolated", "dedicated_executor_required",
+    "dedicated_executor_unavailable", "dedicated_executor_unverified", "task_mode_not_approved"]) {
+    const text = rejectionText(code);
+    expect(text).toContain(`（${code}）`);
+    expect(text.endsWith("请联系管理员。")).toBe(true);
+    expect(text).not.toContain("无法处理这条消息");
+  }
+});
+
 test("every reason has a specific sentence with the code, the short id and the trace pointer", () => {
   for (const reason of REASONS) {
     const text = failureText(reason, "abcd1234");

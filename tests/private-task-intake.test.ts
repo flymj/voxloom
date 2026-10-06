@@ -91,8 +91,8 @@ function taskFixture(options: { provider?: "dingtalk" | "feishu" } = {}) {
   const bound = fixture.bind("conv", "Task Agent", "Instruction", { conversationKind: "direct" });
   const installation = fixture.registry.setInstallationTaskMode(bound.installationId, "private_task", bound.revision);
   const base = { ...fixture.dependencies };
-  const dependencies = (port: PrivateTaskIntakePort | null = createLedgerIntakePort(ledger)) => ({
-    ...base, ...(port === null ? {} : { privateTaskIntake: { port, hostAccountId: HOST } }),
+  const dependencies = (port: PrivateTaskIntakePort | null = createLedgerIntakePort(ledger), ingressIsolated?: boolean) => ({
+    ...base, ...(port === null ? {} : { privateTaskIntake: { port, hostAccountId: HOST, ...(ingressIsolated === undefined ? {} : { ingressIsolated }) } }),
   });
   const accept = (id: string, over: Record<string, unknown> = {}) => fixture.registry.acceptEvent({
     ...eventOf({ transportEventId: id, conversationId: "conv", conversationKind: "direct" }),
@@ -103,6 +103,15 @@ function taskFixture(options: { provider?: "dingtalk" | "feishu" } = {}) {
   const texts = () => fixture.channel.sent.map(s => s.message.text);
   return { fixture, ledger, installation, dependencies, accept, claim, retained, texts };
 }
+
+test("the dispatcher stamps ingressIsolated from its own flag (default false)", async () => {
+  for (const [flag, expected] of [[undefined, false], [false, false], [true, true]] as const) {
+    const f = taskFixture();
+    f.accept("e1");
+    await new Dispatcher(f.dependencies(undefined, flag)).tick();
+    expect(f.ledger.listIntake({ limit: 5 }).map(row => row.ingressIsolated)).toEqual([expected]);
+  }
+});
 
 test("task mode direct message becomes one intake row, no run, no transcript, one ack", async () => {
   const f = taskFixture();

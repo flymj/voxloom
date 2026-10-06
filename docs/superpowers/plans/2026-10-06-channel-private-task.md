@@ -93,11 +93,11 @@
 
 ## Stage 2 — 多人（单人验收后另行细化）
 
-- M1 未绑定发送者的待认领入口（冻结精确身份、短时有效、同一身份绑定后由本人认领）。
-- M2 入口证据独立于模型执行（规格 §6.1，两种做法实施前定）。
-- M3 执行服务内用户间隔离（每用户执行账号或每运行沙箱）。
-- M4 两人并发验收（修订稿 §7.3、§7.4）。
-- M5 放开 `channelTaskUsers` 名单限制。
+- [x] M1 未绑定发送者的待认领入口：入口记录 `pending_binding` 保留原文 15 分钟，同一精确身份绑定后由协调器继续，到期清除原文并以 `binding_expired` 拒绝。
+- [x] M2 入口证据独立于模型执行：`localExecution` 设置（`disabled` 时管理员账号下拒绝写权限运行和编码任务），serve 把本进程启动时的标记盖在每条入口记录上（`ingress_isolated`，账本 schema 4）。
+- [x] M3 执行服务内用户间隔离：`control/executor-pool.json` 每用户一个专属执行服务，边界报告逐项评估（`evaluatePoolIsolation`），派发按用户选链路。
+- [x] M4 两人并发验收（修订稿 §7.3、§7.4）：`tests/channel-private-task-multiuser-e2e.test.ts`（两个真实专属执行服务子进程；并发启动、回答/确认/取消/发布互不串、逐项闸门失败关闭、未绑定同事认领、`allowlist` 回退）。注意：测试里各执行服务共用同一个操作系统 uid，只证明路由和逻辑隔离；执行服务之间的操作系统级隔离在此未被验证，仍需在真实主机上结合边界报告验证。
+- [x] M5 放开 `channelTaskUsers` 名单限制：`channelTaskAccess=bound_users` 与纯函数 `decideChannelAdmission`（各硬条件独立原因码）、任务模式批准（`task-mode-approvals.json`，钉住 Agent 版本）、CLI（`channel-access`、`local-execution`、`task-mode`）、`doctor --deep` 拒绝、`trial check` 条目、文档 10.2；仅经测试验证，尚未在真实多用户主机上验证。
 
 ## Not in this plan
 

@@ -784,3 +784,37 @@ describe("DingTalk private tasks section", () => {
     expect(after.ledger).toEqual({ kind: "ok", oldestQueuedIntakeAt: NOW - 120_000, oldestStuckDeliveryAt: null });
   });
 });
+
+describe("multi-user gates in the DingTalk private tasks section", () => {
+  const NOW = Date.now();
+  const GATES = ["channel_access_local", "channel_access_pool", "channel_access_approvals"];
+  const base: ChannelTaskSnapshot = { users: 0, installations: 0, ledger: { kind: "absent" } };
+  const good = { localExecution: "disabled" as const, pool: { reason: null, entries: [{ report: "ok" }], isolation: "ok" }, approvals: { count: 1, reason: null } };
+  const run = async (snapshot: ChannelTaskSnapshot) => {
+    const r = rig();
+    const report = await runTrialCheck(r.root, { ...r.deps, now: () => NOW, channelTasks: () => snapshot });
+    return { report, gates: snapshot.multiUser ? GATES.map((id) => item(report, id)) : [] };
+  };
+  test("allowlist mode: the gate items are skipped (absent) and never affect ready", async () => {
+    const plain = await run(base);
+    expect(plain.report.items.some((i) => i.id.startsWith("channel_access_"))).toBe(false);
+    expect((await run({ ...base, multiUser: null })).report.ready).toBe(plain.report.ready);
+  });
+  test("bound_users mode: all gates ok", async () => {
+    const { gates } = await run({ ...base, multiUser: good });
+    expect(gates.map((i) => i.status)).toEqual(["ok", "ok", "ok"]);
+  });
+  test("bound_users mode: each failure names its code and turns the verdict red", async () => {
+    const local = await run({ ...base, multiUser: { ...good, localExecution: "allowed" } });
+    expect(local.gates[0]!.status).toBe("fail");
+    expect(local.gates[0]!.detail).toContain("local_execution_enabled");
+    const pool = await run({ ...base, multiUser: { ...good, pool: { reason: null, entries: [{ report: "ok" }, { report: "report_stale" }], isolation: "ok" } } });
+    expect(pool.gates[1]!.status).toBe("fail");
+    expect(pool.gates[1]!.detail).toContain("report_stale");
+    const overall = await run({ ...base, multiUser: { ...good, pool: { reason: null, entries: [{ report: "ok" }], isolation: "uid_duplicate" } } });
+    expect(overall.gates[1]!.detail).toContain("uid_duplicate");
+    const approvals = await run({ ...base, multiUser: { ...good, approvals: { count: 0, reason: "approvals_unsafe" } } });
+    expect(approvals.gates[2]!.detail).toContain("approvals_unsafe");
+    expect([local, pool, overall, approvals].every((x) => x.report.ready === false)).toBe(true);
+  });
+});

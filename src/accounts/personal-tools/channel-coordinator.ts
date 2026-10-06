@@ -70,7 +70,7 @@ function basePlan(input: { conversationKind: ConversationKind; kind: DeliveryCon
 export interface ChannelTaskCoordinatorPorts {
   ledger: ChannelTaskLedger;
   resolveSender(sender: ChannelSender): { userId: string } | null;
-  admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string };
+  admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">;
@@ -244,7 +244,7 @@ export class ChannelTaskCoordinator {
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
   async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean): Promise<void> {
-    const gate = this.#p.admission({ userId: who.userId, intake });
+    const gate = await this.#p.admission({ userId: who.userId, intake });
     if (!gate.allowed) return this.#reject(intake, gate.reason);
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
     if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
