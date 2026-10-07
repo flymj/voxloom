@@ -128,7 +128,7 @@ function storagePath(platformRoot: string, readOnly = false): string {
 // migrated; v1/v2/v3 and unknown versions are never dropped or silently reinterpreted.
 const SCHEMA = `
 CREATE TABLE personal_accounts (
-  user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
+  user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws','github')),
   counter INTEGER NOT NULL DEFAULT 0 CHECK(counter BETWEEN 0 AND 9007199254740991),
   revision INTEGER NOT NULL DEFAULT 0 CHECK(revision BETWEEN 0 AND 9007199254740991),
   generation INTEGER NOT NULL DEFAULT 0 CHECK(generation BETWEEN 0 AND counter),
@@ -246,7 +246,7 @@ BEGIN SELECT RAISE(ABORT, 'immutable claim'); END;
 CREATE TRIGGER personal_intent_immutable BEFORE UPDATE OF nonce,ticket,request_id,operation_id,snapshot_json,armed_at ON personal_process_intents
 BEGIN SELECT RAISE(ABORT, 'immutable intent'); END;
 CREATE TABLE personal_auth_sessions (
-  session_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
+  session_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws','github')),
   attempt_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 9007199254740991),
   ticket TEXT NOT NULL UNIQUE REFERENCES personal_provider_claims(ticket),
   status TEXT NOT NULL CHECK(status IN ('active','completed','cancelled','failed','expired')),
@@ -255,7 +255,7 @@ CREATE TABLE personal_auth_sessions (
   CHECK(deadline > created_at AND deadline - created_at <= 900000)
 );
 CREATE UNIQUE INDEX personal_auth_session_live ON personal_auth_sessions(user_id,provider) WHERE status='active';
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;
 `;
 /** v4 -> v5: SQLite cannot alter a CHECK, so rebuild only personal_approvals. Nothing references it. */
 const MIGRATE_V4_TO_V5 = `
@@ -277,7 +277,7 @@ PRAGMA user_version = 5;
 /** v5 -> v6: purely additive durable auth-session fence. */
 const MIGRATE_V5_TO_V6 = `
 CREATE TABLE personal_auth_sessions (
-  session_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws')),
+  session_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws','github')),
   attempt_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 9007199254740991),
   ticket TEXT NOT NULL UNIQUE REFERENCES personal_provider_claims(ticket),
   status TEXT NOT NULL CHECK(status IN ('active','completed','cancelled','failed','expired')),
@@ -295,6 +295,21 @@ ALTER TABLE personal_process_intents ADD COLUMN os_start_fingerprint TEXT;
 ALTER TABLE personal_process_intents ADD COLUMN os_boot_id TEXT;
 ALTER TABLE personal_process_intents ADD COLUMN os_boot_time_ms INTEGER;
 PRAGMA user_version = 7;
+`;
+/** v7 -> v8: preserve every account/session while extending the provider CHECK. */
+const MIGRATE_V7_TO_V8 = `
+PRAGMA defer_foreign_keys=ON;
+CREATE TEMP TABLE account_migration AS SELECT * FROM personal_accounts;
+DROP TABLE personal_accounts;
+${SCHEMA.slice(SCHEMA.indexOf("CREATE TABLE personal_accounts"), SCHEMA.indexOf("CREATE TABLE personal_requests"))}
+INSERT INTO personal_accounts SELECT * FROM account_migration;
+DROP TABLE account_migration;
+CREATE TEMP TABLE auth_migration AS SELECT * FROM personal_auth_sessions;
+DROP TABLE personal_auth_sessions;
+${SCHEMA.slice(SCHEMA.indexOf("CREATE TABLE personal_auth_sessions"), SCHEMA.indexOf("PRAGMA user_version"))}
+INSERT INTO personal_auth_sessions SELECT * FROM auth_migration;
+DROP TABLE auth_migration;
+PRAGMA user_version=8;
 `;
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
@@ -454,10 +469,11 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
           if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
+          if (version >= 4 && version <= 7) database.exec(MIGRATE_V7_TO_V8);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -501,9 +517,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version === 4 || version === 5 || version === 6) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version === 4 || version === 5 || version === 6 || version === 7) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 7) fail("UNAVAILABLE");
+        if (version !== 8) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -1148,9 +1164,15 @@ export class PersonalControlStore {
       const row = this.#account(userId, p)!;
       // Validate exact own data properties before inspecting the discriminant (no accessors/proxies).
       let value: Record<string, unknown>;
-      try { value = fields(result, ["status"]); } catch { value = fields(result, ["status", "identity", "capabilities"]); }
+      try { value = fields(result, ["status"]); } catch {
+        try { value = fields(result, ["status", "reason"]); } catch { value = fields(result, ["status", "identity", "capabilities"]); }
+      }
       let caps: PersonalCapability[];
-      if (value.status === "unavailable" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(p, "unavailable");
+      if (value.status === "unavailable" && !Object.hasOwn(value, "identity")) {
+        const reason = Object.hasOwn(value, "reason") ? text(value.reason, 64) : "unavailable";
+        if (reason !== "unavailable" && !new RegExp(`^${p}_[a-z0-9_]{1,48}$`).test(reason)) fail("INVALID_INPUT");
+        caps = unavailableCapabilities(p, reason);
+      }
       else if (value.status === "identity_mismatch" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(p, "identity_mismatch");
       else if (value.status === "verified" && Object.hasOwn(value, "identity")) {
         const id = validateIdentity(value.identity); const verified = validateCapabilities(value.capabilities, p);

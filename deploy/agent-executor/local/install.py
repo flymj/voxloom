@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import plistlib
 import secrets
+import hashlib
+import shutil
 import subprocess
 import sys
 import time
@@ -37,6 +39,18 @@ environment.pop('VOXLOOM_EXECUTOR_LINK_GROUP', None)
 environment.update(VOXLOOM_EXECUTOR_MODE='local', VOXLOOM_EXECUTOR_LINK_DIR=str(link_dir),
                    VOXLOOM_EXECUTOR_LINK_GROUP_GID=str(os.getgid()),
                    VOXLOOM_EXECUTOR_SECRET_FILE=str(secret_path))
+# Local self-use can pin installed native CLIs without copying personal login files.
+native_copies = []
+for prefix, command in (('A1', 'a1'), ('GH', 'gh')):
+    key = 'VOXLOOM_' + prefix + '_BINARY'
+    if key not in environment:
+        found = shutil.which(command)
+        if found:
+            cli = Path(found).resolve()
+            snapshot = root / 'local-tools' / command / command
+            native_copies.append((cli, snapshot))
+            environment[key] = str(snapshot)
+            environment['VOXLOOM_' + prefix + '_SHA256'] = hashlib.sha256(cli.read_bytes()).hexdigest()
 console['EnvironmentVariables'] = environment
 executor_environment = {key: value for key, value in environment.items()
                         if key in ('PATH', 'VOXLOOM_CODING_EXECUTOR', 'VOXLOOM_DWS_BINARY', 'VOXLOOM_DWS_SHA256')}
@@ -56,6 +70,15 @@ print('Link:', link_dir / 'executor.sock')
 if args.dry_run:
     print('Dry run: no files or services changed.')
     sys.exit(0)
+for source, target in native_copies:
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if parent.is_symlink() or parent.stat().st_uid != os.getuid() or target.is_symlink():
+        parser.error('Native CLI snapshot must be owned by the login user, without symlinks.')
+    temp = target.with_name(target.name + '.install-tmp')
+    shutil.copyfile(source, temp)
+    temp.chmod(0o700)
+    temp.replace(target)
 for directory in (executor_root, link_dir, logs):
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_uid != os.getuid():

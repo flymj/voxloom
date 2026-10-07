@@ -1,4 +1,5 @@
 import { chmodSync, lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
+import type { PersonalProvider } from "./model.ts";
 import { join } from "node:path";
 import { assertPersonalPlatformStorageRoot } from "./control-store.ts";
 
@@ -12,9 +13,9 @@ export interface PersonalCredentialDirs {
   /** Throws unless the platform root and (if present) the credential root are safe. Creates nothing. */
   assertRootValid(): void;
   ensureInvocationRoot(): string;
-  ensureGenerationDir(userId: string, provider: "dws", generation: number): DwsGenerationDirs;
-  removeGenerationDir(userId: string, provider: "dws", generation: number): boolean;
-  removeProviderDirs(userId: string, provider: "dws"): boolean;
+  ensureGenerationDir(userId: string, provider: PersonalProvider, generation: number): DwsGenerationDirs;
+  removeGenerationDir(userId: string, provider: PersonalProvider, generation: number): boolean;
+  removeProviderDirs(userId: string, provider: PersonalProvider): boolean;
 }
 
 function invalid(): never { throw new Error("Invalid personal credential directory request"); }
@@ -26,7 +27,7 @@ function checkGeneration(generation: unknown): number {
   if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1 || generation > 999_999_999_999_999) invalid();
   return generation;
 }
-function checkProvider(provider: unknown): "dws" { if (provider !== "dws") invalid(); return "dws"; }
+function checkProvider(provider: unknown): PersonalProvider { if (provider !== "dws" && provider !== "a1" && provider !== "github") invalid(); return provider; }
 function lstatOrNull(path: string) {
   try { return lstatSync(path); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;

@@ -34,6 +34,8 @@
 #   VOXLOOM_EXECUTOR_LINK_GROUP   link group name (for example voxloom-link)
 #   VOXLOOM_EXECUTOR_SECRET_FILE  absolute PATH of the 0600 secret file (the secret stays in the file)
 #   VOXLOOM_EXECUTOR_CODE_DIR     only for a non-default executor code dir
+#   VOXLOOM_A1_BINARY / VOXLOOM_A1_SHA256  pinned native a1 CLI
+#   VOXLOOM_GH_BINARY / VOXLOOM_GH_SHA256  pinned native GitHub CLI
 #   VOXLOOM_DWS_BINARY            absolute path of the pinned dws binary
 #   VOXLOOM_DWS_SHA256            its 64 hex sha256
 #   VOXLOOM_PERSONAL_PROVIDER_SANDBOX  empty or "required"
@@ -130,6 +132,10 @@ fi
 
 # Optional single-user-trial variables for the console agent. Only paths, a group name, a hash and a mode
 # are accepted; the character sets exclude anything that could break the plist or smuggle a secret value.
+A1_BINARY="${VOXLOOM_A1_BINARY:-}"
+A1_SHA256="${VOXLOOM_A1_SHA256:-}"
+GH_BINARY="${VOXLOOM_GH_BINARY:-}"
+GH_SHA256="${VOXLOOM_GH_SHA256:-}"
 EXECUTOR_MODE="${VOXLOOM_EXECUTOR_MODE:-}"
 EXECUTOR_LINK_GROUP_GID="${VOXLOOM_EXECUTOR_LINK_GROUP_GID:-}"
 EXECUTOR_LINK_DIR="${VOXLOOM_EXECUTOR_LINK_DIR:-}"
@@ -143,10 +149,14 @@ REHEARSAL="${VOXLOOM_PERSONAL_REHEARSAL:-}"
 CONSOLE_PLIST="$LAUNCH_AGENTS_DIR/$CONSOLE_LABEL.plist"
 
 # The environment variable name of every console key this installer manages, and the global that holds its value.
-MANAGED_CONSOLE_KEYS=(VOXLOOM_EXECUTOR_MODE VOXLOOM_EXECUTOR_LINK_GROUP_GID VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR
+MANAGED_CONSOLE_KEYS=(VOXLOOM_A1_BINARY VOXLOOM_A1_SHA256 VOXLOOM_GH_BINARY VOXLOOM_GH_SHA256 VOXLOOM_EXECUTOR_MODE VOXLOOM_EXECUTOR_LINK_GROUP_GID VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR
   VOXLOOM_DWS_BINARY VOXLOOM_DWS_SHA256 VOXLOOM_PERSONAL_PROVIDER_SANDBOX VOXLOOM_PERSONAL_REHEARSAL)
 managed_global() {
   case "$1" in
+    VOXLOOM_A1_BINARY) echo A1_BINARY ;;
+    VOXLOOM_A1_SHA256) echo A1_SHA256 ;;
+    VOXLOOM_GH_BINARY) echo GH_BINARY ;;
+    VOXLOOM_GH_SHA256) echo GH_SHA256 ;;
     VOXLOOM_EXECUTOR_MODE) echo EXECUTOR_MODE ;;
     VOXLOOM_EXECUTOR_LINK_GROUP_GID) echo EXECUTOR_LINK_GROUP_GID ;;
     VOXLOOM_EXECUTOR_LINK_DIR) echo EXECUTOR_LINK_DIR ;;
@@ -206,7 +216,7 @@ warn_dropped_console_keys() {
 
 validate_console_env() {
   local name value
-  for name in VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR VOXLOOM_DWS_BINARY; do
+  for name in VOXLOOM_A1_BINARY VOXLOOM_GH_BINARY VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR VOXLOOM_DWS_BINARY; do
     value="${!name:-}"
     [[ -z "$value" ]] && continue
     if [[ ! "$value" =~ ^/[A-Za-z0-9._/+\ -]*$ || "$value" == *..* || "$value" == */ ]]; then
@@ -226,6 +236,12 @@ validate_console_env() {
     echo "VOXLOOM_EXECUTOR_LINK_GROUP must be a group name like voxloom-link, got: $EXECUTOR_LINK_GROUP" >&2
     exit 64
   fi
+  for value in "$A1_SHA256" "$GH_SHA256"; do
+    if [[ -n "$value" && ! "$value" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "Native CLI SHA256 must be 64 lowercase hex characters" >&2
+      exit 64
+    fi
+  done
   if [[ -n "$DWS_SHA256" && ! "$DWS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
     echo "VOXLOOM_DWS_SHA256 must be 64 lowercase hex characters" >&2
     exit 64
@@ -246,7 +262,8 @@ RENDER_CONSOLE_ENV=false
 console_env_xml() {
   [[ "$RENDER_CONSOLE_ENV" == true ]] || return 0
   local pair name value
-  for pair in "VOXLOOM_EXECUTOR_MODE=$EXECUTOR_MODE" "VOXLOOM_EXECUTOR_LINK_GROUP_GID=$EXECUTOR_LINK_GROUP_GID" \
+  for pair in "VOXLOOM_A1_BINARY=$A1_BINARY" "VOXLOOM_A1_SHA256=$A1_SHA256" "VOXLOOM_GH_BINARY=$GH_BINARY" "VOXLOOM_GH_SHA256=$GH_SHA256" \
+              "VOXLOOM_EXECUTOR_MODE=$EXECUTOR_MODE" "VOXLOOM_EXECUTOR_LINK_GROUP_GID=$EXECUTOR_LINK_GROUP_GID" \
               "VOXLOOM_EXECUTOR_LINK_DIR=$EXECUTOR_LINK_DIR" "VOXLOOM_EXECUTOR_LINK_GROUP=$EXECUTOR_LINK_GROUP" \
               "VOXLOOM_EXECUTOR_SECRET_FILE=$EXECUTOR_SECRET_FILE" "VOXLOOM_EXECUTOR_CODE_DIR=$EXECUTOR_CODE_DIR" \
               "VOXLOOM_DWS_BINARY=$DWS_BINARY" "VOXLOOM_DWS_SHA256=$DWS_SHA256" \

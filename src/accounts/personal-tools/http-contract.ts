@@ -15,6 +15,7 @@ export interface PersonalAuthSessionView {
   status: "starting" | "awaiting_user" | "verifying" | "connected" | "failed" | "cancelled" | "expired" | "revoking" | "unsupported";
   expiresAt: number;
   step: null | { kind: "a1_callback"; authorizationUrl: string }
+    | { kind: "github_device"; verificationUrl: string; userCode: string }
     | { kind: "dws_device"; verificationUrl: string; verificationCompleteUrl: string; userCode: string };
   errorCode: string | null;
 }
@@ -160,7 +161,7 @@ const text = (maximum = 256) => z.string().min(1).max(maximum)
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const positive = integer.min(1);
 export const personalUuidSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-const provider = z.enum(["a1", "dws"]);
+const provider = z.enum(["a1", "dws", "github"]);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const taskInput = z.string().min(1).max(65_536).refine(value => value.trim().length > 0
   && value.isWellFormed() && Buffer.byteLength(value, "utf8") <= 65_536
@@ -175,7 +176,7 @@ export const personalReplySchema = personalResumeSchema.extend({ message: taskIn
 export const personalDecisionSchema = personalResumeSchema.extend({ decision: z.enum(["approve", "reject"]) }).strict();
 
 const identity = z.object({ subjectId: text(512), displayName: text(), organizationId: text(512).nullable() }).strict();
-const capability = z.object({ id: z.enum(["a1", "acode", "dws"]), ready: z.boolean(), reason: text(512).nullable() }).strict();
+const capability = z.object({ id: z.enum(["a1", "acode", "dws", "github"]), ready: z.boolean(), reason: text(512).nullable() }).strict();
 /** Run mode and fixed readiness reason of the server-side provider CLI. The reason is a code, never provider or path text. */
 const providerRuntime = z.object({
   runMode: z.enum(["unsandboxed", "sandboxed"]), ready: z.boolean(),
@@ -187,10 +188,10 @@ export const personalAccountSchema = z.object({
   runtime: providerRuntime.optional(),
   rehearsal: z.literal(true).optional(),
 }).strict().refine(value => {
-  const expected = value.provider === "a1" ? ["a1", "acode"] : ["dws"];
+  const expected = value.provider === "a1" ? ["a1", "acode"] : [value.provider];
   return value.capabilities.length === expected.length && expected.every(id => value.capabilities.some(item => item.id === id));
 }) satisfies z.ZodType<PersonalAccountView>;
-export const personalAccountsSchema = z.array(personalAccountSchema).max(2)
+export const personalAccountsSchema = z.array(personalAccountSchema).max(3)
   .refine(value => new Set(value.map(item => item.provider)).size === value.length);
 
 function officialUrl(base: string) {
@@ -211,11 +212,12 @@ export const personalAuthSessionSchema = z.object({
   expiresAt: integer,
   step: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("a1_callback"), authorizationUrl }).strict(),
+    z.object({ kind: z.literal("github_device"), verificationUrl: z.literal("https://github.com/login/device"), userCode: z.string().regex(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/) }).strict(),
     z.object({ kind: z.literal("dws_device"), verificationUrl, verificationCompleteUrl: verificationUrl,
       userCode: z.string().min(1).max(128).regex(/^[\x21-\x7e]+$/) }).strict(),
   ]).nullable(),
   errorCode: z.string().max(64).regex(/^[A-Za-z][A-Za-z0-9_]*$/).nullable(),
-}).strict().refine(value => value.step === null || (value.provider === "a1" ? value.step.kind === "a1_callback" : value.step.kind === "dws_device")) satisfies z.ZodType<PersonalAuthSessionView>;
+}).strict().refine(value => value.step === null || (value.provider === "a1" ? value.step.kind === "a1_callback" : value.provider === "github" ? value.step.kind === "github_device" : value.step.kind === "dws_device")) satisfies z.ZodType<PersonalAuthSessionView>;
 
 const actionId = z.enum(["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"]);
 const pin = z.object({ provider, generation: positive.nullable(), identity: identity.nullable() }).strict();

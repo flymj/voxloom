@@ -15,7 +15,7 @@ export const nullableInteger = (value: unknown, minimum = 0): number | null => v
 export function uuid(value: unknown): string { const id = text(value); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) throw new Error("Invalid metadata"); return id; }
 export function oneOf<T extends string>(value: unknown, choices: readonly T[]): T { if (typeof value !== "string" || !choices.includes(value as T)) throw new Error("Invalid metadata"); return value as T; }
 export function boolean(value: unknown): boolean { if (typeof value !== "boolean") throw new Error("Invalid metadata"); return value; }
-export const providers = ["a1", "dws"] as const;
+export const providers = ["a1", "dws", "github"] as const;
 export type Provider = typeof providers[number];
 export interface Identity { subjectId: string; displayName: string; organizationId: string | null }
 export function identity(value: unknown): Identity | null {

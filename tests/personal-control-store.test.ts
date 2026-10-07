@@ -77,6 +77,7 @@ describe("private SQLite control store", () => {
         capabilities: [{ id: "a1", ready: false, reason: "not_connected" }, { id: "acode", ready: false, reason: "not_connected" }] },
       { provider: "dws", generation: 0, state: "not_connected", identity: null, checkedAt: null,
         capabilities: [{ id: "dws", ready: false, reason: "not_connected" }] },
+      { provider: "github", generation: 0, state: "not_connected", identity: null, checkedAt: null, capabilities: [{ id: "github", ready: false, reason: "not_connected" }] },
     ]);
     connect(store);
     expect(lstatSync(join(path, "control")).mode & 0o777).toBe(0o700);
@@ -135,7 +136,7 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
   });
 
-  test.each([1, 2, 3, 8, 9])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([1, 2, 3, 9, 10])("refuses schema version %s without clobbering the database", async (version) => {
     const { store, path } = fixture(); store.close();
     const dbPath = join(path, "control/personal-tools.sqlite");
     const db = new Database(dbPath);
@@ -146,7 +147,7 @@ describe("private SQLite control store", () => {
     expect(await Bun.file(dbPath).bytes()).toEqual(before);
   });
 
-  test("opens a v4 database, migrates it to v7 keeping rows, and then supports rejected approvals", () => {
+  test("opens a v4 database, migrates it to v8 keeping rows, and then supports rejected approvals", () => {
     const { store, path } = fixture();
     connect(store);
     const request = store.admitRequest(A, input(), NOW);
@@ -176,7 +177,7 @@ describe("private SQLite control store", () => {
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
     const check = new Database(dbPath);
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
       expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
       expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
@@ -200,12 +201,12 @@ describe("private SQLite control store", () => {
     expect(await Bun.file(dbPath).bytes()).toEqual(before);
   });
 
-  test("schema v7 has relational provider, task, operation and approval foreign keys", () => {
+  test("schema v8 has relational provider, task, operation and approval foreign keys", () => {
     const { store, path } = fixture();
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {

@@ -63,7 +63,7 @@ test("an unconfigured DWS shows not ready with the reason and the run mode, and 
   expect(row.textContent).toContain("运行方式：未沙箱运行");
   expect(controls(row)).toEqual([["连接账号", true]]);
   expect(controls(rowText(h, "A1"))).toEqual([["连接账号", true]]);
-  expect(h.page.node.textContent).toContain("账号连接暂未开放，开放后在此一键连接。");
+  expect(h.page.node.textContent).toContain("GitHub");
   row.querySelectorAll("button")[0].click(); await flush();
   expect(writes(h)).toEqual([]);
   h.dispose();

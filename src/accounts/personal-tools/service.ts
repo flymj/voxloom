@@ -1,3 +1,5 @@
+import { createNativeAccountRuntime } from "./native-account-runtime.ts";
+import { NativeAccountLifecycle } from "./native-account-auth.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import {
@@ -298,6 +300,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
+  readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
   readonly #rehearsal: boolean;
@@ -331,6 +334,11 @@ export class PersonalToolsService implements PersonalHttpService {
         // The action driver shares the account lifecycle's store and runtime: one claim slot, one readiness view.
         dwsDriver = createDwsActionDriver({ store: this.#store, runtime, inflight });
       } catch (error) { this.#store.close(); throw error; }
+    }
+    if (options.dws && !this.#rehearsal) {
+      for (const provider of ["a1", "github"] as const) {
+        this.#nativeAccounts.set(provider, new NativeAccountLifecycle(this.#store, createNativeAccountRuntime({ platformRoot: options.platformRoot, store: this.#store, provider })));
+      }
     }
     this.#inProcess = this.#execution?.inProcessForTests ?? null;
     this.#executor = this.#execution?.executor ?? null;
@@ -469,8 +477,8 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
-  /** Stops every in-flight DWS process and waits for positive closure. Call before {@link close}. */
-  async drain(): Promise<void> { await this.#dws?.drain(); }
+  /** Stops every in-flight provider process and waits for positive closure. Call before {@link close}. */
+  async drain(): Promise<void> { await Promise.all([this.#dws?.drain(), ...[...this.#nativeAccounts.values()].map(account => account.drain())]); }
   close(): void {
     if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     this.#store.close();
@@ -492,6 +500,8 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return (await (this.#executor?.boundaryVerified ?? boundaryNotVerified)()) === true; } catch { return false; }
   }
   #withRuntime(account: PersonalAccountView): PersonalAccountView {
+    const native = this.#nativeAccounts.get(account.provider);
+    if (native) return { ...account, runtime: native.runtimeView() };
     return account.provider === "dws" && this.#dws ? { ...account, runtime: this.#dws.runtimeView() } : account;
   }
   async accounts(userId: string): Promise<PersonalAccountView[]> {
@@ -503,7 +513,8 @@ export class PersonalToolsService implements PersonalHttpService {
     return accounts.map((account) => ({ ...account, capabilities: account.capabilities.map((c) => (c.ready ? { ...c, ready: false, reason } : c)) }));
   }
   #unavailable(userId: string): never { this.#store.accounts(userId); return fail("UNAVAILABLE"); }
-  #lifecycle(userId: string, provider: PersonalProvider): DwsAccountLifecycle {
+  #lifecycle(userId: string, provider: PersonalProvider): DwsAccountLifecycle | NativeAccountLifecycle {
+    const native = this.#nativeAccounts.get(provider); if (native) return native;
     if (provider !== "dws" || this.#dws === null) return this.#unavailable(userId);
     return this.#dws;
   }
@@ -516,13 +527,17 @@ export class PersonalToolsService implements PersonalHttpService {
   async revoke(userId: string, provider: PersonalProvider): Promise<PersonalAccountView> {
     return this.#withRuntime(await guarded(() => this.#lifecycle(userId, provider)).revoke(userId).catch(wrapUnexpected));
   }
-  /** Session ids are provider-neutral to the browser; only DWS sessions exist. */
+  /** Resolve the owner-bound session before selecting its native provider lifecycle. */
   async authSession(userId: string, sessionId: string): Promise<PersonalAuthSessionView> {
-    return guarded(() => this.#lifecycle(userId, "dws").authSession(userId, sessionId));
+    return guarded(() => this.#lifecycle(userId, this.#store.readAuthSession(userId, sessionId).provider).authSession(userId, sessionId));
   }
-  async callback(userId: string, _sessionId: string, _callbackUrl: string): Promise<PersonalAuthSessionView> { return this.#unavailable(userId); }
+  async callback(userId: string, sessionId: string, callbackUrl: string): Promise<PersonalAuthSessionView> {
+    const provider = this.#store.readAuthSession(userId, sessionId).provider;
+    const native = this.#nativeAccounts.get(provider); if (!native) return this.#unavailable(userId);
+    return native.callback(userId, sessionId, callbackUrl).catch(wrapUnexpected);
+  }
   async cancelAuth(userId: string, sessionId: string): Promise<void> {
-    await guarded(() => this.#lifecycle(userId, "dws")).cancelAuth(userId, sessionId).catch(wrapUnexpected);
+    await guarded(() => this.#lifecycle(userId, this.#store.readAuthSession(userId, sessionId).provider)).cancelAuth(userId, sessionId).catch(wrapUnexpected);
   }
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {
