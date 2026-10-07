@@ -77,8 +77,8 @@ describe("participant shell", () => {
   test("operator gets the operator shell: four entries, 平台管理 breadcrumb and the personal-account switch", async () => {
     const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
-    expect(h.location.hash).toBe("#access/accounts"); expect(primary(h)).toEqual(["用户与授权", "供给", "群接入", "运行与健康"]);
-    expect(crumb(h)).toBe("平台管理/用户与授权 / 帐号");
+    expect(h.location.hash).toBe("#health"); expect(primary(h)).toEqual(["用户与授权", "供给", "群接入", "运行与健康"]);
+    expect(crumb(h)).toBe("平台管理/运行与健康 / 需要处理");
     expect(topbar(h).querySelectorAll("button").map(node => node.textContent)).toEqual(["切换到个人账号", "退出登录"]);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-bottom")).toBe(false);
     expect(h.calls.some(call => call.path === summaryPath)).toBe(false);

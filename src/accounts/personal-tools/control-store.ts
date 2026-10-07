@@ -537,6 +537,11 @@ export class PersonalControlStore {
       }
     });
   }
+  /** Providers for which the user has a sign-in session that is active and not past its deadline (operator health; read-only). */
+  activeAuthProviders(userId: string, now: number): ReadonlySet<string> {
+    return guarded(() => new Set(this.#db.query<{ provider: string }, [string, number]>(
+      "SELECT DISTINCT provider FROM personal_auth_sessions WHERE user_id=? AND status='active' AND deadline>?").all(uuid(userId), integer(now)).map(row => row.provider)));
+  }
   /** Personal schedules share this database; every method of the returned store is scoped by user id. */
   schedules(): PersonalScheduleStore {
     return guarded(() => {

@@ -687,6 +687,18 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []));
   }
 
+  /** Live personal tasks that are parked waiting for a work account (operator health). In-memory by nature: a hold is not durable. */
+  waitingForAccount(): Array<{ userId: string; requestId: string; providers: string[] }> {
+    const result: Array<{ userId: string; requestId: string; providers: string[] }> = [];
+    for (const tracked of this.#tracked.values()) {
+      if (tracked.final !== null || this.#waiters?.pending(tracked.requestId) !== "waiting_for_account") continue;
+      try { result.push({ userId: tracked.userId, requestId: tracked.requestId, providers: this.#store.readRequest(tracked.userId, tracked.requestId).accountPins.map(pin => pin.provider) }); }
+      catch { /* a request that cannot be read is not reported as waiting */ }
+    }
+    return result;
+  }
+  activeAuthProviders(userId: string, now: number): ReadonlySet<string> { return this.#store.activeAuthProviders(userId, now); }
+
   /** The durable schedules of this service's control store (every method is scoped by user id). */
   schedules(): PersonalScheduleStore { return this.#store.schedules(); }
 
