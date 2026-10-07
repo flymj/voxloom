@@ -1105,7 +1105,7 @@ export class AppHost {
             const enabled = registry.accounts().getUser(intake.userId)?.enabled === true;
             return {
               conversationKind: record.conversationKind,
-              tainted: session.taintedAt !== null,
+              tainted: session.taintedAt !== null || (intake.requestId !== null && ledger.requestUsedKnowledge(intake.userId, intake.requestId)),
               epoch: session.epoch,
               approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,
               recipientAddressable,

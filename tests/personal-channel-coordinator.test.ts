@@ -311,6 +311,74 @@ test("consecutive tasks of one sender, conversation and Agent share a session ke
   expect(new Set([a!.key, o!.key, e!.key]).size).toBe(3);
 }, 60_000);
 
+test("knowledge read fences group output immediately and survives coordinator restart", async () => {
+  const f = await fixture({ "KB-HOLD": "hold" }, { "KB-HOLD": "KB-PROTECTED-RESULT" });
+  const intake = f.submit("KB-HOLD", { ...GROUP });
+  const c = fresh(f.ports());
+  await c.tick();
+  const requestId = f.ledger.getIntake(intake)!.requestId!;
+  expect(requestId).toBeTruthy();
+  expect(() => c.protectKnowledge(U2, requestId)).toThrow();
+  c.protectKnowledge(U1, requestId);
+  // No polling tick between the protected read and a delivery worker's visibility check.
+  expect(c.publishState(U1, requestId)?.tainted).toBe(true);
+  const restarted = fresh(f.ports());
+  expect(restarted.publishState(U1, requestId)?.tainted).toBe(true);
+  f.release();
+  await f.pump(restarted, results(f, intake));
+  expect(f.bodyOf(intake, "result")).not.toContain("KB-PROTECTED-RESULT");
+}, 60_000);
+
+for (const [restart, inherited] of [[false, false], [true, false], [true, true]]) test(`knowledge result stays private when a new session precedes delivery${restart ? " after restart" : ""}${inherited ? " with inherited private context" : ""}`, async () => {
+  const f = await fixture({ "KB-HOLD": "hold" }, { "KB-HOLD": "KB-PROTECTED-RESULT", "FRESH": "FRESH-PUBLIC-RESULT" });
+  if (inherited) {
+    const session = f.ledger.openSession({ userId: U1, agentOwnerId: U1, agentId: f.agent.agentId, connectionScope: "dingtalk:app:corpA", conversationId: "grp" });
+    f.ledger.markSessionTainted(session.scopeKey, session.epoch);
+  }
+  const intake = f.submit("KB-HOLD", { ...GROUP });
+  const initial = fresh(f.ports());
+  await initial.tick();
+  const requestId = f.ledger.getIntake(intake)!.requestId!;
+  if (!inherited) initial.protectKnowledge(U1, requestId);
+  expect(initial.publishState(U1, requestId)?.tainted).toBe(true);
+  f.release();
+  // Let execution finish without allowing the coordinator to queue its result yet.
+  for (let i = 0; i < 300 && (await f.service.task(U1, requestId)).status !== "completed"; i += 1) await Bun.sleep(25);
+  expect((await f.service.task(U1, requestId)).status).toBe("completed");
+  const reopened = restart ? ChannelTaskLedger.open(f.root) : null;
+  if (reopened) cleanups.push(() => reopened.close());
+  const coordinator = reopened ? fresh(f.ports({ ledger: reopened })) : initial;
+  const reset = f.submit("新会话", { ...GROUP });
+  await coordinator.tick();
+  expect(f.ledger.getIntake(reset)).toMatchObject({ outcome: "command", reason: "session_reset" });
+  expect(f.bodyOf(intake, "result")).not.toContain("KB-PROTECTED-RESULT");
+  expect(f.bodyOf(intake, "result:private")).toBe("KB-PROTECTED-RESULT");
+  expect(coordinator.publishState(U1, requestId)?.tainted).toBe(true);
+  const freshIntake = f.submit("FRESH", { ...GROUP });
+  await f.pump(coordinator, results(f, freshIntake));
+  expect(f.bodyOf(freshIntake, "result")).toBe("FRESH-PUBLIC-RESULT");
+}, 60_000);
+
+test("inherited private context survives another coordinator resetting during task admission", async () => {
+  const f = await fixture({ "KB-RACE": "hold" }, { "KB-RACE": "INHERITED-KB-SECRET" });
+  const session = f.ledger.openSession({ userId: U1, agentOwnerId: U1, agentId: f.agent.agentId, connectionScope: "dingtalk:app:corpA", conversationId: "grp" });
+  f.ledger.markSessionTainted(session.scopeKey, session.epoch);
+  const w = watched(f);
+  const tasks = { ...w.tasks, admitChannelTask: async (...args: Parameters<typeof w.tasks.admitChannelTask>) => {
+    const task = await w.tasks.admitChannelTask(...args);
+    f.ledger.resetSession(session.scopeKey);
+    return task;
+  } };
+  const intake = f.submit("KB-RACE", { ...GROUP });
+  await fresh(f.ports({ tasks })).tick();
+  f.release();
+  const restarted = fresh(f.ports());
+  await f.pump(restarted, results(f, intake));
+  expect(f.bodyOf(intake, "result")).not.toContain("INHERITED-KB-SECRET");
+  expect(f.bodyOf(intake, "result:private")).toBe("INHERITED-KB-SECRET");
+  expect(f.ledger.getSession(session.scopeKey)?.taintedAt).toBeNull();
+}, 60_000);
+
 test("group: untainted result is the full text; a tainted session answers with a safe status plus a direct copy, also for a later untouched task", async () => {
   const f = await fixture({}, { "TAINT-1": "SECRET-ONE", "PLAIN": "SECRET-TWO", "OTHER": "OPEN-RESULT" });
   const w = watched(f);

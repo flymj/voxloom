@@ -298,6 +298,9 @@ export class ChannelTaskCoordinator {
   }
 
   #addWatch(intake: IntakeView, userId: string, requestId: string, session: SessionView): void {
+    // The task can reuse private session context without making another KB call.
+    // Preserve that provenance on the task before a later session reset clears it.
+    if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
     this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, lastReadSeq: 0, modePending: 0, modePendingReason: null, ...this.#modeFor(intake, userId, requestId) });
@@ -412,7 +415,8 @@ export class ChannelTaskCoordinator {
     const kind = w.intake.conversationKind;
     const status = outcome.status;
     // Read after the marking above, so the result of the task that first touched personal data is already private.
-    const tainted = outcome.usedPersonalData || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
+    const tainted = outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
+      || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
     const addressable = w.intake.sender.subjectKind === "staff";
     const safeStatus = (what: "question" | "result"): string => groupSafeStatus(what, shortId, addressable ? "private" : "console");
     let queued: { key: string; kind: DeliveryContentKind; plans: DeliveryPlan[] } | null = null;
@@ -522,6 +526,16 @@ export class ChannelTaskCoordinator {
   }
 
   // ---- D. explicit publication (the initiator's own Console decision) ----
+  /** Persist the visibility fence before a protected MCP result can reach the model. */
+  protectKnowledge(userId: string, requestId: string): void {
+    const intake = this.#ownIntake(userId, requestId);
+    if (intake === null) throw new Error("personal_knowledge_visibility_unavailable");
+    const watch = this.#watch.get(intake.intakeId);
+    const session = this.#p.ledger.openSession(this.#sessionScope(userId, intake));
+    if (watch && watch.epoch !== session.epoch) throw new Error("personal_knowledge_visibility_unavailable");
+    this.#p.ledger.markRequestKnowledgeAccess(userId, requestId, session.scopeKey, session.epoch);
+  }
+
   /** What the initiator may still publish for this request. Null when it is not a channel task of this user. */
   publishState(userId: string, requestId: string): PublishState | null {
     const intake = this.#ownIntake(userId, requestId);
@@ -571,6 +585,7 @@ export class ChannelTaskCoordinator {
 
   /** True when the result was kept private: the group's own `result` delivery is only the safe status, or (before it exists) the session is tainted. */
   #taintedResult(intake: IntakeView, deliveries: DeliveryView[]): boolean {
+    if (intake.userId !== null && intake.requestId !== null && this.#p.ledger.requestUsedKnowledge(intake.userId, intake.requestId)) return true;
     const result = deliveries.find((d) => d.dedupeKey === "result" && d.targetKind === "conversation");
     if (result !== undefined && intake.requestId !== null) {
       const short = intake.requestId.slice(0, 8);

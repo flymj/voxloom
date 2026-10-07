@@ -28,7 +28,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 7;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 8;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
 export const PARKED_PER_IDENTITY = 5;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
@@ -270,7 +270,8 @@ CREATE TABLE intake (
   result_robot_id TEXT,
   result_robot_binding_id TEXT,
   result_robot_note TEXT,
-  ingress_isolated INTEGER NOT NULL DEFAULT 0
+  ingress_isolated INTEGER NOT NULL DEFAULT 0,
+  knowledge_tainted_at INTEGER
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
 CREATE INDEX intake_sender ON intake(client_id, corp_id, subject_kind, subject_id, conversation_id, agent_owner_id, agent_id, updated_at);
@@ -385,6 +386,7 @@ function migrateLegacySchema(db: Database): void {
   for (const column of RESULT_ROBOT_COLUMNS) if (!intakeColumns.has(column)) db.exec(`ALTER TABLE intake ADD COLUMN ${column} TEXT;`);
   if (!intakeColumns.has("ingress_isolated")) db.exec(INGRESS_ISOLATED_MIGRATION);
   if (!intakeColumns.has("images_json")) db.exec("ALTER TABLE intake ADD COLUMN images_json TEXT;");
+  if (!intakeColumns.has("knowledge_tainted_at")) db.exec("ALTER TABLE intake ADD COLUMN knowledge_tainted_at INTEGER;");
   if (!tables.has("stream_record")) db.exec(STREAM_RECORD_MIGRATION);
   const streamColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(stream_record)").all().map(row => row.name));
   if (!streamColumns.has("fallback_state")) db.exec(STREAM_FALLBACK_MIGRATION);
@@ -976,6 +978,37 @@ export class ChannelTaskLedger {
   }
 
   // ---- private sessions ----
+  /** Admission may inherit an older private session even if another process has already reset it. */
+  markRequestPrivateContext(userId: string, requestId: string): void {
+    const user = uuid(userId), request = uuid(requestId);
+    this.#tx(now => {
+      const changed = this.#db.query("UPDATE intake SET knowledge_tainted_at=COALESCE(knowledge_tainted_at,?) WHERE user_id=? AND request_id=? AND outcome='task'").run(now, user, request).changes;
+      if (changed === 0) fail("NOT_FOUND");
+    });
+  }
+
+  /** A protected read taints its task and matching live session atomically. */
+  markRequestKnowledgeAccess(userId: string, requestId: string, scopeKey: string, epoch: number): void {
+    const user = uuid(userId), request = uuid(requestId), key = scopeKeyOf(scopeKey), e = int(epoch, 1);
+    this.#tx((now) => {
+      const task = this.#db.query<{ intake_id: string }, [string, string, string, number]>(`
+        SELECT i.intake_id FROM intake i JOIN sessions s
+          ON s.user_id=i.user_id AND s.agent_owner_id=i.agent_owner_id AND s.agent_id=i.agent_id
+          AND s.connection_scope=i.connection_scope AND s.conversation_id=i.conversation_id
+        WHERE i.user_id=? AND i.request_id=? AND i.outcome='task' AND s.scope_key=? AND s.epoch=?
+        LIMIT 1`).get(user, request, key, e);
+      if (!task) fail("CONFLICT");
+      this.#db.query("UPDATE intake SET knowledge_tainted_at=COALESCE(knowledge_tainted_at,?) WHERE intake_id=?").run(now, task.intake_id);
+      this.#db.query("UPDATE sessions SET tainted_at=COALESCE(tainted_at,?),updated_at=? WHERE scope_key=? AND epoch=?").run(now, now, key, e);
+    });
+  }
+
+  /** Task-level protection survives a session reset, terminal cleanup and process restart. */
+  requestUsedKnowledge(userId: string, requestId: string): boolean {
+    const user = uuid(userId), request = uuid(requestId);
+    return this.#read(() => this.#db.query("SELECT 1 FROM intake WHERE user_id=? AND request_id=? AND outcome='task' AND knowledge_tainted_at IS NOT NULL LIMIT 1").get(user, request) !== null);
+  }
+
   /** Creates the session at epoch 1 when missing. Deterministic: the same scope always yields the same view until a reset. */
   openSession(input: SessionScope): SessionView {
     const i = obj(input, ["userId", "agentOwnerId", "agentId", "connectionScope", "conversationId"]);
