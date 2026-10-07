@@ -49,6 +49,7 @@ import { createPortProxy } from "./port-proxy.ts";
 import { RunTracer } from "./run-tracer.ts";
 import { RunEventSender, type RunEventDeliveryLoss } from "./run-event-sender.ts";
 import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
+import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
 
 export const EXECUTOR_EXIT = Object.freeze({ ok: 0, failed: 1, linkLost: 75, linkUnavailable: 76, refused: 78 } as const);
 export const SAME_UID_LINK_ENV = "VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK";
@@ -165,7 +166,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
-interface RunRecord {
+interface RunRecord extends MachineCapabilityRun {
   runRef: string;
   kind: "personal" | "general";
   personal: { policyInput: Record<string, unknown>; durationMs: number } | null;
@@ -185,7 +186,7 @@ interface RunRecord {
   tracer: RunTracer;
 }
 
-const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
+const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
 /** Leave room for the old 1 MiB link envelope, including escaped text and other final fields. */
@@ -259,6 +260,15 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       channel: () => channel,
       runRefFor: (admissionRef) => (runs.has(admissionRef) ? admissionRef : null),
     });
+    const machineProvider = createMachineCapabilityProvider({
+      runForClientRequestId: id => byClient.get(id),
+      invoke: async (runRef, operation, args, context) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        return await channel.call(PARENT_METHODS.machineInvoke, { runRef, operation, args }, {
+          result: linkSchemas.machineResult, signal: context.signal, deadlineAt: context.deadlineAt,
+        }) as Record<string, unknown>;
+      },
+    });
 
     const hook = async (run: GeneralPersonalToolsRunRef): Promise<GeneralPersonalToolsRequest | null> => {
       const record = byClient.get(run.clientRequestId);
@@ -283,6 +293,15 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       for (const key of FORBIDDEN_INPUT) delete input[key];
       if (typeof input.correlationId !== "string" || input.correlationId === "" || typeof input.modelId !== "string" || typeof input.message !== "string") {
         throw new Error("run_failed");
+      }
+      record.machineBinding ??= machineBindingForDispatch({
+        enabled: record.machinesEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
+        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+      });
+      if (record.machineBinding !== null) {
+        input.hostCapabilityBinding = record.machineBinding;
+        if (!Array.isArray(input.instructions)) throw new Error("run_failed");
+        input.instructions = [...input.instructions, MACHINE_INSTRUCTION];
       }
       // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
       const leaf = record.sessionKey === null ? record.runRef : `s-${record.sessionKey}`;
@@ -315,8 +334,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         kind: record.kind, capabilities: input.requestedCapabilities, model: input.modelId, private_model: record.privateModel !== null,
         max_wall_seconds: (input.limits as { max_wall_seconds?: unknown } | undefined)?.max_wall_seconds,
       });
-      record.clientRequestIds.add(`voxloom:${input.correlationId}`);
-      byClient.set(`voxloom:${input.correlationId}`, record);
+      const clientRequestId = `voxloom:${input.correlationId}`;
+      const existing = byClient.get(clientRequestId);
+      if (existing !== undefined && existing !== record) throw new Error("run_failed");
+      record.clientRequestIds.add(clientRequestId);
+      byClient.set(clientRequestId, record);
       record.hookSeen = Promise.withResolvers<void>();
       record.final = false;
       const stampedRound = raw.runRound;
@@ -399,6 +421,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
 
     const cancelAll = async (): Promise<void> => {
       for (const record of runs.values()) {
+        record.cancelled = true;
         if (record.privateModel !== null) unregisterPrivateModel(paths, record.runRef);
       }
       const runtime = host;
@@ -437,6 +460,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
             privateModel: p.privateModel ?? null, sessionKey, final: false, tracer,
+            machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
           };
           runs.set(p.runRef, record);
           try {
@@ -475,6 +499,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.runRefParams, result: linkSchemas.empty, codes,
         async handler(p) {
           const record = find(p.runRef);
+          record.cancelled = true;
           record.tracer.note("executor.run.cancel", "执行服务收到取消请求", undefined, "warn");
           if (record.runtimeRunId === null) return {};
           const runtime = await runtimeFor();
@@ -523,6 +548,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
+        hostCapabilities: [machineProvider],
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

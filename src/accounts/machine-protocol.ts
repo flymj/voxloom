@@ -1,0 +1,52 @@
+import { z } from "zod";
+import { targetIdSchema, targetRevisionSchema } from "../ops/target-model.ts";
+
+export type MachineOperation = "list" | "exec";
+export interface MachineExecutionPort {
+  invoke(operation: MachineOperation, args: Record<string, unknown>, context: {
+    signal: AbortSignal; deadlineAt: number | null;
+  }): Promise<Record<string, unknown>>;
+}
+
+export const MACHINE_ERROR_CODES = [
+  "machine_invalid_input", "machine_unavailable", "machine_config_changed", "machine_credentials_unavailable",
+  "machine_busy", "machine_cancelled", "machine_timed_out", "machine_execution_failed",
+] as const;
+export type MachineErrorCode = (typeof MACHINE_ERROR_CODES)[number];
+
+/** Fixed messages only: never attach causes, SSH diagnostics, credentials or host paths. */
+export class MachineExecutionError extends Error {
+  constructor(readonly code: MachineErrorCode) { super(code); this.name = "MachineExecutionError"; }
+}
+
+export const MACHINE_RESULT_MAX_BYTES = 65_536;
+export const MACHINE_OUTPUT_MAX_BYTES = 12_000;
+export const machineListArgsSchema = z.object({}).strict();
+export const machineExecArgsSchema = z.object({
+  targetId: targetIdSchema,
+  configVersion: targetRevisionSchema,
+  command: z.string().max(16_384).refine(value => value.trim().length > 0 && !value.includes("\0")),
+  timeoutMs: z.number().finite().int().min(1).max(3_600_000).optional(),
+}).strict();
+export const machineInvocationSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("list"), args: machineListArgsSchema }).strict(),
+  z.object({ operation: z.literal("exec"), args: machineExecArgsSchema }).strict(),
+]);
+
+const machineSummarySchema = z.object({
+  targetId: targetIdSchema, displayName: z.string().min(1).max(120), configVersion: targetRevisionSchema,
+  host: z.string().min(1).max(253), user: z.string().min(1).max(65), port: z.number().int().min(1).max(65_535),
+}).strict();
+const machineListResultSchema = z.object({ machines: z.array(machineSummarySchema).max(1024) }).strict();
+export const machineExecResultSchema = z.object({
+  exitCode: z.number().int().min(0).max(255).nullable(),
+  stdout: z.string().max(MACHINE_RESULT_MAX_BYTES), stderr: z.string().max(MACHINE_RESULT_MAX_BYTES),
+  truncated: z.boolean(), timedOut: z.boolean(), cancelled: z.boolean(),
+}).strict().refine(value => Buffer.byteLength(value.stdout, "utf8") + Buffer.byteLength(value.stderr, "utf8") <= MACHINE_OUTPUT_MAX_BYTES,
+  "machine_output_too_large");
+export const machineResultSchema = z.union([machineListResultSchema, machineExecResultSchema]).refine(
+  value => Buffer.byteLength(JSON.stringify(value), "utf8") <= MACHINE_RESULT_MAX_BYTES,
+  "machine_result_too_large",
+);
+export type MachineExecArgs = z.output<typeof machineExecArgsSchema>;
+export type MachineExecResult = z.output<typeof machineExecResultSchema>;

@@ -44,6 +44,7 @@ import { LinkError } from "./link-protocol.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
+import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
   dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
@@ -53,6 +54,7 @@ export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
   readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config", trace: "run.trace",
   events: "run.events",
+  machineInvoke: "machines.invoke",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
 export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed"] as const;
@@ -88,6 +90,8 @@ const authContext = { runRef, runtimeRunId: id256, executionRunId: id256, callId
 export const linkSchemas = {
   dispatchParams: z.object({
     runRef, input: jsonObject,
+    /** Presence grants account machine tools; the parent retains the actual account port. */
+    machines: z.boolean().optional(),
     personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite() }).strict().nullable(),
     privateModel: z.object({
       grantId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
@@ -103,6 +107,11 @@ export const linkSchemas = {
   }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
   runRefParams: z.object({ runRef }).strict(),
+  machineParams: z.discriminatedUnion("operation", [
+    z.object({ runRef, operation: z.literal("list"), args: machineListArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("exec"), args: machineExecArgsSchema }).strict(),
+  ]),
+  machineResult: machineResultSchema,
   dispatched: z.object({ runtimeRunId: id256, taskId: id256 }).strict(),
   status: z.object({ status: z.string().min(1).max(64) }).strict(),
   empty: z.object({}).strict(),
@@ -295,6 +304,8 @@ export interface ExecutorLinkServer {
      * The executor retries the same seq when this rejects.
      */
     events?: (batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void;
+    /** Host-only port bound to the task caller's account. Never serialized to the executor. */
+    machines?: MachineExecutionPort;
     /**
      * Run inside this durable private session (same Runtime session and working directory across runs and executor
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
@@ -331,6 +342,8 @@ interface RunEntry {
   grantId: string | null;
   trace: ((steps: TraceWireStep[]) => void) | null;
   events: ((batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void) | null;
+  machines: MachineExecutionPort | null;
+  machineAbort: AbortController;
 }
 interface Session {
   channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
@@ -382,6 +395,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       tombstones.set(ref, "executor_disconnected");
       if (tombstones.size > MAX_TOMBSTONES) tombstones.delete(tombstones.keys().next().value!);
       entry.refused = true;
+      entry.machineAbort.abort();
       if (entry.grantId !== null) {
         try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
         entry.grantId = null;
@@ -433,6 +447,27 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   }
 
   function registerHandlers(session: Session, channel: LinkChannel): void {
+    channel.register(PARENT_METHODS.machineInvoke, {
+      params: linkSchemas.machineParams, result: linkSchemas.machineResult, codes: [...MACHINE_ERROR_CODES],
+      async handler(p, ctx) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null || entry.machines === null || entry.machineAbort.signal.aborted) throw new MachineExecutionError("machine_unavailable");
+        if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new MachineExecutionError("machine_timed_out");
+        const expiry = new AbortController();
+        const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer.unref?.();
+        const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
+        try {
+          const result = await entry.machines.invoke(p.operation, p.args, { signal, deadlineAt: entry.deadlineAt });
+          if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new MachineExecutionError("machine_cancelled");
+          if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new MachineExecutionError("machine_timed_out");
+          return linkSchemas.machineResult.parse(result);
+        } catch (error) {
+          if (error instanceof MachineExecutionError) throw new MachineExecutionError(error.code);
+          throw new MachineExecutionError("machine_execution_failed");
+        } finally { clearTimeout(timer); }
+      },
+    });
     channel.register("personal.bindRun", {
       params: linkSchemas.bindParams, result: linkSchemas.empty, codes: ["personal_binding_invalid"],
       async handler(p, ctx) {
@@ -610,7 +645,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   return {
     isLive: () => current !== null && current.live && !current.ended,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
-    async dispatchRun({ input, personal, privateModel, trace, events, session: privateSession }) {
+    async dispatchRun({ input, personal, privateModel, trace, events, machines, session: privateSession }) {
+      if (machines !== undefined && personal === null) throw new ExecutorLinkError("executor_call_failed");
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
         throw new ExecutorLinkError("executor_call_failed");
       }
@@ -621,11 +657,12 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null };
+      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       try {
         const started = await rpc(session, "run.dispatch", {
           runRef: ref, input,
+          ...(machines === undefined ? {} : { machines: true }),
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
           privateModel: grantId === null || privateModel === undefined || privateModel === null ? null : {
@@ -639,6 +676,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         }, linkSchemas.dispatched);
         return { runRef: ref, ...started };
       } catch (error) {
+        entry.machineAbort.abort();
         if (entry.grantId !== null) {
           try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
           entry.grantId = null;
@@ -664,7 +702,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       return await rpc(session, "run.status", { runRef: ref }, linkSchemas.status);
     },
     async cancelRun(ref) {
-      const { session } = ownRun(ref);
+      const { session, entry } = ownRun(ref);
+      entry.machineAbort.abort();
       await rpc(session, "run.cancel", { runRef: ref }, linkSchemas.empty);
     },
     async awaitRun(ref) {
@@ -673,6 +712,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     },
     releaseRun(ref) {
       const entry = current?.runs.get(ref);
+      entry?.machineAbort.abort();
       if (entry?.grantId) {
         try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
         entry.grantId = null;

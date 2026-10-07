@@ -47,6 +47,7 @@ import { AccountHttp } from "../accounts/http.ts";
 import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
+import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
 import { bindParentLinkRunEventsSink, stampPersonalRunRound } from "../app.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
@@ -550,6 +551,7 @@ export async function startAdminConsole(options: {
     void knowledgeProvisioner.reconcile();
   };
   let personalService: PersonalToolsService | null = null;
+  let machineDirectory: AccountMachineDirectory | null = null;
   let channelCoordinator: ChannelTaskCoordinator | null = null;
   let channelLedger: ChannelTaskLedger | null = null;
   const closeChannelTasks = (): void => {
@@ -588,12 +590,14 @@ export async function startAdminConsole(options: {
       const directory = agentDirectory = new TenantAgentDirectory(options.paths, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
       const rehearsal = resolvePersonalRehearsal(process.env, options.personalRehearsal);
+      const machines = machineDirectory = new AccountMachineDirectory(options.paths, userId => registry.accounts().getUser(userId)?.enabled === true);
       if (rehearsal.warning !== null) console.warn(`VoxLoom ${rehearsal.warning}`);
       if (rehearsal.enabled) console.warn("VoxLoom 个人任务演练模式已开启：不连接 DWS，不执行任何真实个人操作。");
       personalService = new PersonalToolsService({
         rehearsal: rehearsal.enabled,
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
+        machines: userId => machines.forUser(userId),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths, executor: { link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
@@ -731,6 +735,7 @@ export async function startAdminConsole(options: {
         executorLink?.stop();
         await personalService?.drain().catch(() => {});
         personalService?.close();
+        machineDirectory?.close();
         bindParentLinkRunEventsSink(null);
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
         await closeRuntime();
@@ -747,6 +752,7 @@ export async function startAdminConsole(options: {
     executorLink?.stop();
     await personalService?.drain().catch(() => {});
     personalService?.close();
+    machineDirectory?.close();
     bindParentLinkRunEventsSink(null);
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     await closeRuntime();
