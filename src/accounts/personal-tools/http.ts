@@ -5,7 +5,7 @@ import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, personalAgentGrantsSchema, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
 } from "./http-contract.ts";
@@ -96,6 +96,7 @@ export interface PersonalRunEventsPort {
 type Route =
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" }
   | { kind: "scheduleRuns"; id: string }
+  | { kind: "agentGrants"; agentId: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
   | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
@@ -109,6 +110,8 @@ function route(path: string, method: string): Route {
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
+  const grants = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/grants$/.exec(path);
+  if (grants && method === "GET") return { kind: "agentGrants", agentId: grants[1]! };
   const schedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/(runs|pause|resume|delete)$/.exec(path);
   if (schedule) {
     if (schedule[2] === "runs" && method === "GET") return { kind: "scheduleRuns", id: input(personalUuidSchema, schedule[1]) };
@@ -243,13 +246,14 @@ export class PersonalHttp {
   private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
   private readonly runEvents: PersonalRunEventsPort | null;
   private readonly schedules: PersonalSchedulesPort | null;
+  private readonly ownedAgentGrants: ((userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null) | null;
 
   /**
    * `agents` lists the Agents the caller may use (the chat directory projection). The route lives here, not in a separate
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort }) {
+  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -262,6 +266,7 @@ export class PersonalHttp {
     this.agents = options.agents ?? null;
     this.runEvents = options.runEvents ?? null;
     this.schedules = options.schedules ?? null;
+    this.ownedAgentGrants = options.ownedAgentGrants ?? null;
   }
 
   #user(request: Request, previous?: string): string {
@@ -393,6 +398,13 @@ export class PersonalHttp {
         case "tasks": return await reply(() => filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
         case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
         case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return cappedAgents(this.agents(userId), userId); }, personalAgentsSchema);
+        case "agentGrants": return await reply(async () => {
+          if (this.ownedAgentGrants === null) throw new Error("grants unavailable");
+          // An Agent the caller does not own looks exactly like a missing one.
+          const groups = this.ownedAgentGrants(userId, selected.agentId);
+          if (groups === null) return fail("not_found");
+          return { groups };
+        }, personalAgentGrantsSchema);
         case "schedules": return await reply(async () => ({ schedules: this.#named(this.#schedules().list(userId), userId) }), personalSchedulesSchema);
         case "scheduleRuns": {
           const limit = runsQuery(url);

@@ -116,3 +116,65 @@ test("console: bearer reaches groups, session cookie is refused", async () => {
   const denied = await fetch(`${console.origin}/api/admin/v1/groups`, { headers: { cookie: `voxloom_session=${session.sessionToken}` } });
   expect(denied.status).toBe(403);
 });
+
+// ---- group -> Agent grants through the operator API ----
+import { mkdirSync, realpathSync } from "node:fs";
+import { AgentCatalog } from "../src/accounts/agent-catalog.ts";
+
+async function grantFixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-grants-api-")));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
+  const owner = await user(registry, "owner"), member = await user(registry, "member");
+  mkdirSync(join(root, "users", owner), { recursive: true });
+  const tenant = Registry.open(join(root, "users", owner, "registry.sqlite")); cleanups.push(() => tenant.close());
+  const agent = tenant.createAgent({ displayName: "Owner helper", modelId: "secret-model", instructions: "SECRET-INSTRUCTIONS", pzoneAccess: "off" });
+  const catalog = new AgentCatalog(paths, registry.accounts());
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await handleAccountAdminRequest(new Request(`http://x/api/admin/v1${path}`, { method, headers: { "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), registry, { catalog });
+    return { status: response!.status, body: await response!.json() as any };
+  };
+  return { registry, owner, member, agent, tenant, call };
+}
+test("grants API: PUT validates every ref against the catalog, GET /groups/:id lists sanitized agents with missing flags", async () => {
+  const f = await grantFixture();
+  const group = (await f.call("POST", "/groups", { name: "Team" })).body as AccountGroup;
+  const ok = await f.call("PUT", `/groups/${group.groupId}/agents`, { agents: [{ ownerAccountId: f.owner, agentId: f.agent.agentId }] });
+  expect(ok.status).toBe(200);
+  expect(ok.body.agents).toEqual([{ ownerAccountId: f.owner, ownerDisplayName: "owner", agentId: f.agent.agentId, name: "Owner helper",
+    serviceProfile: expect.any(Object), enabled: true, revision: f.agent.revision, pzoneAccess: "off" }]);
+  expect(JSON.stringify(ok.body)).not.toMatch(/SECRET|secret-model/);
+  for (const bad of [[{ ownerAccountId: f.owner, agentId: "ghost" }], [{ ownerAccountId: "ghost-owner", agentId: f.agent.agentId }], [{ ownerAccountId: f.owner }]]) {
+    expect((await f.call("PUT", `/groups/${group.groupId}/agents`, { agents: bad })).status).toBe(400);
+  }
+  expect((await f.call("PUT", `/groups/${group.groupId}/agents`, { agents: [], extra: 1 })).status).toBe(400);
+  expect((await f.call("PUT", `/groups/nope/agents`, { agents: [] })).status).toBe(404);
+  expect((await f.call("GET", `/groups/${group.groupId}`)).body.agents).toHaveLength(1);
+  f.tenant.setAgentEnabled(f.agent.agentId, false, f.agent.revision);
+  expect((await f.call("GET", `/groups/${group.groupId}`)).body.agents[0]).toMatchObject({ enabled: false });
+  f.registry.accounts().setGroupAgents(group.groupId, [{ ownerAccountId: f.owner, agentId: "deleted-later" }]);
+  expect((await f.call("GET", `/groups/${group.groupId}`)).body.agents).toEqual([{ ownerAccountId: f.owner, agentId: "deleted-later", missing: true }]);
+});
+test("catalog endpoint and the account's effective Agents", async () => {
+  const f = await grantFixture();
+  const catalog = await f.call("GET", "/agent-catalog");
+  expect(catalog.status).toBe(200);
+  expect(catalog.body.agents.map((row: any) => row.agentId)).toEqual([f.agent.agentId]);
+  expect(JSON.stringify(catalog.body)).not.toMatch(/SECRET|secret-model/);
+  const group = (await f.call("POST", "/groups", { name: "Team" })).body as AccountGroup;
+  await f.call("PUT", `/groups/${group.groupId}/members`, { userIds: [f.member] });
+  await f.call("PUT", `/groups/${group.groupId}/agents`, { agents: [{ ownerAccountId: f.owner, agentId: f.agent.agentId }] });
+  const effective = await f.call("GET", `/users/${f.member}`);
+  expect(effective.status).toBe(200);
+  expect(effective.body).toMatchObject({ userId: f.member, effectiveAgents: [{ agentId: f.agent.agentId, groups: [{ groupId: group.groupId, name: "Team" }] }] });
+  expect((await f.call("GET", `/users/${f.owner}`)).body.effectiveAgents).toEqual([]);
+  expect((await f.call("GET", "/users/ghost")).status).toBe(404);
+});
+test("the gateway refuses the catalog to non-operators", async () => {
+  const { proxyAccountRequest } = await import("../src/accounts/gateway.ts");
+  const auth = { user: () => ({ userId: "u1", username: "u", displayName: "u", enabled: true }) } as never;
+  const response = await proxyAccountRequest(new Request("http://x/api/admin/v1/agent-catalog", { headers: { "x-voxloom-account-id": "u1" } }), { auth, workers: { ensure: async () => { throw new Error("must not be reached"); } } as never, kind: "console" });
+  expect(response.status).toBe(403);
+});

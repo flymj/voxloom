@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { Registry } from "../storage/registry.ts";
 import { accountFailure, accountJson, readAccountJson } from "./http.ts";
+import type { AgentCatalog, CatalogRow } from "./agent-catalog.ts";
+import { GROUP_AGENT_LIMIT, type AccountGroup, type AgentGrantRef } from "./store.ts";
 
 const invitationSchema = z.object({
   maxUses: z.number().int().min(1).max(1000).optional(),
@@ -15,17 +17,41 @@ const groupMembersSchema = z.object({
   userIds: z.array(z.string().min(1).max(128)).max(1000)
     .refine((ids) => new Set(ids).size === ids.length, "userIds must be unique"),
 }).strict();
+const groupAgentsSchema = z.object({
+  agents: z.array(z.object({ ownerAccountId: z.string().min(1).max(128), agentId: z.string().min(1).max(128) }).strict()).max(GROUP_AGENT_LIMIT),
+}).strict();
 const emptySchema = z.object({}).strict();
 
 export async function handleAccountAdminRequest(
   request: Request,
   registry: Registry,
-  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void } = {},
+  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog } = {},
 ): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!/^\/api\/admin\/v1\/(users|invitations|groups)(?:\/|$)/u.test(path)) return null;
+  if (!/^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog)(?:\/|$)/u.test(path)) return null;
   try {
     const accounts = registry.accounts();
+    const catalog = options.catalog;
+    /** Grants resolved through the catalog; an Agent that no longer exists stays visible as `missing` so the operator can drop it. */
+    const grantRows = (refs: AgentGrantRef[]): Array<CatalogRow | (AgentGrantRef & { missing: true })> =>
+      refs.map((ref) => catalog?.get(ref) ?? { ...ref, missing: true as const });
+    const withAgents = (group: AccountGroup) => ({ ...group, agents: grantRows(accounts.listGroupAgents(group.groupId)) });
+    if (request.method === "GET" && path === "/api/admin/v1/agent-catalog") return accountJson(200, { agents: catalog?.rows() ?? [] });
+    const userRead = path.match(/^\/api\/admin\/v1\/users\/([^/]+)$/u);
+    if (userRead !== null && request.method === "GET") {
+      const user = accounts.getUser(decodeURIComponent(userRead[1]!));
+      if (user === null) return accountJson(404, { code: "not_found", message: "Account not found." });
+      // Derived from memberships only: which granted Agents this account can use and through which groups.
+      const via = new Map<string, { ref: AgentGrantRef; groups: Array<{ groupId: string; name: string }> }>();
+      for (const group of accounts.groupsOf(user.userId)) {
+        for (const ref of accounts.listGroupAgents(group.groupId)) {
+          const key = JSON.stringify([ref.ownerAccountId, ref.agentId]);
+          (via.get(key) ?? via.set(key, { ref, groups: [] }).get(key)!).groups.push(group);
+        }
+      }
+      const effectiveAgents = [...via.values()].flatMap(({ ref, groups }) => { const row = catalog?.get(ref); return row === undefined || row === null ? [] : [{ ...row, groups }]; });
+      return accountJson(200, { ...user, effectiveAgents });
+    }
     if (request.method === "GET" && path === "/api/admin/v1/users") {
       return accountJson(200, accounts.listUsers());
     }
@@ -57,13 +83,23 @@ export async function handleAccountAdminRequest(
       options.onGroupMembersChanged?.(groupId);
       return accountJson(200, group);
     }
+    const groupAgents = path.match(/^\/api\/admin\/v1\/groups\/([^/]+)\/agents$/u);
+    if (groupAgents !== null && request.method === "PUT") {
+      const groupId = decodeURIComponent(groupAgents[1]!);
+      const body = groupAgentsSchema.parse(await readAccountJson(request, 32 * 1024));
+      if (accounts.getGroup(groupId) === null) return accountJson(404, { code: "not_found", message: "Group not found." });
+      // Every ref must be an existing local Agent of an enabled account: the operator picks from the catalog, never by guess.
+      if (body.agents.some((ref) => catalog?.get(ref) == null)) return accountJson(400, { code: "invalid_agent", message: "One or more Agents do not exist or belong to a disabled account." });
+      accounts.setGroupAgents(groupId, body.agents);
+      return accountJson(200, withAgents(accounts.getGroup(groupId)!));
+    }
     const groupMatch = path.match(/^\/api\/admin\/v1\/groups\/([^/]+)$/u);
     if (groupMatch !== null) {
       const groupId = decodeURIComponent(groupMatch[1]!);
       const missing = () => accountJson(404, { code: "not_found", message: "Group not found." });
       if (request.method === "GET") {
         const group = accounts.getGroup(groupId);
-        return group === null ? missing() : accountJson(200, group);
+        return group === null ? missing() : accountJson(200, withAgents(group));
       }
       if (request.method === "PATCH") {
         const body = groupPatchSchema.parse(await readAccountJson(request, 8 * 1024));

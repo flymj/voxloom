@@ -1,13 +1,13 @@
-// U1: GET /api/auth/v1/agents. Real TenantAgentDirectory + real registries; the task service is a stub (never reached).
+// GET /api/auth/v1/agents is grants ∪ own Agents. Real catalog + real registries; the task service is a stub (never reached).
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountHttp } from "../src/accounts/http.ts";
-import { personalAgentViews } from "../src/accounts/personal-tools/agents.ts";
+import { AgentCatalog } from "../src/accounts/agent-catalog.ts";
+import { PersonalAgentResolver } from "../src/accounts/personal-tools/agents.ts";
 import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
 import type { PersonalHttpService } from "../src/accounts/personal-tools/http-contract.ts";
-import { TenantAgentDirectory } from "../src/chat/directory.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 
@@ -39,14 +39,14 @@ async function fixture() {
   const bobPublic = bobRegistry.createAgent({ displayName: "Bob public", modelId: "local:model", pzoneAccess: "public" });
   const platformPublic = platform.createAgent({ displayName: "Platform public", modelId: "local:model", pzoneAccess: "public" });
   const platformPrivate = platform.createAgent({ displayName: "Platform private", modelId: "local:model", pzoneAccess: "off" });
-  const directory = new TenantAgentDirectory(paths, accounts);
+  const resolver = new PersonalAgentResolver(new AgentCatalog(paths, accounts), accounts);
   const service = new Proxy({}, { get: () => () => { throw new Error("service must not be reached"); } }) as PersonalHttpService;
   const auth = new AccountHttp(accounts, origin);
-  const http = new PersonalHttp({ origin, auth, service, agents: userId => personalAgentViews(directory, userId) });
+  const http = new PersonalHttp({ origin, auth, service, agents: userId => resolver.list(userId), ownedAgentGrants: (userId, agentId) => resolver.grantsOfOwnAgent(userId, agentId) });
   const get = (session: typeof alice | null) => http.handle(new Request(origin + AGENTS, {
     headers: session ? { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId } : {},
   }));
-  return { alice, bob, aliceMine, aliceShared, bobPrivate, bobPublic, platformPublic, platformPrivate, directory, http, get, accounts };
+  return { alice, bob, aliceMine, aliceShared, bobPrivate, bobPublic, platformPublic, platformPrivate, resolver, http, get, accounts, aliceRegistry, bobRegistry };
 }
 
 test("the agents endpoint requires an authenticated session", async () => {
@@ -59,21 +59,72 @@ test("the agents endpoint requires an authenticated session", async () => {
   expect(withQuery!.status).toBe(400);
 });
 
-test("lists own, shared and public Agents and never another user's private Agent", async () => {
+const list = async (f: Awaited<ReturnType<typeof fixture>>, session: typeof f.alice) => (await (await f.get(session))!.json() as Array<{ agentId: string; name: string; ownerAccountId: string }>).map(item => item.agentId);
+
+test("without grants the list is only the caller's own Agents: PZone public and shared Agents are absent", async () => {
   const f = await fixture();
-  const alice = await (await f.get(f.alice))!.json() as Array<{ agentId: string; name: string; access: string }>;
-  const ids = alice.map(a => a.agentId);
-  expect(ids).toContain(f.aliceMine.agentId);
-  expect(ids).toContain(f.aliceShared.agentId);
-  expect(ids).toContain(f.bobPublic.agentId);
-  expect(ids).toContain(f.platformPublic.agentId);
-  expect(ids).not.toContain(f.bobPrivate.agentId);
-  expect(ids).not.toContain(f.platformPrivate.agentId);
-  const bob = await (await f.get(f.bob))!.json() as Array<{ agentId: string }>;
-  const bobIds = bob.map(a => a.agentId);
-  expect(bobIds).toContain(f.bobPrivate.agentId);
-  expect(bobIds).toContain(f.aliceShared.agentId);
-  expect(bobIds).not.toContain(f.aliceMine.agentId);
+  const alice = await list(f, f.alice);
+  expect(alice.sort()).toEqual([f.aliceMine.agentId, f.aliceShared.agentId].sort());
+  expect(alice).not.toContain(f.bobPublic.agentId);
+  expect(alice).not.toContain(f.platformPublic.agentId);
+  expect((await list(f, f.bob)).sort()).toEqual([f.bobPrivate.agentId, f.bobPublic.agentId].sort());
+});
+test("a granted Agent appears even with PZone off, own Agents come first, and a revoked grant disappears", async () => {
+  const f = await fixture();
+  const group = f.accounts.createGroup({ name: "Team" });
+  f.accounts.setGroupMembers(group.groupId, [f.alice.user.userId]);
+  f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.bob.user.userId, agentId: f.bobPrivate.agentId }]);
+  const granted = await list(f, f.alice);
+  expect(granted).toContain(f.bobPrivate.agentId);
+  expect(granted.slice(0, 2).sort()).toEqual([f.aliceMine.agentId, f.aliceShared.agentId].sort());
+  expect(await list(f, f.bob)).not.toContain(f.aliceMine.agentId);
+  f.accounts.setGroupAgents(group.groupId, []);
+  expect(await list(f, f.alice)).not.toContain(f.bobPrivate.agentId);
+});
+test("a grant whose Agent is disabled, deleted or whose owner is disabled is dropped, and the platform pseudo-owner never appears", async () => {
+  const f = await fixture();
+  const group = f.accounts.createGroup({ name: "Team" });
+  f.accounts.setGroupMembers(group.groupId, [f.alice.user.userId]);
+  f.accounts.setGroupAgents(group.groupId, [
+    { ownerAccountId: f.bob.user.userId, agentId: f.bobPrivate.agentId }, { ownerAccountId: f.bob.user.userId, agentId: "missing-agent" },
+    { ownerAccountId: "00000000-0000-4000-8000-000000000000", agentId: f.platformPublic.agentId }]);
+  expect(await list(f, f.alice)).toContain(f.bobPrivate.agentId);
+  f.bobRegistry.setAgentEnabled(f.bobPrivate.agentId, false, f.bobPrivate.revision);
+  expect(await list(f, f.alice)).not.toContain(f.bobPrivate.agentId);
+  f.bobRegistry.setAgentEnabled(f.bobPrivate.agentId, true, f.bobPrivate.revision + 1);
+  expect(await list(f, f.alice)).toContain(f.bobPrivate.agentId);
+  f.accounts.setUserEnabled(f.bob.user.userId, false);
+  expect(await list(f, f.alice)).not.toContain(f.bobPrivate.agentId);
+  expect(await list(f, f.alice)).not.toContain(f.platformPublic.agentId);
+});
+test("the resolver's get is the same visibility as list (one definition)", async () => {
+  const f = await fixture();
+  const group = f.accounts.createGroup({ name: "Team" });
+  f.accounts.setGroupMembers(group.groupId, [f.alice.user.userId]);
+  const ref = { ownerAccountId: f.bob.user.userId, agentId: f.bobPrivate.agentId };
+  expect(f.resolver.get(f.alice.user.userId, ref)).toBeNull();
+  f.accounts.setGroupAgents(group.groupId, [ref]);
+  expect(f.resolver.get(f.alice.user.userId, ref)).toMatchObject({ agentId: f.bobPrivate.agentId, revision: f.bobPrivate.revision });
+  expect(f.resolver.get(f.bob.user.userId, { ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId })).toBeNull();
+  expect(f.resolver.get(f.alice.user.userId, { ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId })).not.toBeNull();
+});
+test("owner grants route: the owner sees the group names, anyone else gets the same 404 as a missing Agent", async () => {
+  const f = await fixture();
+  const one = f.accounts.createGroup({ name: "One" }), two = f.accounts.createGroup({ name: "Two" });
+  f.accounts.setGroupAgents(one.groupId, [{ ownerAccountId: f.bob.user.userId, agentId: f.bobPublic.agentId }]);
+  f.accounts.setGroupAgents(two.groupId, [{ ownerAccountId: f.bob.user.userId, agentId: f.bobPublic.agentId }]);
+  const call = async (session: typeof f.alice | null, agentId: string, method = "GET") => (await f.http.handle(new Request(origin + AGENTS + "/" + agentId + "/grants", {
+    method, headers: session ? { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin } : {} })))!;
+  const own = await call(f.bob, f.bobPublic.agentId);
+  expect(own.status).toBe(200);
+  expect(own.headers.get("cache-control")).toBe("no-store");
+  expect(await own.json()).toEqual({ groups: [{ groupId: one.groupId, name: "One" }, { groupId: two.groupId, name: "Two" }] });
+  expect(await (await call(f.bob, f.bobPrivate.agentId)).json()).toEqual({ groups: [] });
+  const foreign = await call(f.alice, f.bobPublic.agentId), missing = await call(f.alice, "no-such-agent");
+  expect([foreign.status, missing.status]).toEqual([404, 404]);
+  expect(await foreign.json()).toEqual(await missing.json());
+  expect((await call(null, f.bobPublic.agentId)).status).toBe(401);
+  expect((await call(f.bob, f.bobPublic.agentId, "POST")).status).toBe(404);
 });
 
 test("each item has exactly the public fields, a revision, and leaks no configuration", async () => {
