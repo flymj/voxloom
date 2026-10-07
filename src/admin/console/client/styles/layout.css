@@ -494,16 +494,28 @@
 .config-switch > button { flex-shrink:0; }
 
 /* Concentrated Agent desk: persistent chooser, common controls, folded extras. */
-.agent-config-desk { display:grid; grid-template-columns:minmax(190px, .28fr) minmax(0, 1fr); gap:16px; align-items:start; }
-.agent-config-rail { position:sticky; top:12px; display:flex; flex-direction:column; gap:10px; padding:12px; border:1px solid var(--line); background:var(--surface); border-radius:3px; min-width:0; max-height:calc(100dvh - 165px); }
-.agent-config-rows { overflow:auto; min-height:0; }
-.agent-config-choice { display:flex; align-items:center; gap:9px; width:100%; padding:10px 6px; border-bottom:1px solid var(--line); text-align:left; }
-.agent-config-choice.selected { background:var(--tint); box-shadow:inset 2px 0 var(--accent); }
+.agent-config-desk { display:flex; flex-direction:column; gap:10px; max-width:1280px; min-width:0; padding:0 14px 16px; box-sizing:border-box; }
+/* Agent switcher: one bar above the setup (no side column). Chips scroll horizontally; tools sit on the right. */
+.agent-config-rail { display:flex; align-items:center; gap:10px; padding:6px 10px; border:1px solid var(--line); background:var(--surface); border-radius:3px; min-width:0; }
+.agent-config-rows { display:flex; gap:6px; flex:1; min-width:0; overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:thin; }
+.agent-config-tools { display:flex; align-items:center; gap:8px; flex:0 0 auto; }
+.agent-config-tools input[type=search] { width:150px; min-height:30px; padding:4px 8px; }
+.agent-config-choice { display:flex; align-items:center; gap:7px; flex:0 0 auto; max-width:240px; padding:4px 10px 4px 5px; border:1px solid var(--line); border-radius:18px; background:var(--surface); text-align:left; }
+.agent-config-choice .portrait, .agent-config-choice svg, .agent-config-choice img { width:24px; height:24px; flex:0 0 24px; }
+.agent-config-choice.selected { background:var(--tint); border-color:var(--accent); box-shadow:none; }
 .agent-config-choice > span:last-child { min-width:0; }
 .agent-config-choice strong, .agent-config-choice small { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .agent-config-choice strong { font-size:12px; }
-.agent-config-choice small { font-size:12px; color:var(--muted); margin-top:3px; }
-.agent-config-dense.page { padding:0; min-width:0; max-height:calc(100dvh - 145px); overflow:auto; scrollbar-gutter:stable; }
+.agent-config-choice small { font-size:10px; color:var(--muted); margin-top:1px; }
+.agent-config-dense.page { padding:0; min-width:0; }
+/* Inside the desk column the setup and its binding card take the full width; .page centring would shrink them. */
+.agent-config-desk > .page { margin:0; width:100%; max-width:none; }
+.agent-config-dense .agent-binding-lock, .agent-config-dense .agent-bindings-inline, .agent-bindings-inline .form-panel, .agent-bindings-inline .editor-form { width:100%; max-width:none; }
+.agent-config-dense .agent-capability-checks + .hint { margin:0 0 10px; }
+.agent-config-dense .editor-form { max-width:none; }
+/* Disclosure toggles are plain checkbox lines with their note beneath, not full-width cards. */
+.agent-config-dense .config-section > .check-row { display:flex; width:auto; min-height:0; margin:8px 0 0; padding:2px 0; border:0; background:none; font-size:12px; }
+.agent-config-dense .config-section > .check-row + .hint { margin:0 0 0 22px; font-size:11px; }
 .agent-config-dense > .page-head { position:sticky; top:0; z-index:2; background:var(--canvas); padding:8px 0; margin-bottom:8px; }
 .agent-config-dense .editor-layout { display:flex; flex-direction:column; gap:10px; }
 .agent-config-dense .editor-form, .agent-config-dense .form-panel { width:100%; min-width:0; padding:0; }
@@ -532,12 +544,12 @@
 .agent-bindings-inline p { margin:5px 0; }
 .agent-config-dense .page-foot { margin-top:10px; font-size:12px; }
 @media (max-width:1000px) {
- .agent-config-desk { grid-template-columns:minmax(160px, .3fr) minmax(0, 1fr); gap:10px; }
  .agent-common-grid { grid-template-columns:1fr; }
 }
 @media (max-width:700px) {
- .agent-config-desk { grid-template-columns:1fr; }
- .agent-config-rail { position:static; max-height:200px; }
+ .agent-config-rail { flex-wrap:wrap; }
+ .agent-config-tools { width:100%; }
+ .agent-config-tools input[type=search] { flex:1; width:auto; }
 }
 
 .agent-avatar-line { display:flex; align-items:center; gap:12px; margin-bottom:8px; }
@@ -550,3 +562,13 @@
 .agent-skills-fold { margin:8px 0; }
 .agent-skills-fold > summary { cursor:pointer; color:var(--accent); padding:8px 0; font-size:12px; font-weight:550; }
 @media (max-width:700px) { .agent-config-dense.page { max-height:none; overflow:visible; } }
+
+/* Knowledge bases in the dense setup: a multi-column checklist inside a bounded, scrollable box. */
+.agent-config-dense .kb-picker-list { max-height:240px; overflow:auto; overscroll-behavior:contain; border:1px solid var(--line); border-radius:3px; padding:4px 8px; }
+.agent-config-dense .kb-group { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:0 12px; }
+.agent-config-dense .kb-group h4 { grid-column:1 / -1; margin:6px 0 2px; font-size:11px; color:var(--muted); }
+.agent-config-dense .kb-row { display:flex; align-items:center; gap:6px; min-height:0; margin:0; padding:3px 2px; border:0; background:none; font-size:12px; }
+.agent-config-dense .kb-row .tag { font-size:10px; padding:0 4px; }
+.agent-config-dense .kb-picker > .buttons { display:flex; gap:6px; align-items:center; margin-top:6px; }
+.agent-config-dense .kb-picker > .buttons input { max-width:240px; }
+.agent-config-dense #field-knowloomKbs { max-height:160px; }

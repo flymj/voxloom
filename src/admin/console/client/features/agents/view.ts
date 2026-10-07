@@ -242,14 +242,15 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     renderRemote(); renderCapabilities(); refreshModels(); renderSkills();
     if (activeSection === "resources") { void loadSkills(); void loadKbs(); }
   });
+  const capabilityTitle = el("h3", "", "基础能力");
   const qcaReload = button("重新读取 QCA 目录", actions.reloadModels, "button small");
-  basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, qcaReload, remote, conversion, el("h3", "", "基础能力"));
+  basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, qcaReload, remote, conversion, capabilityTitle);
   const capabilities = el("div", "agent-capability-checks");
   for (const [capability, label] of [["assistant", "问答与协作"], ["coding", "编程任务"], ["exec", "执行任务"]] as const) capabilities.append(check("field-capability-" + capability, label, draft.capabilityPacks.includes(capability), checked => {
     if (draft.kind === "local") change({ capabilityPacks: checked ? [...draft.capabilityPacks.filter(value => value !== capability), capability] : draft.capabilityPacks.filter(value => value !== capability) });
   }));
   function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind === "qca"; control.checked = draft.capabilityPacks.includes(control.id.slice("field-capability-".length) as AgentDraft["capabilityPacks"][number]); } }
-  basic.append(capabilities, note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。已有 QCA 记录的模型与能力原值保留，编辑其他字段不会隐式升级。"));
+  const capabilityNote = note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。已有 QCA 记录的模型与能力原值保留，编辑其他字段不会隐式升级。"); basic.append(capabilities, capabilityNote);
   function modelChoices(): Array<[string, string]> {
     const choices: Array<[string, string]> = [["", "请选择模型"]];
     if (draft.modelId && !catalog.options.some(option => option.id === draft.modelId)) choices.push([draft.modelId, draft.modelId + "（当前模型，目录未返回）"]);
@@ -411,6 +412,12 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     const basicRows = Array.from(basic.children);
     const portraitLine = el("div", "agent-avatar-line"); portraitLine.append(portrait.parentNode!, portraitPreview);
     basic.replaceChildren(basicRows[0]!, portraitLine, ...basicRows.slice(1));
+    // Capabilities sit with knowledge and skills as one "能力范围" card, so basic info and model stay balanced.
+    resources.querySelector("h2")!.textContent = "能力范围";
+    resources.prepend(resources.querySelector("h2")!, capabilities, capabilityNote);
+    capabilityTitle.remove();
+    // The reload is a header action in the desk, not a row of its own above the form.
+    tools.prepend(reload);
     const common = el("div", "agent-common-grid");
     for (const key of ["basic", "model", "resources"]) {
       const section = sectionNodes.get(key)!; section.hidden = false; common.append(section);
