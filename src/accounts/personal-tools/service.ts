@@ -66,9 +66,11 @@ export interface PersonalExecutionWiring {
    * Never falls back to in-process execution.
    */
   executor?: {
+    /** Explicit single-user trust. This is not an OS isolation proof. */
+    mode?: "local" | "isolated";
     link: () => PersonalExecutorLink | null;
     /**
-     * Personal tasks start only while an executor session is live AND this resolves true; it also gates the account
+     * In isolated mode, personal tasks require a live session AND this report resolves true; it gates the account
      * readiness flag. Default (until E6 supplies the stored-report verifier): never verified. Tests inject `() => true`.
      */
     boundaryVerified?: PersonalBoundaryVerifier;
@@ -497,20 +499,21 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#store.close();
   }
   /**
-   * Executor-mode gate: "open" only when an executor session is live AND the boundary verification passed.
+   * Executor-mode gate: requires a live session and explicit local trust or a passed isolated boundary report.
    * Always "open" for in-process test mode and when no execution is wired (those have their own semantics).
    * Rehearsal: a live session is still required (ordinary Agent work runs in the executor) but the boundary report is not;
-   * whether the boundary IS verified then only decides the capabilities (see {@link #boundaryOk}).
+   * whether execution is trusted then only decides the capabilities (see {@link #executionTrusted}).
    */
   async #gate(target: ExecTarget | "required" | null): Promise<"open" | typeof PERSONAL_EXECUTOR_UNAVAILABLE | typeof PERSONAL_BOUNDARY_UNVERIFIED | typeof PERSONAL_DEDICATED_EXECUTOR_REQUIRED> {
     if (this.#executor === null) return "open";
     if (target === "required") return PERSONAL_DEDICATED_EXECUTOR_REQUIRED;
     if (target === null || target.link()?.isLive() !== true) return PERSONAL_EXECUTOR_UNAVAILABLE;
     if (this.#rehearsal) return "open";
-    return (await this.#boundaryOk(target)) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
+    return (await this.#executionTrusted(target)) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
   }
-  async #boundaryOk(target: ExecTarget | "required" | null): Promise<boolean> {
+  async #executionTrusted(target: ExecTarget | "required" | null): Promise<boolean> {
     if (target === null || target === "required") return false;
+    if (!target.dedicated && this.#executor?.mode === "local") return true;
     try { return (await target.boundaryVerified()) === true; } catch { return false; }
   }
   /** Selection rule: the user's dedicated executor if configured; else the shared one unless dedicated executors are required. */
@@ -531,7 +534,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (target === null || target === "required") return { dedicated: false, live: false, boundaryVerified: false };
     let live = false;
     try { live = target.link()?.isLive() === true; } catch { live = false; }
-    return { dedicated: target.dedicated, live, boundaryVerified: await this.#boundaryOk(target) };
+    return { dedicated: target.dedicated, live, boundaryVerified: this.#executor?.mode === "local" && !target.dedicated ? false : await this.#executionTrusted(target) };
   }
   #withRuntime(account: PersonalAccountView): PersonalAccountView {
     return account.provider === "dws" && this.#dws ? { ...account, runtime: this.#dws.runtimeView() } : account;
@@ -665,7 +668,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const gate = await this.#gate(target);
     const gateOpen = gate === "open";
     // Rehearsal tasks read-write only when the boundary is verified; a real task's open gate already implies it.
-    const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#boundaryOk(target));
+    const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#executionTrusted(target));
     const view = guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
@@ -707,7 +710,7 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：无法预留运行槽位", error); return; }
     this.#note(ids, "task.admitted", this.#rehearsal ? "任务已接收（演练模式）" : "任务已接收，准备执行", {
       agent: request.agent.agentId, agent_revision: request.agent.revision, source: request.source.provider,
-      actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified,
+      actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified && (target !== null && target !== "required" && target.dedicated || this.#executor?.mode !== "local"), execution_mode: target !== null && target !== "required" && target.dedicated ? "isolated" : this.#executor?.mode ?? "isolated",
       ...(this.#rehearsal ? { rehearsal: true } : {}),
       // The owner's own words: kept so the record shows what was actually asked.
       input: message,
@@ -831,7 +834,7 @@ export class PersonalToolsService implements PersonalHttpService {
       throw new Error("executor_unavailable");
     }
     // A rehearsal run that holds write capability needs the boundary to still be verified, exactly like a real run (whose gate checks it).
-    if (tracked.rehearsalWrite && !(await this.#boundaryOk(tracked.target))) {
+    if (tracked.rehearsalWrite && !(await this.#executionTrusted(tracked.target))) {
       this.#note(tracked, "run.gate_closed", "隔离边界不再有效，无法派发运行", { reason: PERSONAL_BOUNDARY_UNVERIFIED }, "error");
       throw new Error("executor_unavailable");
     }
@@ -848,7 +851,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const dispatch = link.dispatchRun({
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
-          if (!(await this.#boundaryOk(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
+          if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
           return await this.#machines!(tracked.userId).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.

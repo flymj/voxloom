@@ -10,7 +10,7 @@
  *   executor_secret_invalid   secret file missing, a symlink, not ours, or mode other than 0400/0600
  *   executor_root_invalid     executorRoot missing, a symlink, not ours, or group/world-writable
  *   executor_link_dir_own_uid the link socket's directory is owned by our own uid (we would be the admin).
- *                             TEST ONLY: VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1 relaxes exactly this check.
+ *                             VOXLOOM_EXECUTOR_MODE=local permits same-user self-use; the test seam also relaxes this check.
  * Other exits: 76 executor_link_unavailable (cannot connect/authenticate), 75 executor_link_lost (link dropped
  * after start: every local run is cancelled first; the service manager restarts the process), 1 executor_failed.
  *
@@ -155,7 +155,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
   const root = lstatOrNull(args["--data-dir"]);
   if (root === null || !root.isDirectory() || root.uid !== uid || (root.mode & 0o022) !== 0) throw new Refusal("executor_root_invalid");
   const linkDir = lstatOrNull(dirname(args["--link"]));
-  if (linkDir !== null && linkDir.uid === uid && process.env[SAME_UID_LINK_ENV] !== "1") throw new Refusal("executor_link_dir_own_uid");
+  if (linkDir !== null && linkDir.uid === uid && process.env[SAME_UID_LINK_ENV] !== "1" && process.env.VOXLOOM_EXECUTOR_MODE !== "local") throw new Refusal("executor_link_dir_own_uid");
   let text: string;
   try { text = readFileSync(args["--secret-file"], "utf8").trim(); } catch { throw new Refusal("executor_secret_invalid"); }
   if (text === "") throw new Refusal("executor_secret_invalid");

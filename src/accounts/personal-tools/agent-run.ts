@@ -67,7 +67,7 @@ export function buildPersonalAgentRun(options: {
    * True only for a dispatch the service made through a live executor link whose boundary verification passed at
    * dispatch time. Then the run asks for `["read","write"]`: the executor (which ignores any path from here) grants it
    * only inside its own per-run workspace. Anything else, including in-process test mode, stays `["read"]`. A rehearsal
-   * task (演练模式) needs no verified boundary to run, but it only gets `["read","write"]` when the boundary IS verified.
+   * task (演练模式) needs no verified boundary to run, but it only gets `["read","write"]` when the executor is trusted (explicit local mode or a verified isolated boundary).
    */
   executorVerified?: boolean;
 }): PersonalAgentRun {
