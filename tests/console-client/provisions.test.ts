@@ -179,9 +179,21 @@ describe("平台知识库供给", () => {
     expect(h.page.node.textContent).toContain("未在目录中");
     expect(h.byId("provision-knowledge-kb:kb-gone").checked).toBe(true); expect(h.byId("provision-knowledge-kb:kb-1").checked).toBe(true); expect(h.byId("provision-knowledge-kb:kb-2").checked).toBe(false);
     const faq = h.byId("provision-knowledge-kb:kb-2"); faq.checked = true; faq.dispatch("change");
-    const ops = h.byId("provision-knowledge-group:g2"); ops.checked = true; ops.dispatch("change");
+    // Groups are no longer a field of this form: the group grants provisions from 用户与授权, and saving keeps the current groups.
+    expect(h.page.node.querySelectorAll("input").some((n: any) => n.id.startsWith("provision-knowledge-group:"))).toBe(false);
     await click(h, "保存"); expect(writes(h)).toHaveLength(0); await click(h, "确认");
-    expect(writes(h)).toEqual([{ path: "/provisions/knowledge/k1", options: { method: "PUT", body: { label: "产品知识", sourceAccountId: "a1", kbIds: ["kb-1", "kb-2", "kb-gone"], groupIds: ["g1", "g2"] } } }]); h.dispose();
+    expect(writes(h)).toEqual([{ path: "/provisions/knowledge/k1", options: { method: "PUT", body: { label: "产品知识", sourceAccountId: "a1", kbIds: ["kb-1", "kb-2", "kb-gone"], groupIds: ["g1"] } } }]); h.dispose();
+  });
+  test("the editor shows the groups read-only with a link to 用户与授权", async () => {
+    const h = await knowHarness(); await h.page.refresh(); await click(h, "编辑知识库供给 k1");
+    expect(h.page.node.textContent).toContain("下发用户组"); expect(h.page.node.textContent).toContain("研发");
+    await click(h, "在用户与授权中管理用户组"); expect(h.navigations).toEqual(["#access/groups"]); h.dispose();
+  });
+  test("a new provision is written with no groups", async () => {
+    const h = await knowHarness(); await h.page.refresh(); await click(h, "新增知识库供给");
+    h.input("provision-knowledge-knowledgeId", "k9"); h.input("provision-knowledge-label", "新"); h.input("provision-knowledge-sourceAccountId", "a1", "change"); await flush();
+    const kb = h.byId("provision-knowledge-kb:kb-1"); kb.checked = true; kb.dispatch("change"); await click(h, "保存"); await click(h, "确认");
+    expect(writes(h).at(-1).options.body.groupIds).toEqual([]); h.dispose();
   });
   test("changing the source reloads the catalog and keeps the draft label", async () => {
     const h = await knowHarness(); await h.page.refresh(); await click(h, "新增知识库供给");

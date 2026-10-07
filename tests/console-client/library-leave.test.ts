@@ -14,7 +14,7 @@ const isPersonalKnowledgeRequest = (call: { path: string }) => call.path.include
 // session that can never own personal knowledge never accumulates one. Mutating
 // `discardDraft` to always refuse is what these tests catch.
 describe("leaving the personal knowledge page", () => {
-  test("an operator can leave a normalized legacy #library route and keep navigating", async () => {
+  test("an operator following a legacy #library link gets a recoverable not-found and keeps navigating", async () => {
     const h = await harness({
       stored: { "voxloom.console.token": "fake-operator-only" },
       transport: path => {
@@ -24,26 +24,19 @@ describe("leaving the personal knowledge page", () => {
     });
     h.button("操作者令牌").click(); await tick();
     h.button("使用本机已保存令牌").click(); await tick();
-    expect(h.root.textContent).toContain("Agents");
+    expect(h.root.textContent).toContain("用户与授权");
     h.location.hash = "#library"; await tick();
-    expect(h.location.hash).toBe("#resources/libraries");
-    expect(h.root.textContent).toContain("个人知识库需要个人账号登录");
-    // The denied page shows the explanation, not empty bordered work panels.
-    const panels = h.root.querySelectorAll("*").filter((node: any) => String(node.className ?? "").includes("config-section"));
-    expect(panels.length).toBeGreaterThan(0);
-    expect(panels.every((node: any) => node.hidden === true)).toBe(true);
-    // The console stays alive: navigation away works and later routes mount.
-    h.button("Agents").click(); await tick();
-    expect(h.location.hash).toBe("#agents");
-    expect(h.root.querySelectorAll("*").some((node: any) => node.getAttribute?.("data-feature") === "library")).toBe(false);
-    h.button("任务").click(); await tick();
-    expect(h.location.hash).toBe("#tasks/mine");
+    expect(h.location.hash).toBe("#not-found");
+    expect(h.root.textContent).toContain("未找到页面");
+    // The console stays alive: the recovery link and the navigation both work.
+    h.button("返回运行与健康").click(); await tick();
+    expect(h.location.hash).toBe("#health");
+    h.button("供给").click(); await tick();
+    expect(h.location.hash).toBe("#supply");
+    h.button("运行与健康").click(); await tick();
     h.button("定时任务").click(); await tick();
-    expect(h.location.hash).toBe("#tasks/schedules");
-    h.button("资源").click(); await tick();
-    expect(h.location.hash).toBe("#resources/libraries");
-    h.button("模型与运行").click(); await tick();
-    expect(h.location.hash).toBe("#resources/models");
+    expect(h.location.hash).toBe("#health/schedules");
+    expect(h.root.querySelectorAll("*").some((node: any) => node.getAttribute?.("data-feature") === "library")).toBe(false);
     // No personal gateway request is ever issued for an operator session.
     expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(false);
   });

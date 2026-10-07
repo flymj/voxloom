@@ -89,6 +89,60 @@ export function createGroupsPage(ctx: FeatureContext): FeaturePage {
       } });
     if (!all.length) editor.append(note("尚无帐号。"));
   }
+  type AgentRef = { ownerAccountId: string; agentId: string };
+  type CatalogAgent = AgentRef & { name?: string; ownerDisplayName?: string; enabled?: boolean; missing?: true };
+  /** The group's Agent grants: current grants first (flagged when disabled or gone), then the catalog to add from. */
+  async function agentsForm(g: Group) {
+    const epoch = editorEpoch;
+    let detail: unknown, catalog: unknown;
+    try { [detail, catalog] = await Promise.all([ctx.request("/groups/" + encodeURIComponent(g.groupId)), ctx.request("/agent-catalog")]); }
+    catch { if (current() && epoch === editorEpoch) message.textContent = "Agent 授权读取失败，请重新读取。"; return; }
+    if (!current() || epoch !== editorEpoch) return;
+    const granted = ((detail as { agents?: CatalogAgent[] } | null)?.agents ?? []).filter(item => item && typeof item.agentId === "string");
+    const offered = ((catalog as { agents?: CatalogAgent[] } | null)?.agents ?? []).filter(item => item && typeof item.agentId === "string");
+    const keyOf = (ref: AgentRef) => "a:" + ref.ownerAccountId + ":" + ref.agentId;
+    const rows = new Map<string, CatalogAgent>();
+    for (const item of granted) rows.set(keyOf(item), item);
+    for (const item of offered) if (!rows.has(keyOf(item))) rows.set(keyOf(item), item);
+    const grantedKeys = new Set(granted.map(keyOf));
+    const ordered = [...rows.entries()].sort(([a], [b]) => Number(grantedKeys.has(b)) - Number(grantedKeys.has(a)));
+    const fields = ordered.map(([key, item]) => ({ key, label: item.missing ? item.agentId : item.name ?? item.agentId, kind: "checkbox" as const, section: "agents",
+      meta: item.missing ? "所有者 " + item.ownerAccountId : "所有者 " + (item.ownerDisplayName ?? item.ownerAccountId),
+      ...(item.missing ? { tag: "已不存在" } : item.enabled === false ? { tag: "已停用" } : {}) }));
+    open({ id: "group-agents", title: "Agent 授权 · " + g.name, sections: { agents: { title: "Agent", hint: "成员可使用被授权的 Agent，始终使用所有者的当前版本；PZone 设置与此无关。可按名称或所有者筛选。", filterable: true } },
+      fields, initial: Object.fromEntries(ordered.map(([key]) => [key, grantedKeys.has(key)])),
+      async submit(v) {
+        assertCurrent(epoch);
+        const agents = ordered.filter(([key]) => v[key] === true).map(([, item]) => ({ ownerAccountId: item.ownerAccountId, agentId: item.agentId }));
+        await write("PUT", "/groups/" + encodeURIComponent(g.groupId) + "/agents", { agents });
+      } });
+    if (!fields.length) editor.append(note("目录中还没有 Agent。"));
+  }
+  type KnowledgeEntry = { knowledgeId: string; label: string; sourceAccountId: string; kbIds: string[]; groupIds: string[] };
+  /** Knowledge provisions that include this group, edited from the group side through the existing provisions endpoint. */
+  async function knowledgeForm(g: Group) {
+    const epoch = editorEpoch;
+    let value: unknown;
+    try { value = await ctx.request("/provisions"); }
+    catch { if (current() && epoch === editorEpoch) message.textContent = "知识库供给读取失败，请重新读取。"; return; }
+    if (!current() || epoch !== editorEpoch) return;
+    const entries = ((value as { knowledge?: KnowledgeEntry[] } | null)?.knowledge ?? []).filter(item => item && typeof item.knowledgeId === "string");
+    open({ id: "group-knowledge", title: "知识库授权 · " + g.name, sections: { kb: { title: "知识库供给", hint: "勾选后，该组成员可使用此供给下发的知识库。供给本身在“供给”中维护。", filterable: true } },
+      fields: entries.map(item => ({ key: "k:" + item.knowledgeId, label: item.label || item.knowledgeId, kind: "checkbox" as const, section: "kb", meta: item.knowledgeId + " · " + item.kbIds.length + " 个知识库" })),
+      initial: Object.fromEntries(entries.map(item => ["k:" + item.knowledgeId, item.groupIds.includes(g.groupId)])),
+      async submit(v) {
+        assertCurrent(epoch);
+        const changed = entries.filter(item => (v["k:" + item.knowledgeId] === true) !== item.groupIds.includes(g.groupId));
+        if (!changed.length) return;
+        if (!await confirm(`保存 ${changed.length} 个知识库供给的下发范围？移出的成员会失去访问，加入的成员会收到受限令牌。`)) throw new ApiError(0, "cancelled", "已取消。");
+        assertCurrent(epoch);
+        for (const item of changed) {
+          const groupIds = v["k:" + item.knowledgeId] === true ? [...item.groupIds, g.groupId] : item.groupIds.filter(id => id !== g.groupId);
+          await write("PUT", "/provisions/knowledge/" + encodeURIComponent(item.knowledgeId), { label: item.label, sourceAccountId: item.sourceAccountId, kbIds: item.kbIds, groupIds });
+        }
+      } });
+    if (!entries.length) editor.append(note("尚无知识库供给。"));
+  }
   async function remove(g: Group) {
     await transition(async () => {
       if (locked) { message.textContent = "请先重新读取，核对上次操作结果。"; return; }
@@ -107,7 +161,7 @@ export function createGroupsPage(ctx: FeatureContext): FeaturePage {
     const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["用户组", "说明", "成员", "操作"]) head.append(el("th", "", label)); table.append(head);
     for (const g of groups) {
       const row = el("tr"), actions = el("td");
-      actions.append(button("编辑用户组 " + g.name, () => { void transition(() => groupForm(g)); }), button("管理成员 " + g.name, () => { void transition(() => membersForm(g)); }), button("删除用户组 " + g.name, () => { void remove(g); }));
+      actions.append(button("编辑用户组 " + g.name, () => { void transition(() => groupForm(g)); }), button("管理成员 " + g.name, () => { void transition(() => membersForm(g)); }), button("Agent 授权 " + g.name, () => { void transition(() => agentsForm(g)); }), button("知识库授权 " + g.name, () => { void transition(() => knowledgeForm(g)); }), button("删除用户组 " + g.name, () => { void remove(g); }));
       row.append(el("td", "", g.name), el("td", "", g.description), el("td", "", g.memberCount + " 人"), actions); table.append(row);
     }
     panel.append(tableScroll(table)); if (!groups.length) panel.append(note("尚无用户组。"));

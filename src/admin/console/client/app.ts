@@ -26,12 +26,15 @@ import { createSettingsPage } from "./features/settings/index.ts";
 import { createAccountsPage } from "./features/accounts/index.ts";
 import { createGroupsPage } from "./features/groups/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
+import { createAccessPage } from "./features/access/index.ts";
+import { createHealthPage } from "./features/health/index.ts";
+import { createRoomsPage } from "./features/rooms/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
-import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
+import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
 import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
@@ -57,6 +60,15 @@ const features = {
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
   groups: { label: "用户组", create: createGroupsPage, operatorOnly: true },
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
+  accessAccounts: { label: "帐号", create: (ctx: FeatureContext) => createAccessPage(ctx, "accounts"), operatorOnly: true },
+  accessGroups: { label: "用户组", create: (ctx: FeatureContext) => createAccessPage(ctx, "groups"), operatorOnly: true },
+  accessAgents: { label: "Agent 目录", create: (ctx: FeatureContext) => createAccessPage(ctx, "agents"), operatorOnly: true },
+  rooms: { label: "群接入", create: createRoomsPage, operatorOnly: true },
+  healthExceptions: { label: "需要处理", create: (ctx: FeatureContext) => createHealthPage(ctx, "exceptions"), operatorOnly: true },
+  healthRuns: { label: "运行记录", create: (ctx: FeatureContext) => createHealthPage(ctx, "runs"), operatorOnly: true },
+  healthDiagnostics: { label: "诊断", create: (ctx: FeatureContext) => createHealthPage(ctx, "diagnostics"), operatorOnly: true },
+  healthSchedules: { label: "定时任务", create: (ctx: FeatureContext) => createHealthPage(ctx, "schedules"), operatorOnly: true },
+  healthAnnouncements: { label: "主动广播", create: (ctx: FeatureContext) => createHealthPage(ctx, "announcements"), operatorOnly: true },
 } satisfies Record<string, { label: string; operatorOnly: boolean; create(context: FeatureContext): FeaturePage }>;
 /** Home mounts through renderFeature for context, guards and dispose, but is not part of the workspace route table. */
 type HomeRoute = { page: "feature"; root: "home"; key: "home" };
@@ -84,6 +96,10 @@ function fragmentTokenOf(hash: string): string | null {
 // Bounded wait for a history traversal event that may never arrive.
 const HISTORY_MOVE_WATCHDOG_MS = 1500;
 
+/** Route group for a feature root: participants' workspace roots or the operator's own. */
+const groupOf = (root: string): { label: string; views: ReadonlyArray<{ view: string; key: string; label: string }> } | null =>
+  root in operatorRoutes ? operatorRoutes[root as keyof typeof operatorRoutes] : root in workspaceRoutes ? workspaceRoutes[root as keyof typeof workspaceRoutes] : null;
+
 export function startConsole(root: HTMLElement, fragmentToken?: string) {
   let generation = 0, loadEpoch = 0, modelEpoch = 0, navEpoch = 0, actionEpoch = 0, editorViewEpoch = 0;
   let disposed = false, initialRestore = true, ready = false;
@@ -95,7 +111,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   const canonical = (hash: string) => canonicalHash(hash, audience);
   // True while currentHash is only the default landing, not something the person chose.
   let landingPending = window.location.hash === "" || window.location.hash === "#";
-  let attentionBadge: HTMLElement | null = null, attentionEpoch = 0;
+  let attentionBadge: HTMLElement | null = null, attentionEpoch = 0, roomsBadge: HTMLElement | null = null;
   let currentHash = canonical(window.location.hash), returnHash = "#agents", listScroll = 0;
   let filters: ListFilters = { search: "", kind: "all", enabled: "all" };
   let editor: Editor | null = null, offEditor: (() => void) | null = null;
@@ -319,7 +335,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (!selected) target.tabIndex = -1;
     target.focus();
   }
-  async function navigate(hash: string, logout = false) {
+  async function navigate(hash: string, logout = false, toPersonal = false) {
     const next = canonical(hash), epoch = generation;
     if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || embeddedBinding?.isBusy() || historyNavigation !== null || historyMove) {
       // A refused navigation must say why; a silent return reads as a dead console.
@@ -373,7 +389,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       }
       if (!current(epoch) || navigation !== navEpoch) return;
       dialogs.reset();
-      if (logout) { void session.logout(); return; }
+      if (logout) { void session.logout().then(() => { if (toPersonal && !disposed && session.view().status === "signed_out" && session.view().mode !== "login") session.setMode("login"); }); return; }
       rememberList(next); currentHash = next; pushHash(next); renderRoute();
       if (restoreNavigationFocus) focusNavigationDestination();
     } finally { finishLeave(); }
@@ -498,7 +514,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     audience = participant ? "participant" : "operator";
     // Settle the hash for who this is: a default landing becomes Home, and
     // participant-only spellings (#tasks/mine) or operator-only ones (#home) are normalised.
-    const settled = participant && landingPending ? "#home" : canonical(currentHash);
+    const settled = landingPending ? (participant ? "#home" : "#access/accounts") : canonical(currentHash);
     landingPending = false;
     if (settled !== currentHash) { currentHash = settled; replaceHash(currentHash); }
     const epoch = generation, app = el("div", participant ? "app participant-shell" : "app"), sidebar = el("aside", "sidebar");
@@ -511,13 +527,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const nav = el("nav", "nav"); nav.setAttribute("aria-label", "主要导航");
     navigationButtons.clear();
     let agentsCount: HTMLElement | null = null;
+    roomsBadge = null;
     const entries = participant
       ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["personal", "个人资源", "tool"], ["account", features.account.label, "user"]] as const
-      : [["agents", "Agents", "agents"], ["tasks", workspaceRoutes.tasks.label, "board"], ["resources", workspaceRoutes.resources.label, "library"], ["personal", "个人资源", "tool"]] as const;
+      : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"]] as const;
     for (const [key, label, symbol] of entries) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); });
       control.prepend(icon(symbol));
-      if (key === "agents") { agentsCount = el("span", "nav-count"); control.append(agentsCount); }
+      if (key === "rooms") { roomsBadge = el("span", "nav-count"); roomsBadge.hidden = true; roomsBadge.setAttribute("title", "待分配的群"); control.append(roomsBadge); }
       if (participant && key === "tasks") {
         attentionBadge = el("span", "nav-count"); attentionBadge.hidden = true; attentionBadge.setAttribute("title", "待处理任务");
         control.append(attentionBadge);
@@ -537,22 +554,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       person.append(el("span", "avatar", (name || "?").slice(0, 1)), who);
       bottom.append(secondary, person); sidebar.append(help, bottom);
     }
-    if (view.operator) {
-      const platform = el("nav", "nav"); platform.setAttribute("aria-label", "平台管理");
-      platform.setAttribute("style", "margin-top: auto");
-      const control = button(workspaceRoutes.platform.label, () => { if (current(epoch)) void navigate("#platform"); });
-      control.prepend(icon("settings")); navigationButtons.set("platform", control);
-      platform.append(el("hr"), control); sidebar.append(platform);
-    }
-    if (!participant) {
-      const foot = note("Agent 定义与会话授权相互独立。", "sidebar-foot");
-      foot.setAttribute("style", "margin-top: 0");
-      sidebar.append(foot);
-    }
     const main = el("div", "shell"), topbar = el("header", "topbar");
     const identity = view.operator ? "平台操作者" : view.user?.displayName || view.user?.username || "";
     breadcrumb = el("span", "breadcrumbs");
-    breadcrumbRoot = el("span", "", participant ? "个人工作空间" : "工作空间");
+    breadcrumbRoot = el("span", "", participant ? "个人工作空间" : "平台管理");
     const breadcrumbSlash = el("span", "slash", "/");
     breadcrumbPage = el("b");
     breadcrumb.append(breadcrumbRoot, breadcrumbSlash, breadcrumbPage);
@@ -562,9 +567,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const logout = button("退出登录", () => { if (current(epoch)) void navigate(currentHash, true); });
     if (participant) actions.append(who, logout);
     else {
-      const account = button(features.account.label, () => { if (current(epoch)) void navigate("#account"); });
-      navigationButtons.set("account", account);
-      actions.append(who, account, logout);
+      const personal = button("切换到个人账号", () => { if (current(epoch)) void navigate(currentHash, true, true); });
+      actions.append(who, personal, logout);
     }
     topbar.append(breadcrumb, actions);
     shellMessage = status(); shellMessage.className = "shell-message"; shellMessage.hidden = true;
@@ -597,7 +601,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       showAttention(attentionCount(value));
     } catch { if (current(epoch) && sequence === attentionEpoch) showAttention(0); }
   }
-  function fallbackTarget(): readonly [string, string] { return audience === "participant" ? ["返回首页", "#home"] : ["返回 Agents", "#agents"]; }
+  function fallbackTarget(): readonly [string, string] { return audience === "participant" ? ["返回首页", "#home"] : ["返回运行与健康", "#health"]; }
   /** Participant sidebar highlight: everything outside Home / 我的任务 / 我的账号 belongs to the configuration area. */
   function participantNavKey(value: Route): string | null {
     if (value.page === "home") return "home";
@@ -621,7 +625,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         if (value.root === "platform") return "无权访问";
         if (value.root === "personal") return "个人资源 / " + features[value.key].label;
         if (value.key === "agentWorkspace") return "创建与配置 Agent";
-        return "创建与配置 Agent / " + (workspaceRoutes[value.root].views.find(child => child.key === value.key)?.label ?? features[value.key].label);
+        return "创建与配置 Agent / " + (groupOf(value.root)?.views.find(child => child.key === value.key)?.label ?? features[value.key].label);
       }
       default: return "创建与配置 Agent";
     }
@@ -703,9 +707,11 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       page.node.setAttribute("data-feature", key);
       // Participants never get the Task sub-view switcher: those pages are reachable only by
       // deep link, inside the configuration area. Resource views use the flat config navigation.
-      const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (audience === "participant" && (value.root === "tasks" || value.root === "resources"));
-      workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root, value.view, hash => { if (live()) void navigate(hash); });
-      const config = audience === "participant" && (value.root === "resources" || value.root === "agents") ? [configNavigation(value.root === "agents" ? "agents" : "resources/" + value.view)] : [];
+      const operatorRoot = value.root in operatorRoutes;
+      const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (audience === "participant" && (value.root === "tasks" || value.root === "resources"))
+        || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length === 1);
+      workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root as never, (value as { view: string }).view, hash => { if (live()) void navigate(hash); });
+      const config = audience === "participant" && (value.root === "resources" || value.root === "agents") ? [configNavigation(value.root === "agents" ? "agents" : "resources/" + (value as { view: string }).view)] : [];
       pageHost.replaceChildren(...config, ...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
       void page.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
     } catch {
@@ -743,12 +749,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       control.className = key === "config" ? "rail-link" + (active ? " active" : "") : (key === "account" && !participant ? "button " : "") + (active ? "active" : "");
       control.setAttribute("aria-current", active ? "page" : "false");
     }
-    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" ? workspaceRoutes[value.root] : null;
+    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" ? groupOf(value.root) : null;
     if (participant) {
       if (breadcrumbPage) breadcrumbPage.textContent = participantPageName(value);
     } else {
-      if (breadcrumbRoot) breadcrumbRoot.textContent = group?.label ?? (value.page === "task" ? "任务" : "工作空间");
-      if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature" ? value.key === "agentWorkspace" ? "Agents / 工作区" : group?.views.find(child => child.key === value.key)?.label ?? features[value.key].label : value.page === "task" ? "任务详情" : value.page === "not-found" ? "未找到页面" : "Agents";
+      if (breadcrumbRoot) breadcrumbRoot.textContent = "平台管理";
+      if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature"
+        ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentWorkspace" ? "Agents" : features[value.key].label)
+        : value.page === "not-found" ? "未找到页面" : "平台管理";
     }
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
     if (!tasksPageActive() && value.page !== "home") void refreshAttention();

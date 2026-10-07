@@ -1,0 +1,1426 @@
+{
+ "": {
+  "participant": {
+   "route": {
+    "page": "home"
+   },
+   "canonical": "#home"
+  },
+  "pending": {
+   "route": {
+    "page": "list",
+    "selected": null
+   },
+   "canonical": "#agents"
+  },
+  "default": {
+   "route": {
+    "page": "list",
+    "selected": null
+   },
+   "canonical": "#agents"
+  }
+ },
+ "#": {
+  "participant": {
+   "route": {
+    "page": "home"
+   },
+   "canonical": "#home"
+  },
+  "pending": {
+   "route": {
+    "page": "list",
+    "selected": null
+   },
+   "canonical": "#agents"
+  },
+  "default": {
+   "route": {
+    "page": "list",
+    "selected": null
+   },
+   "canonical": "#agents"
+  }
+ },
+ "#home": {
+  "participant": {
+   "route": {
+    "page": "home"
+   },
+   "canonical": "#home"
+  },
+  "pending": {
+   "route": {
+    "page": "home"
+   },
+   "canonical": "#home"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ },
+ "#agents": {
+  "participant": {
+   "route": {
+    "page": "list",
+    "selected": null
+   },
+   "canonical": "#agents"
+  },
+  "pending": {
+   "route": {
+    "page": "list",
+    "selected": null
+   },
+   "canonical": "#agents"
+  },
+  "default": {
+   "route": {
+    "page": "list",
+    "selected": null
+   },
+   "canonical": "#agents"
+  }
+ },
+ "#agents/new": {
+  "participant": {
+   "route": {
+    "page": "new"
+   },
+   "canonical": "#agents/new"
+  },
+  "pending": {
+   "route": {
+    "page": "new"
+   },
+   "canonical": "#agents/new"
+  },
+  "default": {
+   "route": {
+    "page": "new"
+   },
+   "canonical": "#agents/new"
+  }
+ },
+ "#agents/abc": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "agents",
+    "key": "agentWorkspace",
+    "id": "abc"
+   },
+   "canonical": "#agents/abc"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "agents",
+    "key": "agentWorkspace",
+    "id": "abc"
+   },
+   "canonical": "#agents/abc"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "agents",
+    "key": "agentWorkspace",
+    "id": "abc"
+   },
+   "canonical": "#agents/abc"
+  }
+ },
+ "#agents/abc/edit": {
+  "participant": {
+   "route": {
+    "page": "edit",
+    "id": "abc"
+   },
+   "canonical": "#agents/abc/edit"
+  },
+  "pending": {
+   "route": {
+    "page": "edit",
+    "id": "abc"
+   },
+   "canonical": "#agents/abc/edit"
+  },
+  "default": {
+   "route": {
+    "page": "edit",
+    "id": "abc"
+   },
+   "canonical": "#agents/abc/edit"
+  }
+ },
+ "#agents?selected=abc": {
+  "participant": {
+   "route": {
+    "page": "list",
+    "selected": "abc"
+   },
+   "canonical": "#agents?selected=abc"
+  },
+  "pending": {
+   "route": {
+    "page": "list",
+    "selected": "abc"
+   },
+   "canonical": "#agents?selected=abc"
+  },
+  "default": {
+   "route": {
+    "page": "list",
+    "selected": "abc"
+   },
+   "canonical": "#agents?selected=abc"
+  }
+ },
+ "#account": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "account",
+    "key": "account"
+   },
+   "canonical": "#account"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "account",
+    "key": "account"
+   },
+   "canonical": "#account"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "account",
+    "key": "account"
+   },
+   "canonical": "#account"
+  }
+ },
+ "#tasks": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks/mine"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks/mine"
+  }
+ },
+ "#tasks/mine": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks/mine"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks/mine"
+  }
+ },
+ "#personalTasks": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks/mine"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "mine",
+    "key": "personalTasks"
+   },
+   "canonical": "#tasks/mine"
+  }
+ },
+ "#tasks/overview": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "overview",
+    "key": "overview"
+   },
+   "canonical": "#tasks/overview"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "overview",
+    "key": "overview"
+   },
+   "canonical": "#tasks/overview"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "overview",
+    "key": "overview"
+   },
+   "canonical": "#tasks/overview"
+  }
+ },
+ "#tasks/boards": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "boards",
+    "key": "ops"
+   },
+   "canonical": "#tasks/boards"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "boards",
+    "key": "ops"
+   },
+   "canonical": "#tasks/boards"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "boards",
+    "key": "ops"
+   },
+   "canonical": "#tasks/boards"
+  }
+ },
+ "#tasks/history": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "history",
+    "key": "runs"
+   },
+   "canonical": "#tasks/history"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "history",
+    "key": "runs"
+   },
+   "canonical": "#tasks/history"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "history",
+    "key": "runs"
+   },
+   "canonical": "#tasks/history"
+  }
+ },
+ "#tasks/diagnostics": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "diagnostics",
+    "key": "telemetry"
+   },
+   "canonical": "#tasks/diagnostics"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "diagnostics",
+    "key": "telemetry"
+   },
+   "canonical": "#tasks/diagnostics"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "diagnostics",
+    "key": "telemetry"
+   },
+   "canonical": "#tasks/diagnostics"
+  }
+ },
+ "#tasks/schedules": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "schedules",
+    "key": "routines"
+   },
+   "canonical": "#tasks/schedules"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "schedules",
+    "key": "routines"
+   },
+   "canonical": "#tasks/schedules"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "schedules",
+    "key": "routines"
+   },
+   "canonical": "#tasks/schedules"
+  }
+ },
+ "#tasks/announcements": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "announcements",
+    "key": "announcements"
+   },
+   "canonical": "#tasks/announcements"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "announcements",
+    "key": "announcements"
+   },
+   "canonical": "#tasks/announcements"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "announcements",
+    "key": "announcements"
+   },
+   "canonical": "#tasks/announcements"
+  }
+ },
+ "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3": {
+  "participant": {
+   "route": {
+    "page": "task",
+    "id": "d3995b28-41da-4277-aa4b-ae7c2d6d11c3"
+   },
+   "canonical": "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3"
+  },
+  "pending": {
+   "route": {
+    "page": "task",
+    "id": "d3995b28-41da-4277-aa4b-ae7c2d6d11c3"
+   },
+   "canonical": "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3"
+  },
+  "default": {
+   "route": {
+    "page": "task",
+    "id": "d3995b28-41da-4277-aa4b-ae7c2d6d11c3"
+   },
+   "canonical": "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3"
+  }
+ },
+ "#overview": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "overview",
+    "key": "overview"
+   },
+   "canonical": "#tasks/overview"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "overview",
+    "key": "overview"
+   },
+   "canonical": "#tasks/overview"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "overview",
+    "key": "overview"
+   },
+   "canonical": "#tasks/overview"
+  }
+ },
+ "#runs": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "history",
+    "key": "runs"
+   },
+   "canonical": "#tasks/history"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "history",
+    "key": "runs"
+   },
+   "canonical": "#tasks/history"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "history",
+    "key": "runs"
+   },
+   "canonical": "#tasks/history"
+  }
+ },
+ "#telemetry": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "diagnostics",
+    "key": "telemetry"
+   },
+   "canonical": "#tasks/diagnostics"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "diagnostics",
+    "key": "telemetry"
+   },
+   "canonical": "#tasks/diagnostics"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "diagnostics",
+    "key": "telemetry"
+   },
+   "canonical": "#tasks/diagnostics"
+  }
+ },
+ "#routines": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "schedules",
+    "key": "routines"
+   },
+   "canonical": "#tasks/schedules"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "schedules",
+    "key": "routines"
+   },
+   "canonical": "#tasks/schedules"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "schedules",
+    "key": "routines"
+   },
+   "canonical": "#tasks/schedules"
+  }
+ },
+ "#announcements": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "announcements",
+    "key": "announcements"
+   },
+   "canonical": "#tasks/announcements"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "announcements",
+    "key": "announcements"
+   },
+   "canonical": "#tasks/announcements"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "announcements",
+    "key": "announcements"
+   },
+   "canonical": "#tasks/announcements"
+  }
+ },
+ "#ops": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "boards",
+    "key": "ops"
+   },
+   "canonical": "#tasks/boards"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "boards",
+    "key": "ops"
+   },
+   "canonical": "#tasks/boards"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "tasks",
+    "view": "boards",
+    "key": "ops"
+   },
+   "canonical": "#tasks/boards"
+  }
+ },
+ "#resources": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "libraries",
+    "key": "library"
+   },
+   "canonical": "#resources/libraries"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "libraries",
+    "key": "library"
+   },
+   "canonical": "#resources/libraries"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "libraries",
+    "key": "library"
+   },
+   "canonical": "#resources/libraries"
+  }
+ },
+ "#resources/libraries": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "libraries",
+    "key": "library"
+   },
+   "canonical": "#resources/libraries"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "libraries",
+    "key": "library"
+   },
+   "canonical": "#resources/libraries"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "libraries",
+    "key": "library"
+   },
+   "canonical": "#resources/libraries"
+  }
+ },
+ "#resources/conversation-knowledge": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "conversation-knowledge",
+    "key": "knowledge"
+   },
+   "canonical": "#resources/conversation-knowledge"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "conversation-knowledge",
+    "key": "knowledge"
+   },
+   "canonical": "#resources/conversation-knowledge"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "conversation-knowledge",
+    "key": "knowledge"
+   },
+   "canonical": "#resources/conversation-knowledge"
+  }
+ },
+ "#resources/connections": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "connections",
+    "key": "connections"
+   },
+   "canonical": "#resources/connections"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "connections",
+    "key": "connections"
+   },
+   "canonical": "#resources/connections"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "connections",
+    "key": "connections"
+   },
+   "canonical": "#resources/connections"
+  }
+ },
+ "#resources/destinations": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "destinations",
+    "key": "installations"
+   },
+   "canonical": "#resources/destinations"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "destinations",
+    "key": "installations"
+   },
+   "canonical": "#resources/destinations"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "destinations",
+    "key": "installations"
+   },
+   "canonical": "#resources/destinations"
+  }
+ },
+ "#resources/repositories": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "repositories",
+    "key": "workspaces"
+   },
+   "canonical": "#resources/repositories"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "repositories",
+    "key": "workspaces"
+   },
+   "canonical": "#resources/repositories"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "repositories",
+    "key": "workspaces"
+   },
+   "canonical": "#resources/repositories"
+  }
+ },
+ "#resources/skills": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "skills",
+    "key": "extensions"
+   },
+   "canonical": "#resources/skills"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "skills",
+    "key": "extensions"
+   },
+   "canonical": "#resources/skills"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "skills",
+    "key": "extensions"
+   },
+   "canonical": "#resources/skills"
+  }
+ },
+ "#resources/models": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "models",
+    "key": "settings"
+   },
+   "canonical": "#resources/models"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "models",
+    "key": "settings"
+   },
+   "canonical": "#resources/models"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "models",
+    "key": "settings"
+   },
+   "canonical": "#resources/models"
+  }
+ },
+ "#resources/delivery-robots": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "delivery-robots",
+    "key": "robots"
+   },
+   "canonical": "#personal/delivery-robots"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "delivery-robots",
+    "key": "robots"
+   },
+   "canonical": "#personal/delivery-robots"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "delivery-robots",
+    "key": "robots"
+   },
+   "canonical": "#personal/delivery-robots"
+  }
+ },
+ "#resources/machines": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "machines",
+    "key": "targets"
+   },
+   "canonical": "#personal/machines"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "machines",
+    "key": "targets"
+   },
+   "canonical": "#personal/machines"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "machines",
+    "key": "targets"
+   },
+   "canonical": "#personal/machines"
+  }
+ },
+ "#personal": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "accounts",
+    "key": "workAccounts"
+   },
+   "canonical": "#personal/accounts"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "accounts",
+    "key": "workAccounts"
+   },
+   "canonical": "#personal/accounts"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "accounts",
+    "key": "workAccounts"
+   },
+   "canonical": "#personal/accounts"
+  }
+ },
+ "#personal/accounts": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "accounts",
+    "key": "workAccounts"
+   },
+   "canonical": "#personal/accounts"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "accounts",
+    "key": "workAccounts"
+   },
+   "canonical": "#personal/accounts"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "accounts",
+    "key": "workAccounts"
+   },
+   "canonical": "#personal/accounts"
+  }
+ },
+ "#personal/delivery-robots": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "delivery-robots",
+    "key": "robots"
+   },
+   "canonical": "#personal/delivery-robots"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "delivery-robots",
+    "key": "robots"
+   },
+   "canonical": "#personal/delivery-robots"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "delivery-robots",
+    "key": "robots"
+   },
+   "canonical": "#personal/delivery-robots"
+  }
+ },
+ "#personal/machines": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "machines",
+    "key": "targets"
+   },
+   "canonical": "#personal/machines"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "machines",
+    "key": "targets"
+   },
+   "canonical": "#personal/machines"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "personal",
+    "view": "machines",
+    "key": "targets"
+   },
+   "canonical": "#personal/machines"
+  }
+ },
+ "#platform": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  }
+ },
+ "#platform/accounts": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  }
+ },
+ "#platform/user-groups": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "user-groups",
+    "key": "groups"
+   },
+   "canonical": "#platform/user-groups"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "user-groups",
+    "key": "groups"
+   },
+   "canonical": "#platform/user-groups"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "user-groups",
+    "key": "groups"
+   },
+   "canonical": "#platform/user-groups"
+  }
+ },
+ "#platform/shared-resources": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "shared-resources",
+    "key": "provisions"
+   },
+   "canonical": "#platform/shared-resources"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "shared-resources",
+    "key": "provisions"
+   },
+   "canonical": "#platform/shared-resources"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "shared-resources",
+    "key": "provisions"
+   },
+   "canonical": "#platform/shared-resources"
+  }
+ },
+ "#accounts": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "accounts",
+    "key": "accounts"
+   },
+   "canonical": "#platform/accounts"
+  }
+ },
+ "#groups": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "user-groups",
+    "key": "groups"
+   },
+   "canonical": "#platform/user-groups"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "user-groups",
+    "key": "groups"
+   },
+   "canonical": "#platform/user-groups"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "user-groups",
+    "key": "groups"
+   },
+   "canonical": "#platform/user-groups"
+  }
+ },
+ "#provisions": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "shared-resources",
+    "key": "provisions"
+   },
+   "canonical": "#platform/shared-resources"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "shared-resources",
+    "key": "provisions"
+   },
+   "canonical": "#platform/shared-resources"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "platform",
+    "view": "shared-resources",
+    "key": "provisions"
+   },
+   "canonical": "#platform/shared-resources"
+  }
+ },
+ "#installations": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "destinations",
+    "key": "installations"
+   },
+   "canonical": "#resources/destinations"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "destinations",
+    "key": "installations"
+   },
+   "canonical": "#resources/destinations"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "destinations",
+    "key": "installations"
+   },
+   "canonical": "#resources/destinations"
+  }
+ },
+ "#not-found": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ },
+ "#bogus": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ },
+ "#access": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ },
+ "#supply": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ },
+ "#rooms": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ },
+ "#health": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ }
+}
