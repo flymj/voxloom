@@ -73,7 +73,7 @@ describe("ledger sessions", () => {
     l.close();
     const path = join(root, "control", "channel-tasks.sqlite");
     const raw = new Database(path);
-    raw.exec("DROP TABLE stream_record; DROP TABLE sessions; ALTER TABLE intake DROP COLUMN result_robot_id; ALTER TABLE intake DROP COLUMN result_robot_binding_id; ALTER TABLE intake DROP COLUMN result_robot_note; ALTER TABLE intake DROP COLUMN ingress_isolated; PRAGMA user_version=1");
+    raw.exec("DROP TABLE stream_record; DROP TABLE sessions; ALTER TABLE intake DROP COLUMN images_json; ALTER TABLE intake DROP COLUMN result_robot_id; ALTER TABLE intake DROP COLUMN result_robot_binding_id; ALTER TABLE intake DROP COLUMN result_robot_note; ALTER TABLE intake DROP COLUMN ingress_isolated; PRAGMA user_version=1");
     raw.close();
     const again = ledger(root);
     expect(again.listIntake({ limit: 10 })).toHaveLength(1);

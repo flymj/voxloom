@@ -54,6 +54,18 @@ test("decision: text-only DingTalk rich text enters the same private task path",
   ]) expect(decidePrivateTaskIntake(ctx(over))).toMatchObject({ action: "refuse", code: "private_task_text_only" });
 });
 
+test("private task image ingress downloads and retains images without starting the conversation", async () => {
+  const f = taskFixture();
+  f.accept("image-input", { messageType: "image", text: "", attachments: [{ kind: "image", downloadCode: "image-code", filename: "photo.png" }] });
+  const dependencies = f.dependencies();
+  dependencies.channels.fetchInboundMedia = async () => ({ mime: "image/png", bytes: new Uint8Array([1, 2, 3]) });
+  await new Dispatcher(dependencies).tick();
+  const rows = f.claim();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ text: "[图片]", images: [{ mime: "image/png", filename: "photo.png", dataBase64: "AQID" }] });
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+});
+
 test("decision: group needs a mention, reply mode does not widen it", () => {
   expect(decidePrivateTaskIntake(ctx({ conversationKind: "group", mentioned: false }))).toEqual({ action: "ignore" });
   expect(decidePrivateTaskIntake(ctx({ conversationKind: "group", mentioned: true }))).toMatchObject({
@@ -178,7 +190,7 @@ test("group: unmentioned is dropped silently, mentioned is taken", async () => {
 
 test("refusals reply, never take and never run", async () => {
   const f = taskFixture();
-  f.accept("img", { messageType: "image", text: "", attachments: [{ kind: "image", downloadCode: "d", filename: "" }] });
+  f.accept("file", { messageType: "file", text: "", attachments: [{ kind: "file", downloadCode: "d", filename: "file.pdf" }] });
   f.accept("noid", { senderCorpId: undefined });
   f.accept("nokind", { senderSubjectKind: undefined });
   const dispatcher = new Dispatcher(f.dependencies());

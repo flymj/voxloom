@@ -1,3 +1,5 @@
+import { taskImages } from "./task-images.ts";
+import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createNativeAccountRuntime } from "./native-account-runtime.ts";
 import { NativeAccountLifecycle } from "./native-account-auth.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -638,7 +640,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * Admits a task a channel (DingTalk) sender asked for. The caller has already resolved the sender to `userId`, validated the
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
    */
-  async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; resultDelivery?: ResultDeliveryHint; session?: { key: string } }): Promise<PersonalTaskView> {
+  async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string } }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk") fail("INVALID_INPUT");
     if (this.#rehearsal) fail("UNAVAILABLE");
     let session: { key: string } | undefined;
@@ -647,7 +649,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (typeof key !== "string" || !SESSION_KEY.test(key)) fail("INVALID_INPUT");
       session = { key };
     }
-    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery);
+    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []));
   }
 
   setChannelPublisher(publisher: ChannelPublisherPort | null): void { this.#channelPublisher = publisher; }
@@ -716,7 +718,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[]): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -732,7 +734,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
@@ -745,7 +747,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return view;
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[]): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -788,10 +790,10 @@ export class PersonalToolsService implements PersonalHttpService {
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
-      input = built.input; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null;
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null;
       this.#note(ids, "run.prepared", "运行输入已准备", {
         model: input.modelId, capabilities: input.requestedCapabilities, max_wall_seconds: built.maxWallSeconds,
-        private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: input.webAccessEnabled === true,
+        images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: input.webAccessEnabled === true,
       });
     } catch (error) {
       const code = this.#noteFailure(ids, "run.prepare_failed", "无法准备运行", error);
@@ -1346,7 +1348,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(tracked, "task.reply", `收到你的回复（第 ${tracked.replies} 次）`, { text: answer });
       tracked.waitingForInput = false; tracked.question = null; // Synchronously: a second reply sees a running task and conflicts.
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
-      const base = tracked.input;
+      const { attachments: _initialImages, ...base } = tracked.input;
       void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
     });

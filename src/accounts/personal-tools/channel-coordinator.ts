@@ -1,3 +1,4 @@
+import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 /**
  * Console-process side of the channel ledger: turns queued intake (what a DingTalk sender asked an installed Agent) into
  * personal tasks owned by the bound user, then watches those tasks and queues the host-authored messages to send back.
@@ -160,7 +161,7 @@ export class ChannelTaskCoordinator {
   async #claimPass(): Promise<void> {
     const rows = this.#p.ledger.claimIntake(this.#owner, { limit: CLAIM_LIMIT, staleAfterMs: this.#p.staleAfterMs ?? 60_000 });
     for (const row of rows) {
-      try { await this.#handle(row, row.text); } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
+      try { await this.#handle(row, row.text, row.images); } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
     }
   }
 
@@ -178,7 +179,7 @@ export class ChannelTaskCoordinator {
       try { who = this.#p.resolveSender(row.sender); } catch { /* treated as still unbound */ }
       try {
         if (who === null) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
-        else await this.#proceed(row, who, row.text, true);
+        else await this.#proceed(row, who, row.text, true, row.images);
       } catch { /* a row left claimed is re-claimed once stale and goes through the normal path */ }
     }
   }
@@ -214,10 +215,10 @@ export class ChannelTaskCoordinator {
   }
 
   /** Commands and follow-ups of a conversation with a live task. True when the message was dealt with. */
-  async #followUp(intake: IntakeView, userId: string, text: string): Promise<boolean> {
+  async #followUp(intake: IntakeView, userId: string, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
     const t = text.trim();
-    const cancel = t === "取消" || t === "取消任务";
-    const fresh = t === "新会话" || t === "新对话";
+    const cancel = !images?.length && (t === "取消" || t === "取消任务");
+    const fresh = !images?.length && (t === "新会话" || t === "新对话");
     let live: { requestId: string; status: string } | null;
     try { live = await this.#liveTask(intake, userId); } catch { this.#reject(intake, "service_unavailable"); return true; }
     const settle = (outcome: "command" | "reply", reason?: string, requestId?: string): void => {
@@ -230,6 +231,8 @@ export class ChannelTaskCoordinator {
       return true;
     }
     if (live !== null && !fresh && live.status === "waiting_for_input") {
+      // Native question answers currently accept text only; never discard a new image silently.
+      if (images?.length) { this.#reject(intake, "reply_refused", "question_images_unsupported"); return true; }
       try { await this.#p.tasks.replyChannelTask(userId, live.requestId, text); } catch (error) {
         const code = error instanceof PersonalControlError ? error.code : null;
         if (code === "INVALID_INPUT") this.#reject(intake, "input_invalid");
@@ -254,20 +257,20 @@ export class ChannelTaskCoordinator {
     return false;
   }
 
-  async #handle(intake: IntakeView, text: string): Promise<void> {
+  async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     const who = this.#p.resolveSender(intake.sender);
     if (who === null) return this.#park(intake);
-    return this.#proceed(intake, who, text, intake.expiresAt !== null);
+    return this.#proceed(intake, who, text, intake.expiresAt !== null, images);
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
-  async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean): Promise<void> {
+  async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     const gate = await this.#p.admission({ userId: who.userId, intake });
     if (!gate.allowed) return this.#reject(intake, gate.reason);
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
     if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
-    if (await this.#followUp(intake, who.userId, text)) return;
+    if (await this.#followUp(intake, who.userId, text, images)) return;
     let requestId: string;
     let session: SessionView;
     try {
@@ -276,7 +279,7 @@ export class ChannelTaskCoordinator {
         source: { provider: "dingtalk", connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
-        input: text, policy: this.#p.policyFor({ userId: who.userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
+        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId: who.userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
       });
       requestId = view.request.requestId;
     } catch (error) {

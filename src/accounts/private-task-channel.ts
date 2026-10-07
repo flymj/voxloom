@@ -1,3 +1,4 @@
+import { taskImagesSchema } from "./personal-tools/task-images.ts";
 /**
  * Private-task IPC between a serve-kind account worker and the serve root. The worker never opens the platform
  * channel ledger: it hands intake facts up to the root, which verifies them against the worker's own tenant registry
@@ -75,7 +76,7 @@ const sender = z.strictObject({
 const intakeInput = z.strictObject({
   provider: z.literal("dingtalk"), hostAccountId: TEXT, connectionId: TEXT, installationId: TEXT, conversationId: TEXT,
   conversationKind: z.enum(["direct", "group"]), messageId: TEXT, sender, agentOwnerId: TEXT, agentId: TEXT,
-  agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), text: z.string().max(CHANNEL_INTAKE_BODY_MAX_BYTES),
+  agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), text: z.string().max(CHANNEL_INTAKE_BODY_MAX_BYTES), images: taskImagesSchema.optional(),
   resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   resultRobotNote: z.enum(["robot_ambiguous", "robot_unknown"]).nullable().optional(),
   // Accepted so a worker running the same dispatcher code can send it, but never believed: the root restamps it.

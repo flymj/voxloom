@@ -2086,7 +2086,11 @@ export class Dispatcher {
   ): Promise<void> {
     const event = inbox.event;
     const configured = this.#privateTaskIntake;
+    const images = (event.attachments ?? []).some(item => item.kind === "image")
+      ? await this.#resolveInboundAttachments({ inbox, workspace: undefined, now, allowHistoricalImages: false }) : [];
+    if (images === null) return;
     const decision = decidePrivateTaskIntake({
+      images,
       event,
       hostAccountId: configured?.hostAccountId ?? "",
       installationId: installation.installationId,
