@@ -464,6 +464,7 @@
 .telemetry-raw { max-height: 55dvh; overflow: auto; font: 11px/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas); padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); }
 @media (max-width: 800px) { .trace-bar { flex-wrap: wrap; } .trace-bar .trace-status { flex-basis: 100%; } .telemetry-fields { grid-template-columns: 80px minmax(0, 1fr); } }
 
+.publish-result .publish-state { align-self: center; color: var(--muted, inherit); font-size: 0.9em; }
 /* Work-account metadata uses the available row width instead of a narrow status rail. */
 .personal-resources .account-row {
   grid-template-columns: 31px minmax(180px, 260px) minmax(0, 1fr) 132px;
@@ -580,5 +581,3 @@
 .agent-config-dense .kb-picker > .buttons { display:flex; gap:6px; align-items:center; margin-top:6px; }
 .agent-config-dense .kb-picker > .buttons input { max-width:240px; }
 .agent-config-dense #field-knowloomKbs { max-height:160px; }
-
-.publish-result .publish-state { align-self: center; color: var(--muted, inherit); font-size: 0.9em; }

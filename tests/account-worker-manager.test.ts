@@ -74,7 +74,7 @@ function accountFixture() {
   return { accounts, ids, paths: resolvePaths(root, {}) };
 }
 
-async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true, privateTaskLedger?: () => import("../src/accounts/personal-tools/channel-ledger.ts").ChannelTaskLedger | null, localExecution?: "disabled") {
+async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true, localExecution?: "disabled", privateTaskLedger?: () => import("../src/accounts/personal-tools/channel-ledger.ts").ChannelTaskLedger | null) {
   const { accounts, ids, paths } = accountFixture();
   if (localExecution !== undefined) {
     const { writeSettings } = await import("../src/config/settings.ts");
@@ -110,7 +110,7 @@ async function until(predicate: () => boolean) {
 describe("account worker manager", () => {
   for (const kind of ["serve", "console"] as const) {
     test(`${kind} manager passes its own disabled local execution to workers, and only then`, async () => {
-      const off = await fixture(kind, true, undefined, "disabled");
+      const off = await fixture(kind, true, "disabled");
       await off.manager.ensure(off.ids[0]!);
       expect(off.children[0]!.options.env.VOXLOOM_LOCAL_EXECUTION).toBe("disabled");
       const on = await fixture(kind);
@@ -528,7 +528,7 @@ describe("internal account worker CLI", () => {
 });
 
 test("serve manager connects stream IPC to the selected ready account and closes it on stop", async () => {
-  const f = await fixture("serve", true, () => null);
+  const f = await fixture("serve", true, undefined, () => null);
   await f.manager.ensure(f.ids[0]!);
   const child = f.children[0]!;
   const sent: any[] = [];

@@ -205,18 +205,18 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       if (!current() || !alive()) throw new Error("Trace view closed");
       return tracePage(value, traceId);
     } };
-    const events = { alive, load: async (after: number) => {
-      if (!current() || !alive()) throw new Error("Stream view closed");
-      const value = await ctx.request(base + "/" + traceId + "/events?after=" + after + "&limit=" + EVENT_PAGE_LIMIT);
-      if (!current() || !alive()) throw new Error("Stream view closed");
-      return eventPage(value);
-    }, onTerminal: () => { const key = traceId + "@" + task.revision; if (terminalTasks.has(key)) return; terminalTasks.add(key); void refresh("任务已结束，已刷新。"); } };
     const publish: PublishInput = {
       alive,
       load: async () => { if (!current() || !alive()) throw new Error("Publish view closed"); return await ctx.request(base + "/" + traceId + "/publish"); },
       confirm: async (target, text) => await ctx.dialogs.ask("确认发布结果", "发布到：" + (target === "robot" ? "机器人" : "群") + "\n\n将发送的原文（一字不改）：\n" + text, [["cancel", "返回"], ["yes", "确认发布"]] as const, "cancel") === "yes",
       send: async (target, digest) => { if (!current() || !alive()) throw new Error("Publish view closed"); return await ctx.request(base + "/" + traceId + "/publish", { method: "POST", body: { target, digest } }); },
     };
+    const events = { alive, load: async (after: number) => {
+      if (!current() || !alive()) throw new Error("Stream view closed");
+      const value = await ctx.request(base + "/" + traceId + "/events?after=" + after + "&limit=" + EVENT_PAGE_LIMIT);
+      if (!current() || !alive()) throw new Error("Stream view closed");
+      return eventPage(value);
+    }, onTerminal: () => { const key = traceId + "@" + task.revision; if (terminalTasks.has(key)) return; terminalTasks.add(key); void refresh("任务已结束，已刷新。"); } };
     detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: !selecting, trace, events, publish }));
   }
   function render() {

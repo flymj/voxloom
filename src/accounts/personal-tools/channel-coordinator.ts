@@ -521,51 +521,6 @@ export class ChannelTaskCoordinator {
     return terminal;
   }
 
-  /** Publish one stream version when the log grew while the task status stayed the same. */
-  async #publishLogGrowth(w: Watch): Promise<void> {
-    const record = this.#p.ledger.streamRecord(w.streamId);
-    if (record === null || record.mode !== "streaming" || record.terminalVersion !== null) return;
-    const fresh = this.#loggedEvents(w, w.lastReadSeq);
-    const last = fresh[fresh.length - 1];
-    if (last === undefined) return;
-    const readSeqTo = last.readSeq;
-    const readSeqFrom = Math.min(w.lastReadSeq + 1, readSeqTo);
-    const version = record.targetVersion + 1;
-    this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest("body", readSeqFrom, readSeqTo));
-    this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
-      { kind: "body", mode: "streaming", stream_version: version, read_seq_from: readSeqFrom, read_seq_to: readSeqTo });
-    w.lastReadSeq = readSeqTo;
-  }
-
-  /** Persist the in-memory result when the log has no committed body yet. Returns the output id to cite on the terminal event. */
-  async #commitResult(w: Watch, sink: ParentEventSink, resultText: string | null): Promise<string | undefined> {
-    const terminal = this.#p.streaming?.terminal?.(w.requestId) ?? this.#loggedEvents(w).findLast(e => e.event.kind === "terminal");
-    if (terminal?.event.kind === "terminal") return terminal.event.resultOutputId;
-    let outputId: string | undefined;
-    for (const event of this.#loggedEvents(w)) {
-      if (event.event.kind === "body.commit" && event.event.text.trim() !== "") outputId = event.event.outputId;
-    }
-    if (outputId !== undefined || resultText === null || resultText.trim() === "") return outputId;
-    const logged = await sink.writeParentEvent({ kind: "body.commit", outputId: "result", text: resultText }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
-    void logged;
-    return "result";
-  }
-
-  /** Everything the event log already holds for this task, oldest first; bounded so one bad task cannot stall a pass. */
-  #loggedEvents(w: Watch, cursor = 0): LoggedEvent[] {
-    const s = this.#p.streaming;
-    if (s === undefined) return [];
-    const out: LoggedEvent[] = [];
-    let after = cursor;
-    for (let page = 0; page < STREAM_SEED_PAGES; page += 1) {
-      const read = s.readPage(w.requestId, after, 500);
-      out.push(...read.events);
-      if (read.next === null) break;
-      after = read.next;
-    }
-    return out;
-  }
-
   // ---- D. explicit publication (the initiator's own Console decision) ----
   /** What the initiator may still publish for this request. Null when it is not a channel task of this user. */
   publishState(userId: string, requestId: string): PublishState | null {
@@ -625,6 +580,51 @@ export class ChannelTaskCoordinator {
     try {
       return this.#p.ledger.openSession(this.#sessionScope(intake.userId!, intake)).taintedAt !== null;
     } catch { return false; }
+  }
+
+  /** Publish one stream version when the log grew while the task status stayed the same. */
+  async #publishLogGrowth(w: Watch): Promise<void> {
+    const record = this.#p.ledger.streamRecord(w.streamId);
+    if (record === null || record.mode !== "streaming" || record.terminalVersion !== null) return;
+    const fresh = this.#loggedEvents(w, w.lastReadSeq);
+    const last = fresh[fresh.length - 1];
+    if (last === undefined) return;
+    const readSeqTo = last.readSeq;
+    const readSeqFrom = Math.min(w.lastReadSeq + 1, readSeqTo);
+    const version = record.targetVersion + 1;
+    this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest("body", readSeqFrom, readSeqTo));
+    this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
+      { kind: "body", mode: "streaming", stream_version: version, read_seq_from: readSeqFrom, read_seq_to: readSeqTo });
+    w.lastReadSeq = readSeqTo;
+  }
+
+  /** Persist the in-memory result when the log has no committed body yet. Returns the output id to cite on the terminal event. */
+  async #commitResult(w: Watch, sink: ParentEventSink, resultText: string | null): Promise<string | undefined> {
+    const terminal = this.#p.streaming?.terminal?.(w.requestId) ?? this.#loggedEvents(w).findLast(e => e.event.kind === "terminal");
+    if (terminal?.event.kind === "terminal") return terminal.event.resultOutputId;
+    let outputId: string | undefined;
+    for (const event of this.#loggedEvents(w)) {
+      if (event.event.kind === "body.commit" && event.event.text.trim() !== "") outputId = event.event.outputId;
+    }
+    if (outputId !== undefined || resultText === null || resultText.trim() === "") return outputId;
+    const logged = await sink.writeParentEvent({ kind: "body.commit", outputId: "result", text: resultText }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+    void logged;
+    return "result";
+  }
+
+  /** Everything the event log already holds for this task, oldest first; bounded so one bad task cannot stall a pass. */
+  #loggedEvents(w: Watch, cursor = 0): LoggedEvent[] {
+    const s = this.#p.streaming;
+    if (s === undefined) return [];
+    const out: LoggedEvent[] = [];
+    let after = cursor;
+    for (let page = 0; page < STREAM_SEED_PAGES; page += 1) {
+      const read = s.readPage(w.requestId, after, 500);
+      out.push(...read.events);
+      if (read.next === null) break;
+      after = read.next;
+    }
+    return out;
   }
 
   // ---- C. delivery receipts ----

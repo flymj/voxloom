@@ -22,7 +22,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 type Step = "ask" | "ask2" | "fail" | "hold";
 const stop = (delta: string): llmGateway.ModelStreamEvent[] => [{ kind: "model.content.delta", payload: { delta } }, { kind: "model.stop", payload: { reason: "stop" } }];
 
-async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}, vision = false, clock?: { t: number }) {
+async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}, clock?: { t: number }, vision = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "channel-coordinator-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
@@ -118,7 +118,7 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
     if (hit === undefined) throw new Error("no delivery " + dedupe);
     return hit;
   };
-  return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release, modelInputs, key };
+  return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release, key, modelInputs };
 }
 const fresh = (p: ChannelTaskCoordinatorPorts) => new ChannelTaskCoordinator({ ...p, owner: "t" });
 
@@ -563,31 +563,6 @@ test("replyChannelTask reads the revision itself; another user gets NOT_FOUND", 
   await f.pump(c, results(f, id));
 }, 60_000);
 
-
-test("general task images reach the vision model, and text question replies do not repeat the original image", async () => {
-  const f = await fixture({ "VISION-QUESTION": "ask" }, {}, true);
-  const id = f.submit("VISION-QUESTION", { images: [{ mime: "image/png", filename: "photo.png", dataBase64: "AQID" }] });
-  const c = fresh(f.ports());
-  await f.pump(c, () => f.deliveries(id).some(d => d.kind === "question"));
-  expect(f.modelInputs[0]).toContain("data:image/png;base64,AQID");
-  const reply = f.submit("Project alpha");
-  await f.pump(c, () => f.ledger.getIntake(reply)?.state === "settled" && f.deliveries(id).some(d => d.kind === "result"));
-  expect(f.ledger.getIntake(reply)?.outcome).toBe("reply");
-  expect(f.modelInputs.length).toBeGreaterThan(1);
-});
-
-test("a text-only model refuses an image task with a concrete diagnostic before model invocation", async () => {
-  const f = await fixture();
-  const id = f.submit("describe photo", { images: [{ mime: "image/png", filename: "photo.png", dataBase64: "AQID" }] });
-  const c = fresh(f.ports());
-  await f.pump(c, () => f.deliveries(id).some(d => d.kind === "failure"));
-  expect(f.modelInputs).toHaveLength(0);
-  const requestId = f.ledger.getIntake(id)!.requestId!;
-  const task = await f.service.task(U1, requestId);
-  expect(task.status).toBe("failed");
-  expect(JSON.stringify(await f.service.trace(U1, requestId, { after: 0, limit: 500 }))).toContain("runtime_model_image_unsupported");
-});
-
 // C11: the initiator's explicit Console decision is the only way a tainted result leaves for a group or robot.
 test("publish: state, enqueue, idempotence, conflict and a trace step without the text", async () => {
   const f = await fixture({}, { "TAINT-P": "SECRET-PUBLISH", "OPEN-P": "OPEN-RESULT" });
@@ -664,7 +639,7 @@ const traceKinds = async (f: Awaited<ReturnType<typeof fixture>>, user: string, 
 
 test("unbound sender: parked with one notice, the text kept, no task", async () => {
   const clock = { t: 5_000_000 };
-  const f = await fixture({}, {}, false, clock);
+  const f = await fixture({}, {}, clock);
   const id = f.submit("secret ask", { sender: STRANGER });
   const c = fresh(f.ports());
   await c.tick(); await c.tick();
@@ -685,7 +660,7 @@ test("unbound sender: parked with one notice, the text kept, no task", async () 
 
 test("binding that exact identity admits the parked request once, for that user, with the original text", async () => {
   const clock = { t: 5_000_000 };
-  const f = await fixture({}, { "MARK-P": "PARKED-DONE" }, false, clock);
+  const f = await fixture({}, { "MARK-P": "PARKED-DONE" }, clock);
   const id = f.submit("please MARK-P", { sender: STRANGER });
   const a = fresh(f.ports()), b = new ChannelTaskCoordinator({ ...f.ports(), owner: "t2" });
   await a.tick(); await b.tick();
@@ -704,7 +679,7 @@ test("binding that exact identity admits the parked request once, for that user,
 
 test("a resolver answer for another corp, kind or id never claims the parked intake", async () => {
   const clock = { t: 5_000_000 };
-  const f = await fixture({}, {}, false, clock);
+  const f = await fixture({}, {}, clock);
   const id = f.submit("hello", { sender: STRANGER });
   const c = fresh(f.ports());
   await c.tick();
@@ -717,7 +692,7 @@ test("a resolver answer for another corp, kind or id never claims the parked int
 
 test("claimed after binding but not allowed: rejected with the admission reason and its notice", async () => {
   const clock = { t: 5_000_000 };
-  const f = await fixture({}, {}, false, clock);
+  const f = await fixture({}, {}, clock);
   const id = f.submit("hello", { sender: STRANGER });
   const c = fresh(f.ports());
   await c.tick();
@@ -732,7 +707,7 @@ test("claimed after binding but not allowed: rejected with the admission reason 
 
 test("expiry: one notice, the text cleared, and a later binding does not revive it", async () => {
   const clock = { t: 5_000_000 };
-  const f = await fixture({}, {}, false, clock);
+  const f = await fixture({}, {}, clock);
   const id = f.submit("secret ask", { sender: STRANGER });
   const c = fresh(f.ports());
   await c.tick();
@@ -753,7 +728,7 @@ test("expiry: one notice, the text cleared, and a later binding does not revive 
 
 test("more than five parked rows of one identity: the oldest expire without a notice", async () => {
   const clock = { t: 5_000_000 };
-  const f = await fixture({}, {}, false, clock);
+  const f = await fixture({}, {}, clock);
   const c = fresh(f.ports());
   const ids: string[] = [];
   for (let i = 0; i < 7; i += 1) { clock.t += 10; ids.push(f.submit(`m${i}`, { sender: STRANGER })); await c.tick(); }
@@ -763,7 +738,7 @@ test("more than five parked rows of one identity: the oldest expire without a no
 
 test("a parked request is not a live task for the same sender once bound", async () => {
   const clock = { t: 5_000_000 };
-  const f = await fixture({}, { "MARK-Q": "Q-DONE" }, false, clock);
+  const f = await fixture({}, { "MARK-Q": "Q-DONE" }, clock);
   const id = f.submit("MARK-Q first", { sender: STRANGER });
   const c = fresh(f.ports());
   await c.tick();
@@ -829,4 +804,28 @@ describe("bound_users admission through the coordinator (real decideChannelAdmis
     await fresh(f.ports({ admission: listed })).tick();
     expect(f.ledger.getIntake(ok)).not.toMatchObject({ outcome: "rejected" });
   });
+});
+
+test("general task images reach the vision model, and text question replies do not repeat the original image", async () => {
+  const f = await fixture({ "VISION-QUESTION": "ask" }, {}, undefined, true);
+  const id = f.submit("VISION-QUESTION", { images: [{ mime: "image/png", filename: "photo.png", dataBase64: "AQID" }] });
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some(d => d.kind === "question"));
+  expect(f.modelInputs[0]).toContain("data:image/png;base64,AQID");
+  const reply = f.submit("Project alpha");
+  await f.pump(c, () => f.ledger.getIntake(reply)?.state === "settled" && f.deliveries(id).some(d => d.kind === "result"));
+  expect(f.ledger.getIntake(reply)?.outcome).toBe("reply");
+  expect(f.modelInputs.length).toBeGreaterThan(1);
+});
+
+test("a text-only model refuses an image task with a concrete diagnostic before model invocation", async () => {
+  const f = await fixture();
+  const id = f.submit("describe photo", { images: [{ mime: "image/png", filename: "photo.png", dataBase64: "AQID" }] });
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some(d => d.kind === "failure"));
+  expect(f.modelInputs).toHaveLength(0);
+  const requestId = f.ledger.getIntake(id)!.requestId!;
+  const task = await f.service.task(U1, requestId);
+  expect(task.status).toBe("failed");
+  expect(JSON.stringify(await f.service.trace(U1, requestId, { after: 0, limit: 500 }))).toContain("runtime_model_image_unsupported");
 });

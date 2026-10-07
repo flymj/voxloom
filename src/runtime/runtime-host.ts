@@ -402,8 +402,6 @@ export interface RuntimeHostOptions {
   /** Host-only personal execution port and per-run hook (both or neither); never an RPC input. */
   personalExecution?: inProcess.InProcessRuntimeOptions["personalExecution"];
   generalPersonalTools?: inProcess.InProcessRuntimeOptions["generalPersonalTools"];
-  /** Additional host-owned providers; their grants are supplied per run, never through public RPC input. */
-  hostCapabilities?: readonly inProcess.HostCapabilityProvider[];
   /**
    * Forwarding host_skills.* port for hosts without a Registry (the isolated executor). Used only with the trusted
    * `GenericRunInput.hostSkillBinding`; never alongside a Registry-backed manager.
@@ -415,6 +413,8 @@ export interface RuntimeHostOptions {
    * executor's own host never sets this.
    */
   localExecutionDisabled?: boolean;
+  /** Additional host-owned providers; their grants are supplied per run, never through public RPC input. */
+  hostCapabilities?: readonly inProcess.HostCapabilityProvider[];
 }
 
 export interface WebAccessBinding {
@@ -2215,6 +2215,14 @@ export class RuntimeHost implements CodingRuntimePort {
     };
   }
 
+  /** The trusted forwarded binding, honoured only on a host with a forwarding port and no Registry manager. */
+  #forwardedHostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {
+    if (input.hostSkillBinding === undefined || this.#agentSkillManager !== null || this.#hostSkillForwarding === undefined) return undefined;
+    if (input.agentId === undefined || input.hostSkillBinding.subject_id !== input.agentId ||
+      input.hostSkillBinding.subject_revision !== input.instructionRevision) throw runtimeContractError("Host Skill binding does not match the Agent identity");
+    return input.hostSkillBinding;
+  }
+
   /**
    * The pinned default provider skill bundle is a deployment concern. A missing or
    * incomplete bundle is reported explicitly (once per distinct problem) but must not
@@ -2233,14 +2241,6 @@ export class RuntimeHost implements CodingRuntimePort {
       }
       return [];
     }
-  }
-
-  /** The trusted forwarded binding, honoured only on a host with a forwarding port and no Registry manager. */
-  #forwardedHostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {
-    if (input.hostSkillBinding === undefined || this.#agentSkillManager !== null || this.#hostSkillForwarding === undefined) return undefined;
-    if (input.agentId === undefined || input.hostSkillBinding.subject_id !== input.agentId ||
-      input.hostSkillBinding.subject_revision !== input.instructionRevision) throw runtimeContractError("Host Skill binding does not match the Agent identity");
-    return input.hostSkillBinding;
   }
 
   #hostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {
