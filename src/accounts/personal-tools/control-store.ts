@@ -335,7 +335,9 @@ interface ClaimRow {
 type IntentSnapshot = { kind: "auth" | "health"; generation: number; attemptId: string | null; accountHash: string }
   | { kind: "operation"; generation: number; requestId: string; operationId: string;
     requestHash: string; operationHash: string; approvalId: string | null;
-    approvedHash: string | null; consumedHash: string | null };
+    approvedHash: string | null; consumedHash: string | null }
+  /** Native CLI exec under the current connected generation: account hash only, no request/operation authority. */
+  | { kind: "exec"; generation: number; accountHash: string };
 interface IntentOwner { claim: ClaimOwner; nonce: string; snapshot: string; attempted: boolean; }
 interface IntentRow {
   nonce: string; ticket: string; request_id: string | null; operation_id: string | null; snapshot_json: string;
@@ -818,6 +820,20 @@ export class PersonalControlStore {
         accountHash: snapshotHash(this.#account(owner.userId, owner.provider)) }, time);
     });
   }
+  /**
+   * Native CLI exec against the CURRENT connected generation. The caller's general exec admission carries the
+   * operation authority; this intent only leases the credential directory and records the process lifecycle.
+   */
+  armExec(handle: PersonalProviderClaim, expectedGeneration: number, now?: number): PersonalProcessIntent {
+    const owner = this.#claimOwner(handle);
+    return this.#decision(owner.userId, now, (time) => {
+      const claim = this.#grantClaim(owner, "operation"); integer(expectedGeneration, 1);
+      this.#binding(owner.userId, owner.provider, expectedGeneration);
+      if (claim.generation !== expectedGeneration) fail("CONFLICT");
+      return this.#arm(owner, { kind: "exec", generation: expectedGeneration,
+        accountHash: snapshotHash(this.#account(owner.userId, owner.provider)) }, time);
+    });
+  }
   /** Outer IMMEDIATE + releaseOperation's nested SAVEPOINT; never an inner COMMIT. */
   armOperation(handle: PersonalProviderClaim, requestId: string, operationId: string, assignment: PersonalRuntimeAssignment,
     expectedOperationRevision: number, approvalId: string | null, now?: number): PersonalProcessIntent {
@@ -839,7 +855,10 @@ export class PersonalControlStore {
     const claim = this.#grantClaim(owner.claim, owner.claim.purpose); const intent = this.#intent(owner);
     if (intent.cancel || intent.closed_at !== null || (intent.phase !== "armed" && intent.phase !== "spawned")) fail("CONFLICT");
     const snapshot = JSON.parse(owner.snapshot) as IntentSnapshot;
-    if (snapshot.kind !== claim.purpose || snapshot.generation !== claim.generation) fail("CONFLICT");
+    // exec is the operation-purpose claim's credential-leased subprocess form: same account-hash
+    // and binding gates as health, without request/operation authority.
+    if ((snapshot.kind !== claim.purpose && !(snapshot.kind === "exec" && claim.purpose === "operation"))
+      || snapshot.generation !== claim.generation) fail("CONFLICT");
     if (snapshot.kind === "operation") {
       if (intent.request_id !== snapshot.requestId || intent.operation_id !== snapshot.operationId) fail("CONFLICT");
       const request = this.#request(owner.claim.userId, snapshot.requestId);
@@ -860,7 +879,7 @@ export class PersonalControlStore {
         : this.#account(owner.claim.userId, owner.claim.provider);
       if (snapshot.kind === "auth") this.#sessionFence(owner.claim.ticket, firstStartTime);
       if (!account || snapshotHash(account) !== snapshot.accountHash) fail("CONFLICT");
-      if (snapshot.kind === "health") this.#binding(owner.claim.userId, owner.claim.provider, snapshot.generation);
+      if (snapshot.kind === "health" || snapshot.kind === "exec") this.#binding(owner.claim.userId, owner.claim.provider, snapshot.generation);
     }
     return intent;
   }

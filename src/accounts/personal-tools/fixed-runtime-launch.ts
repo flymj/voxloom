@@ -87,6 +87,7 @@ export function createFixedPersonalRuntimeLauncher(platformRoot: string): Native
   const platformIdentity = identity(platformRoot, true);
   const executable = realpathSync(process.execPath);
   let invocation: string[], code: string[];
+  let aliasPairs: readonly (readonly [string, string])[] = [];
   let unchangedAliases = () => true;
   if (BUILD_INFO.binaryMode === "compiled") { invocation = [executable]; code = []; }
   else if (BUILD_INFO.binaryMode === "source") {
@@ -103,10 +104,11 @@ export function createFixedPersonalRuntimeLauncher(platformRoot: string): Native
       join(nativeRoot, "process-supervision-native.ts"), join(dirname(dirname(nativeRoot)), "package.json")];
     const installed = join(dirname(dirname(main)), "node_modules/@aerie/agent-core");
     const aliasLeaves = ["process-personal-worker-consumer.ts", "process-supervision-host.ts", "process-supervision.ts", "process-supervision-native.ts"];
-    unchangedAliases = aliasInventory([
+    aliasPairs = [
       ...aliasLeaves.map(name => [join(installed, "src/agent-run", name), join(nativeRoot, name)] as const),
-      [join(installed, "package.json"), join(dirname(dirname(nativeRoot)), "package.json")],
-    ]);
+      [join(installed, "package.json"), join(dirname(dirname(nativeRoot)), "package.json")] as const,
+    ];
+    unchangedAliases = aliasInventory(aliasPairs);
   } else refuse();
   const unchangedCode = inventory([executable, ...code]);
   const privateRoot = join(platformRoot, "personal-runtime");
@@ -126,7 +128,8 @@ export function createFixedPersonalRuntimeLauncher(platformRoot: string): Native
       if (arguments.length !== 1 || !Number.isFinite(deadline) || deadline <= Date.now() || deadline > Date.now() + 900000) refuse();
       if (!unchangedRoots() || !unchangedCode() || !unchangedAliases()) refuse();
       const isolation = preparePersonalIsolation({ kind: "runtime", executable,
-        argv: [...invocation.slice(1), PROCESS_PERSONAL_WORKER_ROLE], temporaryRoot: privateRoot, codeReadPaths: code });
+        argv: [...invocation.slice(1), PROCESS_PERSONAL_WORKER_ROLE], temporaryRoot: privateRoot, codeReadPaths: code,
+        codeAliases: aliasPairs });
       const allocation = dirname(isolation.cwd);
       const allocationBefore = allocationIdentity(allocation);
       const native = createPersonalWorkerComposition({ invocation, consumerArgv: isolation.command,
