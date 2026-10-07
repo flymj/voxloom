@@ -127,7 +127,7 @@ describe("participant nav badge", () => {
 
 describe("deep links and the secondary area", () => {
   test.each([
-    ["#agents", "#agents", ["agents"]], ["#tasks/mine", "#tasks", ["personalTasks"]], ["#personalTasks", "#tasks", ["personalTasks"]],
+    ["#agents", "#agents/agent_fake_one/edit", ["agents"]], ["#tasks/mine", "#tasks", ["personalTasks"]], ["#personalTasks", "#tasks", ["personalTasks"]],
     ["#resources/models", "#resources/models", ["settings"]], ["#resources", "#resources/libraries", ["library"]], ["#account", "#account", ["account"]],
   ] as const)("old deep link %s keeps working as %s", async (legacy, canonical, features) => {
     const { h } = await signedIn({ hash: legacy });
@@ -138,7 +138,7 @@ describe("deep links and the secondary area", () => {
 
   test("#home survives a reload and a fresh visit lands on it; #agents stays explicit", async () => {
     expect((await signedIn({ hash: "#home" })).h.location.hash).toBe("#home");
-    expect((await signedIn({ hash: "#agents" })).h.location.hash).toBe("#agents");
+    expect((await signedIn({ hash: "#agents" })).h.location.hash).toBe("#agents/agent_fake_one/edit");
     expect((await signedIn({ hash: "#tasks/" + taskId })).h.location.hash).toBe("#tasks/" + taskId);
   });
 
@@ -156,7 +156,7 @@ describe("deep links and the secondary area", () => {
     expect(link.ancestors().includes(footer)).toBe(true); expect(link.className).toContain("rail-link");
     expect(nav(h, "主要导航").querySelectorAll("button").map(node => node.textContent)).not.toContain("创建与配置 Agent");
     link.click(); await tick();
-    expect(h.location.hash).toBe("#agents"); expect(h.document.getElementById("agent-search")).toBeTruthy();
+    expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.document.getElementById("agent-search")).toBeTruthy();
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
     for (const label of ["首页", "我的任务", "个人资源", "我的账号"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
     // Agent and resource views share a single navigation row.
@@ -169,7 +169,7 @@ describe("deep links and the secondary area", () => {
     expect(h.button("知识库").getAttribute("aria-current")).toBe("page");
     h.button("模型与运行").click(); await tick(); expect(h.location.hash).toBe("#resources/models"); expect(mounted(h)).toEqual(["settings"]);
     expect(crumb(h)).toBe("个人工作空间/创建与配置 Agent / 模型与运行");
-    h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
+    h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
     h.location.hash = "#agents/agent_fake_one"; await tick(); expect(mounted(h)).toEqual(["agentWorkspace"]);
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
   });

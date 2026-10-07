@@ -1,4 +1,5 @@
 import { servicePortrait, serviceProfileSummary } from "./service-profile.ts";
+import type { FeaturePage } from "../types.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type Effort, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
@@ -124,20 +125,22 @@ export function createAgentList(filters: ListFilters, actions: {
 const sections = [["basic", "基本信息"], ["profile", "服务介绍"], ["model", "模型与思考强度"], ["instructions", "指令"], ["resources", "知识与技能"], ["limits", "权限与限制"]] as const;
 const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: ModelChoices, modelMessage: string, actions: {
+  compact?: boolean; bindings?: FeaturePage;
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
   confirmInstructionReset?(): Promise<boolean>;
   skills?: SkillPickerContext;
   /** Scope for GET /knowledge/visible; without it the plain textarea is used. */
   kbs?: SkillPickerContext;
 }, initialSection = "basic") {
-  const node = el("section", "page editor-page"); node.dataset.design = "v2";
+  const node = el("section", "page editor-page" + (actions.compact ? " agent-config-dense" : "")); node.dataset.design = "v2";
   const header = el("header", "page-head");
   const identity = el("div"); const titleLine = el("div", "title-line");
   const title = el("h1", "", initial.objectId ? "完整配置" : "创建 Agent"); const revisionPill = el("span", "total-pill", initial.objectId ? "v" + initial.revision : "新建");
   titleLine.append(title, revisionPill);
   const revision = note("", "mono muted"); identity.append(titleLine, revision);
   const tools = el("div", "buttons"); const saveState = status();
-  const back = button("返回列表", actions.back); const cancel = button("取消", actions.back); const save = button("保存配置", requestSave, "button primary");
+  const back = button("返回列表", actions.back); const cancel = button(actions.compact ? "取消修改" : "取消", actions.compact ? actions.reload : actions.back);
+  back.hidden = !!actions.compact; revision.hidden = !!actions.compact; const save = button("保存配置", requestSave, "button primary");
   tools.append(saveState, back, cancel, save); header.append(identity, tools);
   const layout = el("div", "editor-layout"), nav = el("nav", "settings-nav"), form = el("form", "editor-form");
   nav.setAttribute("aria-label", "配置分类"); form.id = "agent-form";
@@ -151,7 +154,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const fields = el("fieldset"); const contents = el("div", "form-panel");
   const sectionNodes = new Map<string, HTMLElement>(); const navButtons = new Map<string, HTMLButtonElement>();
   let draft = structuredClone(initial.draft!); let state = initial; let activeSection = initialSection;
-  let disposed = false;
+  let disposed = false, externalBusy = false;
   function selectionError() { return validateAgentSkills(draft, !state.objectId) ?? validateAgentSelection(draft, catalog, state.objectId ? state.original : null); }
   function requestSave() {
     if (disposed || !node.isConnected || fields.disabled) return;
@@ -167,6 +170,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   }
   function switchSection(id: string) {
     activeSection = id;
+    if (actions.compact) { if (id === "resources") { void loadSkills(); void loadKbs(); } return; }
     for (const [key, section] of sectionNodes) section.hidden = key !== id;
     for (const [key, control] of navButtons) { control.className = key === id ? "active" : ""; control.setAttribute("aria-current", key === id ? "page" : "false"); }
     if (id === "resources") { void loadSkills(); void loadKbs(); }
@@ -212,6 +216,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     remote.hidden = draft.kind !== "qca";
     const ready = qcaReady(catalog);
     for (const option of kind.querySelectorAll("option")) if (option.value === "qca") option.disabled = !ready && !savedRemote();
+    readiness.hidden = !!actions.compact && draft.kind !== "qca";
+    qcaReload.hidden = !!actions.compact && draft.kind !== "qca";
     readiness.textContent = ready ? "QCA 在远端执行编程任务，不能接待会话；不需要本地模型。" : catalog.qcaMessage || catalog.qca?.issues[0] || (catalog.qca ? "QCA 目录未就绪或缺少 Agent / 环境，请到设置检查集成凭据后重新读取。" : "正在读取 QCA 平台…");
     for (const [key, control] of identityControls) {
       control.replaceChildren(); const placeholder = el("option", "", "请选择" + (key === "qcaAgentId" ? "远端 Agent" : "远端环境")); placeholder.value = ""; control.append(placeholder);
@@ -236,8 +242,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     renderRemote(); renderCapabilities(); refreshModels(); renderSkills();
     if (activeSection === "resources") { void loadSkills(); void loadKbs(); }
   });
-  basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, button("重新读取 QCA 目录", actions.reloadModels, "button small"), remote, conversion, el("h3", "", "基础能力"));
-  const capabilities = el("div");
+  const qcaReload = button("重新读取 QCA 目录", actions.reloadModels, "button small");
+  basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, qcaReload, remote, conversion, el("h3", "", "基础能力"));
+  const capabilities = el("div", "agent-capability-checks");
   for (const [capability, label] of [["assistant", "问答与协作"], ["coding", "编程任务"], ["exec", "执行任务"]] as const) capabilities.append(check("field-capability-" + capability, label, draft.capabilityPacks.includes(capability), checked => {
     if (draft.kind === "local") change({ capabilityPacks: checked ? [...draft.capabilityPacks.filter(value => value !== capability), capability] : draft.capabilityPacks.filter(value => value !== capability) });
   }));
@@ -287,7 +294,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   }
   models.append(field("使用的模型", model), manualField, effortHost, catalogNote);
   models.append(button("重新读取模型目录", actions.reloadModels, "button small"), note("模型凭据在设置中统一管理。QCA 使用远端模型，不需要本地模型。保存不会调用模型。"));
-  const instruction = el("textarea", "instructions-input"); instruction.id = "field-instructions"; instruction.name = "instructions"; instruction.value = draft.instructions; instruction.maxLength = 64000; instruction.required = initial.objectId !== null; instruction.rows = 18;
+  const instruction = el("textarea", "instructions-input"); instruction.id = "field-instructions"; instruction.name = "instructions"; instruction.value = draft.instructions; instruction.maxLength = 64000; instruction.required = initial.objectId !== null; instruction.rows = actions.compact ? 5 : 18;
   instruction.addEventListener("input", () => change({ instructions: instruction.value }));
   const resetInstructions = button("恢复内置指令", () => { void resetInstructionDraft(); }, "button small");
   let resetPending = false;
@@ -322,7 +329,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       knowledgeHost.replaceChildren(el("h3", "", "知识库"), created.node);
     } catch { if (!disposed && ctx.isCurrent()) knowledgeNote.textContent = "可绑定知识库列表读取失败；可继续在文本框中手动填写，每行一个引用。"; }
   }
-  resources.append(knowledgeHost, el("h3", "", "已绑定技能"));
+  resources.append(knowledgeHost);
+  if (!actions.compact) resources.append(el("h3", "", "已绑定技能"));
   const skills = el("div"), skillMessage = note("", "hint warning");
   let picker: SkillPicker | null = null, loadedPicker: SkillPicker | null = null, pickerBusy = false;
   function disposePicker() { picker?.dispose(); picker = null; loadedPicker = null; }
@@ -374,7 +382,11 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     // The picker must be connected before any read is started.
     await Promise.all([metadata, target.load()]);
   }
-  resources.append(skills, check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"), check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
+  if (actions.compact) {
+    const skillFold = el("details", "agent-skills-fold");
+    skillFold.append(el("summary", "", "技能 · " + draft.skills.length + " 个已绑定"), skills); resources.append(skillFold);
+  } else resources.append(skills);
+  resources.append(check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"), check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
   for (const key of limitKeys) {
     const control = input("field-" + key, draft.limits[key] === null ? "" : String(draft.limits[key]), "number"); control.min = "1"; control.step = "1";
     control.addEventListener("input", () => {
@@ -393,12 +405,43 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
   limits.append(field("编程执行方式", execution), field("聊天访问范围", access, "仅自己：所有者仍可调用；已登录用户：其他注册用户可创建并调用单聊；匿名访客：无需登录也可创建并调用单聊。均消耗所有者的模型额度。共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力。开放匿名调用须再次确认；QCA 不能接待会话。"), field("经验整理默认时间", dream, "HH:mm，可留空；不是定时运行 Agent。"));
   renderRemote(); renderCapabilities(); refreshModels(); renderSkills(); switchSection(activeSection);
-  fields.append(contents); form.append(notices, fields); layout.append(nav, form); node.append(header, layout, note("跨分类保留同一份草稿，顶部统一保存。配置修改不会触发运行或测试发送。", "page-foot"));
+  const bindingLock = el("fieldset", "agent-binding-lock"), bindingHint = note("", "hint");
+  if (actions.compact) {
+    nav.hidden = true;
+    const basicRows = Array.from(basic.children);
+    const portraitLine = el("div", "agent-avatar-line"); portraitLine.append(portrait.parentNode!, portraitPreview);
+    basic.replaceChildren(basicRows[0]!, portraitLine, ...basicRows.slice(1));
+    const common = el("div", "agent-common-grid");
+    for (const key of ["basic", "model", "resources"]) {
+      const section = sectionNodes.get(key)!; section.hidden = false; common.append(section);
+    }
+    const folds = el("div", "agent-config-folds");
+    for (const [key, label] of [["profile", "服务介绍"], ["instructions", "指令"], ["limits", "高级设置"]] as const) {
+      const fold = el("details"), summary = el("summary", "", label), section = sectionNodes.get(key)!;
+      section.hidden = false; fold.append(summary, section); folds.append(fold);
+    }
+    contents.replaceChildren(common, folds);
+    if (actions.bindings) { bindingLock.append(actions.bindings.node); }
+    else contents.prepend(note("保存 Agent 后，即可在这里绑定会话和代码仓库。"));
+  }
+  fields.append(contents); form.append(notices, fields); layout.append(nav, ...(actions.compact && actions.bindings ? [bindingHint, bindingLock] : []), form); node.append(header, layout, note("跨分类保留同一份草稿，顶部统一保存。配置修改不会触发运行或测试发送。", "page-foot"));
+  const syncBindingState = () => {
+    if (!actions.compact || disposed || !node.isConnected) return;
+    const held = !!actions.bindings && (actions.bindings.isDirty() || actions.bindings.isBusy());
+    fields.disabled = state.status === "saving" || externalBusy || held;
+    reload.disabled = externalBusy || held || state.status === "saving";
+    save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
+    bindingLock.disabled = state.status === "saving" || externalBusy || state.dirty;
+    if (held) bindingHint.textContent = "请先保存或取消当前会话配置，再修改 Agent。";
+    else bindingHint.textContent = state.dirty ? "Agent 有未保存修改；先保存配置，再修改会话绑定。" : "会话绑定单独保存；模型、能力和知识库使用顶部「保存配置」。";
+  };
+  bindingLock.addEventListener("input", syncBindingState); bindingLock.addEventListener("change", syncBindingState);
+  const bindingTimer = actions.bindings ? setInterval(syncBindingState, 250) : null;
   return {
     node,
     section: () => activeSection,
-    load: async () => { if (activeSection === "resources") await Promise.all([loadSkills(), loadKbs()]); },
-    dispose() { disposed = true; disposePicker(); },
+    load: async () => { if (actions.compact || activeSection === "resources") await Promise.all([loadSkills(), loadKbs()]); },
+    dispose() { disposed = true; if (bindingTimer !== null) clearInterval(bindingTimer); disposePicker(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;
       refreshModels(); renderRemote();
@@ -408,11 +451,16 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     update(next: EditorView<AgentDraft>, busy = false) {
       if (disposed) return;
       const changedIdentity = state.objectId !== next.objectId || state.revision !== next.revision;
-      state = next;
+      state = next; externalBusy = busy;
       // Input events update chrome only: never replace a focused form control.
       if (next.draft) draft = structuredClone(next.draft);
       const saving = next.status === "saving" || busy;
-      fields.disabled = saving; save.disabled = saving || !!selectionError() || (next.objectId !== null && !next.dirty); back.disabled = saving; cancel.disabled = saving; reload.disabled = saving;
+      fields.disabled = saving;
+      if (actions.compact) {
+        bindingLock.disabled = saving || next.dirty;
+        bindingHint.textContent = next.dirty ? "Agent 有未保存修改；先保存配置，再修改会话绑定。" : "会话绑定单独保存；模型、能力和知识库使用顶部「保存配置」。";
+      }
+      save.disabled = saving || !!selectionError() || (next.objectId !== null && !next.dirty); back.disabled = saving; cancel.disabled = saving || (!!actions.compact && !next.dirty); reload.disabled = saving;
       if (changedIdentity) {
         const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
         for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
@@ -424,7 +472,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       revisionPill.textContent = next.objectId ? "v" + next.revision : "新建";
       saveState.textContent = saving ? "正在保存…" : next.dirty ? "有未保存更改" : "配置已同步";
       const message = next.error || selectionError() || ""; error.textContent = message; error.hidden = !message;
-      title.textContent = next.objectId ? "完整配置 · " + (next.draft?.displayName || "Agent") : "创建 Agent";
+      title.textContent = next.objectId ? (actions.compact ? "" : "完整配置 · ") + (next.draft?.displayName || "Agent") : "创建 Agent";
     },
   };
 }

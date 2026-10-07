@@ -30,7 +30,7 @@ function overlayDom(h: Awaited<ReturnType<typeof harness>>) {
 }
 async function setup(overrides: Record<string, any> = {}, custom?: (path: string, init: any, data: Record<string, any>) => Promise<Response> | undefined, operator = false) {
   const data = { ...initialData(), ...overrides };
-  const h = await harness({ agents: [agent], ...(operator ? { stored: { "voxloom.console.token": "fixture-operator" } } : {}), transport(path, init) {
+  const h = await harness({ hash: route, agents: [agent], ...(operator ? { stored: { "voxloom.console.token": "fixture-operator" } } : {}), transport(path, init) {
     const short = path.startsWith(base) ? path.slice(base.length) : path;
     const result = custom?.(short, init, data); if (result) return result;
     if (operator && path.endsWith("/session")) return Promise.resolve(Response.json({ operator: true, user: null }));
@@ -43,8 +43,7 @@ async function setup(overrides: Record<string, any> = {}, custom?: (path: string
   overlayDom(h);
   if (operator) { h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick(); }
   else await h.login();
-  h.button("Fake Agent").click(); await tick();
-  h.button("打开工作区").click(); await tick(); await tick();
+  h.location.hash = route; await tick(); await tick();
   const page = h.root.querySelectorAll("*").find(n => n.getAttribute("data-feature") === "agentWorkspace")!;
   expect(page).toBeTruthy();
   return { ...h, data, page };
@@ -70,7 +69,7 @@ test("workspace entry keeps list selection and uses exact owned Agent list, save
   h.button("能力").click(); await tick(); expect(h.page.textContent).toContain("fake-model"); expect(h.page.textContent).toContain("team-knowledge"); expect(h.page.textContent).toContain("review-code"); expect(h.page.textContent).toContain("coding"); expect(h.page.textContent).toContain("所有使用位置");
   h.button("完整配置").click(); await tick(); expect(h.location.hash).toBe(route + "/edit");
   expect(h.calls.some(c => c.path === base + "/agents/" + agent.agentId)).toBe(false); expect(writes(h)).toEqual([]);
-  h.history.back(); await tick(); h.button("返回 Agents").click(); await tick(); expect(h.location.hash).toBe("#agents?selected=" + agent.agentId);
+  h.history.back(); await tick(); h.button("返回 Agents").click(); await tick(); expect(h.location.hash).toBe(route + "/edit");
 });
 
 test("routines are lazy, Agent-filtered, DTO-status read-only and hand off via existing route", async () => {
@@ -227,7 +226,7 @@ test.each(["connection", "binding"])("session reset scrubs %s draft and fences l
   else { await binding(h); draft = h.input("installation-dreamTimeOverride", "13:00"); h.button("保存绑定").click(); }
   await tick(); const request = writes(h)[0]!; h.store.set("voxloom.console.logout-epoch", "reset-workspace"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick(); expect(draft.value).toBe(""); expect(h.page.textContent).toBe("");
   await h.login(); const before = h.calls.length; gate.resolve(Response.json(kind === "connection" ? { ...connection, ...request.body, revision: 1 } : receipt(request.body))); await tick(); await tick();
-  expect(h.location.hash).toBe("#agents"); expect(h.calls.length).toBe(before); expect(h.root.textContent).not.toContain("Old connection"); expect(h.root.querySelectorAll("dialog")).toHaveLength(0);
+  expect(h.location.hash).toBe(route + "/edit"); expect(h.calls.length).toBe(before); expect(h.root.textContent).not.toContain("Old connection"); expect(h.root.querySelectorAll("dialog")).toHaveLength(0);
 });
 
 test("operator workspace reads own definitions, never creator impersonation or personal credential fallback", async () => {
@@ -243,7 +242,7 @@ test("connection overlay navigation uses host dirty-leave guard and preserves th
   h.button("创建与配置 Agent").click(); await tick(); h.button("继续编辑").click(); await tick();
   expect(draft.value).toBe("Keep connection draft"); expect(h.page.isConnected).toBe(true); expect(h.location.hash).toBe(route);
   h.button("创建与配置 Agent").click(); await tick(); h.button("放弃并离开").click(); await tick(); await tick();
-  expect(h.location.hash).toBe("#agents"); expect(draft.value).toBe(""); expect(h.page.isConnected).toBe(false); expect(writes(h)).toEqual([]);
+  expect(h.location.hash).toBe(route + "/edit"); expect(draft.value).toBe(""); expect(h.page.isConnected).toBe(false); expect(writes(h)).toEqual([]);
 });
 
 test("explicit Agent reload fences child writes while awaiting a new revision", async () => {
