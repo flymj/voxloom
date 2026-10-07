@@ -147,3 +147,22 @@ describe("complete bounded body text", () => {
     expect(p.checkpoint()).toEqual(before);
   });
 });
+test("public tool-turn commentary settles before the next turn and remains separate from the final answer", async () => {
+  const { projectRunEnvelope, projectOutputEvent } = await import("../src/accounts/personal-tools/run-events/projection.ts");
+  const { p, sent } = harness();
+  p.push(projectOutputEvent({kind:"started",outputId:"turn-1",sequence:1,occurredAt:1}));
+  p.push(projectOutputEvent({kind:"delta",outputId:"turn-1",sequence:2,occurredAt:1,delta:"已找到机器，接下来验证连接。"}));
+  p.push(projectRunEnvelope({type:"run.output.progress",data:{output_id:"turn-1"}}));
+  p.push(projectRunEnvelope({type:"tool.requested",data:{args:{secret:"NEVER_SHOW"}}}));
+  p.push(projectRunEnvelope({type:"tool.completed"}));
+  p.push(projectRunEnvelope({type:"model.requested"}));
+  p.push(projectOutputEvent({kind:"started",outputId:"turn-2",sequence:3,occurredAt:2}));
+  p.push(projectOutputEvent({kind:"delta",outputId:"turn-2",sequence:4,occurredAt:2,delta:"验证完成。"}));
+  p.push(projectOutputEvent({kind:"accepted",outputId:"turn-2",sequence:5,occurredAt:2}));
+  await p.flush();
+  const events=sent.flatMap(batch=>batch.events);
+  expect(events).toContainEqual({kind:"body.commit",outputId:"turn-1",text:"已找到机器，接下来验证连接。"});
+  expect(events).toContainEqual({kind:"body.commit",outputId:"turn-2",text:"验证完成。"});
+  expect(events).toContainEqual({kind:"stage",code:"reply_started"});
+  expect(JSON.stringify(events)).not.toContain("NEVER_SHOW");
+});

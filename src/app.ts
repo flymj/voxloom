@@ -25,7 +25,7 @@ import { StreamDeliveryPump, type StreamDeliveryPumpPorts, type StreamSendPort }
 import { personalRequestRevoked } from "./accounts/personal-tools/run-events/approval.ts";
 import { RunEventLog } from "./accounts/personal-tools/run-events/log-store.ts";
 import { loadTaskCardVerdict, taskCardPolicy } from "./accounts/personal-tools/run-events/e0-verdict.ts";
-import { projectOutputEvent } from "./accounts/personal-tools/run-events/projection.ts";
+import { projectOutputEvent, projectRunEnvelope } from "./accounts/personal-tools/run-events/projection.ts";
 import { createCachedSyncStreamPort } from "./accounts/personal-tools/run-events/stream-port-cache.ts";
 import { RUN_USER_EVENTS_ENVELOPE_TYPE } from "./accounts/personal-tools/parent-port.ts";
 import type { RuntimePort } from "./dispatch/dispatcher.ts";
@@ -531,6 +531,13 @@ export function projectWorkerRunEvents(base: RuntimePort, link: { sendRunEvents(
   const methods = new WeakMap<Function, Function>();
   const run = (input: Parameters<RuntimePort["run"]>[0], options: Parameters<RuntimePort["run"]>[1]) => base.run(input, {
     ...options,
+    onEvent: (event) => {
+      try { options?.onEvent?.(event); } catch { /* Observation never suppresses user progress. */ }
+      const events = projectRunEnvelope(event);
+      if (events.length === 0) return;
+      const route = workerRunEventRoute(input);
+      link.sendRunEvents({ type: RUN_USER_EVENTS_ENVELOPE_TYPE, taskId: route.taskId, runRound: route.runRound, events });
+    },
     onOutput: async (event) => {
       await options?.onOutput?.(event);
       const route = workerRunEventRoute(input);

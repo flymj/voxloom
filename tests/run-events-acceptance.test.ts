@@ -672,3 +672,30 @@ test("acceptance 17: slow channel does not starve another task updates", async (
     h.close();
   }
 });
+test("native public commentary and the next tool step are visible before the final result", async () => {
+  const h = createHarness();
+  try {
+    const t = h.task;
+    t.push([{ kind: "body.start", outputId: "turn-1" }, { kind: "body.delta", outputId: "turn-1", delta: "已定位文件，下一步检查配置。" }]);
+    t.pushEnvelope({ type: "run.output.progress", data: { output_id: "turn-1" } });
+    t.pushEnvelope({ type: "tool.requested", data: { arguments: { secret: "TOOL_SECRET" } } });
+    await t.drain(); h.clock.advance(2000); await h.settle();
+    expect(h.adapterCalls().at(-1)?.content).toContain("已定位文件，下一步检查配置。");
+    expect(h.adapterCalls().at(-1)?.content).toContain(STAGE_TEXT.tool_batch);
+    t.pushEnvelope({ type: "tool.completed" });
+    t.pushEnvelope({ type: "model.requested" });
+    t.push([{ kind: "body.start", outputId: "turn-2" }, { kind: "body.delta", outputId: "turn-2", delta: "配置确认正常，接下来验证连接。" }]);
+    t.pushEnvelope({ type: "run.output.progress", data: { output_id: "turn-2" } });
+    await t.drain(); h.clock.advance(1000); await h.settle();
+    const content = h.adapterCalls().at(-1)?.content;
+    expect(content).toContain("已定位文件，下一步检查配置。");
+    expect(content).toContain("配置确认正常，接下来验证连接。");
+    expect(content).toContain(STAGE_TEXT.reply_started);
+    expect(JSON.stringify(h.adapterCalls())).not.toContain("TOOL_SECRET");
+    expect(finals(h.adapterCalls())).toBe(0);
+    await h.setStatus(t, "completed", { resultText: "验证完成。" });
+    h.clock.advance(1000); await h.settle();
+    expect(h.adapterCalls().at(-1)?.content).toContain("验证完成。");
+    expect(h.adapterCalls().at(-1)?.content).not.toContain("下一步检查配置");
+  } finally { h.close(); }
+});

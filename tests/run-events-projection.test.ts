@@ -11,3 +11,12 @@ test("envelopes with payloads project to category-only stages", () => {
   expect(projectRunEnvelope({ type: "thinking", text: "plan" })).toEqual([]);
   expect(projectRunEnvelope({ type: "tool_result", payload: "x" })).toEqual([]);
 });
+test("native runtime tools and public progress project into the user stream", () => {
+  expect(projectRunEnvelope({ type: "tool.requested", data: { tool_id: "machines.exec", command: "private" } })).toEqual([{ kind: "stage", code: "tool_batch" }]);
+  expect(projectRunEnvelope({ type: "tool.completed", data: { stdout: "private" } })).toEqual([{ kind: "stage", code: "tool_batch_done" }]);
+  expect(projectRunEnvelope({ type: "tool.failed", data: { error: "private" } })).toEqual([{ kind: "stage", code: "tool_batch_done" }]);
+  expect(projectRunEnvelope({ type: "model.requested" })).toEqual([{ kind: "stage", code: "reply_started" }]);
+  expect(projectRunEnvelope({ type: "run.output.progress", data: { output_id: "turn-1" } })).toEqual([{ kind: "body.commit", outputId: "turn-1", text: "" }]);
+  expect(projectRunEnvelope({ type: "run.output.progress", data: {} })).toEqual([]);
+  expect(projectRunEnvelope({ type: "model.reasoning", data: { text: "private" } })).toEqual([]);
+});

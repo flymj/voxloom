@@ -13,7 +13,7 @@ export const STAGE_TEXT: Record<StageCode, string> = {
   run_started: "已开始执行",
   tool_batch: "正在调用工具",
   tool_batch_done: "工具调用完成",
-  reply_started: "正在整理回答",
+  reply_started: "正在处理下一步",
 };
 export const TERMINAL_CODES = ["completed", "failed", "cancelled", "not_started", "stream_lost", "partial"] as const;
 export type TerminalCode = typeof TERMINAL_CODES[number];

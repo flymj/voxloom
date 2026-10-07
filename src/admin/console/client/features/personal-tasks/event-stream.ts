@@ -18,7 +18,7 @@ export const STAGE_LABELS: Readonly<Record<string, string>> = {
   run_started: "已开始执行",
   tool_batch: "正在调用工具",
   tool_batch_done: "工具调用完成",
-  reply_started: "正在整理回答",
+  reply_started: "正在处理下一步",
 };
 
 export interface StreamViewState {
