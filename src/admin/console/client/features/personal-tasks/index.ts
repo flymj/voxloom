@@ -165,11 +165,11 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       content.append(empty); return;
     }
     if (counts && counts.attention > 0) content.append(attentionNotice(counts.attention, () => pick("attention")));
-    content.append(taskToolbar({ facets: { source: memory.source, agent: memory.agent, initiator: memory.initiator, caller, agents: [...names.entries()], change: (key, value) => { if (!current()) return; memory[key] = value; renderRegion(false); } }, filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } }));
+    const toolbar = taskToolbar({ facets: { source: memory.source, agent: memory.agent, initiator: memory.initiator, caller, agents: [...names.entries()], change: (key, value) => { if (!current()) return; memory[key] = value; renderRegion(false); } }, filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } });
     const workspace = el("section", "task-workspace"), left = el("div", "task-list"), head = el("div", "table-head");
     head.setAttribute("aria-hidden", "true"); for (const label of ["任务", "来源", "发起者", "Agent", "状态", "更新"]) head.append(el("span", "", label));
     rowsBox = el("div", "task-rows"); foot = el("div", "list-foot"); detailBox = el("article", "detail"); detailBox.setAttribute("aria-label", "任务详情");
-    left.append(head, rowsBox, foot); workspace.append(left, detailBox); content.append(workspace);
+    left.append(toolbar, head, rowsBox, foot); workspace.append(left, detailBox); content.append(workspace);
     renderRegion(true);
 
   }
