@@ -1,5 +1,6 @@
 import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
+import { NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, joinedArgvBytes } from "../../executor/native-cli-contract.ts";
 
 export type PersonalIsolationPlatform = "darwin" | "linux";
 /** Reserved host request: exact-address loopback is currently unsupported on both backends. */
@@ -149,7 +150,7 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
   // Capability diagnostics are not an execution gate. Reject Linux for both
   // compartments before inspecting paths or creating any invocation directory.
   if (platform !== "darwin") unsupported();
-  if (!Array.isArray(input.argv) || input.argv.length > 256 || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x1f\x7f]/.test(arg)) || input.argv.join("").length > 65_536) invalid();
+  if (!Array.isArray(input.argv) || input.argv.length > NATIVE_CLI_MAX_ARGV_COUNT || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x1f\x7f]/.test(arg)) || joinedArgvBytes(input.argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES) invalid();
   if (input.kind === "runtime" && ("authRoot" in input || "authLoopbackListener" in input)) invalid();
   if (input.kind === "credential-cli" && (typeof input.authRoot !== "string" || "modelProxyEndpoints" in input || "codeAliases" in input)) invalid();
   if (input.modelProxyEndpoints !== undefined && (!Array.isArray(input.modelProxyEndpoints) || input.modelProxyEndpoints.length > 16)) invalid();
@@ -218,7 +219,6 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
     const cwd = join(invocation, "work");
     for (const path of [home, ...Object.entries(environment).filter(([key]) => key.startsWith("XDG_")).map(([, path]) => path), environment.TMPDIR!, cwd]) mkdirSync(path, { recursive: true, mode: 0o700 });
     const command = ["/usr/bin/sandbox-exec", "-p", macProfile(executable, code, certificates, invocation, auth, loaders, aliases), "--", executable, ...input.argv];
-    try { if (process.env.VOX_DUMP_PROFILE) { const { writeFileSync } = require("node:fs"); writeFileSync(process.env.VOX_DUMP_PROFILE, command[2]); } } catch {}
     return { command, environment, cwd };
   } catch (error) {
     rmSync(invocation, { recursive: true, force: true });
@@ -241,8 +241,7 @@ function macProfile(executable: string, code: string[], certificates: string[], 
   }
   const rules = [
     "(version 1)", "(deny default)",
-    '(allow file-read-data (subpath "/dev/fd"))',
-    '(allow file-read-metadata (subpath "/dev/fd"))',
+    '(allow file-read* (subpath "/dev/fd"))',
     `(allow process-exec ${literal(executable)})`,
     "(deny process-info* signal (target others))",
     "(allow process-info* (target self))", "(allow signal (target self))",

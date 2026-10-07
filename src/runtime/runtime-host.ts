@@ -690,6 +690,7 @@ export class RuntimeHost implements CodingRuntimePort {
   #chatCompletionDb: Database | null = null;
   #telemetry: RuntimeTelemetry | null = null;
   #completionTelemetry: CompletionTelemetry | null = null;
+  #providerSkillsDeploymentWarning: string | null = null;
   #closed = false;
   /** Test seams for the L4 race windows (plan 2.9/2.10 B1-a fixtures). */
   onSelectSession?: ((correlationId: string) => void) | undefined;
@@ -1968,7 +1969,7 @@ export class RuntimeHost implements CodingRuntimePort {
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const skillScope = mergeDefaultProviderScope(
       customSkillScope.roots,
-      resolveDefaultProviderSkillRootsForRoot(this.#paths.root),
+      this.#defaultProviderSkillRoots(),
     );
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);
@@ -2178,6 +2179,26 @@ export class RuntimeHost implements CodingRuntimePort {
         grants: [{ provider_id: ROUTINE_PROVIDER_ID, operations: [...ROUTINE_OPERATIONS] }] },
       instruction: routineInstruction,
     };
+  }
+
+  /**
+   * The pinned default provider skill bundle is a deployment concern. A missing or
+   * incomplete bundle is reported explicitly (once per distinct problem) but must not
+   * circuit-break runs that do not depend on it; runs proceed with the custom scope only.
+   */
+  #defaultProviderSkillRoots(): string[] {
+    try {
+      const roots = resolveDefaultProviderSkillRootsForRoot(this.#paths.root);
+      this.#providerSkillsDeploymentWarning = null;
+      return roots;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.#providerSkillsDeploymentWarning !== message) {
+        this.#providerSkillsDeploymentWarning = message;
+        console.warn(`VoxLoom default provider skills unavailable: ${message}`);
+      }
+      return [];
+    }
   }
 
   #hostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {

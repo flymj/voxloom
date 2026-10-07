@@ -600,6 +600,11 @@ export async function startAdminConsole(options: {
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths, executor: { mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"), link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+        // The native CLI bridge shares one host UID: pin it to the sole enabled account, refuse every other shape.
+        nativeCliOwner: () => {
+          const enabled = registry.accounts().listUsers().filter(user => user.enabled);
+          return enabled.length === 1 ? enabled[0]!.userId : null;
+        },
         resolveAgent: (userId, selected) => {
           const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
           const assertCurrent = () => {

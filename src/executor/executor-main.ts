@@ -181,6 +181,8 @@ interface RunRecord extends MachineCapabilityRun {
   privateModel: PrivateModelWire | null;
   /** Durable private session key (personal runs only); set by the dispatch, never by run input. */
   sessionKey: string | null;
+  /** Parent-gated native CLI guidance; null while the parent bridge is unavailable. */
+  nativeCliGuidance: string | null;
   /** True once the current execution ended in a non-waiting state (or died): the session key is free again. */
   final: boolean;
   /** Step trace pushed to the parent for the owner's debugging view; observation only. */
@@ -303,7 +305,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       executorRoot: paths.root,
       hasRun: (runRef: string) => nativeRun(runRef) !== undefined,
       route: async (request: NativeCliRouteRequest, signal: AbortSignal) => {
-        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        if (channel === null || channel.isClosed) throw new Error("native_cli_link_closed");
         const run = nativeRun(request.runRef);
         if (!run) throw new Error("native_cli_run_unknown");
         return linkSchemas.nativeCliResult.parse(await channel.call(PARENT_METHODS.nativeCli, { ...request, runRef: run.runRef }, { result: linkSchemas.nativeCliResult, signal }));
@@ -331,7 +333,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
         input.instructions = [...input.instructions, MACHINE_INSTRUCTION];
       }
-      input.instructions = [...(Array.isArray(input.instructions) ? input.instructions : []), "For a1/acode use the native a1 CLI through run_command, with the default a1 skill or a1 --help. The host supplies the requesting user’s bound account; do not invoke legacy a1.workitem.get/acode business wrappers or ask for Console approval to read. A missing account or failed command returns a concrete error; report it accurately. For GitHub use native gh through run_command (gh --help discovers commands), with the requesting user’s bound GitHub account. Specify the repository explicitly with -R owner/repo or --repo owner/repo when needed; the host does not inherit a repository checkout. Never run auth login/logout or request tokens inside a task; the user manages login in My accounts."];
+      // The parent gates this on real bridge availability; without it the native CLIs are simply not advertised.
+      if (record.nativeCliGuidance !== null) {
+        input.instructions = [...(Array.isArray(input.instructions) ? input.instructions : []), record.nativeCliGuidance];
+      }
       // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
       const leaf = record.sessionKey === null ? record.runRef : `s-${record.sessionKey}`;
       const dir = join(paths.workspacesDir, record.kind, leaf);
@@ -489,6 +494,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
             privateModel: p.privateModel ?? null, sessionKey, final: false, tracer,
+            nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
           };
           runs.set(p.runRef, record);

@@ -2,9 +2,10 @@
 export {};
 // Reserved process roles must never load CLI/configuration/plugin code. Dispatch
 // alone grants no isolation or credential readiness; the parent still gates use.
+import { NATIVE_CLI_FORWARDER_FLAG } from "./executor/native-cli-contract.ts";
 declare const VOXLOOM_BINARY_MODE: string;
 const role = Bun.argv[2] ?? "";
-if (role === "--personal-native-cli-forwarder") {
+if (role === NATIVE_CLI_FORWARDER_FLAG) {
   await import("./executor/native-cli-forwarder.ts");
   // The forwarder owns its asynchronous socket until exit.
 } else if (role.startsWith("--runtime-process-")) {
@@ -31,7 +32,7 @@ if (role === "--personal-native-cli-forwarder") {
   process.exit(78);
 }
 
-if (role !== "--personal-native-cli-forwarder") {
+if (role !== NATIVE_CLI_FORWARDER_FLAG) {
   const { runCli } = await import("./cli.ts");
   const result = await runCli(Bun.argv.slice(2));
   if (result.stdout) process.stdout.write(`${result.stdout}\n`);

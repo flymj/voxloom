@@ -29,8 +29,21 @@ export const DEFAULT_PROVIDER_SKILL_NAMES: readonly string[] = [
   ...A1_PROVIDER_SKILL_NAMES,
 ];
 
-export const DEFAULT_PROVIDER_SKILL_AUTH_HINT =
-  "DWS/a1 skills are readable without login; running native CLIs uses your own account entry (dws auth / a1 auth login).";
+/**
+ * The single agent-facing guidance for native CLI work, composed from the pinned skill constants.
+ * The executor injects it verbatim only while the parent native CLI bridge is available.
+ */
+export const NATIVE_CLI_EXECUTOR_GUIDANCE =
+  `For a1/acode use the native a1 CLI through run_command, with the default a1 skill (a1@${A1_SKILL_VERSION}) or a1 --help. ` +
+  `DWS skills (${DWS_SKILL_VERSION}) are readable without login, and dws runs natively through run_command too. ` +
+  "The host supplies the requesting user’s bound account; do not invoke legacy a1.workitem.get/acode business wrappers or ask for Console approval to read. " +
+  "A missing account or failed command returns a concrete error; report it accurately. " +
+  "For GitHub use native gh through run_command (gh --help discovers commands), with the requesting user’s bound GitHub account. " +
+  "Specify the repository explicitly with -R owner/repo or --repo owner/repo when needed; the host does not inherit a repository checkout. " +
+  "Never run auth login/logout or request tokens inside a task; the user manages login in My accounts. " +
+  "Confirmation and identity flags (--yes/-y/--assume-yes/--no-confirm/--skip-confirm/--auto-confirm/--profile/--config) are refused as native_cli_arg_forbidden with exit 5: retry without them. " +
+  "A stderr line starting native_cli_fell_through means the run fell back to the ambient PATH CLI without your bound account: treat its output as unauthenticated and report the stated reason. " +
+  "Exit 5 otherwise means the native route refused or its transport failed; exit 127 means no real CLI exists on PATH after such a fallback.";
 
 function isDir(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;

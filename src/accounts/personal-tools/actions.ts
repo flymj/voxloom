@@ -163,6 +163,13 @@ function normalizeArguments(value: unknown, schema: PersonalActionInputSchema): 
 export function listPersonalActions(): PersonalActionDescriptor[] {
   return structuredClone(DESCRIPTORS);
 }
+/** Legacy fixed-action wrappers the native CLI path replaces: every a1/acode catalog wrapper, listed explicitly so catalog growth stays a conscious decision. */
+export const LEGACY_WRAPPER_ACTION_PREFIXES: readonly string[] = ["a1.", "acode."];
+/** With the native bridge live the legacy wrappers leave the policy; without it they stay the only route. */
+export function applyLegacyWrapperPolicy(actionIds: readonly string[], nativeBridgeActive: boolean): string[] {
+  if (!nativeBridgeActive) return [...actionIds];
+  return actionIds.filter(id => !LEGACY_WRAPPER_ACTION_PREFIXES.some(prefix => id.startsWith(prefix)));
+}
 
 /** Preparation only: no provider I/O, credentials, execution, approval, output parsing or success claims. */
 export function preparePersonalAction(actionId: unknown, args: unknown): PreparedPersonalAction {

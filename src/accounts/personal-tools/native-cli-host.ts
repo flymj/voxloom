@@ -1,5 +1,6 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { readdirSync } from "node:fs";
 import type { PersonalControlStore } from "./control-store.ts";
 import type { PersonalProviderClaim } from "./model.ts";
 import type { DwsInflightRegistry } from "./dws-inflight.ts";
@@ -8,18 +9,15 @@ import { buildDwsLaunch } from "./provider-runner.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import type { NativeAccountRuntime } from "./native-account-runtime.ts";
 import type { PersonalProcessIntent } from "./model.ts";
+import {
+  NATIVE_CLI_FORBIDDEN_ARG, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_JOINED_ARGV_BYTES,
+  NATIVE_CLI_MAX_OUTPUT_BYTES, joinedArgvBytes, nativeCliArgTooLong,
+  type NativeCliName, type NativeCliStatus, type NativeCliWireResult,
+} from "../../executor/native-cli-contract.ts";
 
-export type NativeCliName = "dws" | "a1" | "gh";
-export type NativeCliStatus = "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending";
-export interface NativeCliOutcome {
-  status: NativeCliStatus;
-  stdout: string;
-  stderr: string;
-  returncode: number | null;
-  truncated: boolean;
-  /** Explainable pre-spawn refusal or lifecycle code; null when the child itself produced the outcome. */
-  reason: string | null;
-}
+export type { NativeCliName, NativeCliStatus };
+/** The wire contract's result shape is the host outcome: one definition, four consumers. */
+export type NativeCliOutcome = NativeCliWireResult;
 export interface NativeCliExecInput {
   userId: string;
   cli: NativeCliName;
@@ -40,19 +38,23 @@ export interface NativeCliHostOptions {
 }
 
 const DEFAULT_LIFETIME_MS = 120_000;
-const OUTPUT_LIMIT_BYTES = 900_000;
 const SELECTOR_PART = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/;
-/** The host owns identity and write confirmation; the model may not smuggle either. */
-const FORBIDDEN_ARG = new Set(["--profile", "--yes", "--config"]);
 const HOST_PRE_START = new Set(["INVALID_INPUT", "NOT_READY", "CANCELLED", "START_DENIED"]);
-/** Heuristic redaction of credential-looking assignments in native stdout/stderr. */
-const CREDENTIAL_ASSIGNMENT = /([A-Za-z0-9_.-]*(?:token|secret|password|passwd|credential|api[_-]?key)[A-Za-z0-9_.-]*\s*[:=]\s*)([^\s,;]+)/gi;
+/** Heuristic redaction of credential-looking assignments in native stdout/stderr, including quoted and JSON forms. */
+const CREDENTIAL_KEY = "[A-Za-z0-9_.-]*(?:token|secret|password|passwd|credential|api[_-]?key)[A-Za-z0-9_.-]*";
+const CREDENTIAL_ASSIGNMENT = new RegExp(`(["']?${CREDENTIAL_KEY}["']?\\s*[:=]\\s*["']?)([^\\s"'\\\\,;]+)`, "gi");
+const CREDENTIAL_BEARER = /(authorization\s*[:=]\s*["']?)bearer\s+([^\s"'\\,;]+)/gi;
+const SECRET_VALUE = new RegExp(`["']?${CREDENTIAL_KEY}["']?\\s*[:=]\\s*["']?([A-Za-z0-9._~+/-]{16,})["']?`, "gi");
 
 function refused(reason: string): NativeCliOutcome {
   return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason };
 }
+/** A sandboxed dws invocation root outlives only a running child: every pre-spawn refusal removes it. */
+function dropInvocationDir(launch: { invocationDir?: string | null } | undefined): void {
+  if (launch?.invocationDir) try { rmSync(launch.invocationDir, { recursive: true, force: true }); } catch { /* best effort */ }
+}
 function redact(text: string, secrets: readonly string[] = []): string {
-  let safe = text.replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]");
+  let safe = text.replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]").replace(CREDENTIAL_BEARER, "$1Bearer [redacted]");
   for (const secret of secrets) if (secret) safe = safe.replaceAll(secret, "[redacted]");
   return safe;
 }
@@ -62,6 +64,27 @@ function githubSecrets(dir: string): string[] {
     return Object.values(hosts).flatMap(host => [host.oauth_token, ...Object.values(host.users ?? {}).map(user => user.oauth_token)]).filter((token): token is string => typeof token === "string" && token.length > 0);
   } catch { return []; }
 }
+/** Exact token values stored by the vendor CLIs (dws/a1) in their credential dir, masked verbatim in output. */
+function vendorSecrets(dir: string): string[] {
+  const secrets: string[] = [];
+  const walk = (current: string, depth: number): void => {
+    if (depth > 3) return;
+    let entries: string[] = [];
+    try { entries = readdirSync(current); } catch { return; }
+    for (const entry of entries) {
+      const path = join(current, entry);
+      let stat: ReturnType<typeof statSync>;
+      try { stat = statSync(path); } catch { continue; }
+      if (stat.isDirectory()) { walk(path, depth + 1); continue; }
+      if (stat.size > 262_144) continue;
+      let text: string;
+      try { text = readFileSync(path, "utf8"); } catch { continue; }
+      for (const match of text.matchAll(SECRET_VALUE)) if (match[1]) secrets.push(match[1]);
+    }
+  };
+  walk(dir, 0);
+  return secrets;
+}
 function privateDir(path: string): boolean {
   try {
     const stat = statSync(path);
@@ -69,8 +92,9 @@ function privateDir(path: string): boolean {
   } catch { return false; }
 }
 function validArgv(argv: readonly string[]): boolean {
-  if (!Array.isArray(argv) || argv.length === 0 || argv.length > 256) return false;
-  return argv.every((arg) => typeof arg === "string" && arg.length <= 4096 && !/[\x00-\x1f\x7f]/.test(arg) && !FORBIDDEN_ARG.has(arg.split("=", 1)[0]!));
+  if (!Array.isArray(argv) || argv.length === 0 || argv.length > NATIVE_CLI_MAX_ARGV_COUNT) return false;
+  if (joinedArgvBytes(argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES) return false;
+  return argv.every((arg) => typeof arg === "string" && !nativeCliArgTooLong(arg) && !/[\x00-\x1f\x7f]/.test(arg) && !NATIVE_CLI_FORBIDDEN_ARG.has(arg.split("=", 1)[0]!));
 }
 
 /**
@@ -97,6 +121,8 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
     if (signal.aborted) return { status: "cancelled", stdout: "", stderr: "", returncode: null, truncated: false, reason: null };
     const provider = input.cli === "gh" ? "github" : input.cli;
     if (provider === "a1" && input.argv[0] === "auth" && input.argv[1] !== "whoami" && input.argv[1] !== "status") return refused("a1_auth_managed_in_accounts");
+    // dws auth login/logout would rewrite the connected generation's credentials behind the store's back.
+    if (provider === "dws" && input.argv[0] === "auth" && input.argv[1] !== "whoami" && input.argv[1] !== "status") return refused("dws_auth_managed_in_accounts");
     if (provider === "github") {
       // Aliases/extensions can execute a different command or arbitrary host code with
       // credentials; task commands use the pinned CLI's native built-in operations.
@@ -114,7 +140,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
     if (provider === "github") {
       try {
         const config = Bun.YAML.parse(readFileSync(join(dir, "config", "config.yml"), "utf8")) as { aliases?: Record<string, unknown> } | null;
-        if (config?.aliases && Object.keys(config.aliases).some(alias => alias.split(/\s+/).every((word, index) => input.argv[index] === word))) return refused("github_host_extension_unavailable");
+        if (config?.aliases && Object.keys(config.aliases).some(alias => { const words = alias.split(/\s+/).filter(word => word !== ""); return words.length > 0 && words.every((word, index) => input.argv[index] === word); })) return refused("github_host_extension_unavailable");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refused("github_config_invalid");
       }
@@ -138,22 +164,23 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
     } catch { return refused(`${provider}_launch_preparation_failed`); }
 
     let claim: PersonalProviderClaim;
-    try { claim = store.claimProvider(input.userId, provider, "operation"); } catch { return refused("native_cli_busy"); }
+    try { claim = store.claimProvider(input.userId, provider, "operation"); } catch { dropInvocationDir(launch); return refused("native_cli_busy"); }
     let intent: PersonalProcessIntent;
     try {
       intent = store.armExec(claim, generation);
     } catch {
       try { store.releaseClaim(claim); } catch { /* stays held; never forced */ }
+      dropInvocationDir(launch);
       return refused("native_cli_refused");
     }
 
-    const credentialMasks = provider === "github" ? githubSecrets(dir) : [];
+    const credentialMasks = provider === "github" ? [...githubSecrets(dir), ...vendorSecrets(dir)] : vendorSecrets(dir);
     let outcome: PersonalProcessOutcome | null = null;
     let notStarted = false;
     try {
       outcome = await activeRuntime.host.run({
         intent, runId: `native-${input.runTag}`.slice(0, 128), prepared: launch.prepared,
-        deadlineAt: launch.deadlineAt, signal, outputLimitBytes: OUTPUT_LIMIT_BYTES,
+        deadlineAt: launch.deadlineAt, signal, outputLimitBytes: NATIVE_CLI_MAX_OUTPUT_BYTES,
       });
       if (outcome.cleanup !== "confirmed") outcome = await activeRuntime.host.reconcile(intent);
     } catch (error) {
@@ -162,18 +189,19 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
     }
     if (notStarted) {
       try { store.acknowledgeClaimClosed(intent); store.releaseClaim(claim); } catch { /* stays held */ }
+      dropInvocationDir(launch);
       return signal.aborted
         ? { status: "cancelled", stdout: "", stderr: "", returncode: null, truncated: false, reason: null }
         : refused("native_cli_exec_failed");
     }
     if (!outcome || outcome.cleanup !== "confirmed") return { status: "cleanup_pending", stdout: "", stderr: "", returncode: null, truncated: false, reason: "native_cli_cleanup_pending" };
     try { store.releaseClaim(claim); } catch { /* confirmed closed; a stuck release is an operator concern */ }
-    if (launch.invocationDir) try { const { rmSync } = await import("node:fs"); rmSync(launch.invocationDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    dropInvocationDir(launch);
     const status: NativeCliStatus = outcome.processStatus === "completed" ? "completed"
       : outcome.processStatus === "cancelled" ? "cancelled"
       : outcome.processStatus === "timeout" ? "timeout"
       : "failed";
-    const masks = [...credentialMasks, ...(provider === "github" ? githubSecrets(dir) : [])];
+    const masks = [...credentialMasks, ...(provider === "github" ? githubSecrets(dir) : []), ...vendorSecrets(dir)];
     return {
       status, stdout: redact(outcome.stdout, masks), stderr: redact(outcome.stderr, masks),
       returncode: outcome.returncode, truncated: outcome.truncated,

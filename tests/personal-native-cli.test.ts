@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
 import { createDwsProviderRuntime, type DwsProviderRuntime } from "../src/accounts/personal-tools/provider-runtime.ts";
 import { createNativeCliHost, type NativeCliOutcome } from "../src/accounts/personal-tools/native-cli-host.ts";
-import { getPersonalIsolationCapabilities } from "../src/accounts/personal-tools/isolation.ts";
+import { getPersonalIsolationCapabilities, preparePersonalIsolation } from "../src/accounts/personal-tools/isolation.ts";
+import { applyLegacyWrapperPolicy } from "../src/accounts/personal-tools/actions.ts";
+import { NATIVE_CLI_FALLTHROUGH_GUARD_ENV, isNativeCliDeploymentGapReason, isNativeCliFallthroughEnvDenied } from "../src/executor/native-cli-contract.ts";
 import { materializeNativeCliBin, startNativeCliSocketServer, type NativeCliWireResult } from "../src/executor/native-cli-process.ts";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
@@ -29,8 +31,10 @@ afterEach(async () => {
   for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
+const quoteSh = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
 /** FAKE DWS. Mode comes from the `mode` file next to it; every call's argv is appended to argv.log. */
-function fakeScript(dir: string, probe: string | null): string {
+function fakeScript(dir: string, probe: string | null, echoLine: string | null = null): string {
   return `#!/bin/sh
 D="${dir}"
 if [ -w "$D" ]; then printf '%s\\n' "$*" >> "$D/argv.log"; fi
@@ -46,6 +50,7 @@ esac
 case "$1 $2" in
   "--profile "*) shift 2 ;;
 esac
+${echoLine === null ? "" : `printf '%s\\n' ${quoteSh(echoLine)}`}
 case "$1 $2" in
   "doc search") echo '{"success":true,"result":[{"title":"Plan","nodeId":"n1"}]}' ;;
   *) echo "unexpected" >&2; exit 9 ;;
@@ -53,7 +58,7 @@ esac
 `;
 }
 
-function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "A" | "B" | "both" | "none"; probe?: string | null } = {}) {
+function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "A" | "B" | "both" | "none"; probe?: string | null; echo?: string } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-native-cli-"))); roots.push(root);
   const fake = join(root, "fake"); mkdirSync(fake, { mode: 0o755 });
   let binary: string; let sha: string;
@@ -79,7 +84,7 @@ function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "
     chmodSync(binary, 0o755);
     sha = createHash("sha256").update(readFileSync(binary)).digest("hex");
   } else {
-    const script = fakeScript(fake, options.probe ?? null);
+    const script = fakeScript(fake, options.probe ?? null, options.echo ?? null);
     binary = join(fake, "dws"); writeFileSync(binary, script); chmodSync(binary, 0o755);
     sha = createHash("sha256").update(script).digest("hex");
   }
@@ -147,6 +152,19 @@ describe("native CLI host: personal environment", () => {
     expect(f.open()).toEqual({ intents: 0, claims: 0 });
   });
 
+  test("credential-looking output is redacted: assignments, JSON, bearer and stored vendor secrets", async () => {
+    const f = fixture({ echo: `token=hunter2secret "api_key": 'sk-abcdef1234567890' Authorization: Bearer bearerToken987654 VendorStoredSecret123456` });
+    const generation = f.generations.get(USER_A)!;
+    const credDir = join(f.root, "personal-auth", USER_A, "dws", `generation-${generation}`);
+    writeFileSync(join(credDir, "leak.json"), JSON.stringify({ token: "VendorStoredSecret123456" }), { mode: 0o600 });
+    const outcome = await f.run(USER_A, ["doc", "search"]);
+    expect(outcome.status).toBe("completed");
+    for (const secret of ["hunter2secret", "sk-abcdef1234567890", "bearerToken987654", "VendorStoredSecret123456"]) {
+      expect(outcome.stdout).not.toContain(secret);
+    }
+    expect(outcome.stdout).toContain("[redacted]");
+  });
+
   test("A/B runs never mix: each child sees only its own user directory", async () => {
     const f = fixture({ connect: "both" });
     const [a, b] = await Promise.all([f.run(USER_A, ["doc", "search"]), f.run(USER_B, ["doc", "search"])]);
@@ -191,6 +209,22 @@ describe("native CLI host: personal environment", () => {
     expect(f.argvLog()).toEqual([]);
   });
 
+  test("dws auth login/logout stays managed in accounts while whoami and status pass", async () => {
+    const f = fixture();
+    const login = await f.run(USER_A, ["auth", "login"]);
+    expect(login).toMatchObject({ status: "failed", reason: "dws_auth_managed_in_accounts" });
+    const logout = await f.run(USER_A, ["auth", "logout"]);
+    expect(logout).toMatchObject({ status: "failed", reason: "dws_auth_managed_in_accounts" });
+    expect(f.argvLog()).toEqual([]);
+  });
+
+  test("a joined argv above the wire ceiling is refused without spawning", async () => {
+    const f = fixture();
+    const outcome = await f.run(USER_A, Array.from({ length: 20 }, () => "x".repeat(4000)));
+    expect(outcome).toMatchObject({ status: "failed", reason: "native_cli_arg_forbidden" });
+    expect(f.argvLog()).toEqual([]);
+  });
+
   test("cancellation terminates the child process group", async () => {
     const f = fixture();
     f.mode("slow");
@@ -198,11 +232,16 @@ describe("native CLI host: personal environment", () => {
     const pending = f.run(USER_A, ["doc", "search"], { signal: controller.signal });
     await until(() => existsSync(join(f.fake, "parent.pid")), "child start");
     const parent = Number(readFileSync(join(f.fake, "parent.pid"), "utf8"));
+    await until(() => existsSync(join(f.fake, "child.pid")), "background child start");
+    const background = Number(readFileSync(join(f.fake, "child.pid"), "utf8"));
     controller.abort();
     const outcome: NativeCliOutcome = await pending;
     expect(outcome.status).toBe("cancelled");
     await until(() => !alive(parent), "child exit");
     expect(alive(parent)).toBe(false);
+    // The whole process group must die: the detached `sleep 30 &` grandchild included.
+    await until(() => !alive(background), "background child exit");
+    expect(alive(background)).toBe(false);
   });
 });
 
@@ -246,5 +285,234 @@ describe("native CLI transport: executor forwarder to parent route", () => {
     const failing = await runSh(`${cli} boom`, workspace);
     expect(failing.exitCode).toBe(3);
     expect(failing.stderr).toContain("boom");
+  });
+
+  test("route failures pass known wire codes through and collapse the rest", async () => {
+    const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-route-err-"))); roots.push(executorRoot);
+    const socketPath = join(executorRoot, "native-cli.sock");
+    const server = startNativeCliSocketServer({
+      socketPath,
+      hasRun: () => true,
+      route: async (request) => {
+        if (request.argv.includes("link-closed")) throw new Error("native_cli_link_closed");
+        throw new Error("boom");
+      },
+    });
+    servers.push(server);
+    const ask = async (argv: string[]) => {
+      let line = "";
+      const client = await Bun.connect({
+        unix: socketPath,
+        socket: {
+          open(conn) { conn.write(new TextEncoder().encode(JSON.stringify({ runRef: "run-a", cli: "dws", argv }) + "\n")); },
+          data(_conn, chunk) { line += chunk.toString("utf8"); },
+          close() {},
+          error() {},
+        },
+      });
+      while (!line.includes("\n")) await Bun.sleep(10);
+      try { client.end(); } catch { /* already gone */ }
+      return JSON.parse(line.slice(0, line.indexOf("\n"))) as { error?: string };
+    };
+    expect(await ask(["link-closed"])).toEqual({ error: "native_cli_link_closed" });
+    expect(await ask(["other"])).toEqual({ error: "native_cli_route_failed" });
+  });
+
+  test("a request line split mid-character across socket chunks decodes intact", async () => {
+    const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-split-req-"))); roots.push(executorRoot);
+    const socketPath = join(executorRoot, "native-cli.sock");
+    const seen: string[][] = [];
+    const server = startNativeCliSocketServer({
+      socketPath,
+      hasRun: () => true,
+      route: async (request) => {
+        seen.push(request.argv);
+        return { status: "completed", stdout: "ok", stderr: "", returncode: 0, truncated: false, reason: null };
+      },
+    });
+    servers.push(server);
+    const bytes = new TextEncoder().encode(JSON.stringify({ runRef: "run-a", cli: "dws", argv: ["搜索", "文档"] }) + "\n");
+    const marker = new TextEncoder().encode("搜");
+    let split = -1;
+    for (let index = 0; index < bytes.length - 1; index += 1) {
+      if (bytes[index] === marker[0] && bytes[index + 1] === marker[1]) { split = index + 1; break; }
+    }
+    expect(split).toBeGreaterThan(0);
+    let line = "";
+    const client = await Bun.connect({
+      unix: socketPath,
+      socket: {
+        open(conn) { conn.write(bytes.subarray(0, split)); },
+        data(_conn, chunk) { line += chunk.toString("utf8"); },
+        close() {},
+        error() {},
+      },
+    });
+    await Bun.sleep(25);
+    client.write(bytes.subarray(split));
+    while (!line.includes("\n")) await Bun.sleep(10);
+    try { client.end(); } catch { /* already gone */ }
+    expect(seen).toEqual([["搜索", "文档"]]);
+    expect(JSON.parse(line.slice(0, line.indexOf("\n")))).toEqual({ result: { status: "completed", stdout: "ok", stderr: "", returncode: 0, truncated: false, reason: null } });
+  });
+
+  test("a response line split mid-character across socket chunks replays intact", async () => {
+    const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-split-res-"))); roots.push(executorRoot);
+    const socketPath = join(executorRoot, "native-cli.sock");
+    const stdoutText = "结果：完成";
+    const payload = new TextEncoder().encode(JSON.stringify({ result: { status: "completed", stdout: stdoutText, stderr: "", returncode: 0, truncated: false, reason: null } }) + "\n");
+    const marker = new TextEncoder().encode("完");
+    let split = -1;
+    for (let index = 0; index < payload.length - 1; index += 1) {
+      if (payload[index] === marker[0] && payload[index + 1] === marker[1]) { split = index + 1; break; }
+    }
+    expect(split).toBeGreaterThan(0);
+    const server = Bun.listen<{ answered: boolean }>({
+      unix: socketPath,
+      socket: {
+        open(conn) { conn.data = { answered: false }; },
+        data(conn) {
+          if (conn.data.answered) return;
+          conn.data.answered = true;
+          conn.write(payload.subarray(0, split));
+          setTimeout(() => { try { conn.write(payload.subarray(split)); conn.end(); } catch { /* socket gone */ } }, 25);
+        },
+      },
+    });
+    const binDir = materializeNativeCliBin({ executorRoot, socketPath, bun: process.execPath });
+    const workspace = join(executorRoot, "workspaces", "personal", "run-a");
+    mkdirSync(workspace, { recursive: true });
+    const child = Bun.spawn([join(binDir, "dws"), "doc", "search"], { cwd: workspace, env: process.env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    server.stop(true);
+    expect(exitCode).toBe(0);
+    expect(stdout).toBe(stdoutText);
+    expect(stderr).toBe("");
+  });
+});
+
+describe("native CLI guards: loop, aliases, env stripping and limits", () => {
+  const unconfiguredResult: NativeCliWireResult = { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "native_cli_unconfigured" };
+
+  test("a replay child re-entering the forwarder fails closed instead of looping", async () => {
+    const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-loop-"))); roots.push(executorRoot);
+    const socketPath = join(executorRoot, "native-cli.sock");
+    const server = startNativeCliSocketServer({ socketPath, hasRun: () => true, route: async () => unconfiguredResult });
+    servers.push(server);
+    const binDir = materializeNativeCliBin({ executorRoot, socketPath, bun: process.execPath });
+    const workspace = join(executorRoot, "workspaces", "personal", "run-a");
+    mkdirSync(workspace, { recursive: true });
+    const child = Bun.spawn([join(binDir, "dws"), "doc", "search"], {
+      cwd: workspace,
+      env: { ...process.env, [NATIVE_CLI_FALLTHROUGH_GUARD_ENV]: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(exitCode).toBe(127);
+    expect(stderr).toContain("native_cli_fallthrough_loop");
+    expect(stdout).toBe("");
+  });
+
+  test("PATH aliases of our bin dir are never replayed as the real CLI", async () => {
+    const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-alias-"))); roots.push(executorRoot);
+    const socketPath = join(executorRoot, "native-cli.sock");
+    const server = startNativeCliSocketServer({
+      socketPath,
+      hasRun: () => true,
+      route: async () => ({ status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "dws_account_missing" }),
+    });
+    servers.push(server);
+    const binDir = materializeNativeCliBin({ executorRoot, socketPath, bun: process.execPath });
+    const aliasDir = join(executorRoot, "alias-bin");
+    symlinkSync(binDir, aliasDir);
+    const realBin = join(executorRoot, "real-bin");
+    mkdirSync(realBin, { recursive: true });
+    writeFileSync(join(realBin, "dws"), "#!/bin/sh\necho real-dws \"$@\"\n");
+    chmodSync(join(realBin, "dws"), 0o755);
+    const workspace = join(executorRoot, "workspaces", "personal", "run-a");
+    mkdirSync(workspace, { recursive: true });
+    const child = Bun.spawn(["sh", "-c", "dws doc search"], {
+      cwd: workspace,
+      env: { ...process.env, PATH: `${aliasDir}:${realBin}:/usr/bin:/bin` },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("real-dws doc search");
+    expect(stderr).toContain("native_cli_fell_through dws_account_missing");
+  });
+
+  test("fallthrough strips vendor credential env case-insensitively", async () => {
+    const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-env-"))); roots.push(executorRoot);
+    const socketPath = join(executorRoot, "native-cli.sock");
+    const server = startNativeCliSocketServer({ socketPath, hasRun: () => true, route: async () => unconfiguredResult });
+    servers.push(server);
+    const binDir = materializeNativeCliBin({ executorRoot, socketPath, bun: process.execPath });
+    const realBin = join(executorRoot, "real-bin");
+    mkdirSync(realBin, { recursive: true });
+    writeFileSync(join(realBin, "gh"), "#!/bin/sh\nenv\n");
+    chmodSync(join(realBin, "gh"), 0o755);
+    const workspace = join(executorRoot, "workspaces", "personal", "run-a");
+    mkdirSync(workspace, { recursive: true });
+    const child = Bun.spawn(["sh", "-c", "gh pr list"], {
+      cwd: workspace,
+      env: { ...process.env, PATH: `${binDir}:${realBin}:/usr/bin:/bin`, GH_TOKEN: "ghp_leak", aws_session_token: "sts_leak", MY_VENDOR_API_KEY: "key_leak", KEEP_ME: "yes" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("KEEP_ME=yes");
+    expect(stdout).toContain("PATH=");
+    for (const leaked of ["ghp_leak", "sts_leak", "key_leak", "GH_TOKEN=", "aws_session_token=", "MY_VENDOR_API_KEY="]) {
+      expect(stdout).not.toContain(leaked);
+    }
+    expect(stdout).toContain(`${NATIVE_CLI_FALLTHROUGH_GUARD_ENV}=1`);
+    expect(stderr).toContain("native_cli_fell_through native_cli_unconfigured");
+  });
+
+  test("idle sockets are reclaimed on a seconds-valued timeout", async () => {
+    const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-idle-"))); roots.push(executorRoot);
+    const socketPath = join(executorRoot, "native-cli.sock");
+    const server = startNativeCliSocketServer({ socketPath, idleTimeoutSeconds: 1, hasRun: () => true, route: async () => unconfiguredResult });
+    servers.push(server);
+    let closed = false;
+    const client = await Bun.connect({ unix: socketPath, socket: { open() {}, data() {}, close() { closed = true; } } });
+    const started = Date.now();
+    // Bun fires unix-socket idle timeouts on a coarse tick (~4s): one tick proves the seconds-valued unit.
+    while (!closed && Date.now() - started < 9000) await Bun.sleep(50);
+    try { client.end(); } catch { /* already gone */ }
+    expect(closed).toBe(true);
+    expect(Date.now() - started).toBeLessThan(6500);
+  });
+
+  test("deployment-gap and env predicates cover provider-shaped reasons", () => {
+    expect(isNativeCliDeploymentGapReason("native_cli_unconfigured")).toBe(true);
+    expect(isNativeCliDeploymentGapReason("dws_account_missing")).toBe(true);
+    expect(isNativeCliDeploymentGapReason("a1_credentials_missing")).toBe(true);
+    expect(isNativeCliDeploymentGapReason("github_binary_unavailable")).toBe(true);
+    expect(isNativeCliDeploymentGapReason("dws_launch_preparation_failed")).toBe(true);
+    expect(isNativeCliDeploymentGapReason("native_cli_arg_forbidden")).toBe(false);
+    expect(isNativeCliDeploymentGapReason("dws_forbidden")).toBe(false);
+    expect(isNativeCliFallthroughEnvDenied("GH_TOKEN")).toBe(true);
+    expect(isNativeCliFallthroughEnvDenied("aws_session_token")).toBe(true);
+    expect(isNativeCliFallthroughEnvDenied("DWS_CONFIG_DIR")).toBe(true);
+    expect(isNativeCliFallthroughEnvDenied("MY_VENDOR_API_KEY")).toBe(true);
+    expect(isNativeCliFallthroughEnvDenied("HOME")).toBe(false);
+    expect(isNativeCliFallthroughEnvDenied("PATH")).toBe(false);
+  });
+
+  test("legacy wrappers leave the policy only while the native bridge is live", () => {
+    expect(applyLegacyWrapperPolicy(["a1.workitem.get", "acode.mr.list", "other.run"], true)).toEqual(["other.run"]);
+    expect(applyLegacyWrapperPolicy(["a1.workitem.get", "other.run"], false)).toEqual(["a1.workitem.get", "other.run"]);
+  });
+
+  test("isolation argv limits are byte-based, not codepoint-based", () => {
+    const temporaryRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-argv-"))); roots.push(temporaryRoot);
+    const base = { platform: "darwin" as const, executable: process.execPath, temporaryRoot, codeReadPaths: [] as string[] };
+    expect(() => preparePersonalIsolation({ ...base, kind: "runtime", argv: ["x".repeat(60_000)] })).not.toThrow();
+    expect(() => preparePersonalIsolation({ ...base, kind: "runtime", argv: ["\u00e9".repeat(40_000)] })).toThrow();
   });
 });

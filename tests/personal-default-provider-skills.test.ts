@@ -48,3 +48,28 @@ test("missing bundle reports a deployment problem", () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("incomplete bundle names every missing skill and refuses to serve", () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-default-skills-partial-"));
+  try {
+    const bundle = join(root, "bundle");
+    mkdirSync(bundle, { recursive: true });
+    for (const name of DEFAULT_PROVIDER_SKILL_NAMES) {
+      if (name === "dingtalk-chat" || name === "a1") continue;
+      makePackage(bundle, name, ["references/guide.md"]);
+    }
+    // Present but not a valid package: SKILL.md missing.
+    mkdirSync(join(bundle, "dingtalk-chat", "references"), { recursive: true });
+    expect(() => resolveDefaultProviderSkillRoots(bundle)).toThrow(/incomplete/i);
+    try {
+      resolveDefaultProviderSkillRoots(bundle);
+      throw new Error("expected refusal");
+    } catch (error) {
+      const message = (error as Error).message;
+      expect(message).toContain("dingtalk-chat");
+      expect(message).toContain("a1");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

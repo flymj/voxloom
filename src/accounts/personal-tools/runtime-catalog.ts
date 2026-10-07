@@ -144,12 +144,12 @@ export function registerVoxPersonalInspection(options: VoxInspectionOptions): Pe
   });
 }
 
-export function generalPolicyInput(policy: PersonalTaskPolicy, mode: GeneralAgentMode = "general"): GeneralPersonalActionPolicyInput {
+export function generalPolicyInput(policy: PersonalTaskPolicy, mode: GeneralAgentMode = "general", allowedActionIds: readonly string[] = policy.actionIds): GeneralPersonalActionPolicyInput {
   return {
     mode,
     revision: String(policy.revision),
-    allowedActionIds: [...policy.actionIds],
-    writeActionIds: mode === "controlled_write" ? policy.actionIds.filter((id) => catalogAction(id).effect === "write") : [],
+    allowedActionIds: [...allowedActionIds],
+    writeActionIds: mode === "controlled_write" ? allowedActionIds.filter((id) => catalogAction(id).effect === "write") : [],
   };
 }
 

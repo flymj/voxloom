@@ -12,7 +12,8 @@ import { loadTenantAgentDefinition } from "../src/accounts/personal-tools/agent-
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
-import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
+import type { PersonalActionId, PersonalProvider } from "../src/accounts/personal-tools/model.ts";
+import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provider-runtime.ts";
 import {
   PERSONAL_BOUNDARY_UNVERIFIED, PERSONAL_EXECUTOR_UNAVAILABLE, PersonalToolsService,
   type PersonalBoundaryVerifier, type PersonalExecutorLink,
@@ -81,7 +82,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown> } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); actionIds?: string[]; dwsHost?: boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -99,11 +100,17 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
     async *execute(input) { driverCalls.push({ userId: input.userId, action: input.action }); yield { kind: "completed", payload: { ok: true } }; },
   };
   let server: ExecutorLinkServer | null = null;
-  const calls = { dispatch: [] as Array<Record<string, unknown>>, resume: 0, cancel: 0 };
+  const calls = { dispatch: [] as Array<Record<string, unknown>>, dispatchArgs: [] as Array<Record<string, unknown>>, resume: 0, cancel: 0, runRefs: [] as string[] };
   // Observation only: forwards to the real link server.
   const observed: PersonalExecutorLink = {
     isLive: () => server?.isLive() === true,
-    dispatchRun: (input) => { calls.dispatch.push(input.input); return server!.dispatchRun({ ...input, input: options.mutateDispatch?.(input.input) ?? input.input }); },
+    dispatchRun: (input) => {
+      calls.dispatch.push(input.input);
+      calls.dispatchArgs.push(input as unknown as Record<string, unknown>);
+      const dispatched = server!.dispatchRun({ ...input, input: options.mutateDispatch?.(input.input) ?? input.input });
+      void dispatched.then((r) => { calls.runRefs.push(r.runRef); }, () => { /* refused dispatches are asserted by the tests */ });
+      return dispatched;
+    },
     resumeRun: (ref, input) => { calls.resume += 1; return server!.resumeRun(ref, input); },
     runStatus: (ref) => server!.runStatus(ref),
     cancelRun: (ref) => { calls.cancel += 1; return server!.cancelRun(ref); },
@@ -113,7 +120,9 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(options.machines === undefined ? {} : { machines: options.machines }),
-    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: (options.actionIds ?? ["dws.doc.search", "dws.todo.self.create"]) as PersonalActionId[] }),
+    ...(options.nativeCliOwner !== undefined ? { nativeCliOwner: options.nativeCliOwner } : {}),
+    ...(options.dwsHost ? { dws: { create: (store: PersonalControlStore) => createDwsProviderRuntime({ platformRoot: root, store }) } } : {}),
     execution: { paths, executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
   cleanups.push(() => service.close());
@@ -526,6 +535,71 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.driverCalls).toHaveLength(1);
     const steps = (await f.service.trace(A, id, { after: 0, limit: 500 })).steps;
     expect(steps.some(step => step.detail?.execution_mode === "local" && step.detail?.boundary_verified === false)).toBe(true);
+  }, 180_000);
+
+  test("native CLI gate: only the pinned user's local-mode run reaches the host", async () => {
+    const parked = async (marker: string, owner: string | null) => {
+      const f = await fixture({ mode: "local", spawn: false, boundary: () => false, scripts: { [marker]: [ASK] }, ...(owner === null ? {} : { nativeCliOwner: owner }) });
+      await f.spawnExecutor();
+      const created = await f.service.createTask(A, f.input(marker));
+      await f.until(created.request.requestId, waitingInput);
+      const callbacks = f.service.executorCallbacks()!;
+      expect(callbacks).not.toBeNull();
+      const call = (ref: string) => callbacks.nativeCli!({ runRef: ref }, "dws", ["doc", "search"], { signal: new AbortController().signal });
+      // The LLM proxy is a per-process singleton: release this fixture's so the next scenario routes to its own upstream.
+      const release = () => f.proxy.stop();
+      return { runRef: f.calls.runRefs[0]!, call, release };
+    };
+    // No pin at all: every native run refuses before any host is consulted.
+    const unpinned = await parked("NATIVE-GATE-UNPINNED", null);
+    expect(await unpinned.call(unpinned.runRef)).toMatchObject({ status: "failed", reason: "native_cli_requires_single_user_local_mode" });
+    await unpinned.release();
+    // A pin naming someone else: the tracked run's owner is not the pinned user, same refusal.
+    const wrongPin = await parked("NATIVE-GATE-WRONG", randomUUID());
+    expect(await wrongPin.call(wrongPin.runRef)).toMatchObject({ status: "failed", reason: "native_cli_requires_single_user_local_mode" });
+    await wrongPin.release();
+    // The pinned owner passes the gate; this fixture wires no native host, so the refusal names that instead.
+    const pinned = await parked("NATIVE-GATE-PINNED", A);
+    expect(await pinned.call(pinned.runRef)).toMatchObject({ status: "failed", reason: "native_cli_unconfigured" });
+    // An unknown run never reaches the gate at all.
+    await expect(pinned.call("run-absent")).rejects.toThrow("personal_binding_invalid");
+    await pinned.release();
+  }, 180_000);
+
+  test("native guidance and legacy wrapper stripping ride the dispatch wire only while the bridge is live", async () => {
+    const actionIds = ["dws.doc.search", "a1.workitem.get", "acode.project.get"];
+    const policyOf = (wire: Record<string, unknown>) => (wire.personal as { policyInput: { allowedActionIds: string[] } }).policyInput.allowedActionIds;
+    const live = await fixture({ mode: "local", spawn: false, boundary: () => false, scripts: { "GUID-LIVE": [ASK] }, nativeCliOwner: A, actionIds, dwsHost: true });
+    await live.spawnExecutor();
+    const liveTask = await live.service.createTask(A, live.input("GUID-LIVE"));
+    await live.until(liveTask.request.requestId, waitingInput);
+    const liveWire = live.calls.dispatchArgs[0]!;
+    expect(typeof liveWire.nativeCliGuidance).toBe("string");
+    expect(policyOf(liveWire)).toEqual(["dws.doc.search"]);
+    live.proxy.stop();
+
+    const dark = await fixture({ mode: "local", spawn: false, boundary: () => false, scripts: { "GUID-DARK": [ASK] }, actionIds });
+    await dark.spawnExecutor();
+    const darkTask = await dark.service.createTask(A, dark.input("GUID-DARK"));
+    await dark.until(darkTask.request.requestId, waitingInput);
+    const darkWire = dark.calls.dispatchArgs[0]!;
+    expect(darkWire.nativeCliGuidance).toBeUndefined();
+    expect(policyOf(darkWire)).toEqual([...actionIds].sort());
+    dark.proxy.stop();
+  }, 180_000);
+
+  test("a resolver pin re-evaluates the single-user invariant on every native call", async () => {
+    let pin: string | null = null;
+    const f = await fixture({ mode: "local", spawn: false, boundary: () => false, scripts: { "PIN-LIVE": [ASK] }, nativeCliOwner: () => pin });
+    await f.spawnExecutor();
+    const created = await f.service.createTask(A, f.input("PIN-LIVE"));
+    await f.until(created.request.requestId, waitingInput);
+    const call = (ref: string) => f.service.executorCallbacks()!.nativeCli!({ runRef: ref }, "dws", ["doc", "search"], { signal: new AbortController().signal });
+    const runRef = f.calls.runRefs[0]!;
+    expect(await call(runRef)).toMatchObject({ status: "failed", reason: "native_cli_requires_single_user_local_mode" });
+    pin = A;
+    expect(await call(runRef)).toMatchObject({ status: "failed", reason: "native_cli_unconfigured" });
+    f.proxy.stop();
   }, 180_000);
 
   test("account capability is ready when the session is live and the verifier passes", async () => {

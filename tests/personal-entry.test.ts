@@ -18,7 +18,7 @@ beforeAll(async () => {
   directory = mkdtempSync(resolve(cache, "personal-entry-"));
   for (const behavior of ["exit", "return", "throw", "import-throw"]) {
     const output = resolve(directory, behavior + ".js");
-    const built = await Bun.build({ entrypoints: [entry], target: "bun", plugins: [{
+    const built = await Bun.build({ entrypoints: [entry], target: "bun", define: { VOXLOOM_BINARY_MODE: '"compiled"' }, plugins: [{
       name: "entry-import-sentinels",
       setup(build) {
         build.onLoad({ filter: /\/cli\.ts$/ }, args => {
