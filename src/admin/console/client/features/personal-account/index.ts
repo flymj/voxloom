@@ -32,10 +32,10 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   const panelContext = { ...ctx, isCurrent: current };
   const keys = createAccessKeys(panelContext, panelAvailable), workingAccounts = createWorkingAccounts(panelContext, panelAvailable);
   const layout = el("div", "account-layout"), main = el("section", "account-main"), aside = el("aside", "account-aside");
-  const dingtalkHead = el("div", "section-head"), advanced = el("details", "account-advanced"), summary = el("summary", "", "高级：个人集成密钥");
-  dingtalkHead.append(el("h2", "", "可选入口：钉钉身份"), el("span", "", "不影响网页与客户端使用"));
+  const advanced = el("details", "account-advanced"), summary = el("summary", "", "高级：个人集成密钥");
   advanced.append(summary, secretsBox, editor);
-  main.append(identityPanel, keys.node, dingtalkHead, content, workingAccounts.node, advanced);
+  // The DingTalk identity is one summary row (its detail opens in a panel), not a section of its own.
+  main.append(identityPanel, keys.node, content, workingAccounts.node, advanced);
   const fact = (head: string, body: string) => { const p = el("p"); p.append(el("strong", "", head), body); return p; };
   aside.append(el("h2", "", "三件事，各司其职"), fact("登录 / Key / 钉钉绑定：", "识别你是谁。"), fact("用户组：", "决定可以使用哪些 Agent，不代表可以修改它。"), fact("a1 / DWS：", "提供具体工作的个人授权。"), note("个人集成密钥只供当前账号使用；凭据只写不回显。"));
   layout.append(main, aside); node.append(header, message); if (operator) node.append(identityPanel); else node.append(layout);

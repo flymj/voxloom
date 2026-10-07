@@ -1,6 +1,7 @@
 import type { FeatureContext } from "../types.ts";
 import { responseError } from "../../core/errors.ts";
 import { button, el, note, sectionHeading, status } from "../../ui/dom.ts";
+import { createSecondaryPanel, summaryRow } from "../../ui/secondary-panel.ts";
 
 type Identity = { clientId: string; corpId: string; subjectKind: "staff" | "open"; subjectId: string; displayName: string };
 type Binding = { bindingId: string; identity: Identity; createdAt: number };
@@ -8,6 +9,10 @@ type Challenge = { challengeId: string; createdAt: number; expiresAt: number; st
 type Snapshot = { challenge: Challenge | null; bindings: Binding[] };
 const root = "/api/auth/v1/dingtalk";
 const scope = "仅建立身份关联，不代表 a1/DWS 已授权，也不会开启 Agent 执行权限。";
+/** The same boundary in the length a one-line row can carry. */
+const scopeShort = "可选 · 仅关联身份，不授权 a1/DWS，不开启 Agent 执行权限";
+const steps = ["生成短时绑定码", "复制完整指令，私聊已接入的钉钉机器人", "重新读取，核对观察到的真实身份", "本人确认绑定"];
+const commandWarning = "完整指令仅生成成功时显示一次；重新读取、关闭面板或离开后不再回显。请勿发到群聊。需要新指令时重新生成，频繁生成可能受限。";
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid binding response");
   return value as Record<string, unknown>;
@@ -49,15 +54,23 @@ function parseSnapshot(value: unknown): Snapshot {
 function identityText(identity: Identity): string {
   return `${identity.displayName || "未提供姓名"} · 组织：${identity.corpId || "未提供组织（按应用区分）"} · 应用：${identity.clientId} · ID 种类：${identity.subjectKind} · ID：${identity.subjectId}`;
 }
+function identityMeta(identity: Identity): string {
+  return `组织：${identity.corpId || "未提供组织（按应用区分）"} · 应用：${identity.clientId} · ID 种类：${identity.subjectKind} · ID：${identity.subjectId}`;
+}
 function sameIdentity(a: Identity, b: Identity): boolean {
   return a.clientId === b.clientId && a.corpId === b.corpId && a.subjectKind === b.subjectKind && a.subjectId === b.subjectId;
 }
 const active = (challenge: Challenge) => (challenge.status === "waiting" || challenge.status === "observed") && challenge.expiresAt > Date.now();
 
-/** An independent, account-scoped panel; never owns the API-key form's drafts. */
+/**
+ * An independent, account-scoped binding entry: one summary row on the page, everything else in a secondary panel
+ * that opens on demand. Never owns the API-key form's drafts.
+ */
 export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean) {
-  const node = el("section", "panel"), message = status(), commandSlot = el("div");
-  node.id = "dingtalk-binding";
+  const node = el("section", "account-binding"), rowSlot = el("div"), message = status(), commandSlot = el("div", "binding-command");
+  node.id = "dingtalk-binding"; node.append(rowSlot);
+  // Closing the panel is "leaving": the one-time command must not survive it.
+  const panel = createSecondaryPanel({ title: "钉钉身份绑定", className: "binding-panel", onClose: () => clearCommand() });
   const account = ctx.session.user?.userId;
   let disposed = false, working = false, epoch = 0, viewEpoch = 0;
   let snapshot: Snapshot | null = null, feedback = "尚未读取绑定状态。";
@@ -70,8 +83,8 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
   }
   function dispose() {
     if (disposed) return;
-    disposed = true; epoch++; viewEpoch++; working = false; clearCommand(); snapshot = null; feedback = "";
-    message.textContent = ""; node.replaceChildren();
+    disposed = true; epoch++; viewEpoch++; working = false; clearCommand(); panel.close(); snapshot = null; feedback = "";
+    message.textContent = ""; rowSlot.replaceChildren(); node.replaceChildren();
   }
   function current(ticket?: number): boolean {
     if (disposed) return false;
@@ -89,38 +102,70 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
     }, primary ? "button primary" : "button");
     result.disabled = working || !enabled; return result;
   }
-  function render() {
-    clearCommand(); viewEpoch++;
-    const title = el("div", "panel-title"), body = el("div", "detail-body"); title.append(el("h2", "", "钉钉身份绑定"));
-    message.textContent = feedback;
-    body.append(note(scope), note("生成短时绑定码 → 复制完整指令，私聊已接入的钉钉机器人 → 重新读取并核对真实身份 → 本人确认绑定。"), message);
-    node.replaceChildren(title, body);
+  function openPanel() {
+    if (!current()) return;
+    panel.open(node); render();
+  }
+  function rowState(): { state: string; muted: boolean; details: Array<{ text: string; warn?: boolean }> } {
+    if (!snapshot) {
+      const failed = working ? false : feedback.includes("失败") || feedback.includes("未确认");
+      return { state: failed ? "状态未确认" : "读取中…", muted: true, details: failed ? [{ text: "请打开后重新读取绑定状态", warn: true }] : [] };
+    }
+    const details: Array<{ text: string; warn?: boolean }> = [];
+    const [first] = snapshot.bindings;
+    if (first) details.push({ text: (first.identity.displayName || "未提供姓名") + (snapshot.bindings.length > 1 ? ` 等 ${snapshot.bindings.length} 个身份` : "") });
+    const challenge = snapshot.challenge;
+    if (challenge && active(challenge)) details.push({ text: challenge.status === "observed" ? "已观察到身份，待你确认" : "绑定码已生成，等待私聊指令", warn: true });
+    else if (!first) details.push({ text: "需要时再绑定" });
+    return { state: first ? "已绑定" : "未绑定", muted: !first, details };
+  }
+  function panelBody(): HTMLElement[] {
+    const parts: HTMLElement[] = [note(scope, "hint binding-scope")];
+    message.textContent = feedback; parts.push(message);
     if (snapshot) {
-      if (!snapshot.bindings.length) body.append(note("尚未绑定钉钉身份。"));
+      if (!snapshot.bindings.length) parts.push(note("尚未绑定钉钉身份。"));
       else {
-        body.append(sectionHeading("已绑定的钉钉身份"));
+        const list = el("ul", "binding-list");
         for (const binding of snapshot.bindings) {
-          const row = el("div");
-          row.append(note(identityText(binding.identity)), note("绑定时间：" + new Date(binding.createdAt).toLocaleString()), control("解绑", () => { void unbind(binding); })); body.append(row);
+          const item = el("li"), copy = el("div", "grow");
+          copy.append(el("strong", "", binding.identity.displayName || "未提供姓名"), el("small", "", identityMeta(binding.identity)),
+            el("small", "", "绑定于 " + new Date(binding.createdAt).toLocaleString()));
+          item.append(copy, control("解绑", () => { void unbind(binding); }));
+          list.append(item);
         }
+        parts.push(sectionHeading("已绑定的钉钉身份"), list);
       }
       const challenge = snapshot.challenge;
       if (challenge) {
         const expired = challenge.status === "expired" || ((challenge.status === "waiting" || challenge.status === "observed") && !active(challenge));
         const label = expired ? "本次绑定已过期，请重新生成绑定码。" : ({ waiting: "等待机器人收到私聊指令，尚未观察到钉钉身份。", observed: "已观察到钉钉身份，待本人确认。", confirmed: "本次绑定已确认。", cancelled: "本次绑定已取消。", expired: "本次绑定已过期。" } as const)[challenge.status];
-        body.append(sectionHeading("本次绑定"), note(label), note("截止时间：" + new Date(challenge.expiresAt).toLocaleString() + "（绑定码有效 10 分钟）"));
-        if (challenge.status === "observed" && challenge.identity) body.append(note("请核对：" + identityText(challenge.identity)));
+        const box = el("div", "binding-challenge");
+        box.append(el("strong", "", "本次绑定"), note(label), note("截止时间：" + new Date(challenge.expiresAt).toLocaleString() + "（绑定码有效 10 分钟）"));
+        if (challenge.status === "observed" && challenge.identity) box.append(note("请核对：" + identityText(challenge.identity)));
         if (active(challenge)) {
-          const actions = el("div", "table-toolbar");
+          const actions = el("div", "buttons");
           if (challenge.status === "observed") actions.append(control("确认绑定", () => { void confirmBinding(challenge); }, true, true));
-          actions.append(control("取消本次绑定", () => { void cancel(challenge); })); body.append(actions);
+          actions.append(control("取消本次绑定", () => { void cancel(challenge); })); box.append(actions);
         }
+        parts.push(box);
       }
     }
-    body.append(commandSlot);
-    const tools = el("div", "table-toolbar");
-    tools.append(control("生成绑定码", () => { void generate(); }, snapshot !== null, true), control("重新读取绑定状态", () => { void refresh(); }));
-    body.append(tools, note("完整指令仅生成成功时显示一次；重新读取或离开后不再回显。请勿发到群聊。需要新指令时重新生成，频繁生成可能受限。"));
+    parts.push(commandSlot);
+    const help = el("details", "binding-help"), list = el("ol");
+    for (const step of steps) list.append(el("li", "", step));
+    help.append(el("summary", "", "如何绑定与注意事项"), list, note(commandWarning));
+    parts.push(help);
+    return parts;
+  }
+  function render() {
+    clearCommand(); viewEpoch++;
+    const view = viewEpoch, { state, muted, details } = rowState();
+    const entry = button(snapshot?.bindings.length ? "管理" : "绑定", () => { if (current() && view === viewEpoch) openPanel(); });
+    // Only the row slot is replaced: the open panel is a sibling and stays where it is.
+    rowSlot.replaceChildren(summaryRow({ icon: "chat", title: "钉钉身份", hint: scopeShort, state, stateMuted: muted, details, actions: [entry] }));
+    if (panel.isOpen()) {
+      panel.fill(panelBody(), [control("生成绑定码", () => { void generate(); }, snapshot !== null, true), control("重新读取绑定状态", () => { void refresh(); })]);
+    }
   }
   async function run(kind: "read" | "write", action: (ticket: number) => Promise<string | void>) {
     if (!current() || working) return;
@@ -143,8 +188,10 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
       if (current(ticket)) {
         working = false; render();
         if (command) {
+          // Shown once: if the panel was closed meanwhile, reopen it so the command is not silently lost.
+          if (!panel.isOpen()) openPanel();
           commandNode = el("pre", "mono", command);
-          commandSlot.append(note("选中并复制以下完整指令，仅私聊已接入的钉钉机器人："), commandNode);
+          commandSlot.append(note("选中并复制以下完整指令，仅私聊已接入的钉钉机器人；只显示这一次，请勿发到群聊："), commandNode);
         }
       }
       command = undefined;
@@ -205,5 +252,5 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
     });
   }
   render();
-  return { node, refresh, clearCommand, isBusy: () => working, dispose };
+  return { node, refresh, clearCommand, open: openPanel, isBusy: () => working, dispose };
 }
