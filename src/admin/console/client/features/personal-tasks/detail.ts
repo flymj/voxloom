@@ -278,7 +278,7 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const top = el("div", "detail-top"); top.append(taskBadgeNode(task));
   if (task.rehearsal) top.append(rehearsalBadge());
   top.append(el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
-  const meta = rows("detail-meta", [["发起位置", sources[task.source]], ["服务 Agent", options.agentName ?? "助手"], ["结果范围", "仅本人可见"]]);
+  const meta = rows("detail-meta", [["来源", sources[task.source]], ["发起者", options.caller], ["Agent", options.agentName ?? "助手"], ["范围", "仅本人可见"]]);
   // The trace is read only when Telemetry is first shown (or the owner asks why a task stopped), never on every list render.
   const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive, taskId: task.id }) : null;
   // The waiting_for_input card shows the question next to the reply box; the panel must not say it a second time. A running task's card text area becomes the panel, so the panel seeds the card's copy and the first paint already names the state.
@@ -311,5 +311,6 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   }
   show(options.tab);
   const marked = task.rehearsal ? [note("演练任务：使用示例数据，不会连接 DWS，也不会执行任何真实操作。", "hint rehearsal-note")] : [];
-  return [top, el("h2", "", task.title || "（未命名任务）"), ...marked, meta, tabs, body];
+  const title = el("h2", "", task.title || "（未命名任务）"); title.title = task.title;
+  return [top, title, ...marked, meta, tabs, body];
 }

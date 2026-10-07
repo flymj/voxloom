@@ -11,6 +11,8 @@ export interface FeatureContext {
   readonly isCurrent: () => boolean;
   readonly guard: () => void;
   readonly notify: (message: string) => void;
+  /** Update a selection inside the current feature without remounting or scrolling. */
+  readonly replaceSubviewHash?: (hash: string) => void;
   readonly navigate: (hash: string) => void;
   /** Shell feature pages receive this port; workflow contexts deliberately omit
    * it when constructing their frozen context, so editors cannot nest setup. */

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { featureHarness, flush } from "./support/feature-harness.ts";
+import { featureHarness, flush, deferred } from "./support/feature-harness.ts";
 
 const owner = "c59e39d3-9e1a-4fd4-9fb3-23c9d2399cdd", other = "7a1c1f0e-5e3b-4a39-8f5d-3a3a2c2c9b11";
 const ids = ["69e72947-4cc6-4ba9-a9ee-d9f6513906ae", "d3995b28-41da-4277-aa4b-ae7c2d6d11c3", "0b7c3a52-6f3e-4c1a-9a47-5d7c2f1e8b90", "5a1d8c3e-2b47-4e9f-8c6a-1f0e9d7b3a42", "a2f4c6e8-1b3d-4f5a-9c7e-0d2b4f6a8c10"];
@@ -77,12 +77,12 @@ describe("search and list", () => {
     const { h } = await open();
     expect(rows(h)).toHaveLength(3);
     const first = rows(h)[0]; expect(first.querySelectorAll("strong")[0].textContent).toBe("整理本周周报");
-    expect(first.textContent).toContain("网页 · 周报助手"); expect(first.querySelectorAll(".wait")[0].textContent).toBe("待回复"); expect(first.textContent).toContain("5 分钟前");
-    expect(cls(h, "table-head")[0].textContent).toContain("任务 / 来源");
+    expect(first.textContent).toContain("网页test周报助手"); expect(first.querySelectorAll(".wait")[0].textContent).toBe("待回复"); expect(first.textContent).toContain("5 分钟前");
+    expect(cls(h, "table-head")[0].textContent).toContain("任务来源发起者Agent");
     expect(cls(h, "list-foot")[0].textContent).toContain("3 件任务");
   });
   test("an unresolved agent leaves the source alone", async () => {
-    const { h } = await open({ agents: new Error("down") }); expect(rows(h)[0].querySelectorAll("p")[0].textContent).toBe("网页");
+    const { h } = await open({ agents: new Error("down") }); expect(rows(h)[0].querySelectorAll(".task-cell")[0].textContent).toBe("网页");
   });
   test("search filters the loaded rows by title and input without a request", async () => {
     const { h } = await open(); const before = h.calls.length;
@@ -111,7 +111,7 @@ describe("selection and routes", () => {
     expect(h.calls[0]!.path).toBe("/api/auth/v1/personal-tasks/" + ids[1]);
     expect(rows(h)[1].classList.contains("active")).toBe(true); expect(rows(h)[0].classList.contains("active")).toBe(false);
     expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("分析流水线失败原因");
-    expect(cls(h, "detail")[0].scrollIntoViewCalls.length).toBeGreaterThan(0);
+    expect(cls(h, "detail")[0].scrollIntoViewCalls).toHaveLength(0);
   });
   test("a selected task outside the current filter still shows its detail", async () => {
     const { h } = await open({ taskId: ids[1]!, detail: task(ids[1]!, "running", {}, "分析流水线失败原因"), tasks: [task(ids[0]!, "completed", { result: null })] });
@@ -122,7 +122,7 @@ describe("selection and routes", () => {
     const detail = cls(h, "detail")[0];
     expect(detail.querySelectorAll(".badge")[0].textContent).toBe("进行中"); expect(detail.querySelectorAll(".detail-id")[0].textContent).toBe("TASK " + ids[1]!.slice(0, 8));
     const meta = detail.querySelectorAll("dl")[0]; expect(meta.className).toContain("detail-meta");
-    for (const t of ["发起位置", "网页", "服务 Agent", "周报助手", "结果范围", "仅本人可见"]) expect(meta.textContent).toContain(t);
+    for (const t of ["来源", "网页", "发起者", "test", "Agent", "周报助手", "范围", "仅本人可见"]) expect(meta.textContent).toContain(t);
     expect(cls(h, "detail-tabs")[0].querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["任务与结果", "执行过程", "Telemetry"]);
   });
 });
@@ -281,4 +281,34 @@ describe("review fixes", () => {
   test("opening My tasks reads the summary once", async () => {
     const { h } = await open(); expect(h.calls.filter((c: any) => c.path.endsWith("/summary"))).toHaveLength(1);
   });
+});
+
+ test("selection with an in-place route keeps the list and its scroll position", async () => {
+  const { h } = await open();
+  const hashes: string[] = []; h.context.replaceSubviewHash = (hash: string) => hashes.push(hash);
+  const list = cls(h, "task-rows")[0]; list.scrollTop = 125;
+  rows(h)[1].click(); await flush();
+  expect(hashes).toEqual(["#tasks/" + ids[1]]); expect(h.navigations).toEqual([]);
+  expect(cls(h, "task-rows")[0]).toBe(list); expect(list.scrollTop).toBe(125);
+  expect(cls(h, "detail")[0].scrollIntoViewCalls).toHaveLength(0);
+  expect(cls(h, "detail")[0].querySelectorAll("h2")[0].textContent).toBe("分析流水线失败原因");
+});
+
+test("source and Agent filters operate on loaded rows without fetching", async () => {
+ const { h } = await open({ tasks: [task(ids[0]!, "completed"), task(ids[1]!, "completed", { request: { ...task(ids[1]!, "completed").request, source: { provider: "dingtalk", connectionScope: "private", conversationId: "c", messageId: "m" } } })] });
+ const source = h.byId("task-filter-source"); source.value = "dingtalk"; source.dispatch("change");
+ expect(rows(h)).toHaveLength(1); expect(rows(h)[0].textContent).toContain("钉钉");
+ source.value = ""; source.dispatch("change"); expect(rows(h)).toHaveLength(2);
+ const agent = h.byId("task-filter-agent"); agent.value = "unknown-agent"; agent.dispatch("change"); expect(rows(h)).toHaveLength(0);
+ agent.value = ""; agent.dispatch("change"); expect(rows(h)).toHaveLength(2);
+});
+
+test("detail loading keeps reply input closed until the final panel is ready", async () => {
+ const { h, tasks } = await open(); const pending = deferred<unknown>(); const original = h.context.request;
+ h.context.replaceSubviewHash = () => {};
+ h.context.request = (path: string, options?: unknown) => path === "/api/auth/v1/personal-tasks/" + ids[0] ? pending.promise : original(path, options);
+ rows(h)[0].click(); await flush();
+ expect(cls(h, "detail")[0].querySelectorAll("textarea")).toHaveLength(0);
+ pending.resolve(tasks[0]); await flush();
+ expect(cls(h, "detail")[0].querySelectorAll("textarea")).toHaveLength(1);
 });
