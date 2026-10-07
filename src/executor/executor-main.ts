@@ -49,6 +49,7 @@ import { createPortProxy } from "./port-proxy.ts";
 import { RunTracer } from "./run-tracer.ts";
 import { RunEventSender, type RunEventDeliveryLoss } from "./run-event-sender.ts";
 import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
+import { createHostSkillForwardingPort, hostSkillBindingForDispatch } from "./skills-forward.ts";
 import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_INSTRUCTION, type SelfCapabilityRun } from "./self-capability.ts";
 import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
 import { setupExecutorNativeCli, type NativeCliRouteRequest } from "./native-cli-process.ts";
@@ -169,6 +170,8 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
 interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
+  /** The parent gave this personal run a forwarded host_skills.* port. */
+  skillsEnabled: boolean;
   runRef: string;
   kind: "personal" | "general";
   personal: { policyInput: Record<string, unknown>; durationMs: number } | null;
@@ -190,7 +193,7 @@ interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRe
   tracer: RunTracer;
 }
 
-const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
+const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
 /** Leave room for the old 1 MiB link envelope, including escaped text and other final fields. */
@@ -285,6 +288,17 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
+    const skillsPort = createHostSkillForwardingPort({
+      runForRuntimeRunId: runId => [...runs.values()].find(record => !record.final && record.runtimeRunId === runId),
+      invoke: async (runRef, context, operation, args, deadlineAt) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        return await channel.call(PARENT_METHODS.skillsInvoke, {
+          runRef, operation, args,
+          context: { subject_id: context.subject_id, subject_revision: context.subject_revision, session_id: context.session_id, run_id: context.run_id, call_id: context.call_id },
+        }, { result: linkSchemas.skillsResult, signal: context.signal, deadlineAt }) as Record<string, unknown>;
+      },
+    });
+
     const hook = async (run: GeneralPersonalToolsRunRef): Promise<GeneralPersonalToolsRequest | null> => {
       const record = byClient.get(run.clientRequestId);
       if (!record) return null;
@@ -343,6 +357,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         enabled: record.selfEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
         instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
       });
+      // The skill-management identity is the run's own Agent; set here after the raw input was stripped, never accepted from it.
+      const skillBinding = hostSkillBindingForDispatch({ enabled: record.skillsEnabled, personal: record.personal, agentId: input.agentId, instructionRevision: input.instructionRevision });
+      if (skillBinding !== null) input.hostSkillBinding = skillBinding;
       // Both providers share one subject, so their grants merge into the single binding the Runtime accepts.
       const bindings = [record.machineBinding, record.selfBinding].filter(binding => binding !== null);
       if (bindings.length > 0) {
@@ -513,7 +530,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             privateModel: p.privateModel ?? null, sessionKey, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
-            selfEnabled: p.self === true && p.personal !== null, selfBinding: null,
+            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, skillsEnabled: p.skills === true && p.personal !== null,
           };
           runs.set(p.runRef, record);
           try {
@@ -601,7 +618,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider, selfProvider],
+        hostCapabilities: [machineProvider, selfProvider], hostSkillManagement: skillsPort,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

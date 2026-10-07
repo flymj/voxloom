@@ -18,6 +18,7 @@ const messages: Record<SelfErrorCode, string> = {
   self_timed_out: "自我管理操作超时。",
   self_failed: "自我管理操作失败。",
 };
+export function selfRefusalMessage(code: SelfErrorCode): string { return messages[code]; }
 function refusal(code: SelfErrorCode): inProcess.HostCapabilityError {
   return new inProcess.HostCapabilityError(code, messages[code]);
 }

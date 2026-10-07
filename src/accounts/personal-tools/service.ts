@@ -44,8 +44,9 @@ import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, typ
 import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
 import { describeSelf, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
-import { SelfExecutionError, type SelfExecutionPort } from "./self-protocol.ts";
+import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
+import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -202,6 +203,8 @@ export interface PersonalToolsServiceOptions {
   ownerDisplayName?: (ownerAccountId: string) => string | null;
   /** Host-only write of one Agent in its owner's account worker (agent_self.update_config). Absent: the operation is unavailable. */
   updateAgent?: SelfUpdateAgent;
+  /** Host-only forward of the Runtime's host_skills.* tools to the Agent owner's account worker. Absent: unavailable. */
+  invokeAgentSkills?: InvokeAgentSkills;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /**
@@ -351,6 +354,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #machines: PersonalToolsServiceOptions["machines"];
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
   readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
+  readonly #invokeAgentSkills: PersonalToolsServiceOptions["invokeAgentSkills"];
   readonly #detachedSinks = new Map<string, ParentEventSink>();
   readonly #eventBatch = new Map<string, number>();
   readonly #applyingBatch = new Map<string, number>();
@@ -381,6 +385,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
     this.#updateAgent = options.updateAgent;
+    this.#invokeAgentSkills = options.invokeAgentSkills;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#runEventLog = new RunEventLog(options.platformRoot);
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -431,6 +436,18 @@ export class PersonalToolsService implements PersonalHttpService {
   // ------------------------------------------------------------------ step trace (debugging; see src/trace)
 
   /** One host-side step. Best effort: never throws and never changes what the task does. */
+  /** The executor-facing self/skills ports answer only while the task is live and its caller may still use it. */
+  async #selfUsable(tracked: Tracked): Promise<boolean> {
+    return (await this.#executionTrusted(tracked.target)) && tracked.final === null && !tracked.retired && !tracked.waitingForInput && !this.#revoked(tracked) && this.#isUserEnabled(tracked.userId);
+  }
+  /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
+  #implementedSelfOperations(): ReadonlySet<string> {
+    const ops = new Set<string>(["describe"]);
+    if (this.#updateAgent !== undefined) ops.add("update_config");
+    if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
+    return ops;
+  }
+
   #note(ids: { userId: string; requestId: string }, kind: string, title: string, detail?: Record<string, unknown>, level: TraceLevel = "info"): void {
     if (this.#traces === null) return;
     try {
@@ -834,7 +851,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
-        self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal },
+        self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal, implementedOperations: this.#implementedSelfOperations() },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self ?? null;
       this.#note(ids, "run.prepared", "运行输入已准备", {
@@ -959,14 +976,15 @@ export class PersonalToolsService implements PersonalHttpService {
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
         self: { invoke: async (operation, args) => {
           const live = () => this.#store.readRequest(tracked.userId, tracked.requestId);
-          const usable = async () => (await this.#executionTrusted(tracked.target)) && tracked.final === null && !tracked.retired && !tracked.waitingForInput && !this.#revoked(tracked) && this.#isUserEnabled(tracked.userId);
+          const usable = () => this.#selfUsable(tracked);
+          const execution = this.#execution;
           if (operation === "update_config") {
             // Every outcome leaves a keys-only receipt note: no values, no ids beyond the new revision.
             try {
-              if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
+              if (execution === null || !(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
               const result = await updateAgentConfig({
                 request: live(), userId: tracked.userId, args,
-                resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(this.#execution!.paths, ownerAccountId, modelId); },
+                resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(execution.paths, ownerAccountId, modelId); },
                 ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
               });
               tracked.latestRevision = result.agent_revision;
@@ -974,6 +992,8 @@ export class PersonalToolsService implements PersonalHttpService {
               return result;
             } catch (error) {
               const code = error instanceof SelfExecutionError ? error.code : "self_failed";
+              const current = error instanceof SelfExecutionError ? error.details?.current_revision : undefined;
+              if (current !== undefined && (tracked.latestRevision === null || current > tracked.latestRevision)) tracked.latestRevision = current;
               this.#note(tracked, "task.self_management", `Agent 配置未修改：${code}`, { operation: "update_config", outcome: "refused", code }, "warn");
               throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
             }
@@ -987,9 +1007,31 @@ export class PersonalToolsService implements PersonalHttpService {
             ...tracked.self, owned, sourceProvider,
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
-            operations: selfOperationStatuses({ owned, sourceProvider }),
+            operations: selfOperationStatuses({ owned, sourceProvider, implemented: this.#implementedSelfOperations() }),
           });
         } } satisfies SelfExecutionPort,
+        // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
+        skills: { invoke: async (operation, args, context) => {
+          const receipt = operation === "install" || operation === "enable";
+          try {
+            if (this.#execution === null || !(await this.#selfUsable(tracked)) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
+            const body = await invokeAgentSkills({
+              request: this.#store.readRequest(tracked.userId, tracked.requestId), userId: tracked.userId, requestId: tracked.requestId,
+              pinnedRevision: tracked.self.revision, operation, args, runId: context.runId, callId: context.callId,
+              ...(this.#invokeAgentSkills === undefined ? {} : { invokeAgentSkills: this.#invokeAgentSkills }),
+            });
+            if (receipt) {
+              const revision = Number.isSafeInteger(body.agent_revision) && (body.agent_revision as number) >= 1 ? body.agent_revision as number : undefined;
+              if (revision !== undefined && (tracked.latestRevision === null || revision > tracked.latestRevision)) tracked.latestRevision = revision;
+              this.#note(tracked, "task.self_management", "Agent 技能已更新，对之后的运行生效", { operation: `host_skills.${operation}`, outcome: "applied", ...(revision === undefined ? {} : { agent_revision: revision }) });
+            }
+            return body;
+          } catch (error) {
+            const code = error instanceof SelfExecutionError ? error.code : "self_failed";
+            if (receipt) this.#note(tracked, "task.self_management", `Agent 技能未修改：${code}`, { operation: `host_skills.${operation}`, outcome: "refused", code }, "warn");
+            throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
+          }
+        } } satisfies SkillsExecutionPort,
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => this.#noteSteps(tracked, steps),
         events: (batch) => this.#acceptExecutorEvents(tracked, batch),

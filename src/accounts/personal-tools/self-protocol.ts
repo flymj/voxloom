@@ -16,7 +16,7 @@ export type SelfErrorCode = (typeof SELF_ERROR_CODES)[number];
 
 /** Fixed codes only: never attach causes, paths or identifiers. */
 export class SelfExecutionError extends Error {
-  constructor(readonly code: SelfErrorCode) { super(code); this.name = "SelfExecutionError"; }
+  constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number }) { super(code); this.name = "SelfExecutionError"; }
 }
 
 export const selfDescribeArgsSchema = z.object({}).strict();
@@ -60,3 +60,15 @@ export const selfUpdateConfigResultSchema = z.object({
 export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigResultSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;
+
+export type SkillsOperation = "info" | "list" | "install" | "enable";
+export const SKILLS_OPERATIONS = ["info", "list", "install", "enable"] as const;
+/** The Runtime's own host_skills.* tools, forwarded by the parent to the owner's worker. */
+export interface SkillsExecutionPort {
+  invoke(operation: SkillsOperation, args: Record<string, unknown>, context: {
+    signal: AbortSignal; deadlineAt: number | null; runId: string; callId: string;
+  }): Promise<Record<string, unknown>>;
+}
+export const SKILLS_RESULT_MAX_BYTES = 65_536;
+export const skillsResultSchema = z.record(z.string(), z.unknown())
+  .refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= SKILLS_RESULT_MAX_BYTES, "skills_result_too_large");

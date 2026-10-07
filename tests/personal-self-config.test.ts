@@ -69,6 +69,7 @@ describe("updateAgentConfig gates", () => {
     const outcome = async (status: number, body: unknown) => updateAgentConfig(harness(async () => ({ status, body })).deps(request(), { expected_revision: 1, patch: { displayName: "N", thinkingEffort: null } }));
     expect(await outcome(200, { revision: 2, displayName: "N" })).toEqual({ agent_revision: 2, effective: "future_run", changed: ["displayName", "thinkingEffort"] });
     await expect(outcome(409, { code: "revision_conflict" })).rejects.toMatchObject({ code: "self_stale_revision" });
+    await expect(outcome(409, { code: "revision_conflict", currentRevision: 7 })).rejects.toMatchObject({ code: "self_stale_revision", details: { current_revision: 7 } });
     await expect(outcome(409, { code: "channel_bound" })).rejects.toMatchObject({ code: "self_failed" });
     await expect(outcome(404, {})).rejects.toMatchObject({ code: "self_unavailable" });
     await expect(outcome(500, {})).rejects.toMatchObject({ code: "self_failed" });
@@ -168,6 +169,13 @@ describe("update_config through the service port", () => {
     await port.invoke("update_config", { expected_revision: 1, patch: { displayName: "x" } }, ctx());
     const after = await port.invoke("describe", {}, ctx()) as { agent: Record<string, unknown> };
     expect(after.agent).toMatchObject({ revision: 1, latest_revision: 2 });
+  });
+  test("a stale refusal carries the current revision and the next describe reports it", async () => {
+    const f = fixture({ updateAgent: async () => ({ status: 409, body: { code: "revision_conflict", currentRevision: 5 } }) });
+    const { port } = await f.start();
+    await expect(port.invoke("update_config", { expected_revision: 1, patch: { displayName: "x" } }, ctx())).rejects.toMatchObject({ code: "self_stale_revision" });
+    const view = await port.invoke("describe", {}, ctx()) as { agent: Record<string, unknown> };
+    expect(view.agent).toMatchObject({ revision: 1, latest_revision: 5 });
   });
   test("a reply after a successful update resumes the same executor run; the admitted revision and run input stay pinned", async () => {
     const f = fixture({ updateAgent: async () => ({ status: 200, body: { revision: 2 } }) });
