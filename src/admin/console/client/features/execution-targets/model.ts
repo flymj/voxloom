@@ -154,3 +154,15 @@ export function targetWrite(original: TargetRecord | null, draft: TargetDraft, s
   return { method: creating ? "POST" : "PATCH", path: creating ? "/ops/targets" : `/ops/targets/${encodeURIComponent(config.targetId)}`, body };
 }
 export function canAssign(agent: AgentRecord, target: TargetRecord): boolean { return agent.kind === "local" && agent.enabled && agent.capabilityPacks.includes("exec") && target.enabled && target.retiredAt === null; }
+
+export function parseTargetLogins(value: unknown, targets: TargetRecord[]): TargetLogin[] {
+  const root = envelope(value, ["logins"]);
+  const records = array(root.logins, item => {
+    const login = item as Record<string, unknown>;
+    const target = targets.find(t => t.targetId === login?.targetId);
+    if (!target) return invalid();
+    return parseTargetLogin({ schemaVersion: 1, executionAvailable: root.executionAvailable, manualEffectApprovalAvailable: false, login }, target);
+  });
+  if (new Set(records.map(v => v.targetId)).size !== records.length) return invalid();
+  return records;
+}

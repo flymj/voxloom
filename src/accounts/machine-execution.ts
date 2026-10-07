@@ -185,7 +185,7 @@ export class MachineExecutionBroker implements MachineExecutionPort {
         this.#target(args);
         // Validate/pin learned first-use host keys before publishing an execution result.
         this.#resolver.resolveConnection(args.targetId, args.configVersion);
-        if (!timedOut && !cancelled && (exit.value === 255 || !Number.isInteger(exit.value) || exit.value < 0 || exit.value > 255)) {
+        if (!timedOut && !cancelled && (!Number.isInteger(exit.value) || exit.value < 0 || exit.value > 255)) {
           throw new MachineExecutionError("machine_execution_failed");
         }
         const result = boundResult({ exitCode: timedOut || cancelled ? null : exit.value,

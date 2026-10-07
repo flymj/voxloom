@@ -5,7 +5,7 @@ export function endpoint(target: Pick<TargetRecord, "user" | "host" | "port">): 
   return `${target.user}@${target.host.includes(":") ? `[${target.host}]` : target.host}:${target.port}`;
 }
 export function loginLabel(target: TargetRecord, login?: TargetLogin): string {
-  if (login?.configVersion === target.configVersion) return { connected: "免密登录成功", failed: "登录失败", timed_out: "连接超时" }[login.status];
+  if (login?.configVersion === target.configVersion) return { connected: "上次免密登录成功", failed: "上次登录失败", timed_out: "上次连接超时" }[login.status];
   if (!target.enabled) return "已停用";
   if (["missing", "invalid"].includes(target.credentialStatus)) return "请配置密钥";
   return "待测试";

@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { DingTalkOpenApi } from "../src/channels/dingtalk/openapi.ts";
 import { fetchDingTalkAccessToken } from "../src/channels/dingtalk/ipv4-transport.ts";
 import { parseTaskCardVerdict, type TaskCardVerdict } from "../src/accounts/personal-tools/run-events/e0-verdict.ts";
-const OUT = "docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json";
+const OUT = process.env.VOXLOOM_E0_OUT ?? "docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json";
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 function requiredEnvironment(name: string): string {
   const value = process.env[name]?.trim() ?? "";
@@ -27,7 +27,7 @@ async function main() {
   const api = new DingTalkOpenApi();
   const s1 = `e0-${randomUUID()}`;
   const create = () => api.createStream({ accessToken, robotCode, conversationId: "", conversationKind: "direct", senderId: userId, streamId: s1, templateId, contentKey: "content", content: "v0", title: "E0", feedbackEnabled: false });
-  const update = (content: string, final = false) => api.updateStream({ accessToken, streamId: s1, operationId: randomUUID(), contentKey: "content", content, full: true, final, error: false });
+  const update = (content: string, final = false, operationId = randomUUID()) => api.updateStream({ accessToken, streamId: s1, operationId, contentKey: "content", content, full: true, final, error: false });
   // 1 创建幂等：同 streamId 连创两次，渠道侧应只有一张卡
   verdict.createIdempotent = await create().then(() => create()).then(() => true).catch(() => false);
   // 2 快照替换
@@ -35,16 +35,14 @@ async function main() {
   // 3 重启续更：新实例仅凭 streamId 续更
   const revived = new DingTalkOpenApi();
   verdict.resumeUpdateByStreamId = await revived.updateStream({ accessToken, streamId: s1, operationId: randomUUID(), contentKey: "content", content: "v3", full: true, final: false, error: false }).then(() => true).catch(() => false);
-  // 4 终态重试：首次注入失败后同版本幂等重试
-  verdict.terminalRetryOk = await update("done", true).catch(() => update("done", true)).then(() => true).catch(() => false);
-  // 5 晚到旧请求隔离：先发 v5 再补发 v4，人工核对最终显示是否为 v5
-  await update("v5"); await update("v4");
-  verdict.isolatesStaleUpdates = false;
-  verdict.notes = "check5: confirm card finally shows v5; set isolatesStaleUpdates accordingly";
-  // 6 频率与大小：1 秒内 5 次更新 + 5000 字更新，记录是否被拒与上限
-  for (let i = 0; i < 5; i++) await update(`burst${i}`).catch(() => {});
+  // Retrying a terminal send uses the same valid UUID and the same content.
+  const terminalOperationId = randomUUID();
   await sleep(1000);
-  await update("x".repeat(5000)).then(() => { verdict.maxUpdateChars = 5000; }).catch(() => { verdict.maxUpdateChars = 3000; });
+  verdict.terminalRetryOk = await update("done", true, terminalOperationId)
+    .then(() => update("done", true, terminalOperationId)).then(() => true).catch(() => false);
+  // Never issue mutable progress writes after finalization. This probe does not prove stale-write isolation.
+  verdict.isolatesStaleUpdates = false;
+  verdict.notes = "Create, resumed update and same-operation terminal retry checked; stale-write isolation and size ceiling not verified.";
   write();
 }
 main();

@@ -1,3 +1,6 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { TargetConnectionResolver, type TargetAdminDependencies } from "./target-credentials.ts";
 import { TargetRevisionConflictError } from "./target-registry.ts";
 
@@ -12,7 +15,26 @@ export interface TargetLoginResult {
  * commands or SSH options from the request, and never exposes SSH diagnostics. */
 export class TargetLoginTester {
   readonly #resolver: TargetConnectionResolver;
-  constructor(dependencies: TargetAdminDependencies) { this.#resolver = new TargetConnectionResolver(dependencies); }
+  constructor(readonly dependencies: TargetAdminDependencies) { this.#resolver = new TargetConnectionResolver(dependencies); }
+
+  #file(targetId: string, configVersion: number): string {
+    const key = createHash("sha256").update(JSON.stringify([targetId, configVersion])).digest("hex");
+    return join(this.dependencies.paths.root, "control", "machine-logins", key + ".json");
+  }
+
+  list(): TargetLoginResult[] {
+    const results: TargetLoginResult[] = [];
+    for (const target of this.dependencies.registry.listTargets()) {
+      if (target.retiredAt !== null || !target.enabled) continue;
+      try {
+        const value = JSON.parse(readFileSync(this.#file(target.targetId, target.configVersion), "utf8"));
+        if (value.targetId !== target.targetId || value.configVersion !== target.configVersion ||
+            !["connected", "failed", "timed_out"].includes(value.status) || !Number.isSafeInteger(value.checkedAt) || value.checkedAt < 0) continue;
+        results.push({ targetId: value.targetId, configVersion: value.configVersion, status: value.status, checkedAt: value.checkedAt });
+      } catch { /* Missing or invalid receipts cannot claim successful login. */ }
+    }
+    return results;
+  }
 
   async test(targetId: string, configVersion: number, signal?: AbortSignal): Promise<TargetLoginResult> {
     let status: TargetLoginResult["status"] = "failed";
@@ -55,6 +77,11 @@ export class TargetLoginTester {
       if (error instanceof TargetRevisionConflictError || (error instanceof Error && error.name === "AbortError")) throw error;
       status = "failed";
     }
-    return { targetId, configVersion, status, checkedAt: Date.now() };
+    const result = { targetId, configVersion, status, checkedAt: Date.now() };
+    const file = this.#file(targetId, configVersion), temporary = file + "." + randomUUID();
+    mkdirSync(join(this.dependencies.paths.root, "control", "machine-logins"), { recursive: true, mode: 0o700 });
+    try { writeFileSync(temporary, JSON.stringify(result), { mode: 0o600 }); renameSync(temporary, file); }
+    finally { rmSync(temporary, { force: true }); }
+    return result;
   }
 }

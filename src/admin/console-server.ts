@@ -52,7 +52,6 @@ import { bindParentLinkRunEventsSink, stampPersonalRunRound } from "../app.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
-import { fileURLToPath } from "node:url";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
 import { loadTenantAgentDefinition } from "../accounts/personal-tools/agent-run.ts";
 import { readSettings } from "../config/settings.ts";
@@ -60,7 +59,7 @@ import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-ru
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
 import { resolvePersonalRehearsal } from "../accounts/personal-tools/rehearsal-driver.ts";
-import { TenantAgentDirectory } from "../chat/directory.ts";
+import { tenantRegistryFile, TenantAgentDirectory } from "../chat/directory.ts";
 import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
@@ -364,7 +363,6 @@ function persistentConsoleToken(root: string): string {
   return minted;
 }
 
-const TASK_CARD_VERDICT_PATH = fileURLToPath(new URL("../../docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json", import.meta.url));
 
 export async function startAdminConsole(options: {
   paths: VoxLoomPaths;
@@ -638,8 +636,13 @@ export async function startAdminConsole(options: {
           personalRunEventStreaming: () => readSettings(options.paths).personalRunEventStreaming,
           streaming: createChannelStreamingPorts({
             service: personalService,
-            getConnection: (connectionId) => registry.getConnection(connectionId),
-            verdictPath: TASK_CARD_VERDICT_PATH,
+            getConnection: (connectionId, userId) => {
+              const file = tenantRegistryFile(options.paths, userId);
+              const tenant = file === null ? null : Registry.openReadOnly(file);
+              try { return tenant?.getConnection(connectionId) ?? registry.getConnection(connectionId); }
+              finally { tenant?.close(); }
+            },
+            verdictPath: join(options.paths.root, "control", "task-card-verdict.json"),
           }),
         });
         coordinator.start();

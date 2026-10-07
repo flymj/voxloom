@@ -346,6 +346,12 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     };
   }
 
+  async privateTaskStreams(userId: string) {
+    const workers = this.#accountWorkers;
+    if (!workers?.streams) throw new Error("private_task_unavailable");
+    return workers.streams(userId);
+  }
+
   capabilities(connectionId: string): ChannelCapabilities {
     const connected = this.#connections.has(connectionId);
     return {

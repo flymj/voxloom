@@ -1,3 +1,4 @@
+import { stableOperationId } from "./stream-delivery.ts";
 import type {
   SettleStreamSendInput,
   StreamClaimView,
@@ -240,7 +241,7 @@ export class StreamDeliveryPump {
       const finalizedCreate = claim.terminal ? create.then(async receipt => {
         if (this.#generation.get(streamId) !== gen) return receipt;
         return await this.#send.updateStream({ connectionId: record.connectionId, streamId,
-          operationId: `${streamId}:${claim.version}`, contentKey: "content", content, full: true, final: true, error: this.#terminalError(record) }) ?? receipt;
+          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content, full: true, final: true, error: this.#terminalError(record) }) ?? receipt;
       }) : create;
       void this.#deliver(streamId, claim, gen, finalizedCreate, "created");
     } else {
@@ -248,7 +249,7 @@ export class StreamDeliveryPump {
       void this.#deliver(streamId, claim, gen, this.#send.updateStream({
         connectionId: record.connectionId,
         streamId,
-        operationId: `${streamId}:${claim.version}`,
+        operationId: stableOperationId(streamId, claim.version),
         contentKey: "content",
         content,
         full: true,

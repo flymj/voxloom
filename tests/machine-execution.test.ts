@@ -219,16 +219,20 @@ describe("trusted account machine execution", () => {
     expect(result.stdout).toContain("before"); expect(result.stderr).toContain("after");
   });
 
-  test("drops SSH failure diagnostics and returns only a fixed safe error", async () => {
+  test("returns sanitized SSH stderr and exit 255 instead of hiding the failure", async () => {
     const Broker = await broker(), f = fixture();
-    for (const kind of ["throw", "diagnostics"]) {
-      const service = new Broker(f, { spawn() {
-        const text = privateKey + f.paths.credentialsFile;
-        if (kind === "throw") throw new Error(text);
-        return child("", "Load key " + text, 255);
-      } });
-      await expect(service.invoke("exec", execArgs, context())).rejects.toThrow("machine_execution_failed");
-    }
+    const service = new Broker(f, { spawn() { return child("", "Permission denied (publickey). " + privateKey + f.paths.credentialsFile, 255); } });
+    const result = await service.invoke("exec", execArgs, context());
+    expect(result.exitCode).toBe(255);
+    expect(result.stderr).toContain("Permission denied (publickey).");
+    expect(result.stderr).not.toContain(privateKey.trim());
+    expect(result.stderr).not.toContain(f.paths.root);
+  });
+
+  test("keeps spawn failures safe", async () => {
+    const Broker = await broker(), f = fixture();
+    const service = new Broker(f, { spawn() { throw new Error(privateKey + f.paths.credentialsFile); } });
+    await expect(service.invoke("exec", execArgs, context())).rejects.toThrow("machine_execution_failed");
   });
 
   test("kills a failed process waiter immediately and finishes with a safe error", async () => {

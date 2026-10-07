@@ -19,7 +19,7 @@ function fixture(world: { verdict: boolean; connection: ChannelConnection | null
   if (world.verdict) writeFileSync(verdictPath, JSON.stringify(VERDICT));
   const log = new RunEventLog(root);
   const sink = new ParentEventSink({ log, taskId: "t1", userId: "u1", isTerminal: () => false });
-  const seen: { reads: [string, number, number][]; drains: string[] } = { reads: [], drains: [] };
+  const seen: { reads: [string, number, number][]; drains: string[]; owners: string[] } = { reads: [], drains: [], owners: [] };
   const ports = createChannelStreamingPorts({
     service: {
       runEventLog: log,
@@ -30,7 +30,7 @@ function fixture(world: { verdict: boolean; connection: ChannelConnection | null
       taskEventSink: (taskId) => (taskId === "t1" ? sink : null),
       taskProducerDrained: (taskId) => { seen.drains.push(taskId); return world.drained; },
     },
-    getConnection: (connectionId) => (connectionId === "conn-1" ? world.connection : null),
+    getConnection: (connectionId, userId) => { seen.owners.push(userId); return connectionId === "conn-1" ? world.connection : null; },
     verdictPath,
   });
   return { root, ports, sink, log, seen, readPage: (taskId: string, after: number, limit: number) => { seen.reads.push([taskId, after, limit]); return ports.readPage(taskId, after, limit); } };
@@ -113,4 +113,10 @@ test("sink, read page and drain state delegate to the service round", async () =
     expect(f.seen.drains).toEqual(["t1"]);
     expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: INTAKE }))).toBe("streaming");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("connection lookup is scoped to the admitted account", () => {
+  const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
+  try { f.ports.modeInput({ userId: "u1", intake: INTAKE }); expect(f.seen.owners).toEqual(["u1"]); }
+  finally { rmSync(f.root, { recursive: true, force: true }); }
 });

@@ -96,7 +96,7 @@ function canReconcileCard(state: CardState): boolean {
   return isCardVisible(state) || state === "failed";
 }
 
-function stableOperationId(streamId: string, sequence: number): string {
+export function stableOperationId(streamId: string, sequence: number): string {
   const bytes = Buffer.from(
     createHash("sha256")
       .update(streamId, "utf8")

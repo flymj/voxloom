@@ -1,7 +1,7 @@
 import type { ApiOptions } from "../../core/api.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { parseTargetEnvelope, parseTargetLogin, parseTargets, targetWrite, validateTargetDraft, type TargetLogin, type TargetRecord } from "./model.ts";
+import { parseTargetEnvelope, parseTargetLogins, parseTargetLogin, parseTargets, targetWrite, validateTargetDraft, type TargetLogin, type TargetRecord } from "./model.ts";
 import { endpoint, loginLabel, profileEditor, profileFacts, profileList } from "./view.ts";
 
 const targetPath = (id: string) => `/ops/targets/${encodeURIComponent(id)}`;
@@ -47,6 +47,11 @@ export function createExecutionTargetsPage(ctx: FeatureContext): FeaturePage {
       for (const old of targets) { const value = next.find(item => item.targetId === old.targetId); if (value && value.configVersion < old.configVersion) throw new Error("stale version"); }
       targets = next.filter(value => value.retiredAt === null); loaded = true; stale = false; say("");
       for (const [id, login] of logins) if (!targets.some(value => value.targetId === id && value.configVersion === login.configVersion)) logins.delete(id);
+      try {
+        const saved = parseTargetLogins(await request("/ops/targets/test-logins"), targets);
+        guard(); if (token !== epoch) return;
+        logins.clear(); for (const login of saved) logins.set(login.targetId, login);
+      } catch { /* Configuration stays usable when historical receipts are unavailable. */ }
     } catch { if (live() && token === epoch) { stale = true; say("无法读取机器，请稍后刷新。"); } }
     finally { if (live() && token === epoch) { loading = false; render(); } }
   }
@@ -107,7 +112,7 @@ export function createExecutionTargetsPage(ctx: FeatureContext): FeaturePage {
     if (validation) { form.message.textContent = validation; return; }
     // The save action records the first-use trust stated beside the fields.
     const write = targetWrite(original, form.draft(), form.secrets(), true);
-    if (!write) { form.message.textContent = "没有配置变更。"; return; }
+    if (!write) { form.clearSecrets(); disposeEditor(); say("机器配置已保存，无需修改。"); render(); return; }
     busy = true; syncBusy();
     try {
       const version = original?.configVersion ?? 0;

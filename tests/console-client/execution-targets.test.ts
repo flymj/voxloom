@@ -74,6 +74,7 @@ async function setup(handler?: (path: string, options: any, state: FixtureState)
   const h = await featureHarness("./features/execution-targets/index.ts", "createExecutionTargetsPage", async (path, options = {}) => {
     const custom = await handler?.(path, options, state); if (custom !== undefined) return custom;
     const method = options.method ?? "GET";
+    if (path === "/ops/targets/test-logins") return { ...flags, logins: [] };
     if (path === "/ops/targets" && method === "GET") return { ...flags, targets: structuredClone(state.targets.filter(t => t.retiredAt === null)) };
     if (path === "/ops/targets" && method === "POST") {
       const { privateKey, knownHosts, confirmAcceptNew, expectedConfigVersion, ...config } = options.body;
@@ -175,7 +176,7 @@ describe("machine table and login workflows", () => {
     expect(h.document.querySelectorAll("dialog")).toHaveLength(1);
     expect(h.document.querySelectorAll("input")).toHaveLength(6);
     expect(h.document.querySelectorAll("textarea")).toHaveLength(0);
-    expect(h.calls.map(call => call.path)).toEqual(["/ops/targets", "/ops/targets/lab"]);
+    expect(h.calls.map(call => call.path)).toEqual(["/ops/targets", "/ops/targets/test-logins", "/ops/targets/lab"]);
     expect(writes(h)).toHaveLength(0); h.dispose();
   });
   test("minimal creation chooses defaults and clears the private key after a confirmed response", async () => {
@@ -188,6 +189,8 @@ describe("machine table and login workflows", () => {
   });
   test("unchanged edits are a no-op; replacing a key preserves legacy configuration", async () => {
     const h = await setup(); await edit(h); await save(h); expect(writes(h)).toHaveLength(0);
+    expect(h.document.querySelectorAll("dialog")).toHaveLength(0);
+    h.button("Lab reader").click(); await flush();
     const key = await chooseKey(h); await save(h);
     expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3, privateKey: syntheticKey }); expect(key.value).toBe(""); h.dispose();
   });
@@ -262,4 +265,11 @@ describe("machine table and login workflows", () => {
     h.button("取消").click(); await flush(); h.button("保留草稿").click(); await flush(); expect(h.page.isDirty()).toBe(true); expect(key.value).not.toContain(syntheticKey);
     h.button("取消").click(); await flush(); h.button("放弃草稿").click(); await flush(); expect(key.value).toBe(""); expect(h.document.querySelectorAll("dialog")).toHaveLength(0); h.dispose();
   });
+});
+
+test("refresh restores a saved login receipt without executing a login test", async () => {
+  const h = await setup(path => path === "/ops/targets/test-logins" ? { ...flags, logins: [{ targetId: "lab", configVersion: 3, checkedAt: 100, status: "connected" }] } : undefined);
+  await h.page.refresh();
+  expect(h.page.node.textContent).toContain("免密登录成功");
+  expect(writes(h)).toHaveLength(0); h.dispose();
 });

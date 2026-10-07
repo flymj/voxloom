@@ -160,6 +160,10 @@ test("explicit login test uses only the selected account key and current machine
     const result = await payload(await f.call("/targets/host-a/test-login", "POST", { expectedConfigVersion: 1 }));
     expect(result.login).toMatchObject({ targetId: "host-a", configVersion: 1, status: "connected" });
     expect(spawn).toHaveBeenCalledTimes(1);
+    const saved = await payload(await f.call("/targets/test-logins"));
+    expect(saved.logins).toEqual([result.login]);
+    await payload(await f.call("/targets/host-a", "PATCH", { expectedConfigVersion: 1, displayName: "Renamed" }));
+    expect((await payload(await f.call("/targets/test-logins"))).logins).toEqual([]);
     await payload(await f.call("/targets/host-a/test-login", "POST", { expectedConfigVersion: 9 }), 409);
     await payload(await f.call("/targets/other/test-login", "POST", { expectedConfigVersion: 1 }), 404);
     expect(spawn).toHaveBeenCalledTimes(1);

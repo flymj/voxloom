@@ -4,6 +4,11 @@ import { fakeStreamLedger, fakeStreamPort } from "./helpers/stream-pump-fixture.
 test("creates within throttle then updates and finalises on one card", async () => {
   const led = fakeStreamLedger();
   const port = fakeStreamPort({ isolatesStaleUpdates: true });
+  const update = port.updateStream.bind(port);
+  port.updateStream = input => {
+    expect(input.operationId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    return update(input);
+  };
   const pump = new StreamDeliveryPump({ ledger: led, log: led.log, send: port, visibility: () => led.facts, now: led.now, throttleMs: 1000 });
   pump.start();
   led.publish({ version: 1, body: "hi" });
