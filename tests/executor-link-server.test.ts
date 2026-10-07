@@ -572,3 +572,29 @@ test("personal trace observer failure cannot reject an allowed operation", async
   await executor.channel.call("personal.bindRun", { runRef, ...IDS });
   expect(await executor.channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" })).toMatchObject({ status: "allow" });
 });
+
+describe("personal native CLI bridge", () => {
+  const wire = { status: "completed", stdout: "ok\n", stderr: "", returncode: 0, truncated: false, reason: null } as const;
+  test("a bound run reaches the parent nativeCli callback with its own runRef", async () => {
+    const seen: unknown[] = [];
+    const { server, dir } = await startServer({ nativeCli: async (run, cli, argv) => { seen.push({ run, cli, argv }); return wire; } });
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    await expect(executor.channel.call("personal.nativeCli", { runRef, cli: "dws", argv: ["agents", "list"] }))
+      .rejects.toMatchObject({ code: "personal_binding_invalid" });
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(await executor.channel.call("personal.nativeCli", { runRef, cli: "dws", argv: ["agents", "list"] })).toEqual(wire);
+    expect(seen).toEqual([{ run: { runRef }, cli: "dws", argv: ["agents", "list"] }]);
+    await expect(executor.channel.call("personal.nativeCli", { runRef: "nope", cli: "dws", argv: [] }))
+      .rejects.toMatchObject({ code: "personal_binding_invalid" });
+    expect(seen).toHaveLength(1);
+  });
+  test("a parent without nativeCli fails closed with personal_native_cli_failed", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    await expect(executor.channel.call("personal.nativeCli", { runRef, cli: "dws", argv: [] }))
+      .rejects.toMatchObject({ code: "personal_native_cli_failed" });
+  });
+});

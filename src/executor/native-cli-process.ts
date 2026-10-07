@@ -92,11 +92,48 @@ export function materializeNativeCliBin(input: { executorRoot: string; socketPat
   const binDir = join(input.executorRoot, "native-cli-bin");
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   chmodSync(binDir, 0o700);
-  const forwarder = fileURLToPath(new URL("./native-cli-forwarder.ts", import.meta.url));
+  const source = fileURLToPath(new URL("../main.ts", import.meta.url));
+  const compiled = !input.bun.endsWith("/bun") && !input.bun.endsWith("/bun.exe");
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const invocation = [input.bun, ...(compiled ? [] : [source]), "--personal-native-cli-forwarder"].map(quote).join(" ");
   for (const cli of ["dws", "a1"] as const) {
     const target = join(binDir, cli);
-    writeFileSync(target, `#!/bin/sh\nexec "${input.bun}" "${forwarder}" --cli ${cli} --socket "${input.socketPath}" "$@"\n`, { mode: 0o700 });
+    writeFileSync(target, `#!/bin/sh\nexec ${invocation} --cli ${cli} --socket ${quote(input.socketPath)} -- "$@"\n`, { mode: 0o700 });
     chmodSync(target, 0o700);
   }
   return binDir;
+}
+
+export interface ExecutorNativeCliWiringOptions {
+  executorRoot: string;
+  hasRun(runRef: string): boolean;
+  route(request: NativeCliRouteRequest, signal: AbortSignal): Promise<NativeCliWireResult>;
+}
+
+export interface ExecutorNativeCliWiring {
+  binDir: string;
+  socketPath: string;
+  close(): Promise<void>;
+}
+
+/**
+ * Executor-main assembly: starts the local native CLI socket, materializes the
+ * PATH bin directory and prepends it to this process's PATH so every
+ * run_command shell child resolves `dws`/`a1` to the parent-owned host.
+ */
+export function setupExecutorNativeCli(options: ExecutorNativeCliWiringOptions): ExecutorNativeCliWiring {
+  const socketPath = join(options.executorRoot, "native-cli.sock");
+  try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
+  const server = startNativeCliSocketServer({ socketPath, hasRun: options.hasRun, route: options.route });
+  const binDir = materializeNativeCliBin({ executorRoot: options.executorRoot, socketPath, bun: process.execPath });
+  const previous = process.env.PATH ?? "";
+  process.env.PATH = previous === "" ? binDir : `${binDir}:${previous}`;
+  return {
+    binDir,
+    socketPath,
+    close: async () => {
+      process.env.PATH = previous;
+      await server.close();
+    },
+  };
 }

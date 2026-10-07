@@ -4,7 +4,10 @@ export {};
 // alone grants no isolation or credential readiness; the parent still gates use.
 declare const VOXLOOM_BINARY_MODE: string;
 const role = Bun.argv[2] ?? "";
-if (role.startsWith("--runtime-process-")) {
+if (role === "--personal-native-cli-forwarder") {
+  await import("./executor/native-cli-forwarder.ts");
+  // The forwarder owns its asynchronous socket until exit.
+} else if (role.startsWith("--runtime-process-")) {
   const mode = typeof VOXLOOM_BINARY_MODE === "string" ? VOXLOOM_BINARY_MODE : "source";
   if (mode !== "source" && mode !== "compiled") process.exit(78);
   try {
@@ -23,15 +26,15 @@ if (role.startsWith("--runtime-process-")) {
       ? await import("@aerie/agent-core/process-supervision")
       : await import("../node_modules/@aerie/agent-core/src/agent-run/process-supervision.ts");
     await runProcessSupervisionRole(role);
-  } catch (error) { /* Do not disclose loader/configuration errors through private roles. */
-    try { const { appendFileSync } = await import("node:fs"); const { join } = await import("node:path"); appendFileSync(join(process.cwd(), "role-diag.log"), `${role}: ${String((error as Error)?.stack ?? error).slice(0, 800)}\n`); } catch {}
-  }
+  } catch { /* Private process roles do not emit diagnostic files into task directories. */ }
   // A recognized role owns the process and never returns. Any return is invalid.
   process.exit(78);
 }
 
-const { runCli } = await import("./cli.ts");
-const result = await runCli(Bun.argv.slice(2));
-if (result.stdout) process.stdout.write(`${result.stdout}\n`);
-if (result.stderr) process.stderr.write(`${result.stderr}\n`);
-process.exitCode = result.code;
+if (role !== "--personal-native-cli-forwarder") {
+  const { runCli } = await import("./cli.ts");
+  const result = await runCli(Bun.argv.slice(2));
+  if (result.stdout) process.stdout.write(`${result.stdout}\n`);
+  if (result.stderr) process.stderr.write(`${result.stderr}\n`);
+  process.exitCode = result.code;
+}

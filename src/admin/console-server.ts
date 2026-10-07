@@ -929,6 +929,7 @@ export async function startPersonalExecutorLink(input: {
     return await startExecutorLinkServer({
       linkDir: config.linkDir, linkGroupGid: config.linkGroupGid, secret,
       parentPort: input.callbacks.parentPort, endRun: input.callbacks.endRun, readiness: input.callbacks.readiness,
+      ...(input.callbacks.nativeCli !== undefined ? { nativeCli: input.callbacks.nativeCli } : {}),
       onRunDropped: input.callbacks.onRunDropped,
       modelConfig: () => buildExecutorModelConfig(input.platformRoot),
       ...createExecutorTokenSource(proxyHandle, input.principal),
