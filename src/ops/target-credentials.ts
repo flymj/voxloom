@@ -362,6 +362,20 @@ function materialize(root: string, target: ExecutionTarget, document: TargetCred
   }
 }
 
+/** Preserve a verified first-use host key when the owner edits the same SSH
+ * endpoint. Read through the same private-file and TOFU validation as Runtime. */
+export function learnedTargetKnownHosts(dependencies: TargetAdminDependencies, target: ExecutionTarget): string {
+  const document = readTargetCredential(dependencies.credentials, target);
+  if (document.knownHosts || target.hostKeyPolicy !== "accept-new") return document.knownHosts;
+  const files = materialize(dependencies.paths.root, target, document);
+  const fd = openSync(files.knownHostsFile, readFlags);
+  try {
+    const bytes = readPrivateFile(fd, files.knownHostsFile, MAX_HOSTS_BYTES);
+    materialize(dependencies.paths.root, target, document);
+    return bytes.length ? normalizeTargetKnownHosts(bytes.toString("utf8"), target) : "";
+  } finally { closeSync(fd); }
+}
+
 /** PRIVATE host/Runtime adapter. The caller separately validates task grants and binding revisions.
  * This prepares policy material; it never attests network connectivity or remote OS enforcement.
  * Account-private directories + no-follow leaf opens fence other accounts, not a hostile same-UID

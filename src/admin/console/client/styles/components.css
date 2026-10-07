@@ -473,32 +473,39 @@ dialog::backdrop { background: #152b3e42; }
 @media (max-width: 560px) { .ops-board { grid-template-columns: minmax(0, 1fr); } .ops-detail, .ops-composer { padding: 12px; } }
 
 /* Execution machines: shared SSH profiles and their Agent assignments. */
-.targets-page { min-width: 0; display: grid; gap: 18px; font-family: var(--body); }
-.targets-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
-.targets-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
-.targets-list, .targets-detail { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
-.targets-detail { border-left: 3px solid var(--accent); }
+.targets-page { min-width: 0; display: grid; gap: 14px; font-family: var(--body); }
+.targets-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.targets-heading h1 { margin: 0; }
+.targets-toolbar { display: flex; align-items: center; gap: 8px; }
+.targets-list { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
 .targets-table { margin: 0; }
-.targets-address { display: block; font: 11px/1.6 var(--mono); overflow-wrap: anywhere; }
-.targets-fact { font: 11px/1.6 var(--mono); overflow-wrap: anywhere; }
-.targets-facts { display: grid; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
-.targets-facts h2 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
-.targets-meta { font-size: 11px; line-height: 1.7; color: var(--muted); margin: 6px 0; overflow-wrap: anywhere; }
-.targets-phase { font-size: 11px; color: var(--accent); margin: 8px 0; }
-.targets-assignment { display: grid; gap: 7px; padding: 0; margin: 10px 0 0; }
-.targets-assignment label { display: flex; align-items: flex-start; gap: 8px; padding: 9px; border: 1px solid var(--line); border-radius: 4px; overflow-wrap: anywhere; }
-.targets-assignment input { accent-color: var(--accent); width: auto; flex-shrink: 0; margin-top: 3px; }
-.targets-warning { color: var(--warning); background: var(--canvas); border-left: 2px solid var(--warning); padding: 9px 12px; margin: 0; font-size: 11px; white-space: pre-wrap; }
-.targets-empty { color: var(--muted); font-size: 11px; padding: 22px 12px; border: 1px dashed var(--line); margin: 0; }
+.targets-list .agents-table.targets-table.fluid { min-width: 480px; }
+.targets-page > .message:empty { display: none; }
+.targets-row { cursor: pointer; }
+.targets-row:hover { background: var(--canvas); }
+.targets-address { font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
+.targets-facts { padding: 10px; border: 1px solid var(--line); border-radius: var(--radius); }
+.targets-facts h3 { margin: 0; font-size: 14px; }
+.targets-warning { color: var(--warning); background: var(--canvas); padding: 10px; margin: 0; font-size: 12px; }
+.targets-empty { color: var(--muted); font-size: 13px; padding: 30px 20px; margin: 0; }
 .targets-recovery:empty { display: none; }
-.targets-editor { width: min(760px, 92vw); }
-.targets-editor form { display: grid; gap: 14px; }
-.targets-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; padding: 0; border: 0; margin: 0; min-width: 0; }
-.targets-form-grid .field { margin: 0; min-width: 0; }
-.targets-form-grid input, .targets-form-grid select, .targets-form-grid textarea { width: 100%; min-width: 0; }
-.targets-page :is(button,input,select,textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-@media (max-width: 1000px) { .targets-layout { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 560px) { .targets-list, .targets-detail { padding: 12px; } }
+.targets-editor { width: min(560px, 92vw); }
+.targets-editor form, .targets-fields { display: grid; gap: 14px; }
+.targets-fields { border: 0; padding: 0 21px; margin: 0; min-width: 0; }
+.targets-editor .message, .targets-recovery { margin: 0 21px; }
+.targets-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.targets-fields .field { margin: 0; min-width: 0; }
+.targets-fields input, .targets-fields textarea { width: 100%; min-width: 0; }
+.targets-key-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.targets-key-actions button[hidden] { display: none; }
+.targets-key-source { overflow-wrap: anywhere; }
+.targets-options summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.targets-options .field { margin-top: 12px; }
+.targets-editor .dialog-actions { flex-wrap: wrap; }
+.targets-editor .button.danger { margin-right: auto; }
+.targets-page :is(button,input,textarea,summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 560px) { .targets-form-grid { grid-template-columns: 1fr; } }
+
 
 /* Ops run log: the owner-scoped archive reader inside the board task detail.
    Reuses the v2 tokens and the ops detail surface; content stays monospace and

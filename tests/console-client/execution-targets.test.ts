@@ -42,7 +42,7 @@ describe("execution target public contract", () => {
     expect(targetWrite(original, draft, { privateKey: "", knownHosts: "" })?.body).toEqual({ expectedConfigVersion: 3, displayName: "Renamed" });
     const retired = { ...original, retiredAt: 5, enabled: false, configVersion: 8 };
     expect(targetWrite(retired, targetDraft(retired), { privateKey: syntheticKey, knownHosts: "" })?.body.expectedConfigVersion).toBe(8);
-    const fresh = targetDraft(); Object.assign(fresh, { targetId: "new", displayName: "New", host: "lab.invalid", user: "reader", defaultCwd: "/srv", pathScopes: "/srv", hostKeyFingerprints: fingerprint });
+    const fresh = targetDraft(); Object.assign(fresh, { targetId: "new", displayName: "New", host: "lab.invalid", user: "reader", defaultCwd: "/srv", pathScopes: "/srv", hostKeyFingerprints: fingerprint, hostKeyPolicy: "strict" });
     expect(targetWrite(null, fresh, { privateKey: syntheticKey, knownHosts: "" })?.body.expectedConfigVersion).toBe(0);
   });
   test("validates required scopes, strict verification and explicit per-profile TOFU", () => {
@@ -68,22 +68,19 @@ describe("execution target public contract", () => {
 });
 
 const second = { ...target, targetId: "lab-write", displayName: "Lab writer", user: "writer", defaultCwd: "/srv/jobs", enforcement: "supervised", attestationStatus: "n/a" };
-interface FixtureState { targets: any[]; agents: any[]; bindings: any[] }
+interface FixtureState { targets: any[] }
 async function setup(handler?: (path: string, options: any, state: FixtureState) => unknown) {
-  const state: FixtureState = { targets: [structuredClone(target), structuredClone(second)], agents: [agent, { ...agent, agentId: otherId, displayName: "Maintainer" }, { ...agent, agentId: "44444444-4444-4444-8444-444444444444", displayName: "Assistant only", capabilityPacks: ["assistant"] }], bindings: [structuredClone(binding), { ...binding, bindingId: "55555555-5555-4555-8555-555555555555", agentId: otherId, targetId: "lab-write", revision: 2 }] };
+  const state: FixtureState = { targets: [structuredClone(target), structuredClone(second)] };
   const h = await featureHarness("./features/execution-targets/index.ts", "createExecutionTargetsPage", async (path, options = {}) => {
     const custom = await handler?.(path, options, state); if (custom !== undefined) return custom;
     const method = options.method ?? "GET";
-    if (path === "/agents") return structuredClone(state.agents);
-    if (path === "/ops/targets?includeRetired=true") return { ...flags, targets: structuredClone(state.targets) };
+    if (path === "/ops/targets" && method === "GET") return { ...flags, targets: structuredClone(state.targets.filter(t => t.retiredAt === null)) };
     if (path === "/ops/targets" && method === "POST") {
       const { privateKey, knownHosts, confirmAcceptNew, expectedConfigVersion, ...config } = options.body;
-      const previous = state.targets.find(t => t.targetId === config.targetId);
-      if ((previous?.configVersion ?? 0) !== expectedConfigVersion || previous?.retiredAt === null) throw { status: 409 };
-      const saved = { ...target, ...config, configVersion: expectedConfigVersion + 1, retiredAt: null };
-      state.targets = [...state.targets.filter(t => t.targetId !== saved.targetId), saved]; return { ...flags, target: saved };
+      const saved = { ...target, ...config, configVersion: 1, retiredAt: null, credentialStatus: "configured", attestationStatus: "n/a" };
+      state.targets.push(saved); return { ...flags, target: saved };
     }
-    const profile = /^\/ops\/targets\/([^?]+)(?:\?includeRetired=true)?$/.exec(path);
+    const profile = /^\/ops\/targets\/([^/?]+)(?:\?includeRetired=true)?$/.exec(path);
     if (profile) {
       const current = state.targets.find(t => t.targetId === profile[1]); if (!current) throw { status: 404 };
       if (method === "GET") return { ...flags, target: structuredClone(current) };
@@ -92,128 +89,177 @@ async function setup(handler?: (path: string, options: any, state: FixtureState)
       const saved = { ...current, ...config, configVersion: current.configVersion + 1, ...(method === "DELETE" ? { retiredAt: 10, enabled: false, credentialStatus: "inactive" } : {}) };
       state.targets = state.targets.map(t => t.targetId === saved.targetId ? saved : t); return { ...flags, target: saved };
     }
-    const assignment = /^\/ops\/agents\/([^/]+)\/targets(?:\/([^/]+))?$/.exec(path);
-    if (assignment) {
-      if (method === "GET") {
-        const bindings = structuredClone(state.bindings.filter(b => b.agentId === assignment[1]));
-        return { ...flags, bindings, eligibility: bindings.filter(b => b.unboundAt === null).flatMap(b => {
-          const found = state.targets.find(t => t.targetId === b.targetId && t.retiredAt === null); if (!found) return [];
-          const { credentialStatus, ...target } = found; const reason = !target.enabled ? "target_disabled" : !b.enabled ? "binding_disabled" : target.enforcement === "restricted_ro" ? "attestation_missing" : "eligible";
-          return [{ binding: b, target, eligible: reason === "eligible", reason }];
-        }) };
-      }
-      const previous = state.bindings.find(b => b.agentId === assignment[1] && b.targetId === assignment[2]);
-      if ((previous?.revision ?? 0) !== options.body.expectedRevision) throw { status: 409 };
-      const saved = { ...binding, bindingId: previous?.bindingId ?? "66666666-6666-4666-8666-666666666666", agentId: assignment[1], targetId: assignment[2], revision: (previous?.revision ?? 0) + 1, enabled: method === "POST", unboundAt: method === "DELETE" ? 10 : null };
-      state.bindings = [...state.bindings.filter(b => !(b.agentId === saved.agentId && b.targetId === saved.targetId)), saved]; return { ...flags, binding: saved };
-    }
+    if (path === "/ops/targets/lab/test-login") return { ...flags, login: { targetId: "lab", configVersion: 3, checkedAt: 100, status: "connected" } };
     throw new Error("Unexpected fixture request");
   });
   return Object.assign(h, { state });
 }
 type Harness = Awaited<ReturnType<typeof setup>>;
 const writes = (h: Harness) => h.calls.filter(call => ["POST", "PATCH", "DELETE"].includes(call.options?.method));
-async function open(h: Harness) { await h.page.refresh(); h.button("Lab reader").click(); await flush(); }
-async function edit(h: Harness) { await open(h); h.button("编辑配置").click(); await flush(); }
-function changeCheck(h: Harness, id: string, checked: boolean) { const input = h.byId(id); input.checked = checked; input.dispatch("change"); }
-async function confirmSave(h: Harness) { h.button("保存配置").click(); await flush(); h.button("确认保存").click(); await flush(); }
-function fillNew(h: Harness) { for (const [key, value] of Object.entries({ id: "new-lab", name: "New reader", host: "lab.invalid", user: "reader", cwd: "/srv", scopes: "/srv", fingerprints: fingerprint, "private-key": syntheticKey })) h.input("target-" + key, value); }
+async function edit(h: Harness) { await h.page.refresh(); h.button("Lab reader").click(); await flush(); }
+async function save(h: Harness) { h.button("保存").click(); await flush(); }
+async function chooseKey(h: Harness, value = syntheticKey) {
+  const control = h.byId("target-key-file"); (control as any).files = [new File([value], "fixture-key")];
+  control.dispatch("change"); await flush(); return control;
+}
+async function pasteKey(h: Harness, value = syntheticKey) {
+  const control = h.byId("target-private-key"), event = control.dispatch("paste", { clipboardData: { getData: () => value } });
+  expect(event.defaultPrevented).toBe(true); await flush(); return control;
+}
 
-describe("execution target DOM workflows (synthetic API only)", () => {
-  test("dense public facts distinguish configuration, attestation and unavailable execution", async () => {
-    const h = await setup(); await open(h); const text = h.page.node.textContent;
-    for (const fact of ["Lab reader", "Lab writer", "reader@lab.invalid", "/srv", "restricted_ro", "v3", "needs_runtime_key_verification", "missing", "执行器尚不可用", "探测尚不可用", "配置不代表已连接", "多位 Agent", "r4"]) expect(text).toContain(fact);
-    expect(writes(h)).toHaveLength(0); expect(h.document.querySelectorAll("img")).toHaveLength(0); expect(h.document.querySelectorAll("a")).toHaveLength(0);
-    expect(h.byId("target-agent-" + agentId).checked).toBe(true); expect(h.byId("target-agent-44444444-4444-4444-8444-444444444444").disabled).toBe(true); h.dispose();
+describe("machine table and login workflows", () => {
+  test("private key file contents never enter a page control or visible text", async () => {
+    const h = await setup(); await edit(h);
+    const control = h.byId("target-key-file");
+    expect(control.type).toBe("file"); expect(h.byId("target-private-key").type).toBe("password");
+    expect(h.document.querySelectorAll("textarea")).toHaveLength(0);
+    (control as any).files = [new File([syntheticKey], "fixture-key")]; control.dispatch("change"); await flush();
+    expect(control.value).not.toContain(syntheticKey);
+    expect(h.document.body.textContent).not.toContain(syntheticKey);
+    await save(h); expect(writes(h)[0]?.options.body.privateKey).toBe(syntheticKey); h.dispose();
   });
-  test("create defaults to strict, requires paths, confirms CAS and clears write-only material", async () => {
-    const h = await setup(); await h.page.refresh(); h.button("新建机器配置").click(); await flush();
-    expect(h.byId("target-policy").value).toBe("strict"); expect(h.byId("target-enforcement").value).toBe("supervised");
-    fillNew(h); h.input("target-enforcement", "restricted_ro", "change"); h.input("target-scopes", ""); h.button("保存配置").click(); await flush();
-    expect(h.document.body.textContent).toContain("路径"); expect(writes(h)).toHaveLength(0);
-    h.input("target-scopes", "/srv"); const key = h.byId("target-private-key"); expect(key.tagName).toBe("TEXTAREA"); expect(key.getAttribute("autocomplete")).toBe("off");
-    h.button("保存配置").click(); await flush(); expect(writes(h)).toHaveLength(0); expect(h.document.body.textContent).not.toContain(syntheticKey);
-    h.button("确认保存").click(); await flush(); expect(writes(h)[0]?.options.body).toMatchObject({ expectedConfigVersion: 0, targetId: "new-lab", privateKey: syntheticKey, transport: "ssh", hostKeyPolicy: "strict", pathScopes: ["/srv"] });
-    expect(key.value).toBe(""); expect(h.document.querySelectorAll("dialog")).toHaveLength(0); expect(h.page.node.textContent).toContain("New reader"); expect(h.notices.join()).not.toContain(syntheticKey); h.dispose();
+  test("private key reads are bounded and report only static failures", async () => {
+    const h = await setup(); await edit(h); const control = h.byId("target-key-file"); let reads = 0;
+    (control as any).files = [{ size: 8193, text() { reads++; return Promise.resolve(syntheticKey); } }];
+    control.dispatch("change"); await flush(); await save(h);
+    expect(reads).toBe(0); expect(writes(h)).toHaveLength(0);
+    (control as any).files = [{ size: 100, text() { return Promise.reject(new Error(syntheticKey)); } }];
+    control.dispatch("change"); await flush(); await save(h);
+    expect(writes(h)).toHaveLength(0); expect(h.document.body.textContent).not.toContain(syntheticKey); h.dispose();
   });
-  test("editing without changes is a local no-op; key rotation sends only the key and current CAS", async () => {
-    const h = await setup(); await edit(h); h.button("保存配置").click(); await flush();
-    expect(writes(h)).toHaveLength(0); expect(h.document.body.textContent).toContain("没有配置变更"); expect(h.byId("target-private-key").value).toBe("");
-    h.input("target-private-key", syntheticKey); const key = h.byId("target-private-key"); await confirmSave(h);
-    expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3, privateKey: syntheticKey }); expect(key.value).toBe(""); expect(h.page.node.textContent).toContain("v4"); h.dispose();
+  test("a pending private key read blocks saving and an older selection cannot replace a newer one", async () => {
+    const h = await setup(); await edit(h); const control = h.byId("target-key-file");
+    const first = deferred<string>(), second = deferred<string>();
+    (control as any).files = [{ size: 100, text: () => first.promise }]; control.dispatch("change");
+    expect(h.button("保存").disabled).toBe(true); await save(h); expect(writes(h)).toHaveLength(0);
+    (control as any).files = [{ size: 100, text: () => second.promise }]; control.dispatch("change");
+    second.resolve(syntheticKey); await flush(); first.resolve("STALE_SYNTHETIC_KEY"); await flush();
+    await save(h); expect(writes(h)[0]?.options.body.privateKey).toBe(syntheticKey); h.dispose();
   });
-  test("known_hosts replacement is write-only and deliberately removable with a fingerprint", async () => {
-    const h = await setup(); await edit(h); h.input("target-known-hosts-action", "replace", "change"); h.input("target-known-hosts", "lab.invalid ssh-ed25519 SYNTHETIC");
-    const material = h.byId("target-known-hosts"); h.button("保存配置").click(); await flush(); expect(h.document.body.textContent).not.toContain("SYNTHETIC"); h.button("确认保存").click(); await flush();
-    expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3, knownHosts: "lab.invalid ssh-ed25519 SYNTHETIC" }); expect(material.value).toBe("");
-    h.button("编辑配置").click(); await flush(); h.input("target-known-hosts-action", "clear", "change"); await confirmSave(h); expect(writes(h)[1]?.options.body).toEqual({ expectedConfigVersion: 4, knownHosts: null }); h.dispose();
+  test("closing an account page discards a private key read that finishes later", async () => {
+    const h = await setup(); await edit(h); const control = h.byId("target-key-file"), pending = deferred<string>();
+    (control as any).files = [{ size: 100, text: () => pending.promise }]; control.dispatch("change");
+    h.page.dispose(); pending.resolve(syntheticKey); await flush();
+    expect(control.value).toBe(""); expect(writes(h)).toHaveLength(0); expect(h.document.body.textContent).not.toContain(syntheticKey); h.dispose();
   });
-  test("accept-new needs a fresh explicit TOFU acknowledgement on every changed save", async () => {
-    const h = await setup(); await edit(h); h.input("target-policy", "accept-new", "change"); h.button("保存配置").click(); await flush();
-    expect(h.document.body.textContent).toContain("首次使用信任"); expect(writes(h)).toHaveLength(0); expect(h.document.querySelectorAll("dialog")).toHaveLength(1);
-    changeCheck(h, "target-tofu", true); h.button("保存配置").click(); await flush(); expect(h.document.body.textContent).toContain("不代表已验证主机身份"); h.button("确认保存").click(); await flush();
-    expect(writes(h)[0]?.options.body).toMatchObject({ expectedConfigVersion: 3, hostKeyPolicy: "accept-new", confirmAcceptNew: true });
-    h.button("编辑配置").click(); await flush(); expect(h.byId("target-tofu").checked).toBe(false); h.input("target-private-key", syntheticKey); h.button("保存配置").click(); await flush(); expect(writes(h)).toHaveLength(1); h.dispose();
+  test("password-style paste keeps multiline key bytes intact without putting them in the DOM", async () => {
+    const h = await setup(); await edit(h); const control = await pasteKey(h);
+    expect(control.type).toBe("password"); expect(control.value).not.toContain(syntheticKey);
+    expect(control.value).not.toContain("BEGIN"); expect(h.document.body.textContent).not.toContain(syntheticKey);
+    await save(h); expect(writes(h)[0]?.options.body.privateKey).toBe(syntheticKey); expect(control.value).toBe(""); h.dispose();
   });
-  test("failed save preserves the active draft, never reflects errors and permits deliberate retry", async () => {
+  test("pasting cancels a pending file import and clearing prevents its late result from restoring the key", async () => {
+    const h = await setup(); await edit(h); const control = h.byId("target-key-file"), pending = deferred<string>();
+    (control as any).files = [{ size: 100, text: () => pending.promise }]; control.dispatch("change");
+    await pasteKey(h); pending.resolve("STALE_SYNTHETIC_KEY"); await flush();
+    h.button("清除选择").click(); h.input("target-name", "No key rotation"); await save(h);
+    expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3, displayName: "No key rotation" }); h.dispose();
+  });
+  test("oversized pasted keys block saving until the selection is cleared", async () => {
+    const h = await setup(); await edit(h); await pasteKey(h, syntheticKey.repeat(200));
+    expect(h.button("保存").disabled).toBe(true); expect(h.document.body.textContent).not.toContain(syntheticKey);
+    h.button("清除选择").click(); expect(h.button("保存").disabled).toBe(false); await save(h);
+    expect(writes(h)).toHaveLength(0); h.dispose();
+  });
+  test("a successful replacement clears a previous key-import error", async () => {
+    const h = await setup(); await edit(h); await pasteKey(h, syntheticKey.repeat(200));
+    expect(h.document.body.textContent).toContain("无法导入私钥");
+    await pasteKey(h); expect(h.document.body.textContent).not.toContain("无法导入私钥");
+    await save(h); expect(writes(h)[0]?.options.body.privateKey).toBe(syntheticKey); h.dispose();
+  });
+  test("clicking anywhere in a machine row opens its connection modal without probing or reading Agents", async () => {
+    const h = await setup(); await h.page.refresh();
+    expect(h.page.node.querySelectorAll("tr")).toHaveLength(3);
+    h.page.node.querySelectorAll("td")[1].click(); await flush();
+    expect(h.byId("target-host").value).toBe("lab.invalid"); expect(h.byId("target-user").value).toBe("reader");
+    expect(h.document.querySelectorAll("dialog")).toHaveLength(1);
+    expect(h.document.querySelectorAll("input")).toHaveLength(6);
+    expect(h.document.querySelectorAll("textarea")).toHaveLength(0);
+    expect(h.calls.map(call => call.path)).toEqual(["/ops/targets", "/ops/targets/lab"]);
+    expect(writes(h)).toHaveLength(0); h.dispose();
+  });
+  test("minimal creation chooses defaults and clears the private key after a confirmed response", async () => {
+    const h = await setup(); await h.page.refresh(); h.button("添加机器").click(); await flush();
+    h.input("target-host", "lab.invalid"); h.input("target-user", "developer"); await pasteKey(h);
+    const key = h.byId("target-private-key"); await save(h);
+    expect(writes(h)[0]?.options.body).toMatchObject({ expectedConfigVersion: 0, host: "lab.invalid", user: "developer", displayName: "developer@lab.invalid", privateKey: syntheticKey, port: 22, hostKeyPolicy: "accept-new", confirmAcceptNew: true, enforcement: "supervised", pathScopes: [] });
+    expect(key.value).toBe(""); expect(h.document.querySelectorAll("dialog")).toHaveLength(0);
+    expect(h.page.node.textContent).toContain("developer@lab.invalid"); expect(h.page.node.textContent).not.toContain("免密登录成功"); h.dispose();
+  });
+  test("unchanged edits are a no-op; replacing a key preserves legacy configuration", async () => {
+    const h = await setup(); await edit(h); await save(h); expect(writes(h)).toHaveLength(0);
+    const key = await chooseKey(h); await save(h);
+    expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3, privateKey: syntheticKey }); expect(key.value).toBe(""); h.dispose();
+  });
+  test("editing a machine address prepares fresh trust for the new endpoint", async () => {
+    const h = await setup(); await edit(h); h.input("target-host", "other.invalid"); await save(h);
+    expect(writes(h)[0]?.options.body).toMatchObject({ host: "other.invalid", hostKeyPolicy: "accept-new", hostKeyFingerprints: [], knownHosts: null, confirmAcceptNew: true }); h.dispose();
+  });
+  test("a failed save preserves its draft and never displays sensitive exceptions", async () => {
     let attempts = 0; const h = await setup((path, options) => { if (path === "/ops/targets/lab" && options.method === "PATCH" && ++attempts === 1) throw new Error(syntheticKey); });
-    await edit(h); h.input("target-name", "Intended name"); h.input("target-private-key", syntheticKey); await confirmSave(h);
-    expect(h.byId("target-name").value).toBe("Intended name"); expect(h.byId("target-private-key").value).toBe(syntheticKey); expect(h.document.body.textContent).not.toContain(syntheticKey); expect(writes(h)).toHaveLength(1);
-    await confirmSave(h); expect(writes(h)).toHaveLength(2); expect(writes(h)[1]?.options.body.expectedConfigVersion).toBe(3); h.dispose();
+    await edit(h); h.input("target-name", "Intended name"); await chooseKey(h); await save(h);
+    expect(h.byId("target-name").value).toBe("Intended name"); expect(h.byId("target-private-key").value).not.toContain(syntheticKey);
+    expect(h.document.body.textContent).not.toContain(syntheticKey); await save(h); expect(writes(h)).toHaveLength(2);
+    expect(writes(h)[1]?.options.body.privateKey).toBe(syntheticKey); h.dispose();
   });
-  test("409 preserves draft and blocks replay until reload plus explicit version review", async () => {
+  test("a version conflict keeps the draft and requires review before retrying", async () => {
     let first = true; const h = await setup((path, options, state) => { if (path === "/ops/targets/lab" && options.method === "PATCH" && first) { first = false; state.targets[0] = { ...state.targets[0], configVersion: 7, host: "changed.invalid" }; throw { status: 409 }; } });
-    await edit(h); h.input("target-name", "My draft"); await confirmSave(h); expect(h.byId("target-name").value).toBe("My draft"); expect(h.button("保存配置").disabled).toBe(true);
-    h.button("重新读取配置").click(); await flush(); expect(h.document.body.textContent).toContain("changed.invalid"); expect(writes(h)).toHaveLength(1); expect(h.button("保存配置").disabled).toBe(true);
-    h.button("接受最新版本并保留草稿").click(); await flush(); expect(h.byId("target-name").value).toBe("My draft"); expect(writes(h)).toHaveLength(1);
-    await confirmSave(h); expect(writes(h)[1]?.options.body.expectedConfigVersion).toBe(7); h.dispose();
+    await edit(h); h.input("target-name", "My draft"); await save(h); expect(h.button("保存").disabled).toBe(true);
+    h.button("重新读取配置").click(); await flush(); expect(h.document.body.textContent).toContain("changed.invalid"); expect(writes(h)).toHaveLength(1);
+    h.button("接受最新版本并保留草稿").click(); await flush(); expect(h.byId("target-name").value).toBe("My draft");
+    await save(h); expect(writes(h)[1]?.options.body.expectedConfigVersion).toBe(7); h.dispose();
   });
-  test("retirement is confirmed with current config version; recreation uses tombstone CAS", async () => {
-    const h = await setup(); await open(h); h.button("退役配置").click(); await flush(); expect(writes(h)).toHaveLength(0); h.button("确认退役").click(); await flush();
-    expect(writes(h)[0]?.options).toMatchObject({ method: "DELETE", body: { expectedConfigVersion: 3 } }); expect(h.page.node.textContent).toContain("已退役");
-    h.button("重新创建配置").click(); await flush(); expect(h.byId("target-private-key").value).toBe(""); h.input("target-private-key", syntheticKey); await confirmSave(h);
-    expect(writes(h)[1]?.path).toBe("/ops/targets"); expect(writes(h)[1]?.options.body.expectedConfigVersion).toBe(4); h.dispose();
+  test("accepting a new machine version updates untouched visible and hidden fields before retry", async () => {
+    let first = true;
+    const h = await setup((path, options, state) => {
+      if (path === "/ops/targets/lab" && options.method === "PATCH" && first) {
+        first = false; state.targets[0] = { ...state.targets[0], configVersion: 7, host: "changed.invalid", pathScopes: ["/other"], limits: { ...target.limits, timeoutMs: 1000 } }; throw { status: 409 };
+      }
+    });
+    await edit(h); h.input("target-name", "My draft"); await save(h);
+    h.button("重新读取配置").click(); await flush(); h.button("接受最新版本并保留草稿").click(); await flush();
+    expect(h.byId("target-host").value).toBe("changed.invalid"); expect(h.byId("target-name").value).toBe("My draft");
+    await save(h); expect(writes(h)[1]?.options.body).toEqual({ expectedConfigVersion: 7, displayName: "My draft" }); h.dispose();
   });
-  test("independent assignment rows allow shared profiles and preserve the other profile binding", async () => {
-    const h = await setup(); await open(h); changeCheck(h, "target-agent-" + otherId, true); expect(writes(h)).toHaveLength(0);
-    h.button("保存 Maintainer 分配").click(); await flush(); h.button("确认分配").click(); await flush();
-    expect(writes(h)[0]?.path).toBe(`/ops/agents/${otherId}/targets/lab`); expect(writes(h)[0]?.options.body).toEqual({ expectedRevision: 0, enabled: true });
-    expect(h.state.bindings.filter(b => b.unboundAt === null)).toHaveLength(3);
-    changeCheck(h, "target-agent-" + agentId, false); h.button("保存 Inspector 分配").click(); await flush(); h.button("确认解除分配").click(); await flush();
-    expect(writes(h)[1]?.options).toMatchObject({ method: "DELETE", body: { expectedRevision: 4 } }); expect(h.state.bindings.find(b => b.agentId === otherId && b.targetId === "lab-write")?.revision).toBe(2); h.dispose();
+  test("login testing is explicit, uses the saved version and invalidates success after editing", async () => {
+    const h = await setup(); await edit(h); h.input("target-name", "Draft"); h.button("测试免密登录").click(); await flush(); expect(writes(h)).toHaveLength(0);
+    h.input("target-name", "Lab reader"); h.button("测试免密登录").click(); await flush();
+    expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3 }); expect(h.document.body.textContent).toContain("免密登录成功");
+    h.input("target-name", "Changed"); await save(h); expect(h.page.node.textContent).not.toContain("免密登录成功"); h.dispose();
   });
-  test("unbound pair reuses tombstone revision; no endpoint silently grants exec capability", async () => {
-    const h = await setup(); h.state.bindings[0] = { ...binding, enabled: false, unboundAt: 8, revision: 6 }; await open(h);
-    changeCheck(h, "target-agent-" + agentId, true); h.button("保存 Inspector 分配").click(); await flush(); h.button("确认分配").click(); await flush();
-    expect(writes(h)[0]?.options.body).toEqual({ expectedRevision: 6, enabled: true }); expect(writes(h).every(call => call.path.includes("/targets/"))).toBe(true); h.dispose();
+  test("unmatched or malformed test receipts cannot claim successful login", async () => {
+    const h = await setup(path => path.endsWith("/test-login") ? { ...flags, login: { targetId: "lab", configVersion: 2, checkedAt: 100, status: "connected" } } : undefined);
+    await edit(h); h.button("测试免密登录").click(); await flush(); expect(h.document.body.textContent).not.toContain("免密登录成功"); h.dispose();
   });
-  test("one failed assignment never rolls back confirmed rows or replays remaining intentions", async () => {
-    let failure = true; const h = await setup((path, options) => { if (path === `/ops/agents/${otherId}/targets/lab` && options.method === "POST" && failure) { failure = false; throw { status: 409 }; } });
-    await open(h); changeCheck(h, "target-agent-" + agentId, false); changeCheck(h, "target-agent-" + otherId, true);
-    h.button("保存 Inspector 分配").click(); await flush(); h.button("确认解除分配").click(); await flush();
-    h.button("保存 Maintainer 分配").click(); await flush(); h.button("确认分配").click(); await flush();
-    expect(writes(h)).toHaveLength(2); expect(h.byId("target-agent-" + otherId).checked).toBe(true); expect(h.byId("target-agent-" + agentId).checked).toBe(false); expect(h.page.node.textContent).toContain("Inspector：已解除分配"); expect(h.page.node.textContent).toContain("未确认");
-    expect(h.button("保存 Maintainer 分配").disabled).toBe(true); h.button("接受 Maintainer 最新分配事实").click(); await flush(); expect(writes(h)).toHaveLength(2); h.dispose();
+  test("reading a newer machine updates the table and clears the old successful login", async () => {
+    const h = await setup(); await edit(h); h.button("测试免密登录").click(); await flush(); h.button("取消").click(); await flush();
+    expect(h.page.node.textContent).toContain("免密登录成功");
+    h.state.targets[0] = { ...h.state.targets[0], host: "new.invalid", configVersion: 4 };
+    h.button("Lab reader").click(); await flush();
+    expect(h.byId("target-host").value).toBe("new.invalid");
+    expect(h.page.node.querySelector("table").textContent).toContain("new.invalid");
+    expect(h.page.node.querySelector("table").textContent).not.toContain("免密登录成功"); h.dispose();
   });
-  test("malformed or missing facts fail closed, retaining the last public snapshot as stale", async () => {
-    let bad = false; const h = await setup(path => bad && path === "/ops/targets?includeRetired=true" ? { ...flags, targets: [{ ...target, privateKey: syntheticKey }] } : undefined);
-    await open(h); bad = true; await h.page.refresh(); expect(h.page.node.textContent).toContain("数据已过期"); expect(h.page.node.textContent).toContain("Lab reader"); expect(h.page.node.textContent).not.toContain(syntheticKey); expect(h.button("编辑配置").disabled).toBe(true); h.dispose();
-    const missing = await setup(path => { if (path === "/ops/targets/lab?includeRetired=true") throw { status: 404 }; }); await open(missing); expect(missing.page.node.textContent).toContain("不可用"); expect(writes(missing)).toHaveLength(0); missing.dispose();
+  test("removal is confirmed and removes only the chosen row", async () => {
+    const h = await setup(); await edit(h); h.button("移除机器").click(); await flush(); expect(writes(h)).toHaveLength(0);
+    h.button("确认移除").click(); await flush(); expect(writes(h)[0]?.options.body).toEqual({ expectedConfigVersion: 3 });
+    expect(h.page.node.querySelectorAll("tr")).toHaveLength(2); expect(h.page.node.textContent).toContain("Lab writer"); h.dispose();
   });
-  test("busy and scope fences stop duplicate writes and dispose clears detached secret controls", async () => {
+  test("failed reads preserve visible facts but prevent edits and never expose secrets", async () => {
+    let bad = false; const h = await setup(path => bad && path === "/ops/targets" ? { ...flags, targets: [{ ...target, privateKey: syntheticKey }] } : undefined);
+    await h.page.refresh(); bad = true; await h.page.refresh(); expect(h.page.node.textContent).toContain("数据已过期");
+    expect(h.button("Lab reader").disabled).toBe(true); expect(h.document.body.textContent).not.toContain(syntheticKey); h.dispose();
+  });
+  test("busy and account-scope fences prevent duplicate writes and clear detached secrets", async () => {
     const pending = deferred<unknown>(); const h = await setup((path, options) => path === "/ops/targets/lab" && options.method === "PATCH" ? pending.promise : undefined);
-    await edit(h); h.input("target-private-key", syntheticKey); const key = h.byId("target-private-key"), save = h.button("保存配置"); await confirmSave(h); save.click(); await flush();
-    expect(writes(h)).toHaveLength(1); expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false); expect(h.calls.find(call => call.options?.method === "PATCH")?.options.signal.aborted).toBe(false);
-    h.page.dispose(); expect(key.value).toBe(""); expect(h.document.querySelectorAll("dialog")).toHaveLength(0); expect(h.page.node.textContent).toBe(""); expect(h.calls.find(call => call.options?.method === "PATCH")?.options.signal.aborted).toBe(true);
-    pending.resolve({ ...flags, target: { ...target, configVersion: 4 } }); await flush(); expect(h.page.node.textContent).toBe(""); expect(h.notices).toHaveLength(0); expect(await h.page.beforeLeave()).toBe(true); h.dispose();
+    await edit(h); const key = await chooseKey(h), button = h.button("保存"); await save(h); button.click(); await flush();
+    expect(writes(h)).toHaveLength(1); expect(await h.page.beforeLeave()).toBe(false);
+    h.page.dispose(); expect(key.value).toBe(""); expect(writes(h)[0]?.options.signal.aborted).toBe(true);
+    pending.resolve({ ...flags, target: { ...target, configVersion: 4 } }); await flush(); expect(h.page.node.textContent).toBe(""); expect(h.notices).toHaveLength(0); h.dispose();
   });
-  test("scope changed during confirmation performs no write; delayed selection cannot replace another profile", async () => {
-    const h = await setup(); await edit(h); h.input("target-name", "Draft"); h.button("保存配置").click(); await flush(); h.context.guard = () => { throw new DOMException("changed", "AbortError"); }; h.button("确认保存").click(); await flush(); expect(writes(h)).toHaveLength(0); h.dispose();
-    const late = deferred<unknown>(); const next = await setup(path => path === "/ops/targets/lab?includeRetired=true" ? late.promise : undefined); await next.page.refresh(); next.button("Lab reader").click(); await flush(); next.button("Lab writer").click(); await flush(); late.resolve({ ...flags, target }); await flush(); expect(next.page.node.querySelector(".targets-detail").textContent).toContain("writer@lab.invalid"); expect(next.page.node.querySelector(".targets-detail").textContent).not.toContain("reader@lab.invalid"); next.dispose();
-  });
-  test("dirty modal cancel restores focus only after discard, and disposal cancels a pending question", async () => {
-    const h = await setup(); await edit(h); h.input("target-name", "Draft"); h.button("关闭编辑").click(); await flush(); h.button("保留草稿").click(); await flush(); expect(h.byId("target-name").value).toBe("Draft");
-    h.button("关闭编辑").click(); await flush(); h.button("放弃草稿").click(); await flush(); expect(h.document.querySelectorAll("dialog")).toHaveLength(0);
-    h.button("编辑配置").focus(); h.button("编辑配置").click(); await flush(); h.input("target-private-key", syntheticKey); const key = h.byId("target-private-key"); h.button("保存配置").click(); await flush(); h.page.dispose(); await flush(); expect(key.value).toBe(""); expect(h.document.querySelectorAll("dialog")).toHaveLength(0); expect(writes(h)).toHaveLength(0); h.dispose();
+  test("discarding a dirty modal clears its key while keeping drafts until explicitly discarded", async () => {
+    const h = await setup(); await edit(h); const key = await chooseKey(h);
+    h.button("取消").click(); await flush(); h.button("保留草稿").click(); await flush(); expect(h.page.isDirty()).toBe(true); expect(key.value).not.toContain(syntheticKey);
+    h.button("取消").click(); await flush(); h.button("放弃草稿").click(); await flush(); expect(key.value).toBe(""); expect(h.document.querySelectorAll("dialog")).toHaveLength(0); h.dispose();
   });
 });
