@@ -46,6 +46,7 @@ import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-eve
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
 import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
+import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
   dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
@@ -94,6 +95,8 @@ const authContext = { runRef, runtimeRunId: id256, executionRunId: id256, callId
 export const linkSchemas = {
   dispatchParams: z.object({
     runRef, input: jsonObject,
+    /** Parent-gated native CLI guidance; null while the bridge is unavailable so the executor injects nothing. */
+    nativeCliGuidance: z.string().max(8192).nullable().optional(),
     /** Presence grants account machine tools; the parent retains the actual account port. */
     machines: z.boolean().optional(),
     /** Presence grants agent_self; the parent retains the actual port. */
@@ -164,12 +167,13 @@ export const linkSchemas = {
     action: personalAction,
   }).strict(),
   nativeCliParams: z.object({
-    runRef, cli: z.enum(["dws", "a1", "gh"]),
-    argv: z.array(z.string().max(4096)).max(256),
+    runRef, cli: z.enum(NATIVE_CLI_NAMES),
+    argv: z.array(z.string().max(NATIVE_CLI_MAX_ARG_BYTES).refine(arg => !nativeCliArgTooLong(arg))).max(NATIVE_CLI_MAX_ARGV_COUNT)
+      .refine(args => joinedArgvBytes(args) <= NATIVE_CLI_MAX_JOINED_ARGV_BYTES),
   }).strict(),
   nativeCliResult: z.object({
-    status: z.enum(["completed", "failed", "cancelled", "timeout", "cleanup_pending"]),
-    stdout: z.string().max(1_000_000), stderr: z.string().max(1_000_000),
+    status: z.enum(NATIVE_CLI_STATUSES),
+    stdout: z.string().max(NATIVE_CLI_MAX_OUTPUT_BYTES), stderr: z.string().max(NATIVE_CLI_MAX_OUTPUT_BYTES),
     returncode: z.number().int().nullable(), truncated: z.boolean(),
     reason: z.string().max(256).nullable(),
   }).strict(),
@@ -347,6 +351,7 @@ export interface ExecutorLinkServer {
   /** `personal` null: an ordinary run, every personal call from the executor for it is refused. */
   dispatchRun(input: {
     input: Record<string, unknown>;
+    nativeCliGuidance?: string | null;
     /**
      * `bind` runs exactly once, on the executor's first personal.bindRun for this run, with the Runtime ids; it returns
      * the parent-issued admissionRef (E4: slot start/bind/assert + runs.register). If it throws the run stays refused.
@@ -813,7 +818,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   return {
     isLive: () => current !== null && current.live && !current.ended,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
-    async dispatchRun({ input, personal, privateModel, trace, events, machines, self, skills, session: privateSession }) {
+    async dispatchRun({ input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, skills, session: privateSession }) {
       if ((machines !== undefined || self !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
         throw new ExecutorLinkError("executor_call_failed");
@@ -830,6 +835,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       try {
         const started = await rpc(session, "run.dispatch", {
           runRef: ref, input,
+          ...(nativeCliGuidance === undefined || nativeCliGuidance === null ? {} : { nativeCliGuidance }),
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),
           ...(skills === undefined ? {} : { skills: true }),

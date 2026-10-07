@@ -683,6 +683,11 @@ export async function startAdminConsole(options: {
           requireDedicated: () => computeRequireDedicated({ channelTaskAccess: readSettings(options.paths).channelTaskAccess, poolReason: executorPool.reason }),
         } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+        // The native CLI bridge shares one host UID: pin it to the sole enabled account, refuse every other shape.
+        nativeCliOwner: () => {
+          const enabled = registry.accounts().listUsers().filter(user => user.enabled);
+          return enabled.length === 1 ? enabled[0]!.userId : null;
+        },
         resolveAgent: (userId, selected) => {
           const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
           const assertCurrent = () => {

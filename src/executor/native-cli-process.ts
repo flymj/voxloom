@@ -1,45 +1,37 @@
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  NATIVE_CLI_FORWARDER_FLAG, NATIVE_CLI_MAX_REQUEST_LINE_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_ROUTE_ERROR_CODES,
+  NATIVE_CLI_SOCKET_IDLE_TIMEOUT_SECONDS, NATIVE_CLI_SOCKET_ROUTE_TIMEOUT_SECONDS, parseNativeCliRouteRequest,
+  type NativeCliRouteRequest, type NativeCliWireResult,
+} from "./native-cli-contract.ts";
+import { pumpDrain, pumpWrite, type NativeCliPumpSocket } from "./native-cli-pump.ts";
 
-/** Wire shape shared by the executor forwarder socket, the executor link call and the parent native CLI host. */
-export interface NativeCliWireResult {
-  status: "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending";
-  stdout: string;
-  stderr: string;
-  returncode: number | null;
-  truncated: boolean;
-  reason: string | null;
-}
-export interface NativeCliRouteRequest {
-  runRef: string;
-  cli: "dws" | "a1" | "gh";
-  argv: string[];
-}
+export type { NativeCliName, NativeCliRouteRequest, NativeCliStatus, NativeCliWireResult } from "./native-cli-contract.ts";
+
 export interface NativeCliSocketServerOptions {
   socketPath: string;
+  /** Test override for the pre-request idle reclaim; Bun's Socket.timeout is seconds-valued. */
+  idleTimeoutSeconds?: number;
   hasRun(runRef: string): boolean;
   route(request: NativeCliRouteRequest, signal: AbortSignal): Promise<NativeCliWireResult>;
 }
 export interface NativeCliSocketServer { close(): Promise<void> }
 
-const RUN_REF = /^[A-Za-z0-9_-]{1,128}$/;
-interface SocketState { controller: AbortController; buffer: string; done: boolean }
+interface SocketState { controller: AbortController; buffer: string; decoder: TextDecoder; phase: "idle" | "routing" | "done"; responded: boolean; pending: Uint8Array | null; endAfterDrain: boolean }
 
-function invalidRequest(socket: { write(data: string): unknown; end(): void }, error: string): void {
-  socket.write(JSON.stringify({ error }) + "\n");
-  socket.end();
+/** One response per connection: the idle/route timeout and the route resolution race, the first writer wins. */
+function respond(socket: Bun.Socket<SocketState>, payload: { result?: NativeCliWireResult; error?: string }): void {
+  const state = socket.data;
+  if (state.responded) return;
+  state.responded = true;
+  state.phase = "done";
+  pumpWrite(socket, JSON.stringify(payload) + "\n", true);
 }
-function parseRequest(line: string): NativeCliRouteRequest | null {
-  let value: unknown;
-  try { value = JSON.parse(line); } catch { return null; }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const { runRef, cli, argv } = record;
-  if (typeof runRef !== "string" || !RUN_REF.test(runRef)) return null;
-  if (cli !== "dws" && cli !== "a1" && cli !== "gh") return null;
-  if (!Array.isArray(argv) || argv.length > 256 || argv.some((arg) => typeof arg !== "string" || arg.length > 4096)) return null;
-  return { runRef, cli, argv: argv as string[] };
+function routeErrorCode(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  return (NATIVE_CLI_ROUTE_ERROR_CODES as readonly string[]).includes(message) ? message : "native_cli_route_failed";
 }
 
 /**
@@ -48,33 +40,55 @@ function parseRequest(line: string): NativeCliRouteRequest | null {
  * identity taken from the forwarder's cwd (the run workspace), never from model-supplied data.
  */
 export function startNativeCliSocketServer(options: NativeCliSocketServerOptions): NativeCliSocketServer {
-  const server = Bun.listen<SocketState>({
-    unix: options.socketPath,
-    socket: {
-      open(socket) { socket.data = { controller: new AbortController(), buffer: "", done: false }; },
-      data(socket, chunk) {
-        const state = socket.data;
-        if (state.done) return;
-        state.buffer += chunk.toString("utf8");
-        const index = state.buffer.indexOf("\n");
-        if (index < 0) {
-          if (state.buffer.length > 65_536) { state.done = true; invalidRequest(socket, "native_cli_invalid_request"); }
-          return;
-        }
-        const line = state.buffer.slice(0, index);
-        state.buffer = "";
-        state.done = true;
-        const request = parseRequest(line);
-        if (request === null) return invalidRequest(socket, "native_cli_invalid_request");
-        if (!options.hasRun(request.runRef)) return invalidRequest(socket, "native_cli_run_unknown");
-        void options.route(request, state.controller.signal).then(
-          (result) => { socket.write(JSON.stringify({ result }) + "\n"); socket.end(); },
-          () => { socket.write(JSON.stringify({ error: "native_cli_route_failed" }) + "\n"); socket.end(); },
-        );
+  // Bun binds the unix socket before any chmod could run; creating it under a 077 umask (inside the
+  // 0700 executor root) closes that window. Bun exposes no peer uid for unix sockets, so the
+  // directory mode stays the only cross-uid boundary.
+  const previousUmask = process.umask(0o077);
+  let server: ReturnType<typeof Bun.listen<SocketState>>;
+  try {
+    server = Bun.listen<SocketState>({
+      unix: options.socketPath,
+      socket: {
+        open(socket) {
+          socket.data = { controller: new AbortController(), buffer: "", decoder: new TextDecoder("utf-8"), phase: "idle", responded: false, pending: null, endAfterDrain: false };
+          socket.timeout(options.idleTimeoutSeconds ?? NATIVE_CLI_SOCKET_IDLE_TIMEOUT_SECONDS);
+        },
+        drain(socket) { pumpDrain(socket); },
+        timeout(socket) {
+          const state = socket.data;
+          if (state.responded) return;
+          state.controller.abort();
+          respond(socket, { error: "native_cli_transport_timeout" });
+        },
+        data(socket, chunk) {
+          const state = socket.data;
+          if (state.phase !== "idle") return;
+          state.buffer += state.decoder.decode(chunk, { stream: true });
+          const index = state.buffer.indexOf("\n");
+          if (index < 0) {
+            if (state.buffer.length > NATIVE_CLI_MAX_REQUEST_LINE_BYTES) respond(socket, { error: "native_cli_invalid_request" });
+            return;
+          }
+          const line = state.buffer.slice(0, index);
+          state.buffer = "";
+          state.phase = "routing";
+          const request = parseNativeCliRouteRequest(line);
+          if (request === null) return respond(socket, { error: "native_cli_invalid_request" });
+          if (!options.hasRun(request.runRef)) return respond(socket, { error: "native_cli_run_unknown" });
+          // The request line is fully read: a generous route window replaces the idle reclaim; a stuck parent link
+          // can no longer park the socket forever, and the abort reaches the route through the controller.
+          socket.timeout(NATIVE_CLI_SOCKET_ROUTE_TIMEOUT_SECONDS);
+          void options.route(request, state.controller.signal).then(
+            (result) => { try { respond(socket, { result }); } catch { /* socket gone at resolution: nothing left to deliver */ } },
+            (error) => { try { respond(socket, { error: routeErrorCode(error) }); } catch { /* socket gone at resolution: nothing left to deliver */ } },
+          );
+        },
+        close(socket) { socket.data.controller.abort(); },
       },
-      close(socket) { socket.data.controller.abort(); },
-    },
-  });
+    });
+  } finally {
+    process.umask(previousUmask);
+  }
   chmodSync(options.socketPath, 0o600);
   return {
     close: async () => {
@@ -86,7 +100,8 @@ export function startNativeCliSocketServer(options: NativeCliSocketServerOptions
 
 /**
  * Materializes the per-executor forwarder bin directory. The executor prepends it to PATH so any
- * shell child resolving `dws`/`a1` reaches the parent-owned personal environment transparently.
+ * shell child resolving `dws`/`a1` reaches the parent-owned personal environment transparently;
+ * the forwarder itself falls through to the next PATH binary when the route cannot apply.
  */
 export function materializeNativeCliBin(input: { executorRoot: string; socketPath: string; bun: string }): string {
   const binDir = join(input.executorRoot, "native-cli-bin");
@@ -95,10 +110,10 @@ export function materializeNativeCliBin(input: { executorRoot: string; socketPat
   const source = fileURLToPath(new URL("../main.ts", import.meta.url));
   const compiled = !input.bun.endsWith("/bun") && !input.bun.endsWith("/bun.exe");
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-  const invocation = [input.bun, ...(compiled ? [] : [source]), "--personal-native-cli-forwarder"].map(quote).join(" ");
-  for (const cli of ["dws", "a1", "gh"] as const) {
+  const invocation = [input.bun, ...(compiled ? [] : [source]), NATIVE_CLI_FORWARDER_FLAG].map(quote).join(" ");
+  for (const cli of NATIVE_CLI_NAMES) {
     const target = join(binDir, cli);
-    writeFileSync(target, `#!/bin/sh\nexec ${invocation} --cli ${cli} --socket ${quote(input.socketPath)} -- "$@"\n`, { mode: 0o700 });
+    writeFileSync(target, `#!/bin/sh\nexec ${invocation} --cli ${cli} --socket ${quote(input.socketPath)} --bin ${quote(binDir)} -- "$@"\n`, { mode: 0o700 });
     chmodSync(target, 0o700);
   }
   return binDir;
@@ -106,6 +121,7 @@ export function materializeNativeCliBin(input: { executorRoot: string; socketPat
 
 export interface ExecutorNativeCliWiringOptions {
   executorRoot: string;
+  idleTimeoutSeconds?: number;
   hasRun(runRef: string): boolean;
   route(request: NativeCliRouteRequest, signal: AbortSignal): Promise<NativeCliWireResult>;
 }
@@ -124,7 +140,7 @@ export interface ExecutorNativeCliWiring {
 export function setupExecutorNativeCli(options: ExecutorNativeCliWiringOptions): ExecutorNativeCliWiring {
   const socketPath = join(options.executorRoot, "native-cli.sock");
   try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
-  const server = startNativeCliSocketServer({ socketPath, hasRun: options.hasRun, route: options.route });
+  const server = startNativeCliSocketServer({ socketPath, ...(options.idleTimeoutSeconds === undefined ? {} : { idleTimeoutSeconds: options.idleTimeoutSeconds }), hasRun: options.hasRun, route: options.route });
   const binDir = materializeNativeCliBin({ executorRoot: options.executorRoot, socketPath, bun: process.execPath });
   const previous = process.env.PATH ?? "";
   process.env.PATH = previous === "" ? binDir : `${binDir}:${previous}`;

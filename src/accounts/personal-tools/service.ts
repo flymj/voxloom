@@ -19,6 +19,8 @@ import { DwsAccountLifecycle } from "./dws-auth.ts";
 import { createDwsActionDriver } from "./dws-driver.ts";
 import { DwsInflightRegistry } from "./dws-inflight.ts";
 import { createNativeCliHost, type NativeCliOutcome } from "./native-cli-host.ts";
+import { NATIVE_CLI_EXECUTOR_GUIDANCE } from "../../skills/default-provider-skills.ts";
+import { applyLegacyWrapperPolicy } from "./actions.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
@@ -214,6 +216,14 @@ export interface PersonalToolsServiceOptions {
    */
   dws?: { create: (store: PersonalControlStore) => DwsProviderRuntime; lifetimeMs?: number };
   /**
+   * Single-user pin of the native CLI bridge: the one account whose tasks may run native dws/a1/gh with their own
+   * credentials (local executor mode only; the host process shares one UID). Null or absent: every native CLI run is
+   * refused and the executor receives no native guidance. The console host pins the sole enabled account through a
+   * resolver re-evaluated on every gate, so account changes apply without a restart; a plain string pins it fixed.
+   * The VOXLOOM_NATIVE_CLI_USER_ID override wins for operators who start the parent by hand.
+   */
+  nativeCliOwner?: string | null | (() => string | null);
+  /**
    * Rehearsal mode (演练模式), read ONCE here and never again. The host resolves `VOXLOOM_PERSONAL_REHEARSAL` (see
    * resolvePersonalRehearsal) and passes the result. When true:
    * - personal operations are answered by the rehearsal driver only; `dws` and `execution.driver` are ignored, so the DWS
@@ -341,6 +351,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #inProcess: NonNullable<PersonalExecutionWiring["inProcessForTests"]> | null;
   readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
   readonly #byRunRef = new Map<string, Tracked>();
+  /** Finished-then-dropped runs: a lingering shell child must fail closed, never fall through to ambient credentials. */
+  readonly #releasedRunRefs = new Set<string>();
   readonly #isUserEnabled: (userId: string) => boolean;
   readonly #machines: PersonalToolsServiceOptions["machines"];
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
@@ -353,7 +365,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
-  readonly #nativeCliOwner: string | null;
+  readonly #nativeCliOwner: string | null | (() => string | null);
   readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1" | "gh"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string }): Promise<NativeCliOutcome> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
@@ -383,7 +395,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#pruneTimer = setInterval(() => { try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ } }, 3_600_000);
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
-    this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? null;
+    this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
     let dwsDriver: PersonalActionDriver | null = null;
     // Rehearsal never constructs the DWS runtime: no binary check, no credential directory, no driver.
     if (options.dws && !this.#rehearsal) {
@@ -547,27 +559,30 @@ export class PersonalToolsService implements PersonalHttpService {
         // The session died with the run: nothing will answer it. A run that never finished dispatching is failed by its dispatch call.
         const tracked = this.#byRunRef.get(runRef);
         if (tracked && tracked.final === null) void this.#finish(tracked, "failed", "executor_disconnected");
-        else if (tracked) this.#byRunRef.delete(runRef);
+        else if (tracked) {
+          this.#tombstoneRun(runRef);
+          this.#byRunRef.delete(runRef);
+        }
       },
       nativeCli: async ({ runRef }, cli, argv, ctx) => {
         let tracked = this.#byRunRef.get(runRef);
         if (!tracked) {
+          if (this.#releasedRunRefs.has(runRef)) throw new Error("native_cli_run_unknown");
           await Promise.allSettled([...this.#tracked.values()].map((t) => t.dispatching));
           tracked = this.#byRunRef.get(runRef);
         }
         if (!tracked) throw new Error("personal_binding_invalid");
+        // The execution already ended: refuse instead of letting a stale shell child reach the host.
+        if (tracked.final !== null) throw new Error("native_cli_run_unknown");
         // Shell children share an executor UID. This bridge is deliberately single-user;
         // cwd/runRef is routing metadata, not an isolation boundary between people.
-        const owner = this.#nativeCliOwner;
-        if (this.#executor?.mode !== "local" || !owner || tracked.userId !== owner) {
-          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "native_cli_requires_single_user_local_mode" };
-        }
-        if (this.#nativeCli === null) {
-          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "native_cli_unconfigured" };
+        const refusal = this.#nativeBridgeRefusal(tracked.userId, tracked.target);
+        if (refusal !== null) {
+          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: refusal };
         }
         const started = Date.now();
         this.#note(tracked, "native_cli.started", `执行 ${cli} 原生命令`, { cli, argument_count: argv.length });
-        const result = await this.#nativeCli.execute({ userId: tracked.userId, cli, argv,
+        const result = await this.#nativeCli!.execute({ userId: tracked.userId, cli, argv,
           signal: ctx.signal, deadlineAt: tracked.deadlineAt, runTag: runRef });
         this.#note(tracked, "native_cli.finished", `${cli} 原生命令${result.status === "completed" ? "完成" : "未完成"}`, { cli, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started, stdout_bytes: Buffer.byteLength(result.stdout), stderr_bytes: Buffer.byteLength(result.stderr) }, result.status === "completed" ? "info" : "error");
         return result;
@@ -619,6 +634,21 @@ export class PersonalToolsService implements PersonalHttpService {
     let live = false;
     try { live = target.link()?.isLive() === true; } catch { live = false; }
     return { dedicated: target.dedicated, live, boundaryVerified: this.#executor?.mode === "local" && !target.dedicated ? false : await this.#executionTrusted(target) };
+  }
+  /**
+   * The native CLI bridge serves only the captured shared local target, a configured host and the pinned caller.
+   * A dedicated target never gets access to the parent's native credentials, even when the fallback mode is local.
+   * The same check controls dispatch guidance, legacy wrapper policy and every later native call.
+   */
+  #nativeBridgeRefusal(userId: string, target: ExecTarget | null): "native_cli_requires_single_user_local_mode" | "native_cli_unconfigured" | null {
+    if (target === null || target.dedicated || this.#executor?.mode !== "local" || this.#ownerPin() !== userId) {
+      return "native_cli_requires_single_user_local_mode";
+    }
+    return this.#nativeCli === null ? "native_cli_unconfigured" : null;
+  }
+  #ownerPin(): string | null {
+    const pin = this.#nativeCliOwner;
+    return typeof pin === "function" ? pin() : pin;
   }
   #withRuntime(account: PersonalAccountView): PersonalAccountView {
     const native = this.#nativeAccounts.get(account.provider);
@@ -972,6 +1002,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // Once per task (a reply resumes through the other branch). Counts only: ids and names stay out of the trace.
       if ((ignoredKbs?.length ?? 0) > 0) this.#note(tracked, "run.capability_unavailable", `执行服务暂不支持知识库，已忽略 ${ignoredKbs!.length} 个知识库绑定`, { capability: "knowledge", ignored: ignoredKbs!.length }, "warn");
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
+      const nativeBridge = this.#nativeBridgeRefusal(tracked.userId, tracked.target) === null;
       const dispatch = link.dispatchRun({
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
@@ -1057,9 +1088,12 @@ export class PersonalToolsService implements PersonalHttpService {
         trace: (steps) => this.#noteSteps(tracked, steps),
         events: (batch) => this.#acceptExecutorEvents(tracked, batch),
         input: wire,
+        // Only a live bridge earns agent-facing native CLI prose; otherwise the executor advertises nothing.
+        ...(nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : {}),
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
-          policyInput: { ...generalPolicyInput(request.policy), allowedActionIds: request.policy.actionIds.filter(id => !id.startsWith("a1.") && !id.startsWith("acode.")) } as unknown as Record<string, unknown>,
+          // Legacy wrappers leave the policy only where their native replacement actually serves this user.
+          policyInput: generalPolicyInput(request.policy, "general", applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge)) as unknown as Record<string, unknown>,
           deadlineAt: tracked.deadlineAt,
           bind: (ids) => this.#bind(tracked, ids),
         },
@@ -1250,10 +1284,20 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.waitingForInput = false; tracked.question = null;
     if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
     if (tracked.runRef !== null) {
+      this.#tombstoneRun(tracked.runRef);
       this.#byRunRef.delete(tracked.runRef);
       try { tracked.target?.link()?.releaseRun(tracked.runRef); } catch { /* the session is gone; nothing to release */ }
     }
     this.#retire(tracked, final);
+  }
+
+  /** Bounded tombstone: insertion order doubles as eviction order. */
+  #tombstoneRun(runRef: string): void {
+    if (this.#releasedRunRefs.size >= 4096) {
+      const oldest = this.#releasedRunRefs.values().next();
+      if (!oldest.done) this.#releasedRunRefs.delete(oldest.value);
+    }
+    this.#releasedRunRefs.add(runRef);
   }
 
   /** Run ended: drop open approvals, fence and close the runtime slot, prune the in-memory maps, keep the final status. */
