@@ -159,13 +159,14 @@ describe("deep links and the secondary area", () => {
     expect(h.location.hash).toBe("#agents"); expect(h.document.getElementById("agent-search")).toBeTruthy();
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
     for (const label of ["首页", "我的任务", "个人资源", "我的账号"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
-    // The configuration area has its own Agents / 资源 switch.
+    // Agent and resource views share a single navigation row.
     const config = nav(h, "创建与配置");
-    expect(config.querySelectorAll("button").map(node => node.textContent)).toEqual(["Agents", "资源"]);
-    h.button("资源").click(); await tick();
+    expect(config.querySelectorAll("button").map(node => node.textContent)).toEqual(["Agents", "知识库", "群知识", "入站连接", "Agent 会话", "代码仓库", "技能", "模型与运行"]);
+    h.button("知识库").click(); await tick();
     expect(h.location.hash).toBe("#resources/libraries"); expect(mounted(h)).toEqual(["library"]);
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
-    expect(nav(h, "资源视图").querySelectorAll("button").length).toBe(7);
+    expect(h.root.querySelectorAll("nav").filter(node => node.getAttribute("aria-label") === "资源视图")).toHaveLength(0);
+    expect(h.button("知识库").getAttribute("aria-current")).toBe("page");
     h.button("模型与运行").click(); await tick(); expect(h.location.hash).toBe("#resources/models"); expect(mounted(h)).toEqual(["settings"]);
     expect(crumb(h)).toBe("个人工作空间/创建与配置 Agent / 模型与运行");
     h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");

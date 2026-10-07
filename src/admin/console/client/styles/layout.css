@@ -485,3 +485,8 @@
 .participant-tasks .task-body > .trace-panel { height: 100%; min-height: 0; margin: 0; display: flex; flex-direction: column; }
 .participant-tasks .trace-panel .telemetry-scroll { flex: 1; height: auto; min-height: 0; }
 .participant-tasks .trace-panel > .hint { margin: 3px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.agent-row-identity { display:flex; align-items:center; gap:10px; }
+.agent-row-identity > div { min-width:0; }
+.config-switch { flex-wrap:nowrap; overflow-x:auto; }
+.config-switch > button { flex-shrink:0; }

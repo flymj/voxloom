@@ -2,8 +2,38 @@ import { el, note } from "../../ui/dom.ts";
 import { emptyServiceProfile, type AgentServiceProfile } from "./model.ts";
 
 type PortraitNode = readonly [string, Record<string, string>, readonly PortraitNode[]];
+function mascot(background: string, fur: string, accent: string, ears: "round" | "pointed"): readonly PortraitNode[] {
+  return [
+    ["rect", {width:"72",height:"72",rx:"16",fill:background}, []],
+    ...(ears === "round" ? [
+      ["circle", {cx:"19",cy:"21",r:"10",fill:accent}, []],
+      ["circle", {cx:"53",cy:"21",r:"10",fill:accent}, []],
+    ] : [
+      ["path", {d:"M13 34 14 12 31 25M41 25 58 12 59 34",fill:fur}, []],
+    ]) as PortraitNode[],
+    ["ellipse", {cx:"36",cy:"39",rx:"26",ry:"24",fill:fur}, []],
+    ["ellipse", {cx:"24",cy:"36",rx:"7",ry:"9",fill:accent}, []],
+    ["ellipse", {cx:"48",cy:"36",rx:"7",ry:"9",fill:accent}, []],
+    ["circle", {cx:"24",cy:"36",r:"2.5",fill:ears === "round" ? "#fff" : "#35484d"}, []],
+    ["circle", {cx:"48",cy:"36",r:"2.5",fill:ears === "round" ? "#fff" : "#35484d"}, []],
+    ["path", {d:"m32 47 4 4 4-4z",fill:"#35484d"}, []],
+    ["path", {d:"M29 54q7 6 14 0",fill:"none",stroke:"#35484d","stroke-width":"2","stroke-linecap":"round"}, []],
+  ];
+}
 // Approved prototype10 artwork, fixed locally; public copy cannot supply SVG or URLs.
 const portraits: Record<AgentServiceProfile["portrait"], readonly PortraitNode[]> = {
+  panda: mascot("#e3eeee", "#fff", "#35484d", "round"),
+  fox: mascot("#f7eadc", "#d79257", "#fff3e6", "pointed"),
+  cat: mascot("#eeeaf2", "#9583ad", "#f6eefb", "pointed"),
+  robot: [
+    ["rect", {width:"72",height:"72",rx:"16",fill:"#e3eeee"}, []],
+    ["path", {d:"M36 12v8",stroke:"#4b797e","stroke-width":"3"}, []],
+    ["circle", {cx:"36",cy:"11",r:"4",fill:"#d79257"}, []],
+    ["rect", {x:"14",y:"22",width:"44",height:"38",rx:"12",fill:"#4b797e"}, []],
+    ["circle", {cx:"26",cy:"37",r:"5",fill:"#fff"}, []],
+    ["circle", {cx:"46",cy:"37",r:"5",fill:"#fff"}, []],
+    ["path", {d:"M27 49h18",stroke:"#fff","stroke-width":"3","stroke-linecap":"round"}, []],
+  ],
   "engineering": [
     ["rect",{"width":"72","height":"72","rx":"16","fill":"#e3eeee"},[]],
     ["path",{"d":"M10 74c1-15 10-24 26-24s25 9 26 24","fill":"#4b797e"},[]],
