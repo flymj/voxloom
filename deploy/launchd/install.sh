@@ -28,6 +28,8 @@
 #   VOXLOOM_QCA_ENDPOINT   (empty = QCA stays unused; usually already exported by
 #                          the shell profile, so run this from an interactive shell)
 #   Single-user trial (all optional; written to the CONSOLE agent only, paths/hash/mode, never secrets):
+#   VOXLOOM_EXECUTOR_MODE         local for current-user self-use, isolated otherwise
+#   VOXLOOM_EXECUTOR_LINK_GROUP_GID numeric gid (current gid for local mode)
 #   VOXLOOM_EXECUTOR_LINK_DIR     absolute path of the executor link directory
 #   VOXLOOM_EXECUTOR_LINK_GROUP   link group name (for example voxloom-link)
 #   VOXLOOM_EXECUTOR_SECRET_FILE  absolute PATH of the 0600 secret file (the secret stays in the file)
@@ -36,11 +38,11 @@
 #   VOXLOOM_DWS_SHA256            its 64 hex sha256
 #   VOXLOOM_PERSONAL_PROVIDER_SANDBOX  empty or "required"
 #   VOXLOOM_PERSONAL_REHEARSAL    empty or exactly "1" (rehearsal mode: sample data, no DWS, no credentials)
-#   Re-running over an existing console plist KEEPS these eight keys: any of them the environment does not supply
+#   Re-running over an existing console plist KEEPS these managed keys: any of them the environment does not supply
 #   (an empty-but-set variable counts as supplied, and clears the key; for example VOXLOOM_PERSONAL_REHEARSAL= turns
 #   rehearsal off) is read back from the existing plist with plutil. Any other key in the existing console plist's
 #   EnvironmentVariables that the rendering would not write is listed in a warning. --reset-console-env drops the
-#   eight keys and every such key deliberately (the warning then lists what was dropped). With no variable set and
+#   managed keys and every such key deliberately (the warning then lists what was dropped). With no variable set and
 #   no existing console plist the rendering is unchanged.
 #   KNOWLOOM_BIN           (with --with-knowloom: detect `knowloom` on PATH)
 #   KNOWLOOM_SUPERVISE_PORT 8110 (with --with-knowloom only)
@@ -128,6 +130,8 @@ fi
 
 # Optional single-user-trial variables for the console agent. Only paths, a group name, a hash and a mode
 # are accepted; the character sets exclude anything that could break the plist or smuggle a secret value.
+EXECUTOR_MODE="${VOXLOOM_EXECUTOR_MODE:-}"
+EXECUTOR_LINK_GROUP_GID="${VOXLOOM_EXECUTOR_LINK_GROUP_GID:-}"
 EXECUTOR_LINK_DIR="${VOXLOOM_EXECUTOR_LINK_DIR:-}"
 EXECUTOR_LINK_GROUP="${VOXLOOM_EXECUTOR_LINK_GROUP:-}"
 EXECUTOR_SECRET_FILE="${VOXLOOM_EXECUTOR_SECRET_FILE:-}"
@@ -139,10 +143,12 @@ REHEARSAL="${VOXLOOM_PERSONAL_REHEARSAL:-}"
 CONSOLE_PLIST="$LAUNCH_AGENTS_DIR/$CONSOLE_LABEL.plist"
 
 # The environment variable name of every console key this installer manages, and the global that holds its value.
-MANAGED_CONSOLE_KEYS=(VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR
+MANAGED_CONSOLE_KEYS=(VOXLOOM_EXECUTOR_MODE VOXLOOM_EXECUTOR_LINK_GROUP_GID VOXLOOM_EXECUTOR_LINK_DIR VOXLOOM_EXECUTOR_LINK_GROUP VOXLOOM_EXECUTOR_SECRET_FILE VOXLOOM_EXECUTOR_CODE_DIR
   VOXLOOM_DWS_BINARY VOXLOOM_DWS_SHA256 VOXLOOM_PERSONAL_PROVIDER_SANDBOX VOXLOOM_PERSONAL_REHEARSAL)
 managed_global() {
   case "$1" in
+    VOXLOOM_EXECUTOR_MODE) echo EXECUTOR_MODE ;;
+    VOXLOOM_EXECUTOR_LINK_GROUP_GID) echo EXECUTOR_LINK_GROUP_GID ;;
     VOXLOOM_EXECUTOR_LINK_DIR) echo EXECUTOR_LINK_DIR ;;
     VOXLOOM_EXECUTOR_LINK_GROUP) echo EXECUTOR_LINK_GROUP ;;
     VOXLOOM_EXECUTOR_SECRET_FILE) echo EXECUTOR_SECRET_FILE ;;
@@ -208,6 +214,14 @@ validate_console_env() {
       exit 64
     fi
   done
+  if [[ -n "$EXECUTOR_MODE" && "$EXECUTOR_MODE" != local && "$EXECUTOR_MODE" != isolated ]]; then
+    echo "VOXLOOM_EXECUTOR_MODE must be local or isolated" >&2
+    exit 64
+  fi
+  if [[ -n "$EXECUTOR_LINK_GROUP_GID" && ! "$EXECUTOR_LINK_GROUP_GID" =~ ^[0-9]+$ ]]; then
+    echo "VOXLOOM_EXECUTOR_LINK_GROUP_GID must be numeric" >&2
+    exit 64
+  fi
   if [[ -n "$EXECUTOR_LINK_GROUP" && ! "$EXECUTOR_LINK_GROUP" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
     echo "VOXLOOM_EXECUTOR_LINK_GROUP must be a group name like voxloom-link, got: $EXECUTOR_LINK_GROUP" >&2
     exit 64
@@ -232,7 +246,8 @@ RENDER_CONSOLE_ENV=false
 console_env_xml() {
   [[ "$RENDER_CONSOLE_ENV" == true ]] || return 0
   local pair name value
-  for pair in "VOXLOOM_EXECUTOR_LINK_DIR=$EXECUTOR_LINK_DIR" "VOXLOOM_EXECUTOR_LINK_GROUP=$EXECUTOR_LINK_GROUP" \
+  for pair in "VOXLOOM_EXECUTOR_MODE=$EXECUTOR_MODE" "VOXLOOM_EXECUTOR_LINK_GROUP_GID=$EXECUTOR_LINK_GROUP_GID" \
+              "VOXLOOM_EXECUTOR_LINK_DIR=$EXECUTOR_LINK_DIR" "VOXLOOM_EXECUTOR_LINK_GROUP=$EXECUTOR_LINK_GROUP" \
               "VOXLOOM_EXECUTOR_SECRET_FILE=$EXECUTOR_SECRET_FILE" "VOXLOOM_EXECUTOR_CODE_DIR=$EXECUTOR_CODE_DIR" \
               "VOXLOOM_DWS_BINARY=$DWS_BINARY" "VOXLOOM_DWS_SHA256=$DWS_SHA256" \
               "VOXLOOM_PERSONAL_PROVIDER_SANDBOX=$PROVIDER_SANDBOX" "VOXLOOM_PERSONAL_REHEARSAL=$REHEARSAL"; do

@@ -64,9 +64,11 @@ export interface PersonalExecutionWiring {
    * Never falls back to in-process execution.
    */
   executor?: {
+    /** Explicit single-user trust. This is not an OS isolation proof. */
+    mode?: "local" | "isolated";
     link: () => PersonalExecutorLink | null;
     /**
-     * Personal tasks start only while an executor session is live AND this resolves true; it also gates the account
+     * In isolated mode, personal tasks require a live session AND this report resolves true; it gates the account
      * readiness flag. Default (until E6 supplies the stored-report verifier): never verified. Tests inject `() => true`.
      */
     boundaryVerified?: PersonalBoundaryVerifier;
@@ -474,18 +476,19 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#store.close();
   }
   /**
-   * Executor-mode gate: "open" only when an executor session is live AND the boundary verification passed.
+   * Executor-mode gate: requires a live session and explicit local trust or a passed isolated boundary report.
    * Always "open" for in-process test mode and when no execution is wired (those have their own semantics).
    * Rehearsal: a live session is still required (ordinary Agent work runs in the executor) but the boundary report is not;
-   * whether the boundary IS verified then only decides the capabilities (see {@link #boundaryOk}).
+   * whether execution is trusted then only decides the capabilities (see {@link #executionTrusted}).
    */
   async #gate(): Promise<"open" | typeof PERSONAL_EXECUTOR_UNAVAILABLE | typeof PERSONAL_BOUNDARY_UNVERIFIED> {
     if (this.#executor === null) return "open";
     if (this.#executor.link()?.isLive() !== true) return PERSONAL_EXECUTOR_UNAVAILABLE;
     if (this.#rehearsal) return "open";
-    return (await this.#boundaryOk()) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
+    return (await this.#executionTrusted()) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
   }
-  async #boundaryOk(): Promise<boolean> {
+  async #executionTrusted(): Promise<boolean> {
+    if (this.#executor?.mode === "local") return true;
     try { return (await (this.#executor?.boundaryVerified ?? boundaryNotVerified)()) === true; } catch { return false; }
   }
   #withRuntime(account: PersonalAccountView): PersonalAccountView {
@@ -590,7 +593,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const gate = await this.#gate();
     const gateOpen = gate === "open";
     // Rehearsal tasks read-write only when the boundary is verified; a real task's open gate already implies it.
-    const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#boundaryOk());
+    const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#executionTrusted());
     const view = guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
@@ -632,7 +635,7 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：无法预留运行槽位", error); return; }
     this.#note(ids, "task.admitted", this.#rehearsal ? "任务已接收（演练模式）" : "任务已接收，准备执行", {
       agent: request.agent.agentId, agent_revision: request.agent.revision, source: request.source.provider,
-      actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified,
+      actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified && this.#executor?.mode !== "local", execution_mode: this.#executor?.mode ?? "isolated",
       ...(this.#rehearsal ? { rehearsal: true } : {}),
       // The owner's own words: kept so the record shows what was actually asked.
       input: message,
@@ -755,7 +758,7 @@ export class PersonalToolsService implements PersonalHttpService {
       throw new Error("executor_unavailable");
     }
     // A rehearsal run that holds write capability needs the boundary to still be verified, exactly like a real run (whose gate checks it).
-    if (tracked.rehearsalWrite && !(await this.#boundaryOk())) {
+    if (tracked.rehearsalWrite && !(await this.#executionTrusted())) {
       this.#note(tracked, "run.gate_closed", "隔离边界不再有效，无法派发运行", { reason: PERSONAL_BOUNDARY_UNVERIFIED }, "error");
       throw new Error("executor_unavailable");
     }
@@ -772,7 +775,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const dispatch = link.dispatchRun({
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
-          if (!(await this.#boundaryOk()) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
+          if (!(await this.#executionTrusted()) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
           return await this.#machines!(tracked.userId).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.

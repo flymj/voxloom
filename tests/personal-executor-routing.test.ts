@@ -81,7 +81,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown> } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown> } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -114,7 +114,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
     platformRoot: root, isUserEnabled: () => true,
     ...(options.machines === undefined ? {} : { machines: options.machines }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
-    execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
+    execution: { paths, executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
   cleanups.push(() => service.close());
 
@@ -512,6 +512,20 @@ describe("personal tasks over the executor link (real executor child)", () => {
     // Live session, default verifier (E6 not present): still not ready, with the fixed reason.
     expect(ready(await dead.service.accounts(A)).find((c) => c.id === "dws")).toMatchObject({ ready: false, reason: PERSONAL_BOUNDARY_UNVERIFIED });
     expect((await dead.service.accounts(A)).find((a) => a.provider === "dws")!.state).toBe("connected");
+  }, 180_000);
+
+  test("explicit local mode needs a live link but no OS boundary report", async () => {
+    const f = await fixture({ mode: "local", spawn: false, boundary: () => false, scripts: { "LOCAL-MODE": [SEARCH] } });
+    const capability = async () => (await f.service.accounts(A)).find(a => a.provider === "dws")!.capabilities.find(c => c.id === "dws");
+    expect(await capability()).toMatchObject({ ready: false, reason: PERSONAL_EXECUTOR_UNAVAILABLE });
+    await f.spawnExecutor();
+    expect(await capability()).toMatchObject({ ready: true, reason: null });
+    const created = await f.service.createTask(A, f.input("LOCAL-MODE"));
+    const id = created.request.requestId;
+    await f.until(id, view => view.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    const steps = (await f.service.trace(A, id, { after: 0, limit: 500 })).steps;
+    expect(steps.some(step => step.detail?.execution_mode === "local" && step.detail?.boundary_verified === false)).toBe(true);
   }, 180_000);
 
   test("account capability is ready when the session is live and the verifier passes", async () => {

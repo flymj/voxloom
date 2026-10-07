@@ -453,6 +453,11 @@ describe("agent-executor startup refusals", () => {
     expect(r.err).toContain(isRoot ? "executor_uid_zero" : "executor_link_dir_own_uid");
   }, 60_000);
 
+  test("explicit local mode connects under the current uid without the test-only flag", async () => {
+    const f = await fixture({ script: [], env: { VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "0", VOXLOOM_EXECUTOR_MODE: "local" } });
+    expect(f.server.isLive()).toBe(true);
+  }, 60_000);
+
   test("missing arguments are refused with a fixed code", async () => {
     const f = await fixture({ script: [], skipSpawn: true });
     f.args.splice(f.args.indexOf("--link"), 2);

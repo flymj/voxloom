@@ -598,7 +598,7 @@ export async function startAdminConsole(options: {
         machines: userId => machines.forUser(userId),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
-        execution: { paths: options.paths, executor: { link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
+        execution: { paths: options.paths, executor: { mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"), link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }) } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         resolveAgent: (userId, selected) => {
           const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
@@ -784,6 +784,8 @@ function personalDispatchLink(link: ExecutorLinkServer | null): PersonalExecutor
 }
 
 export interface ExecutorConsoleOptions {
+  /** Explicit local self-use; isolated is the default. Env VOXLOOM_EXECUTOR_MODE. */
+  mode?: "local" | "isolated";
   /** Directory holding `executor.sock` (owner: this uid, mode 0750). Env `VOXLOOM_EXECUTOR_LINK_DIR`. */
   linkDir?: string;
   /** Numeric gid of the link group. Env `VOXLOOM_EXECUTOR_LINK_GROUP_GID`. Wins over `linkGroup`. */
