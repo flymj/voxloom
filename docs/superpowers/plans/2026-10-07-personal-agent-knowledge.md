@@ -27,7 +27,7 @@
 2. Agent owner 与任务 caller 不同，不能借管理员 token：K1/K5。
 3. 读取排队或上游执行期间撤权，返回前拒绝：K2/K4。
 4. 长期会话后续任务不能复用前一任务授权，提问续跑不能扩权：K3/K4。
-5. Skill 说明与工具真实 readiness 不一致时不能诱导直接运行 CLI：K6。
+5. 完整 skills 始终可见，未配置时调用明确报错且不借用宿主登录态：K6。
 
 ## 文件与责任
 
@@ -40,7 +40,7 @@
 | 新 `src/executor/knowledge-capability.ts` | Runtime host 工具定义、已认证 link 调用 |
 | 现有 `executor/link-protocol.ts`、`link-server.ts`、`executor-main.ts` | 能力协商、运行绑定、知识库调用传输与注销 |
 | 现有 `personal-tools/service.ts`、`agent-run.ts`、`admin/console-server.ts` | 宿主 port 注入、授权捕获、去掉忽略分支、生命周期与可见范围 |
-| 新 `personal-tools/default-tool-guidance.ts` | 与可用目录匹配的版本化默认说明 |
+| 新 `skills/default-provider-skills.ts` | 默认完整 DWS/a1 包的版本化 scope 与知识库指引 |
 
 所有新增名称为本计划拟定接口，不宣称代码已存在。开始前核对同一文件是否由其它计划新增；重用同职责实现，避免平行模块。
 
@@ -104,22 +104,22 @@
 - [ ] 可选真实验收仅用用户指定的已授权测试文档：提出内容问题、确认引用可追溯，确认 Trace 没有正文/凭据；未取得真人文档时记录“待真实验收”，不宣称已验证。
 - [ ] 提交 `test(knowledge): verify private agent knowledge end to end`。
 
-## K6：默认工具使用说明与 a1 readiness
+## K6：默认完整 DWS/a1 skill 装载
 
-**Files:** Create `default-tool-guidance.ts`; Modify `agent-run.ts`, `executor-main.ts`（只在实际 provider 注册后挂知识库说明）；Test `tests/personal-default-tool-guidance.test.ts`。
+**Files:** Create `src/skills/default-provider-skills.ts`; Modify `agent-run.ts`, `executor-main.ts`, `runtime-host.ts` 的 skill scope 组装；Test `tests/personal-default-provider-skills.test.ts`。
 
-**Interfaces:** `defaultToolGuidance({catalogRevision,availableProviders,knowledgeRegistered}): readonly string[]`。说明基于固定版本和真实注册能力，不来自用户 message；与用户自定义 instructions/skills 一同使用，不改写 AgentDefinition.skills。
+**Interfaces:** `defaultProviderSkillScope({packageVersions}): SkillScope`；`mergeProviderSkillScope(defaults,selected): SkillScope`。版本固定的 DWS 全产品包与 a1 完整包由部署供给，不从操作者的 Codex 私有目录临时读取；协议不得接受模型指定的宿主路径。完整真实 provider 调用见下一独立计划，不混入 KB broker 实现。
 
-- [ ] 写失败测试：普通 Agent 不手选 skill 也知道 personal_tools 的 catalog/readiness；DWS 只宣告 3 个已支持动作；a1 未 ready 时不宣称可运行，不催用户无关登录；无 knowledge provider 不宣告检索可用。
-- [ ] `bun test tests/personal-default-tool-guidance.test.ts` 先 FAIL。
-- [ ] 实现版本化简短说明：目录 → readiness → 执行动作 → 错误解释/重试；禁止说明要求模型读取宿主 ~/.dws 或通过裸 CLI 绕过 broker。写动作等待本人 Console 确认。
-- [ ] 保留显式自定义 skills；回归“输入包含 skills 但 executor scope 文件不存在”能明确说明，不能因内置默认说明而宣称那些 skills 已装好。此片不导入整套外部 DWS/a1 CLI skill。
-- [ ] 测试 PASS，提交 `feat(agent): provide default broker tool guidance`。
+- [ ] 写失败测试：新建及已有通用 Agent 在 skills=[] 时都可发现 DWS 全产品目录与 a1 完整目录；账号没配置也仍可读这些 skill；自定义 skills 保留；缺包显式报部署问题，不能悄悄变成三动作提示。
+- [ ] `bun test tests/personal-default-provider-skills.test.ts` 先 FAIL。
+- [ ] 部署固定版本、完整 references/子 skills 并合并 scope；按需读取，不把所有正文一次塞进 prompt。不修改 Agent 修订，也不要求每个 Agent 手选开关。
+- [ ] 注入本人账号执行入口及 readiness/报错说明；未配置时工具返回明确错误，不能隐藏产品能力。业务 CLI 操作通过 provider broker；写操作沿用本人确认。
+- [ ] 明确验证执行账号确实读得到包文件，且读不到账号凭据；运行 K6 与原 AgentSkillStore 回归，PASS 后提交 `feat(agent): load complete default DWS and A1 skills`。
 
 ## 完成检查与 a1 后续
 
 - [ ] `bun install --frozen-lockfile`、`bun test`、`bun run typecheck`；涉及 binary 的本计划还运行 `bun run verify`。记录真实失败，不把 focused pass 等同全量通过。
 - [ ] 逐条核对 Review Focus 和 spec 验收；双端提交，确认双方各自分支包含本片；必要时编译重启用户服务，不自动改系统级安装。
-- [ ] 完成 K1–K6 后另写 a1/acode 接入计划：本人账号认证、固定 binary/协议验证、受监督 action driver、错误/取消、读动作真实验收。目录里出现 action 或默认说明不是完成证据。
+- [ ] 知识库实现后执行 `docs/superpowers/plans/2026-10-07-default-dws-a1-skills.md`，接通完整 DWS/a1 provider；代码能力归入 a1，保留旧 acode action 兼容。只有 skill 可见、只有六个固定动作或只有账号配置均不是完整接通。
 
 **交付判断：** 知识库“配置有了”不算完成；两个入口的真实 executor 链路读到授权内容、引用正确、失败可解释、撤权与受众测试通过才算实现完成。当前本文是计划，所有实施框保持未勾选。
