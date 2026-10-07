@@ -883,7 +883,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       },
     }, section);
     if (audience === "participant") {
-      const desk = el("div", "agent-config-desk"), rail = el("aside", "agent-config-rail"), rows = el("div", "agent-config-rows");
+      // One column: the Agent switcher is a compact bar above the setup, so the configuration gets the full width.
+      const desk = el("div", "agent-config-desk"), rail = el("nav", "agent-config-rail"), rows = el("div", "agent-config-rows"), tools = el("div", "agent-config-tools");
+      rail.setAttribute("aria-label", "选择 Agent");
       const search = input("agent-search", filters.search, "search"); search.placeholder = "搜索 Agent"; search.setAttribute("aria-label", "搜索 Agent");
       const renderRows = () => {
         rows.replaceChildren();
@@ -895,7 +897,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       };
       search.addEventListener("input", () => { if (live()) { filters.search = search.value; renderRows(); } }); renderRows();
       const selectedAgent = records.find(item => item.agentId === snapshot.objectId);
-      if (selectedAgent) rail.append(button(selectedAgent.enabled ? "停用 Agent" : "启用 Agent", () => {
+      if (selectedAgent) tools.append(button(selectedAgent.enabled ? "停用 Agent" : "启用 Agent", () => {
         if (!valid() || instance.view().dirty || embeddedBinding?.isDirty() || embeddedBinding?.isBusy() || contextualEditor?.isOpen()) { notice("请先保存或取消当前修改，再更改启用状态。"); return; }
         void toggle(selectedAgent).then(() => {
           if (!live()) return;
@@ -904,7 +906,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
           else notice(listMessage);
         });
       }));
-      rail.append(button("创建 Agent", () => { if (valid()) void navigate("#agents/new"); }, "button primary"), search, rows);
+      tools.prepend(search, button("创建 Agent", () => { if (valid()) void navigate("#agents/new"); }, "button primary"));
+      rail.append(rows, tools);
       desk.append(rail, editorUI.node); pageHost.replaceChildren(configNavigation("agents"), desk);
     } else pageHost.replaceChildren(editorUI.node);
     editorUI.update(instance.view(), editorReloading);
