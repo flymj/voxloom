@@ -90,7 +90,7 @@ export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): Priv
     return refuse("private_task_conversation_unsupported", PRIVATE_TASK_UNAVAILABLE_TEXT);
   }
   if (event.conversationKind === "group" && !event.mentioned) return { action: "ignore" };
-  if (event.messageType !== "text" || event.text.trim() === "" || (event.attachments ?? []).length > 0) {
+  if (!["text", "rich_text"].includes(event.messageType) || event.text.trim() === "" || (event.attachments ?? []).length > 0) {
     return refuse("private_task_text_only", PRIVATE_TASK_TEXT_ONLY_TEXT);
   }
   if (event.senderCorpId === undefined || event.senderSubjectKind === undefined) {

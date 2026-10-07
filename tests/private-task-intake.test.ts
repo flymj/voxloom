@@ -44,6 +44,16 @@ test("decision: direct message submits with the full identity", () => {
   expect(decidePrivateTaskIntake(ctx({ senderCorpId: "" }))).toMatchObject({ action: "submit" });
 });
 
+test("decision: text-only DingTalk rich text enters the same private task path", () => {
+  expect(decidePrivateTaskIntake(ctx({ messageType: "rich_text", text: "Formatted request" }))).toMatchObject({
+    action: "submit", input: { text: "Formatted request" },
+  });
+  for (const over of [
+    { messageType: "rich_text" as const, text: "  " },
+    { messageType: "rich_text" as const, attachments: [{ kind: "image" as const, downloadCode: "d", filename: "" }] },
+  ]) expect(decidePrivateTaskIntake(ctx(over))).toMatchObject({ action: "refuse", code: "private_task_text_only" });
+});
+
 test("decision: group needs a mention, reply mode does not widen it", () => {
   expect(decidePrivateTaskIntake(ctx({ conversationKind: "group", mentioned: false }))).toEqual({ action: "ignore" });
   expect(decidePrivateTaskIntake(ctx({ conversationKind: "group", mentioned: true }))).toMatchObject({
