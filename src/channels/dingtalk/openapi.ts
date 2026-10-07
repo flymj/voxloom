@@ -561,14 +561,15 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     if (!input.final) return;
     // The custom template renders its lifecycle from the flowStatus variable,
     // which the streaming endpoint does not drive; persist the terminal state
-    // explicitly once the stream finalizes.
+    // explicitly once the stream finalizes. Render the finalized body even for errors: status 5
+    // in installed templates hides it behind a fixed legacy code-review failure message.
     const settled = await this.#put("/v1.0/card/instances", input.accessToken, {
       outTrackId: input.streamId,
       cardData: {
         cardParamMap: {
           [input.contentKey]: input.content,
           generationMeta: input.error ? "" : input.generationMeta ?? "",
-          flowStatus: input.error ? "5" : "3",
+          flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),
         },

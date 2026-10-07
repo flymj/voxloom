@@ -23,3 +23,13 @@ test("log write failure surfaces as unacked error", () => {
   const sink = new ParentEventSink({ log: { appendBatch: () => { throw new RunEventLogWriteError("disk"); } } as never, taskId: "t", userId: "u", isTerminal: () => false });
   expect(sink.accept({ source: [{ taskId: "t", runRound: 1, sourceSeq: 1 }], events: [{ kind: "status", code: "running" }] })).rejects.toThrow(RunEventLogWriteError);
 });
+
+test("parent failure preserves the concrete bounded reason", async () => {
+ const root = mkdtempSync(join(tmpdir(), "sink-reason-"));
+ try {
+  const log = new RunEventLog(root);
+  const sink = new ParentEventSink({ log, taskId: "t", userId: "u", isTerminal: () => false });
+  await sink.writeFinal("failed", { taskStatus: "failed", text: null, reasonCode: "personal_tools_unavailable" });
+  expect(log.terminal("t")?.event).toMatchObject({ kind: "terminal", code: "failed", reasonCode: "personal_tools_unavailable" });
+ } finally { rmSync(root, { recursive: true, force: true }); }
+});

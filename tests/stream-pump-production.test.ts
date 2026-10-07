@@ -42,7 +42,7 @@ function fixture() {
       ledger.markStreamTerminal(id, version);
     }
   }
-  return { root, id, ledger, log, calls, traces, pump, tick, publish, hangUpdates: () => { updatesHang = true; }, holdFallback: () => { holdFallback = true; }, resolveFallback: () => fallback.resolve() };
+  return { root, id, user, ledger, log, calls, traces, pump, tick, publish, hangUpdates: () => { updatesHang = true; }, holdFallback: () => { holdFallback = true; }, resolveFallback: () => fallback.resolve() };
 }
 
 test("interim timeout waits for actual terminal; fallback survives pump restart and acknowledges durably", async () => {
@@ -126,3 +126,13 @@ for (const [code, label, error] of [["completed", "本轮运行已结束", false
     expect(f.calls.at(-1)?.error).toBe(error);
   });
 }
+
+test("failed card retains public progress and the concrete reason", async () => {
+ const f = fixture();
+ f.publish(1, "已读取机器清单", false);
+ f.log.appendBatch(f.id, f.user, true, [{ source: { taskId: f.id, runRound: 0, sourceSeq: 0 }, event: {kind: "terminal", code: "failed", reasonCode: "personal_tools_unavailable"} }]);
+ f.ledger.publishStreamVersion(f.id, 2, "failure"); f.ledger.markStreamTerminal(f.id, 2);
+ f.pump(); await f.tick();
+ expect(f.calls.at(-1)?.content).toContain("personal_tools_unavailable");
+ expect(f.calls.at(-1)?.content).toContain("已读取机器清单");
+});
