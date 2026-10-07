@@ -61,12 +61,55 @@ Tests: `tests/platform-rooms.test.ts`, console-client `rooms.test.ts`.
 
 ## P5 — Platform-run channels and operator assignment (after owner review)
 
-Boundary change per spec §6. Outline, to be expanded into its own reviewed plan before implementation:
-- Platform channel runs once in the parent (DingTalk stream owned by the platform process, not materialized into tenants).
-- Control-store tables `platform_rooms` (discovered) and `platform_room_assignments` (ownerAccountId, agentId, revision policy, reply/task mode, state, assigned_by/at).
-- Dispatcher admission for platform rooms: trusted inbound identity, run executes under the owner tenant loading the owner's definition read-only (the personal-task precedent), memory workspace keyed by the assignment.
-- Owner visibility and stop control (spec §6.4); operator actions assign/reassign/pause/resume/unbind under 群接入.
-- Migration of tenant-copied provisioned connections into assignments, with the applier's `retired` state and a doctor check.
+Boundary change per spec §6. Not started until the owner has read this section. Everything above (P1-P4) stays valid without it.
+
+### Why it is a boundary change
+
+Today a platform DingTalk channel is copied into every consuming tenant registry by `provision-applier.ts`, each tenant worker runs its own stream for the same app, and rooms discovered there are bound by that tenant to that tenant's Agents. Decision 2 removes the tenant the operator had, so a platform channel can no longer be served through a tenant copy that the operator binds. The channel must run once in the trusted platform parent, its rooms must be platform records, and a room's run must execute under the assigned Agent's owner tenant.
+
+### Facts
+
+| Fact | Where |
+|---|---|
+| Per-tenant materialization of provisioned channels, with client-ID clash checks and a `retired` state. | `src/accounts/provision-applier.ts:192-235`, `src/config/provisions.ts:146` |
+| Inbound dispatch for a tenant: `Dispatcher` resolves the installation for `(provider, connectionId, conversationId)`, admits the sender, builds `hostGrant` for human-triggered events, and routes private-task installations into the channel ledger. | `src/dispatch/dispatcher.ts:656, 1189-1289` |
+| A personal task already executes an Agent owned by another account: the parent loads the owner's definition read-only and runs under the owner's scope in the executor. | `src/accounts/personal-tools/agent-run.ts:37`, `service.ts` `#runViaExecutor` |
+| Group memory for an installation lives in that installation's WorkspaceStore and is the authority (group-memory plan, constraint 1). | `docs/superpowers/plans/2026-09-27-installation-experience-group-memory-1.md` |
+| The platform-private control store holds platform records outside every tenant root (schema v9 after the schedules). | `src/accounts/personal-tools/control-store.ts` |
+
+### P5.1 — Platform records
+
+Control store v10: `platform_rooms(room_id PK, channel_key, provider, connection_id, conversation_id, conversation_kind, display_name, first_seen_at, last_seen_at, UNIQUE(channel_key, conversation_id))` and `platform_room_assignments(room_id PK REFERENCES platform_rooms, owner_account_id, agent_id, revision_policy, pinned_agent_revision NULL, reply_mode, task_mode, web_access_enabled, state CHECK IN ('active','paused','unbound_retained'), pause_reason NULL, assigned_by, assigned_at, revision, updated_at)`. Store methods mirror the tenant `installations` API (list, get, assign, reassign, setState, unbind) plus `pendingRooms()`. Operator-only routes under `/api/admin/v1/platform/rooms/:id/(assign|reassign|pause|resume|unbind)` with revision CAS; `assign` validates the Agent through the P1 catalog (enabled owner, enabled local Agent with the packs the room needs).
+
+### P5.2 — Platform channel runtime
+
+The parent runs one `DingTalkChannel` per non-retired platform channel provision, owned by the platform process, using the provision's credentials from the platform credential store. Discovery writes `platform_rooms`. The applier stops materializing platform channels into tenants (new provisions only; existing copies are handled by the migration in P5.5). A tenant-owned DingTalk application keeps working exactly as today.
+
+### P5.3 — Admission and execution for a platform room
+
+A message in an assigned, active room is admitted by the parent with the existing trusted-inbound rules (`humanTriggeredEvent`, sender identity from the channel, no identity from text). The run is built like a personal task of kind `platform_room`: the owner's current definition loaded read-only (or the pinned revision when the policy pins), the owner's knowledge scope and skills, `telemetry.source = "conversation"` with the platform room id, and execution in the owner tenant's executor path, never in the parent. Replies return to the room through the platform channel. `hostGrant` for human-triggered turns carries the platform room as its installation reference so `host_skills`, routine and robot-push grants keep their current eligibility rules; nothing widens them.
+
+Group memory: the room's WorkspaceStore is keyed by `platform:<room_id>` under the platform root, not under any owner tenant, so a reassignment keeps the group's memory with the group and never moves one owner's data into another owner's root. The memory lifecycle operator entries from the group-memory plan attach to the room under 群接入.
+
+Private-task mode (`task_mode = private_task`) in a platform room routes a member's mention into a caller-private personal task through the existing channel ledger path, with the platform room as the source; the P1 grants do not apply to rooms (a room is served by assignment alone), and a caller-private task keeps its own admission rules.
+
+### P5.4 — Owner visibility and consent
+
+The owner's Agent workspace destinations tab lists platform rooms assigned to the Agent, read-only (channel, room name, state), through a parent-only `GET /api/auth/v1/agents/:id/platform-rooms`. The owner may stop serving a room (`POST .../platform-rooms/:roomId/stop`), which sets the assignment to `paused` with `pause_reason = owner_stopped` and returns the room to the operator's pending list; the owner cannot reassign or unbind. Disabling the Agent pauses all its assignments with `pause_reason = agent_disabled`.
+
+### P5.5 — Migration of tenant-copied channels
+
+One-shot, operator-run `voxloom platform migrate-channels --dry-run|--apply`: for each tenant whose provisions state names a provisioned connection, read its installations on that connection, create the `platform_rooms` and `platform_room_assignments` rows with the same Agent, policy and modes, copy the installation's WorkspaceStore (group memory) to `platform:<room_id>` with a digest check, then mark the tenant copy `retired` in the provisions state so the applier disables it on the next reconcile. The tenant copy is deleted only by a later explicit `--purge`, so the step is reversible until then. `doctor` gains a check that every assignment has a readable room workspace and that no tenant still runs a non-retired copy of a platform channel.
+
+### Tests
+
+`tests/platform-rooms-store.test.ts`, `tests/platform-channel-runtime.test.ts` (one stream per provision; a tenant-owned app untouched), `tests/platform-room-dispatch.test.ts` (admission, owner-tenant execution with a fixture executor, reply path, memory workspace location, reassignment keeps memory), `tests/platform-room-owner.test.ts` (owner view, stop control, disabled Agent pauses), `tests/platform-migrate-channels.test.ts` (dry-run plan, apply, idempotent re-run, retired copy disabled, doctor check), and the existing group-memory and dispatcher suites unchanged.
+
+### Risks the owner should weigh before approving
+
+- The DingTalk stream for a platform app moves from N tenant workers to the parent process; a parent restart interrupts every platform room at once.
+- Running the owner's Agent for a room the owner did not bind means the owner's model credentials and knowledge scope are used on the operator's decision; the owner's stop control (P5.4) is the only consent mechanism.
+- The migration copies group memory databases across roots; it must be rehearsed on a backup first.
 
 ## Definition of done (P1-P4)
 

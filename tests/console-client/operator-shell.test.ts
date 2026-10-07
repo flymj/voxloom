@@ -5,7 +5,7 @@ type H = Awaited<ReturnType<typeof harness>>;
 const primary = (h: H) => h.root.querySelectorAll("nav").find((node: any) => node.getAttribute("aria-label") === "主要导航")!;
 const navLabels = (h: H) => primary(h).querySelectorAll("button").map((b: any) => b.children.filter((c: any) => c.tagName === "#text" || c.className !== "nav-count").map((c: any) => c.textContent).join("") || b.textContent);
 const mounted = (h: H) => h.root.querySelectorAll("*").filter((node: any) => node.getAttribute("data-feature")).map((node: any) => node.getAttribute("data-feature"));
-const emptyRead = (path: string) => path.includes("/provisions") ? Response.json({ revision: 1, providers: [], channels: [], knowledge: [] }) : path.includes("/agent-catalog") ? Response.json({ agents: [] }) : Response.json([]);
+const emptyRead = (path: string) => path.endsWith("/platform/rooms") ? Response.json({ pending: [], active: [], unknown: [], truncated: false }) : path.includes("/provisions") ? Response.json({ revision: 1, providers: [], channels: [], knowledge: [] }) : path.includes("/agent-catalog") ? Response.json({ agents: [] }) : Response.json([]);
 
 async function operator(hash: string, extra?: (path: string, init: any) => Promise<Response> | undefined) {
   const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: (path, init) => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : extra?.(path, init) ?? (path.includes("/admin/") || path.startsWith("/api/admin") ? Promise.resolve(emptyRead(path)) : undefined) });
@@ -56,11 +56,12 @@ describe("operator shell", () => {
     const active = primary(h).querySelectorAll("button").filter((b: any) => b.className.includes("active")).map((b: any) => b.textContent);
     expect(active).toHaveLength(1); expect(active[0]).toContain("运行与健康");
   });
-  test("the 群接入 page is a placeholder that makes no request, and its badge slot stays hidden", async () => {
+  test("the 群接入 page reads only the rooms list, and its badge stays hidden at 0", async () => {
     const h = await operator("#rooms");
-    const before = h.calls.length;
-    expect(h.root.textContent).toContain("P4");
-    expect(h.calls.slice(before)).toEqual([]);
+    expect(h.root.textContent).toContain("当前没有待分配或已接入的群");
+    const reads = h.calls.filter(c => c.path.includes("/platform/"));
+    expect(reads.some(c => c.path.endsWith("/platform/rooms"))).toBe(true);
+    expect(h.calls.filter(c => c.init.method && c.init.method !== "GET" && !c.path.endsWith("/login"))).toEqual([]);
     const badge = h.root.querySelectorAll("*").find((node: any) => node.className === "nav-count" && node.parentNode?.textContent.startsWith("群接入"))!;
     expect(badge.hidden).toBe(true);
   });

@@ -7,6 +7,7 @@ import { collectPlatformHealth, HEALTH_EXCEPTION_CAP, type PersonalHealthPort } 
 import { handleAccountAdminRequest } from "../src/accounts/admin-api.ts";
 import { proxyAccountRequest } from "../src/accounts/gateway.ts";
 import { ensureLocalAutomationResources } from "../src/automation/scheduler.ts";
+import { collectPlatformRooms } from "../src/admin/platform-rooms.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsStateRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -102,6 +103,8 @@ test("pending rooms: discovered conversations on provisioned connections without
   for (const [id, conn] of [["g1", connection], ["g2", connection], ["g3", other]] as const) f.b.discover({ provider: "dingtalk", connectionId: conn.connectionId, conversationId: id, conversationKind: "group", displayName: id, seenAt: NOW });
   const health = collectPlatformHealth({ accounts: f.accounts, paths: f.paths, now: NOW + 1_000 });
   expect(health.rooms.pending).toBe(2);
+  // One definition: the 群接入 page's collector says the same.
+  expect(collectPlatformRooms({ accounts: f.accounts, paths: f.paths, now: NOW + 1_000 }).pending).toHaveLength(health.rooms.pending);
 });
 test("exceptions are capped at 200 and the cap is reported", async () => {
   const f = await fixture();

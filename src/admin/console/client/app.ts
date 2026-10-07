@@ -683,13 +683,15 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         try {
           const value = await request(path, options); guard();
           if (path === "/platform/health" && audience === "operator" && (!options?.method || options.method === "GET")) { roomsEpoch++; showRooms(roomsPending(value)); }
+          // The rooms page's own list is the same definition as health's rooms.pending: while it is open, it feeds the badge.
+          if (path === "/platform/rooms" && audience === "operator" && (!options?.method || options.method === "GET")) { roomsEpoch++; showRooms(Array.isArray((value as { pending?: unknown } | null)?.pending) ? (value as { pending: unknown[] }).pending.length : 0); }
           if (path === personalTasksBase + "/summary" && (!options?.method || options.method === "GET")) { attentionEpoch++; showAttention(attentionCount(value)); }
           // A personal-task command changes what needs attention; the badge must not wait for navigation.
           // On My tasks the page re-reads the summary right after the command, which updates the badge.
           else if (options?.method && options.method !== "GET" && path.startsWith(personalTasksBase) && !tasksPageActive()) void refreshAttention();
           return value;
         }
-        catch (error) { guard(); if (path === personalTasksBase + "/summary") { attentionEpoch++; showAttention(0); } if (path === "/platform/health" && audience === "operator") { roomsEpoch++; showRooms(0); } throw error; }
+        catch (error) { guard(); if (path === personalTasksBase + "/summary") { attentionEpoch++; showAttention(0); } if ((path === "/platform/health" || path === "/platform/rooms") && audience === "operator") { roomsEpoch++; showRooms(0); } throw error; }
       },
       notify: message => { guard(); notice(message); },
       navigate: hash => { guard(); void navigate(hash); },
@@ -778,7 +780,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     }
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
     if (!tasksPageActive() && value.page !== "home") void refreshAttention();
-    if (!participant && !(value.page === "feature" && value.key === "healthExceptions")) void refreshRooms();
+    if (!participant && !(value.page === "feature" && (value.key === "healthExceptions" || value.key === "rooms"))) void refreshRooms();
     if (value.page === "feature") { listUI = null; renderFeature(value); return; }
     if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id); return; }
     if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }
