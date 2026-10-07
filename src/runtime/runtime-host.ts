@@ -20,6 +20,7 @@ import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
 import type { TelemetrySource } from "../telemetry/store.ts";
 import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
+import { mergeDefaultProviderScope, resolveDefaultProviderSkillRootsForRoot } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { RobotPushBroker, robotPushInstruction } from "../notify/robot-push-broker.ts";
@@ -1962,9 +1963,13 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.agentId === undefined && (input.skills?.length ?? 0) > 0) {
       throw new Error("Agent identity is required for selected skills");
     }
-    const skillScope = input.agentId === undefined
-      ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] }
+    const customSkillScope = input.agentId === undefined
+      ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] as string[] }
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
+    const skillScope = mergeDefaultProviderScope(
+      customSkillScope.roots,
+      resolveDefaultProviderSkillRootsForRoot(this.#paths.root),
+    );
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);
     const groupMemory = this.#groupMemoryGrant(input, clientRequestId);

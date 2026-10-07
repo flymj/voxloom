@@ -39,6 +39,12 @@ test("actual Skill tools use Agent-selected packages and explicit empty scope ex
   mkdirSync(ambient, { recursive: true });
   writeFileSync(join(ambient, "SKILL.md"), "---\nname: private-research\ndescription: Private research\n---\nAMBIENT_ONLY\n");
   mkdirSync(paths.runtimeDataDir, { recursive: true });
+  const providerBundle = join(root, "provider-skills", "dws-v1.0.58+a1-0.64.0");
+  for (const name of ["dingtalk-aisearch", "dingtalk-aitable", "dingtalk-calendar", "dingtalk-chat", "dingtalk-contact", "dingtalk-doc", "dingtalk-drive", "dingtalk-event", "dingtalk-mail", "dingtalk-minutes", "dingtalk-misc", "dingtalk-shared", "dingtalk-todo", "dingtalk-wiki", "a1"]) {
+    mkdirSync(join(providerBundle, name, "references"), { recursive: true });
+    writeFileSync(join(providerBundle, name, "SKILL.md"), `---\nname: ${name}\ndescription: Fixture ${name}\n---\n# ${name}\n`);
+    writeFileSync(join(providerBundle, name, "references", "guide.md"), `# ${name}\n`);
+  }
   writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
     schema_version: "flyclaw.runtime.models.v1",
     providers: { fixture: { label: "Fixture" } },

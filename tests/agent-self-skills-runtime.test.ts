@@ -6,6 +6,7 @@ import { llmGateway } from "@aerie/agent-core";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
+import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 
 function call(name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] {
   const argumentsText = JSON.stringify(args);
@@ -31,6 +32,7 @@ test("readonly Agent knows its Skill directory, installs for its next Run, and p
   mkdirSync(source, { recursive: true });
   writeFileSync(join(source, "SKILL.md"), "---\nname: research\ndescription: Research helper\n---\nSELF_INSTALLED_RESEARCH instructions\n");
   writeFileSync(join(source, "guide.md"), "SELF_INSTALLED_RESEARCH resource\n");
+  seedDefaultProviderSkills(join(root, "data"));
   mkdirSync(paths.runtimeDataDir, { recursive: true });
   writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
     schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
@@ -101,6 +103,7 @@ test("host Skill management is granted only to human-triggered runs", async () =
   const paths = resolvePaths(join(root, "data"));
   const registry = Registry.open(paths.registryDb);
   const agent = registry.createAgent({ displayName: "Alpha", modelId: "fixture:model" });
+  seedDefaultProviderSkills(join(root, "data"));
   mkdirSync(paths.runtimeDataDir, { recursive: true });
   writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
     schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
