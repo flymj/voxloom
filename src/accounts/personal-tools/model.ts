@@ -7,7 +7,7 @@
  */
 /** Explicit implementation epoch, not a caller-selectable catalog version. */
 export const PERSONAL_ACTION_CATALOG_REVISION = 1;
-export type PersonalProvider = "a1" | "dws";
+export type PersonalProvider = "a1" | "dws" | "github";
 export type PersonalActionId =
   | "a1.workitem.get" | "a1.ci.run.get" | "acode.project.get"
   | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create";
@@ -18,7 +18,7 @@ export interface PersonalExternalIdentity {
   organizationId: string | null;
 }
 export interface PersonalCapability {
-  id: "a1" | "acode" | "dws";
+  id: "a1" | "acode" | "dws" | "github";
   ready: boolean;
   reason: string | null;
 }
@@ -59,7 +59,7 @@ export type PersonalClaimAuthority = "allowed" | "cancel" | "unavailable";
 export type PersonalHealthResult =
   | { status: "verified"; identity: PersonalExternalIdentity; capabilities: PersonalCapability[] }
   | { status: "identity_mismatch" }
-  | { status: "unavailable" };
+  | { status: "unavailable"; reason?: string };
 
 /** Durable, nonsecret auth-session fence. Never carries a challenge, code, URL, path or provider output. */
 export type PersonalAuthSessionStatus = "active" | "completed" | "cancelled" | "failed" | "expired";

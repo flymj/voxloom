@@ -204,6 +204,8 @@ const trialVars = {
   VOXLOOM_EXECUTOR_LINK_DIR: "/Library/Application Support/VoxLoom/link",
   VOXLOOM_EXECUTOR_LINK_GROUP: "voxloom-link",
   VOXLOOM_EXECUTOR_MODE: "local",
+  VOXLOOM_A1_BINARY: "/Users/alice/bin/a1", VOXLOOM_A1_SHA256: "a".repeat(64),
+  VOXLOOM_GH_BINARY: "/Users/alice/bin/gh", VOXLOOM_GH_SHA256: "b".repeat(64),
   VOXLOOM_EXECUTOR_LINK_GROUP_GID: "20",
   VOXLOOM_EXECUTOR_SECRET_FILE: "/Users/alice/.voxloom/control/executor-link-secret",
   VOXLOOM_DWS_BINARY: "/Users/alice/bin/dws",

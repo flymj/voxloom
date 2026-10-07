@@ -97,7 +97,7 @@ function route(path: string, method: string): Route {
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
   const account = /^\/api\/auth\/v1\/personal-accounts\/([^/]+)(?:\/(authorize|check))?$/.exec(path);
-  if (account && (account[1] === "a1" || account[1] === "dws")) {
+  if (account && (account[1] === "a1" || account[1] === "dws" || account[1] === "github")) {
     if (method === "DELETE" && account[2] === undefined) return { kind: "revoke", provider: account[1] };
     if (method === "POST" && (account[2] === "authorize" || account[2] === "check")) return { kind: account[2], provider: account[1] };
   }

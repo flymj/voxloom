@@ -1,0 +1,172 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
+
+const cleanup: (() => void)[] = [];
+afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "native-accounts-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
+  cleanup.push(() => store.close());
+  return { root, store };
+}
+test("GitHub is an independent account, and old a1/DWS generations remain separate", () => {
+  const { store } = fixture(); const user = randomUUID();
+  expect(store.accounts(user).map(a => a.provider)).toEqual(["a1", "dws", "github"]);
+  const { session } = store.reserveAuthSession(user, "github", 60_000);
+  expect(session.provider).toBe("github");
+  expect(store.accounts(user).every(a => a.generation === 0)).toBe(true);
+});
+test("a1 and GitHub auth directories are private and separated by user and generation", () => {
+  const { root } = fixture(); const dirs = createPersonalCredentialDirs(root); const a = randomUUID(), b = randomUUID();
+  const paths = [dirs.ensureGenerationDir(a, "a1", 1), dirs.ensureGenerationDir(a, "github", 1), dirs.ensureGenerationDir(b, "github", 1)];
+  expect(new Set(paths.map(p => p.dir)).size).toBe(3);
+  for (const p of paths) expect(statSync(p.dir).mode & 0o777).toBe(0o700);
+});
+
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { createNativeAccountRuntime } from "../src/accounts/personal-tools/native-account-runtime.ts";
+import { NativeAccountLifecycle, parseNativeIdentity, parseGithubPrompt } from "../src/accounts/personal-tools/native-account-auth.ts";
+
+test("native identity and device prompts accept provider evidence without treating login text as identity", () => {
+  expect(parseNativeIdentity("a1", '{"emp_id":"181906","name":"Fixture"}')).toMatchObject({ subjectId: "181906", displayName: "Fixture" });
+  expect(parseNativeIdentity("github", '{"id":123,"login":"fixture"}')).toMatchObject({ subjectId: "123", displayName: "fixture" });
+  expect(() => parseNativeIdentity("github", '{"success":true}')).toThrow();
+  expect(parseGithubPrompt('! First copy your one-time code: ABCD-1234')).toMatchObject({ kind: "github_device", userCode: "ABCD-1234" });
+});
+
+function nativeFixture(provider: "a1" | "github", script: string) {
+  const { root, store } = fixture();
+  const binary = join(root, "fake-cli"); writeFileSync(binary, '#!/bin/sh\nset -eu\n' + script, { mode: 0o700 });
+  const prefix = provider === "a1" ? "A1" : "GH";
+  const runtime = createNativeAccountRuntime({ platformRoot: root, store, provider, env: {
+    [`VOXLOOM_${prefix}_BINARY`]: binary, [`VOXLOOM_${prefix}_SHA256`]: createHash("sha256").update(readFileSync(binary)).digest("hex"),
+  } });
+  const lifecycle = new NativeAccountLifecycle(store, runtime);
+  return { root, store, lifecycle, runtime };
+}
+async function connected(lifecycle: NativeAccountLifecycle, user: string, session: string) {
+  const end = Date.now() + 8000;
+  for (;;) {
+    const view = lifecycle.authSession(user, session);
+    if (view.status === "connected" || view.status === "failed" || view.status === "cancelled") return view;
+    if (Date.now() > end) throw new Error("login timeout");
+    await Bun.sleep(10);
+  }
+}
+test("real native GitHub child binds only its user's generation and supports check and revoke", async () => {
+  const f = nativeFixture("github", `case "$1 $2" in
+    'auth login') printf '! First copy your one-time code: ABCD-1234\\n' >&2; printf 'github-private-fixture' > "$GH_CONFIG_DIR/hosts.yml" ;;
+    'api --hostname') printf '{"id":123,"login":"fixture"}' ;;
+    *) exit 4 ;;
+  esac\n`);
+  try {
+    const a = randomUUID(), b = randomUUID();
+    const session = await f.lifecycle.authorize(a);
+    expect((await connected(f.lifecycle, a, session.sessionId)).status).toBe("connected");
+    expect(f.store.accounts(a).find(account => account.provider === "github")).toMatchObject({ state: "connected", identity: { subjectId: "123" } });
+    expect(f.store.accounts(b).find(account => account.provider === "github")).toMatchObject({ state: "not_connected" });
+    expect(await f.lifecycle.check(a)).toMatchObject({ state: "connected", capabilities: [{ id: "github", ready: true }] });
+    expect(await f.lifecycle.revoke(a)).toMatchObject({ state: "not_connected", identity: null });
+  } finally { await f.lifecycle.drain(); }
+});
+test("failed native login preserves the previous account and returns a concrete failure code", async () => {
+  const f = nativeFixture("github", 'exit 7\n');
+  try {
+    const user = randomUUID(); const session = await f.lifecycle.authorize(user);
+    expect(await connected(f.lifecycle, user, session.sessionId)).toMatchObject({ status: "failed", errorCode: "github_login_exit_7" });
+    expect(f.store.hasUnreleasedProviderClaim(user, "github")).toBe(false);
+    expect(f.store.accounts(user).find(a => a.provider === "github")!.state).toBe("not_connected");
+  } finally { await f.lifecycle.drain(); }
+});
+
+test("v7 migration retains active generations and foreign-key references", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "native-account-migration-"))); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  // Frozen pre-extension schema also works in fresh clones of either independent history.
+  const schema = readFileSync(new URL('./fixtures/personal-control-v7.sql', import.meta.url), 'utf8');
+  const dir = join(root, 'control'); mkdirSync(dir, { mode: 0o700 });
+  const actual = join(dir, 'personal-tools.sqlite');
+  const user = randomUUID(), identity = JSON.stringify({ subjectId: "original", displayName: "Original", organizationId: null });
+  const db = new Database(actual); db.exec(schema);
+  db.query("INSERT INTO personal_accounts(user_id,provider,counter,generation,state,identity_json,capabilities_json) VALUES(?,'a1',1,1,'connected',?,?)").run(user, identity, JSON.stringify([{ id: "a1", ready: true, reason: null }, { id: "acode", ready: true, reason: null }]));
+  db.query("INSERT INTO personal_provider_fences(user_id,provider,counter) VALUES(?,'a1',1)").run(user);
+  db.query("INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,created_at) VALUES('old-ticket','old-owner',?,'a1',1,'health','reserved',1)").run(user);
+  db.close(); chmodSync(actual, 0o600);
+  const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
+  try {
+    expect(store.accounts(user).map(a => a.provider)).toContain("github");
+    expect(store.accounts(user).find(a => a.provider === "a1")).toMatchObject({ state: "connected", generation: 1, identity: { subjectId: "original" } });
+    expect(store.hasUnreleasedProviderClaim(user, "a1")).toBe(true);
+    const check = new Database(actual, { readonly: true }); try { expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]); } finally { check.close(); }
+  } finally { store.close(); }
+});
+
+async function waiting(lifecycle: NativeAccountLifecycle, user: string, id: string) {
+  for (let n = 0; n < 500; n++) {
+    const view = lifecycle.authSession(user, id);
+    if (view.status === "awaiting_user") return view;
+    if (view.status === "failed") throw new Error(view.errorCode!);
+    await Bun.sleep(10);
+  }
+  throw new Error("prompt timeout");
+}
+test("a1 callback is owner-bound, once-only, and cancellation closes the native child", async () => {
+  let calls = 0;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { calls++; return new Response("ok"); } });
+  const redirect = `http://127.0.0.1:${server.port}/callback`;
+  const query = new URLSearchParams({ client_id: "fixture", code_challenge: "a".repeat(43), code_challenge_method: "S256", redirect_uri: redirect, response_type: "code", scope: "fixture", state: "fixture-state" });
+  const f = nativeFixture("a1", `printf '%s\\n' 'Opening browser for BUC login...' 'Could not open browser. Please visit:' 'https://login.alibaba-inc.com/oauth2/auth.htm?${query}' 'Waiting for authorization...'\nsleep 60\n`);
+  try {
+    const user = randomUUID(), session = await f.lifecycle.authorize(user);
+    await waiting(f.lifecycle, user, session.sessionId);
+    const callback = `${redirect}?state=fixture-state&code=fixture-code`;
+    await expect(f.lifecycle.callback(randomUUID(), session.sessionId, callback)).rejects.toThrow();
+    await expect(f.lifecycle.callback(user, session.sessionId, `${redirect}?state=wrong&code=fixture-code`)).rejects.toThrow();
+    expect(calls).toBe(0);
+    await f.lifecycle.callback(user, session.sessionId, callback);
+    await expect(f.lifecycle.callback(user, session.sessionId, callback)).rejects.toThrow();
+    expect(calls).toBe(1);
+    await f.lifecycle.cancelAuth(user, session.sessionId);
+    expect(f.store.hasUnreleasedProviderClaim(user, "a1")).toBe(false);
+    expect(f.lifecycle.authSession(user, session.sessionId).status).toBe("cancelled");
+    await expect(f.lifecycle.callback(user, session.sessionId, callback)).rejects.toThrow();
+  } finally { server.stop(true); await f.lifecycle.drain(); }
+});
+test("expired a1 authorization cannot forward a callback", async () => {
+  const query = new URLSearchParams({ client_id: "fixture", code_challenge: "a".repeat(43), code_challenge_method: "S256", redirect_uri: "http://127.0.0.1:12345/callback", response_type: "code", scope: "fixture", state: "fixture-state" });
+  const f = nativeFixture("a1", `printf '%s\\n' 'Opening browser for BUC login...' 'Could not open browser. Please visit:' 'https://login.alibaba-inc.com/oauth2/auth.htm?${query}' 'Waiting for authorization...'\nsleep 60\n`);
+  try {
+    const user = randomUUID(), session = await f.lifecycle.authorize(user);
+    await waiting(f.lifecycle, user, session.sessionId);
+    f.store.stopAuthSession(user, session.sessionId, "expired", "a1_auth_expired");
+    await expect(f.lifecycle.callback(user, session.sessionId, "http://127.0.0.1:12345/callback?state=fixture-state&code=fixture-code")).rejects.toThrow();
+    expect(f.lifecycle.authSession(user, session.sessionId)).toMatchObject({ status: "expired", errorCode: "a1_auth_expired" });
+  } finally { await f.lifecycle.drain(); }
+});
+
+test("revoke waits for an aborted health check and still removes credentials", async () => {
+  const f = nativeFixture("github", `case "$1 $2" in
+    'auth login') printf 'fixture' > "$GH_CONFIG_DIR/hosts.yml" ;;
+    'api --hostname') if [ -f "$GH_CONFIG_DIR/checked" ]; then printf 'started' > "$GH_CONFIG_DIR/check-started"; sleep 60; fi; touch "$GH_CONFIG_DIR/checked"; printf '{"id":123,"login":"fixture"}' ;;
+  esac\n`);
+  try {
+    const user = randomUUID(), session = await f.lifecycle.authorize(user);
+    expect((await connected(f.lifecycle, user, session.sessionId)).status).toBe("connected");
+    const directory = f.runtime.dirs.ensureGenerationDir(user, "github", 1);
+    const check = f.lifecycle.check(user).catch(() => {});
+    for (let i = 0; i < 500; i++) {
+      try { readFileSync(join(directory.config, "check-started")); break; } catch { await Bun.sleep(10); }
+    }
+    expect(await f.lifecycle.revoke(user)).toMatchObject({ state: "not_connected" });
+    await check;
+    expect(f.store.hasUnreleasedProviderClaim(user, "github")).toBe(false);
+    expect(() => statSync(directory.dir)).toThrow();
+  } finally { await f.lifecycle.drain(); }
+});

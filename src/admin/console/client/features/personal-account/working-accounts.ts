@@ -4,31 +4,31 @@ import { rehearsalBanner } from "../personal-tasks/rehearsal.ts";
 import { boolean, dateText, identity, integer, nullableInteger, oneOf, providers, record, scrub, text, uuid, type Identity, type Provider } from "./metadata.ts";
 
 interface Runtime { runMode: "unsandboxed" | "sandboxed"; ready: boolean; reason: string | null }
-interface Account { rehearsal: boolean; provider: Provider; generation: number; state: "not_connected" | "connected" | "expired" | "revoking" | "unsupported"; identity: Identity | null; checkedAt: number | null; capabilities: { id: "a1" | "acode" | "dws"; ready: boolean; reason: string | null }[]; runtime: Runtime | null }
+interface Account { rehearsal: boolean; provider: Provider; generation: number; state: "not_connected" | "connected" | "expired" | "revoking" | "unsupported"; identity: Identity | null; checkedAt: number | null; capabilities: { id: "a1" | "acode" | "dws" | "github"; ready: boolean; reason: string | null }[]; runtime: Runtime | null }
 function runtimeOf(value: unknown): Runtime | null {
   if (value === undefined) return null;
   const row = record(value), reason = row.reason === null ? null : text(row.reason, 64);
   return { runMode: oneOf(row.runMode, ["unsandboxed", "sandboxed"] as const), ready: boolean(row.ready), reason };
 }
 function accounts(value: unknown): Account[] {
-  if (!Array.isArray(value) || value.length !== 2) throw new Error("Invalid accounts");
+  if (!Array.isArray(value) || value.length < 2 || value.length > providers.length) throw new Error("Invalid accounts");
   const seen = new Set<string>();
   return value.map(item => {
     const row = record(item), provider = oneOf(row.provider, providers);
     if (seen.has(provider)) throw new Error("Invalid accounts"); seen.add(provider);
-    const allowed = provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const;
+    const allowed = provider === "a1" ? ["a1", "acode"] as const : [provider] as const;
     if (!Array.isArray(row.capabilities) || row.capabilities.length !== allowed.length) throw new Error("Invalid accounts");
     const capabilities = row.capabilities.map(item => { const cap = record(item); const reason = cap.reason === null ? null : text(cap.reason, 512); return { id: oneOf(cap.id, allowed), ready: boolean(cap.ready), reason }; });
     if (new Set(capabilities.map(cap => cap.id)).size !== allowed.length) throw new Error("Invalid accounts");
     if (row.rehearsal !== undefined && row.rehearsal !== true) throw new Error("Invalid accounts");
-    return { rehearsal: row.rehearsal === true, provider, generation: integer(row.generation), state: oneOf(row.state, ["not_connected", "connected", "expired", "revoking", "unsupported"] as const), identity: identity(row.identity), checkedAt: nullableInteger(row.checkedAt), capabilities, runtime: provider === "dws" ? runtimeOf(row.runtime) : null };
+    return { rehearsal: row.rehearsal === true, provider, generation: integer(row.generation), state: oneOf(row.state, ["not_connected", "connected", "expired", "revoking", "unsupported"] as const), identity: identity(row.identity), checkedAt: nullableInteger(row.checkedAt), capabilities, runtime: runtimeOf(row.runtime) };
   });
 }
 
 /** Owner-only device prompt. Links are accepted only for the official DingTalk verification page. */
 interface DeviceStep { userCode: string; verificationUrl: string; verificationCompleteUrl: string }
 type SessionStatus = "starting" | "awaiting_user" | "verifying" | "connected" | "failed" | "expired" | "cancelled";
-interface DeviceSession { sessionId: string; status: SessionStatus; expiresAt: number; step: DeviceStep | null; errorCode: string | null }
+interface DeviceSession { provider: Provider; sessionId: string; status: SessionStatus; expiresAt: number; step: DeviceStep | null; errorCode: string | null }
 const VERIFY = "https://login.dingtalk.com/oauth2/device/verify.htm";
 function verifyUrl(value: unknown): string {
   const url = text(value, 8192);
@@ -40,19 +40,30 @@ function verifyUrl(value: unknown): string {
 function deviceSession(value: unknown): DeviceSession {
   const row = record(value);
   if (Object.keys(row).some(key => !["sessionId", "provider", "status", "expiresAt", "step", "errorCode"].includes(key))) throw new Error("Invalid session");
-  if (row.provider !== "dws") throw new Error("Invalid session");
+  const provider = oneOf(row.provider, providers);
   const state = oneOf(row.status, ["starting", "awaiting_user", "verifying", "connected", "failed", "expired", "cancelled"] as const);
   let step: DeviceStep | null = null;
   if (row.step !== null) {
     const raw = record(row.step);
-    if (Object.keys(raw).some(key => !["kind", "userCode", "verificationUrl", "verificationCompleteUrl"].includes(key)) || raw.kind !== "dws_device") throw new Error("Invalid session");
-    const userCode = text(raw.userCode, 128);
-    if (!/^[\x21-\x7e]+$/.test(userCode)) throw new Error("Invalid session");
-    step = { userCode, verificationUrl: verifyUrl(raw.verificationUrl), verificationCompleteUrl: verifyUrl(raw.verificationCompleteUrl) };
+    if (provider === "a1") {
+      if (raw.kind !== "a1_callback") throw new Error("Invalid session");
+      const url = text(raw.authorizationUrl, 8192);
+      if (!url.startsWith("https://login.alibaba-inc.com/oauth2/auth.htm?")) throw new Error("Invalid session");
+      step = { userCode: "", verificationUrl: url, verificationCompleteUrl: url };
+    } else if (provider === "github") {
+      if (raw.kind !== "github_device" || raw.verificationUrl !== "https://github.com/login/device") throw new Error("Invalid session");
+      const userCode = text(raw.userCode, 9); if (!/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(userCode)) throw new Error("Invalid session");
+      step = { userCode, verificationUrl: raw.verificationUrl, verificationCompleteUrl: raw.verificationUrl };
+    } else {
+      if (Object.keys(raw).some(key => !["kind", "userCode", "verificationUrl", "verificationCompleteUrl"].includes(key)) || raw.kind !== "dws_device") throw new Error("Invalid session");
+      const userCode = text(raw.userCode, 128);
+      if (!/^[\x21-\x7e]+$/.test(userCode)) throw new Error("Invalid session");
+      step = { userCode, verificationUrl: verifyUrl(raw.verificationUrl), verificationCompleteUrl: verifyUrl(raw.verificationCompleteUrl) };
+    }
   }
   if (state === "awaiting_user" && step === null) throw new Error("Invalid session");
   const errorCode = row.errorCode === null ? null : text(row.errorCode, 64);
-  return { sessionId: uuid(row.sessionId), status: state, expiresAt: integer(row.expiresAt), step, errorCode };
+  return { provider, sessionId: uuid(row.sessionId), status: state, expiresAt: integer(row.expiresAt), step, errorCode };
 }
 
 const states = { not_connected: "未连接", connected: "已连接", expired: "已过期", revoking: "撤销中", unsupported: "暂不支持" };
@@ -65,6 +76,8 @@ export function capabilityText(cap: { ready: boolean; reason: string | null }): 
   return detail === null ? "不可用" : "不可用（" + detail + "）";
 }
 const notReady: Record<string, string> = {
+  a1_binary_unconfigured: "尚未配置 a1 程序", a1_binary_invalid: "a1 程序不可用", a1_binary_mismatch: "a1 程序校验不一致",
+  github_binary_unconfigured: "尚未配置 GitHub CLI", github_binary_invalid: "GitHub CLI 不可用", github_binary_mismatch: "GitHub CLI 校验不一致",
   dws_binary_unconfigured: "管理员尚未配置 DWS 程序", dws_binary_invalid: "DWS 程序文件不可用", dws_binary_mismatch: "DWS 程序校验不一致",
   dws_sandbox_unavailable: "此平台暂不支持沙箱运行", dws_sandbox_setting_invalid: "沙箱设置无效", dws_credential_root_invalid: "授权目录不可用",
 };
@@ -94,7 +107,7 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
   header.append(el("h2", "", "工作账号"), el("span", "", "用到哪项，再连接哪项"));
   const retry = button("重新读取工作账号", () => { if (current() && available()) void refresh(); }, "text-btn"); header.append(retry);
   const shield = el("div", "account-note"); shield.append(icon("shield"), el("span", "", "连接账号不会自动允许发送、修改或发布。任务涉及对外操作时，会展示具体内容，等待你单独确认。"));
-  node.append(header, mode, message, content, note("a1 + acode：账号连接暂未开放，开放后在此一键连接。", "hint account-unavailable"), shield);
+  node.append(header, mode, message, content, shield);
   if (operator) { retry.remove(); message.textContent = "平台模式不能读取个人工作账号，请使用个人账号登录。"; }
 
   // ---- commands (DWS only) ----------------------------------------------------------------
@@ -105,21 +118,21 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
     try { await task(); } catch { if (current()) say("操作未完成，请稍后重试；连接状态以刷新后的结果为准。"); }
     finally { if (current()) { acting = false; render(); } }
   }
-  function connect() {
+  function connect(provider: Provider) {
     void command(async () => {
-      const raw = await ctx.request(ACCOUNTS + "/dws/authorize", { method: "POST", body: {} });
+      const raw = await ctx.request(ACCOUNTS + "/" + provider + "/authorize", { method: "POST", body: {} });
       if (!current()) return;
       let session: DeviceSession;
       try { session = deviceSession(raw); } catch { say("授权信息无效，请重新连接。"); return; }
       adopt(session);
     });
   }
-  const check = () => void command(async () => { await ctx.request(ACCOUNTS + "/dws/check", { method: "POST", body: {} }); if (current()) { acting = false; await refresh(); } });
-  function disconnect() {
+  const check = (provider: Provider) => void command(async () => { await ctx.request(ACCOUNTS + "/" + provider + "/check", { method: "POST", body: {} }); if (current()) { acting = false; await refresh(); } });
+  function disconnect(provider: Provider) {
     void command(async () => {
-      const answer = await ctx.dialogs.ask("断开 DWS", "断开后会删除服务器上保存的 DWS 授权，需要时可重新连接。", [["back", "返回"], ["confirm", "断开"]] as const, "back");
+      const answer = await ctx.dialogs.ask("断开 " + provider, "断开后会删除服务器上保存的该帐号授权，需要时可重新连接。", [["back", "返回"], ["confirm", "断开"]] as const, "back");
       if (!current() || answer !== "confirm") return;
-      await ctx.request(ACCOUNTS + "/dws", { method: "DELETE" });
+      await ctx.request(ACCOUNTS + "/" + provider, { method: "DELETE" });
       if (current()) { acting = false; await refresh(); }
     });
   }
@@ -164,7 +177,7 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
   function finish(session: DeviceSession) {
     stopTimers(); active = null;
     if (session.status === "connected") say("连接成功。");
-    else if (session.status === "failed") say((session.errorCode && failures[session.errorCode]) || "连接失败，请重新连接。");
+    else if (session.status === "failed") say((session.errorCode && failures[session.errorCode]) || "连接失败（" + (session.errorCode || "unknown") + "），请重新连接。");
     else if (session.status === "expired") say(failures.dws_auth_expired!);
     else say("已取消。");
     render();
@@ -178,17 +191,27 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
   }
   function panel(session: DeviceSession, runtime: Runtime | null) {
     const box = el("div", "device-panel");
-    box.append(el("h3", "", "连接钉钉 DWS"));
-    const lead = session.status === "starting" ? "正在启动授权，请稍候…" : session.status === "verifying" ? "已收到授权，正在核对身份…" : "在钉钉授权页输入下方用户码，完成后这里会自动更新。";
+    box.append(el("h3", "", session.provider === "dws" ? "连接钉钉 DWS" : session.provider === "github" ? "连接 GitHub" : "连接 a1"));
+    const lead = session.status === "starting" ? "正在启动授权，请稍候…" : session.status === "verifying" ? "已收到授权，正在核对身份…" : "打开授权页完成登录，完成后这里会自动更新。";
     box.append(note(lead));
     if (session.step) {
       const code = el("div", "device-code-row"), value = el("strong", "device-code", session.step.userCode);
-      code.append(value, button("复制用户码", () => void copyCode(session.step!.userCode), "text-btn"));
-      const link = el("a", "button small", "打开钉钉授权页");
+      if (session.step.userCode) code.append(value, button("复制用户码", () => void copyCode(session.step!.userCode), "text-btn"));
+      const link = el("a", "button small", session.provider === "dws" ? "打开钉钉授权页" : "打开授权页");
       link.setAttribute("href", session.step.verificationCompleteUrl); link.setAttribute("target", "_blank"); link.setAttribute("rel", "noopener noreferrer");
       const manual = note("或手动打开 ", "hint"); manual.append(el("code", "mono", session.step.verificationUrl), " 并输入用户码。");
       const linkRow = el("p", "device-link"); linkRow.append(link);
-      box.append(code, linkRow, manual);
+      box.append(code, linkRow);
+      if (session.step.userCode) box.append(manual);
+      if (session.provider === "a1") {
+        box.append(note("如果授权后浏览器无法连接回调地址，把地址栏中的完整回调地址粘贴到这里。"));
+        const callback = el("input", "input") as HTMLInputElement; callback.type = "url"; callback.placeholder = "http://127.0.0.1:…/callback?…";
+        const submit = button("提交回调", () => {
+          const callbackUrl = callback.value;
+          void command(async () => { adopt(deviceSession(await ctx.request(SESSIONS + session.sessionId + "/callback", { method: "POST", body: { callbackUrl } }))); });
+        });
+        box.append(callback, submit);
+      }
     }
     countdown = el("small", "device-countdown"); box.append(countdown); updateCountdown();
     if (runtime) box.append(el("small", "device-mode", "运行方式：" + runModes[runtime.runMode]));
@@ -204,12 +227,12 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
     for (const provider of providers) {
       const data = rows.find(item => item.provider === provider), row = el("div", "account-row"), mark = el("span", provider === "a1" ? "account-icon code" : "account-icon"); mark.append(icon(provider === "a1" ? "tool" : "book"));
       const copy = el("div", "account-copy"), state = el("div", "account-state"), actions = el("div", "account-action");
-      copy.append(el("h3", "", provider === "a1" ? "a1 + acode" : "DWS"), note(provider === "a1" ? "查看工作项、流水线和代码评审" : "读取个人文档、管理本人待办"));
+      copy.append(el("h3", "", provider === "a1" ? "a1 + acode" : provider === "github" ? "GitHub" : "DWS"), note(provider === "a1" ? "工作项、流水线和代码仓库" : provider === "github" ? "代码仓库、Issue 和 Pull Request" : "个人文档和待办"));
       state.append(el("strong", data?.state === "connected" ? "" : "muted", data ? states[data.state] : "状态未确认"));
       if (data?.identity) state.append(el("small", "", data.identity.displayName + " · " + (data.identity.organizationId || "未提供组织")), el("small", "", "身份：" + data.identity.subjectId));
       else state.append(el("small", "", "需要时再授权"));
       if (data) { state.append(el("small", "", "授权版本：" + data.generation + (data.checkedAt === null ? " · 尚未检查" : " · 检查于 " + dateText(data.checkedAt)))); for (const cap of data.capabilities) state.append(el("small", "", cap.id + "：" + capabilityText(cap))); }
-      const runtime = provider === "dws" ? data?.runtime ?? null : null;
+      const runtime = data?.runtime ?? null;
       if (rehearsing) {
         if (provider === "dws") state.append(el("small", "rehearsal-note", "演练模式下无需连接 DWS，也不会读取任何登录凭据。"));
         row.append(mark, copy, state, actions); content.append(row);
@@ -219,18 +242,19 @@ export function createWorkingAccounts(ctx: FeatureContext, available = () => tru
         state.append(el("small", "", "运行方式：" + runModes[runtime.runMode]));
         if (!runtime.ready) state.append(el("small", "account-warn", "未就绪：" + ((runtime.reason && notReady[runtime.reason]) || "管理员尚未完成配置")));
       }
-      // Only DWS has a working connection flow, and only while its server-side runtime is ready.
-      const enabled = provider === "dws" && runtime?.ready === true && !operator && available();
-      const idle = enabled && !acting && active === null;
-      const labels = data?.state === "connected" ? (provider === "dws" && enabled ? ["更新", "检查", "断开"] : ["更新", "断开"]) : data?.state === "revoking" ? ["断开"] : ["连接账号"];
-      const handlers: Record<string, () => void> = { 连接账号: connect, 更新: connect, 检查: check, 断开: disconnect };
+      // Revoke stays available when a configured binary disappears or fails its pin.
+      const enabled = runtime?.ready === true && !operator && available();
+      const idle = !operator && available() && !acting && active === null;
+      const labels = data?.state === "connected" ? (enabled ? ["更新", "检查", "断开"] : ["更新", "断开"]) : data?.state === "revoking" ? ["断开"] : ["连接账号"];
+      const handlers: Record<string, () => void> = { 连接账号: () => connect(provider), 更新: () => connect(provider), 检查: () => check(provider), 断开: () => disconnect(provider) };
       for (const label of labels) {
-        const control = button(label, () => { if (idle) handlers[label]!(); }, label === "连接账号" ? "button small" : "text-btn");
-        control.disabled = !idle; if (!enabled) control.title = "账号连接暂未开放";
+        const allowed = idle && (label === "断开" || enabled);
+        const control = button(label, () => { if (allowed) handlers[label]!(); }, label === "连接账号" ? "button small" : "text-btn");
+        control.disabled = !allowed; if (!allowed) control.title = "账号连接暂未开放";
         actions.append(control);
       }
       row.append(mark, copy, state, actions); content.append(row);
-      if (provider === "dws" && active) content.append(panel(active, runtime));
+      if (active?.provider === provider) content.append(panel(active, runtime));
     }
   }
   async function refresh() {

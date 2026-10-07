@@ -28,7 +28,7 @@ export function guarded<T>(fn: () => T): T {
     throw error instanceof PersonalControlError ? error : new PersonalControlError("UNAVAILABLE");
   }
 }
-export const PROVIDERS: PersonalProvider[] = ["a1", "dws"];
+export const PROVIDERS: PersonalProvider[] = ["a1", "dws", "github"];
 const CLASSES: Record<PersonalActionId, PersonalApprovalClass> = {
   "a1.workitem.get": "admission", "a1.ci.run.get": "admission", "acode.project.get": "admission",
   "dws.doc.search": "admission", "dws.doc.fetch": "admission", "dws.todo.self.create": "caller_exact",
@@ -60,7 +60,7 @@ export function uuid(value: unknown): string {
   return id;
 }
 export function provider(value: unknown): PersonalProvider {
-  if (value !== "a1" && value !== "dws") fail("INVALID_INPUT");
+  if (value !== "a1" && value !== "dws" && value !== "github") fail("INVALID_INPUT");
   return value;
 }
 export function fields(value: unknown, expected: string[]): Record<string, unknown> {
@@ -92,7 +92,7 @@ export function validateIdentity(value: unknown): PersonalExternalIdentity {
   const obj = fields(value, ["subjectId", "displayName", "organizationId"]);
   return { subjectId: text(obj.subjectId, 512), displayName: text(obj.displayName), organizationId: obj.organizationId === null ? null : text(obj.organizationId, 512) };
 }
-function capabilityIds(p: PersonalProvider): PersonalCapability["id"][] { return p === "a1" ? ["a1", "acode"] : ["dws"]; }
+function capabilityIds(p: PersonalProvider): PersonalCapability["id"][] { return p === "a1" ? ["a1", "acode"] : [p]; }
 export function validateCapabilities(value: unknown, p: PersonalProvider): PersonalCapability[] {
   const expected = capabilityIds(p);
   const entries = array(value, expected.length);
