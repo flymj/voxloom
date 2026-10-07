@@ -46,10 +46,11 @@ const DELIVERY = "private_task_delivery";
 const DELIVERY_RESULT = "private_task_delivery_result";
 const STREAM_START = "private_task_stream_start";
 const STREAM_UPDATE = "private_task_stream_update";
+const STREAM_FINALIZED = "private_task_stream_finalized";
 const STREAM_RESULT = "private_task_stream_result";
 const STREAM_CAPABILITIES = "private_task_stream_capabilities";
 const TYPES: readonly unknown[] = [
-  INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
+  INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, STREAM_FINALIZED, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
   RUN_USER_EVENTS_ENVELOPE_TYPE,
 ];
 const MAX_PENDING = 64;
@@ -130,6 +131,12 @@ const streamUpdateRequest = z.strictObject({
     ...streamMeta,
   }),
 });
+const streamFinalizedRequest = z.strictObject({
+  type: z.literal(STREAM_FINALIZED), requestId: REQUEST_ID,
+  input: z.strictObject({ target: streamTarget, idempotencyKey: TEXT, replyToMessageId: TEXT,
+    presentation: z.strictObject({ kind: z.literal("text"), text: z.string().max(CHANNEL_OUTBOX_BODY_MAX_CHARS), format: z.enum(["text", "markdown"]) }) }),
+});
+const streamReceipt = z.strictObject({ providerMessageId: TEXT, mode: z.enum(["reply_capability", "native_reply", "proactive"]) });
 const streamCapabilitiesRequest = z.strictObject({ type: z.literal(STREAM_CAPABILITIES), requestId: REQUEST_ID, connectionId: TEXT });
 const streamCapabilitiesPayload = z.strictObject({
   reaction: z.boolean(), streamingMessage: z.boolean(), directSend: z.boolean(), nativeReply: z.boolean(),
@@ -138,6 +145,7 @@ const streamCapabilitiesPayload = z.strictObject({
   isolatesStaleUpdates: z.boolean(),
 });
 const streamResult = z.union([
+  z.strictObject({ type: z.literal(STREAM_RESULT), requestId: REQUEST_ID, result: z.literal("receipt"), receipt: streamReceipt }),
   z.strictObject({ type: z.literal(STREAM_RESULT), requestId: REQUEST_ID, result: z.literal("ok") }),
   z.strictObject({ type: z.literal(STREAM_RESULT), requestId: REQUEST_ID, result: z.literal("failed"), code: z.enum(STREAM_CODES) }),
   z.strictObject({ type: z.literal(STREAM_RESULT), requestId: REQUEST_ID, result: z.literal("capabilities"), capabilities: streamCapabilitiesPayload }),
@@ -250,6 +258,7 @@ export function createWorkerDeliveryHandler(
 
 /** The worker's own channel adapter, as far as the stream envelopes need it. */
 export interface PrivateTaskStreamAdapter {
+  sendFinalized?(input: FinalizedSend): Promise<SendReceipt>;
   capabilities(connectionId: string): ChannelCapabilities;
   startStream(input: StreamStart): Promise<void>;
   updateStream(input: StreamUpdate): Promise<void>;
@@ -266,6 +275,7 @@ export function createWorkerStreamHandler(
 ): (message: unknown) => boolean {
   const isolatesStaleUpdates = options.isolatesStaleUpdates ?? false;
   const answer = (id: string, payload:
+    | { result: "receipt"; receipt: SendReceipt }
     | { result: "ok" }
     | { result: "failed"; code: StreamFailureCode }
     | { result: "capabilities"; capabilities: ChannelCapabilities & { isolatesStaleUpdates: boolean } }): void => {
@@ -277,9 +287,18 @@ export function createWorkerStreamHandler(
   };
   return message => {
     const type = typeOf(message);
-    if (type !== STREAM_START && type !== STREAM_UPDATE && type !== STREAM_CAPABILITIES) return false;
+    if (type !== STREAM_START && type !== STREAM_UPDATE && type !== STREAM_FINALIZED && type !== STREAM_CAPABILITIES) return false;
     const id = requestIdOf(message);
     if (id === null) return true;
+    if (type === STREAM_FINALIZED) {
+      const parsed = streamFinalizedRequest.safeParse(message);
+      if (!parsed.success || adapter.sendFinalized === undefined) { fail(id); return true; }
+      void adapter.sendFinalized(parsed.data.input as FinalizedSend).then(receipt => {
+        const safe = streamReceipt.safeParse(receipt);
+        if (safe.success) answer(id, { result: "receipt", receipt: safe.data }); else fail(id);
+      }, error => fail(id, error));
+      return true;
+    }
     if (type === STREAM_CAPABILITIES) {
       const parsed = streamCapabilitiesRequest.safeParse(message);
       if (!parsed.success) { fail(id); return true; }
@@ -315,6 +334,7 @@ export function attachWorkerPrivateTask(
       startStream: input => channels.startStream!(input),
       updateStream: input => channels.updateStream!(input),
       capabilities: connectionId => channels.capabilities!(connectionId),
+      ...(channels.sendFinalized === undefined ? {} : { sendFinalized: input => channels.sendFinalized!(input) }),
     }, send, options)
     : () => false;
   const listener = (message: unknown): void => { if (!intake.receive(message)) { if (!deliveries(message)) streams(message); } };
@@ -391,7 +411,7 @@ export function createRootStreamPort(
       updateStream: input => request(STREAM_UPDATE, { input }) as Promise<void>,
       sendFinalized: input => options.sendFinalized !== undefined
         ? options.sendFinalized(input)
-        : Promise.reject(new Error("private_task_unavailable")),
+        : request(STREAM_FINALIZED, { input }) as Promise<SendReceipt>,
     },
     receive(message) {
       if (typeOf(message) !== STREAM_RESULT) return false;
@@ -400,6 +420,7 @@ export function createRootStreamPort(
       const answer = parsed.data;
       if (answer.result === "ok") finish(answer.requestId, undefined);
       else if (answer.result === "failed") finish(answer.requestId, new PrivateTaskStreamFailed(answer.code));
+      else if (answer.result === "receipt") finish(answer.requestId, answer.receipt);
       else finish(answer.requestId, answer.capabilities);
       return true;
     },

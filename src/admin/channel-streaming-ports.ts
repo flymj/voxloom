@@ -5,7 +5,7 @@ import { effectiveCodingCardTemplateId, type ChannelConnection } from "../domain
 
 export interface ChannelStreamingFactsPorts {
   service: Pick<PersonalToolsService, "runEventLog" | "producesRunEvents" | "taskEventSink" | "taskProducerDrained">;
-  getConnection(connectionId: string): ChannelConnection | null;
+  getConnection(connectionId: string, userId: string): ChannelConnection | null;
   verdictPath: string;
 }
 
@@ -16,10 +16,10 @@ export interface ChannelStreamingFactsPorts {
  */
 export function createChannelStreamingPorts(ports: ChannelStreamingFactsPorts): ChannelStreamingPorts {
   return {
-    modeInput: ({ intake }) => {
+    modeInput: ({ intake, userId }) => {
       // E0 covers single-chat cards only; group delivery remains on the established result path.
       if (intake.conversationKind === "group") return { verdict: null, connectionTemplateConfigured: false, producerSupported: false };
-      const connection = ports.getConnection(intake.connectionId);
+      const connection = ports.getConnection(intake.connectionId, userId);
       const templateId = connection === null ? null : effectiveCodingCardTemplateId(connection);
       return {
         verdict: taskCardVerdictForIdentity(loadTaskCardVerdict(ports.verdictPath), { connectionId: intake.connectionId, templateId }),

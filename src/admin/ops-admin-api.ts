@@ -28,7 +28,7 @@ import { RevisionConflictError } from "../storage/registry.ts";
 export interface OpsAdminApiServices {
   ops: OpsAdmin;
   targets: TargetAdmin;
-  loginTester?: Pick<TargetLoginTester, "test">;
+  loginTester?: Pick<TargetLoginTester, "test"> & Partial<Pick<TargetLoginTester, "list">>;
   assignments: Pick<TargetRegistry, "listBindings" | "bindingFor" | "eligibilityForAgent">;
   /** Read-only run-log archive of THIS authenticated account, already rooted by the
    * host. Optional: until an account mounts one, log reads fail closed with a
@@ -277,6 +277,10 @@ export async function handleOpsAdminRequest(
       query(url, emptyQuery);
       const { expectedConfigVersion, ...input } = await body(request, targetCreate);
       return reply({ target: targets.create(input, expectedConfigVersion) }, 201);
+    }
+    if (path === "/targets/test-logins") {
+      method(request, ["GET"]); query(url, emptyQuery);
+      return reply({ logins: loginTester?.list?.() ?? [] });
     }
     const loginPath = /^\/targets\/([^/]+)\/test-login$/u.exec(path);
     if (loginPath !== null) {

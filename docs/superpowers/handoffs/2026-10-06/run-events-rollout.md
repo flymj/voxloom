@@ -11,7 +11,7 @@
 
 ## E0 verdict
 
-- 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 与 console 装配准入路径同读此路径，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
+- 灰度准入 verdict 文件：`<platform-data-root>/control/task-card-verdict.json`（`src/app.ts` 与 console 装配准入路径同读此路径，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
 - 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；实际验证通过后，改写同一路径。verdict 必须匹配实际连接 ID 和有效模板 ID；默认开启不绕过此验证。Console 准入与 AppHost 能力判断都 fresh 读取；缓存的隔离能力也会重新核对连接身份。
 
 ## 当前限制
@@ -50,3 +50,11 @@
 - 客户端 follow 规则（`features/personal-tasks/event-stream.ts`）：以 `readSeq <= cursor` 跳过重复/乱序；单次 refresh 页上限 12（`MAX_PAGES_PER_REFRESH`）；轮询间隔 `followMs` 默认 2500；terminal 到达即停止 follow 并经 `onTerminal` 触发详情一次重读；403/410/瞬态错误三类上报 `onPageError` 且停止 follow；停止后无自动重试，重试入口为用户重开/刷新详情页；响应经 `eventPage` 严格解析器校验形状后再 fold，接线不直信响应。
 - 面板文案清单（`features/personal-tasks/stream-view.ts` / `event-stream.ts`）：标题「实时进度」与提示「执行中的阶段与回答草稿，仅本人可见。」；阶段文案 `STAGE_LABELS` 四码（run_started「已开始执行」、tool_batch「正在调用工具」、tool_batch_done「工具调用完成」、reply_started「正在整理回答」，未知码显示原码）；终态行「已结束 · 」+ `TERMINAL_LABELS`（未知码显示原码）；错误文案 forbidden「无权读取此任务的实时事件。」、expired「实时事件已过期，已停止自动刷新，请读取任务结果与执行轨迹。」、failed「实时事件读取失败，已停止自动刷新。」；测试以逐码同文断言防客户端与服务端文案漂移。
 - 事件读取只查 owner 与 `approvalActive`，不查灰度开关与投递模式：flag off / legacy 投递下网页仍可读事件流。
+
+## 单聊实机验证及接线修复（2026-10-07）
+
+- 授权测试验证创建、重复创建、连续更新、新 OpenAPI 客户端续更和同一 UUID 的终态重试。未验证晚到旧更新隔离，继续保留超时隔离与成品回退。
+- E0 是部署实例的运行状态；仓库文档里的 placeholder 不再作为生产准入来源。可用 `VOXLOOM_E0_OUT` 指定探针输出文件，只有实际验证过的连接与模板才能开启 streaming。
+- 准入从请求用户的个人渠道库读取连接，平台渠道作为共享来源保留。
+- 流式更新使用按 streamId 与版本确定的 UUID，符合钉钉 guid 要求，并保留重试幂等。
+- 已经以 legacy 接收的旧任务不改变模式；重启 serve 和 console 后，新任务重新判定模式。

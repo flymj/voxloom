@@ -13,7 +13,7 @@ import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
 import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import type { AccountStore } from "./store.ts";
 import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts";
-import { PrivateTaskParentLink } from "./private-task-channel.ts";
+import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
 import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
 import {
@@ -31,6 +31,7 @@ export interface AccountWorkerHandle {
 
 export interface AccountWorkerPool {
   ensure(userId: string): Promise<AccountWorkerHandle>;
+  streams?(userId: string): Promise<PrivateTaskStreamSendPort>;
   reconcile(): Promise<void>;
   close(): Promise<void>;
 }
@@ -83,6 +84,7 @@ interface Worker {
   provisionsDigest: string | null;
   reconfiguring: boolean;
   privateTask: PrivateTaskParentLink | null;
+  privateStreams: ReturnType<typeof createRootStreamPort> | null;
 }
 
 function spawnWorker(options: AccountWorkerSpawnOptions): AccountWorkerProcess {
@@ -175,6 +177,13 @@ export class AccountWorkerManager implements AccountWorkerPool {
     this.#ledger = this.#kind === "serve" && !this.#chatOnly ? options.privateTaskLedger ?? null : null;
   }
 
+  async streams(userId: string): Promise<PrivateTaskStreamSendPort> {
+    await this.ensure(userId);
+    const worker = this.#workers.get(userId);
+    if (!worker?.privateStreams || worker.stopped || !this.#enabled(userId)) throw new Error("private_task_unavailable");
+    return worker.privateStreams.port;
+  }
+
   async ensure(userId: string): Promise<AccountWorkerHandle> {
     if (this.#closed) throw new Error("Account worker manager is closed");
     if (!this.#enabled(userId)) {
@@ -202,7 +211,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         userId, ready: Promise.withResolvers<AccountWorkerHandle>(), handle: null, child: null,
         relay: { message: null, disconnect: null, exit: null }, timer: null, drain: null,
         stopped: false, stop: null, readyAt: null, integrationDigest: null,
-        provisionsDigest: null, reconfiguring: false, privateTask: null,
+        provisionsDigest: null, reconfiguring: false, privateTask: null, privateStreams: null,
       };
       this.#workers.set(userId, worker);
       void worker.ready.promise.catch(() => {});
@@ -336,7 +345,12 @@ export class AccountWorkerManager implements AccountWorkerPool {
       const ledger = this.#ledger;
       if (ledger !== null) {
         const prepared = layout;
+        worker.privateStreams = createRootStreamPort(message => {
+          if (worker.stopped || !this.#enabled(worker.userId) || typeof worker.child?.send !== "function") throw new Error("private_task_unavailable");
+          worker.child.send(message);
+        });
         worker.privateTask = new PrivateTaskParentLink({
+          streams: worker.privateStreams,
           accountId: worker.userId, layout: prepared, ledger, ingressIsolated: this.#localExecutionDisabled,
           allowed: () => !this.#closed && !worker.stopped && this.#workers.get(worker.userId) === worker
             && this.#enabled(worker.userId) && typeof worker.child?.send === "function",
@@ -413,6 +427,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     worker.handle = null;
     worker.privateTask?.stop();
     worker.privateTask = null;
+    worker.privateStreams = null;
     worker.relay.message = worker.relay.disconnect = worker.relay.exit = null;
     if (worker.timer !== null) clearTimeout(worker.timer);
     worker.timer = null;

@@ -1,3 +1,4 @@
+import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.ts";
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import { drainMemoryOutbox } from "./knowledge/memory-outbox.ts";
@@ -29,7 +30,6 @@ import { projectOutputEvent } from "./accounts/personal-tools/run-events/project
 import { createCachedSyncStreamPort } from "./accounts/personal-tools/run-events/stream-port-cache.ts";
 import { RUN_USER_EVENTS_ENVELOPE_TYPE } from "./accounts/personal-tools/parent-port.ts";
 import type { RuntimePort } from "./dispatch/dispatcher.ts";
-import { fileURLToPath } from "node:url";
 import { WorkspaceKnowledgeContext } from "./knowledge/context.ts";
 import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
 import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "./knowledge/endpoint.ts";
@@ -746,7 +746,7 @@ export class AppHost {
         try { runEventLog = new RunEventLog(realpathSync(paths.root)); }
         catch { console.warn("run_event_log_unavailable"); }
       }
-      const taskCardVerdictPath = fileURLToPath(new URL("../docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json", import.meta.url));
+      const taskCardVerdictPath = join(paths.root, "control", "task-card-verdict.json");
       // The platform owns E0 evidence; tenant sandboxes cannot read it and only execute parent-approved sends.
       const taskCardVerdict = options.accountWorker === true ? null : loadTaskCardVerdict(taskCardVerdictPath);
       const streamReceiptLedger = channelLedger;
@@ -1071,11 +1071,13 @@ export class AppHost {
       if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true && settings.personalRunEventStreaming) {
         const ledger = channelLedger;
         const log = runEventLog;
-        const send: StreamSendPort = await createAppStreamSendPort({
+        const rootSend: StreamSendPort = await createAppStreamSendPort({
           adapter,
           getConnection: (connectionId) => registry.getConnection(connectionId),
           verdictPath: taskCardVerdictPath,
         });
+        const send = createAccountStreamSendPort({ root: rootSend, ledger, platformOwnerId: PLATFORM_OWNER_ACCOUNT_ID,
+          forAccount: userId => workbenchAdapter!.privateTaskStreams(userId) });
         const taskLogId = (id: string): string => ledger.getIntake(id)?.requestId ?? id;
         streamPump = createAppStreamDeliveryPump({
           dataRoot: paths.root,

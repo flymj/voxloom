@@ -29,6 +29,7 @@ export function createStreamIpcPair(options: { isolatesStaleUpdates?: boolean; f
       if (options.failWith !== undefined) throw options.failWith;
       ops.push("start");
     },
+    sendFinalized: async () => { if (options.failWith) throw options.failWith; ops.push("finalized"); return { providerMessageId: "final-1", mode: "proactive" }; },
     updateStream: async (_input: StreamUpdate): Promise<void> => {
       if (options.failWith !== undefined) throw options.failWith;
       ops.push("update");

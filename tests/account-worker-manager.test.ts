@@ -74,7 +74,7 @@ function accountFixture() {
   return { accounts, ids, paths: resolvePaths(root, {}) };
 }
 
-async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true, localExecution?: "disabled") {
+async function fixture(kind: "console" | "serve" = "console", automatic: boolean | ((child: FakeChild) => void) = true, localExecution?: "disabled", privateTaskLedger?: () => import("../src/accounts/personal-tools/channel-ledger.ts").ChannelTaskLedger | null) {
   const { accounts, ids, paths } = accountFixture();
   if (localExecution !== undefined) {
     const { writeSettings } = await import("../src/config/settings.ts");
@@ -88,7 +88,7 @@ async function fixture(kind: "console" | "serve" = "console", automatic: boolean
   const children: FakeChild[] = [];
   const module = await import("../src/accounts/worker-manager.ts").catch(() => null);
   expect(module?.AccountWorkerManager).toBeFunction();
-  const manager = new module!.AccountWorkerManager({ paths, accounts, kind, spawn(options) {
+  const manager = new module!.AccountWorkerManager({ paths, accounts, kind, ...(privateTaskLedger ? { privateTaskLedger } : {}), spawn(options) {
     const child = new FakeChild(options);
     children.push(child);
     if (typeof automatic === "function") automatic(child);
@@ -525,4 +525,17 @@ describe("internal account worker CLI", () => {
     expect(result.stdout).toBe("");
     expect(existsSync(data)).toBe(false);
   });
+});
+
+test("serve manager connects stream IPC to the selected ready account and closes it on stop", async () => {
+  const f = await fixture("serve", true, undefined, () => null);
+  await f.manager.ensure(f.ids[0]!);
+  const child = f.children[0]!;
+  const sent: any[] = [];
+  Object.assign(child, { send(message: any) { sent.push(message); queueMicrotask(() => child.message({ type: "private_task_stream_result", requestId: message.requestId, result: "ok" })); } });
+  const port = await f.manager.streams(f.ids[0]!);
+  await port.startStream({ target: {connectionId:"own", conversationId:"one", inboundTransportEventId:"in", conversationKind:"direct", senderId:"staff", addressing:"conversation", replyToMessageId:null}, streamId:"s", templateId:"t", contentKey:"content", content:"test", title:"test", feedbackEnabled:false });
+  expect(sent[0].type).toBe("private_task_stream_start");
+  await f.manager.close();
+  await expect(port.updateStream({connectionId:"own",streamId:"s",operationId:"op",contentKey:"content",content:"test",full:true,final:true,error:false})).rejects.toThrow();
 });
