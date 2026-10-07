@@ -1,6 +1,6 @@
 import { integer, record, text, uuid } from "../personal-account/metadata.ts";
 
-export const portraits = ["engineering", "project", "research"] as const;
+export const portraits = ["engineering", "project", "research", "panda", "fox", "cat", "robot"] as const;
 export interface HomeProfile { portrait: typeof portraits[number] | null; specialty: string; intro: string; example: string }
 export interface HomeAgent { ownerAccountId: string; agentId: string; revision: number; name: string; profile: HomeProfile | null; key: string }
 

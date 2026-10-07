@@ -57,7 +57,9 @@ export function createAgentList(filters: ListFilters, actions: {
       choose.setAttribute("aria-pressed", String(selected === agent.agentId));
       rowButtons.set(agent.agentId, choose);
       row.addEventListener("click", event => { if (event.target !== choose) actions.select(agent.agentId); });
-      name.append(choose, el("span", "agent-sub mono", agent.agentId));
+      const identity = el("div", "agent-row-identity"), label = el("div");
+      label.append(choose, el("span", "agent-sub mono", agent.agentId));
+      identity.append(servicePortrait(agent.serviceProfile.portrait), label); name.append(identity);
       const capabilities = el("td"); capabilities.append(el("span", "", agent.kind === "local" ? "本地" : "QCA"), el("span", "agent-sub", agent.capabilityPacks.join(" · ")));
       const target = el("td", "mono", agent.kind === "qca" ? agent.qcaAgentId : agent.modelId);
       if (agent.kind === "qca") target.append(el("span", "agent-sub", "环境 · " + agent.qcaEnvironmentId));
@@ -175,12 +177,12 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   }
   const basic = sectionNodes.get("basic")!, models = sectionNodes.get("model")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("resources")!, limits = sectionNodes.get("limits")!;
   const profile = sectionNodes.get("profile")!, portraitPreview = el("div");
-  const portrait = select("field-service-portrait", [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"]], (draft.serviceProfile ?? emptyServiceProfile()).portrait);
+  const portrait = select("field-service-portrait", [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]], (draft.serviceProfile ?? emptyServiceProfile()).portrait);
   const profileControls = new Map<keyof typeof serviceProfileLimits, HTMLInputElement | HTMLTextAreaElement>();
   const renderPortrait = () => portraitPreview.replaceChildren(servicePortrait((draft.serviceProfile ?? emptyServiceProfile()).portrait));
   portrait.addEventListener("change", () => {
-    if (!["engineering", "project", "research"].includes(portrait.value)) return;
-    change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), portrait: portrait.value as "engineering" | "project" | "research" } }); renderPortrait();
+    if (!["engineering", "project", "research", "panda", "fox", "cat", "robot"].includes(portrait.value)) return;
+    change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), portrait: portrait.value as "engineering" | "project" | "research" | "panda" | "fox" | "cat" | "robot" } }); renderPortrait();
   });
   profile.append(field("服务头像", portrait), portraitPreview, note("服务介绍展示给可访问此 Agent 的使用者；请勿填写内部指令或秘密。"));
   for (const [key, label] of [["specialty", "擅长方向"], ["tagline", "一句话介绍"], ["intro", "服务简介"], ["example", "示例提问"]] as const) {

@@ -134,7 +134,7 @@ const serviceProfileText = (max: number, paragraphs = false) => z.string().max(m
   "Service profile must contain plain text without controls, malformed Unicode or HTML",
 );
 export const agentServiceProfileSchema = z.object({
-  portrait: z.enum(["engineering", "project", "research"]),
+  portrait: z.enum(["engineering", "project", "research", "panda", "fox", "cat", "robot"]),
   specialty: serviceProfileText(60),
   tagline: serviceProfileText(100),
   intro: serviceProfileText(600, true),

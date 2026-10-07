@@ -34,3 +34,11 @@ test("service profile adapter supports paragraph intro and enforces single-line 
   expect(validateAgentDraft({ ...emptyAgentDraft(), displayName: "Valid", modelId: "m", serviceProfile: { ...profile, intro: "First\nSecond\r\n\tDetails" } } as any, true)).toBeNull();
   for (const field of ["specialty", "tagline", "example"]) expect(validateAgentDraft({ ...emptyAgentDraft(), displayName: "Valid", modelId: "m", serviceProfile: { ...profile, [field]: "a\nb" } } as any, true)).toBeString();
 });
+
+ test("additional avatar presets survive validation and readback", () => {
+  for (const portrait of ["panda", "fox", "cat", "robot"] as const) {
+    const serviceProfile = { ...empty, portrait };
+    expect(validateAgentDraft({ ...emptyAgentDraft(), displayName: "Valid", modelId: "m", serviceProfile } as any, true)).toBeNull();
+    expect(parseAgent({ ...legacy(), serviceProfile }).serviceProfile.portrait).toBe(portrait);
+  }
+});

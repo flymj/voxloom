@@ -8,7 +8,7 @@ export type Effort = typeof effortValues[number];
 export const limitKeys = ["maxConcurrentTasks", "maxChildAgentsPerTask", "maxTaskRuntimeSeconds", "maxChildRuntimeSeconds", "maxToolCallsPerTask"] as const;
 export type AgentLimits = Record<typeof limitKeys[number], number | null>;
 export interface AgentServiceProfile {
-  portrait: "engineering" | "project" | "research";
+  portrait: "engineering" | "project" | "research" | "panda" | "fox" | "cat" | "robot";
   specialty: string; tagline: string; intro: string; example: string;
 }
 export const serviceProfileLimits = { specialty: 60, tagline: 100, intro: 600, example: 250 } as const;
@@ -67,7 +67,7 @@ function invalidResponse(): ApiError { return new ApiError(502, "invalid_respons
 const bounded = (value: unknown, min: number, max: number): value is string => typeof value === "string" && value.trim().length >= min && value.trim().length <= max;
 
 export function validServiceProfile(value: unknown): value is AgentServiceProfile {
-  if (!object(value) || typeof value.portrait !== "string" || !["engineering", "project", "research"].includes(value.portrait)
+  if (!object(value) || typeof value.portrait !== "string" || !["engineering", "project", "research", "panda", "fox", "cat", "robot"].includes(value.portrait)
     || Object.keys(value).length !== 5 || Object.keys(value).some(key => key !== "portrait" && !Object.hasOwn(serviceProfileLimits, key))) return false;
   return Object.entries(serviceProfileLimits).every(([key, max]) => {
     const text = value[key];

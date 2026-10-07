@@ -616,11 +616,11 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       default: return "创建与配置 Agent";
     }
   }
-  /** Agents / 资源 switch at the top of the participant configuration area. */
-  function configNavigation(active: "agents" | "resources"): HTMLElement {
+  /** Flat configuration navigation; existing resource URLs remain valid. */
+  function configNavigation(active: string): HTMLElement {
     const epoch = generation, switcher = el("nav", "table-toolbar config-switch");
     switcher.setAttribute("aria-label", "创建与配置");
-    for (const [key, label] of [["agents", "Agents"], ["resources", "资源"]] as const) {
+    for (const [key, label] of [["agents", "Agents"] as const, ...workspaceRoutes.resources.views.map(child => ["resources/" + child.view, child.label] as const)]) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); }, key === active ? "button primary" : "button");
       control.setAttribute("aria-current", key === active ? "page" : "false"); switcher.append(control);
     }
@@ -692,10 +692,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       activeFeature = page; activeFeatureRoute = currentHash; installed = true;
       page.node.setAttribute("data-feature", key);
       // Participants never get the Task sub-view switcher: those pages are reachable only by
-      // deep link, inside the configuration area. Resources keep theirs under the config switch.
-      const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (audience === "participant" && value.root === "tasks");
+      // deep link, inside the configuration area. Resource views use the flat config navigation.
+      const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (audience === "participant" && (value.root === "tasks" || value.root === "resources"));
       workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root, value.view, hash => { if (live()) void navigate(hash); });
-      const config = audience === "participant" && value.root === "resources" ? [configNavigation("resources")] : [];
+      const config = audience === "participant" && (value.root === "resources" || value.root === "agents") ? [configNavigation(value.root === "agents" ? "agents" : "resources/" + value.view)] : [];
       pageHost.replaceChildren(...config, ...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
       void page.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
     } catch {
@@ -852,7 +852,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         return valid() && decision === "confirm";
       },
     }, section);
-    pageHost.replaceChildren(editorUI.node); editorUI.update(instance.view(), editorReloading);
+    pageHost.replaceChildren(...(audience === "participant" ? [configNavigation("agents")] : []), editorUI.node); editorUI.update(instance.view(), editorReloading);
     void editorUI.load();
   }
   async function reloadEditor(instance: Editor) {
