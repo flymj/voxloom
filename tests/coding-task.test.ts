@@ -6469,3 +6469,130 @@ test("notification never falls back to a group for a direct-origin task", async 
     "failed",
   );
 });
+
+test("a late executor callback cannot overwrite a terminal Run after a foreground lease reclaim", async () => {
+  const value = fixture("group-late-callback");
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    admittedAt: 20,
+  });
+  const store = value.workspaces.open(value.installation);
+  expect(
+    store.domainEvents().readAggregate("coding_task", task.taskId)
+      .some((event) => event.eventType === "CodingTaskAdmitted"),
+  ).toBe(false);
+
+  // The old executor's runtime call blocks before onStarted (event loop
+  // starved past the lease); the reclaim hands the same attempt to a new
+  // executor, whose run finishes first. Releasing the gate afterwards
+  // replays the old executor's late onStarted and transport failure against
+  // the already-terminal Run.
+  let releaseOldExecutor!: () => void;
+  const oldExecutorGate = new Promise<void>((resolve) => {
+    releaseOldExecutor = resolve;
+  });
+  let runtimeCalls = 0;
+  const runtime: CodingRuntimePort = {
+    async runCodingTask(input) {
+      runtimeCalls += 1;
+      if (runtimeCalls === 1) {
+        await oldExecutorGate;
+        await input.onStarted?.({
+          runtimeSessionId: "session-shared",
+          runtimeRunId: "run-shared",
+        });
+        throw new Error("transport failure from the starved executor");
+      }
+      await input.onStarted?.({
+        runtimeSessionId: "session-shared",
+        runtimeRunId: "run-shared",
+      });
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "session-shared",
+        runtimeRunId: "run-shared",
+        runtimeTaskId: "task-shared",
+        status: "completed",
+        resultText: "已完成",
+        errorText: "",
+        childRuns: [],
+      };
+    },
+    async mergeCodingChild() { return {}; },
+    async cancelCodingTask() {},
+  };
+  const coordinator = (workerId: string, now: () => number) =>
+    new CodingTaskExecutionCoordinator({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      executor: new TaskRunner({
+        registry: value.registry,
+        workspaces: value.workspaces,
+        runtime,
+        integration: new IntegrationCoordinator({
+          registry: value.registry,
+          runtime,
+          workerId: `integration-${workerId}`,
+          leaseMs: 1_000,
+          now,
+        }),
+        now,
+        repositoryLeaseMs: 50,
+      }),
+      now,
+    });
+
+  // worker-old claims at t=20 with a lease until t=70; its execution hangs.
+  expect(value.registry.claimCodingTask("worker-old", 20, 50)?.taskId).toBe(task.taskId);
+  const oldExecution = coordinator("worker-old", () => 20).executeClaimed({
+    schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+    installation: value.installation,
+    task: store.getCodingTask(task.taskId)!,
+    workerId: "worker-old",
+    leaseMs: 50,
+  });
+  await waitUntil(() => runtimeCalls === 1);
+
+  // The lease expires; worker-new reclaims the same attempt and finishes it.
+  expect(value.registry.claimCodingTask("worker-new", 71, 50)?.taskId).toBe(task.taskId);
+  await coordinator("worker-new", () => 71).executeClaimed({
+    schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+    installation: value.installation,
+    task: store.getCodingTask(task.taskId)!,
+    workerId: "worker-new",
+    leaseMs: 50,
+  });
+
+  const settledAttempt = store.getCodingTaskAttempt(
+    store.getLogicalCodingTask(task.taskId)!.latestAttemptId,
+  )!;
+  const settledRun = store.getCodingExecutionRun(settledAttempt.currentRunId!)!;
+  expect(settledRun).toMatchObject({
+    runtimeRunId: "run-shared",
+    role: "parent",
+    status: "succeeded",
+  });
+  expect(Object.keys(settledRun.receipt)).not.toHaveLength(0);
+  expect(settledRun.receipt["runtimeTaskId"]).toBe("task-shared");
+  expect(settledRun.endedAt).not.toBeNull();
+  const settledTaskRun = store.getCodingTaskRun(task.taskId, "run-shared")!;
+  expect(settledTaskRun.status).toBe("completed");
+  expect(Object.keys(settledTaskRun.receipt)).not.toHaveLength(0);
+
+  // The starved executor finally observes its start, then fails.
+  releaseOldExecutor();
+  await oldExecution;
+
+  const taskAfter = store.getCodingTask(task.taskId)!;
+  const attemptAfter = store.getCodingTaskAttempt(settledAttempt.attemptId)!;
+  const runAfter = store.getCodingExecutionRun(settledRun.runId)!;
+  expect(taskAfter.status).toBe("completed");
+  expect(attemptAfter.currentRunId).toBe(settledRun.runId);
+  expect(attemptAfter.status).toBe("completed");
+  expect(runAfter).toEqual(settledRun);
+  // The task-level run history is not regressed to running either.
+  expect(store.getCodingTaskRun(task.taskId, "run-shared")).toEqual(settledTaskRun);
+});
