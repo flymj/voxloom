@@ -49,6 +49,7 @@ import { createPortProxy } from "./port-proxy.ts";
 import { RunTracer } from "./run-tracer.ts";
 import { RunEventSender, type RunEventDeliveryLoss } from "./run-event-sender.ts";
 import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
+import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_INSTRUCTION, type SelfCapabilityRun } from "./self-capability.ts";
 import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
 import { setupExecutorNativeCli, type NativeCliRouteRequest } from "./native-cli-process.ts";
 
@@ -167,7 +168,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
-interface RunRecord extends MachineCapabilityRun {
+interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
   runRef: string;
   kind: "personal" | "general";
   personal: { policyInput: Record<string, unknown>; durationMs: number } | null;
@@ -272,6 +273,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
+    const selfProvider = createSelfCapabilityProvider({
+      runForClientRequestId: id => byClient.get(id),
+      invoke: async (runRef, operation, args, context) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        return await channel.call(PARENT_METHODS.selfInvoke, { runRef, operation, args }, {
+          result: linkSchemas.selfResult, signal: context.signal, deadlineAt: context.deadlineAt,
+        }) as Record<string, unknown>;
+      },
+    });
+
     const hook = async (run: GeneralPersonalToolsRunRef): Promise<GeneralPersonalToolsRequest | null> => {
       const record = byClient.get(run.clientRequestId);
       if (!record) return null;
@@ -326,10 +337,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         enabled: record.machinesEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
         instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
       });
-      if (record.machineBinding !== null) {
-        input.hostCapabilityBinding = record.machineBinding;
+      record.selfBinding ??= selfBindingForDispatch({
+        enabled: record.selfEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
+        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+      });
+      // Both providers share one subject, so their grants merge into the single binding the Runtime accepts.
+      const bindings = [record.machineBinding, record.selfBinding].filter(binding => binding !== null);
+      if (bindings.length > 0) {
+        input.hostCapabilityBinding = { ...bindings[0]!, grants: bindings.flatMap(binding => binding.grants) };
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
-        input.instructions = [...input.instructions, MACHINE_INSTRUCTION];
+        input.instructions = [...input.instructions, ...(record.machineBinding === null ? [] : [MACHINE_INSTRUCTION]), ...(record.selfBinding === null ? [] : [SELF_INSTRUCTION])];
       }
       input.instructions = [...(Array.isArray(input.instructions) ? input.instructions : []), "For a1/acode use the native a1 CLI through run_command, with the default a1 skill or a1 --help. The host supplies the requesting user’s bound account; do not invoke legacy a1.workitem.get/acode business wrappers or ask for Console approval to read. A missing account or failed command returns a concrete error; report it accurately. For GitHub use native gh through run_command (gh --help discovers commands), with the requesting user’s bound GitHub account. Specify the repository explicitly with -R owner/repo or --repo owner/repo when needed; the host does not inherit a repository checkout. Never run auth login/logout or request tokens inside a task; the user manages login in My accounts."];
       // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
@@ -490,6 +507,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
             privateModel: p.privateModel ?? null, sessionKey, final: false, tracer,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
+            selfEnabled: p.self === true && p.personal !== null, selfBinding: null,
           };
           runs.set(p.runRef, record);
           try {
@@ -577,7 +595,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider],
+        hostCapabilities: [machineProvider, selfProvider],
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

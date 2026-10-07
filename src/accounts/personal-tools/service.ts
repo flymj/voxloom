@@ -41,6 +41,8 @@ import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
 import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
 import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
+import { describeSelf, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
+import { SelfExecutionError, type SelfExecutionPort } from "./self-protocol.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -165,6 +167,8 @@ interface Tracked {
   /** Executor mode, channel tasks: the opaque private-session key sent with the first dispatch only. Never traced. */
   sessionKey: string | null;
   privateRoute: PrivateModelRoute | null;
+  /** Inputs of the injected self-context; ownership and source are re-derived from the live request on every describe. */
+  self: SelfContextInput | null;
   /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
   projector: RunTraceProjector;
   /** Execution round counter: every dispatch and every reply resume increments it; the event source identity carries it. */
@@ -189,6 +193,8 @@ export interface PersonalToolsServiceOptions {
   resolveAgent: (userId: string, agent: PersonalRequestAgent) => PersonalTaskPolicy | null;
   /** Host-only resolver for the caller's saved machines; shared Agents never lend their owner's credentials. */
   machines?: (userId: string) => MachineExecutionPort;
+  /** Host-only display name of a shared Agent's owner, shown in the Agent's self-context. */
+  ownerDisplayName?: (ownerAccountId: string) => string | null;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /**
@@ -326,6 +332,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #byRunRef = new Map<string, Tracked>();
   readonly #isUserEnabled: (userId: string) => boolean;
   readonly #machines: PersonalToolsServiceOptions["machines"];
+  readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
   readonly #detachedSinks = new Map<string, ParentEventSink>();
   readonly #eventBatch = new Map<string, number>();
   readonly #applyingBatch = new Map<string, number>();
@@ -354,6 +361,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#traces = traces;
     this.#isUserEnabled = options.isUserEnabled;
     this.#machines = options.machines;
+    this.#ownerDisplayName = options.ownerDisplayName;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#runEventLog = new RunEventLog(options.platformRoot);
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -778,7 +786,7 @@ export class PersonalToolsService implements PersonalHttpService {
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
-      sessionKey: session?.key ?? null, privateRoute: null, projector: new RunTraceProjector(this.#traceMasks),
+      sessionKey: session?.key ?? null, privateRoute: null, self: null, projector: new RunTraceProjector(this.#traceMasks),
       runRound: 0, producer: null, sink: null,
     };
     this.#tracked.set(tracked.requestId, tracked);
@@ -789,8 +797,10 @@ export class PersonalToolsService implements PersonalHttpService {
         agent: request.agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
-        executorVerified: this.#inProcess === null && gateOpen && verified, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null;
+        executorVerified: this.#inProcess === null && gateOpen && verified,
+        self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal },
+        ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self ?? null;
       this.#note(ids, "run.prepared", "运行输入已准备", {
         model: input.modelId, capabilities: input.requestedCapabilities, max_wall_seconds: built.maxWallSeconds,
         images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: input.webAccessEnabled === true,
@@ -910,6 +920,19 @@ export class PersonalToolsService implements PersonalHttpService {
           if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
           return await this.#machines!(tracked.userId).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
+        // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
+        self: { invoke: async (operation) => {
+          if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new SelfExecutionError("self_unavailable");
+          if (operation !== "describe" || tracked.self === null) throw new SelfExecutionError("self_unavailable");
+          const live = this.#store.readRequest(tracked.userId, tracked.requestId);
+          const owned = live.agent.ownerAccountId === tracked.userId;
+          const sourceProvider = live.source.provider;
+          return describeSelf({
+            ...tracked.self, owned, sourceProvider,
+            ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
+            operations: selfOperationStatuses({ owned, sourceProvider }),
+          });
+        } } satisfies SelfExecutionPort,
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => this.#noteSteps(tracked, steps),
         events: (batch) => this.#acceptExecutorEvents(tracked, batch),

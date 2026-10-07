@@ -1,0 +1,93 @@
+/**
+ * Host-generated self-knowledge of a personal run: the `关于你自己` instruction section and the `describe` projection.
+ * Pure. Never includes account ids, connection scopes, message ids or filesystem paths.
+ */
+import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
+
+export type SelfSourceProvider = "web" | "dingtalk" | "routine";
+export interface SelfOperationStatus { op: string; available: boolean; code: SelfErrorCode | null }
+
+/** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
+export const ALL_SELF_OPERATIONS = [
+  "describe", "update_config", "skills_list", "skill_install", "skills_enable",
+  "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
+] as const;
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe"]);
+const OWNER_ONLY = new Set(["update_config", "skills_list", "skill_install", "skills_enable"]);
+
+export function selfOperationStatuses(input: {
+  owned: boolean; sourceProvider: SelfSourceProvider; implemented?: ReadonlySet<string>;
+}): SelfOperationStatus[] {
+  const implemented = input.implemented ?? IMPLEMENTED_SELF_OPERATIONS;
+  return ALL_SELF_OPERATIONS.map((op): SelfOperationStatus => {
+    if (op === "describe") return { op, available: true, code: null };
+    if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
+    if (OWNER_ONLY.has(op) && !input.owned) return { op, available: false, code: "self_not_owner" };
+    if (!implemented.has(op)) return { op, available: false, code: "self_unavailable" };
+    return { op, available: true, code: null };
+  });
+}
+
+export interface SelfContextInput {
+  displayName: string;
+  agentId: string;
+  revision: number;
+  /** The model id actually dispatched. */
+  modelId: string;
+  thinkingEffort: string | null;
+  skillNames: readonly string[];
+  knowledgeBaseCount: number;
+  owned: boolean;
+  ownerDisplayName: string | null;
+  sourceProvider: SelfSourceProvider;
+  machinesAvailable: boolean;
+  defaultProviderSkills: boolean;
+  operations: readonly SelfOperationStatus[];
+}
+
+const REASONS: Partial<Record<SelfErrorCode, string>> = {
+  self_not_owner: "共享 Agent，只有所有者能修改",
+  self_scheduled_run: "定时触发的运行不能修改自己",
+  self_unavailable: "此部署暂未开放",
+};
+const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", routine: "定时任务" };
+const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
+  web: "过程与最终结果由系统自动回到该任务页。",
+  dingtalk: "过程与最终结果由系统自动回到发起任务的钉钉会话。",
+  routine: "过程与最终结果由系统自动回到该定时任务的任务页或配置的目的地。",
+};
+
+export function describeSelf(input: SelfContextInput): SelfDescribeResult {
+  return {
+    agent: {
+      display_name: input.displayName, agent_id: input.agentId, revision: input.revision,
+      ownership: input.owned ? "owner" : "shared", owner_display_name: input.owned ? null : input.ownerDisplayName,
+    },
+    model: { model_id: input.modelId, thinking_effort: input.thinkingEffort },
+    skills: { enabled: [...input.skillNames], default_provider: input.defaultProviderSkills },
+    resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: false, machines_available: input.machinesAvailable },
+    source: { provider: input.sourceProvider },
+    available_operations: input.operations.filter(row => row.available).map(row => row.op),
+    unavailable: input.operations.filter(row => !row.available).map(row => ({ op: row.op, code: row.code ?? "self_unavailable" })),
+  };
+}
+
+export function selfContextSection(input: SelfContextInput): string {
+  const identity = input.owned
+    ? "由你的使用者拥有"
+    : `共享 Agent（所有者：${input.ownerDisplayName ?? "未知"}），你不能修改它的配置`;
+  const skills = [...input.skillNames, ...(input.defaultProviderSkills ? ["默认提供：DWS/a1"] : [])];
+  const available = input.operations.filter(row => row.available).map(row => row.op);
+  const unavailable = input.operations.filter(row => !row.available)
+    .map(row => `${row.op}（${row.code ?? "self_unavailable"}：${REASONS[row.code ?? "self_unavailable"] ?? "不可用"}）`);
+  return [
+    "关于你自己",
+    `- 身份：${input.displayName}，agent id ${input.agentId}，版本 ${input.revision}；${identity}。`,
+    `- 模型：${input.modelId}；思考强度：${input.thinkingEffort ?? "默认"}。`,
+    `- 技能：${skills.length === 0 ? "无" : skills.join("、")}。`,
+    `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（当前执行路径不会挂载知识库）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
+    `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
+    `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
+    "不确定时调用 agent_self.describe 获取最新状态；对配置的任何修改只对之后的运行生效，不影响当前这次运行。",
+  ].join("\n");
+}
