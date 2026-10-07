@@ -16,7 +16,8 @@ export class RunEventLogWriteError extends Error {
 
 export interface AppendItem { source: SourceIdentity; event: UserRunEvent }
 export interface ReadPage { events: LoggedEvent[]; next: number | null; expired: boolean }
-interface TaskMeta { userId: string; createdAt: number; updatedAt: number; terminalAt: number | null }
+type TaskFinal = "completed" | "failed" | "cancelled";
+interface TaskMeta { userId: string; createdAt: number; updatedAt: number; terminalAt: number | null; taskStatus?: TaskFinal }
 
 export class RunEventLog {
   private readonly base: string;
@@ -29,7 +30,7 @@ export class RunEventLog {
     this.now = options?.now ?? (() => Date.now());
   }
 
-  appendBatch(taskId: string, userId: string, terminal: boolean, batch: AppendItem[]): LoggedEvent[] {
+  appendBatch(taskId: string, userId: string, terminal: boolean, batch: AppendItem[], taskStatus?: TaskFinal): LoggedEvent[] {
     const dir = join(this.base, userId);
     const jsonl = join(dir, `${taskId}.jsonl`);
     const metaPath = join(dir, `${taskId}.meta.json`);
@@ -55,15 +56,16 @@ export class RunEventLog {
         meta.userId = userId;
         meta.updatedAt = at;
         if (terminal && meta.terminalAt === null) meta.terminalAt = at;
-        try { writeFileSync(metaPath, `${JSON.stringify(meta)}\n`); }
+        if (taskStatus !== undefined) meta.taskStatus = taskStatus;
+        try { writeFileSync(metaPath, `${JSON.stringify(meta)}\n`, { mode: 0o600 }); }
         catch (cause) { throw new RunEventLogWriteError(`appendBatch meta write failed for task ${taskId}: ${String(cause)}`); }
       }
       return written;
     }
     try {
-      mkdirSync(dir, { recursive: true });
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
       if (lines.length > 0) {
-        const fd = openSync(jsonl, "a");
+        const fd = openSync(jsonl, "a", 0o600);
         try {
           writeSync(fd, `${lines.join("\n")}\n`);
         } finally {
@@ -81,8 +83,9 @@ export class RunEventLog {
     meta.userId = userId;
     meta.updatedAt = at;
     if (terminal && meta.terminalAt === null) meta.terminalAt = at;
+    if (taskStatus !== undefined) meta.taskStatus = taskStatus;
     try {
-      writeFileSync(metaPath, `${JSON.stringify(meta)}\n`);
+      writeFileSync(metaPath, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
     } catch (cause) {
       throw new RunEventLogWriteError(`appendBatch meta write failed for task ${taskId}: ${String(cause)}`);
     }
@@ -106,11 +109,30 @@ export class RunEventLog {
   finalBody(taskId: string): string | null {
     const jsonl = this.jsonlPath(taskId);
     if (jsonl === null) return null;
-    const parts: string[] = [];
+    const parts = new Map<string, string>();
+    let resultOutputId: string | undefined;
     for (const logged of this.readEvents(jsonl)) {
-      if (logged.event.kind === "body.commit" && logged.event.text.trim() !== "") parts.push(logged.event.text);
+      if (logged.event.kind === "body.commit" && logged.event.text.trim() !== "") parts.set(logged.event.outputId, logged.event.text);
+      if (logged.event.kind === "terminal") resultOutputId = logged.event.resultOutputId;
     }
-    return parts.length === 0 ? null : parts.join("\n");
+    if (resultOutputId !== undefined) return parts.get(resultOutputId) ?? null;
+    return parts.size === 0 ? null : [...parts.values()].join("\n");
+  }
+
+  terminal(taskId: string): LoggedEvent | null {
+    const jsonl = this.jsonlPath(taskId);
+    if (jsonl === null) return null;
+    const last = this.readEvents(jsonl).at(-1);
+    return last?.event.kind === "terminal" ? last : null;
+  }
+
+  finalStatus(taskId: string): TaskFinal | null {
+    const dir = this.locateDir(taskId);
+    const stored = dir === null ? undefined : this.readMeta(join(dir, `${taskId}.meta.json`))?.taskStatus;
+    if (stored !== undefined) return stored;
+    const terminal = this.terminal(taskId)?.event;
+    if (terminal?.kind !== "terminal") return null;
+    return terminal.code === "completed" || terminal.code === "cancelled" ? terminal.code : "failed";
   }
 
   owner(taskId: string): string | null {
@@ -127,7 +149,7 @@ export class RunEventLog {
     if (meta === null) return;
     if (meta.terminalAt === null) meta.terminalAt = this.now();
     try {
-      writeFileSync(metaPath, `${JSON.stringify(meta)}\n`);
+      writeFileSync(metaPath, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
     } catch (cause) {
       throw new RunEventLogWriteError(`markTerminal failed for task ${taskId}: ${String(cause)}`);
     }
@@ -237,6 +259,7 @@ export class RunEventLog {
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
         terminalAt: typeof terminalAt === "number" ? terminalAt : null,
+        ...(record.taskStatus === "completed" || record.taskStatus === "failed" || record.taskStatus === "cancelled" ? { taskStatus: record.taskStatus } : {}),
       };
     } catch {
       return null;

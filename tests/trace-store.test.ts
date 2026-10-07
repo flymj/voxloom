@@ -46,6 +46,42 @@ describe("PersonalTraceStore", () => {
     expect(reopened.read(A, T1).steps.map(item => [item.seq, item.kind])).toEqual([[1, "task.admitted"], [2, "run.dispatch"], [3, "task.finished"]]);
   });
 
+  test("serve delivery diagnostics and Console steps share one monotonic sequence across live stores", () => {
+    const dir = root();
+    const consoleStore = new PersonalTraceStore(dir);
+    const serveStore = new PersonalTraceStore(dir, { readonly: true });
+    consoleStore.append(A, T1, [step("run.dispatch")]);
+    serveStore.append(A, T1, [step("channel.stream_send_failed", { detail: { error_code: "send_rejected" } })]);
+    consoleStore.append(A, T1, [step("run.finished")]);
+    serveStore.append(A, T1, [step("channel.stream_fallback_failed", { detail: { error_code: "dingtalk_oto_not_allowed" } })]);
+    const reader = new PersonalTraceStore(dir, { readonly: true });
+    expect(reader.read(A, T1).steps.map(item => [item.seq, item.kind])).toEqual([
+      [1, "run.dispatch"], [2, "channel.stream_send_failed"], [3, "run.finished"], [4, "channel.stream_fallback_failed"],
+    ]);
+    expect(reader.read(A, T1, { after: 2 }).steps.map(item => item.kind)).toEqual(["run.finished", "channel.stream_fallback_failed"]);
+  });
+
+  test("concurrent serve and Console processes append every step with a unique sequence", async () => {
+    const dir = root();
+    const workers = ["channel.stream_send_failed", "run.progress"].map(kind => Bun.spawn([
+      process.execPath, join(import.meta.dir, "helpers", "trace-writer-process.ts"), dir, A, T1, kind, "60",
+    ], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
+    await Promise.all(workers.map(async worker => {
+      const reader = worker.stdout.getReader();
+      const ready = await reader.read();
+      expect(new TextDecoder().decode(ready.value)).toBe("ready\n");
+      reader.releaseLock();
+    }));
+    for (const worker of workers) { worker.stdin.write("start"); worker.stdin.end(); }
+    const results = await Promise.all(workers.map(async worker => ({ exit: await worker.exited, stderr: await new Response(worker.stderr).text() })));
+    expect(results).toEqual([{ exit: 0, stderr: "" }, { exit: 0, stderr: "" }]);
+    const page = new PersonalTraceStore(dir, { readonly: true }).read(A, T1);
+    expect(page.steps).toHaveLength(120);
+    expect(page.steps.map(item => item.seq)).toEqual(Array.from({ length: 120 }, (_, index) => index + 1));
+    expect(page.steps.filter(item => item.kind === "channel.stream_send_failed")).toHaveLength(60);
+    expect(page.steps.filter(item => item.kind === "run.progress")).toHaveLength(60);
+  });
+
   test("a trace stops growing at its cap with one final marker", () => {
     const store = new PersonalTraceStore(root(), { maxSteps: 5 });
     for (let index = 0; index < 20; index++) store.append(A, T1, [step("model.requested")]);

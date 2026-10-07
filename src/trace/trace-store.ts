@@ -3,13 +3,14 @@
  * `<data root>/traces/personal/<userId>/<taskId>.jsonl` (directories 0700, files 0600).
  *
  * One step per line, in the order the parent recorded it; `seq` starts at 1 and never repeats. The file is plain text
- * on purpose: `tail -f`, `grep` and `jq` work on it, and `voxloom personal trace` prints it. Only the console process
- * writes; readers (the HTTP route, the CLI) never create or change anything.
+ * on purpose: `tail -f`, `grep` and `jq` work on it, and `voxloom personal trace` prints it. The console and serve
+ * processes write; readers (the HTTP route, the CLI) never create or change anything.
  *
  * Bounded: a trace stops growing at {@link TRACE_STORE_LIMITS} (one final `trace.truncated` step says so), and files
  * older than the retention window are removed when a store is opened.
  */
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { boundTraceStep, traceStepSchema, type TraceMasks, type TraceStep, type TraceStepInput } from "./run-trace.ts";
 
@@ -86,8 +87,16 @@ export class PersonalTraceStore {
 
   /** Appends steps in order. Best effort by contract: tracing must never fail or slow the work it describes. */
   append(userId: string, taskId: string, steps: readonly TraceStepInput[]): void {
+    let guard: Database | null = null;
     try {
       const path = this.file(userId, taskId);
+      mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
+      // SQLite owns the cross-process lock and releases it even if a writer crashes. No task data is stored here.
+      guard = new Database(join(this.#dir, ".append-lock.sqlite"), { create: true });
+      chmodSync(join(this.#dir, ".append-lock.sqlite"), 0o600);
+      guard.exec("PRAGMA busy_timeout=250; BEGIN IMMEDIATE");
+      // Another live store may have appended since this instance last wrote; refresh under the lock.
+      this.#cursors.delete(path);
       const cursor = this.#cursor(path);
       if (cursor.closed) return;
       let lines = "";
@@ -113,6 +122,10 @@ export class PersonalTraceStore {
       mkdirSync(join(this.#dir, userId), { recursive: true, mode: 0o700 });
       appendFileSync(path, lines, { encoding: "utf8", mode: 0o600 });
     } catch { /* see the contract above */ }
+    finally {
+      try { guard?.exec("ROLLBACK"); } catch { /* the lock was not acquired */ }
+      try { guard?.close(); } catch { /* best effort */ }
+    }
   }
 
   /** Steps with `seq > after`, oldest first. A task without a trace file reads as empty. */

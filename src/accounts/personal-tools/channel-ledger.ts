@@ -25,7 +25,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 4;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 5;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
 export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
 
@@ -166,10 +166,11 @@ export interface StreamRecordView {
   inflightOwner: string | null;
   terminalVersion: number | null;
   degraded: boolean;
+  fallbackState?: "none" | "required" | "sent";
   updatedAt: number;
 }
 export interface StreamClaimView { streamId: string; version: number; mode: "legacy" | "streaming"; degraded: boolean; terminal: boolean }
-export interface SettleStreamSendInput { status: "created" | "updated" | "retry" | "failed"; receipt?: string; errorCode?: string }
+export interface SettleStreamSendInput { status: "created" | "updated" | "finalized" | "retry" | "failed"; receipt?: string; errorCode?: string }
 export interface FindSenderInput {
   clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string;
   conversationId: string; agentOwnerId: string; agentId: string;
@@ -312,6 +313,7 @@ CREATE TABLE stream_record (
   inflight_owner TEXT,
   terminal_version INTEGER,
   degraded INTEGER NOT NULL DEFAULT 0,
+  fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent')),
   updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX stream_record_intake ON stream_record(intake_id);
@@ -361,6 +363,7 @@ CREATE TABLE IF NOT EXISTS stream_record (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS stream_record_intake ON stream_record(intake_id);
 `;
+const STREAM_FALLBACK_MIGRATION = "ALTER TABLE stream_record ADD COLUMN fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent'));";
 interface SessionRow { scope_key: string; epoch: number; tainted_at: number | null }
 const SCOPE_KEY = /^[a-f0-9]{64}$/;
 function sessionView(r: SessionRow): SessionView {
@@ -390,7 +393,7 @@ interface StreamRecordRow {
   conversation_id: string; conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null;
   recipient_subject_id: string | null; mode: "legacy" | "streaming"; create_state: "none" | "creating" | "created";
   provider_receipt: string | null; target_version: number; acked_version: number; inflight_owner: string | null;
-  terminal_version: number | null; degraded: number; updated_at: number;
+  terminal_version: number | null; degraded: number; fallback_state: "none" | "required" | "sent"; updated_at: number;
 }
 function intakeView(r: IntakeRow): IntakeView {
   return {
@@ -425,7 +428,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
       ? { subjectKind: r.recipient_subject_kind, subjectId: r.recipient_subject_id } : null,
     mode: r.mode, createState: r.create_state, providerReceipt: r.provider_receipt, targetVersion: r.target_version,
     ackedVersion: r.acked_version, inflightOwner: r.inflight_owner, terminalVersion: r.terminal_version,
-    degraded: r.degraded === 1, updatedAt: r.updated_at,
+    degraded: r.degraded === 1, fallbackState: r.fallback_state, updatedAt: r.updated_at,
   };
 }
 // Column lists without `body`, so a view can never leak it.
@@ -477,7 +480,7 @@ export class ChannelTaskLedger {
         const database = db;
         database.exec("PRAGMA busy_timeout=5000;");
         const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
-        if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+        if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         database.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
         database.transaction(() => {
           const again = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
@@ -486,10 +489,11 @@ export class ChannelTaskLedger {
             database.exec(SCHEMA);
             database.exec(SESSIONS_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
-          } else if (again === 1 || again === 2 || again === 3) {
+          } else if (again === 1 || again === 2 || again === 3 || again === 4) {
             if (again === 1) database.exec(SESSIONS_SCHEMA);
             if (again === 1 || again === 2) database.exec(RESULT_ROBOT_MIGRATION);
-            database.exec(STREAM_RECORD_MIGRATION);
+            if (again < 4) database.exec(STREAM_RECORD_MIGRATION);
+            database.exec(STREAM_FALLBACK_MIGRATION);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         }).immediate();
@@ -767,7 +771,7 @@ export class ChannelTaskLedger {
   /** Streaming rows that still owe a send, or hold a claim. The delivery pump discovers work from this list. */
   pendingStreamIds(): string[] {
     return this.#read(() => this.#db.query<{ stream_id: string }, []>(
-      "SELECT stream_id FROM stream_record WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL) ORDER BY updated_at, stream_id",
+      "SELECT stream_id FROM stream_record WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL OR (fallback_state='required' AND terminal_version IS NOT NULL)) ORDER BY updated_at, stream_id",
     ).all().map((row) => row.stream_id));
   }
 
@@ -812,7 +816,7 @@ export class ChannelTaskLedger {
     const id = ident(streamId);
     return this.#tx((now) => {
       const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
-      if (row === null || row.inflight_owner !== null || row.target_version <= row.acked_version) return null;
+      if (row === null || row.inflight_owner !== null || (row.target_version <= row.acked_version && !(row.fallback_state === "required" && row.terminal_version !== null))) return null;
       this.#db.query("UPDATE stream_record SET inflight_owner=?,updated_at=? WHERE stream_id=? AND inflight_owner IS NULL").run(who, now, id);
       return { streamId: row.stream_id, version: row.target_version, mode: row.mode, degraded: row.degraded === 1, terminal: row.terminal_version !== null };
     });
@@ -823,8 +827,8 @@ export class ChannelTaskLedger {
     const id = ident(streamId);
     const v = int(version, 0);
     const r = obj(result, ["status", "receipt", "errorCode"]);
-    const status = oneOf(r.status, ["created", "updated", "retry", "failed"] as const);
-    if ((status === "created" || status === "updated") && r.errorCode !== undefined) fail("INVALID_INPUT");
+    const status = oneOf(r.status, ["created", "updated", "finalized", "retry", "failed"] as const);
+    if ((status === "created" || status === "updated" || status === "finalized") && r.errorCode !== undefined) fail("INVALID_INPUT");
     if ((status === "retry" || status === "failed") && r.receipt !== undefined) fail("INVALID_INPUT");
     const receipt = r.receipt === undefined ? null : ident(r.receipt);
     if (r.errorCode !== undefined) code(r.errorCode);
@@ -832,7 +836,10 @@ export class ChannelTaskLedger {
       const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
       if (!row) fail("NOT_FOUND");
       if (row.inflight_owner !== who) fail("CONFLICT");
-      if (status === "created" || status === "updated") {
+      if (status === "finalized") {
+        if (row.terminal_version === null || row.fallback_state !== "required" || v !== row.terminal_version) fail("CONFLICT");
+        this.#db.query("UPDATE stream_record SET fallback_state='sent',provider_receipt=?,acked_version=MAX(acked_version,?),inflight_owner=NULL,updated_at=? WHERE stream_id=?").run(receipt ?? row.provider_receipt, v, now, id);
+      } else if (status === "created" || status === "updated") {
         this.#db.query(`UPDATE stream_record SET create_state='created',provider_receipt=?,acked_version=MAX(acked_version,?),
           inflight_owner=NULL,updated_at=? WHERE stream_id=?`).run(receipt ?? row.provider_receipt, v, now, id);
       } else if (status === "retry") {
@@ -863,6 +870,13 @@ export class ChannelTaskLedger {
     if (typeof degraded !== "boolean") fail("INVALID_INPUT");
     this.#tx((now) => {
       if (this.#db.query("UPDATE stream_record SET degraded=?,updated_at=? WHERE stream_id=?").run(degraded ? 1 : 0, now, id).changes === 0) fail("NOT_FOUND");
+    });
+  }
+
+  requireStreamFallback(streamId: string): void {
+    const id = ident(streamId);
+    this.#tx(now => {
+      if (this.#db.query("UPDATE stream_record SET fallback_state=CASE WHEN fallback_state='sent' THEN 'sent' ELSE 'required' END,updated_at=? WHERE stream_id=?").run(now, id).changes === 0) fail("NOT_FOUND");
     });
   }
 

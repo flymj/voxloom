@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -29,10 +29,6 @@ import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
  */
 
 const operator: MemoryActor = { actorId: null, role: "operator", via: "cli" };
-const hosts: RuntimeHost[] = [];
-afterEach(async () => {
-  for (const host of hosts.splice(0)) await host.close();
-});
 
 function toolCall(name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] {
   const text = JSON.stringify(args);
@@ -67,7 +63,7 @@ async function harness() {
     yield { kind: "model.stop", payload: { reason: "stop" } };
   } };
   const host = await RuntimeHost.start({ paths, sessionStore: fixture.registry, modelGateway: gateway, workspaces: fixture.workspaceManager });
-  hosts.push(host);
+  fixture.beforeDispose(() => host.close());
   const store = fixture.workspaceManager.open(installation);
   const provider = createGroupMemoryProvider(new GroupMemoryBroker({ registry: fixture.registry, workspaces: fixture.workspaceManager }));
   let n = 0;

@@ -75,6 +75,7 @@ export interface ChannelStreamingPorts {
   sink(ctx: { userId: string; taskId: string }): ParentEventSink | null;
   readPage(taskId: string, after: number, limit: number): ReadPage;
   producerDrained(taskId: string): boolean;
+  terminal?(taskId: string): LoggedEvent | null;
 }
 export interface ChannelTaskCoordinatorPorts {
   ledger: ChannelTaskLedger;
@@ -279,7 +280,9 @@ export class ChannelTaskCoordinator {
         ...(intake.conversationKind === "direct" ? { recipient: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId } } : {}), mode: chosen });
       const stored = this.#p.ledger.streamRecord(streamId);
       return { mode: stored !== null ? stored.mode : chosen, streamId };
-    } catch { return { mode: "legacy", streamId }; }
+    } catch (error) {
+      return { mode: error instanceof Error && error.message === "run_event_support_pending" ? null : "legacy", streamId };
+    }
   }
 
   /** One trace step per still-pending tick, so a silently retrying watch stays observable; the count restarts per reason. */
@@ -393,7 +396,12 @@ export class ChannelTaskCoordinator {
       let published: "question" | "status" | "terminal" | null = null;
       if (status === "waiting_for_input") {
         const { n, fresh } = next("question");
-        if (fresh) { logged = await sink.writeParentEvent({ kind: "question", text: outcome.question ?? "" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 }); published = "question"; }
+        if (fresh) {
+          const existing = this.#loggedEvents(w).findLast(e => e.event.kind === "question");
+          logged = existing?.event.kind === "question" && existing.event.text === (outcome.question ?? "") ? existing
+            : await sink.writeParentEvent({ kind: "question", text: outcome.question ?? "" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+          published = "question";
+        }
         w.counts.question = n;
       } else if (status === "waiting_for_approval") {
         const { n, fresh } = next("approval");
@@ -473,7 +481,7 @@ export class ChannelTaskCoordinator {
   async #publishLogGrowth(w: Watch): Promise<void> {
     const record = this.#p.ledger.streamRecord(w.streamId);
     if (record === null || record.mode !== "streaming" || record.terminalVersion !== null) return;
-    const fresh = this.#loggedEvents(w).filter((event) => event.readSeq > w.lastReadSeq);
+    const fresh = this.#loggedEvents(w, w.lastReadSeq);
     const last = fresh[fresh.length - 1];
     if (last === undefined) return;
     const readSeqTo = last.readSeq;
@@ -487,6 +495,8 @@ export class ChannelTaskCoordinator {
 
   /** Persist the in-memory result when the log has no committed body yet. Returns the output id to cite on the terminal event. */
   async #commitResult(w: Watch, sink: ParentEventSink, resultText: string | null): Promise<string | undefined> {
+    const terminal = this.#p.streaming?.terminal?.(w.requestId) ?? this.#loggedEvents(w).findLast(e => e.event.kind === "terminal");
+    if (terminal?.event.kind === "terminal") return terminal.event.resultOutputId;
     let outputId: string | undefined;
     for (const event of this.#loggedEvents(w)) {
       if (event.event.kind === "body.commit" && event.event.text.trim() !== "") outputId = event.event.outputId;
@@ -498,11 +508,11 @@ export class ChannelTaskCoordinator {
   }
 
   /** Everything the event log already holds for this task, oldest first; bounded so one bad task cannot stall a pass. */
-  #loggedEvents(w: Watch): LoggedEvent[] {
+  #loggedEvents(w: Watch, cursor = 0): LoggedEvent[] {
     const s = this.#p.streaming;
     if (s === undefined) return [];
     const out: LoggedEvent[] = [];
-    let after = 0;
+    let after = cursor;
     for (let page = 0; page < STREAM_SEED_PAGES; page += 1) {
       const read = s.readPage(w.requestId, after, 500);
       out.push(...read.events);

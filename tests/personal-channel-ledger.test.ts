@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ChannelLedgerError, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID,
+  ChannelLedgerError, ChannelTaskLedger, CHANNEL_LEDGER_SCHEMA_VERSION, PLATFORM_OWNER_ACCOUNT_ID,
   type ChannelLedgerErrorCode, type SubmitIntakeInput,
 } from "../src/accounts/personal-tools/channel-ledger.ts";
 
@@ -49,7 +49,7 @@ describe("storage", () => {
     expect(mode(dbPath(root))).toBe(0o600);
     for (const s of ["-wal", "-shm"]) if (existsSync(dbPath(root) + s)) expect(mode(dbPath(root) + s)).toBe(0o600);
     const db = raw(root);
-    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(3);
+    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
     expect(db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
     db.close();
   });
@@ -64,7 +64,7 @@ describe("storage", () => {
   test("unknown higher user_version is refused", () => {
     const root = tmp();
     ledger(root).close();
-    const db = new Database(dbPath(root)); db.exec("PRAGMA user_version=4"); db.close();
+    const db = new Database(dbPath(root)); db.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION + 1}`); db.close();
     expect(code(() => ChannelTaskLedger.open(root))).toBe("UNAVAILABLE");
   });
   test("reopening keeps data", () => {

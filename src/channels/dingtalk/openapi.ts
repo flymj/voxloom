@@ -615,7 +615,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       imGroupOpenSpaceModel: { supportForward: true },
       imRobotOpenSpaceModel: { supportForward: true },
     });
-    if (created.status !== 200 || created.payload.success === false) {
+    if ((created.status !== 200 || created.payload.success === false) && !isDuplicateCardInstance(created.payload)) {
       throw new DingTalkDeliveryError(
         "transient",
         describeFailure("DingTalk finalized card creation", created),

@@ -51,6 +51,19 @@ export class ParentEventSink {
     });
   }
 
+  /** The service publishes the authoritative result and terminal in one serialized append, before retirement. */
+  async writeFinal(code: TerminalCode, opts: { taskStatus: "completed" | "failed" | "cancelled"; text: string | null }): Promise<LoggedEvent> {
+    return this.#enqueue(() => {
+      const existing = this.#existingTerminal();
+      if (existing !== null) return existing;
+      const source = { taskId: this.#taskId, runRound: 0, sourceSeq: 0 };
+      const items: AppendItem[] = [];
+      if (opts.text !== null) items.push({ source, event: { kind: "body.commit", outputId: "result", text: opts.text } });
+      items.push({ source, event: { kind: "terminal", code, ...(opts.text === null ? {} : { resultOutputId: "result" }) } });
+      return this.#log.appendBatch(this.#taskId, this.#userId, true, items, opts.taskStatus).at(-1)!;
+    });
+  }
+
   /** A terminal event is always the last one appended, so the tail page of one log read settles whether this task already ended. */
   #existingTerminal(): LoggedEvent | null {
     const page = this.#log.readPage(this.#taskId, 0, Number.MAX_SAFE_INTEGER);

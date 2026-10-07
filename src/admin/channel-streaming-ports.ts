@@ -1,5 +1,5 @@
 import type { ChannelStreamingPorts } from "../accounts/personal-tools/channel-coordinator.ts";
-import { loadTaskCardVerdict } from "../accounts/personal-tools/run-events/e0-verdict.ts";
+import { loadTaskCardVerdict, taskCardVerdictForIdentity } from "../accounts/personal-tools/run-events/e0-verdict.ts";
 import type { PersonalToolsService } from "../accounts/personal-tools/service.ts";
 import { effectiveCodingCardTemplateId, type ChannelConnection } from "../domain.ts";
 
@@ -17,15 +17,19 @@ export interface ChannelStreamingFactsPorts {
 export function createChannelStreamingPorts(ports: ChannelStreamingFactsPorts): ChannelStreamingPorts {
   return {
     modeInput: ({ intake }) => {
+      // E0 covers single-chat cards only; group delivery remains on the established result path.
+      if (intake.conversationKind === "group") return { verdict: null, connectionTemplateConfigured: false, producerSupported: false };
       const connection = ports.getConnection(intake.connectionId);
+      const templateId = connection === null ? null : effectiveCodingCardTemplateId(connection);
       return {
-        verdict: loadTaskCardVerdict(ports.verdictPath),
-        connectionTemplateConfigured: connection !== null && effectiveCodingCardTemplateId(connection) !== null,
+        verdict: taskCardVerdictForIdentity(loadTaskCardVerdict(ports.verdictPath), { connectionId: intake.connectionId, templateId }),
+        connectionTemplateConfigured: templateId !== null,
         producerSupported: ports.service.producesRunEvents,
       };
     },
     sink: ({ userId, taskId }) => ports.service.taskEventSink(taskId, userId),
     readPage: (taskId, after, limit) => ports.service.runEventLog.readPage(taskId, after, limit),
     producerDrained: (taskId) => ports.service.taskProducerDrained(taskId),
+    terminal: (taskId) => ports.service.runEventLog.terminal(taskId),
   };
 }

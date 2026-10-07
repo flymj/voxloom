@@ -1,3 +1,5 @@
+import { assertRunEventBodyLength, assertRunEventReplayBodyLength, RUN_EVENT_BODY_MAX_CHARS } from "../../shared/run-event-body-bounds.ts";
+
 export type StreamEventView =
   | { kind: "status"; code: string }
   | { kind: "stage"; code: string }
@@ -23,6 +25,7 @@ export interface StreamViewState {
   status: string | null;
   stageText: string | null;
   committed: readonly string[];
+  committedOutputIds: readonly string[];
   committedById: Readonly<Record<string, string>>;
   candidate: string | null;
   candidateId: string | null;
@@ -32,35 +35,47 @@ export interface StreamViewState {
 }
 
 export function initialStreamState(): StreamViewState {
-  return { status: null, stageText: null, committed: [], committedById: {}, candidate: null, candidateId: null, question: null, terminal: null, cursor: 0 };
+  return { status: null, stageText: null, committed: [], committedOutputIds: [], committedById: {}, candidate: null, candidateId: null, question: null, terminal: null, cursor: 0 };
 }
 
 export function foldEvent(state: StreamViewState, logged: LoggedEventView): StreamViewState {
   if (logged.readSeq <= state.cursor) return state;
   const committed: string[] = [...state.committed];
+  const committedOutputIds: string[] = [...state.committedOutputIds];
   const committedById: Record<string, string> = { ...state.committedById };
-  const next: StreamViewState = { ...state, committed, committedById, cursor: logged.readSeq };
+  const next: StreamViewState = { ...state, committed, committedOutputIds, committedById, cursor: logged.readSeq };
   const event = logged.event;
   switch (event.kind) {
     case "status": next.status = event.code; break;
     case "stage": next.stageText = STAGE_LABELS[event.code] ?? event.code; break;
     case "body.start": next.candidateId = event.outputId; next.candidate = ""; break;
     case "body.delta":
-      if (event.outputId === next.candidateId) next.candidate = (next.candidate ?? "") + event.delta;
+      assertRunEventBodyLength(event.delta.length);
+      if (event.outputId === next.candidateId) {
+        assertRunEventBodyLength((next.candidate?.length ?? 0) + event.delta.length);
+        next.candidate = (next.candidate ?? "") + event.delta;
+      }
       break;
     case "body.reset":
       if (event.outputId === next.candidateId) { next.candidate = null; next.candidateId = null; }
       break;
-    case "body.commit":
-      committed.push(event.text);
+    case "body.commit": {
+      assertRunEventBodyLength(event.text.length);
+      const existing = committedOutputIds.indexOf(event.outputId);
+      if (existing < 0) {
+        committedOutputIds.push(event.outputId);
+        committed.push(event.text);
+      } else committed[existing] = event.text;
       committedById[event.outputId] = event.text;
       if (event.outputId === next.candidateId) { next.candidate = null; next.candidateId = null; }
       break;
+    }
     case "question": next.question = event.text; break;
     case "terminal":
       next.terminal = { code: event.code, resultText: event.resultOutputId ? next.committedById[event.resultOutputId] ?? null : null };
       break;
   }
+  assertRunEventReplayBodyLength(next.committed.reduce((length, text) => length + text.length, 0) + (next.candidate?.length ?? 0));
   return next;
 }
 
@@ -132,7 +147,7 @@ export function followEventStream(load: EventLoader, options: StreamFollowOption
 }
 
 export const EVENT_PAGE_LIMIT = 200;
-const CODE_MAX = 64, OUTPUT_ID_MAX = 128, BODY_MAX = 65_536, QUESTION_MAX = 6_000;
+const CODE_MAX = 64, OUTPUT_ID_MAX = 128, QUESTION_MAX = 6_000;
 const EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal"] as const;
 
 /** This module stays DOM-free so pure tests can import it under the server tsconfig; the validators are local on purpose. */
@@ -154,9 +169,9 @@ function streamEvent(value: unknown): StreamEventView {
     case "status": return { kind: "status", code: str(value.code, CODE_MAX) };
     case "stage": return { kind: "stage", code: str(value.code, CODE_MAX) };
     case "body.start": return { kind: "body.start", outputId: str(value.outputId, OUTPUT_ID_MAX) };
-    case "body.delta": return { kind: "body.delta", outputId: str(value.outputId, OUTPUT_ID_MAX), delta: str(value.delta, BODY_MAX) };
+    case "body.delta": return { kind: "body.delta", outputId: str(value.outputId, OUTPUT_ID_MAX), delta: str(value.delta, RUN_EVENT_BODY_MAX_CHARS) };
     case "body.reset": return { kind: "body.reset", outputId: str(value.outputId, OUTPUT_ID_MAX), reasonCode: str(value.reasonCode, CODE_MAX) };
-    case "body.commit": return { kind: "body.commit", outputId: str(value.outputId, OUTPUT_ID_MAX), text: str(value.text, BODY_MAX) };
+    case "body.commit": return { kind: "body.commit", outputId: str(value.outputId, OUTPUT_ID_MAX), text: str(value.text, RUN_EVENT_BODY_MAX_CHARS) };
     case "question": return { kind: "question", text: str(value.text, QUESTION_MAX) };
     case "terminal": return { kind: "terminal", code: str(value.code, CODE_MAX), ...(value.resultOutputId === undefined ? {} : { resultOutputId: str(value.resultOutputId, OUTPUT_ID_MAX) }) };
   }

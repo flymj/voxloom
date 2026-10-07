@@ -14,8 +14,8 @@ const OTHER = "22222222-2222-4222-8222-222222222222";
 const roots: string[] = [];
 const stores: PersonalControlStore[] = [];
 const runtimes: Array<{ shutdown(): Promise<void> }> = [];
-function tmp() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-provider-runtime-")));
+function tmp(parent = tmpdir()) {
+  const root = realpathSync(mkdtempSync(join(parent, "personal-provider-runtime-")));
   roots.push(root); return root;
 }
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -202,8 +202,8 @@ describe("provider run mode", () => {
 });
 
 describe("buildDwsLaunch", () => {
-  function setup() {
-    const root = tmp(); const path = script(root);
+  function setup(parent?: string) {
+    const root = tmp(parent); const path = script(root);
     const made = createPersonalCredentialDirs(root).ensureGenerationDir(USER, "dws", 1);
     return { root, path, made, binary: { ok: true as const, path, sha256: sha("#!/bin/sh\necho hi\n") } };
   }
@@ -238,7 +238,9 @@ describe("buildDwsLaunch", () => {
   test("sandboxed plan construction is delegated to the Seatbelt builder (platform injected)", () => {
     // preparePersonalIsolation accepts an injected platform and is pure path/FS work, so the
     // darwin plan can be built on this host without sandbox-exec ever running.
-    const { binary, made, root } = setup();
+    // The builder rejects OS-private temp categories as executable inventories.
+    // Keep the synthetic code beneath the reviewed fixture directory instead.
+    const { binary, made, root } = setup(realpathSync(join(import.meta.dir, "fixtures")));
     const invocations = join(root, "invocations"); mkdirSync(invocations, { mode: 0o700 });
     const launch = buildDwsLaunch({ mode: "sandboxed", binary, dir: made.dir, argv: ["x"], deadline: Date.now() + 5_000, platform: "darwin", temporaryRoot: invocations });
     expect(launch.prepared.command.slice(0, 2)).toEqual(["/usr/bin/sandbox-exec", "-p"]);

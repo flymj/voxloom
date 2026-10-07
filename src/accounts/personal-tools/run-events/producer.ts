@@ -1,4 +1,5 @@
 import { isMergeable, type BodyCheckpoint, type SourceIdentity, type UserRunEvent } from "./model.ts";
+import { assertRunEventBodyLength, assertRunEventRetainedBodyLength, RUN_EVENT_BODY_MAX_CHARS } from "../../../admin/console/client/shared/run-event-body-bounds.ts";
 
 export interface ProducerBatch {
   source: SourceIdentity[];
@@ -37,6 +38,7 @@ export class RunEventProducer {
   #committed = new Map<string, string>();
   #candidates = new Map<string, string>();
   #candidateOrder: string[] = [];
+  #retainedBodyChars = 0;
 
   constructor(opts: RunEventProducerOptions) {
     this.#taskId = opts.taskId;
@@ -48,7 +50,7 @@ export class RunEventProducer {
 
   push(events: UserRunEvent[]): void {
     for (const raw of events) {
-      const event = this.#settle(this.#bound(raw));
+      const event = this.#bound(this.#settle(raw));
       this.#track(event);
       this.#batch(event);
     }
@@ -56,7 +58,8 @@ export class RunEventProducer {
 
   async flush(): Promise<void> {
     this.#merge = null;
-    for (const entry of this.#queue) {
+    // The sink may acknowledge synchronously, removing entries from the live queue.
+    for (const entry of [...this.#queue]) {
       if (entry.sent) continue;
       entry.sent = true;
       try {
@@ -92,10 +95,21 @@ export class RunEventProducer {
   }
 
   restore(cp: BodyCheckpoint): void {
+    let retainedBodyChars = 0;
+    for (const text of Object.values(cp.committed)) {
+      assertRunEventBodyLength(text.length);
+      retainedBodyChars += text.length;
+    }
+    if (cp.candidate !== null) {
+      assertRunEventBodyLength(cp.candidate.text.length);
+      retainedBodyChars += cp.candidate.text.length;
+    }
+    assertRunEventRetainedBodyLength(retainedBodyChars);
     this.#nextSeq = cp.watermark + 1;
     this.#committed = new Map(Object.entries(cp.committed));
     this.#candidates = new Map();
     this.#candidateOrder = [];
+    this.#retainedBodyChars = retainedBodyChars;
     if (cp.candidate !== null) {
       this.#candidates.set(cp.candidate.outputId, cp.candidate.text);
       this.#candidateOrder.push(cp.candidate.outputId);
@@ -104,14 +118,18 @@ export class RunEventProducer {
   }
 
   commitText(outputId: string, text: string): void {
+    assertRunEventBodyLength(text.length);
+    const retainedBodyChars = this.#retainedBodyChars - (this.#committed.get(outputId)?.length ?? 0) - (this.#candidates.get(outputId)?.length ?? 0) + text.length;
+    assertRunEventRetainedBodyLength(retainedBodyChars);
     this.#committed.set(outputId, text);
     this.#candidates.delete(outputId);
     this.#candidateOrder = this.#candidateOrder.filter((id) => id !== outputId);
+    this.#retainedBodyChars = retainedBodyChars;
   }
 
   #bound(event: UserRunEvent): UserRunEvent {
-    if (event.kind === "body.delta" && event.delta.length > 65_536) return { ...event, delta: event.delta.slice(0, 65_536) };
-    if (event.kind === "body.commit" && event.text.length > 65_536) return { ...event, text: event.text.slice(0, 65_536) };
+    if (event.kind === "body.delta") assertRunEventBodyLength(event.delta.length);
+    if (event.kind === "body.commit") assertRunEventBodyLength(event.text.length);
     if (event.kind === "question" && event.text.length > 6_000) return { ...event, text: event.text.slice(0, 6_000) };
     return event;
   }
@@ -126,15 +144,18 @@ export class RunEventProducer {
 
   #track(event: UserRunEvent): void {
     if (event.kind === "body.delta") {
-      this.#candidates.set(event.outputId, (this.#candidates.get(event.outputId) ?? "") + event.delta);
+      const prior = this.#candidates.get(event.outputId) ?? "";
+      assertRunEventBodyLength(prior.length + event.delta.length);
+      assertRunEventRetainedBodyLength(this.#retainedBodyChars + event.delta.length);
+      this.#candidates.set(event.outputId, prior + event.delta);
+      this.#retainedBodyChars += event.delta.length;
       this.#touch(event.outputId);
     } else if (event.kind === "body.reset") {
+      this.#retainedBodyChars -= this.#candidates.get(event.outputId)?.length ?? 0;
       this.#candidates.set(event.outputId, "");
       this.#touch(event.outputId);
     } else if (event.kind === "body.commit") {
-      this.#committed.set(event.outputId, event.text);
-      this.#candidates.delete(event.outputId);
-      this.#candidateOrder = this.#candidateOrder.filter((id) => id !== event.outputId);
+      this.commitText(event.outputId, event.text);
     }
   }
 
@@ -152,8 +173,10 @@ export class RunEventProducer {
       if (withinWindow && compatible) {
         const last = m.entry.batch.events.at(-1);
         if (mergeKind === "body.delta" && last?.kind === "body.delta" && event.kind === "body.delta") {
-          last.delta = (last.delta + event.delta).slice(0, 65_536);
-          return;
+          if (last.delta.length + event.delta.length <= RUN_EVENT_BODY_MAX_CHARS) {
+            last.delta += event.delta;
+            return;
+          }
         }
         if (mergeKind === "stage" && last?.kind === "stage" && event.kind === "stage") {
           last.code = event.code;

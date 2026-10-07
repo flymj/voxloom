@@ -19,6 +19,7 @@ import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunR
 import { RunEventLog } from "./run-events/log-store.ts";
 import { ParentEventSink } from "./run-events/parent-sink.ts";
 import { RunEventProducer } from "./run-events/producer.ts";
+import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
@@ -43,7 +44,7 @@ export interface PersonalRuntimePort {
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun">;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
@@ -124,6 +125,9 @@ interface Tracked {
   question: string | null;
   /** Final text of the run that completed, set just before `#finish`; moves to `#finals` when the task retires. */
   result: PersonalTaskView["result"];
+  finalBody: string | null;
+  streamLost: boolean;
+  finishing: Promise<void> | null;
   replies: number;
   /** Rehearsal only: the dispatch asked for write capability, which is only valid while the boundary stays verified. */
   rehearsalWrite: boolean;
@@ -190,6 +194,14 @@ function safeResult(text: string): string | null {
     .replace(/[A-Za-z0-9_-]{32,}/g, "[已隐藏]").trim();
   const bounded = Array.from(cleaned).slice(0, RESULT_TEXT_MAX).join("");
   return bounded === "" ? null : bounded;
+}
+
+/** Full owner-visible result; event replay never silently clips an admitted body. */
+function safeFinalBody(text: string): string | null {
+  const cleaned = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "[已隐藏]").trim();
+  if (cleaned.length > RUN_EVENT_BODY_MAX_CHARS) throw new RunEventBodyLimitError();
+  return cleaned === "" ? null : cleaned;
 }
 
 /**
@@ -437,7 +449,7 @@ export class PersonalToolsService implements PersonalHttpService {
       onRunDropped: (runRef) => {
         // The session died with the run: nothing will answer it. A run that never finished dispatching is failed by its dispatch call.
         const tracked = this.#byRunRef.get(runRef);
-        if (tracked && tracked.final === null) this.#finish(tracked, "failed", "executor_disconnected");
+        if (tracked && tracked.final === null) void this.#finish(tracked, "failed", "executor_disconnected");
         else if (tracked) this.#byRunRef.delete(runRef);
       },
     };
@@ -568,7 +580,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const gateOpen = gate === "open";
     // Rehearsal tasks read-write only when the boundary is verified; a real task's open gate already implies it.
     const verified = gateOpen && (!this.#rehearsal || this.#executor === null || await this.#boundaryOk());
-    return guarded(() => {
+    const view = guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
       const parsed = personalTaskCreateSchema.safeParse(input);
@@ -581,6 +593,13 @@ export class PersonalToolsService implements PersonalHttpService {
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
+    // Preparation can fail synchronously. Return that durable final state only after its event log is settled.
+    const finishing = this.#tracked.get(view.request.requestId)?.finishing;
+    if (finishing !== undefined && finishing !== null) {
+      await finishing;
+      return guarded(() => this.#view(userId, view.request.requestId));
+    }
+    return view;
   }
 
   #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }): void {
@@ -611,7 +630,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked: Tracked = {
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, replies: 0,
+      input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, projector: new RunTraceProjector(this.#traceMasks),
       runRound: 0, producer: null, sink: null,
@@ -632,9 +651,7 @@ export class PersonalToolsService implements PersonalHttpService {
       });
     } catch (error) {
       const code = this.#noteFailure(ids, "run.prepare_failed", "无法准备运行", error);
-      this.#note(ids, "task.finished", `任务失败：${code}`, { final: "failed", reason: code }, "error");
-      tracked.final = "failed";
-      try { this.#store.cancelReservedRuntime(claim); } catch { /* slot stays held; the request is already failed */ }
+      void this.#finish(tracked, "failed", code);
       return;
     }
     void this.#execute(tracked, input);
@@ -664,7 +681,11 @@ export class PersonalToolsService implements PersonalHttpService {
         status === "completed" ? "info" : status.startsWith("waiting_") || status === "cancelled" ? "warn" : "error");
       if (status === "waiting_user" && !this.#revoked(tracked)) {
         // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
-        tracked.waitingForInput = true; tracked.question = safeQuestion(result.resultText); parked = true;
+        const question = safeQuestion(result.resultText);
+        try {
+          await tracked.sink?.writeParentEvent({ kind: "question", text: question ?? "" }, { taskId: tracked.requestId, runRound: 0, sourceSeq: 0 });
+        } catch { this.#lostEvents(tracked); }
+        tracked.waitingForInput = true; tracked.question = question; parked = true;
         this.#note(tracked, "task.waiting_for_input", "等待你的回复", undefined, "warn");
         return;
       }
@@ -681,8 +702,8 @@ export class PersonalToolsService implements PersonalHttpService {
       reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : `runtime_${status}`;
       if (final === "completed") {
         const text = safeResult(result.resultText);
-        // Process memory only (the Runtime keeps the authoritative text): lost on restart, then the view reports no result.
         tracked.result = text === null ? null : { text, completedAt: Date.now() };
+        try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
       }
     } catch (error) {
       final = "failed";
@@ -691,7 +712,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
       await this.#cancelRun(tracked);
     }
-    finally { if (!parked) this.#finish(tracked, final, reason); }
+    finally { if (!parked) await this.#finish(tracked, final, reason); }
   }
 
   /** TEST ONLY path. Null: the request was revoked before a run could start. */
@@ -729,7 +750,7 @@ export class PersonalToolsService implements PersonalHttpService {
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
     // The executor's RuntimeHost has no knowledge coordinator and rejects any non-empty binding, which would fail every such task: send none.
     const { workspaceRoot: _root, workspaceId: _id, knowloomKbs: ignoredKbs, ...rest } = input;
-    const wire = { ...rest, knowloomKbs: [] as string[] };
+    const wire = { ...rest, knowloomKbs: [] as string[], runRound: tracked.runRound };
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(tracked.userId, tracked.requestId);
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
@@ -772,6 +793,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     const runRef = tracked.runRef;
     const done = await link.awaitRun(runRef);
+    if (done.eventDelivery?.state === "lost") this.#lostEvents(tracked);
     await this.#drainProducer(tracked);
     return {
       runtimeRunId: tracked.runtimeRunId ?? runRef, status: done.status, resultText: done.resultText ?? "",
@@ -782,6 +804,8 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** One producer and parent sink per execution round; a resume carries the previous round's checkpoint forward. */
   #openRunRound(tracked: Tracked): void {
+    this.#eventBatch.delete(tracked.requestId);
+    this.#applyingBatch.delete(tracked.requestId);
     const sink = new ParentEventSink({ log: this.#runEventLog, taskId: tracked.requestId, userId: tracked.userId, isTerminal: () => tracked.final !== null });
     const checkpoint = tracked.producer?.checkpoint() ?? null;
     const producer = new RunEventProducer({
@@ -793,31 +817,42 @@ export class PersonalToolsService implements PersonalHttpService {
     });
     if (checkpoint !== null) producer.restore(checkpoint);
     tracked.sink = sink; tracked.producer = producer;
+    producer.push([{ kind: "status", code: "running" }]);
+    void this.#drainProducer(tracked);
   }
 
   #pushOutput(tracked: Tracked, event: RuntimeOutputEvent): void {
-    tracked.producer?.push(projectOutputEvent(event));
+    try { tracked.producer?.push(projectOutputEvent(event)); }
+    catch { this.#lostEvents(tracked); }
   }
 
   #pushEnvelope(tracked: Tracked, envelope: Record<string, unknown>): void {
-    tracked.producer?.push(projectRunEnvelope(envelope));
+    try { tracked.producer?.push(projectRunEnvelope(envelope)); }
+    catch { this.#lostEvents(tracked); }
+  }
+
+  #lostEvents(tracked: Tracked): void {
+    if (!tracked.streamLost) this.#note(tracked, "run.event_delivery_lost", "进度记录未能完整保存，任务继续执行", { reason: "run_event_delivery_lost" }, "warn");
+    tracked.streamLost = true;
   }
 
   /** Worker-returned `personal_run_user_events` envelope: the same producer entry as the in-process projections. */
   #pushRunEvents(tracked: Tracked, envelope: unknown): void {
     const parsed = parseRunUserEventsEnvelope(envelope);
     if (parsed === null || parsed.taskId !== tracked.requestId || parsed.runRound !== tracked.runRound) return;
-    tracked.producer?.push(parsed.events);
+    // The executor is an output source. Only the parent owns task status, questions and terminal authority.
+    tracked.producer?.push(parsed.events.filter(event => event.kind === "stage" || event.kind.startsWith("body.")));
   }
 
   /** One drain at a time per task. A failed write leaves the batch unacked and is retried up to three times. */
   #drainProducer(tracked: Tracked): Promise<void> {
     const id = tracked.requestId;
+    const producer = tracked.producer;
     const run = (this.#drains.get(id) ?? Promise.resolve()).then(async () => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-          await tracked.producer?.flush();
-          if ((tracked.producer?.pendingBatches().length ?? 0) === 0) return;
+          await producer?.flush();
+          if ((producer?.pendingBatches().length ?? 0) === 0) return;
         } catch { /* the batch stays unacked for the next attempt */ }
       }
     });
@@ -835,7 +870,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const id = tracked.requestId;
     const last = this.#eventBatch.get(id) ?? 0;
     if (batch.batchSeq <= last) return;
-    if (tracked.producer === null) throw new Error("run_event_unacked");
+    const producer = tracked.producer;
+    if (producer === null || batch.batchSeq !== last + 1) throw new Error("run_event_unacked");
+    const applying = this.#applyingBatch.get(id);
+    if (applying !== undefined && applying !== batch.batchSeq) throw new Error("run_event_unacked");
     if (this.#applyingBatch.get(id) !== batch.batchSeq) {
       this.#pushRunEvents(tracked, {
         type: "personal_run_user_events",
@@ -846,7 +884,8 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#applyingBatch.set(id, batch.batchSeq);
     }
     await this.#drainProducer(tracked);
-    if ((tracked.producer?.pendingBatches().length ?? 0) > 0) throw new Error("run_event_unacked");
+    if (tracked.retired || tracked.runRound !== batch.runRound || tracked.producer !== producer) return;
+    if (producer.pendingBatches().length > 0) throw new Error("run_event_unacked");
     this.#eventBatch.set(id, batch.batchSeq);
     this.#applyingBatch.delete(id);
   }
@@ -884,17 +923,30 @@ export class PersonalToolsService implements PersonalHttpService {
       return admissionRef;
     } catch (error) {
       const code = this.#noteFailure(tracked, "run.bind_failed", "运行绑定失败", error);
-      this.#finish(tracked, "failed", `bind_failed_${code}`);
+      await this.#finish(tracked, "failed", `bind_failed_${code}`);
       void this.#cancelRun(tracked);
       throw error;
     }
   }
 
   /** Terminal: nothing is decidable, resumable or answerable from here. Idempotent. */
-  #finish(tracked: Tracked, final: Final, reason: string = final): void {
-    if (tracked.retired) return;
+  #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {
+    if (tracked.finishing !== null) return tracked.finishing;
+    tracked.finishing = this.#persistAndRetire(tracked, final, reason);
+    return tracked.finishing;
+  }
+
+  async #persistAndRetire(tracked: Tracked, final: Final, reason: string): Promise<void> {
     tracked.retired = true;
     if (final !== "completed" && this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; }
+    await this.#drainProducer(tracked);
+    if ((tracked.producer?.pendingBatches().length ?? 0) > 0) this.#lostEvents(tracked);
+    const sink = tracked.sink ?? this.taskEventSink(tracked.requestId, tracked.userId);
+    try {
+      // The authoritative completed result can rebuild the final snapshot even when interim batches were lost.
+      const text = final === "completed" ? tracked.finalBody : null;
+      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text });
+    } catch { this.#lostEvents(tracked); }
     tracked.final = final;
     this.#note(tracked, "task.finished", final === "completed" ? "任务完成" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
       { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
@@ -924,6 +976,9 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { /* The slot stays fenced or held; the request is already terminal. */ }
     this.#byClient.delete(tracked.clientRequestId);
     this.#tracked.delete(requestId);
+    this.#drains.delete(requestId);
+    this.#eventBatch.delete(requestId);
+    this.#applyingBatch.delete(requestId);
     this.#finals.set(requestId, { final, result: final === "completed" ? tracked.result : null });
     if (this.#finals.size > 1000) this.#finals.delete(this.#finals.keys().next().value!);
   }
@@ -971,6 +1026,8 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!tracked) {
       const ended = this.#finals.get(request.requestId)?.final;
       if (ended !== undefined) return revoked && ended !== "completed" ? "cancelled" : ended;
+      const persisted = this.#runEventLog.finalStatus(request.requestId);
+      if (persisted !== null) return revoked && persisted !== "completed" ? "cancelled" : persisted;
       if (revoked) return "cancelled";
       // Not tracked here, not ended here: a slot that was reserved/started/bound belonged to a run this process no longer has.
       if (this.#interrupted(userId, request.requestId)) return "failed";
@@ -998,6 +1055,9 @@ export class PersonalToolsService implements PersonalHttpService {
           { final: "failed", reason: "console_restarted", slot_phase: phase }, "error");
       }
       this.#store.clearOpenApprovals(userId, requestId);
+      if (this.#runEventLog.terminal(requestId) === null) {
+        try { this.#runEventLog.appendBatch(requestId, userId, true, [{ source: { taskId: requestId, runRound: 0, sourceSeq: 0 }, event: { kind: "terminal", code: "stream_lost" } }], "failed"); } catch { /* interrupted state remains visible even if the event disk is unavailable */ }
+      }
       return true;
     } catch { return false; }
   }
@@ -1008,7 +1068,12 @@ export class PersonalToolsService implements PersonalHttpService {
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
     const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
-    const result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
+    let result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
+    if (status === "completed" && result === null) {
+      const full = this.#runEventLog.finalBody(taskId);
+      const text = full === null ? null : safeResult(full);
+      if (text !== null) result = { text, completedAt: this.#runEventLog.terminal(taskId)?.at ?? 0 };
+    }
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
       attention: taskAttention(status), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
       ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}) };
@@ -1070,7 +1135,15 @@ export class PersonalToolsService implements PersonalHttpService {
   get runEventLog(): RunEventLog { return this.#runEventLog; }
 
   /** Whether this installation executes runs at all; without execution wiring no run events are produced. */
-  get producesRunEvents(): boolean { return this.#execution !== null; }
+  get producesRunEvents(): boolean {
+    if (this.#execution === null) return false;
+    if (this.#executor === null) return true;
+    const link = this.#executor.link();
+    if (link === null) return false;
+    const supported = link.eventSupport?.();
+    if (supported === null) throw new Error("run_event_support_pending");
+    return supported ?? true; // test ports without the real link capability probe
+  }
 
   /**
    * The live round's sink, or a sink opened from the durable log for a task that has already left memory.
@@ -1156,7 +1229,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked && tracked.final === null && (tracked.runtimeRunId !== null || tracked.runRef !== null) && this.#execution !== null) {
       await this.#cancelRun(tracked);
       // A parked run has no awaiting #execute to end the task: finish it here.
-      if (tracked.waitingForInput && tracked.final === null) this.#finish(tracked, "cancelled", "owner_cancelled");
+      if (tracked.waitingForInput && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
     }
   }
 }

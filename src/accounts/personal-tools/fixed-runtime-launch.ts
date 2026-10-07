@@ -93,6 +93,10 @@ export function createFixedPersonalRuntimeLauncher(platformRoot: string): Native
     const main = realpathSync(fileURLToPath(new URL("../../main.ts", import.meta.url)));
     const consumer = realpathSync(fileURLToPath(import.meta.resolve("@aerie/agent-core/personal-worker-consumer")));
     const nativeRoot = dirname(consumer);
+    const packageRoot = dirname(dirname(nativeRoot));
+    const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as { exports?: Record<string, unknown> };
+    const consumerExport = manifest.exports?.["./personal-worker-consumer"];
+    if (typeof consumerExport !== "string" || !consumerExport.startsWith("./") || realpathSync(join(packageRoot, consumerExport)) !== consumer) refuse();
     invocation = [executable, main];
     code = [main, realpathSync(fileURLToPath(new URL("./runtime-worker.ts", import.meta.url))), consumer,
       join(nativeRoot, "process-supervision-host.ts"), join(nativeRoot, "process-supervision.ts"),

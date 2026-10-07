@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ensureLlmProxy, type LlmProxyHandle } from "../src/admin/llm-proxy.ts";
 import { type AccountWorkerPool } from "../src/accounts/worker-manager.ts";
 import { createVoxLoomPlugin, VoxLoomPluginError } from "../plugin/src/index.ts";
 import { WorkbenchAdapter } from "../src/channels/workbench/adapter.ts";
@@ -25,6 +26,7 @@ test("anonymous visitor can use a root public Agent through an isolated chat wor
   let runtime: RuntimeHost | undefined;
   let front: WorkbenchAdapter | undefined;
   let pool: ChatWorkerPool | undefined;
+  let proxy: LlmProxyHandle | undefined;
   const requests: Request[] = [];
   const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     requests.push(request);
@@ -45,6 +47,7 @@ test("anonymous visitor can use a root public Agent through an isolated chat wor
     await runtime.close(); runtime = undefined;
 
     const accounts = registry.accounts();
+    proxy = ensureLlmProxy(root);
     pool = new ChatWorkerPool({ paths, accounts });
     const accountWorkers: AccountWorkerPool = {
       ensure: async () => { throw new Error("Account worker should not be used"); },
@@ -86,6 +89,7 @@ test("anonymous visitor can use a root public Agent through an isolated chat wor
     await front?.stopListening();
     await pool?.close();
     await runtime?.close();
+    await proxy?.stop();
     await upstream.stop(true);
     workspaces.close();
     registry.close();

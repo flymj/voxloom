@@ -825,6 +825,7 @@ describe("bind lifecycle (stub link)", () => {
     f.state.await.resolve({ status: "running", waitingStatus: "waiting_user", resultText: "Which project?" });
     await until(async () => (await f.service.task(A, id)).status === "waiting_for_input");
     f.callbacks.onRunDropped("run-ref-1");
+    await until(async () => (await f.service.task(A, id)).status === "failed");
     const view = await f.service.task(A, id);
     expect(view.status).toBe("failed");
     expect(view.approvals).toEqual([]);

@@ -6,14 +6,14 @@ import { createChannelStreamingPorts } from "../src/admin/channel-streaming-port
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { chooseDeliveryMode } from "../src/accounts/personal-tools/run-events/mode.ts";
 import { ParentEventSink } from "../src/accounts/personal-tools/run-events/parent-sink.ts";
-import type { ChannelConnection } from "../src/domain.ts";
+import { DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID, type ChannelConnection } from "../src/domain.ts";
 
-const VERDICT = { verifiedAt: 1, connectionId: "c", templateId: "t", createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1000, notes: "" };
+const VERDICT = { verifiedAt: 1, connectionId: "conn-1", templateId: DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID, createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1000, notes: "" };
 const CONNECTION = { provider: "chat", streamingCardTemplateId: null, codingCardTemplateId: null } as unknown as ChannelConnection;
 const DINGTALK = { provider: "dingtalk", streamingCardTemplateId: null, codingCardTemplateId: null } as unknown as ChannelConnection;
-const INTAKE = { connectionId: "conn-1" } as never;
+const INTAKE = { connectionId: "conn-1", conversationKind: "direct" } as never;
 
-function fixture(world: { verdict: boolean; connection: ChannelConnection | null; produces: boolean; drained: boolean }) {
+function fixture(world: { verdict: boolean; connection: ChannelConnection | null; produces: boolean | "pending"; drained: boolean }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "streaming-ports-")));
   const verdictPath = join(root, "verdict.json");
   if (world.verdict) writeFileSync(verdictPath, JSON.stringify(VERDICT));
@@ -23,7 +23,10 @@ function fixture(world: { verdict: boolean; connection: ChannelConnection | null
   const ports = createChannelStreamingPorts({
     service: {
       runEventLog: log,
-      producesRunEvents: world.produces,
+      get producesRunEvents() {
+        if (world.produces === "pending") throw new Error("run_event_support_pending");
+        return world.produces;
+      },
       taskEventSink: (taskId) => (taskId === "t1" ? sink : null),
       taskProducerDrained: (taskId) => { seen.drains.push(taskId); return world.drained; },
     },
@@ -58,6 +61,42 @@ test("mode input chooses streaming once verdict, template and producer line up",
   const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
   try {
     expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: INTAKE }))).toBe("streaming");
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test.each([true, "pending"] as const)("production group admission remains legacy with matching E0 and producer %s", (produces) => {
+  const f = fixture({ verdict: true, connection: DINGTALK, produces, drained: true });
+  try {
+    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group" } as never });
+    expect(chooseDeliveryMode(input)).toBe("legacy");
+    expect(input.connectionTemplateConfigured).toBe(false);
+    expect(input.producerSupported).toBe(false);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("mode input rejects E0 evidence from another connection", () => {
+  const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
+  try {
+    writeFileSync(join(f.root, "verdict.json"), JSON.stringify({ ...VERDICT, connectionId: "another-connection" }));
+    expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: INTAKE }))).toBe("legacy");
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("mode input rejects E0 evidence from another effective card template", () => {
+  const f = fixture({ verdict: true, connection: { ...DINGTALK, codingCardTemplateId: "changed-template" }, produces: true, drained: true });
+  try {
+    expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: INTAKE }))).toBe("legacy");
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("mode input rechecks evidence and template identity on the next admission", () => {
+  const connection = { ...DINGTALK, codingCardTemplateId: "custom-template" };
+  const f = fixture({ verdict: true, connection, produces: true, drained: true });
+  try {
+    writeFileSync(join(f.root, "verdict.json"), JSON.stringify({ ...VERDICT, templateId: "custom-template" }));
+    expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: INTAKE }))).toBe("streaming");
+    connection.codingCardTemplateId = "replacement-template";
+    expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: INTAKE }))).toBe("legacy");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 

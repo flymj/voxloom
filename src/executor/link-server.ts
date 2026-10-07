@@ -42,10 +42,12 @@ import type { PrivateModelApiFormat, PrivateModelRoute } from "../accounts/priva
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import { LinkError } from "./link-protocol.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
+import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
   dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
+  eventSupport: "run.eventSupport",
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
@@ -104,9 +106,14 @@ export const linkSchemas = {
   dispatched: z.object({ runtimeRunId: id256, taskId: id256 }).strict(),
   status: z.object({ status: z.string().min(1).max(64) }).strict(),
   empty: z.object({}).strict(),
+  eventSupport: z.object({ supported: z.literal(true) }).strict(),
   final: z.object({
     status: z.string().min(1).max(64), waitingStatus: z.string().min(1).max(64).optional(),
-    resultText: z.string().max(400_000).optional(),
+    resultText: z.string().max(RUN_EVENT_BODY_MAX_CHARS).optional(),
+    eventDelivery: z.object({
+      state: z.literal("lost"), runRound: z.number().int().min(1).max(10_000),
+      batchSeq: z.number().int().min(1).max(1_000_000_000), reasonCode: z.literal("run_event_delivery_lost"),
+    }).strict().optional(),
   }).strict(),
   bindParams: z.object({ runRef, runtimeRunId: id256, executionRunId: id256 }).strict(),
   authorizeParams: z.object({ ...authContext, action: personalAction, phase: z.enum(["pre", "post", "replay"]) }).strict(),
@@ -129,9 +136,9 @@ export const linkSchemas = {
       z.object({ kind: z.literal("status"), code: z.enum(STATUS_CODES) }).strict(),
       z.object({ kind: z.literal("stage"), code: z.enum(STAGE_CODES) }).strict(),
       z.object({ kind: z.literal("body.start"), outputId: z.string().min(1).max(128) }).strict(),
-      z.object({ kind: z.literal("body.delta"), outputId: z.string().min(1).max(128), delta: z.string().max(65_536) }).strict(),
+      z.object({ kind: z.literal("body.delta"), outputId: z.string().min(1).max(128), delta: z.string().max(RUN_EVENT_BODY_MAX_CHARS) }).strict(),
       z.object({ kind: z.literal("body.reset"), outputId: z.string().min(1).max(128), reasonCode: z.string().min(1).max(64) }).strict(),
-      z.object({ kind: z.literal("body.commit"), outputId: z.string().min(1).max(128), text: z.string().max(65_536) }).strict(),
+      z.object({ kind: z.literal("body.commit"), outputId: z.string().min(1).max(128), text: z.string().max(RUN_EVENT_BODY_MAX_CHARS) }).strict(),
       z.object({ kind: z.literal("question"), text: z.string().max(6_000) }).strict(),
       z.object({ kind: z.literal("terminal"), code: z.enum(TERMINAL_CODES), resultOutputId: z.string().min(1).max(128).optional() }).strict(),
     ])).min(1).max(32),
@@ -264,6 +271,8 @@ export interface ExecutorLinkServerOptions {
 
 export interface ExecutorLinkServer {
   isLive(): boolean;
+  /** Per authenticated connection: true verified, false explicit old executor, null probe still pending. */
+  eventSupport(): boolean | null;
   /** `personal` null: an ordinary run, every personal call from the executor for it is refused. */
   dispatchRun(input: {
     input: Record<string, unknown>;
@@ -325,6 +334,8 @@ interface RunEntry {
 }
 interface Session {
   channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
+  eventSupport: boolean | null;
+  eventSupportRetry: ReturnType<typeof setTimeout> | null;
 }
 
 const SOCKET_NAME = "executor.sock";
@@ -363,6 +374,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   function endSession(session: Session): void {
     if (session.ended) return;
     session.ended = true;
+    if (session.eventSupportRetry !== null) { clearTimeout(session.eventSupportRetry); session.eventSupportRetry = null; }
     const wasLive = session.live;
     session.live = false;
     if (current === session) current = null;
@@ -512,8 +524,22 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     });
   }
 
+  /** Optional RPC keeps the original strict handshake compatible with both older ends. */
+  async function probeEventSupport(session: Session): Promise<void> {
+    if (session.ended || !session.live || session.channel === null) return;
+    try {
+      await session.channel.call(EXECUTOR_METHODS.eventSupport, {}, { result: linkSchemas.eventSupport, deadlineAt: Date.now() + 2_000 });
+      if (!session.ended) session.eventSupport = true;
+    } catch (error) {
+      if (session.ended) return;
+      if (error instanceof LinkError && error.code === "link_method_unknown") { session.eventSupport = false; return; }
+      session.eventSupportRetry = setTimeout(() => { session.eventSupportRetry = null; void probeEventSupport(session); }, 1_000);
+      (session.eventSupportRetry as { unref?: () => void }).unref?.();
+    }
+  }
+
   const handlers = bunLinkSocketHandlers((transport) => {
-    const session: Session = { channel: null, admitted: false, live: false, ended: false, runs: new Map() };
+    const session: Session = { channel: null, admitted: false, live: false, ended: false, runs: new Map(), eventSupport: null, eventSupportRetry: null };
     const channel = new LinkChannel({
       side: "server", secret: options.secret, transport,
       admit: () => {
@@ -533,6 +559,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       session.live = true;
       channel.startHeartbeat(heartbeat.intervalMs, heartbeat.missLimit);
       try { options.onSessionChange?.(true); } catch { /* observer failure never blocks the session */ }
+      void probeEventSupport(session);
     }, () => { clearTimeout(timer); });
     return channel;
   });
@@ -582,6 +609,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   return {
     isLive: () => current !== null && current.live && !current.ended,
+    eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     async dispatchRun({ input, personal, privateModel, trace, events, session: privateSession }) {
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
         throw new ExecutorLinkError("executor_call_failed");

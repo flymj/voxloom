@@ -331,7 +331,7 @@ test("acceptance 9: duplicate and reordered batches keep result; gaps retransmit
     dup.clock.advance(2000);
     await dup.settle();
     const finalCall = dup.adapterCalls().filter((c) => c.op === "final").at(-1);
-    expect(finalCall?.content).toBe("RESULT");
+    expect(finalCall?.content).toBe("任务已完成\nRESULT");
     expect(dup.log.readPage(t.taskId, 0, 100).events.length).toBeGreaterThan(2);
   } finally {
     dup.close();
@@ -466,8 +466,13 @@ test("acceptance 11: lost create receipt retries one card; timeout branches; res
     await nonIsolated.settle();
     nonIsolated.clock.advance(2000);
     await nonIsolated.settle();
-    expect(nonIsolated.adapterCalls().some((c) => c.op === "finalized")).toBe(true);
+    expect(nonIsolated.adapterCalls().some((c) => c.op === "finalized")).toBe(false);
+    expect(nonIsolated.ledger.streamRecord(nonIsolated.task.streamId)?.terminalVersion).toBeNull();
     expect(nonIsolated.ledger.streamRecord(nonIsolated.task.streamId)?.degraded).toBe(true);
+    await nonIsolated.setStatus(nonIsolated.task, "completed", { resultText: "Final after timeout" });
+    nonIsolated.clock.advance(1000); await nonIsolated.settle();
+    expect(nonIsolated.adapterCalls().filter(c => c.op === "finalized")).toHaveLength(1);
+    expect(nonIsolated.adapterCalls().find(c => c.op === "finalized")?.content).toContain("Final after timeout");
   } finally {
     nonIsolated.close();
   }

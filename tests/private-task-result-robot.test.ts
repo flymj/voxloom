@@ -63,6 +63,10 @@ describe("ledger v3", () => {
     first.close();
     const path = join(root, "control", "channel-tasks.sqlite");
     const db = new Database(path);
+    db.exec("DROP TABLE stream_record");
+    if ((db.query("PRAGMA table_info(intake)").all() as Array<{ name: string }>).some(column => column.name === "ingress_isolated")) {
+      db.exec("ALTER TABLE intake DROP COLUMN ingress_isolated");
+    }
     for (const c of ["result_robot_id", "result_robot_binding_id", "result_robot_note"]) db.exec(`ALTER TABLE intake DROP COLUMN ${c}`);
     db.exec("PRAGMA user_version=2"); db.close();
     const again = ledgerOf(root);
