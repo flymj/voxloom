@@ -396,3 +396,28 @@ test("ordering is per destination stream: a retrying robot push does not hold ba
     expect(ledger.claimDeliveries("pump", { hostAccountId: host, limit: 10 }).map((d) => d.dedupeKey)).toEqual(["result"]);
   } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("image intake survives reopen, participates in deduplication, stays out of views, and is cleared on settle", () => {
+  const root = tmp(); let l = ledger(root);
+  const image = { mime: "image/png", filename: "photo.png", dataBase64: "AQID" };
+  const input = { ...intake(), images: [image] };
+  const admitted = l.submitIntake(input);
+  l.close(); l = ledger(root);
+  expect(JSON.stringify(l.getIntake(admitted.intakeId))).not.toContain("AQID");
+  expect(l.claimIntake("owner", { limit: 1, staleAfterMs: 0 })[0]?.images).toEqual([image]);
+  expect(() => l.submitIntake({ ...input, images: [{ ...image, dataBase64: "BAUG" }] })).toThrow();
+  l.settleIntake("owner", admitted.intakeId, { outcome: "rejected", reason: "fixture" });
+  const db = new Database(join(root, "control/channel-tasks.sqlite"));
+  expect(db.query("select images_json from intake where intake_id=?").get(admitted.intakeId)).toEqual({ images_json: null }); db.close();
+});
+
+
+test("v5 ledger upgrade preserves queued text and original text idempotency", () => {
+  const root = tmp(); const l = ledger(root); const input = intake();
+  const original = l.submitIntake(input); l.close();
+  const raw = new Database(join(root, "control", "channel-tasks.sqlite"));
+  raw.exec("ALTER TABLE intake DROP COLUMN images_json; PRAGMA user_version=5"); raw.close();
+  const upgraded = ledger(root);
+  expect(upgraded.submitIntake(input)).toEqual({ intakeId: original.intakeId, created: false });
+  expect(upgraded.claimIntake("upgrade", { limit: 1, staleAfterMs: 1000 })[0]).toMatchObject({ text: input.text });
+});

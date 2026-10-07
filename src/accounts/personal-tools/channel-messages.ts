@@ -4,9 +4,10 @@
  */
 export type ChannelRejectionCode =
   | "sender_unbound" | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
-  | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused";
+  | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported";
 
 const REJECTIONS: Record<ChannelRejectionCode, string> = {
+  question_images_unsupported: "当前任务正在等待文字回答，这次图片没有送入模型。请先回答问题，任务结束后再发图片。",
   sender_unbound: "你还没有绑定 VoxLoom 账号。请打开 Console → 设置 → 钉钉绑定，获取绑定码，再在与机器人的私聊中发送“绑定 vlb_…”。",
   sender_not_allowed: "多人使用尚未开放，暂时无法通过钉钉发起任务。",
   agent_unavailable: "这个 Agent 当前不可用，请稍后再试或联系管理员。",

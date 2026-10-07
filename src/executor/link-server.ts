@@ -32,7 +32,7 @@
  *   not know the method makes the executor stop sending).
  */
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, chownSync, lstatSync, unlinkSync } from "node:fs";
+import { chmodSync, chownSync, lstatSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
@@ -74,7 +74,7 @@ export class ExecutorLinkError extends Error {
 const runRef = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const providerId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const apiFormat = z.enum(["openai", "openai-responses", "anthropic"]);
-const MODEL_CAPABILITIES = ["text_generation", "streaming", "tool_use"] as const;
+const MODEL_CAPABILITIES = ["text_generation", "streaming", "tool_use", "image_input", "vision"] as const;
 /** Inert: the Runtime talks to the executor's model relay; this only has to look like a platform proxy binding. */
 const PLACEHOLDER_BASE_URL = /^http:\/\/127\.0\.0\.1\/p\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 function boundedRecord<T extends z.ZodTypeAny>(max: number, value: T) {
@@ -178,7 +178,7 @@ export const linkSchemas = {
       }).strict()),
       catalog: boundedRecord(512, z.object({
         id: z.string().min(1).max(128), provider: providerId, model: z.string().min(1).max(200), api_format: apiFormat,
-        label: z.string().min(1).max(420), capabilities: z.array(z.enum(MODEL_CAPABILITIES)).max(8),
+        label: z.string().min(1).max(420), capabilities: z.array(z.enum(MODEL_CAPABILITIES)).max(8), supports_vision: z.boolean().optional(),
       }).strict()),
     }).strict(),
     provisions: z.object({
@@ -228,6 +228,15 @@ export function buildExecutorModelConfig(platformRoot: string): ExecutorModelCon
   const source = readProvisionsRoot(platformRoot);
   const providers = source.providers.filter(isSharedProvider).map(sharedProviderView).filter((provider) => provider.models.length > 0);
   const shared: SharedVoxLoomProvisions = { schemaVersion: 1, revision: source.revision, providers, channels: [], knowledge: [] };
+  // Read only declared capabilities; credentials and route fields never enter the wire snapshot.
+  let modelCatalog: Record<string, unknown> = {};
+  try {
+    const raw = readFileSync(join(platformRoot, "runtime", "runtime-models.json"), "utf8");
+    if (raw.length <= 4 * 1024 * 1024) {
+      const value = JSON.parse(raw).catalog;
+      if (typeof value === "object" && value !== null && !Array.isArray(value)) modelCatalog = value;
+    }
+  } catch { /* no configured capabilities: retain the basic text defaults */ }
   const runtimeProviders: ExecutorModelConfig["runtimeModels"]["providers"] = {};
   const catalog: ExecutorModelConfig["runtimeModels"]["catalog"] = {};
   const stateProviders: ProvisionsState["providers"] = {};
@@ -237,8 +246,13 @@ export function buildExecutorModelConfig(platformRoot: string): ExecutorModelCon
     for (const model of provider.models) {
       const id = sharedModelId(provider.providerId, model);
       modelIds[model] = id;
+      const entry = modelCatalog[id] ?? modelCatalog[`${provider.providerId}:${model}`];
+      const metadata = typeof entry === "object" && entry !== null && !Array.isArray(entry) ? entry as Record<string, unknown> : {};
+      const capabilities = Array.isArray(metadata.capabilities)
+        ? metadata.capabilities.filter((c): c is typeof MODEL_CAPABILITIES[number] => MODEL_CAPABILITIES.includes(c)).slice(0, 8)
+        : ["text_generation", "streaming", "tool_use"] as const;
       catalog[id] = { id, provider: provider.providerId, model, api_format: provider.apiFormat, label: `${provider.label} ${model}`,
-        capabilities: ["text_generation", "streaming", "tool_use"] };
+        capabilities: [...capabilities], ...(typeof metadata.supports_vision === "boolean" ? { supports_vision: metadata.supports_vision } : {}) };
     }
     stateProviders[provider.providerId] = { digest: entryDigest(provider), models: [...provider.models], runtimeProviderId: provider.providerId, modelIds };
   }

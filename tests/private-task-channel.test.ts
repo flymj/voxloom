@@ -266,3 +266,12 @@ test("delivery IPC retains an allowlisted provider failure code without leaking 
  expect(replies).toEqual([{type:"private_task_delivery_result",requestId:"diagnostic",result:"rejected",code:"dingtalk_oto_not_allowed"}]);
  expect(JSON.stringify(replies)).not.toContain("SECRET");
 });
+
+
+test("worker IPC retains image bytes and rejects malformed image input", () => {
+  const f = fixture();
+  const image = { mime: "image/png", filename: "photo.png", dataBase64: "AQID" };
+  expect(f.ask(f.input({ images: [image] }))).toMatchObject({ result: "ok" });
+  expect(f.ledger.claimIntake("image-test", { limit: 1, staleAfterMs: 1000 })[0]?.images).toEqual([image]);
+  expect(f.ask(f.input({ images: [{ ...image, dataBase64: "invalid" }] }))).toMatchObject({ result: "refused" });
+});

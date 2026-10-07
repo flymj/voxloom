@@ -9,6 +9,7 @@ import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ChannelSender, type 
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { DEFAULT_PROVIDER_SKILL_NAMES, defaultProviderBundleDir } from "../src/skills/default-provider-skills.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222-222222222222";
@@ -18,25 +19,32 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 type Step = "ask" | "ask2" | "fail" | "hold";
 const stop = (delta: string): llmGateway.ModelStreamEvent[] => [{ kind: "model.content.delta", payload: { delta } }, { kind: "model.stop", payload: { reason: "stop" } }];
 
-async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}) {
+async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}, vision = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "channel-coordinator-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
+  const bundle = defaultProviderBundleDir(root);
+  for (const name of DEFAULT_PROVIDER_SKILL_NAMES) {
+    const dir = join(bundle, name); mkdirSync(join(dir, "references"), { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Fixture provider skill\n---\nFixture only.\n`);
+  }
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief." });
   mkdirSync(paths.runtimeDataDir, { recursive: true });
   writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
     schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
-    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: vision ? ["text_generation", "image_input"] : ["text_generation"] } },
   }));
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   cleanups.push(() => release());
+  const modelInputs: string[] = [];
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       const base = join(paths.resourceWorkspacesDir, "personal");
       try { for (const dir of readdirSync(base)) mkdirSync(join(base, dir, "runtime-root"), { recursive: true }); } catch { /* none yet */ }
       const text = JSON.stringify(request.messages);
+      modelInputs.push(text);
       const marker = Object.keys({ ...scripts, ...finals }).find((m) => text.includes(m));
       const step = marker === undefined ? undefined : scripts[marker];
       const index = request.messages.filter((m) => m.role === "tool").length;
@@ -106,7 +114,7 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
     if (hit === undefined) throw new Error("no delivery " + dedupe);
     return hit;
   };
-  return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release };
+  return { root, registry, agent, service, ledger, ports, submit, pump, deliveries, bodyOf, allowed, known, release, modelInputs };
 }
 const fresh = (p: ChannelTaskCoordinatorPorts) => new ChannelTaskCoordinator({ ...p, owner: "t" });
 
@@ -552,3 +560,28 @@ test("replyChannelTask reads the revision itself; another user gets NOT_FOUND", 
   await expect(f.service.replyChannelTask(U1, requestId, "again")).rejects.toMatchObject({ code: "CONFLICT" });
   await f.pump(c, results(f, id));
 }, 60_000);
+
+
+test("general task images reach the vision model, and text question replies do not repeat the original image", async () => {
+  const f = await fixture({ "VISION-QUESTION": "ask" }, {}, true);
+  const id = f.submit("VISION-QUESTION", { images: [{ mime: "image/png", filename: "photo.png", dataBase64: "AQID" }] });
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some(d => d.kind === "question"));
+  expect(f.modelInputs[0]).toContain("data:image/png;base64,AQID");
+  const reply = f.submit("Project alpha");
+  await f.pump(c, () => f.ledger.getIntake(reply)?.state === "settled" && f.deliveries(id).some(d => d.kind === "result"));
+  expect(f.ledger.getIntake(reply)?.outcome).toBe("reply");
+  expect(f.modelInputs.length).toBeGreaterThan(1);
+});
+
+test("a text-only model refuses an image task with a concrete diagnostic before model invocation", async () => {
+  const f = await fixture();
+  const id = f.submit("describe photo", { images: [{ mime: "image/png", filename: "photo.png", dataBase64: "AQID" }] });
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some(d => d.kind === "failure"));
+  expect(f.modelInputs).toHaveLength(0);
+  const requestId = f.ledger.getIntake(id)!.requestId!;
+  const task = await f.service.task(U1, requestId);
+  expect(task.status).toBe("failed");
+  expect(JSON.stringify(await f.service.trace(U1, requestId, { after: 0, limit: 500 }))).toContain("runtime_model_image_unsupported");
+});

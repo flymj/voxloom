@@ -1,3 +1,4 @@
+import type { RuntimeImageAttachment } from "../intake/intake-model.ts";
 /**
  * Hand-off of a human message addressed to a `private_task` installation's Agent to the platform channel ledger.
  * The decision is a pure function of the event; the dispatcher owns every side effect (reply, completion). A message
@@ -13,7 +14,7 @@ import { ROBOT_PUSH_DESTINATIONS, ROBOT_PUSH_VERBS, robotPushIntentAnchor } from
 import type { AgentRobotBinding, NotifyRobot } from "../notify/robot-store.ts";
 import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 
-export const PRIVATE_TASK_TEXT_ONLY_TEXT = "私有任务目前只支持文字消息。";
+export const PRIVATE_TASK_TEXT_ONLY_TEXT = "私有任务支持文字和图片，暂不支持其他附件。";
 export const PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT = "无法确认你的钉钉身份，暂时不能创建私有任务。";
 export const PRIVATE_TASK_ACK_TEXT = "已接收，正在为你处理。";
 export const PRIVATE_TASK_UNAVAILABLE_TEXT = "此会话的私有任务暂不可用。";
@@ -41,6 +42,7 @@ export function createLedgerIntakePort(ledger: ChannelTaskLedger): PrivateTaskIn
 
 export interface PrivateTaskIntakeContext {
   event: ChannelEvent;
+  images?: readonly RuntimeImageAttachment[];
   hostAccountId: string;
   installationId: string;
   agentId: string;
@@ -90,7 +92,13 @@ export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): Priv
     return refuse("private_task_conversation_unsupported", PRIVATE_TASK_UNAVAILABLE_TEXT);
   }
   if (event.conversationKind === "group" && !event.mentioned) return { action: "ignore" };
-  if (!["text", "rich_text"].includes(event.messageType) || event.text.trim() === "" || (event.attachments ?? []).length > 0) {
+  const imageCount = context.images?.length ?? 0;
+  const attachments = event.attachments ?? [];
+  if ((event.messageType === "image" && imageCount === 0)
+    || !["text", "rich_text", "image"].includes(event.messageType)
+    || attachments.some(item => item.kind !== "image")
+    || (event.text.trim() === "" && imageCount === 0)
+    || attachments.length !== imageCount) {
     return refuse("private_task_text_only", PRIVATE_TASK_TEXT_ONLY_TEXT);
   }
   if (event.senderCorpId === undefined || event.senderSubjectKind === undefined) {
@@ -120,7 +128,8 @@ export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): Priv
       agentOwnerId: context.hostAccountId,
       agentId: context.agentId,
       agentRevision: context.agentRevision,
-      text: event.text,
+      text: event.text.trim() === "" ? "[图片]" : event.text,
+      ...((context.images?.length ?? 0) > 0 ? { images: context.images } : {}),
       ...(robot.resultRobot === null ? {} : { resultRobot: robot.resultRobot }),
       ...(robot.resultRobotNote === null ? {} : { resultRobotNote: robot.resultRobotNote }),
     },
