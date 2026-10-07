@@ -334,7 +334,7 @@ test("9 waiting for input: the answer resumes the SAME run with the same binding
   const id = created.request.requestId;
   const waiting = await f.until(id, waitingInput);
   expect(waiting.question).toContain("Which project?"); // the Runtime's own suspension text, only while parked
-  expect(waiting.question).not.toMatch(/[0-9a-f]{32}/);
+  for (const secret of f.captured) expect(waiting.question).not.toContain(secret);
   expect((await f.service.tasks(A, 10)).find((t) => t.request.requestId === id)!.question).toBe(waiting.question);
   expect(f.driverCalls).toHaveLength(0);
   expect(f.side.runtimeSlotPhase(A, id)).toBe("bound"); // alive: binding, slot and tracker stay
@@ -426,7 +426,7 @@ test("13 result: a completed run exposes its sanitized final text; every other s
   const created = await f.service.createTask(A, f.input("MARK-13"));
   const done = await f.until(created.request.requestId, (v) => v.status === "completed");
   expect(done.result).not.toBeNull();
-  expect(done.result!.text).toBe("Final answer [已隐藏] end");
+  expect(done.result!.text).toBe("Final answer " + "a".repeat(40) + " end");
   expect(done.result!.completedAt).toBeGreaterThanOrEqual(before);
   expect(done.result!.completedAt).toBeLessThanOrEqual(Date.now());
   expect(done.attention).toBeNull();

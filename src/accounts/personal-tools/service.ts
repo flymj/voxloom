@@ -255,29 +255,31 @@ export interface PersonalToolsServiceOptions {
 
 
 /**
- * The owner-visible question: the Runtime's suspension text, control characters removed and bounded.
- * Opaque identifiers (hex or base64url runs of 32+ characters: refs, digests, tokens) are masked so a
- * model-written question can never carry one to the browser. The service holds no secret registry to redact against.
+ * Preserve model content, including IDs, hashes, code symbols and URLs. Length/alphabet cannot distinguish
+ * these from credentials; credential-owning tool/transport boundaries redact secrets before model access.
+ * This presentation layer only removes control characters and applies its separate display/event bounds.
  */
+function cleanVisibleText(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "").trim();
+}
+
+/** The owner-visible Runtime suspension text, bounded for the question display. */
 function safeQuestion(text: string): string | null {
-  const cleaned = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "")
-    .replace(/[A-Za-z0-9_-]{32,}/g, "[已隐藏]").trim();
+  const cleaned = cleanVisibleText(text);
   const bounded = Array.from(cleaned).slice(0, 6_000).join("");
   return bounded === "" ? null : bounded;
 }
 
-/** The owner-visible final result: same safety treatment as {@link safeQuestion}, with the larger result cap. Null when nothing is left. */
+/** The owner-visible final result, with the larger result cap. Null when nothing is left. */
 function safeResult(text: string): string | null {
-  const cleaned = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "")
-    .replace(/[A-Za-z0-9_-]{32,}/g, "[已隐藏]").trim();
+  const cleaned = cleanVisibleText(text);
   const bounded = Array.from(cleaned).slice(0, RESULT_TEXT_MAX).join("");
   return bounded === "" ? null : bounded;
 }
 
 /** Full owner-visible result; event replay never silently clips an admitted body. */
 function safeFinalBody(text: string): string | null {
-  const cleaned = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu, "")
-    .replace(/[A-Za-z0-9_-]{32,}/g, "[已隐藏]").trim();
+  const cleaned = cleanVisibleText(text);
   if (cleaned.length > RUN_EVENT_BODY_MAX_CHARS) throw new RunEventBodyLimitError();
   return cleaned === "" ? null : cleaned;
 }
