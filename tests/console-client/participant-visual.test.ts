@@ -237,7 +237,8 @@ describe("participant CSS matches the 09 prototype values", () => {
     has(".action-needed", "border-left: 2px solid #c6a262");
     has(".action-needed", "background: #faf7ef");
     has(".account-layout", "grid-template-columns: minmax(0, 1fr) 210px");
-    has(".account-row", "padding: 18px 0");
+    // Denser than the 09 prototype on purpose (user feedback 2026-10-07: the Account page wasted space).
+    has(".account-row", "padding: 11px 0");
     has(".account-aside", "border-left: 1px solid var(--line)");
   });
   test("narrow screens collapse to one column without fixed minimum widths", () => {

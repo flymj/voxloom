@@ -21,8 +21,14 @@ async function harness(extra?: (path: string, options: any) => unknown, operator
     return {};
   }, operator);
 }
+/** The page shows one summary row; the binding controls live in the secondary panel it opens. */
+async function openPanel(h: any) {
+  const entry = h.byId("dingtalk-binding").querySelectorAll("button").find((b: any) => b.textContent === "绑定" || b.textContent === "管理");
+  entry.click(); await flush();
+}
 async function open(extra?: (path: string, options: any) => unknown) {
   const h = await harness(extra); await h.page.refresh(); await flush();
+  await openPanel(h);
   expect(h.page.node.textContent).toContain("钉钉身份绑定"); return h;
 }
 
@@ -32,8 +38,8 @@ describe("个人钉钉身份绑定", () => {
     let observed = false;
     const h = await open(path => path === root ? { challenge: observed ? challenge("observed") : null, bindings: [] } : undefined);
     expect(h.page.node.dataset.design).toBe("v2"); expect(h.page.node.textContent).toContain("尚未绑定");
-    expect(h.byId("dingtalk-binding").querySelector(".panel-title")).not.toBeNull();
-    expect(h.byId("dingtalk-binding").querySelector(".detail-body")).not.toBeNull();
+    expect(h.byId("dingtalk-binding").querySelector(".summary-row")).not.toBeNull();
+    expect(h.byId("dingtalk-binding").querySelector(".panel-dialog")!.open).toBe(true);
     expect(h.byId("integrations-qcaToken").value).toBe("");
     const nodes = h.page.node.querySelectorAll("*");
     expect(nodes.indexOf(h.byId("dingtalk-binding"))).toBeLessThan(nodes.indexOf(h.byId("integrations")));
@@ -48,14 +54,14 @@ describe("个人钉钉身份绑定", () => {
     for (const value of Object.values(identity)) expect(h.page.node.textContent).toContain(value);
     expect(h.page.node.textContent).toContain("待本人确认"); expect(writes(h)).toHaveLength(1);
     await click(h, "确认绑定");
-    const question = h.document.body.querySelector("dialog")!.textContent;
+    const question = h.document.body.querySelector(".confirm-dialog")!.textContent;
     for (const value of Object.values(identity)) expect(question).toContain(value);
     expect(question).toContain("仅建立身份关联"); expect(question).toContain("a1/DWS"); expect(question).toContain("Agent");
     expect(writes(h)).toHaveLength(1); await click(h, "确认");
     expect(writes(h)[1]).toEqual({ path: root + "/challenges/challenge%3Aone/confirm", options: { method: "POST", body: {} } });
     expect(h.page.node.textContent).toContain("已绑定的钉钉身份");
     expect(h.byId("integrations-qcaToken").value).toBe("unsaved-api-key"); expect(h.page.isDirty()).toBe(true);
-    await click(h, "解绑"); const impact = h.document.body.querySelector("dialog")!.textContent;
+    await click(h, "解绑"); const impact = h.document.body.querySelector(".confirm-dialog")!.textContent;
     expect(impact).toContain("删除身份映射"); expect(impact).toContain("不会登出 a1/DWS");
     expect(writes(h)).toHaveLength(2); await click(h, "确认");
     expect(writes(h)[2]).toEqual({ path: root + "/bindings/binding%3Aone", options: { method: "DELETE" } });
@@ -155,7 +161,7 @@ describe("个人钉钉身份绑定", () => {
     const h = await open(path => path === root ? { challenge: challenge(replaced ? "waiting" : "observed"), bindings: replaced ? [] : [binding()] } : undefined);
     const confirm = h.button("确认绑定"), unbind = h.button("解绑"); replaced = true;
     await click(h, "重新读取绑定状态"); confirm.dispatch("click"); unbind.dispatch("click"); await flush();
-    expect(writes(h)).toEqual([]); expect(h.document.body.querySelector("dialog")).toBeNull(); h.dispose();
+    expect(writes(h)).toEqual([]); expect(h.document.body.querySelector(".confirm-dialog")).toBeNull(); h.dispose();
   });
 
   for (const action of ["issue", "refresh", "confirm"]) for (const invalidate of ["account", "dispose"]) test(`late ${action} response cannot cross ${invalidate}`, async () => {
@@ -250,7 +256,7 @@ describe("个人钉钉身份绑定", () => {
     const h = await open(path => path.endsWith("/challenges") ? gate.promise : undefined);
     h.input("integrations-qcaToken", "draft"); await click(h, "生成绑定码"); await click(h, "保存");
     expect(writes(h)).toHaveLength(1); expect(h.byId("integrations-qcaToken").value).toBe("draft");
-    expect(h.document.body.querySelector("dialog")).toBeNull(); gate.resolve(issue()); await flush(); h.dispose();
+    expect(h.document.body.querySelector(".confirm-dialog")).toBeNull(); gate.resolve(issue()); await flush(); h.dispose();
   });
 
   test("binding actions cannot overlap an integration save or its confirmation and old commands are scrubbed", async () => {
@@ -291,7 +297,7 @@ describe("个人钉钉身份绑定", () => {
     const person = { ...identity, corpId: "" };
     const h = await open(path => path === root ? { challenge: { ...challenge("observed"), identity: person }, bindings: [] } : path.endsWith("/confirm") ? { binding: { ...binding(), identity: person } } : undefined);
     expect(h.page.node.textContent).toContain("未提供组织（按应用区分）"); expect(h.page.node.textContent).toContain(person.clientId);
-    await click(h, "确认绑定"); expect(h.document.body.querySelector("dialog")!.textContent).toContain("未提供组织（按应用区分）");
+    await click(h, "确认绑定"); expect(h.document.body.querySelector(".confirm-dialog")!.textContent).toContain("未提供组织（按应用区分）");
     await click(h, "确认"); expect(writes(h)).toHaveLength(1); expect(h.page.node.textContent).toContain("已绑定的钉钉身份"); h.dispose();
   });
 
@@ -299,5 +305,41 @@ describe("个人钉钉身份绑定", () => {
     const h = await harness(undefined, true); await h.page.refresh();
     expect(() => h.button("个人集成")).toThrow(); expect(h.page.node.textContent).not.toContain("钉钉");
     expect(h.calls.some(call => call.path.startsWith(root))).toBe(false); h.dispose();
+  });
+});
+
+describe("钉钉身份：一行摘要 + 二级面板", () => {
+  test("the page shows one compact row; the panel opens on demand and closing it scrubs the one-time command", async () => {
+    const h = await harness(path => path === root ? { challenge: null, bindings: [binding()] } : undefined);
+    await h.page.refresh(); await flush();
+    const section = h.byId("dingtalk-binding");
+    expect(section.querySelector(".panel-dialog")).toBeNull();
+    const row = section.querySelector(".summary-row")!;
+    expect(row.textContent).toContain("钉钉身份"); expect(row.textContent).toContain("已绑定"); expect(row.textContent).toContain("测试本人");
+    expect(row.textContent).toContain("不授权 a1/DWS"); expect(row.textContent).toContain("不开启 Agent 执行权限");
+    // The one-time command warning and the steps are not on the page until the panel is opened.
+    expect(h.page.node.textContent).not.toContain("请勿发到群聊");
+    await click(h, "管理");
+    const panel = section.querySelector(".panel-dialog")!;
+    expect(panel.open).toBe(true);
+    expect(panel.textContent).toContain("已绑定的钉钉身份"); expect(panel.textContent).toContain("staff:one");
+    expect(panel.querySelector(".binding-help")!.textContent).toContain("请勿发到群聊");
+    await click(h, "生成绑定码");
+    expect(panel.textContent).toContain(command);
+    expect(section.querySelector(".summary-row")!.textContent).toContain("等待私聊指令");
+    await click(h, "关闭");
+    expect(section.querySelector(".panel-dialog")).toBeNull();
+    expect(h.page.node.textContent).not.toContain(code);
+    // Reopening never shows the command again.
+    await click(h, "管理");
+    expect(h.page.node.textContent).not.toContain(code);
+    h.dispose();
+  });
+  test("an unbound account offers 绑定 and the row says so without opening anything", async () => {
+    const h = await harness(); await h.page.refresh(); await flush();
+    const row = h.byId("dingtalk-binding").querySelector(".summary-row")!;
+    expect(row.textContent).toContain("未绑定");
+    expect(h.byId("dingtalk-binding").querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["绑定"]);
+    h.dispose();
   });
 });
