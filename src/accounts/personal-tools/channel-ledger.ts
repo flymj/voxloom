@@ -846,6 +846,21 @@ export class ChannelTaskLedger {
     });
   }
 
+  /** Streaming rows that still owe a send, or hold a claim. The delivery pump discovers work from this list. */
+  pendingStreamIds(): string[] {
+    return this.#read(() => this.#db.query<{ stream_id: string }, []>(
+      "SELECT stream_id FROM stream_record WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL) ORDER BY updated_at, stream_id",
+    ).all().map((row) => row.stream_id));
+  }
+
+  /** Drop claims left by a pump that died mid-send. The next tick claims the same version again. */
+  releaseStreamClaims(owner: string): void {
+    const who = ident(owner);
+    this.#tx((now) => {
+      this.#db.query("UPDATE stream_record SET inflight_owner=NULL, updated_at=? WHERE inflight_owner=?").run(now, who);
+    });
+  }
+
   streamRecord(streamId: string): StreamRecordView | null {
     const id = ident(streamId);
     return this.#read(() => {

@@ -132,7 +132,7 @@ export function followEventStream(load: EventLoader, options: StreamFollowOption
 }
 
 export const EVENT_PAGE_LIMIT = 200;
-const CODE_MAX = 64, OUTPUT_ID_MAX = 128, BODY_MAX = 65_536, QUESTION_MAX = 4_000;
+const CODE_MAX = 64, OUTPUT_ID_MAX = 128, BODY_MAX = 65_536, QUESTION_MAX = 6_000;
 const EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal"] as const;
 
 /** This module stays DOM-free so pure tests can import it under the server tsconfig; the validators are local on purpose. */

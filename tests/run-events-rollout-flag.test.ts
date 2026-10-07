@@ -137,6 +137,6 @@ test("the flag callback is read on every mode decision: only tasks admitted afte
   expect(f.counts.flagReads).toBeGreaterThanOrEqual(2);
   expect(f.ledger.streamRecord(after)).toMatchObject({ mode: "streaming" });
   expect(f.ledger.listDeliveries({ intakeId: after })).toHaveLength(0);
-  expect(f.log.readPage(f.taskIds[1]!, 0, 10).events.map((e) => e.event.kind)).toEqual(["terminal"]);
+  expect(f.log.readPage(f.taskIds[1]!, 0, 10).events.map((e) => e.event.kind)).toEqual(["body.commit", "terminal"]);
   f.close();
 });

@@ -35,6 +35,8 @@ import { dirname, join } from "node:path";
 import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@aerie/agent-core/general-personal-tools";
 import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
 import { registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
+import { projectOutputEvent, projectRunEnvelope } from "../accounts/personal-tools/run-events/projection.ts";
+import type { UserRunEvent } from "../accounts/personal-tools/run-events/model.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../config/provisions.ts";
 import { LinkError } from "./link-protocol.ts";
@@ -303,6 +305,31 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       byClient.set(`voxloom:${input.correlationId}`, record);
       record.hookSeen = Promise.withResolvers<void>();
       record.final = false;
+      const stampedRound = raw.runRound;
+      const runRound = typeof stampedRound === "number" && Number.isInteger(stampedRound) && stampedRound >= 1 ? stampedRound : 1;
+      let eventsSupported = true;
+      let nextSeq = 1;
+      let eventChain: Promise<void> = Promise.resolve();
+      const sendEvents = (events: UserRunEvent[]): Promise<void> => {
+        if (!eventsSupported || events.length === 0 || channel === null || channel.isClosed) return eventChain;
+        for (let offset = 0; offset < events.length; offset += 32) {
+          const chunk = events.slice(offset, offset + 32);
+          eventChain = eventChain.then(async () => {
+            if (!eventsSupported || channel === null || channel.isClosed) return;
+            const seq = nextSeq;
+            const deliver = () => channel!.call(PARENT_METHODS.events, { runRef: record.runRef, runRound, batchSeq: seq, events: chunk }, { result: linkSchemas.empty });
+            try {
+              await deliver();
+              nextSeq = seq + 1;
+            } catch (error) {
+              if (error instanceof LinkError && error.code === "link_method_unknown") { eventsSupported = false; return; }
+              try { await deliver(); nextSeq = seq + 1; }
+              catch (again) { if (again instanceof LinkError && again.code === "link_method_unknown") eventsSupported = false; }
+            }
+          });
+        }
+        return eventChain;
+      };
       const started = Promise.withResolvers<string>();
       const execution = runtime.run(input, {
         onStarted: async ({ runtimeRunId }) => {
@@ -310,7 +337,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           record.runtimeRunId = runtimeRunId;
           started.resolve(runtimeRunId);
         },
-        onEvent: (event) => record.tracer.event(event),
+        onOutput: async (event) => { await sendEvents(projectOutputEvent(event)); },
+        onEvent: (event) => { record.tracer.event(event); void sendEvents(projectRunEnvelope(event)); },
       });
       let rejected = false;
       // The trace reaches the parent before the result does: `run.await` answers only after this settles.
@@ -319,6 +347,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         record.tracer.note("executor.run.settled", waiting !== null ? `运行已挂起（${waiting}）` : `运行结束（${result.status}）`,
           { status: result.status, ...(waiting === null ? {} : { waiting_status: waiting }), ...(result.errorText ? { error: result.errorText } : {}) },
           waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
+        await eventChain;
         await record.tracer.flush();
         record.final = waiting === null && !result.status.startsWith("waiting_");
         return { ok: true as const, result };

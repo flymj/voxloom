@@ -292,6 +292,12 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #inProcess: NonNullable<PersonalExecutionWiring["inProcessForTests"]> | null;
   readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
   readonly #byRunRef = new Map<string, Tracked>();
+  readonly #isUserEnabled: (userId: string) => boolean;
+  readonly #detachedSinks = new Map<string, ParentEventSink>();
+  readonly #eventBatch = new Map<string, number>();
+  readonly #applyingBatch = new Map<string, number>();
+  readonly #drains = new Map<string, Promise<void>>();
+  #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #parentPort: PersonalExecutionPort | null = null;
@@ -310,8 +316,12 @@ export class PersonalToolsService implements PersonalHttpService {
     let traces: PersonalTraceStore | null = null;
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
     this.#traces = traces;
+    this.#isUserEnabled = options.isUserEnabled;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#runEventLog = new RunEventLog(options.platformRoot);
+    try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
+    this.#pruneTimer = setInterval(() => { try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ } }, 3_600_000);
+    this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
     let dwsDriver: PersonalActionDriver | null = null;
     // Rehearsal never constructs the DWS runtime: no binary check, no credential directory, no driver.
@@ -459,7 +469,10 @@ export class PersonalToolsService implements PersonalHttpService {
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
   /** Stops every in-flight DWS process and waits for positive closure. Call before {@link close}. */
   async drain(): Promise<void> { await this.#dws?.drain(); }
-  close(): void { this.#store.close(); }
+  close(): void {
+    if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
+    this.#store.close();
+  }
   /**
    * Executor-mode gate: "open" only when an executor session is live AND the boundary verification passed.
    * Always "open" for in-process test mode and when no execution is wired (those have their own semantics).
@@ -594,11 +607,12 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
-  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean }> {
+  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null }> {
     const view = this.#view(userId, taskId, false);
     // Durable: true as soon as the first operation was released, whatever the task's fate afterwards.
     const usedPersonalData = guarded(() => this.#store.countReleasedOperations(userId, taskId)) > 0;
     let reason: string | null = null;
+    let finishedFinal: "completed" | "failed" | "cancelled" | null = null;
     // Callers poll this while a task runs: the trace is only read once the task has stopped without completing.
     if (this.#traces !== null && ["failed", "cancelled", "unavailable", "unknown"].includes(view.status)) {
       try {
@@ -606,15 +620,18 @@ export class PersonalToolsService implements PersonalHttpService {
           const page = this.#traces.read(userId, taskId, { after, limit: 500 });
           for (const step of page.steps) {
             if (step.kind !== "task.finished" && step.kind !== "task.not_started") continue;
-            const value = (step.detail as Record<string, unknown> | undefined)?.reason;
+            const detail = step.detail as Record<string, unknown> | undefined;
+            const value = detail?.reason;
             reason = typeof value === "string" ? value : null;
+            const final = detail?.final;
+            if (final === "completed" || final === "failed" || final === "cancelled") finishedFinal = final;
           }
           if (!page.hasMore) break;
           after = page.nextAfter;
         }
       } catch { /* the reason is best effort */ }
     }
-    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData };
+    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal };
   }
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
@@ -760,8 +777,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
-    }, onOutput: async (event) => { this.#pushOutput(tracked, event); },
-      onEvent: (event) => { this.#noteSteps(tracked, tracked.projector.push(event)); this.#pushEnvelope(tracked, event); } });
+    }, onOutput: async (event) => { this.#pushOutput(tracked, event); await this.#drainProducer(tracked); },
+      onEvent: (event) => { this.#noteSteps(tracked, tracked.projector.push(event)); this.#pushEnvelope(tracked, event); void this.#drainProducer(tracked); } });
     this.#noteSteps(tracked, tracked.projector.flush());
     await this.#drainProducer(tracked);
     return {
@@ -798,6 +815,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const dispatch = link.dispatchRun({
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => this.#noteSteps(tracked, steps),
+        events: (batch) => this.#acceptExecutorEvents(tracked, batch),
         input: wire,
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
@@ -868,18 +886,56 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.producer?.push(parsed.events);
   }
 
-  /** Flush the round's producer; a failed write leaves its batches unacked for retransmit (degraded marking: Task 9). */
-  async #drainProducer(tracked: Tracked): Promise<void> {
-    try { await tracked.producer?.flush(); } catch { /* unacked batches retransmit on the next flush */ }
+  /** One drain at a time per task. A failed write leaves the batch unacked and is retried up to three times. */
+  #drainProducer(tracked: Tracked): Promise<void> {
+    const id = tracked.requestId;
+    const run = (this.#drains.get(id) ?? Promise.resolve()).then(async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await tracked.producer?.flush();
+          if ((tracked.producer?.pendingBatches().length ?? 0) === 0) return;
+        } catch { /* the batch stays unacked for the next attempt */ }
+      }
+    });
+    const settled = run.then(() => undefined, () => undefined);
+    this.#drains.set(id, settled);
+    return run;
+  }
+
+  /**
+   * Executor `run.events` batch. `batchSeq` is applied once; a repeat of the same seq only retries the drain.
+   * A round that is not the live round is ignored.
+   */
+  async #acceptExecutorEvents(tracked: Tracked, batch: { runRound: number; batchSeq: number; events: unknown[] }): Promise<void> {
+    if (tracked.retired || batch.runRound !== tracked.runRound) return;
+    const id = tracked.requestId;
+    const last = this.#eventBatch.get(id) ?? 0;
+    if (batch.batchSeq <= last) return;
+    if (tracked.producer === null) throw new Error("run_event_unacked");
+    if (this.#applyingBatch.get(id) !== batch.batchSeq) {
+      this.#pushRunEvents(tracked, {
+        type: "personal_run_user_events",
+        taskId: tracked.requestId,
+        runRound: tracked.runRound,
+        events: batch.events,
+      });
+      this.#applyingBatch.set(id, batch.batchSeq);
+    }
+    await this.#drainProducer(tracked);
+    if ((tracked.producer?.pendingBatches().length ?? 0) > 0) throw new Error("run_event_unacked");
+    this.#eventBatch.set(id, batch.batchSeq);
+    this.#applyingBatch.delete(id);
   }
 
   /**
    * Production event-return port: executor workers hand their `personal_run_user_events` envelopes here (same entry
    * as the in-process projections). Unknown runs, foreign tasks and foreign rounds are dropped.
    */
-  pushRunUserEvents(runRef: string, envelope: unknown): void {
-    const tracked = this.#byRunRef.get(runRef);
-    if (tracked !== undefined) this.#pushRunEvents(tracked, envelope);
+  pushRunUserEvents(key: string, envelope: unknown): void {
+    const tracked = this.#byRunRef.get(key) ?? this.#tracked.get(key);
+    if (tracked === undefined) return;
+    this.#pushRunEvents(tracked, envelope);
+    void this.#drainProducer(tracked);
   }
 
   /**
@@ -1092,8 +1148,33 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Whether this installation executes runs at all; without execution wiring no run events are produced. */
   get producesRunEvents(): boolean { return this.#execution !== null; }
 
-  /** The current round's parent sink of a tracked task; null when the task is unknown or has no open round. */
-  taskEventSink(taskId: string): ParentEventSink | null { return this.#tracked.get(taskId)?.sink ?? null; }
+  /**
+   * The live round's sink, or a sink opened from the durable log for a task that has already left memory.
+   * `userId` is the watch's owner and is used when the log has no meta yet.
+   */
+  taskEventSink(taskId: string, userId?: string): ParentEventSink | null {
+    const live = this.#tracked.get(taskId)?.sink;
+    if (live !== undefined && live !== null) return live;
+    const owner = userId ?? this.#tracked.get(taskId)?.userId ?? this.#runEventLog.owner(taskId);
+    if (owner === null) return null;
+    let sink = this.#detachedSinks.get(taskId);
+    if (sink === undefined) {
+      sink = new ParentEventSink({
+        log: this.#runEventLog, taskId, userId: owner,
+        isTerminal: () => this.#tracked.get(taskId)?.final != null || this.#finals.has(taskId),
+      });
+      this.#detachedSinks.set(taskId, sink);
+    }
+    return sink;
+  }
+
+  /** False when the owner is disabled, the request is revoked, or the request cannot be read. */
+  runEventApproval(taskId: string): boolean {
+    const userId = this.#tracked.get(taskId)?.userId ?? this.#runEventLog.owner(taskId);
+    if (userId === null || !this.#isUserEnabled(userId)) return false;
+    try { return this.#store.readRequest(userId, taskId).revokedAt === null; }
+    catch { return false; }
+  }
 
   /** Whether the task's round producer holds no unacked batches; unknown tasks and missing rounds count as drained. */
   taskProducerDrained(taskId: string): boolean {

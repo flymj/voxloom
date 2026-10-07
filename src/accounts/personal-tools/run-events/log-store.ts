@@ -22,6 +22,7 @@ export class RunEventLog {
   private readonly base: string;
   private readonly now: () => number;
   private readonly seqs = new Map<string, number>();
+  private readonly seen = new Map<string, Set<string>>();
 
   constructor(root: string, options?: { now?: () => number }) {
     this.base = join(root, "run-events");
@@ -37,14 +38,27 @@ export class RunEventLog {
     if (prior !== null && prior.terminalAt !== null && !batch.some(item => item.event.kind === "terminal")) {
       throw new RunEventLogWriteError(`appendBatch post_terminal_append for task ${taskId}`, "post_terminal_append");
     }
+    const seen = this.#seenIds(taskId, jsonl);
+    const fresh = batch.filter((item) => item.source.sourceSeq <= 0 || !seen.has(this.#sourceKey(item.source)));
     let seq = this.seqs.get(taskId) ?? this.maxSeq(jsonl) + 1;
     const written: LoggedEvent[] = [];
     const lines: string[] = [];
-    for (const item of batch) {
+    for (const item of fresh) {
       const logged: LoggedEvent = { readSeq: seq, source: item.source, event: item.event, at };
       seq += 1;
       written.push(logged);
       lines.push(JSON.stringify(logged));
+    }
+    if (fresh.length === 0) {
+      if (prior === null || (terminal && prior.terminalAt === null)) {
+        const meta: TaskMeta = prior ?? { userId, createdAt: at, updatedAt: at, terminalAt: terminal ? at : null };
+        meta.userId = userId;
+        meta.updatedAt = at;
+        if (terminal && meta.terminalAt === null) meta.terminalAt = at;
+        try { writeFileSync(metaPath, `${JSON.stringify(meta)}\n`); }
+        catch (cause) { throw new RunEventLogWriteError(`appendBatch meta write failed for task ${taskId}: ${String(cause)}`); }
+      }
+      return written;
     }
     try {
       mkdirSync(dir, { recursive: true });
@@ -56,6 +70,9 @@ export class RunEventLog {
           closeSync(fd);
         }
         this.seqs.set(taskId, seq);
+      }
+      for (const item of fresh) {
+        if (item.source.sourceSeq > 0) seen.add(this.#sourceKey(item.source));
       }
     } catch (cause) {
       throw new RunEventLogWriteError(`appendBatch failed for task ${taskId}: ${String(cause)}`);
@@ -89,11 +106,17 @@ export class RunEventLog {
   finalBody(taskId: string): string | null {
     const jsonl = this.jsonlPath(taskId);
     if (jsonl === null) return null;
-    let text: string | null = null;
+    const parts: string[] = [];
     for (const logged of this.readEvents(jsonl)) {
-      if (logged.event.kind === "body.commit") text = logged.event.text;
+      if (logged.event.kind === "body.commit" && logged.event.text.trim() !== "") parts.push(logged.event.text);
     }
-    return text;
+    return parts.length === 0 ? null : parts.join("\n");
+  }
+
+  owner(taskId: string): string | null {
+    const dir = this.locateDir(taskId);
+    if (dir === null) return null;
+    return this.readMeta(join(dir, `${taskId}.meta.json`))?.userId ?? null;
   }
 
   markTerminal(taskId: string): void {
@@ -140,6 +163,24 @@ export class RunEventLog {
     rmSync(join(dir, `${taskId}.jsonl`), { force: true });
     rmSync(join(dir, `${taskId}.meta.json`), { force: true });
     this.seqs.delete(taskId);
+    this.seen.delete(taskId);
+  }
+
+  #sourceKey(source: SourceIdentity): string {
+    return `${source.runRound}:${source.sourceSeq}`;
+  }
+
+  #seenIds(taskId: string, jsonl: string): Set<string> {
+    const cached = this.seen.get(taskId);
+    if (cached !== undefined) return cached;
+    const ids = new Set<string>();
+    if (existsSync(jsonl)) {
+      for (const logged of this.readEvents(jsonl)) {
+        if (logged.source.sourceSeq > 0) ids.add(this.#sourceKey(logged.source));
+      }
+    }
+    this.seen.set(taskId, ids);
+    return ids;
   }
 
   private jsonlPath(taskId: string): string | null {

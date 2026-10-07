@@ -106,11 +106,11 @@ test("coordinator: terminal_before_drain keeps the watch and the terminal lands 
   await f.coordinator.tick();
   expect(f.ledger.streamRecord(id)).toMatchObject({ mode: "streaming", targetVersion: 1, terminalVersion: 1 });
   const events = f.log.readPage(TASK, 0, 10).events;
-  expect(events.filter((e) => e.event.kind === "terminal")).toHaveLength(1);
+  expect(events.map((e) => e.event.kind)).toEqual(["body.commit", "terminal"]);
   const terminal = events[events.length - 1]!;
   const again = await f.sinkFor(TASK).writeTerminal("completed", { producerDrained: true });
   expect(again.readSeq).toBe(terminal.readSeq);
-  expect(f.log.readPage(TASK, 0, 10).events).toHaveLength(1);
+  expect(f.log.readPage(TASK, 0, 10).events).toHaveLength(2);
   await f.coordinator.tick();
   expect(f.ledger.streamRecord(id)).toMatchObject({ targetVersion: 1, terminalVersion: 1 });
   expect(f.queuedSteps()).toHaveLength(1);
@@ -128,8 +128,8 @@ test("coordinator: published readSeq ranges cover the increments between publish
   const queued = f.queuedSteps();
   expect(queued).toHaveLength(2);
   expect(queued[0]!.detail).toMatchObject({ kind: "question", read_seq_from: 1, read_seq_to: 1 });
-  expect(queued[1]!.detail).toMatchObject({ kind: "terminal", read_seq_from: 2, read_seq_to: 3 });
-  expect(f.log.readPage(TASK, 0, 10).events.map((e) => e.readSeq)).toEqual([1, 2, 3]);
+  expect(queued[1]!.detail).toMatchObject({ kind: "terminal", read_seq_from: 2, read_seq_to: 4 });
+  expect(f.log.readPage(TASK, 0, 10).events.map((e) => e.readSeq)).toEqual([1, 2, 3, 4]);
   expect(f.ledger.streamRecord(id)).toMatchObject({ targetVersion: 2, terminalVersion: 2 });
   f.close();
 });
@@ -173,9 +173,23 @@ test("coordinator: after a restart the first published range resumes after the l
   const queued = f.queuedSteps();
   expect(queued).toHaveLength(2);
   expect(queued[0]!.detail).toMatchObject({ kind: "question", read_seq_from: 1, read_seq_to: 1 });
-  expect(queued[1]!.detail).toMatchObject({ kind: "terminal", read_seq_from: 2, read_seq_to: 3 });
-  expect(f.log.readPage(TASK, 0, 10).events.map((e) => e.readSeq)).toEqual([1, 2, 3]);
+  expect(queued[1]!.detail).toMatchObject({ kind: "terminal", read_seq_from: 2, read_seq_to: 4 });
+  expect(f.log.readPage(TASK, 0, 10).events.map((e) => e.readSeq)).toEqual([1, 2, 3, 4]);
   expect(f.ledger.streamRecord(id)).toMatchObject({ targetVersion: 2, terminalVersion: 2 });
+  f.close();
+});
+
+test("coordinator: a running task publishes when the log grows and the status does not", async () => {
+  const f = fixture({ status: () => "running", sinkAvailable: () => true, drained: () => true });
+  const id = f.submit("hello");
+  await f.coordinator.tick();
+  expect(f.ledger.streamRecord(id)?.targetVersion).toBe(0);
+  await f.sinkFor(TASK).accept({ source: [{ taskId: TASK, runRound: 1, sourceSeq: 1 }], events: [{ kind: "stage", code: "tool_batch" }] });
+  await f.coordinator.tick();
+  expect(f.ledger.streamRecord(id)).toMatchObject({ mode: "streaming", targetVersion: 1, terminalVersion: null });
+  expect(f.queuedSteps().at(-1)?.detail).toMatchObject({ kind: "body", mode: "streaming", stream_version: 1 });
+  await f.coordinator.tick();
+  expect(f.ledger.streamRecord(id)?.targetVersion).toBe(1);
   f.close();
 });
 

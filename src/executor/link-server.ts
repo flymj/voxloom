@@ -41,6 +41,7 @@ import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
 import type { PrivateModelApiFormat, PrivateModelRoute } from "../accounts/private-model-route.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import { LinkError } from "./link-protocol.ts";
+import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
@@ -49,6 +50,7 @@ export const EXECUTOR_METHODS = Object.freeze({
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
   readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config", trace: "run.trace",
+  events: "run.events",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
 export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed"] as const;
@@ -119,6 +121,21 @@ export const linkSchemas = {
   }).strict(),
   event: z.object({ kind: z.enum(["progress", "completed", "failed", "cancelled", "unknown_outcome"]), payload: jsonObject }).strict(),
   traceParams: z.object({ runRef, steps: z.array(traceWireStepSchema).min(1).max(TRACE_LIMITS.batchSteps) }).strict(),
+  eventsParams: z.object({
+    runRef,
+    runRound: z.number().int().min(1).max(10_000),
+    batchSeq: z.number().int().min(1).max(1_000_000_000),
+    events: z.array(z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("status"), code: z.enum(STATUS_CODES) }).strict(),
+      z.object({ kind: z.literal("stage"), code: z.enum(STAGE_CODES) }).strict(),
+      z.object({ kind: z.literal("body.start"), outputId: z.string().min(1).max(128) }).strict(),
+      z.object({ kind: z.literal("body.delta"), outputId: z.string().min(1).max(128), delta: z.string().max(65_536) }).strict(),
+      z.object({ kind: z.literal("body.reset"), outputId: z.string().min(1).max(128), reasonCode: z.string().min(1).max(64) }).strict(),
+      z.object({ kind: z.literal("body.commit"), outputId: z.string().min(1).max(128), text: z.string().max(65_536) }).strict(),
+      z.object({ kind: z.literal("question"), text: z.string().max(6_000) }).strict(),
+      z.object({ kind: z.literal("terminal"), code: z.enum(TERMINAL_CODES), resultOutputId: z.string().min(1).max(128).optional() }).strict(),
+    ])).min(1).max(32),
+  }).strict(),
   readinessParams: z.object({ runRef, actionId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/) }).strict(),
   readiness: z.object({ state: z.string().min(1).max(64), capabilityReady: z.boolean(), reason: z.string().max(256).nullable() }),
   /** `url` is the console LLM proxy's current origin: loopback http only (checked on both ends). */
@@ -265,6 +282,11 @@ export interface ExecutorLinkServer {
      */
     trace?: (steps: TraceWireStep[]) => void;
     /**
+     * User-visible run events for this runRef. The parent applies `batchSeq` once; a repeated seq is a no-op.
+     * The executor retries the same seq when this rejects.
+     */
+    events?: (batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void;
+    /**
      * Run inside this durable private session (same Runtime session and working directory across runs and executor
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
      * accepts every non-session dispatch; against such an executor a session dispatch fails `executor_call_failed`.
@@ -299,6 +321,7 @@ interface RunEntry {
   deadlineAt: number | null;
   grantId: string | null;
   trace: ((steps: TraceWireStep[]) => void) | null;
+  events: ((batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void) | null;
 }
 interface Session {
   channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
@@ -459,6 +482,14 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         return {};
       },
     });
+    channel.register("run.events", {
+      params: linkSchemas.eventsParams, result: linkSchemas.empty, codes: [],
+      async handler(p) {
+        const sink = session.ended ? null : session.runs.get(p.runRef)?.events ?? null;
+        if (sink !== null) await sink({ runRound: p.runRound, batchSeq: p.batchSeq, events: p.events });
+        return {};
+      },
+    });
     if (options.modelConfig !== undefined) {
       const provide = options.modelConfig;
       channel.register("model.config", {
@@ -551,7 +582,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   return {
     isLive: () => current !== null && current.live && !current.ended,
-    async dispatchRun({ input, personal, privateModel, trace, session: privateSession }) {
+    async dispatchRun({ input, personal, privateModel, trace, events, session: privateSession }) {
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
         throw new ExecutorLinkError("executor_call_failed");
       }
@@ -562,7 +593,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null };
+      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null };
       session.runs.set(ref, entry);
       try {
         const started = await rpc(session, "run.dispatch", {

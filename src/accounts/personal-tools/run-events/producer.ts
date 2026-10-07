@@ -48,7 +48,7 @@ export class RunEventProducer {
 
   push(events: UserRunEvent[]): void {
     for (const raw of events) {
-      const event = this.#settle(raw);
+      const event = this.#settle(this.#bound(raw));
       this.#track(event);
       this.#batch(event);
     }
@@ -109,6 +109,13 @@ export class RunEventProducer {
     this.#candidateOrder = this.#candidateOrder.filter((id) => id !== outputId);
   }
 
+  #bound(event: UserRunEvent): UserRunEvent {
+    if (event.kind === "body.delta" && event.delta.length > 65_536) return { ...event, delta: event.delta.slice(0, 65_536) };
+    if (event.kind === "body.commit" && event.text.length > 65_536) return { ...event, text: event.text.slice(0, 65_536) };
+    if (event.kind === "question" && event.text.length > 6_000) return { ...event, text: event.text.slice(0, 6_000) };
+    return event;
+  }
+
   #settle(event: UserRunEvent): UserRunEvent {
     if (event.kind === "body.commit" && event.text === "") {
       const full = this.#committed.get(event.outputId) ?? this.#candidates.get(event.outputId) ?? "";
@@ -145,7 +152,7 @@ export class RunEventProducer {
       if (withinWindow && compatible) {
         const last = m.entry.batch.events.at(-1);
         if (mergeKind === "body.delta" && last?.kind === "body.delta" && event.kind === "body.delta") {
-          last.delta += event.delta;
+          last.delta = (last.delta + event.delta).slice(0, 65_536);
           return;
         }
         if (mergeKind === "stage" && last?.kind === "stage" && event.kind === "stage") {
