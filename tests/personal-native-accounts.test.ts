@@ -170,3 +170,34 @@ test("revoke waits for an aborted health check and still removes credentials", a
     expect(() => statSync(directory.dir)).toThrow();
   } finally { await f.lifecycle.drain(); }
 });
+
+import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-host.ts";
+import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provider-runtime.ts";
+test("bound a1 executes native commands in each user's generation and returns concrete failures", async () => {
+  const f = nativeFixture("a1", `case "$1" in
+    inspect) cat "$A1_CONFIG_DIR/marker"; printf '%s' "$A1_AUTH_PROVIDER" >&2 ;;
+    fail) echo 'workitem_not_found: fixture-123' >&2; exit 23 ;;
+    *) exit 9 ;;
+  esac\n`);
+  const dws = createDwsProviderRuntime({ platformRoot: f.root, store: f.store, env: {} });
+  const host = createNativeCliHost({ store: f.store, runtime: dws, a1: () => f.runtime });
+  const users = [randomUUID(), randomUUID()];
+  for (const [index, user] of users.entries()) {
+    const claim = f.store.claimProvider(user, "a1", "auth");
+    const attempt = randomUUID(), candidate = f.store.beginCandidate(claim, attempt);
+    f.runtime.environment(user, candidate.generation);
+    writeFileSync(join(f.runtime.dirs.root, user, "a1", `generation-${candidate.generation}`, "a1", "marker"), `user-${index}`, { mode: 0o600 });
+    f.store.activateCandidate(claim, attempt, candidate.generation, { subjectId: `subject-${index}`, displayName: "Fixture", organizationId: null }, [{ id: "a1", ready: true, reason: null }, { id: "acode", ready: true, reason: null }]);
+    f.store.releaseClaim(claim);
+  }
+  const execute = (userId: string, argv: string[]) => host.execute({ userId, cli: "a1", argv, signal: new AbortController().signal, deadlineAt: Date.now() + 8000, runTag: randomUUID() });
+  try {
+    for (const [index, user] of users.entries()) {
+      expect(await execute(user, ["inspect"])).toMatchObject({ status: "completed", returncode: 0, stdout: `user-${index}`, stderr: "buc" });
+      expect(f.store.hasUnreleasedProviderClaim(user, "a1")).toBe(false);
+    }
+    expect(await execute(users[0]!, ["fail"])).toMatchObject({ status: "failed", returncode: 23, stderr: "workitem_not_found: fixture-123\n" });
+    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ status: "failed", reason: "a1_account_missing" });
+    expect(await execute(users[0]!, ["--profile=someone-else", "inspect"])).toMatchObject({ reason: "native_cli_arg_forbidden" });
+  } finally { await f.runtime.shutdown(); await dws.shutdown(); }
+});

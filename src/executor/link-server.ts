@@ -52,6 +52,7 @@ export const EXECUTOR_METHODS = Object.freeze({
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
+  nativeCli: "personal.nativeCli",
   readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config", trace: "run.trace",
   events: "run.events",
   machineInvoke: "machines.invoke",
@@ -134,6 +135,16 @@ export const linkSchemas = {
   executeParams: z.object({
     ...authContext, attemptId: callId, leaseGeneration: z.number().int().min(0), cancellationRevision: z.number().int().min(0),
     action: personalAction,
+  }).strict(),
+  nativeCliParams: z.object({
+    runRef, cli: z.enum(["dws", "a1"]),
+    argv: z.array(z.string().max(4096)).max(256),
+  }).strict(),
+  nativeCliResult: z.object({
+    status: z.enum(["completed", "failed", "cancelled", "timeout", "cleanup_pending"]),
+    stdout: z.string().max(1_000_000), stderr: z.string().max(1_000_000),
+    returncode: z.number().int().nullable(), truncated: z.boolean(),
+    reason: z.string().max(256).nullable(),
   }).strict(),
   event: z.object({ kind: z.enum(["progress", "completed", "failed", "cancelled", "unknown_outcome"]), payload: jsonObject }).strict(),
   traceParams: z.object({ runRef, steps: z.array(traceWireStepSchema).min(1).max(TRACE_LIMITS.batchSteps) }).strict(),
@@ -258,6 +269,16 @@ export interface ExecutorLinkServerOptions {
   endRun: (admissionRef: string) => void;
   /** Trusted view for inspection; receives the runRef only (the owner maps it to its own records). */
   readiness: (trustedRun: { runRef: string }, actionId: string) => ExecutorReadinessView | Promise<ExecutorReadinessView>;
+  /**
+   * Parent-owned native CLI execution for an already-bound personal run.
+   * Business outcomes (missing account, permission, non-zero exit) are in the
+   * wire result; link errors are only binding/transport (`personal_binding_invalid`,
+   * `personal_native_cli_failed`). Absent means the parent cannot run native CLIs.
+   */
+  nativeCli?: (
+    trustedRun: { runRef: string }, cli: "dws" | "a1", argv: string[],
+    ctx: { signal: AbortSignal },
+  ) => Promise<{ status: "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending"; stdout: string; stderr: string; returncode: number | null; truncated: boolean; reason: string | null }>;
   /** Fresh LLM-proxy token and the proxy's current loopback origin; called on every `model.token` request. */
   modelToken: () => { token: string; url: string } | Promise<{ token: string; url: string }>;
   /**
@@ -537,6 +558,23 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         } catch { driverThrew = true; /* fall through to the uncertain terminal */ }
         if (!terminal) personalTrace(session, p.runRef, "execute.failed", { ...facts, reason: ctx.signal.aborted ? "call_cancelled" : driverThrew ? "driver_exception" : "driver_no_terminal", elapsed_ms: Date.now() - started }, "error");
         if (!terminal && !ctx.signal.aborted) yield { kind: "unknown_outcome" as const, payload: { error_code: "personal_driver_failed" } };
+      },
+    });
+    channel.register(PARENT_METHODS.nativeCli, {
+      params: linkSchemas.nativeCliParams, result: linkSchemas.nativeCliResult,
+      codes: ["personal_binding_invalid", "personal_native_cli_failed"],
+      async handler(p, ctx) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null) throw new Error("personal_binding_invalid");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new Error("personal_native_cli_failed");
+        if (options.nativeCli === undefined) throw new Error("personal_native_cli_failed");
+        try {
+          const result = await options.nativeCli({ runRef: p.runRef }, p.cli, p.argv, { signal: ctx.signal });
+          return linkSchemas.nativeCliResult.parse(result);
+        } catch (error) {
+          if (error instanceof Error && (error.message === "personal_binding_invalid" || error.message === "personal_native_cli_failed")) throw error;
+          throw new Error("personal_native_cli_failed");
+        }
       },
     });
     channel.register("inspection.readiness", {

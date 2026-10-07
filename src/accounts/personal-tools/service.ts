@@ -16,6 +16,7 @@ import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
 import { createDwsActionDriver } from "./dws-driver.ts";
 import { DwsInflightRegistry } from "./dws-inflight.ts";
+import { createNativeCliHost, type NativeCliOutcome } from "./native-cli-host.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
@@ -91,6 +92,15 @@ export interface PersonalExecutorCallbacks {
   endRun: (admissionRef: string) => void;
   readiness: (trustedRun: { runRef: string }, actionId: string) => Promise<{ state: string; capabilityReady: boolean; reason: string | null }>;
   onRunDropped: (runRef: string) => void;
+  /**
+   * Parent-owned native CLI execution for an already-bound personal run. Business outcomes
+   * (missing account, forbidden argv, non-zero exit) are in the wire result; throws only for
+   * transport-level failure (the link maps it to `personal_native_cli_failed`).
+   */
+  nativeCli?: (
+    trustedRun: { runRef: string }, cli: "dws" | "a1", argv: string[],
+    ctx: { signal: AbortSignal },
+  ) => Promise<NativeCliOutcome>;
 }
 /** Host-only options for the lazily started RuntimeHost. */
 export interface PersonalHostOptions {
@@ -300,6 +310,8 @@ export class PersonalToolsService implements PersonalHttpService {
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
+  readonly #nativeCliOwner: string | null;
+  readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string }): Promise<NativeCliOutcome> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
@@ -323,6 +335,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#pruneTimer = setInterval(() => { try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ } }, 3_600_000);
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
+    this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? null;
     let dwsDriver: PersonalActionDriver | null = null;
     // Rehearsal never constructs the DWS runtime: no binary check, no credential directory, no driver.
     if (options.dws && !this.#rehearsal) {
@@ -333,6 +346,9 @@ export class PersonalToolsService implements PersonalHttpService {
           ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
         // The action driver shares the account lifecycle's store and runtime: one claim slot, one readiness view.
         dwsDriver = createDwsActionDriver({ store: this.#store, runtime, inflight });
+        // Native CLIs run in the same credential environment under the same lifecycle.
+        this.#nativeCli = createNativeCliHost({ store: this.#store, runtime, inflight, a1: () => this.#nativeAccounts.get("a1")?.runtime,
+          ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
       } catch (error) { this.#store.close(); throw error; }
     }
     if (options.dws && !this.#rehearsal) {
@@ -472,6 +488,29 @@ export class PersonalToolsService implements PersonalHttpService {
         const tracked = this.#byRunRef.get(runRef);
         if (tracked && tracked.final === null) void this.#finish(tracked, "failed", "executor_disconnected");
         else if (tracked) this.#byRunRef.delete(runRef);
+      },
+      nativeCli: async ({ runRef }, cli, argv, ctx) => {
+        let tracked = this.#byRunRef.get(runRef);
+        if (!tracked) {
+          await Promise.allSettled([...this.#tracked.values()].map((t) => t.dispatching));
+          tracked = this.#byRunRef.get(runRef);
+        }
+        if (!tracked) throw new Error("personal_binding_invalid");
+        // Shell children share an executor UID. This bridge is deliberately single-user;
+        // cwd/runRef is routing metadata, not an isolation boundary between people.
+        const owner = this.#nativeCliOwner;
+        if (this.#executor?.mode !== "local" || !owner || tracked.userId !== owner) {
+          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "native_cli_requires_single_user_local_mode" };
+        }
+        if (this.#nativeCli === null) {
+          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "native_cli_unconfigured" };
+        }
+        const started = Date.now();
+        this.#note(tracked, "native_cli.started", `执行 ${cli} 原生命令`, { cli, argument_count: argv.length });
+        const result = await this.#nativeCli.execute({ userId: tracked.userId, cli, argv,
+          signal: ctx.signal, deadlineAt: tracked.deadlineAt, runTag: runRef });
+        this.#note(tracked, "native_cli.finished", `${cli} 原生命令${result.status === "completed" ? "完成" : "未完成"}`, { cli, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started, stdout_bytes: Buffer.byteLength(result.stdout), stderr_bytes: Buffer.byteLength(result.stderr) }, result.status === "completed" ? "info" : "error");
+        return result;
       },
     };
   }
@@ -799,7 +838,7 @@ export class PersonalToolsService implements PersonalHttpService {
         input: wire,
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
-          policyInput: generalPolicyInput(request.policy) as unknown as Record<string, unknown>,
+          policyInput: { ...generalPolicyInput(request.policy), allowedActionIds: request.policy.actionIds.filter(id => !id.startsWith("a1.") && !id.startsWith("acode.")) } as unknown as Record<string, unknown>,
           deadlineAt: tracked.deadlineAt,
           bind: (ids) => this.#bind(tracked, ids),
         },

@@ -50,6 +50,7 @@ import { RunTracer } from "./run-tracer.ts";
 import { RunEventSender, type RunEventDeliveryLoss } from "./run-event-sender.ts";
 import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
 import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
+import { setupExecutorNativeCli, type NativeCliRouteRequest } from "./native-cli-process.ts";
 
 export const EXECUTOR_EXIT = Object.freeze({ ok: 0, failed: 1, linkLost: 75, linkUnavailable: 76, refused: 78 } as const);
 export const SAME_UID_LINK_ENV = "VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK";
@@ -209,6 +210,7 @@ const FINAL_RUN_GRACE_MS = 30_000;
 export async function runAgentExecutor(argv: readonly string[]): Promise<number> {
   const fatal = (code: string, exit: number): number => { process.stderr.write(`agent-executor: ${code}\n`); return exit; };
   let relay: ModelRelay | null = null;
+  let nativeCli: ReturnType<typeof setupExecutorNativeCli> | null = null;
   let host: RuntimeHost | null = null;
   try {
     const args = parseExecutorArgs(argv);
@@ -291,6 +293,23 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: record.deadlineAt };
     };
 
+    const nativeRun = (ref: string) => {
+      const direct = runs.get(ref);
+      if (direct && !direct.final) return direct;
+      const matches = [...runs.values()].filter(r => !r.final && r.sessionKey !== null && `s-${r.sessionKey}` === ref);
+      return matches.length === 1 ? matches[0] : undefined;
+    };
+    nativeCli = setupExecutorNativeCli({
+      executorRoot: paths.root,
+      hasRun: (runRef: string) => nativeRun(runRef) !== undefined,
+      route: async (request: NativeCliRouteRequest, signal: AbortSignal) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        const run = nativeRun(request.runRef);
+        if (!run) throw new Error("native_cli_run_unknown");
+        return linkSchemas.nativeCliResult.parse(await channel.call(PARENT_METHODS.nativeCli, { ...request, runRef: run.runRef }, { result: linkSchemas.nativeCliResult, signal }));
+      },
+    });
+
     // The Runtime starts after the link is up and the model config is written (below); link handlers wait for it.
     const hostReady = Promise.withResolvers<RuntimeHost>();
     hostReady.promise.catch(() => {});
@@ -312,6 +331,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
         input.instructions = [...input.instructions, MACHINE_INSTRUCTION];
       }
+      input.instructions = [...(Array.isArray(input.instructions) ? input.instructions : []), "For a1/acode use the native a1 CLI through run_command, with the default a1 skill or a1 --help. The host supplies the requesting user’s bound account; do not invoke legacy a1.workitem.get/acode business wrappers or ask for Console approval to read. A missing account or failed command returns a concrete error; report it accurately. Never run auth login/logout inside a task; the user manages login in My accounts."];
       // A session key (dispatch-level only) selects a stable directory/scope; otherwise everything is per run.
       const leaf = record.sessionKey === null ? record.runRef : `s-${record.sessionKey}`;
       const dir = join(paths.workspacesDir, record.kind, leaf);
@@ -574,6 +594,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     if (error instanceof Refusal) return fatal(error.code, error.exit);
     return fatal("executor_failed", EXECUTOR_EXIT.failed);
   } finally {
+    await nativeCli?.close();
     relay?.stop();
     const closing = host?.close();
     if (closing) await Promise.race([closing.catch(() => {}), sleep(2_000)]);
