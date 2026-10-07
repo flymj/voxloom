@@ -70,6 +70,10 @@
 **Files:** `src/config/settings.ts`, settings regression tests, rollout documentation, generated console bundle.
 
 - [x] Add absent-setting/explicit-false regression tests; enable default only after Tasks 1–4 pass.
-- [ ] Regenerate console bundle and run dependency install, complete tests, typecheck, compile and compiled smoke, using clean source fixtures where provenance checks require them.
+- [x] Regenerate console bundle and run dependency install, complete tests, typecheck, compile and compiled smoke, using clean source fixtures where provenance checks require them.
 - [x] Independently review integrated diff and address findings.
-- [ ] Commit streaming fixes, validate both independent histories, cherry-pick and push with explicit dual refspecs.
+- [x] Commit streaming fixes, validate both independent histories, cherry-pick and push with explicit dual refspecs.
+
+## Validation outcome
+
+GitLab: 405/405 files covered, 6,942 pass and four retained Task5 qualification failures. Origin: 415/415 files covered, 7,027 pass and the same four qualification failures. Full account flow, new streaming regressions, typechecks, compile and standard compiled smoke pass on both histories. The four existing isolation gates remain visible and unweakened; the full suite is not claimed green. See `docs/verification/2026-10-07-streaming-default-receipt.md` for exact limits, source commits and receipts.
