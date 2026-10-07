@@ -333,3 +333,5 @@ export const PERSONAL_SCHEDULE_RUNS_MAX = 50;
 export const personalScheduleRunsSchema = z.object({ runs: z.array(z.object({
   scheduledFor: isoWithZone, outcome: z.enum(["pending", "created", "skipped"]), reason: text(64).nullable(), requestId: text(128).nullable(),
 }).strict() satisfies z.ZodType<PersonalScheduleRunView>).max(PERSONAL_SCHEDULE_RUNS_MAX) }).strict();
+
+export const personalAgentGrantsSchema = z.object({ groups: z.array(z.object({ groupId: text(), name: text(80) }).strict()).max(200) }).strict();

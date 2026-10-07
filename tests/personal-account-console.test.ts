@@ -107,10 +107,12 @@ test("accountWorker leaf never mounts personal controller or creates private con
   expect(response.status).toBe(404); expect(existsSync(join(root, "control/personal-tools.sqlite"))).toBe(false);
 });
 
-test("published Agent admits separate callers and current access revocation rejects replay", async () => {
+test("a granted Agent admits separate callers and revoking the grant rejects replay", async () => {
   const f = await fixture(true);
-  const published = f.tenant.updateAgent(f.agent.agentId, f.agent.revision, { pzoneAccess: "registered" });
-  const input = { ...f.input, agent: { ...f.input.agent, revision: published.revision } };
+  const group = f.accounts.createGroup({ name: "Team" });
+  f.accounts.setGroupMembers(group.groupId, [f.b.user.userId]);
+  f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.a.user.userId, agentId: f.agent.agentId }]);
+  const input = f.input;
   const aResponse = await f.call(f.a, "personal-tasks", "POST", input);
   const bResponse = await f.call(f.b, "personal-tasks", "POST", input);
   expect(aResponse.status).toBe(201); expect(bResponse.status).toBe(201);
@@ -121,7 +123,8 @@ test("published Agent admits separate callers and current access revocation reje
   const ids = async (who: typeof f.a) => (await (await f.call(who, "personal-tasks")).json() as Array<{ request: { requestId: string; userId: string } }>).map(t => [t.request.requestId, t.request.userId]);
   expect(await ids(f.a)).toEqual([[aTask.request.requestId, f.a.user.userId]]);
   expect(await ids(f.b)).toEqual([[bTask.request.requestId, f.b.user.userId]]);
-  f.tenant.updateAgent(f.agent.agentId, published.revision, { pzoneAccess: "off" });
+  f.accounts.setGroupAgents(group.groupId, []);
+  f.tenant.updateAgent(f.agent.agentId, f.agent.revision, { displayName: "Renamed" });
   expect((await f.call(f.b, "personal-tasks", "POST", input)).status).toBe(404);
   expect((await f.call(f.a, "personal-tasks", "POST", input)).status).toBe(409);
 });

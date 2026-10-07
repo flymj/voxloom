@@ -1,0 +1,41 @@
+/**
+ * Sanitized catalog of every enabled account's local Agents. Tenant registries are opened read-only; a row carries the
+ * public summary only: never instructions, model, knowledge, skills or paths. The platform pseudo-owner is not an account.
+ */
+import { tenantRegistryFile } from "../chat/directory.ts";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import type { AgentServiceProfile } from "../domain.ts";
+import { Registry } from "../storage/registry.ts";
+import type { AccountStore, AgentGrantRef } from "./store.ts";
+
+export interface CatalogRow {
+  ownerAccountId: string; ownerDisplayName: string; agentId: string; name: string; serviceProfile: AgentServiceProfile;
+  enabled: boolean; revision: number; pzoneAccess: "off" | "registered" | "public";
+}
+
+export class AgentCatalog {
+  constructor(private readonly paths: VoxLoomPaths, private readonly accounts: Pick<AccountStore, "listUsers" | "getUser">) {}
+
+  /** Every local Agent of one enabled account; nothing when the account is disabled, unknown or its registry cannot be read. */
+  rowsOf(ownerAccountId: string): CatalogRow[] {
+    const owner = this.accounts.getUser(ownerAccountId);
+    if (owner === null || !owner.enabled) return [];
+    let registry: Registry | null = null;
+    try {
+      const file = tenantRegistryFile(this.paths, ownerAccountId);
+      registry = file === null ? null : Registry.openReadOnly(file);
+      if (registry === null) return [];
+      return registry.listAgents().filter(agent => agent.kind === "local").map(agent => ({
+        ownerAccountId, ownerDisplayName: owner.displayName, agentId: agent.agentId, name: agent.displayName,
+        serviceProfile: { ...agent.serviceProfile }, enabled: agent.enabled, revision: agent.revision, pzoneAccess: agent.pzoneAccess,
+      }));
+    } catch { return []; }
+    finally { registry?.close(); }
+  }
+
+  rows(): CatalogRow[] { return this.accounts.listUsers().flatMap(user => this.rowsOf(user.userId)); }
+
+  get(ref: AgentGrantRef): CatalogRow | null {
+    return this.rowsOf(ref.ownerAccountId).find(row => row.agentId === ref.agentId) ?? null;
+  }
+}

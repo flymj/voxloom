@@ -52,8 +52,20 @@ CREATE TABLE IF NOT EXISTS account_group_members (
   PRIMARY KEY (group_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS account_group_members_user ON account_group_members(user_id);
+CREATE TABLE IF NOT EXISTS account_group_agents (
+  group_id TEXT NOT NULL REFERENCES account_groups(group_id) ON DELETE CASCADE,
+  owner_account_id TEXT NOT NULL CHECK (length(owner_account_id) BETWEEN 1 AND 128),
+  agent_id TEXT NOT NULL CHECK (length(agent_id) BETWEEN 1 AND 128),
+  granted_at INTEGER NOT NULL CHECK (typeof(granted_at) = 'integer' AND granted_at BETWEEN 0 AND 9007199254740991),
+  PRIMARY KEY (group_id, owner_account_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS account_group_agents_agent ON account_group_agents(owner_account_id, agent_id);
 ${DINGTALK_BINDING_SCHEMA}
 `;
+
+/** A grant references an Agent by owner and id; it never copies the Agent and never pins a revision. */
+export interface AgentGrantRef { ownerAccountId: string; agentId: string }
+export const GROUP_AGENT_LIMIT = 64;
 
 export interface AccountGroup {
   groupId: string;
@@ -380,6 +392,57 @@ export class AccountStore {
       }).immediate();
       return this.getGroup(groupId)!;
     });
+  }
+
+  /** Replaces the group's Agent grants. Existence of the Agents is the caller's business (the operator API checks the catalog). */
+  setGroupAgents(groupId: string, refs: AgentGrantRef[], now = Date.now()): AgentGrantRef[] {
+    return guarded(() => {
+      timestamp(now);
+      if (!Array.isArray(refs)) throw new AccountError("INVALID_INPUT");
+      const unique = new Map<string, AgentGrantRef>();
+      for (const item of refs) {
+        if (!isObject(item)) throw new AccountError("INVALID_INPUT");
+        const ref = { ownerAccountId: identifier(item.ownerAccountId as string), agentId: identifier(item.agentId as string) };
+        unique.set(JSON.stringify([ref.ownerAccountId, ref.agentId]), ref);
+      }
+      if (unique.size > GROUP_AGENT_LIMIT) throw new AccountError("INVALID_INPUT");
+      this.db.transaction(() => {
+        if (this.db.query("SELECT 1 FROM account_groups WHERE group_id=?").get(identifier(groupId)) === null) throw new AccountError("GROUP_NOT_FOUND");
+        this.db.query("DELETE FROM account_group_agents WHERE group_id=?").run(groupId);
+        const insert = this.db.query("INSERT INTO account_group_agents(group_id,owner_account_id,agent_id,granted_at) VALUES(?,?,?,?)");
+        for (const ref of unique.values()) insert.run(groupId, ref.ownerAccountId, ref.agentId, now);
+      }).immediate();
+      return this.listGroupAgents(groupId);
+    });
+  }
+
+  listGroupAgents(groupId: string): AgentGrantRef[] {
+    return guarded(() => (this.db.query("SELECT owner_account_id,agent_id FROM account_group_agents WHERE group_id=? ORDER BY owner_account_id,agent_id")
+      .all(identifier(groupId)) as Array<{ owner_account_id: string; agent_id: string }>)
+      .map((row) => ({ ownerAccountId: row.owner_account_id, agentId: row.agent_id })));
+  }
+
+  /** Distinct Agents granted to any group the user belongs to. */
+  agentsGrantedTo(userId: string): AgentGrantRef[] {
+    return guarded(() => (this.db.query(
+      `SELECT DISTINCT a.owner_account_id,a.agent_id FROM account_group_agents a JOIN account_group_members m ON m.group_id=a.group_id
+       WHERE m.user_id=? ORDER BY a.owner_account_id,a.agent_id`,
+    ).all(identifier(userId)) as Array<{ owner_account_id: string; agent_id: string }>)
+      .map((row) => ({ ownerAccountId: row.owner_account_id, agentId: row.agent_id })));
+  }
+
+  groupsGrantedAgent(ref: AgentGrantRef): Array<{ groupId: string; name: string }> {
+    return guarded(() => (this.db.query(
+      `SELECT g.group_id,g.name FROM account_group_agents a JOIN account_groups g ON g.group_id=a.group_id
+       WHERE a.owner_account_id=? AND a.agent_id=? ORDER BY g.name COLLATE NOCASE,g.group_id`,
+    ).all(identifier(ref.ownerAccountId), identifier(ref.agentId)) as Array<{ group_id: string; name: string }>)
+      .map((row) => ({ groupId: row.group_id, name: row.name })));
+  }
+
+  /** Removes every grant of the Agent (it was deleted). Returns how many grants went. */
+  removeAgentGrants(ref: AgentGrantRef): number {
+    return guarded(() => this.db.query("DELETE FROM account_group_agents WHERE owner_account_id=? AND agent_id=?")
+      .run(identifier(ref.ownerAccountId), identifier(ref.agentId)).changes);
   }
 
   groupsOf(userId: string): Array<{ groupId: string; name: string }> {

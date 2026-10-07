@@ -48,7 +48,8 @@ import { computeRequireDedicated, decideChannelAdmission } from "../accounts/per
 import { TaskModeApprovals } from "../accounts/personal-tools/task-mode-approvals.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
-import { personalAgentViews } from "../accounts/personal-tools/agents.ts";
+import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
+import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
@@ -65,7 +66,7 @@ import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-ru
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
 import { resolvePersonalRehearsal } from "../accounts/personal-tools/rehearsal-driver.ts";
-import { tenantRegistryFile, TenantAgentDirectory } from "../chat/directory.ts";
+import { tenantRegistryFile } from "../chat/directory.ts";
 import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
@@ -648,9 +649,11 @@ export async function startAdminConsole(options: {
         accountContext.knowledge = { provisioner: knowledgeProvisioner, reconcile: reconcileKnowledgeProvisions };
       }
     }
-    let agentDirectory: TenantAgentDirectory | null = null;
+    let agentResolver: PersonalAgentResolver | null = null;
     if (!accountContext.worker) {
-      const directory = agentDirectory = new TenantAgentDirectory(options.paths, registry.accounts());
+      // One definition of "the Agents this person may use": grants of their groups plus their own (the PZone directory is separate).
+      const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
+      const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
       const rehearsal = resolvePersonalRehearsal(process.env, options.personalRehearsal);
       const machines = machineDirectory = new AccountMachineDirectory(options.paths, userId => registry.accounts().getUser(userId)?.enabled === true);
@@ -683,7 +686,7 @@ export async function startAdminConsole(options: {
         resolveAgent: (userId, selected) => {
           const ref: AgentRef = { ownerAccountId: selected.ownerAccountId, agentId: selected.agentId };
           const assertCurrent = () => {
-            const current = directory.get(userId, ref);
+            const current = resolver.get(userId, ref);
             if (current === null) throw new PersonalControlError("NOT_FOUND");
             if (current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
           };
@@ -701,7 +704,7 @@ export async function startAdminConsole(options: {
           store: service.schedules(),
           admit: async (userId, input) => ({ requestId: (await service.admitScheduledTask(userId, input)).request.requestId }),
           isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
-          agents: userId => personalAgentViews(directory, userId),
+          agents: userId => resolver.list(userId),
           loadAgent: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
           resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },
         });
@@ -782,7 +785,8 @@ export async function startAdminConsole(options: {
         },
       });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!,
-        agents: userId => personalAgentViews(agentDirectory!, userId),
+        agents: userId => agentResolver!.list(userId),
+        ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         schedules: createSchedulesPort(personalService!.schedules()),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
       const reconcile = () => {
@@ -1019,6 +1023,8 @@ interface ConsoleAccountContext {
   personal: PersonalHttp | null;
   workers: AccountWorkerPool | null;
   worker: boolean;
+  /** Parent only: read-only catalog of every enabled account's Agents (operator grants). */
+  catalog?: AgentCatalog;
   knowledge?: { provisioner: KnowledgeProvisioner; reconcile: () => void; listKbs?: KnowledgeCatalogLister } | null;
   /** Account-worker only: the user's own KB MCP sources (settings + credential store). */
   sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
@@ -1127,6 +1133,7 @@ async function handleRequest(
         accounts.knowledge?.reconcile();
       },
       onGroupMembersChanged: () => accounts.knowledge?.reconcile(),
+      ...(accounts.catalog === undefined ? {} : { catalog: accounts.catalog }),
     });
     if (accountResponse !== null) return accountResponse;
     if (!accounts.worker && accounts.knowledge != null) {
