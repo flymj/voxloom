@@ -490,8 +490,11 @@ export type RuntimeOutputEvent =
   | (RuntimeOutputEventBase & { kind: "delta"; delta: string })
   // agent-core 0.1.9 settles tool-turn prose without claiming final
   // acceptance: the stream's content stays visible as intermediate
-  // progress and a later "started" reopens a new candidate stream.
-  | (RuntimeOutputEventBase & { kind: "progress" })
+  // progress and a later "started" reopens a new candidate stream. The
+  // optional delta carries the tail of the filtered stream that was still
+  // buffered waiting for path context when the settle arrived; the delivery
+  // layer synthesizes it so the persisted content keeps the full prose.
+  | (RuntimeOutputEventBase & { kind: "progress"; delta?: string })
   | (RuntimeOutputEventBase & {
       kind: "discarded";
       reasonCode: string;
