@@ -430,6 +430,31 @@ test("ordering is per destination stream: a retrying robot push does not hold ba
   } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("image intake survives reopen, participates in deduplication, stays out of views, and is cleared on settle", () => {
+  const root = tmp(); let l = ledger(root);
+  const image = { mime: "image/png", filename: "photo.png", dataBase64: "AQID" };
+  const input = { ...intake(), images: [image] };
+  const admitted = l.submitIntake(input);
+  l.close(); l = ledger(root);
+  expect(JSON.stringify(l.getIntake(admitted.intakeId))).not.toContain("AQID");
+  expect(l.claimIntake("owner", { limit: 1, staleAfterMs: 0 })[0]?.images).toEqual([image]);
+  expect(() => l.submitIntake({ ...input, images: [{ ...image, dataBase64: "BAUG" }] })).toThrow();
+  l.settleIntake("owner", admitted.intakeId, { outcome: "rejected", reason: "fixture" });
+  const db = new Database(join(root, "control/channel-tasks.sqlite"));
+  expect(db.query("select images_json from intake where intake_id=?").get(admitted.intakeId)).toEqual({ images_json: null }); db.close();
+});
+
+
+test("v5 ledger upgrade preserves queued text and original text idempotency", () => {
+  const root = tmp(); const l = ledger(root); const input = intake();
+  const original = l.submitIntake(input); l.close();
+  const raw = new Database(join(root, "control", "channel-tasks.sqlite"));
+  raw.exec("ALTER TABLE intake DROP COLUMN images_json; PRAGMA user_version=5"); raw.close();
+  const upgraded = ledger(root);
+  expect(upgraded.submitIntake(input)).toEqual({ intakeId: original.intakeId, created: false });
+  expect(upgraded.claimIntake("upgrade", { limit: 1, staleAfterMs: 1000 })[0]).toMatchObject({ text: input.text });
+});
+
 describe("parked intake (pending_binding)", () => {
   const TTL = 900_000;
   const rawRow = (root: string, id: string) => { const db = raw(root); try { return db.query<{ body: string | null; state: string; outcome: string | null; reason: string | null; expires_at: number | null; claim_owner: string | null }, [string]>("SELECT body,state,outcome,reason,expires_at,claim_owner FROM intake WHERE intake_id=?").get(id)!; } finally { db.close(); } };
@@ -518,6 +543,23 @@ describe("parked intake (pending_binding)", () => {
     for (const id of ids) expect(l.listDeliveries({ intakeId: id })).toEqual([]);
   });
 
+  test("expiry and the per-identity cap clear parked private images with the text", () => {
+    const root = tmp(); const l = ledger(root);
+    const image = { mime: "image/png", filename: "private.png", dataBase64: "AQID" };
+    const ids = Array.from({ length: 6 }, (_, index) => {
+      clock += 1;
+      return parked(l, { messageId: `image-${index}`, images: [image] });
+    });
+    const db = raw(root);
+    const stored = (id: string) => db.query("SELECT body,images_json FROM intake WHERE intake_id=?").get(id);
+    expect(stored(ids[0]!)).toEqual({ body: null, images_json: null });
+    expect(stored(ids[1]!)).toMatchObject({ images_json: JSON.stringify([image]) });
+    clock += TTL;
+    l.expireParkedIntake({ now: clock, limit: 10 });
+    for (const id of ids) expect(stored(id)).toEqual({ body: null, images_json: null });
+    db.close();
+  });
+
   test("prune keeps parked rows until they expire", () => {
     const l = ledger(tmp());
     const a = parked(l, { messageId: "a" });
@@ -530,27 +572,58 @@ describe("parked intake (pending_binding)", () => {
   });
 });
 
-test("image intake survives reopen, participates in deduplication, stays out of views, and is cleared on settle", () => {
-  const root = tmp(); let l = ledger(root);
-  const image = { mime: "image/png", filename: "photo.png", dataBase64: "AQID" };
-  const input = { ...intake(), images: [image] };
-  const admitted = l.submitIntake(input);
-  l.close(); l = ledger(root);
-  expect(JSON.stringify(l.getIntake(admitted.intakeId))).not.toContain("AQID");
-  expect(l.claimIntake("owner", { limit: 1, staleAfterMs: 0 })[0]?.images).toEqual([image]);
-  expect(() => l.submitIntake({ ...input, images: [{ ...image, dataBase64: "BAUG" }] })).toThrow();
-  l.settleIntake("owner", admitted.intakeId, { outcome: "rejected", reason: "fixture" });
-  const db = new Database(join(root, "control/channel-tasks.sqlite"));
-  expect(db.query("select images_json from intake where intake_id=?").get(admitted.intakeId)).toEqual({ images_json: null }); db.close();
-});
 
+describe("independent release-line migrations", () => {
+  // GitLab v4/v5/v6 added streams/fallback/images; Origin v4/v5/v6 added
+  // ingress isolation/streams/fallback. Equal versions do not mean equal schemas.
+  for (const line of ["GitLab", "Origin"] as const) for (const version of [1, 2, 3, 4, 5, 6]) {
+    test(`${line} v${version} upgrades to v7 preserving queued requests, sessions and stream state`, () => {
+      const root = tmp(); const l = ledger(root);
+      const hasIngress = line === "Origin" && version >= 4;
+      const hasStreams = version >= (line === "GitLab" ? 4 : 5);
+      const hasFallback = version >= (line === "GitLab" ? 5 : 6);
+      const hasImages = line === "GitLab" && version >= 6;
+      const image = { mime: "image/png", filename: "private.png", dataBase64: "AQID" };
+      const input = intake({ ingressIsolated: hasIngress, ...(hasImages ? { images: [image] } : {}) });
+      const { intakeId } = l.submitIntake(input);
+      const { deliveryId } = l.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "conversation", text: "queued receipt" });
+      const sessionKey = { userId: OWNER, agentOwnerId: OWNER, agentId: input.agentId, connectionScope: "dingtalk:app:corp", conversationId: input.conversationId };
+      const session = l.openSession(sessionKey);
+      l.markSessionTainted(session.scopeKey, session.epoch);
+      l.ensureStreamRecord({ streamId: "retained-stream", intakeId, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
+      l.publishStreamVersion("retained-stream", 3, "draft");
+      l.close();
+      const db = new Database(dbPath(root));
+      if (version === 1) db.exec("DROP TABLE sessions;");
+      if (version < 3) for (const name of ["result_robot_id", "result_robot_binding_id", "result_robot_note"]) db.exec(`ALTER TABLE intake DROP COLUMN ${name};`);
+      if (!hasIngress) db.exec("ALTER TABLE intake DROP COLUMN ingress_isolated;");
+      if (!hasImages) db.exec("ALTER TABLE intake DROP COLUMN images_json;");
+      if (!hasStreams) db.exec("DROP TABLE stream_record;");
+      else if (!hasFallback) db.exec("ALTER TABLE stream_record DROP COLUMN fallback_state;");
+      else db.exec("UPDATE stream_record SET fallback_state='required';");
+      db.exec(`PRAGMA user_version=${version}`);
+      db.close();
 
-test("v6 ledger upgrade preserves queued text and original text idempotency", () => {
-  const root = tmp(); const l = ledger(root); const input = intake();
-  const original = l.submitIntake(input); l.close();
-  const raw = new Database(join(root, "control", "channel-tasks.sqlite"));
-  raw.exec("ALTER TABLE intake DROP COLUMN images_json; PRAGMA user_version=6"); raw.close();
-  const upgraded = ledger(root);
-  expect(upgraded.submitIntake(input)).toEqual({ intakeId: original.intakeId, created: false });
-  expect(upgraded.claimIntake("upgrade", { limit: 1, staleAfterMs: 1000 })[0]).toMatchObject({ text: input.text });
+      const upgraded = ledger(root);
+      expect(upgraded.getIntake(intakeId)).toMatchObject({ state: "queued", ingressIsolated: hasIngress });
+      expect(JSON.stringify(upgraded.listIntake({ limit: 10 }))).not.toContain("AQID");
+      expect(upgraded.submitIntake(input)).toEqual({ intakeId, created: false });
+      const [claimed] = upgraded.claimIntake("upgrade", { limit: 1, staleAfterMs: 1000 });
+      expect(claimed).toMatchObject({ intakeId, text: input.text, ingressIsolated: hasIngress });
+      expect(claimed?.images ?? []).toEqual(hasImages ? [image] : []);
+      expect(upgraded.listDeliveries({ intakeId })).toMatchObject([{ deliveryId, state: "queued" }]);
+      const restored = upgraded.openSession(sessionKey);
+      expect(restored.epoch).toBe(session.epoch);
+      expect(restored.taintedAt).toBe(version === 1 ? null : clock);
+      if (hasStreams) expect(upgraded.streamRecord("retained-stream")).toMatchObject({ targetVersion: 3, fallbackState: hasFallback ? "required" : "none" });
+      else expect(upgraded.streamRecord("retained-stream")).toBeNull();
+      upgraded.ensureStreamRecord({ streamId: "new-stream", intakeId, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
+      expect(upgraded.streamRecord("new-stream")?.fallbackState).toBe("none");
+      const raw = new Database(dbPath(root), { readonly: true });
+      expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(7);
+      expect(raw.query<{ images_json: string | null }, [string]>("SELECT images_json FROM intake WHERE intake_id=?").get(intakeId)?.images_json).toBe(hasImages ? JSON.stringify([image]) : null);
+      raw.close(); upgraded.close();
+      expect(ledger(root).getIntake(intakeId)?.state).toBe("claimed");
+    });
+  }
 });

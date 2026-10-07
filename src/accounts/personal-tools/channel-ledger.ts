@@ -345,16 +345,8 @@ CREATE TABLE sessions (
 ) STRICT;
 `;
 /** v3: the host-decided robot the final result may also go to (nullable), and a fixed note code for the person. */
-const RESULT_ROBOT_MIGRATION = `
-ALTER TABLE intake ADD COLUMN result_robot_id TEXT;
-ALTER TABLE intake ADD COLUMN result_robot_binding_id TEXT;
-ALTER TABLE intake ADD COLUMN result_robot_note TEXT;
-`;
-/** v4: whether the ingress process had local execution disabled at its start (the multi-user gate evidence). */
-const INGRESS_ISOLATED_MIGRATION = `
-ALTER TABLE intake ADD COLUMN ingress_isolated INTEGER NOT NULL DEFAULT 0;
-`;
-/** v5: one durable record per task stream; the version barrier keeps card updates monotonic and terminal-final. */
+const RESULT_ROBOT_COLUMNS = ["result_robot_id", "result_robot_binding_id", "result_robot_note"] as const;
+/** GitLab v4 / Origin v5: one durable record per task stream; the version barrier keeps card updates monotonic and terminal-final. */
 const STREAM_RECORD_MIGRATION = `
 CREATE TABLE IF NOT EXISTS stream_record (
   stream_id TEXT PRIMARY KEY NOT NULL,
@@ -379,6 +371,24 @@ CREATE TABLE IF NOT EXISTS stream_record (
 CREATE INDEX IF NOT EXISTS stream_record_intake ON stream_record(intake_id);
 `;
 const STREAM_FALLBACK_MIGRATION = "ALTER TABLE stream_record ADD COLUMN fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent'));";
+/** Origin v4 / GitLab v7: whether the ingress process had local execution disabled at its start (the multi-user gate evidence). */
+const INGRESS_ISOLATED_MIGRATION = `
+ALTER TABLE intake ADD COLUMN ingress_isolated INTEGER NOT NULL DEFAULT 0;
+`;
+/** The independent release lines used v4–v6 for different additions. Inspect the actual
+ * schema inside the migration transaction, preserving existing image and stream data. */
+function migrateLegacySchema(db: Database): void {
+  const tables = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
+  if (!tables.has("intake") || !tables.has("outbox")) fail("UNAVAILABLE");
+  if (!tables.has("sessions")) db.exec(SESSIONS_SCHEMA);
+  const intakeColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name));
+  for (const column of RESULT_ROBOT_COLUMNS) if (!intakeColumns.has(column)) db.exec(`ALTER TABLE intake ADD COLUMN ${column} TEXT;`);
+  if (!intakeColumns.has("ingress_isolated")) db.exec(INGRESS_ISOLATED_MIGRATION);
+  if (!intakeColumns.has("images_json")) db.exec("ALTER TABLE intake ADD COLUMN images_json TEXT;");
+  if (!tables.has("stream_record")) db.exec(STREAM_RECORD_MIGRATION);
+  const streamColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(stream_record)").all().map(row => row.name));
+  if (!streamColumns.has("fallback_state")) db.exec(STREAM_FALLBACK_MIGRATION);
+}
 interface SessionRow { scope_key: string; epoch: number; tainted_at: number | null }
 const SCOPE_KEY = /^[a-f0-9]{64}$/;
 function sessionView(r: SessionRow): SessionView {
@@ -497,7 +507,7 @@ export class ChannelTaskLedger {
         const database = db;
         database.exec("PRAGMA busy_timeout=5000;");
         const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
-        if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
+        if (!Number.isInteger(version) || version < 0 || version > CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         database.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
         database.transaction(() => {
           const again = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
@@ -506,13 +516,8 @@ export class ChannelTaskLedger {
             database.exec(SCHEMA);
             database.exec(SESSIONS_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
-          } else if (again === 1 || again === 2 || again === 3 || again === 4 || again === 5 || again === 6) {
-            if (again === 1) database.exec(SESSIONS_SCHEMA);
-            if (again <= 2) database.exec(RESULT_ROBOT_MIGRATION);
-            if (again <= 3) database.exec(INGRESS_ISOLATED_MIGRATION);
-            if (again < 5) database.exec(STREAM_RECORD_MIGRATION);
-            if (again < 6) database.exec(STREAM_FALLBACK_MIGRATION);
-            database.exec("ALTER TABLE intake ADD COLUMN images_json TEXT;");
+          } else if (again >= 1 && again < CHANNEL_LEDGER_SCHEMA_VERSION) {
+            migrateLegacySchema(database);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         }).immediate();

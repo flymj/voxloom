@@ -158,7 +158,7 @@ describe("foldPage", () => {
       logged(4, { kind: "body.delta", outputId: "o1", delta: "text" }),
     ]);
     expect(state.status).toBe("running");
-    expect(state.stageText).toBe("正在整理回答");
+    expect(state.stageText).toBe("正在处理下一步");
     expect(state.candidate).toBe("text");
     expect(state.cursor).toBe(4);
   });
