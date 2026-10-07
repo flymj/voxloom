@@ -3,7 +3,6 @@ import { button, el, note, status } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 import { createAccessKeys } from "./access-keys.ts";
-import { createWorkingAccounts } from "./working-accounts.ts";
 import { scrub } from "./metadata.ts";
 import { createDingtalkBinding } from "../settings/dingtalk-binding.ts";
 
@@ -30,12 +29,12 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
 
   const panelAvailable = () => current() && !loading && !acting && !switching && !form?.isBusy() && !dingtalk?.isBusy();
   const panelContext = { ...ctx, isCurrent: current };
-  const keys = createAccessKeys(panelContext, panelAvailable), workingAccounts = createWorkingAccounts(panelContext, panelAvailable);
+  const keys = createAccessKeys(panelContext, panelAvailable);
   const layout = el("div", "account-layout"), main = el("section", "account-main"), aside = el("aside", "account-aside");
   const advanced = el("details", "account-advanced"), summary = el("summary", "", "高级：个人集成密钥");
   advanced.append(summary, secretsBox, editor);
-  // The DingTalk identity is one summary row (its detail opens in a panel), not a section of its own.
-  main.append(identityPanel, keys.node, content, workingAccounts.node, advanced);
+  // Identity remains a compact summary; work accounts have their own resource page.
+  main.append(identityPanel, keys.node, content, advanced);
   const fact = (head: string, body: string) => { const p = el("p"); p.append(el("strong", "", head), body); return p; };
   aside.append(el("h2", "", "三件事，各司其职"), fact("登录 / Key / 钉钉绑定：", "识别你是谁。"), fact("用户组：", "决定可以使用哪些 Agent，不代表可以修改它。"), fact("a1 / DWS：", "提供具体工作的个人授权。"), note("个人集成密钥只供当前账号使用；凭据只写不回显。"));
   layout.append(main, aside); node.append(header, message); if (operator) node.append(identityPanel); else node.append(layout);
@@ -47,14 +46,14 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   function dispose() {
     if (disposed) return;
     disposed = true; loadEpoch++; actionEpoch++; loading = false; acting = false; switching = false;
-    clearForm(); keys.dispose(); workingAccounts.dispose(); integrations = {}; scrub(node);
+    clearForm(); keys.dispose(); integrations = {}; scrub(node);
   }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator || (!operator && !identity)) { dispose(); return false; }
     return true;
   }
-  const busy = () => loading || acting || switching || !!form?.isBusy() || !!dingtalk?.isBusy() || keys.isBusy() || workingAccounts.isBusy();
+  const busy = () => loading || acting || switching || !!form?.isBusy() || !!dingtalk?.isBusy() || keys.isBusy();
   function guard(epoch: number) {
     ctx.guard();
     if (!current() || operator || epoch !== editorEpoch) throw new DOMException("页面已失效", "AbortError");
@@ -123,7 +122,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     const epoch = editorEpoch; let completed = false;
     // A completed save may replace the form and start a binding reread without
     // cancelling the original Save-and-leave transaction.
-    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || (!dingtalk?.isBusy() && !keys.isBusy() && !workingAccounts.isBusy() && epoch === editorEpoch)), guard: () => guard(epoch) }, {
+    form = createFeatureForm({ ...ctx, isCurrent: () => current() && (completed || (!dingtalk?.isBusy() && !keys.isBusy() && epoch === editorEpoch)), guard: () => guard(epoch) }, {
       id: "integrations", title: "个人集成", autoScroll: false, onError: openAdvanced, fields: [
         { key: "qcaEndpoint", label: "QCA HTTPS 地址", kind: "url", hint: "仅 HTTPS，不能含用户名、密码、查询参数或片段。空白会清除地址。" },
         ...secrets.map(([key, label]) => ({ key, label, kind: "password" as const, hint: (integrations[key + "Configured"] ? "已配置" : "未配置") + "；留空保留，填入新值替换。" })),
@@ -156,7 +155,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     if (!current() || operator) return;
     content.replaceChildren(); secretsBox.replaceChildren();
     if (!dingtalk) {
-      dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => !loading && !acting && !switching && !form?.isBusy() && !keys.isBusy() && !workingAccounts.isBusy());
+      dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => !loading && !acting && !switching && !form?.isBusy() && !keys.isBusy());
       void dingtalk.refresh();
     }
     content.append(dingtalk.node); secretsBox.append(note("仅当前帐号使用，不继承平台凭据。保存后后台会重新连接，可能中断正在执行的任务。"));
@@ -165,7 +164,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     secretsBox.append(actions); if (!form) integrationForm();
   }
   async function refresh() {
-    await transition(async () => { await Promise.allSettled([load(), keys.refresh(), workingAccounts.refresh()]); });
+    await transition(async () => { await Promise.allSettled([load(), keys.refresh()]); });
   }
   renderIdentity();
   if (!operator) {

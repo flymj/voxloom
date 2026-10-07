@@ -11,7 +11,7 @@ describe("real Console app bundle", () => {
     expect(account.ancestors().some(node => node.className === "topbar")).toBe(operator);
     const nav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
     const labels = nav.querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""));
-    expect(labels).toEqual(operator ? ["Agents", "任务", "资源"] : ["首页", "我的任务", "我的账号"]);
+    expect(labels).toEqual(operator ? ["Agents", "任务", "资源", "个人资源"] : ["首页", "我的任务", "个人资源", "我的账号"]);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(operator);
     expect(new Set(labels).size).toBe(labels.length);
     const agents = h.button(operator ? "Agents" : "首页"), before = h.calls.length;
@@ -114,8 +114,10 @@ describe("real Console app bundle", () => {
     const h = await harness({ transport: path => /\/(channels|installations|robots|robot-bindings|coding-workspaces|conversations\/discovered|knowloom\/kbs)$/.test(path) ? Promise.resolve(Response.json([])) : undefined });
     await h.login(); h.button("资源").click(); await tick();
     for (const [key, label, path, view] of pages) {
+      if (key !== "robots") { h.button("创建与配置 Agent").click(); await tick(); }
+      h.button(key === "robots" ? "个人资源" : "资源").click(); await tick();
       const before = h.calls.length; h.button(label!).click(); await tick();
-      expect(h.location.hash).toBe("#resources/" + view);
+      expect(h.location.hash).toBe((key === "robots" ? "#personal/" : "#resources/") + view);
       expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === key)).toBe(true);
       expect(h.calls.slice(before).some(call => call.path === "/api/admin/v1" + path)).toBe(true);
     }
@@ -885,8 +887,8 @@ test("a history traversal that never fires an event recovers through the watchdo
   expect(h.location.hash).toBe("#agents");
   h.button("资源").click(); await tick();
   expect(h.location.hash).toBe("#resources/libraries");
-  h.button("推送机器人").click(); await tick();
-  expect(h.location.hash).toBe("#resources/delivery-robots");
+  h.button("个人资源").click(); await tick(); h.button("推送机器人").click(); await tick();
+  expect(h.location.hash).toBe("#personal/delivery-robots");
 });
 
 test("a navigation refused by an in-flight platform action says why instead of dying silently", async () => {
@@ -967,7 +969,7 @@ test("a fenced page refuses a traversal out loud and keeps URL and view on the s
   } });
   await h.login(); await tick();
   h.location.hash = "#robots"; await tick();
-  expect(h.location.hash).toBe("#resources/delivery-robots");
+  expect(h.location.hash).toBe("#personal/delivery-robots");
   // A failed removal fences the page. The fence counts as dirty, so the
   // traversal restores the source cursor before asking and must also say why it
   // declined: a silent refusal reads as a dead Back button.
@@ -978,7 +980,7 @@ test("a fenced page refuses a traversal out loud and keeps URL and view on the s
   expect(h.root.textContent).toContain("离开此页");
   h.button("留在此页核对").click(); await tick();
   expect(h.root.textContent).toContain("当前页面有未处理的操作或草稿，请先处理后再返回。");
-  expect(h.location.hash).toBe("#resources/delivery-robots");
+  expect(h.location.hash).toBe("#personal/delivery-robots");
   expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === "robots")).toBe(true);
   // Refusal copy belongs to the declined navigation. Once a route renders, the
   // old complaint must not sit on top of the new page.

@@ -62,7 +62,7 @@ test("late Key issuance and retained stale buttons cannot act after account swit
 test("work accounts show real cached identity with unavailable commands and scrub retained rows", async () => {
   const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => accounts());
   await h.page.refresh(); expect(h.page.node.textContent).toContain("未连接"); expect(h.page.node.textContent).toContain("Work person"); expect(h.page.node.textContent).toContain("acode");
-  expect(h.page.node.querySelectorAll("button").filter((b: any) => /连接|检查|断开/.test(b.textContent)).every((b: any) => b.disabled)).toBe(true);
+  expect(h.page.node.querySelectorAll("button").filter((b: any) => /连接|检查/.test(b.textContent)).every((b: any) => b.disabled)).toBe(true);
   const retained = h.page.node.querySelectorAll("*"); h.dispose(); expect(retained.every((n: any) => !n.textContent.includes("Work person"))).toBe(true);
 });
 

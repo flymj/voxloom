@@ -110,7 +110,7 @@ describe("首页", () => {
 describe("我的账号", () => {
   const account = (provider: string, extra: Record<string, unknown> = {}) => ({ provider, generation: 0, state: "not_connected", identity: null, checkedAt: null, capabilities: (provider === "a1" ? ["a1", "acode"] : ["dws"]).map(id => ({ id, ready: false, reason: null })), ...extra });
   async function page(rehearsal: boolean) {
-    const h = await featureHarness("./features/personal-account/index.ts", "createPersonalAccountPage", async (path) => {
+    const h = await featureHarness("./features/personal-account/resources.ts", "createPersonalResourcesPage", async (path) => {
       if (path === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: true, braveApiKeyConfigured: false };
       if (path === "/api/auth/v1/tokens") return { tokens: [] };
       if (path === "/api/auth/v1/personal-accounts") return ["a1", "dws"].map(p => account(p, rehearsal ? { rehearsal: true } : {}));
@@ -133,7 +133,7 @@ describe("我的账号", () => {
     expect(text(h)).not.toContain("演练模式下无需连接 DWS");
   });
   test("a malformed rehearsal flag on an account is a read error", async () => {
-    const h = await featureHarness("./features/personal-account/index.ts", "createPersonalAccountPage", async (path) => {
+    const h = await featureHarness("./features/personal-account/resources.ts", "createPersonalResourcesPage", async (path) => {
       if (path === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: true, braveApiKeyConfigured: false };
       if (path === "/api/auth/v1/tokens") return { tokens: [] };
       if (path === "/api/auth/v1/personal-accounts") return ["a1", "dws"].map(p => account(p, { rehearsal: "yes" }));

@@ -34,8 +34,14 @@ export interface SecondaryPanel {
   fill(body: HTMLElement[], footer: HTMLElement[]): void;
   close(): void;
 }
-export function createSecondaryPanel(options: { title: string; className?: string; onClose?: () => void }): SecondaryPanel {
+export function createSecondaryPanel(options: { title: string; className?: string; onClose?: () => void; beforeClose?: () => Promise<boolean> }): SecondaryPanel {
   let dialog: HTMLDialogElement | null = null, body: HTMLElement | null = null, footer: HTMLElement | null = null;
+  let closing = false;
+  async function requestClose() {
+    if (closing || !dialog) return;
+    const own = dialog; closing = true;
+    try { if ((!options.beforeClose || await options.beforeClose()) && dialog === own) close(); } finally { closing = false; }
+  }
   function close() {
     const current = dialog;
     if (!current) return;
@@ -54,10 +60,10 @@ export function createSecondaryPanel(options: { title: string; className?: strin
       const created = el("dialog", "panel-dialog" + (options.className ? " " + options.className : "")), head = el("div", "panel-dialog-head");
       const heading = el("h2", "", options.title); heading.id = "panel-dialog-title";
       created.setAttribute("aria-labelledby", heading.id);
-      head.append(heading, button("关闭", close, "text-btn"));
+      head.append(heading, button("关闭", () => { void requestClose(); }, "text-btn"));
       body = el("div", "panel-dialog-body"); footer = el("div", "dialog-actions");
       created.append(head, body, footer);
-      created.addEventListener("cancel", event => { event.preventDefault(); close(); });
+      created.addEventListener("cancel", event => { event.preventDefault(); void requestClose(); });
       created.addEventListener("close", () => { if (dialog === created) close(); });
       dialog = created; host.append(created); created.showModal();
     },

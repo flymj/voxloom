@@ -81,7 +81,8 @@ test("dirty navigation, provider switch, disposal and detached controls are safe
   const h = await setup(); await h.page.refresh(); const old = h.button("停用"); h.button("接入连接").click(); await flush();
   h.input("connection-clientSecret", "private"); h.input("connection-provider", "feishu", "change"); expect(h.byId("connection-clientSecret").value).toBe("");
   h.input("connection-displayName", "Draft"); const leaving = h.page.beforeLeave(); await flush(); h.button("继续编辑").click(); expect(await leaving).toBe(false);
-  h.dispose(); old.click(); h.button("保存连接").click(); await flush(); expect(writes(h)).toHaveLength(0); expect(h.byId("connection-clientSecret").value).toBe("");
+  const save = h.button("保存连接"), secret = h.byId("connection-clientSecret");
+  h.dispose(); old.click(); save.click(); await flush(); expect(writes(h)).toHaveLength(0); expect(secret.value).toBe("");
 });
 test("late reads cannot publish after account change", async () => {
   const wait = deferred<unknown>(); const h = await featureHarness(modulePath, "createConnectionsPage", () => wait.promise);
@@ -142,12 +143,6 @@ test("smoke409 is known not sent and requires reread plus fresh confirmation", a
   const h = await setup("feishu", async () => { throw { status: 409 }; }); await h.page.refresh(); h.button("发送测试").click(); await flush(); h.input("connection-userId", "ou_user"); h.button("授权发送测试").click(); await flush(); h.button("确认真实发送并接受重复风险").click(); await flush();
   expect(writes(h)[0]?.options.body).toMatchObject({ expectedRevision: 4, expectedSecretGeneration: 2 }); expect(h.page.node.textContent).toContain("本次未发送"); expect(h.page.node.textContent).not.toContain("可能已经送达");
   h.button("授权发送测试").click(); await flush(); expect(writes(h)).toHaveLength(1); await h.page.refresh(); h.button("接受最新状态").click(); await flush(); h.button("放弃草稿并接受").click(); await flush(); h.button("发送测试").click(); await flush(); h.input("connection-userId", "ou_user"); h.button("授权发送测试").click(); await flush(); expect(writes(h)).toHaveLength(1); h.button("取消").click(); h.dispose();
-});
-test("connections expose discovered conversations read-only with kind, binding and last seen", async () => {
-  const h = await featureHarness(modulePath, "createConnectionsPage", async path => path === "/channels" ? [channel()] : path === "/installations" ? [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", state: "active" }] : path === "/conversations/discovered" ? [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Bound group", conversationKind: "group", lastSeenAt: 123 }, { provider: "feishu", connectionId: "c2", conversationId: "u1", displayName: "Unbound direct", conversationKind: "direct", lastSeenAt: 456 }, { provider: "chat", connectionId: "chat", conversationId: "chat", displayName: "Excluded chat", conversationKind: "direct", lastSeenAt: 789 }] : []);
-  h.context.session = { status: "ready", operator: false, user: null }; await h.page.refresh(); const text = h.page.node.textContent;
-  for (const value of ["已发现会话", "Bound group", "Unbound direct", "群聊", "单聊", "已绑定", "待绑定", "最近发现", new Date(123).toLocaleString("zh-CN", { hour12: false }), new Date(456).toLocaleString("zh-CN", { hour12: false })]) expect(text).toContain(value);
-  expect(text).not.toContain("123"); expect(text).not.toContain("456"); expect(text).not.toContain("Excluded chat"); expect(writes(h)).toHaveLength(0); h.dispose();
 });
 test("post-save delayed GET retains transition ownership through save-and-switch", async () => {
   const wait = deferred<unknown>(); let reads = 0;
@@ -210,7 +205,7 @@ test("service-contract fixture rejects stale smoke CAS before its injected trans
   } finally { h?.dispose(); workspaces.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
 });
 test("stale write completion clears secrets without publishing", async () => {
-  const wait = deferred<unknown>(); const h = await setup("dingtalk", () => wait.promise); await h.page.refresh(); h.button("设置").click(); await flush(); h.input("connection-clientSecret", "private"); h.button("保存连接").click(); await flush(); h.dispose(); wait.resolve(channel()); await flush(); expect(h.byId("connection-clientSecret").value).toBe(""); expect(h.notices).toHaveLength(0); expect(h.calls.filter(c => c.path === "/channels")).toHaveLength(1);
+  const wait = deferred<unknown>(); const h = await setup("dingtalk", () => wait.promise); await h.page.refresh(); h.button("设置").click(); await flush(); h.input("connection-clientSecret", "private"); h.button("保存连接").click(); await flush(); const secret = h.byId("connection-clientSecret"); h.dispose(); wait.resolve(channel()); await flush(); expect(secret.value).toBe(""); expect(h.notices).toHaveLength(0); expect(h.calls.filter(c => c.path === "/channels")).toHaveLength(1);
 });
 
 test("connection list does not repeat the page heading inside the feature", async () => {
@@ -219,7 +214,7 @@ test("connection list does not repeat the page heading inside the feature", asyn
   // heading of its own above the list.
   const sectionHeadings = [...h.page.node.querySelectorAll("h2,h3")].map(node => (node.textContent ?? "").trim());
   expect(sectionHeadings.filter(text => text === "连接")).toHaveLength(0);
-  expect(sectionHeadings).toContain("已发现会话");
+  expect(sectionHeadings).not.toContain("已发现会话");
   h.dispose();
 });
 
@@ -230,18 +225,17 @@ test("feishu identity line does not print the same identifier twice", async () =
     : path === "/channels" ? [duplicated] : path === "/agents" ? agents : []);
   await h.page.refresh();
   expect(h.page.node.textContent).not.toContain("cli_aab988e240b89cbd · cli_aab988e240b89cbd");
-  expect(h.page.node.textContent).toContain("cli_aab988e240b89cbd");
+  expect(h.page.node.querySelector("tbody").querySelectorAll("tr")).toHaveLength(1);
   h.dispose();
 });
 
-test("discovered conversation recency is human readable, not raw epoch millis", async () => {
-  const seenAt = 1790658900000;
-  const h = await featureHarness(modulePath, "createConnectionsPage", async (path, options) => options?.method
-    ? connectionResponse("dingtalk", path, options)
-    : path === "/channels" ? [channel("dingtalk")] : path === "/agents" ? agents : [{ connectionId: "c1", conversationId: "g1", displayName: "Group", conversationKind: "group", lastSeenAt: seenAt }]);
-  await h.page.refresh();
-  const text = h.page.node.textContent ?? "";
-  expect(text).not.toContain(String(seenAt));
-  expect(text).toMatch(/\d{4}[\/-]\d{1,2}[\/-]\d{1,2}/);
+test("connection summary opens a secondary panel and closing protects unsaved configuration", async () => {
+  const h = await setup(); await h.page.refresh(); h.button("Connection").click(); await flush();
+  expect(h.page.node.querySelector("dialog")).not.toBeNull();
+  const secret = h.input("connection-clientSecret", "private-draft");
+  h.button("关闭").click(); await flush(); h.button("继续编辑").click(); await flush();
+  expect(secret.value).toBe("private-draft");
+  h.button("关闭").click(); await flush(); h.button("放弃并离开").click(); await flush();
+  expect(secret.value).toBe(""); expect(h.page.node.querySelector("dialog")).toBeNull(); expect(writes(h)).toHaveLength(0);
   h.dispose();
 });

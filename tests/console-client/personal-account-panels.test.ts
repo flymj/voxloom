@@ -10,13 +10,12 @@ async function account(extra?: (path: string, options: any) => unknown) {
     if (path === endpoint) return work(); if (path === "/api/auth/v1/tokens") return { tokens: [] }; throw new Error("unexpected route");
   });
 }
-test("personal account composes independent work and Key panels without losing integrations draft on read failure", async () => {
-  let fail = false; const h = await account(path => path === endpoint && fail ? Promise.reject(new Error("PRIVATE_FAILURE")) : undefined);
-  await h.page.refresh(); await flush(); expect(h.page.node.textContent).toContain("工作账号"); expect(h.page.node.textContent).toContain("个人访问 Key");
-  const draft = h.input("integrations-qcaEndpoint", "https://draft.test"), secret = h.input("integrations-qcaToken", "draft-secret"); fail = true;
-  h.button("重新读取工作账号").click(); await flush(); expect(h.page.node.textContent).toContain("工作账号读取失败"); expect(h.page.node.textContent).not.toContain("PRIVATE_FAILURE");
-  expect(h.byId("integrations-qcaEndpoint") === draft).toBe(true); expect(draft.value).toBe("https://draft.test"); expect(secret.value).toBe("draft-secret"); expect(h.page.isDirty()).toBe(true);
-  fail = false; h.button("重新读取工作账号").click(); await flush(); expect(draft.value).toBe("https://draft.test"); expect(h.calls.filter(c => c.options?.method)).toEqual([]); h.dispose();
+test("identity and Key page no longer loads personal work resources", async () => {
+  const h = await account(); await h.page.refresh();
+  expect(h.page.node.textContent).toContain("个人访问 Key");
+  expect(h.page.node.querySelector("#personal-working-accounts")).toBeNull();
+  expect(h.calls.some(call => call.path === endpoint)).toBe(false);
+  h.dispose();
 });
 test("work read cannot paint connected/disconnected after invalid partial metadata or late account change", async () => {
   const gate = deferred<unknown>(); let hold = false;
@@ -34,7 +33,7 @@ test("Key action preserves a dirty integrations form and disposal scrubs the Key
 
 test("dispose scrubs retained personal text nodes as well as controls", async () => {
   const h = await account(); await h.page.refresh(); const retained = h.document.createTextNode("PRIVATE_RETAINED_IDENTITY");
-  h.byId("personal-working-accounts").append(retained); h.dispose(); expect(retained.textContent).toBe("");
+  h.page.node.append(retained); h.dispose(); expect(retained.textContent).toBe("");
 });
 test("gate reasons on a not-ready capability are shown as fixed Chinese text; unknown reasons stay plain", async () => {
   const reasons: Record<string, string | null> = { dws: "personal_executor_unavailable", a1: "personal_boundary_unverified", acode: "PRIVATE_UNKNOWN_REASON" };

@@ -19,11 +19,17 @@ export const workspaceRoutes = {
       { view: "conversation-knowledge", key: "knowledge", label: "群知识" },
       { view: "connections", key: "connections", label: "入站连接" },
       { view: "destinations", key: "installations", label: "Agent 会话" },
-      { view: "delivery-robots", key: "robots", label: "推送机器人" },
       { view: "repositories", key: "workspaces", label: "代码仓库" },
-      { view: "machines", key: "targets", label: "执行机器" },
       { view: "skills", key: "extensions", label: "技能" },
       { view: "models", key: "settings", label: "模型与运行" },
+    ],
+  },
+  personal: {
+    label: "个人资源", defaultView: "accounts",
+    views: [
+      { view: "accounts", key: "workAccounts", label: "工作帐号" },
+      { view: "delivery-robots", key: "robots", label: "推送机器人" },
+      { view: "machines", key: "targets", label: "执行机器" },
     ],
   },
   platform: {
@@ -86,6 +92,8 @@ export function parseRoute(hash: string, audience: Audience = "operator"): Route
     const id = identifier(agent[1]!);
     return id === null || id === "new" ? notFound() : { page: "feature", root: "agents", key: "agentWorkspace", id };
   }
+  if (hash === "#resources/delivery-robots") return parseRoute("#personal/delivery-robots", audience);
+  if (hash === "#resources/machines") return parseRoute("#personal/machines", audience);
   for (const root of Object.keys(workspaceRoutes) as WorkspaceRoot[]) {
     const group = workspaceRoutes[root];
     for (const child of group.views) {

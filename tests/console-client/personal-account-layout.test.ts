@@ -21,13 +21,13 @@ const order = (h: any, selectors: string[]) => {
 describe("我的账号 09 layout", () => {
   test("sections follow identity, Key, DingTalk, work accounts, advanced secrets", async () => {
     const h = await account(); await h.page.refresh(); await flush();
-    const positions = order(h, [".account-identity", "#personal-access-keys", "#dingtalk-binding", "#personal-working-accounts", ".account-advanced"]);
+    const positions = order(h, [".account-identity", "#personal-access-keys", "#dingtalk-binding", ".account-advanced"]);
     expect(positions.every(position => position >= 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
     expect(h.page.node.classList.contains("participant-account")).toBe(true);
     expect(h.page.node.querySelector(".account-identity").textContent).toContain("user_test");
     expect(h.page.node.textContent).toContain("绑定身份，按需授权。你的账号只用于你发起的任务。");
-    expect(h.page.node.textContent).toContain("用到哪项，再连接哪项");
+    expect(h.page.node.querySelector("#personal-working-accounts")).toBeNull();
     h.dispose();
   });
 
@@ -50,32 +50,6 @@ describe("我的账号 09 layout", () => {
     expect(h.page.node.querySelector(".account-main").querySelector(".account-advanced")).toBe(details);
     h.input("integrations-qcaToken", "new-token"); h.button("保存").click(); await flush(); h.button("确认").click(); await flush();
     expect(h.calls.filter(call => call.options?.method)).toEqual([{ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "https://qca.test", qcaToken: "new-token" } } }]);
-    h.dispose();
-  });
-
-  test("work account rows show Chinese state labels per provider", async () => {
-    const who = { subjectId: "s1", displayName: "林舟", organizationId: "org" };
-    const states: [string, string][] = [["not_connected", "未连接"], ["connected", "已连接"], ["expired", "已过期"], ["revoking", "撤销中"], ["unsupported", "暂不支持"]];
-    for (const [state, label] of states) {
-      const h = await account(() => [row("a1", state, state === "connected" ? who : null), row("dws", "not_connected")]); await h.page.refresh(); await flush();
-      const rows = h.page.node.querySelectorAll(".account-row").filter((item: any) => item.closest("#personal-working-accounts"));
-      expect(rows).toHaveLength(2);
-      expect(rows[0].textContent).toContain(label); expect(rows[0].textContent).toContain("a1"); expect(rows[1].textContent).toContain("未连接"); expect(rows[1].textContent).toContain("DWS");
-      h.dispose();
-    }
-  });
-
-  test("connect, update and disconnect stay visible but disabled with an honest note", async () => {
-    const who = { subjectId: "s1", displayName: "林舟", organizationId: "org" };
-    const h = await account(() => [row("a1", "connected", who), row("dws", "not_connected")]); await h.page.refresh(); await flush();
-    const section = h.byId("personal-working-accounts"), buttons = section.querySelectorAll("button").filter((b: any) => ["连接账号", "更新", "断开"].includes(b.textContent));
-    expect(buttons.map((b: any) => b.textContent)).toEqual(["更新", "断开", "连接账号"]);
-    expect(buttons.every((b: any) => b.disabled)).toBe(true);
-    expect(section.textContent).toContain("账号连接暂未开放，开放后在此一键连接。");
-    expect(section.textContent).toContain("连接账号不会自动允许发送、修改或发布");
-    for (const b of buttons) b.click(); await flush();
-    expect(h.calls.filter(call => call.options?.method)).toEqual([]);
-    expect(h.calls.filter(call => call.path.includes("authorize") || call.path.includes("revoke"))).toEqual([]);
     h.dispose();
   });
 

@@ -50,7 +50,7 @@ describe("participant shell", () => {
   test("lands on the home placeholder with the three-item nav, a rail footer and the 09 topbar", async () => {
     const { h } = await signedIn();
     expect(h.location.hash).toBe("#home");
-    expect(primary(h)).toEqual(["首页", "我的任务", "我的账号"]);
+    expect(primary(h)).toEqual(["首页", "我的任务", "个人资源", "我的账号"]);
     expect(h.root.querySelectorAll("*").some(node => node.className === "workspace-label" && node.textContent === "参与者工作台")).toBe(true);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-help")).toBe(true);
     const slot = h.root.querySelectorAll("*").find(node => node.getAttribute("data-slot") === "home")!;
@@ -77,7 +77,7 @@ describe("participant shell", () => {
   test("operator keeps the original shell, landing and topbar", async () => {
     const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
-    expect(h.location.hash).toBe("#agents"); expect(primary(h)).toEqual(["Agents", "任务", "资源"]);
+    expect(h.location.hash).toBe("#agents"); expect(primary(h)).toEqual(["Agents", "任务", "资源", "个人资源"]);
     expect(crumb(h)).toBe("工作空间/Agents");
     expect(topbar(h).querySelectorAll("button").map(node => node.textContent)).toEqual(["我的账号", "退出登录"]);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-bottom")).toBe(false);
@@ -158,14 +158,14 @@ describe("deep links and the secondary area", () => {
     link.click(); await tick();
     expect(h.location.hash).toBe("#agents"); expect(h.document.getElementById("agent-search")).toBeTruthy();
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
-    for (const label of ["首页", "我的任务", "我的账号"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
+    for (const label of ["首页", "我的任务", "个人资源", "我的账号"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
     // The configuration area has its own Agents / 资源 switch.
     const config = nav(h, "创建与配置");
     expect(config.querySelectorAll("button").map(node => node.textContent)).toEqual(["Agents", "资源"]);
     h.button("资源").click(); await tick();
     expect(h.location.hash).toBe("#resources/libraries"); expect(mounted(h)).toEqual(["library"]);
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
-    expect(nav(h, "资源视图").querySelectorAll("button").length).toBe(9);
+    expect(nav(h, "资源视图").querySelectorAll("button").length).toBe(7);
     h.button("模型与运行").click(); await tick(); expect(h.location.hash).toBe("#resources/models"); expect(mounted(h)).toEqual(["settings"]);
     expect(crumb(h)).toBe("个人工作空间/创建与配置 Agent / 模型与运行");
     h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
@@ -200,7 +200,7 @@ describe("task sub-views are not participant navigation", () => {
     expect(h.location.hash).toBe("#" + target);
     expect(mounted(h)).toHaveLength(1); expect(mounted(h)).not.toEqual(["personalTasks"]);
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");
-    for (const name of ["首页", "我的任务", "我的账号"]) expect(h.button(name).getAttribute("aria-current")).toBe("false");
+    for (const name of ["首页", "我的任务", "个人资源", "我的账号"]) expect(h.button(name).getAttribute("aria-current")).toBe("false");
     expect(crumb(h)).toBe("个人工作空间/创建与配置 Agent / " + label);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "任务视图")).toBe(false);
   });

@@ -96,33 +96,6 @@ test("real HTTP nonempty Registry installations support knowledge editing confir
     expect(responses.every(response => response.status < 400)).toBe(true);
   } finally { h?.dispose(); if (host) await host.stop(); workspaces?.close(); registry?.close(); rmSync(root, { recursive: true, force: true }); }
 });
-test("discarding candidate then staying on dirty query restores the real candidate baseline", async () => {
-  const h = await setup(); await h.page.refresh(); await choose(h); h.button("编辑 Decision").click(); await flush();
-  h.input("knowledge-candidate-content", "unsaved candidate edit"); h.input("knowledge-query-question", "unexecuted query");
-  const leaving = h.page.beforeLeave(); await flush(); h.button("放弃并离开").click(); await flush(); h.button("继续编辑").click(); expect(await leaving).toBe(false);
-  expect(h.byId("knowledge-candidate-content").value).toBe(candidate.content); expect(h.byId("knowledge-query-question").value).toBe("unexecuted query");
-  h.input("knowledge-query-question", ""); expect(h.page.isDirty()).toBe(false); expect(h.calls.filter(c => c.options?.method)).toHaveLength(0);
-});
-test("query navigation never offers execution as save-and-leave", async () => {
-  const h = await setup(); await h.page.refresh(); h.input("knowledge-query-kb", kb.kbId, "change"); h.input("knowledge-query-question", "May bill");
-  const retrieval = h.byId("knowledge-query-retrievalOnly"); retrieval.checked = false; retrieval.dispatch("change");
-  const leaving = h.page.beforeLeave(); await flush(); const dialog = h.document.body.querySelector("dialog"); expect(dialog.textContent).not.toContain("保存并离开");
-  h.button("放弃并离开").click(); expect(await leaving).toBe(true); expect(h.calls.filter(c => c.options?.method)).toHaveLength(0);
-});
-for (const failed of [false, true]) test("manual query fallback remains explicit with " + (failed ? "failed" : "empty") + " catalog", async () => {
-  const h = await setup(async (path, options) => {
-    if (path === "/knowloom/kbs") { if (failed) throw new Error("private catalog failure"); return { markdown: "", kbs: [] }; }
-    if (path === "/knowloom/status" && failed) throw new Error("private status failure");
-    if (path === "/knowloom/query") return { ...options.body, markdown: "manual result" };
-    return base(path, options);
-  }); await h.page.refresh();
-  expect(h.page.node.querySelector("#knowledge-query-manualKb")).not.toBeNull(); expect(h.byId("knowledge-query-manualKb").value).toBe("");
-  h.input("knowledge-query-question", "Explicit question"); h.button("执行查询").click(); await flush(); expect(h.calls.filter(c => c.options?.method)).toHaveLength(0);
-  h.input("knowledge-query-targetSource", "manual", "change"); h.input("knowledge-query-manualKb", " /account/projects/manual-kb "); h.button("执行查询").click(); await flush();
-  expect(h.calls.find(c => c.options?.method)?.options.body).toEqual({ kb: "/account/projects/manual-kb", question: "Explicit question", mode: "fast", retrievalOnly: true });
-  expect(h.byId("knowledge-answer").textContent).toBe("manual result"); expect(h.page.node.textContent).not.toContain("已保存。");
-  const input = h.byId("knowledge-query-manualKb"); await h.page.refresh(); expect(h.byId("knowledge-query-manualKb")).toBe(input); expect(input.value.trim()).toBe("/account/projects/manual-kb");
-});
 for (const verb of ["confirm", "reject"]) test("successful " + verb + " closes the clean pending editor", async () => {
   let state = "pending";
   const h = await setup(async (path, options) => {
@@ -147,18 +120,8 @@ test("candidate programmatic edits during a command response are retained read-o
 test("knowledge lazy load separates account catalog from explicitly selected session", async () => {
   const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh();
   expect(h.page.node.textContent).toContain("账号可见"); expect(h.page.node.textContent).toContain("会话实例"); expect(h.page.node.textContent).toContain("12"); expect(h.page.node.textContent).not.toContain("SECRET");
-  expect(h.byId("knowledge-query-kb").value).toBe(""); expect(h.byId("knowledge-installation").value).toBe(""); expect(h.calls.some(c => c.path.endsWith("/knowledge"))).toBe(false);
+  expect(h.page.node.querySelector("#knowledge-query-kb")).toBeNull(); expect(h.byId("knowledge-installation").value).toBe(""); expect(h.calls.some(c => c.path.endsWith("/knowledge"))).toBe(false);
   await choose(h); expect(h.page.node.textContent).toContain(candidate.content); expect(h.page.node.textContent).toContain("build1");
-});
-test("knowledge query sends exact explicit options and safely renders complete markdown", async () => {
-  const markdown = "<script>bad()</script> [link](javascript:bad)\n" + "evidence ".repeat(2000);
-  const h = await setup(async (path, options) => path === "/knowloom/query" ? { ...options.body, markdown } : base(path, options)); await h.page.refresh();
-  h.input("knowledge-query-question", " Why? "); h.button("执行查询").click(); await flush(); expect(h.calls.filter(c => c.options?.method)).toHaveLength(0);
-  h.input("knowledge-query-kb", kb.kbId, "change"); h.input("knowledge-query-mode", "deep", "change"); h.input("knowledge-query-topK", "50");
-  const retrieval = h.byId("knowledge-query-retrievalOnly"); retrieval.checked = false; retrieval.dispatch("change");
-  expect(h.page.node.textContent).toContain("可能调用模型"); h.button("执行查询").click(); await flush();
-  expect(h.calls.find(c => c.options?.method)).toEqual({ path: "/knowloom/query", options: { method: "POST", body: { question: "Why?", kb: kb.kbId, mode: "deep", topK: 50, retrievalOnly: false } } });
-  expect(h.byId("knowledge-answer").textContent).toBe(markdown); expect(h.byId("knowledge-answer").querySelector("script")).toBeNull();
 });
 test("the account catalog renders one dense row per knowledge base", async () => {
   // One stacked card per KB wasted a screen each; the catalog is a table with
@@ -222,22 +185,17 @@ test("detached knowledge conflict action cannot read after latest acceptance", a
   const h = await setup(async (path, options) => { if (options?.method === "PATCH") throw { status: 409 }; return base(path, options); }); await h.page.refresh(); await choose(h); h.button("编辑 Decision").click(); await flush(); h.button("保存候选").click(); await flush();
   const old = h.button("读取最新版本"); old.click(); await flush(); h.button("接受最新版本").click(); await flush(); const count = h.calls.length; old.click(); await flush(); expect(h.calls).toHaveLength(count);
 });
-test("knowledge query validates integer limits, uses retrieval-only and rejects malformed success", async () => {
-  const h = await setup(async (path, options) => path === "/knowloom/query" ? {} : base(path, options)); await h.page.refresh(); h.input("knowledge-query-kb", kb.kbId, "change"); h.input("knowledge-query-question", "Q");
-  for (const top of ["0", "51", "1.5"]) { h.input("knowledge-query-topK", top); h.button("执行查询").click(); await flush(); }
-  expect(h.calls.filter(c => c.options?.method)).toHaveLength(0); h.input("knowledge-query-topK", ""); h.button("执行查询").click(); await flush();
-  expect(h.calls.at(-1)?.options.body).toEqual({ kb: kb.kbId, question: "Q", mode: "fast", retrievalOnly: true }); expect(h.byId("knowledge-answer").textContent).toBe(""); expect(h.page.node.textContent).toContain("查询未完成");
-});
 test("accepting a now-active candidate retains a read-only draft without retry writes", async () => {
   let writes = 0;
   const h = await setup(async (path, options) => { if (options?.method === "PATCH") { writes++; throw { status: 409 }; } if (writes && path.endsWith("/knowledge")) return { ...knowledge(), dynamicCandidates: [{ ...candidate, status: "active", revision: 3 }] }; return base(path, options); });
   await h.page.refresh(); await choose(h); h.button("编辑 Decision").click(); await flush(); h.input("knowledge-candidate-content", "draft"); h.button("保存候选").click(); await flush(); h.button("读取最新版本").click(); await flush(); h.button("接受最新版本").click(); await flush();
   expect(h.byId("knowledge-candidate-content").value).toBe("draft"); expect(h.byId("knowledge-candidate").querySelector("fieldset")?.disabled).toBe(true); h.button("保存候选").click(); await flush(); expect(writes).toBe(1);
 });
-test("detached whole knowledge page cannot query or mutate without host disposal", async () => {
-  const h = await setup(); await h.page.refresh(); h.input("knowledge-query-kb", kb.kbId, "change"); h.input("knowledge-query-question", "Q"); const submit = h.button("执行查询"); h.page.node.remove(); const count = h.calls.length; submit.click(); await flush(); expect(h.calls).toHaveLength(count);
-});
-test("late query and release results are discarded on account disposal", async () => {
-  const pending = deferred<unknown>(); const h = await setup(async (path, options) => path === "/knowloom/query" || path.startsWith("/knowloom/releases") ? pending.promise : base(path, options)); await h.page.refresh();
-  h.button("发布版本").click(); h.input("knowledge-query-kb", kb.kbId, "change"); h.input("knowledge-query-question", "Q"); h.button("执行查询").click(); await flush(); h.dispose(); pending.resolve({ kb: kb.kbId, question: "Q", markdown: "private result" }); await flush(); expect(h.page.node.textContent).toBe(""); expect(h.notices).toHaveLength(0);
+
+test("resource catalog has no explicit query flow and remains read-only until an action", async () => {
+  const h = await setup(); await h.page.refresh();
+  expect(h.page.node.textContent).not.toContain("显式查询知识库");
+  expect(h.page.node.querySelector(".resource-scroll")).not.toBeNull();
+  expect(h.calls.some(call => call.path === "/knowloom/query" || call.options?.method)).toBe(false);
+  h.dispose();
 });

@@ -1,3 +1,4 @@
+import { createSecondaryPanel } from "../../ui/secondary-panel.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, field, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition } from "../../ui/feature-form.ts";
@@ -23,7 +24,8 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
   const isBusy = () => busy || completion !== null || !!form?.isBusy();
   const isDirty = () => blocked || !!form?.isDirty();
   const guard = (e: number) => { ctx.guard(); if (!current() || e !== epoch) throw new Error("Stale editor"); };
-  function close() { epoch++; form?.dispose(); form = undefined; lastSaved = undefined; editor.replaceChildren(); }
+  const panel = createSecondaryPanel({ title: "连接配置", beforeClose: beforeLeave, onClose: close });
+  function close() { epoch++; form?.dispose(); form = undefined; lastSaved = undefined; editor.replaceChildren(); if (panel.isOpen()) panel.close(); }
   /** A fenced write may already have completed server-side. Leaving must stay
    * possible, but only as an explicit choice that neither retries nor accepts. */
   async function leaveWithBlocked(): Promise<boolean> {
@@ -83,6 +85,7 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
       ...def, validate: v => blocked ? "请重新读取并接受最新状态。" : def.validate?.(v) ?? null,
       onSaved: () => complete(own, e),
     }); form = own; editor.append(own.node);
+    panel.open(node); panel.fill([editor], [button("重新读取", () => { void refresh(); }), button("接受最新状态", () => accept.click())]);
   }
   function configure(provider: Provider, item?: Connection, name = "") {
     if (item) { const id = item.connectionId; item = rows.find(row => row.connectionId === id); if (!item) return; provider = item.provider; }
@@ -167,22 +170,18 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
   }
   function render() {
     list.replaceChildren(); renderHeadActions();
+    const table = el("table", "agents-table fluid dense"), head = el("tr"), thead = el("thead"), body = el("tbody");
+    for (const label of ["连接", "渠道", "状态", "默认 Agent", "配置"]) head.append(el("th", "", label)); thead.append(head);
     for (const item of rows) {
-      const identity = [item.provider, item.clientId, ...(item.robotCode && item.robotCode !== item.clientId ? [item.robotCode] : [])].join(" · ");
-      const row = el("article", "panel"); row.append(el("h3", "", item.displayName), note(identity), note(`修订 ${item.revision} · 凭据版本 ${item.secretGeneration} · ${item.healthStale ? "stale" : item.healthState} · ${item.enabled ? "启用" : "停用"}`), note("默认 Agent：" + (agents.find(a => a.agentId === item.defaultAgentId)?.displayName ?? "未设置")));
-      row.append(control("设置", () => { void choose(() => configure(item.provider, item)); }), control("默认 Agent", () => { void choose(() => defaultAgent(item)); }), control(item.enabled ? "停用" : "启用", () => { void toggle(item); }), control("删除", () => { void choose(() => remove(item)); }, true, "button danger"));
-      if (item.provider === "dingtalk" || item.provider === "feishu") row.append(control("发送测试", () => { void choose(() => smoke(item)); })); list.append(row);
+      const row = el("tr"), actions = el("td"), menu = el("details", "row-menu");
+      const name = el("td"); name.append(control(item.displayName, () => { void choose(() => configure(item.provider, item)); }, true, "text-btn"));
+      row.append(name, el("td", "", item.provider), el("td", "", (item.enabled ? "启用" : "停用") + " · " + (item.healthStale ? "stale" : item.healthState)), el("td", "", agents.find(a => a.agentId === item.defaultAgentId)?.displayName ?? "未设置"));
+      menu.append(el("summary", "", "设置"), note(`修订 ${item.revision} · 凭据版本 ${item.secretGeneration}`), control("设置", () => { void choose(() => configure(item.provider, item)); }), control("默认 Agent", () => { void choose(() => defaultAgent(item)); }), control(item.enabled ? "停用" : "启用", () => { void toggle(item); }), control("删除", () => { void choose(() => remove(item)); }, true, "button danger"));
+      if (item.provider === "dingtalk" || item.provider === "feishu") menu.append(control("发送测试", () => { void choose(() => smoke(item)); }));
+      actions.append(menu); row.append(actions); body.append(row);
     }
+    table.append(thead, body); list.append(tableScroll(table));
     if (!rows.length) list.append(note("尚无连接。"));
-    const discovery = el("section", "panel"), table = el("table", "agents-table fluid"), head = el("tr"), thead = el("thead"), body = el("tbody");
-    const discoveryTitle = el("div", "panel-title"); discoveryTitle.append(el("h2", "", "已发现会话")); discovery.append(discoveryTitle);
-    for (const label of ["会话", "渠道 / 连接", "类型", "绑定状态", "最近发现"]) head.append(el("th", "", label)); thead.append(head);
-    for (const conversation of discovered) {
-      const installation = installations.find(i => i.connectionId === conversation.connectionId && i.conversationId === conversation.conversationId), row = el("tr");
-      for (const value of [conversation.displayName + " · " + conversation.conversationId, (conversation.provider ?? rows.find(c => c.connectionId === conversation.connectionId)?.provider ?? "") + " · " + conversation.connectionId, conversation.conversationKind === "group" ? "群聊" : conversation.conversationKind === "direct" ? "单聊" : "会话", installation ? "已绑定 · " + installation.state : "待绑定", seenLabel(conversation.lastSeenAt)]) row.append(el("td", "", value));
-      body.append(row);
-    }
-    table.append(thead, body); discovery.append(tableScroll(table)); if (!discovered.length) discovery.append(note("尚未发现会话。")); list.append(discovery);
   }
   const reload = button("重新读取", () => { void refresh(); });
   const accept = button("接受最新状态", () => { void (async () => {
@@ -198,5 +197,5 @@ export function createConnectionsPage(ctx: FeatureContext): FeaturePage {
   renderHeadActions();
   header.append(titleWrap, headActions);
   node.append(header, message, list, editor);
-  return { node, isDirty, isBusy, beforeLeave, refresh, dispose() { disposed = true; busy = false; epoch++; readEpoch++; navigation++; completion = null; lastSaved = undefined; form?.dispose(); form = undefined; rows = []; agents = []; discovered = []; installations = []; message.textContent = ""; list.replaceChildren(); } };
+  return { node, isDirty, isBusy, beforeLeave, refresh, dispose() { disposed = true; busy = false; epoch++; readEpoch++; navigation++; completion = null; lastSaved = undefined; form?.dispose(); form = undefined; panel.close(); rows = []; agents = []; discovered = []; installations = []; message.textContent = ""; list.replaceChildren(); } };
 }
