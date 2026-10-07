@@ -143,6 +143,52 @@ test("target configuration and assignment CAS return public projections includin
   expect((await payload(await f.call("/targets", "POST", { ...profile(), expectedConfigVersion: 3 }), 201)).target.configVersion).toBe(4);
 });
 
+test("explicit login test uses only the selected account key and current machine version", async () => {
+  const f = await fixture();
+  await payload(await f.call("/targets", "POST", profile()), 201);
+  const spawn = spyOn(Bun, "spawn").mockImplementation(((argv: any, options: any) => {
+    expect(argv[0]).toBe("/usr/bin/ssh");
+    expect(argv).toContain("BatchMode=yes");
+    expect(argv).toContain("IdentityAgent=none");
+    expect(argv).toContain("PreferredAuthentications=publickey");
+    expect(argv.at(-1)).toContain("true");
+    expect(options.env).not.toHaveProperty("SSH_AUTH_SOCK");
+    return { stdout: new ReadableStream({ start(c) { c.close(); } }), stderr: new ReadableStream({ start(c) { c.close(); } }),
+      exited: Promise.resolve(0), kill() {} } as any;
+  }) as typeof Bun.spawn);
+  try {
+    const result = await payload(await f.call("/targets/host-a/test-login", "POST", { expectedConfigVersion: 1 }));
+    expect(result.login).toMatchObject({ targetId: "host-a", configVersion: 1, status: "connected" });
+    expect(spawn).toHaveBeenCalledTimes(1);
+    await payload(await f.call("/targets/host-a/test-login", "POST", { expectedConfigVersion: 9 }), 409);
+    await payload(await f.call("/targets/other/test-login", "POST", { expectedConfigVersion: 1 }), 404);
+    expect(spawn).toHaveBeenCalledTimes(1);
+  } finally { spawn.mockRestore(); }
+});
+
+test("failed login hides SSH diagnostics and concurrent configuration changes invalidate results", async () => {
+  const f = await fixture();
+  await payload(await f.call("/targets", "POST", profile()), 201);
+  let finish!: (code: number) => void, nextSpawn: (() => void) | null = null;
+  let code: number | Promise<number> = 255;
+  const spawn = spyOn(Bun, "spawn").mockImplementation((() => {
+    nextSpawn?.();
+    return { stdout: new ReadableStream({ start(c) { c.close(); } }),
+      stderr: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(privateKey + f.paths.root)); c.close(); } }),
+      exited: Promise.resolve(code), kill() {} } as any;
+  }) as typeof Bun.spawn);
+  try {
+    const failed = await payload(await f.call("/targets/host-a/test-login", "POST", { expectedConfigVersion: 1 }));
+    expect(failed.login.status).toBe("failed"); expect(JSON.stringify(failed)).not.toContain(f.paths.root);
+    code = new Promise<number>(resolve => { finish = resolve; });
+    const dispatched = new Promise<void>(resolve => { nextSpawn = resolve; });
+    const pending = f.call("/targets/host-a/test-login", "POST", { expectedConfigVersion: 1 });
+    await dispatched;
+    await payload(await f.call("/targets/host-a", "PATCH", { expectedConfigVersion: 1, displayName: "Changed" }));
+    finish(0); await payload(await pending, 409);
+  } finally { spawn.mockRestore(); }
+});
+
 test("empty-target admission is durable, idempotent, paged, cancellable and retryable without dispatch", async () => {
   const f = await boardFixture();
   expect(await payload(await f.call(`${f.base}/tasks`))).toMatchObject({ items: [], nextCursor: null });

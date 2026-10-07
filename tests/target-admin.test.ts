@@ -305,6 +305,26 @@ describe("private Runtime credential resolution", () => {
     expect(JSON.stringify([f.admin.detail("lab-01"), f.db.query("SELECT * FROM audit").all()])).not.toContain(metadata().digest);
   });
 
+  test("renaming or rotating a login key preserves the already learned host key", () => {
+    const f = fixture(); f.admin.create(profile({ hostKeyPolicy: "accept-new", knownHosts: undefined, confirmAcceptNew: true }));
+    const first = f.resolver.resolveConnection("lab-01", 1);
+    writeFileSync(first.knownHostsFile, knownHosts); f.resolver.resolveConnection("lab-01", 1);
+    f.admin.update("lab-01", 1, { displayName: "Renamed" });
+    const renamed = f.resolver.resolveConnection("lab-01", 2);
+    expect(readFileSync(renamed.knownHostsFile, "utf8")).toBe(knownHosts);
+    f.admin.update("lab-01", 2, { privateKey: rotatedKey, confirmAcceptNew: true });
+    expect(readFileSync(f.resolver.resolveConnection("lab-01", 3).knownHostsFile, "utf8")).toBe(knownHosts);
+  });
+  test.each([{ host: "other.example.test" }, { port: 2222 }])("changing a trusted endpoint starts fresh host trust with explicit consent %j", patch => {
+    const f = fixture(); f.admin.create(profile({ hostKeyPolicy: "accept-new", knownHosts: undefined, confirmAcceptNew: true }));
+    const first = f.resolver.resolveConnection("lab-01", 1);
+    writeFileSync(first.knownHostsFile, knownHosts); f.resolver.resolveConnection("lab-01", 1);
+    f.admin.update("lab-01", 1, { displayName: "Renamed" });
+    expect(() => f.admin.update("lab-01", 2, patch)).toThrow();
+    f.admin.update("lab-01", 2, { ...patch, confirmAcceptNew: true });
+    expect(readFileSync(f.resolver.resolveConnection("lab-01", 3).knownHostsFile, "utf8")).toBe("");
+  });
+
   test("TOFU refuses later content changes until explicit credential reconfiguration", () => {
     const f = fixture(); f.admin.create(profile({ hostKeyPolicy: "accept-new", knownHosts: undefined, confirmAcceptNew: true }));
     const c = f.resolver.resolveConnection("lab-01", 1);

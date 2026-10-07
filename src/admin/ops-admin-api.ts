@@ -15,6 +15,7 @@ import {
 import { TaskGrantConflictError, TaskGrantDeniedError } from "../ops/task-grant.ts";
 import { TargetAdminInputError, type TargetAdmin } from "../ops/target-admin.ts";
 import { TargetCredentialError } from "../ops/target-credentials.ts";
+import type { TargetLoginTester } from "../ops/target-login.ts";
 import { executionTargetPatchSchema, targetIdSchema, targetRevisionSchema, targetTimestampSchema } from "../ops/target-model.ts";
 import { opsTaskIdSchema } from "../ops/ops-task-schema.ts";
 import { TargetRevisionConflictError, type TargetRegistry } from "../ops/target-registry.ts";
@@ -27,6 +28,7 @@ import { RevisionConflictError } from "../storage/registry.ts";
 export interface OpsAdminApiServices {
   ops: OpsAdmin;
   targets: TargetAdmin;
+  loginTester?: Pick<TargetLoginTester, "test">;
   assignments: Pick<TargetRegistry, "listBindings" | "bindingFor" | "eligibilityForAgent">;
   /** Read-only run-log archive of THIS authenticated account, already rooted by the
    * host. Optional: until an account mounts one, log reads fail closed with a
@@ -154,7 +156,7 @@ async function body<T extends z.ZodTypeAny>(request: Request, schema: T): Promis
 /** Mount ONLY after bearer/account routing and Origin/JSON gates. Never falls
  * through for an ops path, and never lets exception text reach the generic host
  * error renderer (filesystem paths, secret refs and parser text are not public).
- * This facade has no Runtime, SSH, robot or manual-effect-approval port. */
+ * Login checks have a separate fixed-command, account-rooted port. */
 export async function handleOpsAdminRequest(
   request: Request, url: URL, createServices: () => OpsAdminApiServices,
 ): Promise<OpsAdminApiResponse | null> {
@@ -167,7 +169,7 @@ export async function handleOpsAdminRequest(
   const fail = (code: keyof typeof messages): OpsAdminApiResponse => { const [status, message] = messages[code]; return reply({ code, message }, status); };
   try {
     const path = url.pathname.slice(prefix.length);
-    const { ops, targets, assignments, runLogs, subscriptions, robots, executionAvailable } = createServices();
+    const { ops, targets, loginTester, assignments, runLogs, subscriptions, robots, executionAvailable } = createServices();
     // Advertise the host's real execution wiring for this request; absent wiring
     // keeps the fail-closed default set above. Set before any rejection so every
     // response on this path carries a consistent availability envelope.
@@ -275,6 +277,15 @@ export async function handleOpsAdminRequest(
       query(url, emptyQuery);
       const { expectedConfigVersion, ...input } = await body(request, targetCreate);
       return reply({ target: targets.create(input, expectedConfigVersion) }, 201);
+    }
+    const loginPath = /^\/targets\/([^/]+)\/test-login$/u.exec(path);
+    if (loginPath !== null) {
+      method(request, ["POST"]); query(url, emptyQuery);
+      const targetId = targetIdSchema.parse(decodeURIComponent(loginPath[1]!));
+      const { expectedConfigVersion } = await body(request, targetRetire);
+      required(targets.detail(targetId));
+      if (!loginTester) throw new OpsHttpError("not_found");
+      return reply({ login: await loginTester.test(targetId, expectedConfigVersion, request.signal) });
     }
     const targetPath = /^\/targets\/([^/]+)$/u.exec(path);
     if (targetPath !== null) {

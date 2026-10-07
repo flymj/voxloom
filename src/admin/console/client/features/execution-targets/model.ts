@@ -12,6 +12,7 @@ export interface PublicTarget {
   enforcementAttestation: { targetId: string; configVersion: number; probedAt: number; verifier: string; probes: { path: string; result: "write_denied" | "write_succeeded" | "error" }[] } | null;
 }
 export interface TargetRecord extends PublicTarget { credentialStatus: "configured" | "needs_runtime_key_verification" | "missing" | "invalid" | "inactive" }
+export interface TargetLogin { targetId: string; configVersion: number; status: "connected" | "failed" | "timed_out"; checkedAt: number }
 export interface TargetBinding { bindingId: string; agentId: string; targetId: string; enabled: boolean; revision: number; createdAt: number; updatedAt: number; unboundAt: number | null }
 export interface TargetEligibility { binding: TargetBinding; target: PublicTarget; eligible: boolean; reason: string }
 export interface Assignments { bindings: TargetBinding[]; eligibility: TargetEligibility[] }
@@ -104,17 +105,22 @@ export function parseAssignments(value: unknown, agentId: string): Assignments {
   return { bindings, eligibility };
 }
 export function targetDraft(value?: TargetRecord | null): TargetDraft {
-  return { targetId: value?.targetId ?? "", displayName: value?.displayName ?? "", host: value?.host ?? "", user: value?.user ?? "", port: String(value?.port ?? 22), defaultCwd: value?.defaultCwd ?? "", hostKeyPolicy: value?.hostKeyPolicy ?? "strict", hostKeyFingerprints: value?.hostKeyFingerprints.join("\n") ?? "", knownHostsAction: "keep", enforcement: value?.enforcement ?? "supervised", pathScopes: value?.pathScopes.join("\n") ?? "", timeoutMs: String(value?.limits.timeoutMs ?? 30000), maxOutputBytes: String(value?.limits.maxOutputBytes ?? 1048576), maxConcurrency: String(value?.limits.maxConcurrency ?? 1), attestationIntervalDays: String(value?.attestationIntervalDays ?? 7), enabled: value?.retiredAt != null ? true : value?.enabled ?? true };
+  return { targetId: value?.targetId ?? `machine-${crypto.randomUUID()}`, displayName: value?.displayName ?? "", host: value?.host ?? "", user: value?.user ?? "", port: String(value?.port ?? 22), defaultCwd: value?.defaultCwd ?? "/", hostKeyPolicy: value?.hostKeyPolicy ?? "accept-new", hostKeyFingerprints: value?.hostKeyFingerprints.join("\n") ?? "", knownHostsAction: "keep", enforcement: value?.enforcement ?? "supervised", pathScopes: value?.pathScopes.join("\n") ?? "", timeoutMs: String(value?.limits.timeoutMs ?? 30000), maxOutputBytes: String(value?.limits.maxOutputBytes ?? 1048576), maxConcurrency: String(value?.limits.maxConcurrency ?? 1), attestationIntervalDays: String(value?.attestationIntervalDays ?? 7), enabled: value?.retiredAt != null ? true : value?.enabled ?? true };
+}
+export function parseTargetLogin(value: unknown, target: TargetRecord): TargetLogin {
+  const login = exact(envelope(value, ["login"]).login, ["targetId", "configVersion", "status", "checkedAt"]);
+  if (login.targetId !== target.targetId || login.configVersion !== target.configVersion || !["connected", "failed", "timed_out"].includes(String(login.status)) || !int(login.checkedAt)) return invalid();
+  return { ...login } as unknown as TargetLogin;
 }
 const lines = (text: string) => text.split("\n").map(value => value.trim()).filter(Boolean);
 const normalizedPath = (path: string) => "/" + path.split("/").filter(part => part && part !== ".").join("/");
 const unique = (items: string[]) => [...new Set(items)].sort();
 function configuration(draft: TargetDraft) {
-  return { targetId: draft.targetId.trim(), displayName: draft.displayName.trim(), transport: "ssh", host: draft.host.trim().toLowerCase(), user: draft.user.trim(), port: Number(draft.port), defaultCwd: normalizedPath(draft.defaultCwd.trim()), hostKeyPolicy: draft.hostKeyPolicy, hostKeyFingerprints: unique(lines(draft.hostKeyFingerprints).map(value => value.replace(/=$/u, ""))), enforcement: draft.enforcement, pathScopes: unique(lines(draft.pathScopes).map(normalizedPath)), limits: { timeoutMs: Number(draft.timeoutMs), maxOutputBytes: Number(draft.maxOutputBytes), maxConcurrency: Number(draft.maxConcurrency) }, attestationIntervalDays: Number(draft.attestationIntervalDays), enabled: draft.enabled };
+  return { targetId: draft.targetId.trim(), displayName: draft.displayName.trim() || `${draft.user.trim()}@${draft.host.trim().toLowerCase()}`.slice(0, 120), transport: "ssh", host: draft.host.trim().toLowerCase(), user: draft.user.trim(), port: Number(draft.port), defaultCwd: normalizedPath(draft.defaultCwd.trim()), hostKeyPolicy: draft.hostKeyPolicy, hostKeyFingerprints: unique(lines(draft.hostKeyFingerprints).map(value => value.replace(/=$/u, ""))), enforcement: draft.enforcement, pathScopes: unique(lines(draft.pathScopes).map(normalizedPath)), limits: { timeoutMs: Number(draft.timeoutMs), maxOutputBytes: Number(draft.maxOutputBytes), maxConcurrency: Number(draft.maxConcurrency) }, attestationIntervalDays: Number(draft.attestationIntervalDays), enabled: draft.enabled };
 }
 export function validateTargetDraft(original: TargetRecord | null, draft: TargetDraft, secrets: TargetSecrets): string | null {
   if (!text(draft.targetId.trim(), 128, targetId) || (original && draft.targetId !== original.targetId)) return "请填写稳定的配置 ID（字母、数字、点、短横线或下划线，最多 128 字符）。";
-  if (!text(draft.displayName, 120) || !draft.displayName.trim()) return "请填写名称（最多 120 字符）。";
+  if (draft.displayName.length > 120 || controls.test(draft.displayName)) return "名称最多 120 字符。";
   if (!hostValid(draft.host.trim()) || !text(draft.user.trim(), 65, /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\$?$/u)) return "请检查主机地址与执行账号；不要填写 SSH 选项。";
   if (!pathValid(draft.defaultCwd.trim()) || lines(draft.pathScopes).some(path => !pathValid(path)) || lines(draft.pathScopes).length > 64) return "工作目录与路径范围必须为绝对 POSIX 路径，不能包含上级路径；范围最多 64 项。";
   if (!["restricted_ro", "supervised"].includes(draft.enforcement) || (draft.enforcement === "restricted_ro" && !lines(draft.pathScopes).length)) return "restricted_ro 必须填写路径范围。";
@@ -135,6 +141,8 @@ export function validateTargetDraft(original: TargetRecord | null, draft: Target
 export function targetWrite(original: TargetRecord | null, draft: TargetDraft, secrets: TargetSecrets, confirmAcceptNew = false): { method: "POST" | "PATCH"; path: string; body: Record<string, unknown> } | null {
   const error = validateTargetDraft(original, draft, secrets); if (error) throw new ApiError(0, "invalid_request", error);
   const creating = !original || original.retiredAt !== null, config = configuration(draft), body: Record<string, unknown> = { expectedConfigVersion: original?.configVersion ?? 0 };
+  const freshEndpoint = !creating && (config.host !== original.host || config.port !== original.port) && draft.knownHostsAction !== "replace";
+  if (freshEndpoint) { config.hostKeyPolicy = "accept-new"; config.hostKeyFingerprints = []; body.knownHosts = null; }
   for (const [key, value] of Object.entries(config)) if (creating || (key !== "targetId" && JSON.stringify(value) !== JSON.stringify(original[key as keyof TargetRecord]))) body[key] = value;
   if (secrets.privateKey.trim()) body.privateKey = secrets.privateKey;
   if (draft.knownHostsAction === "replace") body.knownHosts = secrets.knownHosts;
@@ -142,7 +150,7 @@ export function targetWrite(original: TargetRecord | null, draft: TargetDraft, s
   if (Object.keys(body).length === 1) return null;
   // Every non-no-op accept-new save asks again for this profile, even if the
   // backend can retain its earlier consent for a non-identity config change.
-  if (draft.hostKeyPolicy === "accept-new") { if (!confirmAcceptNew) throw new ApiError(0, "invalid_request", "必须明确确认此配置的首次使用信任（TOFU）。"); body.confirmAcceptNew = true; }
+  if (config.hostKeyPolicy === "accept-new") { if (!confirmAcceptNew) throw new ApiError(0, "invalid_request", "必须明确确认此配置的首次使用信任（TOFU）。"); body.confirmAcceptNew = true; }
   return { method: creating ? "POST" : "PATCH", path: creating ? "/ops/targets" : `/ops/targets/${encodeURIComponent(config.targetId)}`, body };
 }
 export function canAssign(agent: AgentRecord, target: TargetRecord): boolean { return agent.kind === "local" && agent.enabled && agent.capabilityPacks.includes("exec") && target.enabled && target.retiredAt === null; }

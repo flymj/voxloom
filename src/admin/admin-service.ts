@@ -89,6 +89,7 @@ import { RobotAdmin } from "../notify/robot-admin.ts";
 import { OpsAdmin } from "../ops/ops-admin.ts";
 import type { RunLogReadPort } from "../ops/run-log-api.ts";
 import { TargetAdmin } from "../ops/target-admin.ts";
+import { TargetLoginTester } from "../ops/target-login.ts";
 import type { OpsAdminApiServices } from "./ops-admin-api.ts";
 
 const TASK_STATES = new Set<CodingTaskStatus>([
@@ -270,6 +271,7 @@ export class AdminService {
       // request bodies nor headers choose this identity, Registry or its paths.
       ops: new OpsAdmin({ registry: this.#registry, credentials: this.#credentials, operatorId: "console-owner", now: this.#now }),
       targets: new TargetAdmin({ registry: targets, credentials: this.#credentials, paths: this.#paths }),
+      loginTester: new TargetLoginTester({ registry: targets, credentials: this.#credentials, paths: this.#paths }),
       assignments: {
         listBindings: filter => targets.listBindings(filter),
         bindingFor: (agentId, targetId, options) => targets.bindingFor(agentId, targetId, options),

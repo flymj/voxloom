@@ -8,7 +8,7 @@ import {
 } from "./target-model.ts";
 import type { TargetListOptions } from "./target-registry.ts";
 import {
-  normalizeTargetKnownHosts, normalizeTargetPrivateKey, readTargetCredential, targetCredentialDocument,
+  learnedTargetKnownHosts, normalizeTargetKnownHosts, normalizeTargetPrivateKey, readTargetCredential, targetCredentialDocument,
   TargetCredentialError, type TargetAdminDependencies, type TargetCredentialStatus,
 } from "./target-credentials.ts";
 
@@ -82,8 +82,12 @@ export class TargetAdmin {
     const patch = Object.fromEntries(Object.entries(rawPatch).filter(([, value]) => value !== undefined));
     const previous = readTargetCredential(credentials, current);
     const prepared = validate(() => {
-      const material = knownHosts === undefined ? previous.knownHosts : knownHosts === null ? "" : knownHosts;
-      const target = configWithMaterial({ ...configOf(current), ...patch }, current.credentialRef, material);
+      const config = { ...configOf(current), ...patch };
+      const endpointChanged = config.host !== current.host || config.port !== current.port;
+      const freshTrust = endpointChanged && config.hostKeyPolicy === "accept-new" && knownHosts === undefined;
+      const material = freshTrust ? "" : knownHosts === undefined ? previous.knownHosts : knownHosts === null ? "" : knownHosts;
+      if (freshTrust && patch.hostKeyFingerprints === undefined) config.hostKeyFingerprints = [];
+      const target = configWithMaterial(config, current.credentialRef, material);
       const identityChanged = target.host !== current.host || target.user !== current.user || target.port !== current.port ||
         privateKey !== undefined || knownHosts !== undefined || JSON.stringify(target.hostKeyFingerprints) !== JSON.stringify(current.hostKeyFingerprints);
       if (target.hostKeyPolicy === "accept-new" && (current.hostKeyPolicy !== "accept-new" || identityChanged) && confirmAcceptNew !== true) {
@@ -93,10 +97,12 @@ export class TargetAdmin {
       if (!rotating && executionTargetConfigDigest(target) === executionTargetConfigDigest(current)) return null;
       // A new document for each changed config keeps identity/version/digest checks exact.
       // Even resubmitting identical secret material is an explicit immutable rotation.
+      const retainedHosts = knownHosts === undefined && target.host === current.host && target.port === current.port
+        ? learnedTargetKnownHosts(this.#dependencies, current) : material;
       const ref = `ssh-target:${randomUUID()}`;
-      const changed = configWithMaterial(target, ref, material);
+      const changed = configWithMaterial(target, ref, retainedHosts);
       const document = targetCredentialDocument(changed, targetRevisionSchema.parse(current.configVersion + 1),
-        privateKey ?? previous.secret, material, changed.hostKeyPolicy === "accept-new" && (confirmAcceptNew === true || previous.acceptNewConfirmed));
+        privateKey ?? previous.secret, retainedHosts, changed.hostKeyPolicy === "accept-new" && (confirmAcceptNew === true || previous.acceptNewConfirmed));
       const { targetId: stableId, ...changes } = changed;
       return { ref, document, changes: { ...changes, knownHostsRef: changed.knownHostsRef ?? null } };
     });
