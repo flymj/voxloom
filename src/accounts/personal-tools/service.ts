@@ -98,7 +98,7 @@ export interface PersonalExecutorCallbacks {
    * transport-level failure (the link maps it to `personal_native_cli_failed`).
    */
   nativeCli?: (
-    trustedRun: { runRef: string }, cli: "dws" | "a1", argv: string[],
+    trustedRun: { runRef: string }, cli: "dws" | "a1" | "gh", argv: string[],
     ctx: { signal: AbortSignal },
   ) => Promise<NativeCliOutcome>;
 }
@@ -311,7 +311,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #nativeCliOwner: string | null;
-  readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string }): Promise<NativeCliOutcome> } | null = null;
+  readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1" | "gh"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string }): Promise<NativeCliOutcome> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
@@ -347,7 +347,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // The action driver shares the account lifecycle's store and runtime: one claim slot, one readiness view.
         dwsDriver = createDwsActionDriver({ store: this.#store, runtime, inflight });
         // Native CLIs run in the same credential environment under the same lifecycle.
-        this.#nativeCli = createNativeCliHost({ store: this.#store, runtime, inflight, a1: () => this.#nativeAccounts.get("a1")?.runtime,
+        this.#nativeCli = createNativeCliHost({ store: this.#store, runtime, inflight, a1: () => this.#nativeAccounts.get("a1")?.runtime, github: () => this.#nativeAccounts.get("github")?.runtime,
           ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
       } catch (error) { this.#store.close(); throw error; }
     }

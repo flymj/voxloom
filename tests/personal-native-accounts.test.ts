@@ -201,3 +201,40 @@ test("bound a1 executes native commands in each user's generation and returns co
     expect(await execute(users[0]!, ["--profile=someone-else", "inspect"])).toMatchObject({ reason: "native_cli_arg_forbidden" });
   } finally { await f.runtime.shutdown(); await dws.shutdown(); }
 });
+
+test("bound GitHub runs arbitrary native gh commands with isolated credentials and concrete errors", async () => {
+  const f = nativeFixture("github", `case "$1" in
+    inspect) sed -n 's/.*oauth_token: //p' "$GH_CONFIG_DIR/hosts.yml" | head -1; printf '%s' "$GH_PROMPT_DISABLED" >&2 ;;
+    fail) echo 'GraphQL: Could not resolve repository fixture/missing' >&2; exit 4 ;;
+    *) exit 9 ;;
+  esac\n`);
+  const dws = createDwsProviderRuntime({ platformRoot: f.root, store: f.store, env: {} });
+  const host = createNativeCliHost({ store: f.store, runtime: dws, github: () => f.runtime });
+  const users = [randomUUID(), randomUUID()];
+  for (const [index, user] of users.entries()) {
+    const claim = f.store.claimProvider(user, "github", "auth");
+    const attempt = randomUUID(), candidate = f.store.beginCandidate(claim, attempt);
+    const environment = f.runtime.environment(user, candidate.generation);
+    writeFileSync(join(environment.XDG_CONFIG_HOME, "hosts.yml"), `github.com:\n  oauth_token: fake-github-secret-${index}\n  users:\n    fixture:\n      oauth_token: fake-github-secret-${index}\n`, { mode: 0o600 });
+    f.store.activateCandidate(claim, attempt, candidate.generation, { subjectId: `github-${index}`, displayName: "Fixture", organizationId: null }, [{ id: "github", ready: true, reason: null }]);
+    f.store.releaseClaim(claim);
+  }
+  const execute = (userId: string, argv: string[]) => host.execute({ userId, cli: "gh", argv, signal: new AbortController().signal, deadlineAt: Date.now() + 8000, runTag: randomUUID() });
+  try {
+    for (const [index, user] of users.entries()) {
+      expect(await execute(user, ["inspect"])).toMatchObject({ status: "completed", returncode: 0, stdout: "[redacted]\n", stderr: "1" });
+      expect(f.store.hasUnreleasedProviderClaim(user, "github")).toBe(false);
+    }
+    expect(await execute(users[0]!, ["fail"])).toMatchObject({ status: "failed", returncode: 4, stderr: "GraphQL: Could not resolve repository fixture/missing\n" });
+    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ reason: "github_account_missing" });
+    expect(await execute(users[0]!, ["auth", "token"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
+    expect(await execute(users[0]!, ["auth", "status", "--show-token"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
+    expect(await execute(users[0]!, ["auth", "switch", "--user", "another"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
+    for (const argv of [["auth", "status", "--show-token=true"], ["auth", "status", "-at"]]) expect(await execute(users[0]!, argv)).toMatchObject({ reason: "github_auth_managed_in_accounts" });
+    expect(await execute(users[0]!, ["alias", "set", "reveal", "auth token"])).toMatchObject({ reason: "github_host_extension_unavailable" });
+    const environment = f.runtime.environment(users[0]!, 1);
+    writeFileSync(join(environment.XDG_CONFIG_HOME, "config.yml"), "aliases:\n  reveal: auth token\n  issue mine: auth logout\n", { mode: 0o600 });
+    expect(await execute(users[0]!, ["reveal"])).toMatchObject({ reason: "github_host_extension_unavailable" });
+    expect(await execute(users[0]!, ["issue", "mine"])).toMatchObject({ reason: "github_host_extension_unavailable" });
+  } finally { await f.runtime.shutdown(); await dws.shutdown(); }
+});

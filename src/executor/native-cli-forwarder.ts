@@ -36,7 +36,7 @@ for (let index = 0; index < argv.length; index += 1) {
   if (arg === "--socket") { socket = argv[++index] ?? null; continue; }
   rest.push(arg);
 }
-if ((cli !== "dws" && cli !== "a1") || socket === null) fail("native_cli_forwarder_args_invalid", 64);
+if ((cli !== "dws" && cli !== "a1" && cli !== "gh") || socket === null) fail("native_cli_forwarder_args_invalid", 64);
 const match = RUN_REF_FROM_CWD.exec(process.cwd());
 if (match === null) fail("native_cli_run_unknown", 4);
 const request = { runRef: match[1]!, cli, argv: rest };

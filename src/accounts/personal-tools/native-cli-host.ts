@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { PersonalControlStore } from "./control-store.ts";
 import type { PersonalProviderClaim } from "./model.ts";
@@ -9,7 +9,7 @@ import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import type { NativeAccountRuntime } from "./native-account-runtime.ts";
 import type { PersonalProcessIntent } from "./model.ts";
 
-export type NativeCliName = "dws" | "a1";
+export type NativeCliName = "dws" | "a1" | "gh";
 export type NativeCliStatus = "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending";
 export interface NativeCliOutcome {
   status: NativeCliStatus;
@@ -33,6 +33,7 @@ export interface NativeCliHostOptions {
   store: PersonalControlStore;
   runtime: DwsProviderRuntime;
   a1?: () => NativeAccountRuntime | undefined;
+  github?: () => NativeAccountRuntime | undefined;
   inflight?: DwsInflightRegistry;
   clock?: () => number;
   lifetimeMs?: number;
@@ -50,8 +51,16 @@ const CREDENTIAL_ASSIGNMENT = /([A-Za-z0-9_.-]*(?:token|secret|password|passwd|c
 function refused(reason: string): NativeCliOutcome {
   return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason };
 }
-function redact(text: string): string {
-  return text.replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]");
+function redact(text: string, secrets: readonly string[] = []): string {
+  let safe = text.replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]");
+  for (const secret of secrets) if (secret) safe = safe.replaceAll(secret, "[redacted]");
+  return safe;
+}
+function githubSecrets(dir: string): string[] {
+  try {
+    const hosts = Bun.YAML.parse(readFileSync(join(dir, "config", "hosts.yml"), "utf8")) as Record<string, { oauth_token?: unknown; users?: Record<string, { oauth_token?: unknown }> }>;
+    return Object.values(hosts).flatMap(host => [host.oauth_token, ...Object.values(host.users ?? {}).map(user => user.oauth_token)]).filter((token): token is string => typeof token === "string" && token.length > 0);
+  } catch { return []; }
 }
 function privateDir(path: string): boolean {
   try {
@@ -86,25 +95,39 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
   async function body(input: NativeCliExecInput, signal: AbortSignal): Promise<NativeCliOutcome> {
     if (!validArgv(input.argv)) return refused("native_cli_arg_forbidden");
     if (signal.aborted) return { status: "cancelled", stdout: "", stderr: "", returncode: null, truncated: false, reason: null };
-    const provider = input.cli;
+    const provider = input.cli === "gh" ? "github" : input.cli;
     if (provider === "a1" && input.argv[0] === "auth" && input.argv[1] !== "whoami" && input.argv[1] !== "status") return refused("a1_auth_managed_in_accounts");
-    const a1 = provider === "a1" ? options.a1?.() : undefined;
-    if (provider === "a1" && !a1) return refused("a1_native_cli_unconfigured");
+    if (provider === "github") {
+      // Aliases/extensions can execute a different command or arbitrary host code with
+      // credentials; task commands use the pinned CLI's native built-in operations.
+      if (["alias", "extension", "extensions"].includes(input.argv[0]!)) return refused("github_host_extension_unavailable");
+      if (input.argv[0] === "auth" && (input.argv[1] !== "status" || input.argv.some(arg => arg.split("=", 1)[0] === "--show-token" || /^-[^-]*t/.test(arg)))) return refused("github_auth_managed_in_accounts");
+    }
+    const native = provider === "a1" ? options.a1?.() : provider === "github" ? options.github?.() : undefined;
+    if (provider !== "dws" && !native) return refused(`${provider}_native_cli_unconfigured`);
     const account = store.accounts(input.userId).find(a => a.provider === provider);
     if (!account || account.state !== "connected" || !account.identity) return refused(`${provider}_account_missing`);
     const generation = account.generation;
-    const activeRuntime = a1 ?? runtime;
+    const activeRuntime = native ?? runtime;
     const dir = join(activeRuntime.dirs.root, input.userId, provider, `generation-${generation}`);
     if (!privateDir(dir)) return refused(`${provider}_credentials_missing`);
+    if (provider === "github") {
+      try {
+        const config = Bun.YAML.parse(readFileSync(join(dir, "config", "config.yml"), "utf8")) as { aliases?: Record<string, unknown> } | null;
+        if (config?.aliases && Object.keys(config.aliases).some(alias => alias.split(/\s+/).every((word, index) => input.argv[index] === word))) return refused("github_host_extension_unavailable");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refused("github_config_invalid");
+      }
+    }
     let launch: { prepared: Parameters<typeof runtime.host.run>[0]["prepared"]; deadlineAt: number; invocationDir?: string | null };
     try {
       const readiness = activeRuntime.readiness();
-      if (!readiness.ready) return refused(a1 ? a1.readiness().reason ?? "a1_not_ready" : "dws_not_ready");
+      if (!readiness.ready) return refused(native ? native.readiness().reason ?? `${provider}_not_ready` : "dws_not_ready");
       const deadlineAt = Math.min(input.deadlineAt, clock() + lifetime);
-      if (a1) {
-        const binary = a1.binary();
-        if (!binary.ok) return refused("a1_binary_unavailable");
-        launch = { prepared: { command: [binary.path, ...input.argv], environment: a1.environment(input.userId, generation), cwd: join(dir, "home") }, deadlineAt };
+      if (native) {
+        const binary = native.binary();
+        if (!binary.ok) return refused(`${provider}_binary_unavailable`);
+        launch = { prepared: { command: [binary.path, ...input.argv], environment: native.environment(input.userId, generation), cwd: join(dir, "home") }, deadlineAt };
       } else {
         const binary = runtime.verifyBinary();
         if (!binary.ok) return refused("dws_not_ready");
@@ -124,6 +147,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
       return refused("native_cli_refused");
     }
 
+    const credentialMasks = provider === "github" ? githubSecrets(dir) : [];
     let outcome: PersonalProcessOutcome | null = null;
     let notStarted = false;
     try {
@@ -149,8 +173,9 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
       : outcome.processStatus === "cancelled" ? "cancelled"
       : outcome.processStatus === "timeout" ? "timeout"
       : "failed";
+    const masks = [...credentialMasks, ...(provider === "github" ? githubSecrets(dir) : [])];
     return {
-      status, stdout: redact(outcome.stdout), stderr: redact(outcome.stderr),
+      status, stdout: redact(outcome.stdout, masks), stderr: redact(outcome.stderr, masks),
       returncode: outcome.returncode, truncated: outcome.truncated,
       reason: status === "timeout" ? "native_cli_timeout" : null,
     };
