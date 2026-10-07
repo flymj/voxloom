@@ -862,3 +862,112 @@ test("the publish routes are owner-scoped, strict about the body, and return a s
     expect((await response(f.http, request(f.alice, path))).status).toBe(503);
   }
 });
+
+// ---- personal schedules (console visibility) ----
+import { mkdtempSync as scheduleTmp, realpathSync as scheduleReal, rmSync as scheduleRm } from "node:fs";
+import { tmpdir as scheduleTmpdir } from "node:os";
+import { join as scheduleJoin } from "node:path";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { createSchedulesPort } from "../src/accounts/personal-tools/schedule-views.ts";
+
+const schedules = root + "personal-schedules";
+async function scheduleFixture() {
+  const f = await fixture();
+  const dir = scheduleReal(scheduleTmp(scheduleJoin(scheduleTmpdir(), "personal-http-schedules-")));
+  const control = PersonalControlStore.open(dir, { isUserEnabled: () => true });
+  const store = control.schedules();
+  const ownerAccountId = f.bob.user.userId;
+  const agents = (userId: string) => userId === f.alice.user.userId
+    ? [{ ownerAccountId, agentId: "assistant", revision: 1, name: "Helper", access: "off" as const, serviceProfile: null }] : [];
+  const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents, schedules: createSchedulesPort(store) });
+  const created = store.create({ userId: f.alice.user.userId, ownerAccountId, agentId: "assistant", message: "m".repeat(300), schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" },
+    destination: { kind: "task_page" }, createdFromRequestId: "req-1", now: Date.now() });
+  const close = () => { control.close(); scheduleRm(dir, { recursive: true, force: true }); };
+  return { ...f, http, store, created, close, ownerAccountId };
+}
+test("schedules: list returns the caller's schedules with the Agent name resolved through the directory; foreign users see none", async () => {
+  const f = await scheduleFixture();
+  try {
+    const list = await response(f.http, request(f.alice, schedules));
+    expect(list.status).toBe(200);
+    const body = await list.json() as { schedules: Array<Record<string, any>> };
+    expect(body.schedules).toHaveLength(1);
+    expect(body.schedules[0]).toMatchObject({ scheduleId: f.created.scheduleId, enabled: true, revision: 1, lastFiredAt: null, destination: { kind: "task_page" },
+      agent: { ownerAccountId: f.ownerAccountId, agentId: "assistant", name: "Helper" } });
+    expect(body.schedules[0]!.message).toHaveLength(120);
+    expect(body.schedules[0]!.summary).toContain("每天 09:00");
+    expect(body.schedules[0]!.nextRunAt).toMatch(/^\d{4}-\d\d-\d\dT09:00:00\+08:00$/);
+    expect(await (await response(f.http, request(f.bob, schedules))).json()).toEqual({ schedules: [] });
+    expect((await response(f.http, request(null, schedules))).status).toBe(401);
+  } finally { f.close(); }
+});
+test("schedules: a foreign or missing id is the same 404 for runs and every action", async () => {
+  const f = await scheduleFixture();
+  try {
+    const missing = "eeeeeeee-1111-2222-3333-444444444444";
+    for (const [path, method, body] of [["/runs", "GET"], ["/pause", "POST", { expectedRevision: 1 }], ["/resume", "POST", { expectedRevision: 1 }], ["/delete", "POST", { expectedRevision: 1 }]] as const) {
+      const foreign = await response(f.http, request(f.bob, `${schedules}/${f.created.scheduleId}${path}`, method, body));
+      const absent = await response(f.http, request(f.bob, `${schedules}/${missing}${path}`, method, body));
+      expect([foreign.status, absent.status]).toEqual([404, 404]);
+      expect(await foreign.json()).toEqual(await absent.json());
+    }
+    expect(f.store.get(f.alice.user.userId, f.created.scheduleId)).toMatchObject({ enabled: true, revision: 1 });
+  } finally { f.close(); }
+});
+test("schedules: strict query, ids and bodies", async () => {
+  const f = await scheduleFixture();
+  try {
+    const id = f.created.scheduleId;
+    for (const path of [schedules + "?limit=1", schedules + `/${id}/runs?limit=0`, schedules + `/${id}/runs?limit=51`, schedules + `/${id}/runs?foo=1`, schedules + `/${id}/runs?limit=1&limit=2`, schedules + "/not-a-uuid/runs"]) {
+      expect((await response(f.http, request(f.alice, path))).status).toBe(400);
+    }
+    expect((await response(f.http, request(f.alice, schedules + `/${id}/runs?limit=50`))).status).toBe(200);
+    for (const body of [{}, { expectedRevision: 0 }, { expectedRevision: 1, extra: true }, { expectedRevision: "1" }]) {
+      expect((await response(f.http, request(f.alice, `${schedules}/${id}/pause`, "POST", body))).status).toBe(400);
+    }
+    expect((await response(f.http, request(f.alice, `${schedules}/${id}/explode`, "POST", { expectedRevision: 1 }))).status).toBe(404);
+    expect((await response(f.http, request(f.alice, `${schedules}/${id}`, "DELETE"))).status).toBe(404);
+    expect(f.store.get(f.alice.user.userId, id)).toMatchObject({ enabled: true, revision: 1 });
+  } finally { f.close(); }
+});
+test("schedules: pause, resume and delete use the revision; a stale revision is 409 with the current one", async () => {
+  const f = await scheduleFixture();
+  try {
+    const id = f.created.scheduleId, base = `${schedules}/${id}`;
+    const paused = await response(f.http, request(f.alice, base + "/pause", "POST", { expectedRevision: 1 }));
+    expect(paused.status).toBe(200);
+    expect(await paused.json()).toMatchObject({ scheduleId: id, enabled: false, revision: 2, nextRunAt: null });
+    const stale = await response(f.http, request(f.alice, base + "/resume", "POST", { expectedRevision: 1 }));
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({ code: "revision_conflict", message: expect.any(String), currentRevision: 2 });
+    expect(await (await response(f.http, request(f.alice, base + "/resume", "POST", { expectedRevision: 2 }))).json()).toMatchObject({ enabled: true, revision: 3 });
+    expect((await response(f.http, request(f.alice, base + "/delete", "POST", { expectedRevision: 3 }))).status).toBe(204);
+    expect(await (await response(f.http, request(f.alice, schedules))).json()).toEqual({ schedules: [] });
+    expect((await response(f.http, request(f.alice, base + "/runs"))).status).toBe(404);
+  } finally { f.close(); }
+});
+test("schedules: runs are listed newest first with ISO times and a pending row", async () => {
+  const f = await scheduleFixture();
+  try {
+    f.store.materializeDue(f.created.nextRunAt! + 10);
+    const runs = await (await response(f.http, request(f.alice, `${schedules}/${f.created.scheduleId}/runs?limit=5`))).json() as { runs: Array<Record<string, unknown>> };
+    expect(runs.runs).toEqual([{ scheduledFor: expect.stringMatching(/\+08:00$/), outcome: "pending", reason: null, requestId: null }]);
+  } finally { f.close(); }
+});
+test("schedules: POST needs the exact Origin and the account marker; nothing changes otherwise", async () => {
+  const f = await scheduleFixture();
+  try {
+    const id = f.created.scheduleId, path = `${schedules}/${id}/pause`;
+    const wrongOrigin = new Request(origin + path, { method: "POST", headers: { origin: "https://evil.example", "content-type": "application/json", cookie: `voxloom_session=${f.alice.sessionToken}`, "x-voxloom-account-id": f.alice.user.userId }, body: JSON.stringify({ expectedRevision: 1 }) });
+    expect((await response(f.http, wrongOrigin)).status).toBe(403);
+    const noMarker = new Request(origin + path, { method: "POST", headers: { origin, "content-type": "application/json", cookie: `voxloom_session=${f.alice.sessionToken}` }, body: JSON.stringify({ expectedRevision: 1 }) });
+    expect((await response(f.http, noMarker)).status).toBe(409);
+    const text = new Request(origin + path, { method: "POST", headers: { origin, "content-type": "text/plain", cookie: `voxloom_session=${f.alice.sessionToken}`, "x-voxloom-account-id": f.alice.user.userId }, body: "{}" });
+    expect((await response(f.http, text)).status).toBe(415);
+    expect(f.store.get(f.alice.user.userId, id)).toMatchObject({ enabled: true, revision: 1 });
+  } finally { f.close(); }
+});
+test("schedules: without a schedules port the routes answer 503", async () => {
+  const f = await fixture();
+  expect((await response(f.http, request(f.alice, schedules))).status).toBe(503);
+});

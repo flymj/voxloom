@@ -2,9 +2,10 @@ import { isProxy } from "node:util/types";
 import { z } from "zod";
 import { AccountHttpError, readAccountJson } from "../http.ts";
 import { PersonalControlError } from "./control-validation.ts";
+import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, PERSONAL_AGENTS_MAX, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
 } from "./http-contract.ts";
@@ -16,6 +17,7 @@ const ACCOUNTS = "/api/auth/v1/personal-accounts";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
+const SCHEDULES = "/api/auth/v1/personal-schedules";
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
@@ -51,7 +53,15 @@ function ownErrorCode(error: unknown, prototype: object): unknown {
     return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
   } catch { return undefined; }
 }
+// Branded out of band like HttpFailure, so a hostile thrown value can never look like a conflict.
+const scheduleConflicts = new WeakMap<object, number>();
+class ScheduleConflict extends Error { constructor(currentRevision: number) { super("schedule revision conflict"); scheduleConflicts.set(this, currentRevision); } }
 function failure(error: unknown): Response {
+  const conflict = typeof error === "object" && error !== null ? scheduleConflicts.get(error) : undefined;
+  if (conflict !== undefined) {
+    const current = conflict;
+    return Response.json({ code: "revision_conflict", message: "The schedule changed. Reload before continuing.", ...(current >= 1 ? { currentRevision: current } : {}) }, { status: 409, headers: HEADERS });
+  }
   let code: FailureCode = "unavailable";
   try {
     // Internal errors are branded out of band: no public property/prototype can forge a code.
@@ -84,7 +94,9 @@ export interface PersonalRunEventsPort {
 }
 
 type Route =
-  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" }
+  | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" }
+  | { kind: "scheduleRuns"; id: string }
+  | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
   | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
   | { kind: "decideApproval"; id: string; approvalId: string };
@@ -96,6 +108,12 @@ function route(path: string, method: string): Route {
   if (path === TASKS && method === "POST") return { kind: "createTask" };
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
+  if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
+  const schedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/(runs|pause|resume|delete)$/.exec(path);
+  if (schedule) {
+    if (schedule[2] === "runs" && method === "GET") return { kind: "scheduleRuns", id: input(personalUuidSchema, schedule[1]) };
+    if (schedule[2] !== "runs" && method === "POST") return { kind: "scheduleAction", id: input(personalUuidSchema, schedule[1]), action: schedule[2] as "pause" | "resume" | "delete" };
+  }
   const account = /^\/api\/auth\/v1\/personal-accounts\/([^/]+)(?:\/(authorize|check))?$/.exec(path);
   if (account && (account[1] === "a1" || account[1] === "dws" || account[1] === "github")) {
     if (method === "DELETE" && account[2] === undefined) return { kind: "revoke", provider: account[1] };
@@ -159,11 +177,20 @@ function eventsQuery(url: URL): { after: number; limit: number } {
   return result;
 }
 
+/** The runs read takes `limit` (1-50), at most once, in canonical spelling. */
+function runsQuery(url: URL): number {
+  if (url.hash) fail("invalid_request");
+  if (!url.href.includes("?")) return 20;
+  const match = /^limit=([1-9][0-9]?)$/.exec(url.search.slice(1));
+  if (!match || Number(match[1]) > PERSONAL_SCHEDULE_RUNS_MAX) fail("invalid_request");
+  return Number(match[1]);
+}
+
 /** Only the task list takes a query: `limit` (1-100) and `filter`, each at most once, in canonical spelling. */
 function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter } {
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
-  if (selected.kind === "taskTrace" || selected.kind === "taskEvents") return { limit: 20 };
+  if (selected.kind === "taskTrace" || selected.kind === "taskEvents" || selected.kind === "scheduleRuns") return { limit: 20 };
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
   if (selected.kind !== "tasks") fail("invalid_request");
@@ -215,13 +242,14 @@ export class PersonalHttp {
   private readonly service: PersonalHttpService;
   private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
   private readonly runEvents: PersonalRunEventsPort | null;
+  private readonly schedules: PersonalSchedulesPort | null;
 
   /**
    * `agents` lists the Agents the caller may use (the chat directory projection). The route lives here, not in a separate
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort }) {
+  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -233,6 +261,7 @@ export class PersonalHttp {
     this.service = options.service;
     this.agents = options.agents ?? null;
     this.runEvents = options.runEvents ?? null;
+    this.schedules = options.schedules ?? null;
   }
 
   #user(request: Request, previous?: string): string {
@@ -245,6 +274,27 @@ export class PersonalHttp {
     if ((request.method !== "GET" || marker !== null) && marker !== user.userId) fail("account_changed");
     if (request.method !== "GET" && request.headers.get("origin") !== this.origin) fail("origin_rejected");
     return user.userId;
+  }
+
+  #schedules(): PersonalSchedulesPort {
+    if (this.schedules === null) fail("unavailable");
+    return this.schedules;
+  }
+  /** Maps schedule store errors: a foreign and a missing id are the same 404; a stale revision is a 409 carrying the current one. */
+  #scheduleCall<T>(fn: () => T): T {
+    try { return fn(); } catch (error) {
+      switch (ownErrorCode(error, PersonalScheduleError.prototype)) {
+        case "not_found": return fail("not_found");
+        case "invalid_input": return fail("invalid_request");
+        case "stale": throw new ScheduleConflict(typeof (error as PersonalScheduleError).currentRevision === "number" ? (error as PersonalScheduleError).currentRevision! : 0);
+      }
+      throw error;
+    }
+  }
+  /** The Agent's display name comes from the caller's own directory; an Agent the caller can no longer see stays unnamed. */
+  #named<T extends { agent: { ownerAccountId: string; agentId: string; name: string | null } }>(items: T[], userId: string): T[] {
+    const directory = this.agents === null ? [] : this.agents(userId);
+    return items.map(item => ({ ...item, agent: { ...item.agent, name: directory.find(agent => agent.ownerAccountId === item.agent.ownerAccountId && agent.agentId === item.agent.agentId)?.name ?? null } }));
   }
 
   async #body(request: Request, selected: Route, userId: string): Promise<unknown> {
@@ -310,7 +360,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS, SCHEDULES].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -343,6 +393,16 @@ export class PersonalHttp {
         case "tasks": return await reply(() => filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
         case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
         case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return cappedAgents(this.agents(userId), userId); }, personalAgentsSchema);
+        case "schedules": return await reply(async () => ({ schedules: this.#named(this.#schedules().list(userId), userId) }), personalSchedulesSchema);
+        case "scheduleRuns": {
+          const limit = runsQuery(url);
+          return await reply(async () => ({ runs: this.#scheduleCall(() => this.#schedules().runs(userId, selected.id, limit)) }), personalScheduleRunsSchema);
+        }
+        case "scheduleAction": {
+          const data = input(personalResumeSchema, body);
+          if (selected.action === "delete") return await reply(async () => { this.#scheduleCall(() => this.#schedules().act(userId, selected.id, "delete", data.expectedRevision)); }, z.void(), 204);
+          return await reply(async () => this.#named([this.#scheduleCall(() => this.#schedules().act(userId, selected.id, selected.action, data.expectedRevision))], userId)[0]!, personalScheduleSchema.refine(value => value.scheduleId === selected.id));
+        }
         case "task": return await reply(() => this.service.task(userId, selected.id), taskSchema);
         case "taskTrace": {
           const page = traceQuery(url);
