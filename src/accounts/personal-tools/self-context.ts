@@ -12,7 +12,7 @@ export const ALL_SELF_OPERATIONS = [
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
 const OWNER_ONLY = new Set(["update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
 
 export function selfOperationStatuses(input: {
@@ -42,6 +42,8 @@ export interface SelfContextInput {
   sourceProvider: SelfSourceProvider;
   machinesAvailable: boolean;
   defaultProviderSkills: boolean;
+  /** The schedule that produced a routine-origin run (not secret). */
+  scheduleId?: string;
   /** Set once this run applied an update_config; the run itself keeps `revision`. */
   latestRevision?: number;
   operations: readonly SelfOperationStatus[];
@@ -91,6 +93,7 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（当前执行路径不会挂载知识库）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
+    ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),
     "不确定时调用 agent_self.describe 获取最新状态；对配置的任何修改只对之后的运行生效，不影响当前这次运行。",
   ].join("\n");
 }

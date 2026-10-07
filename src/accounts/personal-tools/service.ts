@@ -44,6 +44,9 @@ import { MachineExecutionError, type MachineExecutionPort } from "../machine-pro
 import { describeSelf, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
+import { runScheduleOperation } from "./self-schedule.ts";
+import type { PersonalScheduleStore } from "./schedule-store.ts";
+import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
@@ -430,7 +433,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
   #implementedSelfOperations(): ReadonlySet<string> {
-    const ops = new Set<string>(["describe"]);
+    const ops = new Set<string>(["describe", ...SCHEDULE_OPERATIONS]);
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
     return ops;
@@ -682,6 +685,25 @@ export class PersonalToolsService implements PersonalHttpService {
       session = { key };
     }
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []));
+  }
+
+  /** The durable schedules of this service's control store (every method is scoped by user id). */
+  schedules(): PersonalScheduleStore { return this.#store.schedules(); }
+
+  /**
+   * Admits one scheduled occurrence as an ordinary personal task (same admission, policy, executor, approvals and trace).
+   * The source is a `routine` source unique per occurrence, so a re-fire of the same (schedule, time) is a no-op replay.
+   * The task page is the only destination: nothing is published to a conversation.
+   */
+  async admitScheduledTask(userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }): Promise<PersonalTaskView> {
+    if (this.#rehearsal) fail("UNAVAILABLE");
+    if (!/^[0-9a-f-]{36}$/u.test(input.scheduleId) || !Number.isSafeInteger(input.scheduledFor)) fail("INVALID_INPUT");
+    const occurrence = createHash("sha256").update(`${input.scheduleId}:${input.scheduledFor}`).digest("hex");
+    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: occurrence }, (data) => {
+      const policy = this.#resolveAgent(userId, data.agent);
+      if (policy === null) fail("UNAVAILABLE");
+      return { policy, source: { provider: "routine", connectionScope: `routine:${input.scheduleId}`, conversationId: userId, messageId: occurrence } };
+    });
   }
 
   setChannelPublisher(publisher: ChannelPublisherPort | null): void { this.#channelPublisher = publisher; }
@@ -966,6 +988,22 @@ export class PersonalToolsService implements PersonalHttpService {
               const current = error instanceof SelfExecutionError ? error.details?.current_revision : undefined;
               if (current !== undefined && (tracked.latestRevision === null || current > tracked.latestRevision)) tracked.latestRevision = current;
               this.#note(tracked, "task.self_management", `Agent 配置未修改：${code}`, { operation: "update_config", outcome: "refused", code }, "warn");
+              throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
+            }
+          }
+          if ((SCHEDULE_OPERATIONS as readonly string[]).includes(operation)) {
+            const mutating = operation !== "schedule_list" && operation !== "schedule_history";
+            const detail = (result: Record<string, unknown> | null, code?: string) => ({ operation, outcome: result === null ? "refused" : "applied", ...(code === undefined ? {} : { code }),
+              ...(result !== null && typeof result.schedule_id === "string" ? { schedule_id: result.schedule_id } : {}),
+              ...(result !== null && operation === "schedule_create" && typeof result.next_run_at === "string" ? { next_run_at: result.next_run_at } : {}) });
+            try {
+              if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
+              const result = await runScheduleOperation({ store: this.#store.schedules(), request: live(), userId: tracked.userId, requestId: tracked.requestId, operation: operation as never, args, now: Date.now() });
+              if (mutating) this.#note(tracked, "task.self_management", "定时任务已更新", detail(result));
+              return result as never;
+            } catch (error) {
+              const code = error instanceof SelfExecutionError ? error.code : "self_failed";
+              if (mutating) this.#note(tracked, "task.self_management", `定时任务未修改：${code}`, detail(null, code), "warn");
               throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
             }
           }

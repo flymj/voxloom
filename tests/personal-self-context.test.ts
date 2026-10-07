@@ -20,7 +20,7 @@ test("owner section names identity, model, effort, skills, resources and source"
 
 test("an owner of an interactive run sees update_config available", () => {
   const view = describeSelf(base);
-  expect(view.available_operations).toEqual(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
+  expect(view.available_operations).toEqual(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"]);
   expect(selfContextSection(base)).toContain("update_config");
 });
 
@@ -33,15 +33,22 @@ test("shared Agent names the owner and states it cannot be changed; operations c
   const view = describeSelf(input);
   expect(view.agent.ownership).toBe("shared");
   expect(view.agent.owner_display_name).toBe("Alice");
-  expect(view.available_operations).toEqual(["describe"]);
+  expect(view.available_operations).toEqual(["describe", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"]);
   expect(view.unavailable.find(row => row.op === "update_config")?.code).toBe("self_not_owner");
-  expect(view.unavailable.find(row => row.op === "schedule_create")?.code).toBe("self_unavailable");
+  expect(view.unavailable.find(row => row.op === "host_skills.install")?.code).toBe("self_not_owner");
 });
 
 test("routine-origin runs mark every write unavailable as self_scheduled_run", () => {
   const ops = selfOperationStatuses({ owned: true, sourceProvider: "routine" });
   expect(ops.filter(op => op.available).map(op => op.op)).toEqual(["describe"]);
   for (const op of ops.filter(row => row.op !== "describe")) expect(op.code).toBe("self_scheduled_run");
+});
+
+test("a routine-origin section names the schedule id that produced the run", () => {
+  const id = "33333333-3333-4333-8333-333333333333";
+  const text = selfContextSection({ ...base, sourceProvider: "routine", scheduleId: id, operations: selfOperationStatuses({ owned: true, sourceProvider: "routine" }) });
+  expect(text).toContain(`定时任务 ${id}`);
+  expect(selfContextSection(base)).not.toContain("定时任务 ");
 });
 
 test("text and projection never carry ids, scopes, message ids or paths", () => {

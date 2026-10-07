@@ -57,7 +57,8 @@ import { PersonalControlError } from "../accounts/personal-tools/control-validat
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
-import { loadTenantAgentDefinition } from "../accounts/personal-tools/agent-run.ts";
+import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
+import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { readSettings } from "../config/settings.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
@@ -604,6 +605,7 @@ export async function startAdminConsole(options: {
   let machineDirectory: AccountMachineDirectory | null = null;
   let channelCoordinator: ChannelTaskCoordinator | null = null;
   let channelLedger: ChannelTaskLedger | null = null;
+  let scheduleHost: PersonalScheduleHost | null = null;
   const closeChannelTasks = (): void => {
     channelCoordinator?.stop();
     channelCoordinator = null;
@@ -688,6 +690,18 @@ export async function startAdminConsole(options: {
         },
       });
       bindParentLinkRunEventsSink(personalService);
+      if (!rehearsal.enabled) {
+        const service = personalService;
+        scheduleHost = new PersonalScheduleHost({
+          store: service.schedules(),
+          admit: async (userId, input) => ({ requestId: (await service.admitScheduledTask(userId, input)).request.requestId }),
+          isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+          agents: userId => personalAgentViews(directory, userId),
+          loadAgent: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
+          resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },
+        });
+        scheduleHost.start();
+      }
       const callbacks = personalService.executorCallbacks();
       if (callbacks !== null) {
         executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root });
@@ -827,6 +841,7 @@ export async function startAdminConsole(options: {
         await server.stop(true);
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
         closeChannelTasks();
+        await scheduleHost?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
         await personalService?.drain().catch(() => {});
@@ -845,6 +860,7 @@ export async function startAdminConsole(options: {
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await stopServer?.();
     closeChannelTasks();
+    await scheduleHost?.stop();
     executorLink?.stop();
     stopDedicatedLinks();
     await personalService?.drain().catch(() => {});

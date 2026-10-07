@@ -1,6 +1,6 @@
 import { inProcess } from "@aerie/agent-core";
 import {
-  SELF_ERROR_CODES, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
+  SCHEDULE_OPERATIONS, SELF_ERROR_CODES, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
   type SelfErrorCode, type SelfOperation,
 } from "../accounts/personal-tools/self-protocol.ts";
 
@@ -14,6 +14,7 @@ const messages: Record<SelfErrorCode, string> = {
   self_stale_revision: "Agent 配置已被更新，请重新调用 agent_self.describe 后再试。",
   self_model_unavailable: "所选模型当前不可用。",
   self_unavailable: "自我管理在本次运行中不可用。",
+  self_schedule_limit: "定时任务数量已达上限（20 个），请先删除不用的。",
   self_cancelled: "自我管理操作已取消。",
   self_timed_out: "自我管理操作超时。",
   self_failed: "自我管理操作失败。",
@@ -45,7 +46,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config"] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS] }],
   };
 }
 
@@ -77,6 +78,22 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
           },
         },
       },
+      schedule_create: {
+        description: "为当前这个 Agent 创建一个定时任务：之后按计划自动以普通个人任务的方式运行 message（由系统按创建者当时有效的权限执行）。schedule 为 {kind:'once',at}、{kind:'interval',everySeconds(>=900),startAt?}、{kind:'daily',time:'HH:mm'} 或 {kind:'weekly',time:'HH:mm',daysOfWeek:[0-6]}，均可带 timezone（IANA，默认 Asia/Shanghai）；所有时间按该时区解释，用户给的时间有歧义时先问清时区。创建前先把计划摘要向用户确认。destination 目前只支持 task_page（结果出现在任务页）。返回 schedule_id、next_run_at、summary，原样转述给用户。每人最多 20 个。",
+        parameters: { type: "object", additionalProperties: false, required: ["message", "schedule"], properties: {
+          message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation"] } } },
+      },
+      schedule_list: { description: "列出你的定时任务及其 revision、状态和下次运行时间（用于获取 expected_revision）。", parameters: { type: "object", properties: {}, additionalProperties: false } },
+      schedule_update: {
+        description: "修改定时任务的 message、schedule 或 destination。expected_revision 来自 schedule_list；时间按 schedule 中的时区解释。返回新的 revision 与 next_run_at。",
+        parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision", "patch"], properties: {
+          schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 },
+          patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation"] } } } } },
+      },
+      schedule_pause: { description: "暂停定时任务。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
+      schedule_resume: { description: "恢复已暂停的定时任务，并重新计算下次运行时间。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
+      schedule_delete: { description: "删除定时任务。expected_revision 来自 schedule_list；删除前先向用户确认。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
+      schedule_history: { description: "查看定时任务最近的运行记录（最多 20 条）：每次是已创建任务还是被跳过及原因。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id"], properties: { schedule_id: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 20 } } } },
     },
     async invoke(context, operation, args) {
       if (context.signal.aborted) throw refusal("self_cancelled");
@@ -97,7 +114,9 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       try {
         const result = await options.invoke(record.runRef, invocation.data.operation, invocation.data.args, { signal: context.signal, deadlineAt: record.deadlineAt });
         if (context.signal.aborted || record.cancelled) throw refusal("self_cancelled");
-        const safe = (invocation.data.operation === "describe" ? selfDescribeResultSchema : selfUpdateConfigResultSchema).safeParse(result);
+        const resultSchema = invocation.data.operation === "describe" ? selfDescribeResultSchema
+          : invocation.data.operation === "update_config" ? selfUpdateConfigResultSchema : scheduleResultSchemas[invocation.data.operation];
+        const safe = resultSchema.safeParse(result);
         if (!safe.success) throw refusal("self_failed");
         return safe.data;
       } catch (error) {

@@ -44,7 +44,7 @@ import { LinkError } from "./link-protocol.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
-import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfResultSchema, selfUpdateConfigArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
@@ -123,6 +123,13 @@ export const linkSchemas = {
   selfParams: z.discriminatedUnion("operation", [
     z.object({ runRef, operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("update_config"), args: selfUpdateConfigArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_create"), args: scheduleCreateArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_list"), args: selfDescribeArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_update"), args: scheduleUpdateArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_pause"), args: scheduleRevisionArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_resume"), args: scheduleRevisionArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_delete"), args: scheduleRevisionArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("schedule_history"), args: scheduleHistoryArgsSchema }).strict(),
   ]),
   selfResult: selfResultSchema,
   skillsParams: z.object({

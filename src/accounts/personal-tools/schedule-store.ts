@@ -1,0 +1,222 @@
+/**
+ * Durable personal schedules (control-store schema v9). Every read and write is scoped by user id; a schedule of
+ * another user is indistinguishable from a missing one. Schedule math is the routines' own (src/automation/schedule.ts).
+ */
+import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { nextRoutineOccurrence, normalizeRoutineSchedule, summarizeRoutineSchedule, type RoutineSchedule } from "../../automation/schedule.ts";
+
+export const SCHEDULE_LIMIT = 20;
+export const SCHEDULE_MESSAGE_MAX = 8_192;
+/** Each occurrence is a full executor run, so personal schedules are slower than routines (which allow 60 s). */
+export const SCHEDULE_MIN_INTERVAL_SECONDS = 900;
+const MISSED_SCAN_LIMIT = 1_000;
+
+export type ScheduleDestination = { kind: "task_page" };
+export interface ScheduleRecord {
+  scheduleId: string; userId: string; ownerAccountId: string; agentId: string; message: string;
+  schedule: RoutineSchedule; timezone: string; destination: ScheduleDestination;
+  enabled: boolean; revision: number; nextRunAt: number | null; lastFiredAt: number | null;
+  createdFromRequestId: string; createdAt: number; updatedAt: number;
+}
+export type ScheduleRunOutcome = "pending" | "created" | "skipped";
+export interface ScheduleRun { scheduledFor: number; outcome: ScheduleRunOutcome; reason: string | null; requestId: string | null; createdAt: number }
+export interface DueOccurrence { schedule: ScheduleRecord; scheduledFor: number; missed: number }
+/** An occurrence made durable but not yet acted on. `schedule` is null once the schedule was deleted. */
+export interface PendingRun { scheduleId: string; scheduledFor: number; schedule: ScheduleRecord | null }
+
+export type PersonalScheduleErrorCode = "invalid_input" | "not_found" | "stale" | "schedule_limit";
+export class PersonalScheduleError extends Error {
+  constructor(readonly code: PersonalScheduleErrorCode, readonly currentRevision?: number) { super(code); this.name = "PersonalScheduleError"; }
+}
+const fail = (code: PersonalScheduleErrorCode, currentRevision?: number): never => { throw new PersonalScheduleError(code, currentRevision); };
+
+interface Row {
+  schedule_id: string; user_id: string; owner_account_id: string; agent_id: string; message: string; schedule_json: string; timezone: string;
+  destination_json: string; enabled: number; revision: number; next_run_at: number | null; last_fired_at: number | null;
+  created_from_request_id: string; created_at: number; updated_at: number;
+}
+function record(row: Row): ScheduleRecord {
+  return {
+    scheduleId: row.schedule_id, userId: row.user_id, ownerAccountId: row.owner_account_id, agentId: row.agent_id, message: row.message,
+    schedule: JSON.parse(row.schedule_json) as RoutineSchedule, timezone: row.timezone, destination: JSON.parse(row.destination_json) as ScheduleDestination,
+    enabled: row.enabled === 1, revision: row.revision, nextRunAt: row.next_run_at, lastFiredAt: row.last_fired_at,
+    createdFromRequestId: row.created_from_request_id, createdAt: row.created_at, updatedAt: row.updated_at,
+  };
+}
+function checkedMessage(message: unknown): string {
+  if (typeof message !== "string" || message.trim() === "" || message.length > SCHEDULE_MESSAGE_MAX || !message.isWellFormed()
+    || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(message)) return fail("invalid_input");
+  return message;
+}
+function checkedSchedule(input: unknown, now: number): RoutineSchedule {
+  let schedule: RoutineSchedule;
+  try { schedule = normalizeRoutineSchedule(input, now); } catch { return fail("invalid_input"); }
+  if (schedule.kind === "interval" && schedule.everySeconds < SCHEDULE_MIN_INTERVAL_SECONDS) return fail("invalid_input");
+  return schedule;
+}
+function checkedDestination(input: unknown): ScheduleDestination {
+  if (typeof input !== "object" || input === null || (input as { kind?: unknown }).kind !== "task_page" || Object.keys(input).length !== 1) return fail("invalid_input");
+  return { kind: "task_page" };
+}
+const text = (value: unknown, max = 256): string => {
+  if (typeof value !== "string" || value === "" || value.length > max || !value.isWellFormed()) return fail("invalid_input");
+  return value;
+};
+
+/** `2026-10-07T09:00:00+08:00`: the instant written in the schedule's own timezone. */
+export function isoWithZone(instant: number, timezone: string): string {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(instant).map(part => [part.type, part.value]));
+  const wall = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), Number(parts.hour), Number(parts.minute), Number(parts.second));
+  const offsetMinutes = Math.round((wall - Math.floor(instant / 1000) * 1000) / 60_000);
+  const sign = offsetMinutes < 0 ? "-" : "+";
+  const abs = Math.abs(offsetMinutes);
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${sign}${String(Math.floor(abs / 60)).padStart(2, "0")}:${String(abs % 60).padStart(2, "0")}`;
+}
+export function describeSchedule(record: ScheduleRecord): string { return summarizeRoutineSchedule(record.schedule); }
+
+export class PersonalScheduleStore {
+  readonly #db: Database;
+  constructor(db: Database) { this.#db = db; }
+
+  #row(userId: string, scheduleId: string): Row | null {
+    return this.#db.query<Row, [string, string]>("SELECT * FROM personal_schedules WHERE schedule_id=? AND user_id=? AND deleted_at IS NULL").get(scheduleId, userId);
+  }
+  /** Missing, deleted and foreign schedules are all not_found; a stale revision reports the current one. */
+  #cas(userId: string, scheduleId: string, expectedRevision: number): Row {
+    const row = this.#row(userId, scheduleId);
+    if (row === null) return fail("not_found");
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return fail("invalid_input");
+    if (row.revision !== expectedRevision) return fail("stale", row.revision);
+    return row;
+  }
+
+  create(input: { userId: string; ownerAccountId: string; agentId: string; message: unknown; schedule: unknown; destination: unknown; createdFromRequestId: string; now: number }): ScheduleRecord {
+    const message = checkedMessage(input.message);
+    const schedule = checkedSchedule(input.schedule, input.now);
+    const destination = checkedDestination(input.destination);
+    const userId = text(input.userId), owner = text(input.ownerAccountId), agentId = text(input.agentId), requestId = text(input.createdFromRequestId);
+    return this.#db.transaction(() => {
+      const live = this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL").get(userId)!.n;
+      if (live >= SCHEDULE_LIMIT) return fail("schedule_limit");
+      const scheduleId = randomUUID();
+      const next = nextRoutineOccurrence(schedule, input.now);
+      this.#db.query(`INSERT INTO personal_schedules(schedule_id,user_id,owner_account_id,agent_id,message,schedule_json,timezone,destination_json,enabled,revision,next_run_at,last_fired_at,created_from_request_id,created_at,updated_at,deleted_at)
+        VALUES(?,?,?,?,?,?,?,?,1,1,?,NULL,?,?,?,NULL)`).run(scheduleId, userId, owner, agentId, message, JSON.stringify(schedule), schedule.timezone, JSON.stringify(destination), next, requestId, input.now, input.now);
+      return record(this.#row(userId, scheduleId)!);
+    }).immediate();
+  }
+  get(userId: string, scheduleId: string): ScheduleRecord | null {
+    const row = this.#row(userId, scheduleId);
+    return row === null ? null : record(row);
+  }
+  list(userId: string): ScheduleRecord[] {
+    return this.#db.query<Row, [string]>("SELECT * FROM personal_schedules WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at,schedule_id").all(userId).map(record);
+  }
+  update(userId: string, scheduleId: string, expectedRevision: number, patch: { message?: unknown; schedule?: unknown; destination?: unknown }, now: number): ScheduleRecord {
+    return this.#db.transaction(() => {
+      const row = this.#cas(userId, scheduleId, expectedRevision);
+      if (patch.message === undefined && patch.schedule === undefined && patch.destination === undefined) return fail("invalid_input");
+      const message = patch.message === undefined ? row.message : checkedMessage(patch.message);
+      const schedule = patch.schedule === undefined ? (JSON.parse(row.schedule_json) as RoutineSchedule) : checkedSchedule(patch.schedule, now);
+      const destination = patch.destination === undefined ? (JSON.parse(row.destination_json) as ScheduleDestination) : checkedDestination(patch.destination);
+      const next = row.enabled === 1 ? nextRoutineOccurrence(schedule, now) : null;
+      this.#db.query("UPDATE personal_schedules SET message=?,schedule_json=?,timezone=?,destination_json=?,next_run_at=?,revision=revision+1,updated_at=? WHERE schedule_id=?")
+        .run(message, JSON.stringify(schedule), schedule.timezone, JSON.stringify(destination), next, now, scheduleId);
+      return record(this.#row(userId, scheduleId)!);
+    }).immediate();
+  }
+  setEnabled(userId: string, scheduleId: string, expectedRevision: number, enabled: boolean, now: number): ScheduleRecord {
+    return this.#db.transaction(() => {
+      const row = this.#cas(userId, scheduleId, expectedRevision);
+      let next: number | null = null;
+      if (enabled) {
+        next = nextRoutineOccurrence(JSON.parse(row.schedule_json) as RoutineSchedule, now);
+        if (next === null) return fail("invalid_input"); // an expired once schedule has nothing left to run
+      }
+      this.#db.query("UPDATE personal_schedules SET enabled=?,next_run_at=?,revision=revision+1,updated_at=? WHERE schedule_id=?").run(enabled ? 1 : 0, next, now, scheduleId);
+      return record(this.#row(userId, scheduleId)!);
+    }).immediate();
+  }
+  remove(userId: string, scheduleId: string, expectedRevision: number, now: number): ScheduleRecord {
+    return this.#db.transaction(() => {
+      const row = this.#cas(userId, scheduleId, expectedRevision);
+      this.#db.query("UPDATE personal_schedules SET enabled=0,next_run_at=NULL,revision=revision+1,updated_at=?,deleted_at=? WHERE schedule_id=?").run(now, now, scheduleId);
+      return record({ ...row, enabled: 0, next_run_at: null, revision: row.revision + 1, updated_at: now });
+    }).immediate();
+  }
+  /** A disabled user pauses every live schedule they own. */
+  pauseUser(userId: string, now: number): number {
+    return this.#db.query("UPDATE personal_schedules SET enabled=0,next_run_at=NULL,revision=revision+1,updated_at=? WHERE user_id=? AND enabled=1 AND deleted_at IS NULL").run(now, userId).changes;
+  }
+
+  /**
+   * Due schedules, advanced in the same transaction: recurring schedules move to their next occurrence after `now`, a once
+   * schedule clears. Occurrences missed while nobody was polling collapse to the latest one; the earlier ones are recorded.
+   */
+  materializeDue(now: number, limit = 50): DueOccurrence[] {
+    return this.#db.transaction(() => {
+      const rows = this.#db.query<Row, [number, number]>("SELECT * FROM personal_schedules WHERE enabled=1 AND deleted_at IS NULL AND next_run_at IS NOT NULL AND next_run_at<=? ORDER BY next_run_at,schedule_id LIMIT ?").all(now, limit);
+      const due: DueOccurrence[] = [];
+      for (const row of rows) {
+        const schedule = JSON.parse(row.schedule_json) as RoutineSchedule;
+        const occurrences = [row.next_run_at!];
+        for (let cursor = row.next_run_at!; occurrences.length < MISSED_SCAN_LIMIT;) {
+          const next = nextRoutineOccurrence(schedule, cursor);
+          if (next === null || next > now) break;
+          occurrences.push(next); cursor = next;
+        }
+        const latest = occurrences[occurrences.length - 1]!;
+        const next = nextRoutineOccurrence(schedule, now);
+        this.#db.query("UPDATE personal_schedules SET next_run_at=?,last_fired_at=?,updated_at=? WHERE schedule_id=?").run(next, latest, now, row.schedule_id);
+        for (const missed of occurrences.slice(0, -1)) this.#insertRun(row.schedule_id, missed, "skipped", { reason: "missed_while_down" }, now);
+        // Durable before it is acted on: a crash after this commit leaves a pending row the next tick picks up.
+        this.#insertRun(row.schedule_id, latest, "pending", {}, now);
+        due.push({ schedule: record({ ...row, next_run_at: next, last_fired_at: latest }), scheduledFor: latest, missed: occurrences.length - 1 });
+      }
+      return due;
+    }).immediate();
+  }
+  #insertRun(scheduleId: string, scheduledFor: number, outcome: ScheduleRunOutcome, detail: { requestId?: string; reason?: string }, now: number): boolean {
+    return this.#db.query("INSERT OR IGNORE INTO personal_schedule_runs(schedule_id,scheduled_for,outcome,request_id,reason,created_at) VALUES(?,?,?,?,?,?)")
+      .run(scheduleId, scheduledFor, outcome, detail.requestId ?? null, detail.reason ?? null, now).changes === 1;
+  }
+  /** Pending occurrences, oldest first, each with its schedule as it is now (null when deleted). */
+  listPending(limit: number): PendingRun[] {
+    return this.#db.query<{ schedule_id: string; scheduled_for: number }, [number]>("SELECT schedule_id,scheduled_for FROM personal_schedule_runs WHERE outcome='pending' ORDER BY scheduled_for,schedule_id LIMIT ?")
+      .all(Math.max(1, Math.trunc(limit))).map(run => {
+        const row = this.#db.query<Row, [string]>("SELECT * FROM personal_schedules WHERE schedule_id=? AND deleted_at IS NULL").get(run.schedule_id);
+        return { scheduleId: run.schedule_id, scheduledFor: run.scheduled_for, schedule: row === null ? null : record(row) };
+      });
+  }
+  /** Resolves a pending occurrence once. False when it was not pending (already resolved or unknown): a no-op. */
+  resolveRun(scheduleId: string, scheduledFor: number, outcome: "created" | "skipped", detail: { requestId?: string; reason?: string }, _now: number): boolean {
+    return this.#db.query("UPDATE personal_schedule_runs SET outcome=?,request_id=?,reason=? WHERE schedule_id=? AND scheduled_for=? AND outcome='pending'")
+      .run(outcome, detail.requestId ?? null, detail.reason ?? null, scheduleId, scheduledFor).changes === 1;
+  }
+  listRuns(userId: string, scheduleId: string, limit: number): ScheduleRun[] {
+    if (this.#row(userId, scheduleId) === null) return [];
+    const bounded = Math.min(Math.max(1, Math.trunc(limit)), 20);
+    return this.#db.query<{ scheduled_for: number; outcome: ScheduleRunOutcome; reason: string | null; request_id: string | null; created_at: number }, [string, number]>(
+      "SELECT scheduled_for,outcome,reason,request_id,created_at FROM personal_schedule_runs WHERE schedule_id=? ORDER BY scheduled_for DESC LIMIT ?").all(scheduleId, bounded)
+      .map(row => ({ scheduledFor: row.scheduled_for, outcome: row.outcome, reason: row.reason, requestId: row.request_id, createdAt: row.created_at }));
+  }
+}
+
+export const PERSONAL_SCHEDULE_SCHEMA = `
+CREATE TABLE personal_schedules (
+  schedule_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, owner_account_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  message TEXT NOT NULL, schedule_json TEXT NOT NULL, timezone TEXT NOT NULL, destination_json TEXT NOT NULL,
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+  next_run_at INTEGER, last_fired_at INTEGER, created_from_request_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER
+);
+CREATE INDEX personal_schedules_due ON personal_schedules(enabled,next_run_at);
+CREATE INDEX personal_schedules_user ON personal_schedules(user_id,deleted_at);
+CREATE TABLE personal_schedule_runs (
+  schedule_id TEXT NOT NULL REFERENCES personal_schedules(schedule_id), scheduled_for INTEGER NOT NULL,
+  outcome TEXT NOT NULL CHECK(outcome IN ('pending','created','skipped')), request_id TEXT, reason TEXT, created_at INTEGER NOT NULL,
+  PRIMARY KEY(schedule_id, scheduled_for)
+);
+`;
