@@ -20,6 +20,7 @@ import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
 import type { TelemetrySource } from "../telemetry/store.ts";
 import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
+import { hostSkillScopeRoots } from "../skills/host-skills.ts";
 import { mergeDefaultProviderScope, resolveDefaultProviderSkillRootsForRoot } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
@@ -1992,7 +1993,7 @@ export class RuntimeHost implements CodingRuntimePort {
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const skillScope = mergeDefaultProviderScope(
       customSkillScope.roots,
-      this.#defaultProviderSkillRoots(),
+      [...this.#defaultProviderSkillRoots(), ...hostSkillScopeRoots(this.#paths.root, input.hostCapabilityBinding)],
     );
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);

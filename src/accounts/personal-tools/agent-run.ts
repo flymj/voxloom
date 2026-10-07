@@ -15,6 +15,8 @@ import { readManagedProviderProvisions } from "../provision-connection.ts";
 import { buildExecutorModelConfig } from "../../executor/link-server.ts";
 import { readPrivateModelRoute, type PrivateModelRoute } from "../private-model-route.ts";
 import type { PersonalRequestAgent, PersonalRequestSource } from "./model.ts";
+import { resolveDefaultProviderSkillRootsForRoot } from "../../skills/default-provider-skills.ts";
+import { selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
   "This is the owner's private task. Personal account actions go through personal_tools; write actions wait for the owner's confirmation in the Console. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State what you are doing, what you found, and what comes next; do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
@@ -42,7 +44,17 @@ export const loadTenantAgentDefinition: PersonalAgentLoader = (paths, agent) => 
   try { return registry.getAgent(agent.agentId); } catch { return null; } finally { registry.close(); }
 };
 
+/** Trusted facts for the `关于你自己` section; absent for callers that do not give the run a self capability. */
+export interface PersonalSelfOptions {
+  /** The initiating user; ownership is `agent.ownerAccountId === userId`. Never rendered. */
+  userId: string;
+  ownerDisplayName?: string | null;
+  machinesAvailable: boolean;
+}
+
 export interface PersonalAgentRun {
+  /** The self-context inputs behind the injected section; `describe` re-derives ownership and source from the live request. */
+  self?: SelfContextInput;
   input: GenericRunInput;
   maxWallSeconds: number;
   privateRoute?: PrivateModelRoute | null;
@@ -70,6 +82,7 @@ export function buildPersonalAgentRun(options: {
    * task (演练模式) needs no verified boundary to run, but it only gets `["read","write"]` when the executor is trusted (explicit local mode or a verified isolated boundary).
    */
   executorVerified?: boolean;
+  self?: PersonalSelfOptions;
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
   if (definition === null || !definition.enabled || definition.kind !== "local"
@@ -106,9 +119,24 @@ export function buildPersonalAgentRun(options: {
       if (privateRoute === null) throw new Error("personal_model_unavailable");
     }
   }
+  let self: SelfContextInput | undefined;
+  if (options.self !== undefined) {
+    const sourceProvider = options.source?.provider ?? "web";
+    const owned = options.agent.ownerAccountId === options.self.userId;
+    let defaultProviderSkills = false;
+    try { defaultProviderSkills = resolveDefaultProviderSkillRootsForRoot(options.paths.root).length > 0; } catch { /* bundle not deployed */ }
+    self = {
+      displayName: definition.displayName, agentId: definition.agentId, revision: definition.revision, modelId,
+      thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
+      knowledgeBaseCount: definition.knowloomKbs.length, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
+      sourceProvider, machinesAvailable: options.self.machinesAvailable, defaultProviderSkills,
+      operations: selfOperationStatuses({ owned, sourceProvider }),
+    };
+  }
   return {
     maxWallSeconds,
     privateRoute,
+    ...(self === undefined ? {} : { self }),
     input: {
       correlationId: options.correlationId,
       sessionScopeId: `personal:${options.requestId}`,
@@ -120,7 +148,8 @@ export function buildPersonalAgentRun(options: {
       skills: definition.skills,
       // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
       requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
-      instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : [])],
+      instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
+        ...(self === undefined ? [] : [selfContextSection(self)])],
       modelId,
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,

@@ -230,6 +230,20 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(JSON.stringify(f.calls.dispatch)).not.toMatch(/credentials|identityFile|knownHostsFile|machine-directory/);
     noInProcessRuntime();
   }, 120_000);
+  test("agent_self.describe answers from the tracked run for a shared Agent and leaks no identifiers", async () => {
+    const f = await fixture({ scripts: { "MARK-SELF": [{ tool: "named", match: /agent_self.*describe/u, args: () => ({}) }] } });
+    const otherOwner = "22222222-2222-4222-8222-222222222222";
+    const input = f.input("MARK-SELF");
+    const task = await f.service.createTask(A, { ...input, agent: { ...input.agent, ownerAccountId: otherOwner } });
+    expect((await f.until(task.request.requestId, view => view.status === "completed")).status).toBe("completed");
+    const results = f.upstream.log.toolResults.join(" ");
+    expect(results).toContain("shared");
+    expect(results).toContain("fixture.model");
+    expect(results).toContain("self_not_owner");
+    expect(results).not.toContain(otherOwner);
+    expect(f.upstream.log.toolNames.has("NO_MATCH:agent_self.*describe")).toBe(false);
+    noInProcessRuntime();
+  }, 120_000);
   test("personal read completes; no workspace identity is sent; the upstream key stays admin-side; nothing runs in-process", async () => {
     const f = await fixture({ scripts: { "MARK-1": [SEARCH] } });
     const created = await f.service.createTask(A, f.input("MARK-1"));
@@ -299,6 +313,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     for (const n of ["read_file", "write_file", "bash"]) expect(names).toContain(n);
     expect(names.some((n) => n.startsWith("personal_tools_execute"))).toBe(true);
     expect(names).toContain("ask_user_question");
+    expect(names.some((n) => /agent_self.*describe/u.test(n))).toBe(true);
     noInProcessRuntime();
   }, 180_000);
 

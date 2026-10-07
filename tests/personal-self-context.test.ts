@@ -1,0 +1,49 @@
+import { expect, test } from "bun:test";
+import { describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "../src/accounts/personal-tools/self-context.ts";
+
+const base: SelfContextInput = {
+  displayName: "Mine", agentId: "agent-1", revision: 4, modelId: "genius.model", thinkingEffort: "high",
+  skillNames: ["alpha-skill", "beta-skill"], knowledgeBaseCount: 2, owned: true, ownerDisplayName: null,
+  sourceProvider: "web", machinesAvailable: true, defaultProviderSkills: true,
+  operations: selfOperationStatuses({ owned: true, sourceProvider: "web" }),
+};
+
+test("owner section names identity, model, effort, skills, resources and source", () => {
+  const text = selfContextSection(base);
+  expect(text).toContain("关于你自己");
+  for (const part of ["Mine", "agent-1", "4", "genius.model", "high", "alpha-skill", "beta-skill", "DWS/a1", "web"]) expect(text).toContain(part);
+  expect(text).toContain("由你的使用者拥有");
+  expect(text).toContain("2");
+  expect(text).toMatch(/知识库/);
+  expect(text).toContain("agent_self.describe");
+});
+
+test("shared Agent names the owner and states it cannot be changed; operations carry reasons", () => {
+  const input = { ...base, owned: false, ownerDisplayName: "Alice", operations: selfOperationStatuses({ owned: false, sourceProvider: "dingtalk" }), sourceProvider: "dingtalk" as const };
+  const text = selfContextSection(input);
+  expect(text).toContain("共享 Agent（所有者：Alice）");
+  expect(text).toContain("不能修改");
+  expect(text).toContain("self_not_owner");
+  const view = describeSelf(input);
+  expect(view.agent.ownership).toBe("shared");
+  expect(view.agent.owner_display_name).toBe("Alice");
+  expect(view.available_operations).toEqual(["describe"]);
+  expect(view.unavailable.find(row => row.op === "update_config")?.code).toBe("self_not_owner");
+  expect(view.unavailable.find(row => row.op === "schedule_create")?.code).toBe("self_unavailable");
+});
+
+test("routine-origin runs mark every write unavailable as self_scheduled_run", () => {
+  const ops = selfOperationStatuses({ owned: true, sourceProvider: "routine" });
+  expect(ops.filter(op => op.available).map(op => op.op)).toEqual(["describe"]);
+  for (const op of ops.filter(row => row.op !== "describe")) expect(op.code).toBe("self_scheduled_run");
+});
+
+test("text and projection never carry ids, scopes, message ids or paths", () => {
+  const text = selfContextSection({ ...base, skillNames: [], defaultProviderSkills: false, machinesAvailable: false });
+  expect(text).not.toMatch(/\/(home|workspace|tmp|users)\b/);
+  expect(text).not.toMatch(/connectionScope|messageId|accountId|ownerAccountId/);
+  expect(text).toContain("无");
+  const json = JSON.stringify(describeSelf(base));
+  expect(json).not.toMatch(/connection|message_id|account_id|\/workspace/);
+  expect(describeSelf(base).resources).toEqual({ knowledge_bases: 2, knowledge_attached: false, machines_available: true });
+});

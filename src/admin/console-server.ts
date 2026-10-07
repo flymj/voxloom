@@ -611,6 +611,7 @@ export async function startAdminConsole(options: {
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
         machines: userId => machines.forUser(userId),
+        ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths, executor: {
