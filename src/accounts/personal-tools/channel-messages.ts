@@ -79,10 +79,10 @@ export type GroupSafeKind = "question" | "result";
 export function groupSafeStatus(kind: GroupSafeKind, taskShortId: string, delivery: "console" | "private" = "console"): string {
   if (delivery === "private") {
     return kind === "result"
-      ? `任务 ${taskShortId} 已完成，完整结果已私信发给发起人。`
+      ? `任务 ${taskShortId} 本轮运行已结束，完整结果已私信发给发起人。`
       : `任务 ${taskShortId} 在等发起人的回复，详情已私信发给发起人。`;
   }
   return kind === "result"
-    ? `任务 ${taskShortId} 已完成，结果请在 Console「我的任务」查看。`
+    ? `任务 ${taskShortId} 本轮运行已结束，结果请在 Console「我的任务」查看。`
     : `任务 ${taskShortId} 在等你的回复，请在 Console「我的任务」查看并回复。`;
 }

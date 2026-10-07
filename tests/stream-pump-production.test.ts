@@ -119,7 +119,7 @@ test("eight unknown terminal send failures release the claim for finalized fallb
   expect(f.ledger.streamRecord(f.id)?.fallbackState).toBe("sent");
 });
 
-for (const [code, label, error] of [["completed", "任务已完成", false], ["failed", "任务失败", true], ["cancelled", "任务已取消", false]] as const) {
+for (const [code, label, error] of [["completed", "本轮运行已结束", false], ["failed", "任务失败", true], ["cancelled", "任务已取消", false]] as const) {
   test(`terminal ${code} has a clear final card state`, async () => {
     const f = fixture(); f.publish(1, "Partial or final text", true, code); f.pump(); await f.tick();
     expect(f.calls.at(-1)?.content).toContain(label);

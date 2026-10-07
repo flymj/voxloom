@@ -130,8 +130,9 @@ export class MachineExecutionBroker implements MachineExecutionPort {
   }
 
   #target(args: MachineExecArgs): ExecutionTarget {
-    const target = this.#dependencies.registry.getTarget(args.targetId);
-    if (!target || !target.enabled || target.retiredAt !== null) throw new MachineExecutionError("machine_unavailable");
+    const target = this.#dependencies.registry.getTarget(args.targetId, { includeRetired: true });
+    if (!target) throw new MachineExecutionError("machine_target_unknown");
+    if (!target.enabled || target.retiredAt !== null) throw new MachineExecutionError("machine_unavailable");
     if (target.configVersion !== args.configVersion) throw new MachineExecutionError("machine_config_changed");
     return target;
   }

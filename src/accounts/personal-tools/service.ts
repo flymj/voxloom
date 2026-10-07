@@ -8,7 +8,7 @@ import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
-import { buildPersonalAgentRun, type PersonalAgentLoader } from "./agent-run.ts";
+import { buildPersonalAgentRun, type PersonalAgentLoader, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
@@ -530,7 +530,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * Admits a task a channel (DingTalk) sender asked for. The caller has already resolved the sender to `userId`, validated the
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
    */
-  async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; session?: { key: string } }): Promise<PersonalTaskView> {
+  async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; resultDelivery?: ResultDeliveryHint; session?: { key: string } }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk") fail("INVALID_INPUT");
     if (this.#rehearsal) fail("UNAVAILABLE");
     let session: { key: string } | undefined;
@@ -539,7 +539,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (typeof key !== "string" || !SESSION_KEY.test(key)) fail("INVALID_INPUT");
       session = { key };
     }
-    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session);
+    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery);
   }
 
   /** One host trace step on a channel task. The kind is always in the `channel.` namespace. */
@@ -579,7 +579,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const gate = await this.#gate();
     const gateOpen = gate === "open";
@@ -594,7 +594,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, resultDelivery);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
@@ -607,7 +607,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return view;
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, resultDelivery?: ResultDeliveryHint): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -645,7 +645,7 @@ export class PersonalToolsService implements PersonalHttpService {
     let input: GenericRunInput;
     try {
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
-        agent: request.agent, message, adminWorkspace: this.#inProcess !== null,
+        agent: request.agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified, ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
@@ -958,7 +958,7 @@ export class PersonalToolsService implements PersonalHttpService {
       await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;
-    this.#note(tracked, "task.finished", final === "completed" ? "任务完成" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
+    this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
       { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
       final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");
     tracked.waitingForInput = false; tracked.question = null;

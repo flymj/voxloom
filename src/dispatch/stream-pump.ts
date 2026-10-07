@@ -428,7 +428,7 @@ export class StreamDeliveryPump {
 
   #terminalText(record: StreamRecordView): string {
     const code = this.#terminalCode(record);
-    return code === null ? "任务已结束" : code === "completed" ? "任务已完成" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
+    return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
   }
 

@@ -14,7 +14,7 @@ const buttons = (h: any) => h.page.node.querySelectorAll("button").map((b: any) 
 async function click(h: any, text: string) { h.button(text).click(); await flush(); }
 const reading = (value: any) => async (p: string, o?: any) => o?.method ? undefined : p.includes("/events?") ? { events: [], next: null } : p.includes("personal-tasks?") ? [value] : p.endsWith("/summary") ? { all: 1, attention: 0, running: 1, done: 0 } : p === "/api/auth/v1/agents" ? [] : value;
 
-const copy: Record<string, string> = { waiting_for_account: "工作账号", waiting_for_approval: "具体操作等待你确认", waiting_for_input: "需要你回复", queued: "已排队", running: "执行中", completed: "执行已完成", failed: "执行失败", cancelled: "执行已取消", unknown: "无法确认", unavailable: "执行功能暂不可用" };
+const copy: Record<string, string> = { waiting_for_account: "工作账号", waiting_for_approval: "具体操作等待你确认", waiting_for_input: "需要你回复", queued: "已排队", running: "执行中", completed: "本轮运行已结束", failed: "执行失败", cancelled: "执行已取消", unknown: "无法确认", unavailable: "执行功能暂不可用" };
 for (const status of Object.keys(copy)) test(`status ${status} has its own copy; only unavailable keeps the unavailable note`, async () => {
   const h = await open(reading(task(status, status === "waiting_for_input" ? { question: "Which project?" } : {})));
   expect(h.page.node.textContent).toContain(copy[status]!);

@@ -77,7 +77,7 @@ describe("detail page live panel", () => {
   test("a live task mounts the panel and pages the event log once", async () => {
     const h = await openPage({ pages: { 0: withSource({ events: [logged(1, { kind: "status", code: "running" }), logged(2, { kind: "stage", code: "reply_started" })], next: 2 }) } });
     expect(eventCalls(h)).toEqual([pagePath(0), pagePath(2)]);
-    expect(panelText(h)).toContain("正在整理回答");
+    expect(panelText(h)).toContain("正在处理下一步");
     expect(panelText(h)).toContain("自动刷新中");
     expect(h.page.node.textContent).not.toContain("正在执行中");
   });
@@ -87,7 +87,7 @@ describe("detail page live panel", () => {
       3: withSource({ events: [logged(4, { kind: "body.commit", outputId: "o1", text: "最终回答" }), logged(5, { kind: "question", text: "哪个项目?" }), logged(6, { kind: "terminal", code: "completed", resultOutputId: "o1" })], next: null }),
     } });
     expect(panelText(h)).toContain("正在调用工具"); expect(panelText(h)).toContain("最终回答");
-    expect(panelText(h)).toContain("哪个项目?"); expect(panelText(h)).toContain("已完成");
+    expect(panelText(h)).toContain("哪个项目?"); expect(panelText(h)).toContain("本轮运行已结束");
     expect(panelText(h)).not.toContain("生成中");
   });
   test("an uncommitted draft stays visible with the follow hint", async () => {
@@ -113,7 +113,7 @@ describe("detail page live panel", () => {
   test("a terminal event ends the follow and reloads the task exactly once", async () => {
     const h = await openPage({ pages: { 0: withSource({ events: [logged(1, { kind: "stage", code: "run_started" }), logged(2, { kind: "terminal", code: "completed" })], next: null }) } });
     await tick(20); await flush();
-    expect(panelText(h)).toContain("已完成");
+    expect(panelText(h)).toContain("本轮运行已结束");
     expect(taskCalls(h)).toBe(2);
     await tick(20); await flush();
     expect(taskCalls(h)).toBe(2);
@@ -129,7 +129,7 @@ describe("detail page live panel", () => {
     const before = taskCalls(h); expect(before).toBeGreaterThanOrEqual(3);
     round = 2; status = "running"; await h.page.refresh(); await flush(); await tick(20); await flush();
     expect(taskCalls(h)).toBeGreaterThanOrEqual(before + 2);
-    expect(panelText(h)).toContain("已完成");
+    expect(panelText(h)).toContain("本轮运行已结束");
   });
   test("a new round under a still-live server re-arms through the revision key", async () => {
     let round = 1, revision = 5;
@@ -140,7 +140,7 @@ describe("detail page live panel", () => {
     expect(taskCalls(h)).toBe(2);
     round = 2; revision = 6; await h.page.refresh(); await flush(); await tick(20); await flush();
     expect(taskCalls(h)).toBeGreaterThanOrEqual(4);
-    expect(panelText(h)).toContain("已完成");
+    expect(panelText(h)).toContain("本轮运行已结束");
   });
   test("a finished task mounts no panel and reads no events", async () => {
     const h = await openPage({ status: "completed", extra: { result: { text: "结果", completedAt: Date.now() } } });

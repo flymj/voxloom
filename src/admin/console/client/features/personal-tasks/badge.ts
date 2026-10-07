@@ -11,7 +11,7 @@ const byState: Record<TaskState, TaskBadge> = {
   waiting_for_input: { label: "待回复", tone: "wait" },
   queued: { label: "进行中", tone: "" },
   running: { label: "进行中", tone: "" },
-  completed: { label: "已完成", tone: "good" },
+  completed: { label: "运行已结束", tone: "" },
   failed: { label: "已停止", tone: "" },
   cancelled: { label: "已停止", tone: "" },
   unknown: { label: "状态未知", tone: "" },

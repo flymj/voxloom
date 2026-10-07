@@ -7,7 +7,7 @@ export const STATUS_LABELS: Readonly<Record<string, string>> = {
 };
 /** Client-side wording for the server terminal codes; unknown codes show raw. */
 export const TERMINAL_LABELS: Readonly<Record<string, string>> = {
-  completed: "已完成", failed: "执行失败", cancelled: "已取消", not_started: "未开始执行", stream_lost: "实时连接中断", partial: "部分完成",
+  completed: "本轮运行已结束", failed: "执行失败", cancelled: "已取消", not_started: "未开始执行", stream_lost: "实时连接中断", partial: "部分完成",
 };
 const PAGE_ERROR_TEXT: Record<StreamPageError, string> = {
   forbidden: "无权读取此任务的实时事件。",
