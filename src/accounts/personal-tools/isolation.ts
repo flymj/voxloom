@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 
 export type PersonalIsolationPlatform = "darwin" | "linux";
@@ -19,7 +19,7 @@ interface CommonInput {
  * <private-host-root>/<account-id>/{a1|dws}/generation-<positive integer>.
  */
 export type PersonalIsolationInput = CommonInput & (
-  | { kind: "runtime"; authRoot?: never; modelProxyEndpoints?: readonly PersonalLoopbackEndpoint[]; authLoopbackListener?: never }
+  | { kind: "runtime"; authRoot?: never; modelProxyEndpoints?: readonly PersonalLoopbackEndpoint[]; authLoopbackListener?: never; codeAliases?: readonly (readonly string[])[] }
   | { kind: "credential-cli"; authRoot: string; modelProxyEndpoints?: never; authLoopbackListener?: PersonalLoopbackEndpoint }
 );
 export interface PreparedPersonalIsolation { command: string[]; environment: Record<string, string>; cwd: string }
@@ -38,7 +38,7 @@ export interface PersonalIsolationCapabilities {
 
 const MAC_LIBRARIES = ["/usr/lib", "/System/Library/Frameworks", "/System/Library/PrivateFrameworks", "/System/Library/dyld", "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"];
 const LINUX_LIBRARIES = ["/usr/lib", "/usr/lib64", "/lib", "/lib64"];
-const INPUT_KEYS = new Set(["kind", "platform", "executable", "argv", "temporaryRoot", "authRoot", "codeReadPaths", "certificateFiles", "modelProxyEndpoints", "authLoopbackListener"]);
+const INPUT_KEYS = new Set(["kind", "platform", "executable", "argv", "temporaryRoot", "authRoot", "codeReadPaths", "codeAliases", "certificateFiles", "modelProxyEndpoints", "authLoopbackListener"]);
 const UNSAFE_PATH = /[\x00-\x1f\x7f-\x9f"\\();]/;
 const PRIVATE_COMPONENT = /^(users|chat-sandboxes|control|personal-auth|machine-auth|auth|\.ssh|\.aws|\.config|\.gnupg|\.kube|Keychains|ncs)$/i;
 function invalid(): never { throw new Error("Invalid personal isolation input or filesystem layout"); }
@@ -151,7 +151,7 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
   if (platform !== "darwin") unsupported();
   if (!Array.isArray(input.argv) || input.argv.length > 256 || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x1f\x7f]/.test(arg)) || input.argv.join("").length > 65_536) invalid();
   if (input.kind === "runtime" && ("authRoot" in input || "authLoopbackListener" in input)) invalid();
-  if (input.kind === "credential-cli" && (typeof input.authRoot !== "string" || "modelProxyEndpoints" in input)) invalid();
+  if (input.kind === "credential-cli" && (typeof input.authRoot !== "string" || "modelProxyEndpoints" in input || "codeAliases" in input)) invalid();
   if (input.modelProxyEndpoints !== undefined && (!Array.isArray(input.modelProxyEndpoints) || input.modelProxyEndpoints.length > 16)) invalid();
   const proxies = (input.modelProxyEndpoints ?? []).map(endpoint);
   const listener = input.authLoopbackListener === undefined ? undefined : endpoint(input.authLoopbackListener);
@@ -173,6 +173,27 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
   for (const path of certificates) { publicPath(path); canonical(path, "file"); }
   const readonly = [executable, ...code, ...certificates];
   if (readonly.some((path) => overlaps(path, input.temporaryRoot))) invalid();
+  const aliasPairs = input.kind === "runtime" ? (input.codeAliases === undefined ? [] : input.codeAliases) : [];
+  if (!Array.isArray(aliasPairs) || aliasPairs.length > 64) invalid();
+  const aliases: string[] = [];
+  for (const pair of aliasPairs) {
+    if (!Array.isArray(pair) || pair.length !== 2 || pair.some((part) => typeof part !== "string")) invalid();
+    const [alias, target] = pair as [string, string];
+    if (aliases.includes(alias) || UNSAFE_PATH.test(alias) || !isAbsolute(alias) || normalize(alias) !== alias) invalid();
+    if (!code.includes(target) || !lstatSync(target).isFile()) invalid();
+    try { if (!lstatSync(alias).isSymbolicLink() || readlinkSync(alias) !== target) invalid(); } catch { invalid(); }
+    publicPath(alias);
+    if (overlaps(alias, input.temporaryRoot)) invalid();
+    canonical(dirname(alias), "directory");
+    aliases.push(alias);
+  }
+  const loaderDirs: string[] = [];
+  if (input.kind === "runtime") {
+    for (const path of code) if (lstatSync(path).isFile()) loaderDirs.push(dirname(path));
+    for (const alias of aliases) loaderDirs.push(dirname(alias));
+  }
+  const loaders = [...new Set(loaderDirs)];
+  for (const dir of loaders) { canonical(dir, "directory"); if (overlaps(dir, input.temporaryRoot)) invalid(); }
   const auth = input.kind === "credential-cli" ? input.authRoot : undefined;
   if (auth !== undefined) {
     if (!/\/[A-Za-z0-9_-]{1,128}\/(a1|dws)\/generation-[1-9][0-9]{0,14}$/.test(auth)) invalid();
@@ -196,7 +217,8 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
     };
     const cwd = join(invocation, "work");
     for (const path of [home, ...Object.entries(environment).filter(([key]) => key.startsWith("XDG_")).map(([, path]) => path), environment.TMPDIR!, cwd]) mkdirSync(path, { recursive: true, mode: 0o700 });
-    const command = ["/usr/bin/sandbox-exec", "-p", macProfile(executable, code, certificates, invocation, auth), "--", executable, ...input.argv];
+    const command = ["/usr/bin/sandbox-exec", "-p", macProfile(executable, code, certificates, invocation, auth, loaders, aliases), "--", executable, ...input.argv];
+    try { if (process.env.VOX_DUMP_PROFILE) { const { writeFileSync } = require("node:fs"); writeFileSync(process.env.VOX_DUMP_PROFILE, command[2]); } } catch {}
     return { command, environment, cwd };
   } catch (error) {
     rmSync(invocation, { recursive: true, force: true });
@@ -204,7 +226,7 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
   }
 }
 
-function macProfile(executable: string, code: string[], certificates: string[], invocation: string, auth: string | undefined) {
+function macProfile(executable: string, code: string[], certificates: string[], invocation: string, auth: string | undefined, loaders: string[], aliases: string[]) {
   // All interpolated paths passed canonical validation; quotes/control characters
   // are rejected, not escaped. Never import a broad system/legacy allow profile.
   const literal = (path: string) => `(literal "${path}")`;
@@ -213,12 +235,14 @@ function macProfile(executable: string, code: string[], certificates: string[], 
   const writable = [invocation, ...(auth ? [auth] : [])];
   // dyld/libignition opens the root directory for openat; literal, not subpath.
   const resources = ["/", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/private/etc/localtime", "/System/Library/CoreServices/SystemVersion.plist"];
-  const metadata = new Set<string>(["/System/Cryptexes/OS", "/System/Cryptexes/Rosetta"]);
-  for (const path of [executable, ...code, ...certificates, ...writable, ...MAC_LIBRARIES, ...resources]) {
+  const metadata = new Set<string>(["/System/Cryptexes/OS", "/System/Cryptexes/Rosetta", "/dev", "/dev/fd", ...aliases, ...loaders]);
+  for (const path of [executable, ...code, ...certificates, ...writable, ...MAC_LIBRARIES, ...resources, ...aliases, ...loaders]) {
     for (let parent = dirname(path); ; parent = dirname(parent)) { metadata.add(parent); if (parent === "/") break; }
   }
   const rules = [
     "(version 1)", "(deny default)",
+    '(allow file-read-data (subpath "/dev/fd"))',
+    '(allow file-read-metadata (subpath "/dev/fd"))',
     `(allow process-exec ${literal(executable)})`,
     "(deny process-info* signal (target others))",
     "(allow process-info* (target self))", "(allow signal (target self))",
@@ -226,6 +250,7 @@ function macProfile(executable: string, code: string[], certificates: string[], 
     `(allow file-read* file-map-executable ${[literal(executable), ...MAC_LIBRARIES.map(subpath)].join(" ")})`,
     '(allow file-read* (subpath "/usr/share/icu"))',
     ...(code.length ? [`(allow file-read* file-map-executable ${code.map(filter).join(" ")})`] : []),
+    ...(loaders.length ? [`(allow file-read-data ${loaders.map(literal).join(" ")})`] : []),
     ...(certificates.length ? [`(allow file-read* ${certificates.map(literal).join(" ")})`] : []),
     `(allow file-read* file-write* ${writable.map(subpath).join(" ")})`,
     `(allow file-read* ${resources.map(literal).join(" ")})`,
