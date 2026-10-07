@@ -20,8 +20,8 @@ import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
-import { createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
-import { StreamDeliveryPump, type StreamSendPort } from "./dispatch/stream-pump.ts";
+import { CHANNEL_DELIVERY_CODES, createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
+import { StreamDeliveryPump, type StreamDeliveryPumpPorts, type StreamSendPort } from "./dispatch/stream-pump.ts";
 import { personalRequestRevoked } from "./accounts/personal-tools/run-events/approval.ts";
 import { RunEventLog } from "./accounts/personal-tools/run-events/log-store.ts";
 import { loadTaskCardVerdict, taskCardPolicy } from "./accounts/personal-tools/run-events/e0-verdict.ts";
@@ -82,6 +82,83 @@ import {
 import { RoutineEffects } from "./automation/effects.ts";
 import { AnnouncementScheduler } from "./announcements/scheduler.ts";
 import { RobotDeliverySink } from "./notify/robot-sink.ts";
+import { effectiveCodingCardTemplateId, type ChannelConnection } from "./domain.ts";
+import { PersonalTraceStore } from "./trace/trace-store.ts";
+
+export async function createAppStreamSendPort(options: {
+  adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized">;
+  getConnection(connectionId: string): ChannelConnection | null;
+  verdictPath: string;
+}) {
+  const capabilities = (connectionId: string) => {
+    const connection = options.getConnection(connectionId);
+    const verdict = loadTaskCardVerdict(options.verdictPath);
+    const policy = verdict === null ? null : taskCardPolicy(verdict, {
+      connectionId,
+      templateId: connection === null ? null : effectiveCodingCardTemplateId(connection),
+    });
+    return { ...options.adapter.capabilities(connectionId), isolatesStaleUpdates: policy?.isolatesStaleUpdates ?? false };
+  };
+  const cached = await createCachedSyncStreamPort({
+    port: {
+      capabilities: async (connectionId) => capabilities(connectionId),
+      startStream: async (input) => { await options.adapter.startStream(input); },
+      updateStream: async (input) => { await options.adapter.updateStream(input); },
+      sendFinalized: (input) => options.adapter.sendFinalized(input),
+    },
+    verdictPath: options.verdictPath,
+    syncSource: capabilities,
+  });
+  return {
+    // Registry template changes must revoke stale-update trust even when the verdict file did not change.
+    capabilities: (connectionId: string) => ({
+      ...cached.capabilities(connectionId),
+      isolatesStaleUpdates: capabilities(connectionId).isolatesStaleUpdates,
+    }),
+    prefetch: (connectionIds?: readonly string[]) => cached.prefetch(connectionIds),
+    startStream: (input: Parameters<StreamSendPort["startStream"]>[0]) => cached.startStream(input),
+    updateStream: (input: Parameters<StreamSendPort["updateStream"]>[0]) => cached.updateStream(input),
+    sendFinalized: (input: Parameters<StreamSendPort["sendFinalized"]>[0]) => cached.sendFinalized(input),
+  };
+}
+
+export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPorts, "ledger" | "trace"> & { dataRoot: string; ledger: ChannelTaskLedger }): StreamDeliveryPump {
+  const diagnostics: Record<string, { title: string; code: string }> = {
+    "channel.stream_tick_failed": { title: "流式投递这一轮失败", code: "stream_tick_failed" },
+    "channel.stream_settle_failed": { title: "流式投递回写失败", code: "stream_settle_failed" },
+    "channel.stream_send_failed": { title: "任务卡片投递失败", code: "send_rejected" },
+    "channel.stream_timeout": { title: "任务卡片投递超时", code: "send_timeout" },
+    "channel.stream_fallback_visibility_failed": { title: "流式回退可见性复核失败", code: "stream_visibility_failed" },
+    "channel.stream_fallback_failed": { title: "流式通道回退成品消息失败", code: "send_rejected" },
+  };
+  const safeCodes = new Set<string>([...CHANNEL_DELIVERY_CODES, "send_rejected", "send_timeout"]);
+  // Serve writes only fixed delivery diagnostics into the same task trace the owner's Console reads.
+  const traces = new PersonalTraceStore(options.dataRoot, { readonly: true });
+  return new StreamDeliveryPump({
+    ...options,
+    taskUrl: (streamId) => {
+      const record = options.ledger.streamRecord(streamId);
+      const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
+      const taskId = intake?.requestId ?? record?.intakeId ?? streamId;
+      return `${options.consoleUrl ?? "/"}#tasks/${encodeURIComponent(taskId)}`;
+    },
+    trace: (step) => {
+      const diagnostic = diagnostics[step.kind];
+      const streamId = step.detail?.stream_id;
+      if (diagnostic === undefined || typeof streamId !== "string") return;
+      const record = options.ledger.streamRecord(streamId);
+      const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
+      if (intake?.userId === null || intake?.userId === undefined || intake.requestId === null) return;
+      const suppliedCode = step.detail?.error_code;
+      const code = typeof suppliedCode === "string" && safeCodes.has(suppliedCode) ? suppliedCode : diagnostic.code;
+      traces.append(intake.userId, intake.requestId, [{
+        at: (options.now ?? Date.now)(), origin: "host", kind: step.kind,
+        title: diagnostic.title, level: step.level ?? "error",
+        detail: { stream_id: streamId, error_code: code },
+      }]);
+    },
+  });
+}
 
 const WORKSPACE_MAINTENANCE_MS = 60 * 60 * 1_000;
 // The console edits connections in its own process, so serve re-reads the
@@ -452,6 +529,7 @@ export interface AppHostOptions {
 }
 
 export function projectWorkerRunEvents(base: RuntimePort, link: { sendRunEvents(envelope: unknown): boolean }): RuntimePort {
+  const methods = new WeakMap<Function, Function>();
   const run = (input: Parameters<RuntimePort["run"]>[0], options: Parameters<RuntimePort["run"]>[1]) => base.run(input, {
     ...options,
     onOutput: async (event) => {
@@ -466,8 +544,16 @@ export function projectWorkerRunEvents(base: RuntimePort, link: { sendRunEvents(
     },
   });
   return new Proxy(base, {
-    get(target, property, receiver) {
-      return property === "run" ? run : Reflect.get(target, property, receiver);
+    get(target, property) {
+      if (property === "run") return run;
+      // RuntimeHost's methods and getters own private fields on the base instance.
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      const existing = methods.get(value);
+      if (existing !== undefined) return existing;
+      const bound = value.bind(target);
+      methods.set(value, bound);
+      return bound;
     },
   });
 }
@@ -661,8 +747,8 @@ export class AppHost {
         catch { console.warn("run_event_log_unavailable"); }
       }
       const taskCardVerdictPath = fileURLToPath(new URL("../docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json", import.meta.url));
-      const taskCardVerdict = loadTaskCardVerdict(taskCardVerdictPath);
-      const taskCardStreaming = taskCardVerdict === null ? null : taskCardPolicy(taskCardVerdict);
+      // The platform owns E0 evidence; tenant sandboxes cannot read it and only execute parent-approved sends.
+      const taskCardVerdict = options.accountWorker === true ? null : loadTaskCardVerdict(taskCardVerdictPath);
       const streamReceiptLedger = channelLedger;
       const streamReceipts = streamReceiptLedger === null ? null : {
         streamRecord: (streamId: string) => {
@@ -985,18 +1071,14 @@ export class AppHost {
       if (channelLedger !== null && runEventLog !== null && options.chatWorker !== true && settings.personalRunEventStreaming) {
         const ledger = channelLedger;
         const log = runEventLog;
-        const send: StreamSendPort = await createCachedSyncStreamPort({
-          port: {
-            capabilities: async (connectionId) => ({ ...adapter.capabilities(connectionId), isolatesStaleUpdates: taskCardStreaming?.isolatesStaleUpdates ?? false }),
-            startStream: async (input) => { await adapter.startStream(input); },
-            updateStream: async (input) => { await adapter.updateStream(input); },
-            sendFinalized: (input) => adapter.sendFinalized(input),
-          },
+        const send: StreamSendPort = await createAppStreamSendPort({
+          adapter,
+          getConnection: (connectionId) => registry.getConnection(connectionId),
           verdictPath: taskCardVerdictPath,
-          syncSource: (connectionId) => ({ ...adapter.capabilities(connectionId), isolatesStaleUpdates: taskCardStreaming?.isolatesStaleUpdates ?? false }),
         });
         const taskLogId = (id: string): string => ledger.getIntake(id)?.requestId ?? id;
-        streamPump = new StreamDeliveryPump({
+        streamPump = createAppStreamDeliveryPump({
+          dataRoot: paths.root,
           ledger,
           log: {
             readPage: (id, after, limit) => log.readPage(taskLogId(id), after, limit),

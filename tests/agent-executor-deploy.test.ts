@@ -11,9 +11,14 @@ const macos = join(dir, "macos", "install.sh");
 const updater = join(dir, "linux", "update-code.sh");
 const scripts = [join(dir, "common.sh"), linux, updater, join(dir, "linux", "uninstall.sh"), macos, join(dir, "macos", "uninstall.sh")];
 
-function run(script: string, args: string[]) {
-  const result = spawnSync("bash", [script, ...args], { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } });
-  return { status: result.status, out: result.stdout, err: result.stderr };
+function run(script: string, args: string[], kernel?: "Linux" | "Darwin") {
+  const platformBin = kernel === undefined ? null : mkdtempSync(join(tmpdir(), "ae-platform-"));
+  try {
+    // A root-guard probe must pass the earlier OS guard on every test host. The process stays unprivileged.
+    if (platformBin !== null) writeFileSync(join(platformBin, "uname"), `#!/bin/sh\nprintf '%s\\n' '${kernel}'\n`, { mode: 0o755 });
+    const result = spawnSync("bash", [script, ...args], { encoding: "utf8", env: { PATH: `${platformBin === null ? "" : `${platformBin}:`}${process.env.PATH ?? ""}` } });
+    return { status: result.status, out: result.stdout, err: result.stderr };
+  } finally { if (platformBin !== null) rmSync(platformBin, { recursive: true, force: true }); }
 }
 const baseArgs = ["--admin-user", "alice", "--admin-data-root", "/home/alice/.voxloom/data", "--source-binary", "/bin/sh"];
 const lines = (text: string) => text.split("\n").map((line) => line.replace(/^\|   /u, "").trim());
@@ -184,7 +189,7 @@ describe("agent executor deployment scripts", () => {
 
   test("the updater refuses to run for real without root", () => {
     if (process.getuid?.() === 0) return;
-    const result = run(updater, ["--source-binary", "/bin/sh"]);
+    const result = run(updater, ["--source-binary", "/bin/sh"], "Linux");
     expect(result.status).toBe(77);
     expect(result.err).toContain("must run as root");
   });
@@ -216,11 +221,10 @@ describe("agent executor deployment scripts", () => {
   test("a real (non-dry-run) install refuses without root and touches nothing", () => {
     if (process.getuid?.() === 0) return; // never run an installer as root from tests
     for (const script of [linux, macos]) {
-      const result = run(script, baseArgs);
+      const result = run(script, baseArgs, script === linux ? "Linux" : "Darwin");
       expect(result.status).toBe(77);
       expect(result.out).toBe("");
-      // The macOS script on a non-Darwin host refuses even earlier, with the same exit code.
-      expect(result.err).toMatch(script === linux ? /must run as root/u : /must run as root|for macOS/u);
+      expect(result.err).toContain("must run as root");
     }
     expect(readdirSync(join(dir, "linux")).sort()).toEqual(["install.sh", "uninstall.sh", "update-code.sh", "voxloom-agent-executor.service", "voxloom-link.tmpfiles.conf"]);
   });
@@ -503,7 +507,7 @@ esac`);
     const file = join(agents, "com.voxloom.console.plist");
     const exec = (args: string[]) => {
       const r = spawnSync("bash", [macos, "--admin-user", me, "--admin-home", join(base, "home"), "--admin-data-root", "/Users/alice/.voxloom", ...args], {
-        encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, AE_PLISTBUDDY: join(bin, "PlistBuddy") },
+        encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, AE_PLISTBUDDY: join(bin, "PlistBuddy") }, timeout: 5_000,
       });
       return { status: r.status, out: r.stdout, err: r.stderr };
     };
@@ -541,7 +545,7 @@ esac`);
     const gone = r.exec(["--unwire-console"]);
     expect(gone.status, gone.err).toBe(0);
     expect(readFileSync(r.file, "utf8")).toBe("[env]\nPATH=/usr/bin\n");
-  });
+  }, 20_000); // Four bounded script invocations; the aggregate is longer than Bun's 5-second unit-test default.
 
   test("real wiring without the plist prints how to generate it and changes nothing", () => {
     if (process.getuid?.() === 0) return;

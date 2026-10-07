@@ -7,17 +7,17 @@ import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/pe
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { ParentEventSink } from "../src/accounts/personal-tools/run-events/parent-sink.ts";
 import { createChannelStreamingPorts } from "../src/admin/channel-streaming-ports.ts";
-import type { ChannelConnection } from "../src/domain.ts";
+import { DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID, type ChannelConnection } from "../src/domain.ts";
 
 const U1 = "11111111-1111-4111-8111-111111111111";
 const TERMINAL_STATUS = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
-const POSITIVE_VERDICT = { verifiedAt: 1, connectionId: "c", templateId: "t", createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1000, notes: "" };
+const POSITIVE_VERDICT = { verifiedAt: 1, connectionId: "conn", templateId: DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID, createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1000, notes: "" };
 const DINGTALK = { provider: "dingtalk", streamingCardTemplateId: null, codingCardTemplateId: null } as unknown as ChannelConnection;
 
-function fixture(world: { flag: () => boolean; verdictFile: boolean; connection: ChannelConnection | null; status: () => string }) {
+function fixture(world: { flag: () => boolean; verdictFile: boolean; evidence?: Partial<typeof POSITIVE_VERDICT>; connection: ChannelConnection | null; status: () => string }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "run-events-rollout-flag-")));
   const verdictPath = join(root, "verdict.json");
-  if (world.verdictFile) writeFileSync(verdictPath, JSON.stringify(POSITIVE_VERDICT));
+  if (world.verdictFile) writeFileSync(verdictPath, JSON.stringify({ ...POSITIVE_VERDICT, ...world.evidence }));
   const ledger = ChannelTaskLedger.open(root);
   const log = new RunEventLog(root);
   const sinks = new Map<string, ParentEventSink>();
@@ -122,6 +122,21 @@ test("flag on with the verdict file absent runs the mode decision and settles on
   expect(f.log.readPage(f.taskIds[0]!, 0, 10).events).toHaveLength(0);
   expect(f.ledger.listDeliveries({ intakeId: id }).length).toBeGreaterThanOrEqual(1);
   f.close();
+});
+
+test.each([
+  { evidence: { connectionId: "another-connection" }, connection: DINGTALK },
+  { evidence: { templateId: "another-template" }, connection: DINGTALK },
+  { evidence: {}, connection: { ...DINGTALK, provider: "chat" as const } },
+])("flag on retains legacy final delivery without matching card evidence %j", async ({ evidence, connection }) => {
+  const f = fixture({ flag: () => true, verdictFile: true, evidence, connection, status: () => "completed" });
+  try {
+    const id = f.submit("hello");
+    await f.coordinator.tick();
+    expect(f.ledger.streamRecord(id)).toMatchObject({ mode: "legacy" });
+    expect(f.log.readPage(f.taskIds[0]!, 0, 10).events).toHaveLength(0);
+    expect(f.ledger.listDeliveries({ intakeId: id }).some(delivery => delivery.kind === "result")).toBe(true);
+  } finally { f.close(); }
 });
 
 test("the flag callback is read on every mode decision: only tasks admitted after a flip stream", async () => {

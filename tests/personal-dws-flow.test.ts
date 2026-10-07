@@ -181,8 +181,25 @@ async function fixture(scripts: Record<string, Step[]> = {}) {
   };
   const account = async () => (await service.accounts(A)).find((a) => a.provider === "dws")!;
   const input = (marker: string) => ({ agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: `Task ${marker}`, idempotencyKey: randomUUID() });
-  const waitTask = (id: string, pick: (view: PersonalTaskView) => boolean, ms = 90_000) =>
-    until(() => service.task(A, id), pick, "task state", ms);
+  const waitTask = async (id: string, pick: (view: PersonalTaskView) => boolean, ms = 90_000, label = "task state") => {
+    try {
+      const view = await until(() => service.task(A, id), value => pick(value) || ["completed", "failed", "cancelled"].includes(value.status), label, ms);
+      if (!pick(view)) throw new Error("task_terminal_before_expected_state");
+      return view;
+    }
+    catch (error) {
+      const [view, trace] = await Promise.all([service.task(A, id), service.trace(A, id, { after: 0, limit: 500 })]);
+      // Failure evidence is synthetic lifecycle data only; never print private tool results or model requests.
+      throw new Error(`task did not reach ${label}: ${JSON.stringify({
+        reason: error instanceof Error && error.message === "task_terminal_before_expected_state" ? "unexpected_terminal"
+          : error instanceof Error && error.message.startsWith("timeout waiting for ") ? "timeout" : "task_state_read_failed",
+        status: view.status, requestRevision: view.request.revision, approvals: view.approvals.length,
+        operations: view.operations?.map(operation => ({ actionId: operation.actionId, outcome: operation.outcome })),
+        traceKinds: trace.steps.slice(-20).map(step => step.kind), traceHasMore: trace.hasMore,
+        modelRequests: upstream.log.requests.length, dwsCalls: dws.calls().length,
+      })}`);
+    }
+  };
   return { root, paths, executorRoot, dws, upstream, service, connect, account, input, waitTask, stderr };
 }
 const approvalPending = (v: PersonalTaskView) => v.status === "waiting_for_approval" && v.approvals.length === 1;
@@ -200,7 +217,7 @@ describe("DWS flow over the executor link (fake DWS binary, real executor child)
     // 2. Create a personal task; the read runs and its result reaches the NEXT model request only.
     const created = await f.service.createTask(A, f.input("MARK-FLOW"));
     const id = created.request.requestId;
-    const waitingApproval = await f.waitTask(id, approvalPending);
+    const waitingApproval = await f.waitTask(id, approvalPending, 90_000, "approval after private read");
     expect(f.upstream.log.requests.some((r, i) => i > 0 && r.includes(MARKER))).toBe(true);
     expect(f.upstream.log.requests[0]!.includes(MARKER)).toBe(false);
     const search = waitingApproval.operations!.find((o) => o.actionId === "dws.doc.search")!;
@@ -212,7 +229,7 @@ describe("DWS flow over the executor link (fake DWS binary, real executor child)
     // 3. Approve the write: --yes and --profile are appended by the parent, then the task completes.
     const approval = waitingApproval.approvals[0]!;
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
-    const done2 = await f.waitTask(id, (v) => v.status === "completed");
+    const done2 = await f.waitTask(id, (v) => v.status === "completed", 90_000, "completion after confirmed write");
     const write = f.dws.calls().filter((c) => c.includes("todo +remind"));
     expect(write).toHaveLength(1);
     expect(write[0]).toContain("--yes");

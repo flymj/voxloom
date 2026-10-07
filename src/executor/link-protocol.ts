@@ -30,7 +30,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 
 export const LINK_PROTOCOL_VERSION = 1;
-export const MAX_FRAME_BYTES = 1024 * 1024;
+// A full admitted body can need six JSON bytes per UTF-16 unit; leave room for its envelope.
+export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const STREAM_WINDOW = 64;
 
 export const LINK_ERROR_CODES = [

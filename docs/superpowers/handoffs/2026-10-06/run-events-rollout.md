@@ -3,7 +3,7 @@
 ## 开关
 
 - 名称：`personalRunEventStreaming`
-- 位置：`settings.json` 字段，schema 与写入见 `src/config/settings.ts`（`settingsSchema` / `writeSettings`），默认 `false`。
+- 位置：`settings.json` 字段，schema 与写入见 `src/config/settings.ts`（`settingsSchema` / `writeSettings`），默认 `true`（2026-10-07 修复生产路径后开启）。已有显式 `false` 保留；缺省字段采用新默认值。
 - 读取落点：
   - `src/accounts/personal-tools/channel-coordinator.ts` 的 `#modeFor`：读取器返回 `false` 时新任务的投递模式直接短路为 `legacy`，不写流记录；开启条件 = 开关 on 且 Task 10 的 `chooseDeliveryMode` 判定通过（verdict、连接模板、producer 三者齐备）。
   - `src/app.ts` 的 `StreamDeliveryPump` 装配处：开关 off 时不创建流式泵与缓存同步端口，流式版本不会发往钉钉卡片。
@@ -11,25 +11,36 @@
 
 ## E0 verdict
 
-- 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 启动快照与 console 装配准入路径同读此路径，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
-- 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；人工按 gate 脚本联网验证通过后，改写同一路径再灰度。verdict 读取时机按消费方区分：console 准入路径（`src/admin/channel-streaming-ports.ts`）每次准入 fresh 读，改写自下一次准入生效；`src/app.ts` 启动快照需重启更新。
+- 灰度准入 verdict 文件：`docs/superpowers/handoffs/2026-10-06/e0-dingtalk-task-card-verdict.json`（`src/app.ts` 与 console 装配准入路径同读此路径，`src/accounts/personal-tools/run-events/e0-verdict.ts` 解析；缺失时 `chooseDeliveryMode` 恒为 `legacy`）。
+- 该文件按 Task 1 约定保持未跟踪：本地由 `scripts/e0-dingtalk-task-card-gate.ts` 离线产出 stub（能力全 false，等价默认拒绝）；实际验证通过后，改写同一路径。verdict 必须匹配实际连接 ID 和有效模板 ID；默认开启不绕过此验证。Console 准入与 AppHost 能力判断都 fresh 读取；缓存的隔离能力也会重新核对连接身份。
 
 ## 当前限制
 
 - console 装配已向 `ChannelTaskCoordinator` 传入 streaming 端口与 `personalRunEventStreaming` 读取器（stage 2 S2-T1，`src/admin/channel-streaming-ports.ts`），灰度步骤可执行。
+- 当前 E0 仅验证钉钉单聊任务卡片；群会话保持 legacy 投递，即使连接与模板匹配、生产者能力验证仍在等待中，也不准入流式任务卡片。
 
 ## 灰度步骤
 
-1. 单连接开启：仅在一个钉钉连接的部署上把 `personalRunEventStreaming` 置 `true` 并重启。
-2. 观察轨迹：任务 trace 中应出现 `channel.delivery_queued` 且 `detail.mode = "streaming"`、`read_seq_from/read_seq_to` 区间连续；`channel.stream_mode_pending` 仅异常时出现；流式泵侧仅回退时出现 `channel.stream_fallback_visibility_failed` / `channel.stream_fallback_failed` 轨迹步；卡片更新频率受 verdict 的 `minUpdateIntervalMs` 节流。
-3. 观察账本：`voxloom channel intake` 的 stream 行给出每任务 mode、createState、target/acked/terminal 版本与 degraded（stream_record 不存失败码，失败码见上述 trace 步）。
-4. 全量：单连接观察一个完整工作日无回退事件后，其余部署逐一开启。
+1. 验证连接：确认 E0 verdict 匹配目标连接及模板，开关为默认 `true` 或显式 `true`；更改开关后重启。
+2. 观察轨迹：任务 trace 中应出现 `channel.delivery_queued` 且 `detail.mode = "streaming"`、`read_seq_from/read_seq_to` 区间连续；`channel.stream_mode_pending` 记录等待准入；投递失败和超时分别记录 `channel.stream_send_failed` / `channel.stream_timeout`，回退失败记录 `channel.stream_fallback_visibility_failed` / `channel.stream_fallback_failed`；卡片更新频率受 verdict 的 `minUpdateIntervalMs` 节流。
+3. 观察账本：`voxloom channel intake` 的 stream 行给出每任务 mode、createState、target/acked/terminal 版本与 degraded，回退状态 `fallbackState` 以及成品投递回执一起持久化（失败码见上述 trace 步）。
+4. 未验证的连接继续 legacy；老执行服务通过显式能力探测保持 legacy，临时探测故障保留待定并重试。
+
+## 生产路径修复（2026-10-07）
+
+- 批次确认按运行轮次隔离；执行服务保留未确认批次直到确认，达到重试限额时明确标记进度丢失，任务本身继续。
+- 最终正文与 terminal 在父进程同一串行写入中持久化；网页与 legacy 任务也支持重启读取完成状态。权威最终正文由 terminal 的 resultOutputId 指定。
+- 中途卡片超时只停止后续更新，不提前发送成品消息；实际 terminal 到达后回退，回退模式、完成回执与版本确认一起持久保存。
+- 已完成但尚未投递的任务先创建再终结卡片。投递错误和超时以固定诊断码记录到任务轨迹。
+- 平台进程负责读取 E0 证据；账号子进程不读取平台文件。运行事件投影代理保持原 Runtime 的方法和 getter 绑定，账号内的普通任务继续走完整 Runtime 流程。
+- 单段正文最大 1,048,576 UTF-16 单元，超过上限明确拒绝，不静默截断；生产者保留正文最多 4,194,304 单元，网页重放另预留一份最终正文空间。
+- 新父进程的最终正文超限时省略正文并明确标记进度丢失，保留真实任务完成状态；老父进程维持 400,000 字符及 900 KiB 序列化文本兼容边界。卡片只显示末段，全文入口指向任务本人可读的 `/#tasks/<requestId>`。
 
 ## 回退
 
-- 关开关（`personalRunEventStreaming = false`）并重启即回 legacy：新任务走现有 outbox 投递；已在流式模式下的在途任务重启后按 legacy 出口补发终态消息。
-- 核对点：重启后确认在途 streaming 任务的终态消息已按 legacy 补发（outbox 或 trace 可见成品消息），且 `voxloom channel intake` stream 行的 target/terminal 版本不再推进。
-- 流记录（ledger stream record）与事件日志保留不删，仅停止写入新版本，便于事后核对 readSeq 区间。
+- 先等待已有 streaming 任务的终态确认（`ackedVersion >= terminalVersion`，回退任务还须 `fallbackState = sent`），再关开关（`personalRunEventStreaming = false`）并重启；新任务走现有 outbox 投递。
+- 开关关闭时不创建流式泵。已写入流式 terminal 而尚未确认的任务不会自动迁移到 outbox，需保持或恢复开关让持久化投递完成。
+- 流记录（ledger stream record）与事件日志保留不删，便于重新开启后继续确认和核对 readSeq 区间。
 
 ## Console 接口契约（E4）
 

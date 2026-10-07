@@ -139,7 +139,10 @@ describe("executor installation", () => {
     expect(linux.detail).toContain("/etc/systemd/system/voxloom-agent-executor.service");
     const mac = item(await runTrialCheck(r.root, { ...r.deps, env: noOverride, platform: "darwin" }), "executor_unit");
     expect(mac.detail).toContain("/Library/LaunchDaemons/com.voxloom.agent-executor.plist");
-    expect(mac.fix).toContain("macos/install.sh");
+    const missingPlist = join(tmp("trial-missing-plist-"), "absent.plist");
+    const absentMac = item(await runTrialCheck(r.root, { ...r.deps, env: { ...noOverride, VOXLOOM_EXECUTOR_PLIST_PATH: missingPlist }, platform: "darwin" }), "executor_unit");
+    expect(absentMac.status).toBe("fail");
+    expect(absentMac.fix).toContain("macos/install.sh");
     const plist = join(tmp("trial-plist-"), "x.plist"); writeFileSync(plist, "<plist/>");
     const macOverride = item(await runTrialCheck(r.root, { ...r.deps, env: { ...noOverride, VOXLOOM_EXECUTOR_PLIST_PATH: plist }, platform: "darwin" }), "executor_unit");
     expect(macOverride.status).toBe("ok");
@@ -584,7 +587,7 @@ describe("rehearsal mode (T5)", () => {
     const saved = process.env.VOXLOOM_PERSONAL_REHEARSAL;
     process.env.VOXLOOM_PERSONAL_REHEARSAL = "1";
     try {
-      const json = await runCli(["--data-dir", root, "trial", "check", "--json"]);
+      const json = await runCli(["--data-dir", root, "trial", "check", "--shell-env", "--json"]);
       const parsed = JSON.parse(json.stdout) as { rehearsal: boolean; rehearsalReady: boolean; ready: boolean };
       expect(parsed.rehearsal).toBe(true);
       expect(typeof parsed.rehearsalReady).toBe("boolean");

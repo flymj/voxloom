@@ -40,6 +40,7 @@ export interface StreamLedgerPort {
   markStreamTerminal(streamId: string, version: number): void;
   streamRecord(streamId: string): StreamRecordView | null;
   setStreamDegraded(streamId: string, degraded: boolean): void;
+  requireStreamFallback?(streamId: string): void;
   pendingStreamIds?(): readonly string[];
   releaseStreamClaims?(owner: string): void;
 }
@@ -65,6 +66,7 @@ export interface StreamDeliveryPumpPorts {
   throttleMs?: number;
   updateTimeoutMs?: number;
   consoleUrl?: string;
+  taskUrl?: (streamId: string) => string;
   trace?: (step: StreamTraceStep) => void;
 }
 
@@ -106,6 +108,7 @@ export class StreamDeliveryPump {
   readonly #throttleMs: number;
   readonly #updateTimeoutMs: number;
   readonly #consoleUrl: string;
+  readonly #taskUrl: ((streamId: string) => string) | undefined;
   readonly #tracePort: ((step: StreamTraceStep) => void) | undefined;
   readonly #inflight = new Map<string, InflightSend>();
   readonly #lastUpdateAt = new Map<string, number>();
@@ -116,6 +119,8 @@ export class StreamDeliveryPump {
   readonly #retries = new Map<string, number>();
   readonly #lastAttempt = new Map<string, number>();
   readonly #fallbackSent = new Set<string>();
+  readonly #fallbackInflight = new Set<string>();
+  readonly #fallbackReceipts = new Map<string, SendReceipt>();
   readonly #bodyHeld = new Set<string>();
   readonly #known = new Set<string>();
   #unsubscribe: (() => void) | null = null;
@@ -130,7 +135,8 @@ export class StreamDeliveryPump {
     this.#now = ports.now ?? (() => Date.now());
     this.#throttleMs = ports.throttleMs ?? DEFAULT_THROTTLE_MS;
     this.#updateTimeoutMs = ports.updateTimeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
-    this.#consoleUrl = ports.consoleUrl ?? "/console";
+    this.#consoleUrl = ports.consoleUrl ?? "/";
+    this.#taskUrl = ports.taskUrl;
     this.#tracePort = ports.trace;
   }
 
@@ -186,8 +192,8 @@ export class StreamDeliveryPump {
   #tickStream(streamId: string, now: number): void {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null || record.mode !== "streaming") return;
-    if (this.#quarantined.has(streamId)) {
-      if (record.terminalVersion !== null && !this.#fallbackSent.has(streamId)) void this.#sendFallback(streamId, record.terminalVersion);
+    if (this.#quarantined.has(streamId) || record.fallbackState === "required" || record.fallbackState === "sent") {
+      if (record.terminalVersion !== null && record.fallbackState !== "sent" && !this.#fallbackSent.has(streamId)) void this.#sendFallback(streamId, record.terminalVersion);
       return;
     }
     const facts = this.#visibility(streamId);
@@ -222,7 +228,7 @@ export class StreamDeliveryPump {
     this.#inflight.set(streamId, { version: claim.version, startedAt: now, terminal: claim.terminal });
     const content = this.#cardContent(record, claim, facts, blocked);
     if (!created) {
-      void this.#deliver(streamId, claim, gen, this.#send.startStream({
+      const create = this.#send.startStream({
         target: this.#target(record),
         streamId,
         templateId: "run-event-card",
@@ -230,7 +236,13 @@ export class StreamDeliveryPump {
         content,
         title: content.split("\n")[0]?.slice(0, 40) || PROGRESS_UNAVAILABLE_TEXT,
         feedbackEnabled: false,
-      }), "created");
+      });
+      const finalizedCreate = claim.terminal ? create.then(async receipt => {
+        if (this.#generation.get(streamId) !== gen) return receipt;
+        return await this.#send.updateStream({ connectionId: record.connectionId, streamId,
+          operationId: `${streamId}:${claim.version}`, contentKey: "content", content, full: true, final: true, error: this.#terminalError(record) }) ?? receipt;
+      }) : create;
+      void this.#deliver(streamId, claim, gen, finalizedCreate, "created");
     } else {
       this.#lastUpdateAt.set(streamId, now);
       void this.#deliver(streamId, claim, gen, this.#send.updateStream({
@@ -241,7 +253,7 @@ export class StreamDeliveryPump {
         content,
         full: true,
         final: claim.terminal,
-        error: false,
+        error: claim.terminal && this.#terminalError(record),
       }), "updated");
     }
   }
@@ -268,6 +280,7 @@ export class StreamDeliveryPump {
     } catch (error) {
       if (this.#generation.get(streamId) !== gen) return;
       const code = channelDeliveryCode(error);
+      this.#trace({ kind: "channel.stream_send_failed", title: "任务卡片投递失败", detail: { stream_id: streamId, error_code: code ?? "send_rejected" }, level: "error" });
       this.#inflight.delete(streamId);
       if (code === undefined) {
         const retries = (this.#retries.get(streamId) ?? 0) + 1;
@@ -287,19 +300,38 @@ export class StreamDeliveryPump {
   }
 
   #quarantine(streamId: string, claim: StreamClaimView): void {
+    this.#ledger.requireStreamFallback?.(streamId);
     this.#quarantined.add(streamId);
     this.#degrade(streamId);
     if (claim.terminal) void this.#sendFallback(streamId, claim.version);
   }
 
   async #sendFallback(streamId: string, version: number): Promise<void> {
-    const receipt = await this.#fallback(streamId);
-    if (receipt === null) return;
-    this.#fallbackSent.add(streamId);
-    this.#markTerminal(streamId, version);
+    if (this.#fallbackInflight.has(streamId) || this.#fallbackSent.has(streamId)) return;
+    const record = this.#ledger.streamRecord(streamId);
+    if (record === null || record.terminalVersion === null || record.terminalVersion !== version || record.fallbackState === "sent") return;
+    this.#fallbackInflight.add(streamId);
+    try {
+      // A previous send or receipt write can have failed before releasing its claim.
+      if (record.inflightOwner === OWNER) this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry" });
+      const claim = this.#ledger.claimStreamSend(OWNER, streamId);
+      if (claim === null) return;
+      const receipt = this.#fallbackReceipts.get(streamId) ?? await this.#fallback(streamId);
+      if (receipt === null) {
+        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry" });
+        return;
+      }
+      this.#fallbackReceipts.set(streamId, receipt);
+      this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "finalized", receipt: receipt.providerMessageId });
+      this.#fallbackSent.add(streamId);
+      this.#fallbackReceipts.delete(streamId);
+    } catch {
+      this.#trace({ kind: "channel.stream_settle_failed", title: "成品回退投递回写失败", detail: { stream_id: streamId, error_code: "send_rejected" }, level: "error" });
+    } finally { this.#fallbackInflight.delete(streamId); }
   }
 
   async #staleTimeout(streamId: string, inflight: InflightSend, record: StreamRecordView): Promise<void> {
+    this.#trace({ kind: "channel.stream_timeout", title: "任务卡片投递超时", detail: { stream_id: streamId, error_code: "send_timeout" }, level: "warn" });
     const capabilities = this.#send.capabilities(record.connectionId);
     this.#generation.set(streamId, (this.#generation.get(streamId) ?? 0) + 1);
     this.#inflight.delete(streamId);
@@ -310,9 +342,7 @@ export class StreamDeliveryPump {
     }
     try { this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" }); }
     catch { /* same as a missed settle: releaseStreamClaims retries it */ }
-    this.#quarantined.add(streamId);
-    this.#degrade(streamId);
-    await this.#sendFallback(streamId, inflight.version);
+    this.#quarantine(streamId, { streamId, version: record.terminalVersion ?? inflight.version, mode: record.mode, degraded: true, terminal: record.terminalVersion !== null });
   }
 
   async #fallback(streamId: string): Promise<SendReceipt | null> {
@@ -331,7 +361,8 @@ export class StreamDeliveryPump {
       });
     }
     const body = bodyAllowed ? this.#log.finalBody(record.intakeId) : null;
-    const text = DEFAULT_PUBLIC_PATH_POLICY.sanitize(body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body);
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? PROGRESS_UNAVAILABLE_TEXT : body}`);
+    const text = clean.length <= CARD_BODY_LIMIT ? clean : `${this.#terminalText(record)}\n${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}`;
     try {
       return await this.#send.sendFinalized({
         target: this.#target(record),
@@ -385,6 +416,21 @@ export class StreamDeliveryPump {
     return this.#log.readPage(taskId, 0, Number.MAX_SAFE_INTEGER);
   }
 
+  #terminalCode(record: StreamRecordView): string | null {
+    const last = this.#tailPage(record.intakeId).events.findLast(e => e.event.kind === "terminal")?.event;
+    return last?.kind === "terminal" ? last.code : null;
+  }
+
+  #terminalError(record: StreamRecordView): boolean {
+    return ["failed", "stream_lost", "partial"].includes(this.#terminalCode(record) ?? "");
+  }
+
+  #terminalText(record: StreamRecordView): string {
+    const code = this.#terminalCode(record);
+    return code === null ? "任务已结束" : code === "completed" ? "任务已完成" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
+      : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
+  }
+
   #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): string {
     const page = this.#tailPage(record.intakeId);
     const logMissing = page.expired || page.events.length === 0;
@@ -396,7 +442,7 @@ export class StreamDeliveryPump {
     for (const logged of page.events) {
       const event = logged.event;
       if (event.kind === "stage") stage = event.code;
-      else if (event.kind === "status") status = event.code;
+      else if (event.kind === "status") { status = event.code; if (event.code === "running") question = null; }
       else if (event.kind === "question") question = event.text;
     }
     if (claim.terminal) {
@@ -422,12 +468,12 @@ export class StreamDeliveryPump {
       committed: allowsCommitted ? committed : [],
       candidate: allowsCandidate ? candidate : null,
       degraded: claim.degraded || (logMissing && !claim.terminal),
-      stageText: stage === null ? "" : STAGE_TEXT[stage],
-      statusText: status === null ? "" : STATUS_TEXT[status],
-      question: allowsQuestion ? question : null,
+      stageText: claim.terminal || stage === null ? "" : STAGE_TEXT[stage],
+      statusText: claim.terminal ? this.#terminalText(record) : status === null ? "" : STATUS_TEXT[status],
+      question: !claim.terminal && allowsQuestion ? question : null,
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
     if (clean.length <= CARD_BODY_LIMIT) return clean;
-    return `${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#consoleUrl}/tasks/${record.intakeId}`;
+    return `${claim.terminal ? `${this.#terminalText(record)}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}`;
   }
 }

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -90,7 +90,7 @@ function startFakes() {
 
 test("admin shares a KB through a group; member searches via the proxy; removal revokes", async () => {
   const fakes = startFakes();
-  const root = mkdtempSync(join(tmpdir(), "voxloom-kb-e2e-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-kb-e2e-")));
   const registry = Registry.open(join(root, "registry.db"));
   cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
   const accounts = registry.accounts();

@@ -10,3 +10,11 @@ test("parse rejects missing fields", () => {
   const { notes: _n, ...rest } = good;
   expect(() => parseTaskCardVerdict(rest)).toThrow("verdict_missing_notes");
 });
+
+test("policy disables streaming and stale isolation for a different connection or template", () => {
+  const verdict = parseTaskCardVerdict({ ...good, isolatesStaleUpdates: true });
+  expect(taskCardPolicy(verdict, { connectionId: "other", templateId: "t" })).toMatchObject({ streamingEnabled: false, isolatesStaleUpdates: false });
+  expect(taskCardPolicy(verdict, { connectionId: "c", templateId: "other" })).toMatchObject({ streamingEnabled: false, isolatesStaleUpdates: false });
+  expect(taskCardPolicy(verdict, { connectionId: "c", templateId: null })).toMatchObject({ streamingEnabled: false, isolatesStaleUpdates: false });
+  expect(taskCardPolicy(verdict, { connectionId: "c", templateId: "t" })).toMatchObject({ streamingEnabled: true, isolatesStaleUpdates: true });
+});

@@ -36,7 +36,6 @@ import type { GeneralPersonalToolsRequest, GeneralPersonalToolsRunRef } from "@a
 import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
 import { registerVoxPersonalInspection, type PersonalReadinessView } from "../accounts/personal-tools/runtime-catalog.ts";
 import { projectOutputEvent, projectRunEnvelope } from "../accounts/personal-tools/run-events/projection.ts";
-import type { UserRunEvent } from "../accounts/personal-tools/run-events/model.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../config/provisions.ts";
 import { LinkError } from "./link-protocol.ts";
@@ -48,6 +47,7 @@ import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, 
 import { bindRuntimeProxyEnvironment, startModelRelay, type ModelRelay } from "./model-connection.ts";
 import { createPortProxy } from "./port-proxy.ts";
 import { RunTracer } from "./run-tracer.ts";
+import { RunEventSender, type RunEventDeliveryLoss } from "./run-event-sender.ts";
 import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
 
 export const EXECUTOR_EXIT = Object.freeze({ ok: 0, failed: 1, linkLost: 75, linkUnavailable: 76, refused: 78 } as const);
@@ -163,7 +163,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 // ------------------------------------------------------------------ runs
 
-type Settled = { ok: true; result: RuntimeRunResult } | { ok: false };
+type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
 interface RunRecord {
   runRef: string;
@@ -186,7 +186,21 @@ interface RunRecord {
 }
 
 const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "forgetEpoch", "sessionGuard", "memory", "chatIsolation"] as const;
-const MAX_RESULT_TEXT = 400_000;
+const MAX_RESULT_TEXT = 1_048_576;
+const LEGACY_MAX_RESULT_TEXT = 400_000;
+/** Leave room for the old 1 MiB link envelope, including escaped text and other final fields. */
+const LEGACY_MAX_RESULT_BYTES = 900 * 1024;
+function legacyResultText(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined;
+  let lower = 0, upper = Math.min(text.length, LEGACY_MAX_RESULT_TEXT);
+  while (lower < upper) {
+    const middle = Math.ceil((lower + upper) / 2);
+    if (Buffer.byteLength(JSON.stringify(text.slice(0, middle)), "utf8") <= LEGACY_MAX_RESULT_BYTES) lower = middle;
+    else upper = middle - 1;
+  }
+  if (lower > 0 && lower < text.length && /[\uD800-\uDBFF]/.test(text[lower - 1]!) && /[\uDC00-\uDFFF]/.test(text[lower]!)) lower--;
+  return text.slice(0, lower);
+}
 const HOOK_WAIT_MS = 10_000;
 /** After a run's final result is delivered the parent may still ask for its projected status once; then it is forgotten. */
 const FINAL_RUN_GRACE_MS = 30_000;
@@ -307,29 +321,19 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       record.final = false;
       const stampedRound = raw.runRound;
       const runRound = typeof stampedRound === "number" && Number.isInteger(stampedRound) && stampedRound >= 1 ? stampedRound : 1;
-      let eventsSupported = true;
-      let nextSeq = 1;
-      let eventChain: Promise<void> = Promise.resolve();
-      const sendEvents = (events: UserRunEvent[]): Promise<void> => {
-        if (!eventsSupported || events.length === 0 || channel === null || channel.isClosed) return eventChain;
-        for (let offset = 0; offset < events.length; offset += 32) {
-          const chunk = events.slice(offset, offset + 32);
-          eventChain = eventChain.then(async () => {
-            if (!eventsSupported || channel === null || channel.isClosed) return;
-            const seq = nextSeq;
-            const deliver = () => channel!.call(PARENT_METHODS.events, { runRef: record.runRef, runRound, batchSeq: seq, events: chunk }, { result: linkSchemas.empty });
-            try {
-              await deliver();
-              nextSeq = seq + 1;
-            } catch (error) {
-              if (error instanceof LinkError && error.code === "link_method_unknown") { eventsSupported = false; return; }
-              try { await deliver(); nextSeq = seq + 1; }
-              catch (again) { if (again instanceof LinkError && again.code === "link_method_unknown") eventsSupported = false; }
-            }
-          });
-        }
-        return eventChain;
-      };
+      const events = new RunEventSender({
+        runRound,
+        send: (batch, options) => {
+          if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+          return channel.call(PARENT_METHODS.events, { runRef: record.runRef, ...batch }, { ...options, result: linkSchemas.empty });
+        },
+        onLoss: loss => {
+          record.tracer.note("executor.events.lost", "运行事件无法确认，进度流已停止", {
+            reason_code: loss.reasonCode, run_round: loss.runRound, batch_seq: loss.batchSeq,
+          }, "warn");
+          process.stderr.write("agent-executor: run_event_delivery_lost\n");
+        },
+      });
       const started = Promise.withResolvers<string>();
       const execution = runtime.run(input, {
         onStarted: async ({ runtimeRunId }) => {
@@ -337,23 +341,26 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           record.runtimeRunId = runtimeRunId;
           started.resolve(runtimeRunId);
         },
-        onOutput: async (event) => { await sendEvents(projectOutputEvent(event)); },
-        onEvent: (event) => { record.tracer.event(event); void sendEvents(projectRunEnvelope(event)); },
+        onOutput: async (event) => { await events.send(projectOutputEvent(event)); },
+        onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
       });
       let rejected = false;
       // The trace reaches the parent before the result does: `run.await` answers only after this settles.
       const settled: Promise<Settled> = execution.then(async (result) => {
+        await events.flush();
+        if (!events.legacyParent && (result.resultText?.length ?? 0) > MAX_RESULT_TEXT) events.markLost();
         const waiting = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null;
         record.tracer.note("executor.run.settled", waiting !== null ? `运行已挂起（${waiting}）` : `运行结束（${result.status}）`,
           { status: result.status, ...(waiting === null ? {} : { waiting_status: waiting }), ...(result.errorText ? { error: result.errorText } : {}) },
           waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
-        await eventChain;
         await record.tracer.flush();
         record.final = waiting === null && !result.status.startsWith("waiting_");
-        return { ok: true as const, result };
+        return { ok: true as const, result, legacyParent: events.legacyParent,
+          ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
       }, async (error) => {
         rejected = true;
         record.final = true;
+        await events.flush();
         await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
         return { ok: false as const };
       });
@@ -407,6 +414,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const handlers = bunLinkSocketHandlers((transport) => {
       const created = new LinkChannel({ side: "client", secret, transport, onClose: () => { lost.resolve("lost"); } });
       const codes = [...EXECUTOR_HANDLER_CODES];
+      created.register(EXECUTOR_METHODS.eventSupport, {
+        params: linkSchemas.empty, result: linkSchemas.eventSupport, codes: [], handler: () => ({ supported: true as const }),
+      });
       created.register(EXECUTOR_METHODS.dispatch, {
         params: linkSchemas.dispatchParams, result: linkSchemas.dispatched, codes,
         async handler(p) {
@@ -480,12 +490,15 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const settled = await record.current;
           if (!settled.ok) throw new Error("run_failed");
           const { result } = settled;
+          const resultText = settled.legacyParent ? legacyResultText(result.resultText)
+            : (result.resultText?.length ?? 0) <= MAX_RESULT_TEXT ? result.resultText : undefined;
           // Parked on a question (or any wait) the run lives on and will be resumed; anything else is final.
           if (!(result.waitingForInput === true || result.waitingStatus || result.status.startsWith("waiting_"))) pruneSoon(record);
           return {
             status: result.status,
+            ...(settled.eventDelivery === undefined ? {} : { eventDelivery: settled.eventDelivery }),
             ...(result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),
-            ...(result.resultText ? { resultText: result.resultText.slice(0, MAX_RESULT_TEXT) } : {}),
+            ...(resultText ? { resultText } : {}),
           };
         },
       });
@@ -539,4 +552,3 @@ async function connectWithRetry(path: string, handlers: ReturnType<typeof bunLin
     catch { if (Date.now() >= end) return null; await sleep(250); }
   }
 }
-

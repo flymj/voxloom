@@ -260,6 +260,15 @@ test.skipIf(!supportsRealWorkers())("real account workers: full console models a
   expect(f.registry.listAgents()).toEqual([]);
 
   const workbench = await f.startWorkbench();
+  const threads: Array<{ conversationId: string; installationId: string }> = [];
+  for (const [index, account] of f.accounts.entries()) {
+    const session = await workbench<{ operator: boolean; user: { userId: string }; agents: AgentDefinition[] }>(account, "/session");
+    expect(session).toMatchObject({ operator: false, user: { userId: account.userId } });
+    expect(session.agents.map((agent) => agent.agentId)).toContain(agents[index]!.agentId);
+    expect(session.agents.map((agent) => agent.agentId)).not.toContain(agents[1 - index]!.agentId);
+    threads.push(await workbench(account, "/threads", "POST", { agentId: agents[index]!.agentId }) as { conversationId: string; installationId: string });
+  }
+  // Successful authenticated gateway requests establish worker readiness even if an initial warm-up was retried.
   const workers = ownedWorkers(f.root).filter((child) => child.parent === process.pid);
   expect(workers).toHaveLength(4);
   expect(new Set(workers.map((child) => child.pid)).size).toBe(4);
@@ -274,15 +283,6 @@ test.skipIf(!supportsRealWorkers())("real account workers: full console models a
       const environment = execFileSync("/bin/ps", ["eww", "-p", String(child.pid), "-o", "command="], { encoding: "utf8", timeout: 2_000 });
       expect(/(?:^|\s)HOME=([^\s]+)/.exec(environment)?.[1]).toBe(join(privateRoot, "home"));
     }
-  }
-
-  const threads: Array<{ conversationId: string; installationId: string }> = [];
-  for (const [index, account] of f.accounts.entries()) {
-    const session = await workbench<{ operator: boolean; user: { userId: string }; agents: AgentDefinition[] }>(account, "/session");
-    expect(session).toMatchObject({ operator: false, user: { userId: account.userId } });
-    expect(session.agents.map((agent) => agent.agentId)).toContain(agents[index]!.agentId);
-    expect(session.agents.map((agent) => agent.agentId)).not.toContain(agents[1 - index]!.agentId);
-    threads.push(await workbench(account, "/threads", "POST", { agentId: agents[index]!.agentId }) as { conversationId: string; installationId: string });
   }
   const messagesPath = (index: number) => `/conversations/${encodeURIComponent(threads[index]!.conversationId)}/messages`;
   for (const [index, account] of f.accounts.entries()) {

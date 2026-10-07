@@ -98,7 +98,7 @@ const settingsSchema = z
       .max(MAX_CONCURRENT_INBOX)
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
     webAccessEnabled: z.boolean().default(false),
-    personalRunEventStreaming: z.boolean().default(false),
+    personalRunEventStreaming: z.boolean().default(true),
     knowledgeSources: z
       .array(knowledgeSourceSchema)
       .max(MAX_KNOWLEDGE_SOURCES)

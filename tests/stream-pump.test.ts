@@ -29,7 +29,7 @@ test("stale-request isolation: non-isolating channel quarantines stream and fall
   led.publish({ version: 2, body: "b" });
   led.advance(5000);
   expect(port.calls.filter(c => c.op === "update")).toHaveLength(1);
-  expect(port.finalizedCount).toBe(1);
+  expect(port.finalizedCount).toBe(0);
   expect(led.record("s1").quarantined).toBe(true);
   expect(led.record("s1").degraded).toBe(true);
   pump.stop();
@@ -112,6 +112,7 @@ test("tainted recheck blocks fallback body: finalized message carries fixed copy
   led.advance(500);
   led.publish({ version: 2, body: "secret-body" });
   led.facts = { ...led.facts, epoch: 2 };
+  led.publishTerminal(3);
   led.advance(5000);
   await new Promise(resolve => setTimeout(resolve, 0));
   const finalCall = port.calls.at(-1);

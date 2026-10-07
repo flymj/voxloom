@@ -2,6 +2,7 @@ import { DingTalkAdapter } from "../../src/channels/dingtalk/adapter.ts";
 import { DingTalkOpenApi } from "../../src/channels/dingtalk/openapi.ts";
 import type { DingTalkFetch } from "../../src/channels/dingtalk/ipv4-transport.ts";
 import type { ChannelConnection } from "../../src/domain.ts";
+import type { TaskCardVerdict } from "../../src/accounts/personal-tools/run-events/e0-verdict.ts";
 
 export interface CreatedTaskCard {
   streamId: string;
@@ -103,7 +104,7 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
   };
 }
 
-export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean } = {}): {
+export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; taskCardVerdict?: TaskCardVerdict | null; now?: () => number } = {}): {
   adapter: DingTalkAdapter;
   api: TaskCardApi;
 } {
@@ -140,7 +141,8 @@ export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean } = {})
     openApi: new DingTalkOpenApi(createTransport(api, cards, delivered)),
     clientFactory: () => fakeClient() as never,
     accessTokenFetcher: async () => "access-token",
-    now: () => 1_000,
+    now: options.now ?? (() => 1_000),
+    ...(options.taskCardVerdict === undefined ? {} : { taskCardVerdict: options.taskCardVerdict }),
     localMediaRoots: [],
   });
   void adapter.connect(connection).catch(() => {});

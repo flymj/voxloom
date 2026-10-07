@@ -21,7 +21,7 @@ const U1 = "11111111-1111-4111-8111-111111111111";
 const TASK = "22222222-2222-4222-8222-222222222222";
 const TERMINAL_STATUS = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 
-function fixture(world: { status: () => string; sinkAvailable: () => boolean; drained: () => boolean }) {
+function fixture(world: { status: () => string; sinkAvailable: () => boolean; drained: () => boolean; probePending?: () => boolean }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "run-events-mode-")));
   const ledger = ChannelTaskLedger.open(root);
   const log = new RunEventLog(root);
@@ -45,10 +45,14 @@ function fixture(world: { status: () => string; sinkAvailable: () => boolean; dr
     cancelTask: async () => { throw new Error("unused"); },
   } as unknown as ChannelTaskCoordinatorPorts["tasks"];
   const streaming: ChannelStreamingPorts = {
-    modeInput: () => ({ verdict, connectionTemplateConfigured: true, producerSupported: true }),
+    modeInput: () => {
+      if (world.probePending?.()) throw new Error("run_event_support_pending");
+      return { verdict, connectionTemplateConfigured: true, producerSupported: true };
+    },
     sink: ({ taskId }) => (world.sinkAvailable() ? sinkFor(taskId) : null),
     readPage: (taskId, after, limit) => log.readPage(taskId, after, limit),
     producerDrained: () => world.drained(),
+    terminal: taskId => log.terminal(taskId),
   };
   const ports: ChannelTaskCoordinatorPorts = {
     ledger, tasks, streaming, owner: "t",
@@ -92,6 +96,32 @@ test("coordinator: a missing sink leaves the mode undecided, no stream record an
   expect(queued[0]!.detail).toMatchObject({ kind: "question", mode: "streaming", stream_version: 1, read_seq_from: 1, read_seq_to: 1 });
   expect(f.log.readPage(TASK, 0, 10).events.map((e) => e.event.kind)).toEqual(["question"]);
   f.close();
+});
+
+test("coordinator keeps capability probe pending until confirmed without a legacy exit", async () => {
+  let pending = true;
+  const f = fixture({ status: () => "completed", sinkAvailable: () => true, drained: () => true, probePending: () => pending });
+  try {
+    const id = f.submit("Probe task"); await f.coordinator.tick();
+    expect(f.ledger.streamRecord(id)).toBeNull();
+    expect(f.ledger.listDeliveries({ intakeId: id })).toEqual([]);
+    pending = false; await f.coordinator.tick();
+    expect(f.ledger.streamRecord(id)).toMatchObject({ mode: "streaming", terminalVersion: 1 });
+    expect(f.ledger.listDeliveries({ intakeId: id })).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("coordinator can deliver a persisted final beyond ten thousand progress events", async () => {
+  const f = fixture({ status: () => "completed", sinkAvailable: () => true, drained: () => true });
+  try {
+    const id = f.submit("Long event history");
+    f.log.appendBatch(TASK, U1, false, Array.from({ length: 10_010 }, (_, n) => ({ source: { taskId: TASK, runRound: 1, sourceSeq: n + 1 }, event: { kind: "body.delta" as const, outputId: "o", delta: "a" } })));
+    await f.sinkFor(TASK).writeFinal("completed", { taskStatus: "completed", text: "PERSISTED FULL FINAL" });
+    await f.coordinator.tick();
+    expect(f.ledger.streamRecord(id)?.terminalVersion).toBe(1);
+    expect(f.log.finalBody(TASK)).toBe("PERSISTED FULL FINAL");
+    expect(f.log.readPage(TASK, 10_010, 5).events.filter(e => e.event.kind === "terminal")).toHaveLength(1);
+  } finally { f.close(); }
 });
 
 test("coordinator: terminal_before_drain keeps the watch and the terminal lands once on retry", async () => {

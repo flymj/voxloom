@@ -264,9 +264,6 @@ test("D1 (safer default): removing a steward does not open their confirmations t
 
 // ---- runtime harness for D3, N3, N1 ----
 
-const hosts: RuntimeHost[] = [];
-afterEach(async () => { for (const host of hosts.splice(0)) await host.close(); });
-
 async function runtimeWorld() {
   const fixture = makeDispatchFixture();
   const installation = fixture.bind("g1", "Agent", "协助群成员。");
@@ -281,7 +278,7 @@ async function runtimeWorld() {
     yield { kind: "model.stop", payload: { reason: "stop" } };
   } };
   const host = await RuntimeHost.start({ paths, sessionStore: fixture.registry, modelGateway: gateway, workspaces: fixture.workspaceManager });
-  hosts.push(host);
+  fixture.beforeDispose(() => host.close());
   const store = fixture.workspaceManager.open(installation);
   const provider = createGroupMemoryProvider(new GroupMemoryBroker({ registry: fixture.registry, workspaces: fixture.workspaceManager }));
   const invoke = (operation: string, args: Record<string, unknown>, clientRequestId: string, callId: string = crypto.randomUUID()) => provider.invoke({
@@ -408,4 +405,3 @@ test("N1: lookup-hit recovery through the real Dispatcher binds the manifest eve
   expect(w.store.memoryInjections().list(inbox)).toEqual([expect.objectContaining({ state: "submitted", runtimeRunId: admission.acceptedRunId })]);
   expect(w.store.memoryInjections().useCount(entry.entry.candidateId)).toBe(1);
 }, 60_000);
-

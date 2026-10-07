@@ -81,7 +81,7 @@ describe("storage", () => {
     expect(code(() => l.submitIntake(intake({ messageId: "c", ingressIsolated: "yes" as never })))).toBe("INVALID_INPUT");
     l.close();
     const db = new Database(dbPath(root));
-    db.exec("ALTER TABLE intake DROP COLUMN ingress_isolated; PRAGMA user_version=3");
+    db.exec("DROP TABLE stream_record; ALTER TABLE intake DROP COLUMN ingress_isolated; PRAGMA user_version=3");
     db.close();
     const again = ledger(root);
     expect(again.getIntake(plain)?.ingressIsolated).toBe(false);

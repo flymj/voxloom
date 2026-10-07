@@ -1,13 +1,72 @@
 import { describe, expect, test } from "bun:test";
 import { STAGE_TEXT } from "../../src/accounts/personal-tools/run-events/model.ts";
 import {
-  foldEvent, foldPage, followEventStream, initialStreamState, STAGE_LABELS,
+  eventPage, foldEvent, foldPage, followEventStream, initialStreamState, STAGE_LABELS,
   type LoggedEventView, type StreamEventView, type StreamViewState,
 } from "../../src/admin/console/client/features/personal-tasks/event-stream.ts";
 
 const logged = (readSeq: number, event: StreamEventView): LoggedEventView => ({ readSeq, at: 1_800_000_000_000 + readSeq, event });
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 const httpError = (status: number): Error => Object.assign(new Error(`request failed (${status})`), { status });
+
+describe("bounded full-text parsing", () => {
+  test.each(["body.delta", "body.commit"] as const)("parses a complete long %s, including its tail", kind => {
+    const text = `${"A".repeat(70_000)}END-MARKER`;
+    const event = kind === "body.delta" ? { kind, outputId: "o", delta: text } : { kind, outputId: "o", text };
+    const parsed = eventPage({ events: [logged(1, event)], next: null });
+    expect(parsed.events[0]?.event).toEqual(event);
+  });
+
+  test.each(["body.delta", "body.commit"] as const)("accepts the body cap and rejects an oversized %s", kind => {
+    const event = (text: string): StreamEventView => kind === "body.delta" ? { kind, outputId: "o", delta: text } : { kind, outputId: "o", text };
+    const atCap = "A".repeat(1_048_576);
+    expect(eventPage({ events: [logged(1, event(atCap))], next: null }).events[0]?.event).toEqual(event(atCap));
+    expect(() => eventPage({ events: [logged(1, event(`${atCap}EXCESS`))], next: null })).toThrow("Invalid events");
+  });
+
+  test("accumulated deltas stop explicitly at the body cap without changing the last view", () => {
+    const start = foldEvent(initialStreamState(), logged(1, { kind: "body.start", outputId: "o" }));
+    const text = "A".repeat(1_048_576);
+    const admitted = foldEvent(start, logged(2, { kind: "body.delta", outputId: "o", delta: text }));
+    expect(() => { foldEvent(admitted, logged(3, { kind: "body.delta", outputId: "o", delta: "EXCESS" })); }).toThrow("run_event_body_limit");
+    expect(admitted.candidate).toBe(text);
+    expect(admitted.cursor).toBe(2);
+  });
+
+  test("replay reserves a complete final body after the source retained-text budget", () => {
+    let state = initialStreamState();
+    const paragraph = "A".repeat(1_048_576);
+    for (const [index, outputId] of ["a", "b", "c", "d"].entries()) state = foldEvent(state, logged(index + 1, { kind: "body.commit", outputId, text: paragraph }));
+    const final = `${"F".repeat(1_048_566)}END-MARKER`;
+    state = foldEvent(state, logged(5, { kind: "body.commit", outputId: "final", text: final }));
+    state = foldEvent(state, logged(6, { kind: "body.start", outputId: "candidate" }));
+    expect(() => { foldEvent(state, logged(7, { kind: "body.delta", outputId: "candidate", delta: "EXCESS" })); }).toThrow("run_event_body_limit");
+    expect(state.committed).toHaveLength(5);
+    expect(state.candidate).toBe("");
+    expect(state.cursor).toBe(6);
+    const complete = foldEvent(state, logged(7, { kind: "terminal", code: "completed", resultOutputId: "final" }));
+    expect(complete.terminal?.resultText).toBe(final);
+  });
+
+  test("a repeated output id replaces its paragraph while preserving commit order", () => {
+    let state = foldPage(initialStreamState(), [
+      logged(1, { kind: "body.commit", outputId: "2", text: "same" }),
+      logged(2, { kind: "body.commit", outputId: "1", text: "same" }),
+      logged(3, { kind: "body.commit", outputId: "third", text: "third paragraph" }),
+    ]);
+    state = foldEvent(state, logged(4, { kind: "body.commit", outputId: "1", text: "replacement" }));
+    expect(state.committed).toEqual(["same", "replacement", "third paragraph"]);
+    expect(state.committedById).toEqual({ "2": "same", "1": "replacement", third: "third paragraph" });
+  });
+
+  test("repeated commits cannot exhaust the replay budget by duplicating the same output", () => {
+    let state = initialStreamState();
+    const paragraph = "A".repeat(1_048_576);
+    for (let seq = 1; seq <= 7; seq++) state = foldEvent(state, logged(seq, { kind: "body.commit", outputId: "o", text: paragraph }));
+    expect(state.committed).toHaveLength(1);
+    expect(state.committed[0]).toBe(paragraph);
+  });
+});
 
 describe("foldEvent", () => {
   test("status and stage codes become view text", () => {

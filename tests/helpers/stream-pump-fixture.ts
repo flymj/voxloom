@@ -15,6 +15,7 @@ interface StreamState {
   inflight: { owner: string; version: number } | null;
   terminal: number | null;
   degraded: boolean;
+  fallbackState: "none" | "required" | "sent";
   quarantined: boolean;
   created: boolean;
   receipt: string | null;
@@ -34,6 +35,7 @@ export interface FakeStreamLedger {
   settleInflight(streamId: string, status: "created" | "updated"): void;
   markStreamTerminal(streamId: string, version: number): void;
   setStreamDegraded(streamId: string, degraded: boolean): void;
+  requireStreamFallback(streamId: string): void;
   streamRecord(streamId: string): StreamRecordView | null;
   pendingStreamIds(): readonly string[];
 }
@@ -61,7 +63,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
   const state = (streamId: string): StreamState => {
     const existing = streams.get(streamId);
     if (existing !== undefined) return existing;
-    const created: StreamState = { versions: [], acked: 0, inflight: null, terminal: null, degraded: false, quarantined: false, created: false, receipt: null };
+    const created: StreamState = { versions: [], acked: 0, inflight: null, terminal: null, degraded: false, fallbackState: "none", quarantined: false, created: false, receipt: null };
     streams.set(streamId, created);
     return created;
   };
@@ -101,10 +103,12 @@ export function fakeStreamLedger(): FakeStreamLedger {
       }
     },
     publish({ version, body }) {
+      if (state(STREAM_ID).terminal !== null) throw new Error("post-terminal version");
       state(STREAM_ID).versions.push({ version, terminal: false });
       events.push({ kind: "body.commit", outputId: `o${version}`, text: body });
     },
     publishTerminal(version) {
+      state(STREAM_ID).terminal = version;
       state(STREAM_ID).versions.push({ version, terminal: true });
       events.push({ kind: "terminal", code: "completed" });
     },
@@ -115,19 +119,20 @@ export function fakeStreamLedger(): FakeStreamLedger {
     },
     claimStreamSend(owner, streamId) {
       const current = streams.get(streamId);
-      if (current === undefined || current.quarantined || current.inflight !== null) return null;
+      if (current === undefined || current.inflight !== null) return null;
       const next = current.versions.at(-1);
-      if (next === undefined || next.version <= current.acked) return null;
+      if (next === undefined || (next.version <= current.acked && !(current.fallbackState === "required" && current.terminal !== null))) return null;
       current.inflight = { owner, version: next.version };
       return { streamId, version: next.version, mode: "streaming", degraded: current.degraded, terminal: next.terminal };
     },
     settleStreamSend(owner, streamId, version, result) {
       const current = state(streamId);
       if (current.inflight !== null && current.inflight.owner === owner && current.inflight.version === version) current.inflight = null;
-      if (result.status === "created" || result.status === "updated") {
+      if (result.status === "created" || result.status === "updated" || result.status === "finalized") {
         current.acked = Math.max(current.acked, version);
         if (result.status === "created") current.created = true;
         if (result.receipt !== undefined) current.receipt = result.receipt;
+        if (result.status === "finalized") current.fallbackState = "sent";
       } else if (result.status === "failed") {
         current.quarantined = true;
         current.acked = Math.max(current.acked, version);
@@ -140,6 +145,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
     },
     markStreamTerminal(streamId, version) { state(streamId).terminal = version; },
     setStreamDegraded(streamId, degraded) { state(streamId).degraded = degraded; },
+    requireStreamFallback(streamId) { state(streamId).fallbackState = "required"; state(streamId).quarantined = true; },
     streamRecord(streamId) {
       const current = streams.get(streamId);
       if (current === undefined) return null;
@@ -147,7 +153,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
         streamId, intakeId: TASK_ID, targetKind: "direct", hostAccountId: "host", connectionId: "c1", conversationId: "cv1",
         conversationKind: "direct", recipient: null, mode: "streaming", createState: current.created ? "created" : "none",
         providerReceipt: current.receipt, targetVersion: current.versions.at(-1)?.version ?? 0, ackedVersion: current.acked,
-        inflightOwner: current.inflight?.owner ?? null, terminalVersion: current.terminal, degraded: current.degraded, updatedAt: time,
+        inflightOwner: current.inflight?.owner ?? null, terminalVersion: current.terminal, degraded: current.degraded, fallbackState: current.fallbackState, updatedAt: time,
       };
     },
     pendingStreamIds() { return [...streams.keys()]; },

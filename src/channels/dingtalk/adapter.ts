@@ -49,6 +49,7 @@ import {
 } from "./ipv4-transport.ts";
 import {
   taskCardPolicy,
+  taskCardVerdictForIdentity,
   type TaskCardVerdict,
 } from "../../accounts/personal-tools/run-events/e0-verdict.ts";
 import {
@@ -1005,7 +1006,11 @@ export class DingTalkAdapter implements ChannelAdapter {
     state: ConnectionState,
     streamKey: string,
   ): Promise<void> {
-    const policy = this.#taskCardVerdict === null ? null : taskCardPolicy(this.#taskCardVerdict);
+    const verdict = taskCardVerdictForIdentity(this.#taskCardVerdict, {
+      connectionId: input.connectionId,
+      templateId: effectiveCodingCardTemplateId(state.connection),
+    });
+    const policy = verdict === null ? null : taskCardPolicy(verdict);
     const now = this.#now();
     const previous = this.#taskPending.get(streamKey)?.content ?? null;
     if (

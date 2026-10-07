@@ -67,7 +67,7 @@ test("framing: round trip, split byte by byte, and merged frames", () => {
   expect(got2).toEqual(messages);
 });
 
-test("framing: a frame of exactly 1 MiB passes and a larger one cannot be encoded", () => {
+test("framing: a frame at the configured cap passes and a larger one cannot be encoded", () => {
   const filler = (size: number) => "x".repeat(size);
   const overhead = encodeMessage({ type: "result", id: 1, value: "" }).length - 4;
   const exact = encodeMessage({ type: "result", id: 1, value: filler(MAX_FRAME_BYTES - overhead) });

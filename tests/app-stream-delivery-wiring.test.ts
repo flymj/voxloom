@@ -1,0 +1,118 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as app from "../src/app.ts";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
+import { PrivateTaskSendRejected } from "../src/dispatch/private-task-delivery.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
+import type { ChannelConnection } from "../src/domain.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+const USER = "11111111-1111-4111-8111-111111111111";
+const TASK = "22222222-2222-4222-8222-222222222222";
+const verdict = { verifiedAt: 1, connectionId: "verified", templateId: "tpl", createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 3000, minUpdateIntervalMs: 1000, notes: "synthetic" };
+const caps = { reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: "tpl", templateDigest: "digest" };
+
+function root(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "vox-app-stream-")));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("production async and sync capability ports bind isolation to the actual connection and template", async () => {
+  const dir = root();
+  const verdictPath = join(dir, "verdict.json");
+  writeFileSync(verdictPath, JSON.stringify(verdict));
+  const connections = new Map([
+    ["verified", { provider: "dingtalk", codingCardTemplateId: "tpl", streamingCardTemplateId: null } as ChannelConnection],
+    ["other", { provider: "dingtalk", codingCardTemplateId: "tpl", streamingCardTemplateId: null } as ChannelConnection],
+  ]);
+  const port = await app.createAppStreamSendPort({
+    verdictPath, getConnection: id => connections.get(id) ?? null,
+    adapter: { capabilities: () => caps, startStream: async () => {}, updateStream: async () => {}, sendFinalized: async () => ({ providerMessageId: "result", mode: "proactive" as const }) },
+  });
+  await port.prefetch(["verified", "other"]);
+  expect(port.capabilities("verified").isolatesStaleUpdates).toBe(true);
+  expect(port.capabilities("other").isolatesStaleUpdates).toBe(false);
+  connections.get("verified")!.codingCardTemplateId = "replacement";
+  expect(port.capabilities("verified").isolatesStaleUpdates).toBe(false);
+  writeFileSync(verdictPath, JSON.stringify({ ...verdict, notes: "new evidence file" }));
+  const later = new Date(Date.now() + 5000);
+  utimesSync(verdictPath, later, later);
+  expect(port.capabilities("verified").isolatesStaleUpdates).toBe(false);
+  expect(port.capabilities("missing").isolatesStaleUpdates).toBe(false);
+});
+
+test("production pump persists failed card delivery on the owner's task trace with fixed diagnostics", async () => {
+  const dir = root();
+  const ledger = ChannelTaskLedger.open(dir);
+  cleanups.push(() => ledger.close());
+  const intakeId = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "message", sender: { clientId: "synthetic-client", corpId: "synthetic-corp", subjectKind: "staff", subjectId: "staff", displayName: "Fixture" }, agentOwnerId: USER, agentId: "agent", agentRevision: 1, text: "test" }).intakeId;
+  ledger.claimIntake("console", { limit: 1, staleAfterMs: 0 });
+  ledger.settleIntake("console", intakeId, { outcome: "task", userId: USER, requestId: TASK });
+  ledger.ensureStreamRecord({ streamId: "stream-1", intakeId, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  ledger.markStreamTerminal("stream-1", 1);
+  const log = new RunEventLog(dir);
+  log.appendBatch(TASK, USER, true, [
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "o", text: "Durable task result" } },
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "completed" } },
+  ]);
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => 1000, { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; } });
+  const reject = async () => { throw new PrivateTaskSendRejected("provider payload synthetic-secret https://private.example/token", "dingtalk_oto_not_allowed"); };
+  const pump = app.createAppStreamDeliveryPump({
+    dataRoot: dir, ledger, now,
+    log: { readPage: (_id, after, limit) => log.readPage(TASK, after, limit), finalBody: () => log.finalBody(TASK) },
+    send: { capabilities: () => ({ ...caps, isolatesStaleUpdates: false }), startStream: reject, updateStream: reject, sendFinalized: reject },
+    visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }),
+  });
+  cleanups.push(() => pump.stop());
+  pump.start();
+  for (const listener of listeners) listener();
+  await Bun.sleep(10);
+  const traces = new PersonalTraceStore(dir, { readonly: true });
+  const page = traces.read(USER, TASK);
+  expect(page.steps.some(step => step.kind === "channel.stream_fallback_failed")).toBe(true);
+  expect(page.steps.find(step => step.kind === "channel.stream_fallback_failed")?.detail).toEqual({ stream_id: "stream-1", error_code: "dingtalk_oto_not_allowed" });
+  expect(traces.read(USER, intakeId).steps).toHaveLength(0);
+  expect(JSON.stringify(page)).not.toContain("synthetic-secret");
+  expect(JSON.stringify(page)).not.toContain("private.example");
+  expect(log.finalBody(TASK)).toBe("Durable task result");
+});
+
+test.each([undefined, "https://console.example/personal"])("production long-result card links to the actual owner task route with console base %s", async (consoleUrl) => {
+  const dir = root();
+  const ledger = ChannelTaskLedger.open(dir);
+  cleanups.push(() => ledger.close());
+  const intakeId = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "long-result", sender: { clientId: "synthetic-client", corpId: "synthetic-corp", subjectKind: "staff", subjectId: "staff", displayName: "Fixture" }, agentOwnerId: USER, agentId: "agent", agentRevision: 1, text: "test" }).intakeId;
+  expect(intakeId).not.toBe(TASK);
+  ledger.claimIntake("console", { limit: 1, staleAfterMs: 0 });
+  ledger.settleIntake("console", intakeId, { outcome: "task", userId: USER, requestId: TASK });
+  ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  ledger.markStreamTerminal(intakeId, 1);
+  const log = new RunEventLog(dir);
+  log.appendBatch(TASK, USER, true, [
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "long", text: "L".repeat(4000) + "RESULT-TAIL" } },
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "completed" } },
+  ]);
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => 1000, { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; } });
+  const contents: string[] = [];
+  const pump = app.createAppStreamDeliveryPump({
+    dataRoot: dir, ledger, now, ...(consoleUrl === undefined ? {} : { consoleUrl }),
+    log: { readPage: (_id, after, limit) => log.readPage(TASK, after, limit), finalBody: () => log.finalBody(TASK) },
+    send: { capabilities: () => ({ ...caps, isolatesStaleUpdates: true }), startStream: async input => { contents.push(input.content); }, updateStream: async input => { contents.push(input.content); }, sendFinalized: async () => ({ providerMessageId: "unused", mode: "proactive" }) },
+    visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }),
+  });
+  cleanups.push(() => pump.stop());
+  pump.start();
+  for (const listener of listeners) listener();
+  await Bun.sleep(10);
+  expect(contents.length).toBeGreaterThan(0);
+  expect(contents[0]).toContain(`${consoleUrl ?? "/"}#tasks/${TASK}`);
+  expect(contents[0]).not.toContain(`#tasks/${intakeId}`);
+  expect(contents[0]).toContain("RESULT-TAIL");
+});

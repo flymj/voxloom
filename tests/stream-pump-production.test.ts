@@ -1,0 +1,128 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { CHANNEL_LEDGER_SCHEMA_VERSION, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
+import { StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-production-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
+  const log = new RunEventLog(root), user = randomUUID();
+  const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "fixture-message", sender: { clientId: "app", corpId: "fixture", subjectKind: "staff", subjectId: "staff", displayName: "Test" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
+  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  let time = 0, seq = 0, updatesHang = false;
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+  const calls: Array<{ op: string; content: string; final?: boolean; error?: boolean }> = [], traces: StreamTraceStep[] = [];
+  const fallback = Promise.withResolvers<void>(); let holdFallback = false;
+  const send: StreamSendPort = {
+    capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false }),
+    startStream: async p => { calls.push({ op: "start", content: p.content }); return { providerMessageId: "one", mode: "proactive" }; },
+    updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
+    sendFinalized: async p => { calls.push({ op: "fallback", content: p.presentation.kind === "text" ? p.presentation.text : "" }); if (holdFallback) await fallback.promise; return { providerMessageId: "finalized", mode: "proactive" }; },
+  };
+  const pump = () => {
+    const p = new StreamDeliveryPump({ ledger, log, send, visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
+    cleanup.push(() => p.stop()); p.start(); return p;
+  };
+  async function tick(ms = 1000) { time += ms; for (const fn of listeners) fn(); await Bun.sleep(0); }
+  function publish(version: number, text: string, terminal = false, code: "completed" | "failed" | "cancelled" = "completed") {
+    const events = [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "body.commit" as const, outputId: `o${version}`, text } }];
+    log.appendBatch(id, user, false, events);
+    ledger.publishStreamVersion(id, version, `digest${version}`);
+    if (terminal) {
+      log.appendBatch(id, user, true, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "terminal", code, resultOutputId: `o${version}` } }]);
+      ledger.markStreamTerminal(id, version);
+    }
+  }
+  return { root, id, ledger, log, calls, traces, pump, tick, publish, hangUpdates: () => { updatesHang = true; }, holdFallback: () => { holdFallback = true; }, resolveFallback: () => fallback.resolve() };
+}
+
+test("interim timeout waits for actual terminal; fallback survives pump restart and acknowledges durably", async () => {
+  const f = fixture(); const first = f.pump();
+  f.publish(1, "PARTIAL ONE"); await f.tick();
+  f.hangUpdates(); f.publish(2, "PARTIAL TWO"); await f.tick(); await f.tick();
+  expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(0);
+  expect(f.ledger.streamRecord(f.id)?.terminalVersion).toBeNull();
+  expect(f.traces.some(s => s.kind === "channel.stream_timeout")).toBe(true);
+  first.stop();
+  const resumed = f.pump();
+  f.publish(3, "FULL AUTHORITATIVE FINAL", true); await f.tick();
+  expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(1);
+  expect(f.calls.find(c => c.op === "fallback")?.content).toContain("FULL AUTHORITATIVE FINAL");
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+  resumed.stop(); f.pump(); await f.tick();
+  expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(1);
+  expect(f.ledger.streamRecord(f.id)?.ackedVersion).toBe(3);
+});
+
+test("a task completed before its first delivery creates then finalizes the card", async () => {
+  const f = fixture(); f.publish(1, "COMPLETE BEFORE DELIVERY", true); f.pump(); await f.tick();
+  expect(f.calls.map(c => [c.op, c.final])).toEqual([["start", undefined], ["update", true]]);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test("slow finalized fallback has only one in-flight send", async () => {
+  const f = fixture(); f.pump(); f.publish(1, "First"); await f.tick();
+  f.hangUpdates(); f.holdFallback(); f.publish(2, "FINAL", true); await f.tick(); await f.tick();
+  for (let i = 0; i < 4; i++) await f.tick();
+  expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(1);
+  f.resolveFallback(); await f.tick();
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test("previous ledger migration preserves stream identity and durable finalized receipt", () => {
+  const f = fixture(); f.ledger.close();
+  const raw = new Database(join(f.root, "control", "channel-tasks.sqlite"));
+  raw.exec(`ALTER TABLE stream_record DROP COLUMN fallback_state; PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION - 1}`); raw.close();
+  const migrated = ChannelTaskLedger.open(f.root); cleanup.push(() => migrated.close());
+  expect(migrated.streamRecord(f.id)?.fallbackState).toBe("none");
+  migrated.publishStreamVersion(f.id, 1, "final-digest"); migrated.markStreamTerminal(f.id, 1); migrated.requireStreamFallback(f.id);
+  expect(migrated.claimStreamSend("fixture", f.id)?.terminal).toBe(true);
+  migrated.settleStreamSend("fixture", f.id, 1, { status: "finalized", receipt: "finalized-receipt" }); migrated.close();
+  const reopened = ChannelTaskLedger.open(f.root); cleanup.push(() => reopened.close());
+  expect(reopened.streamRecord(f.id)?.fallbackState).toBe("sent");
+  expect(reopened.streamRecord(f.id)?.providerReceipt).toBe("finalized-receipt");
+  expect(reopened.pendingStreamIds()).toEqual([]);
+});
+
+test("a failed fallback acknowledgement retries without resending the delivered result", async () => {
+  const f = fixture(); f.pump(); f.publish(1, "First"); await f.tick();
+  const settle = f.ledger.settleStreamSend.bind(f.ledger); let reject = true;
+  const mock = spyOn(f.ledger, "settleStreamSend").mockImplementation((owner, id, version, result) => {
+    if (result.status === "finalized" && reject) { reject = false; throw new Error("fixture disk failure"); }
+    settle(owner, id, version, result);
+  }); cleanup.push(() => mock.mockRestore());
+  f.hangUpdates(); f.publish(2, "DELIVERED FINAL", true); await f.tick(); await f.tick();
+  for (let i = 0; i < 4; i++) await f.tick();
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+  expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(1);
+});
+
+test("eight unknown terminal send failures release the claim for finalized fallback", async () => {
+  const f = fixture(); const sends = { capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: true }),
+    startStream: async () => { throw new Error("synthetic unknown failure"); }, updateStream: async () => {},
+    sendFinalized: async () => ({ providerMessageId: "fallback-final", mode: "proactive" as const }) };
+  let time = 0; const listeners = new Set<() => void>();
+  const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+  const p = new StreamDeliveryPump({ ledger: f.ledger, log: f.log, send: sends, now, visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }) }); cleanup.push(() => p.stop());
+  f.publish(1, "COMPLETE", true); p.start();
+  for (let i = 0; i < 10; i++) { time += 31_000; for (const tick of listeners) tick(); await Bun.sleep(0); }
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+  expect(f.ledger.streamRecord(f.id)?.fallbackState).toBe("sent");
+});
+
+for (const [code, label, error] of [["completed", "任务已完成", false], ["failed", "任务失败", true], ["cancelled", "任务已取消", false]] as const) {
+  test(`terminal ${code} has a clear final card state`, async () => {
+    const f = fixture(); f.publish(1, "Partial or final text", true, code); f.pump(); await f.tick();
+    expect(f.calls.at(-1)?.content).toContain(label);
+    expect(f.calls.at(-1)?.error).toBe(error);
+  });
+}

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +18,7 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(); });
 
 async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "voxloom-kp-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-kp-")));
   const paths = resolvePaths(root);
   const registry = Registry.open(join(root, "registry.db"));
   cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });

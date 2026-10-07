@@ -35,10 +35,19 @@ export function loadTaskCardVerdict(path: string): TaskCardVerdict | null {
   if (!existsSync(path)) return null;
   return parseTaskCardVerdict(JSON.parse(readFileSync(path, "utf8")));
 }
-export function taskCardPolicy(v: TaskCardVerdict) {
+export interface TaskCardIdentity { connectionId: string; templateId: string | null }
+
+/** E0 evidence belongs to one connection and its effective task-card template. */
+export function taskCardVerdictForIdentity(v: TaskCardVerdict | null, identity: TaskCardIdentity): TaskCardVerdict | null {
+  return v !== null && identity.templateId !== null && v.connectionId === identity.connectionId && v.templateId === identity.templateId ? v : null;
+}
+
+export function taskCardPolicy(v: TaskCardVerdict, identity?: TaskCardIdentity) {
+  const matches = identity === undefined || taskCardVerdictForIdentity(v, identity) !== null;
+  const streamingEnabled = matches && v.templateId !== null && v.createIdempotent && v.resumeUpdateByStreamId && v.terminalRetryOk;
   return {
-    streamingEnabled: v.templateId !== null && v.createIdempotent && v.resumeUpdateByStreamId && v.terminalRetryOk,
-    isolatesStaleUpdates: v.isolatesStaleUpdates,
+    streamingEnabled,
+    isolatesStaleUpdates: streamingEnabled && v.isolatesStaleUpdates,
     maxUpdateChars: v.maxUpdateChars,
     minUpdateIntervalMs: Math.max(1000, v.minUpdateIntervalMs),
   };

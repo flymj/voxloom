@@ -836,15 +836,21 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
       }
     }
     const logMissing = page.expired || events.length === 0;
+    const lastTerminal = events.findLast(entry => entry.event.kind === "terminal")?.event;
+    const terminalText = lastTerminal?.kind === "terminal" ? ({
+      completed: "任务已完成", failed: "任务失败", cancelled: "任务已取消", stream_lost: "进度记录已中断",
+      partial: "任务未完成", not_started: "任务未开始",
+    }[lastTerminal.code] ?? "任务已结束") : "任务已结束";
     const payload = buildCardPayload({
       committed,
       candidate,
       degraded: (record?.degraded ?? false) || (logMissing && !terminal),
-      stageText,
+      stageText: terminal ? "" : stageText,
+      statusText: terminal ? terminalText : "",
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
     if (clean.length <= CARD_BODY_LIMIT) return clean;
-    return `${clean.slice(-CARD_BODY_LIMIT)}\n全文：/console/tasks/${st.taskId}`;
+    return `${terminal ? `${terminalText}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：/#tasks/${st.taskId}`;
   }
 
   const harness: AcceptanceHarness = {
