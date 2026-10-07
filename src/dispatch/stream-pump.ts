@@ -1,3 +1,4 @@
+import { failureText } from "../accounts/personal-tools/channel-messages.ts";
 import { stableOperationId } from "./stream-delivery.ts";
 import type {
   SettleStreamSendInput,
@@ -427,7 +428,9 @@ export class StreamDeliveryPump {
   }
 
   #terminalText(record: StreamRecordView): string {
+    const event = this.#tailPage(record.intakeId).events.findLast(e => e.event.kind === "terminal")?.event;
     const code = this.#terminalCode(record);
+    if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, record.intakeId.slice(0, 8));
     return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
   }

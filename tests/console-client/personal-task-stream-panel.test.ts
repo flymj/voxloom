@@ -90,6 +90,11 @@ describe("detail page live panel", () => {
     expect(panelText(h)).toContain("哪个项目?"); expect(panelText(h)).toContain("本轮运行已结束");
     expect(panelText(h)).not.toContain("生成中");
   });
+  test("failure shows concrete reason while retaining earlier public progress", async () => {
+    const h = await openPage({ pages: { 0: withSource({ events: [logged(1, { kind: "body.commit", outputId: "o1", text: "已读取机器清单" }), logged(2, { kind: "terminal", code: "failed", reasonCode: "personal_tools_unavailable" })], next: null }) } });
+    expect(panelText(h)).toContain("已读取机器清单");
+    expect(panelText(h)).toContain("具体原因：personal_tools_unavailable");
+  });
   test("an uncommitted draft stays visible with the follow hint", async () => {
     const h = await openPage({ pages: { 0: withSource({ events: [logged(1, { kind: "status", code: "running" }), logged(2, { kind: "body.start", outputId: "o1" }), logged(3, { kind: "body.delta", outputId: "o1", delta: "半句话" })], next: null }) } });
     expect(panelText(h)).toContain("半句话"); expect(panelText(h)).toContain("生成中");

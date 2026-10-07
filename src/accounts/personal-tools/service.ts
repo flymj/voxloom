@@ -140,6 +140,7 @@ interface Tracked {
   /** Final text of the run that completed, set just before `#finish`; moves to `#finals` when the task retires. */
   result: PersonalTaskView["result"];
   finalBody: string | null;
+  diagnosticReason: string | null;
   streamLost: boolean;
   finishing: Promise<void> | null;
   replies: number;
@@ -384,6 +385,11 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Steps another observer produced (the executor over the link, or the in-process projector). Re-bounded and masked by the store. */
   #noteSteps(ids: { userId: string; requestId: string }, steps: readonly TraceStepInput[]): void {
+    const tracked = this.#tracked.get(ids.requestId);
+    for (const step of steps) {
+      const code = step.detail?.reason;
+      if (tracked && (step.kind === "run.failed" || step.kind === "run.partial") && typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code)) tracked.diagnosticReason = code;
+    }
     if (this.#traces === null || steps.length === 0) return;
     try { this.#traces.append(ids.userId, ids.requestId, steps.map(step => ({ ...step, origin: step.origin === "runtime" ? "runtime" as const : "executor" as const }))); } catch { /* best effort */ }
   }
@@ -711,7 +717,7 @@ export class PersonalToolsService implements PersonalHttpService {
       target: target === "required" ? null : target,
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, streamLost: false, finishing: null, replies: 0,
+      input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, projector: new RunTraceProjector(this.#traceMasks),
       runRound: 0, producer: null, sink: null,
@@ -743,6 +749,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * task on a question or ends it; there is no third outcome.
    */
   async #execute(tracked: Tracked, input: GenericRunInput): Promise<void> {
+    tracked.diagnosticReason = null;
     let final: Final = "failed";
     let parked = false;
     // Why the task ended the way it did; recorded on the trace, never part of a view.
@@ -1023,6 +1030,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   async #persistAndRetire(tracked: Tracked, final: Final, reason: string): Promise<void> {
+    if (final === "failed" && tracked.diagnosticReason !== null) reason = tracked.diagnosticReason;
     tracked.retired = true;
     if (final !== "completed" && this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; }
     await this.#drainProducer(tracked);
@@ -1031,7 +1039,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       // The authoritative completed result can rebuild the final snapshot even when interim batches were lost.
       const text = final === "completed" ? tracked.finalBody : null;
-      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text });
+      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;
     this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,

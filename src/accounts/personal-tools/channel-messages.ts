@@ -47,6 +47,10 @@ const RESUME = "回“继续”可接着做。";
 
 interface Reason { sentence: string; resumable: boolean }
 const REASONS: Record<string, Reason> = {
+  personal_tools_unavailable: { sentence: "个人工具在运行中不可用，任务已中断；已执行的操作请先核对。", resumable: true },
+  repeated_tool_observation_after_feedback: { sentence: "工具重复返回相同结果，重试仍无进展，任务只完成了一部分。", resumable: true },
+  machine_target_unknown: { sentence: "机器 ID 不存在，需要重新读取可用机器列表。", resumable: true },
+  machine_timed_out: { sentence: "远端机器操作超时，执行结果尚未确认。", resumable: true },
   runtime_failed: { sentence: "任务执行失败。", resumable: true },
   runtime_partial: { sentence: "任务只完成了一部分就结束了。", resumable: true },
   runtime_cancelled: { sentence: "任务被中止了。", resumable: true },

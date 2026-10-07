@@ -655,6 +655,8 @@ test("builds official reaction, direct, and streaming card requests", async () =
     },
     cardUpdateOptions: { updateCardDataByKey: true },
   });
+  await api.updateStream({ accessToken: "access-token", streamId: "stream-direct-1", operationId: "update-error", contentKey: "content", content: "任务失败：personal_tools_unavailable", full: true, final: true, error: true });
+  expect((server.requests.at(-1)!.body as any).cardData.cardParamMap.flowStatus).toBe("3");
   for (const request of server.requests) {
     expect(request.headers["x-acs-dingtalk-access-token"]).toBe("access-token");
     expect(request.body).not.toHaveProperty("token");
