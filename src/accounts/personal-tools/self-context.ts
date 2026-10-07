@@ -9,11 +9,11 @@ export interface SelfOperationStatus { op: string; available: boolean; code: Sel
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
 export const ALL_SELF_OPERATIONS = [
-  "describe", "update_config", "skills_list", "skill_install", "skills_enable",
+  "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config"]);
-const OWNER_ONLY = new Set(["update_config", "skills_list", "skill_install", "skills_enable"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
+const OWNER_ONLY = new Set(["update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
 
 export function selfOperationStatuses(input: {
   owned: boolean; sourceProvider: SelfSourceProvider; implemented?: ReadonlySet<string>;

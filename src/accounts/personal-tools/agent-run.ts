@@ -50,6 +50,8 @@ export interface PersonalSelfOptions {
   userId: string;
   ownerDisplayName?: string | null;
   machinesAvailable: boolean;
+  /** Operations this deployment can perform; defaults to everything the code implements. */
+  implementedOperations?: ReadonlySet<string>;
 }
 
 export interface PersonalAgentRun {
@@ -137,7 +139,7 @@ export function buildPersonalAgentRun(options: {
       thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
       knowledgeBaseCount: definition.knowloomKbs.length, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
       sourceProvider, machinesAvailable: options.self.machinesAvailable, defaultProviderSkills,
-      operations: selfOperationStatuses({ owned, sourceProvider }),
+      operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }) }),
     };
   }
   return {

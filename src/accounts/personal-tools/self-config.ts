@@ -32,7 +32,10 @@ export async function updateAgentConfig(input: {
     response = await input.updateAgent(request.agent.ownerAccountId, request.agent.agentId, { expectedRevision: parsed.data.expected_revision, ...patch });
   } catch { throw new SelfExecutionError("self_failed"); }
   const body = typeof response.body === "object" && response.body !== null ? response.body as Record<string, unknown> : {};
-  if (response.status === 409 && body.code === "revision_conflict") throw new SelfExecutionError("self_stale_revision");
+  if (response.status === 409 && body.code === "revision_conflict") {
+    const current = body.currentRevision;
+    throw new SelfExecutionError("self_stale_revision", Number.isSafeInteger(current) && (current as number) >= 1 ? { current_revision: current as number } : undefined);
+  }
   if (response.status === 404) throw new SelfExecutionError("self_unavailable");
   if (response.status !== 200 || !Number.isSafeInteger(body.revision) || (body.revision as number) < 1) throw new SelfExecutionError("self_failed");
   return {

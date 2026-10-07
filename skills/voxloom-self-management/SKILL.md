@@ -26,9 +26,19 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 3. 成功会返回 `agent_revision` 和 `changed`。把这两项原样告诉用户，并说明：修改只对之后的新运行生效，当前这次运行不变。
 4. 修改 `instructions` 或 `modelId` 这类影响大的项之前，先向用户确认具体内容。拒绝时按下面的表转告。
 
-## 其他操作（技能、定时任务）
+## 管理自己的技能（host_skills）
 
-管理技能（skills_list、skill_install、skills_enable）、定时任务（schedule_*）这些操作在不同部署中可能不可用，以 describe 返回的 `available_operations` 为准；没有出现在其中就不要尝试，也不要承诺用户能做到。
+仅当 describe 的 `available_operations` 里有 `host_skills.*` 时可用（只有所有者、且是交互式任务）。工具名是 `host_skills.info`、`host_skills.list`、`host_skills.install`、`host_skills.enable`，直接调用，身份由系统绑定。
+
+1. 先用 `host_skills.list`（或 `info`）看已安装和已启用的技能，拿到 `current_revision`。
+2. 安装用 `host_skills.install`：`source` 必须是 HTTPS 或 SSH 的 Git 仓库地址，可选 `subdirectory`、`ref`；本地路径在本次运行里不可用。默认只安装不启用，`enable: true` 才同时启用。安装前先向用户确认来源。
+3. 启用用 `host_skills.enable`：`names` 是完整的目标技能名单（空列表表示全部停用），`expected_revision` 用最近一次 list/info 返回的 `current_revision`。
+4. 把结果里的 `current_revision` / `agent_revision`、已安装或已启用的技能名原样告诉用户，并说明：技能的变更只对之后的新运行生效，当前这次运行的技能不变。
+5. 出错时按下面“被拒绝时怎么告诉用户”转告；`self_stale_revision` 时重新 list 后再向用户确认。
+
+## 其他操作（定时任务）
+
+定时任务（schedule_*）在不同部署中可能不可用，以 describe 返回的 `available_operations` 为准；没有出现在其中就不要尝试，也不要承诺用户能做到。
 
 ## 回执
 

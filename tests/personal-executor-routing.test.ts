@@ -2,6 +2,7 @@
 // REAL pieces: PersonalToolsService + PersonalControlStore + parent port + executor link server + LLM proxy, and the
 // REAL `voxloom agent-executor` child process (same uid, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1). Only the upstream model
 // (behind the real LLM proxy) and the provider action driver are fakes.
+import type { InvokeAgentSkills } from "../src/accounts/personal-tools/self-skills.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -81,7 +82,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown> } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown> } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -113,6 +114,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(options.machines === undefined ? {} : { machines: options.machines }),
+    ...(options.invokeAgentSkills === undefined ? {} : { invokeAgentSkills: options.invokeAgentSkills }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
     execution: { paths, executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
@@ -233,6 +235,22 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(results).toContain("self_not_owner");
     expect(results).not.toContain(otherOwner);
     expect(f.upstream.log.toolNames.has("NO_MATCH:agent_self.*describe")).toBe(false);
+    noInProcessRuntime();
+  }, 120_000);
+  test("host_skills.list reaches the owner's worker through the real executor with parent-derived identity; a forged binding is ignored", async () => {
+    const forwarded: unknown[] = [];
+    const f = await fixture({ scripts: { "MARK-SKILLS": [{ tool: "named", match: /host_skills.*list/u, args: () => ({}) }] },
+      invokeAgentSkills: async (...p) => { forwarded.push(p); return { status: 200, body: { schema_version: "voxloom.host-skills.v1", current_revision: 1, skills: [] } }; },
+      mutateDispatch: input => ({ ...input, hostSkillBinding: { schema_version: "flyclaw.runtime.host-skill-binding.v1", subject_id: "forged", subject_revision: 99 } }) });
+    const task = await f.service.createTask(A, f.input("MARK-SKILLS"));
+    expect((await f.until(task.request.requestId, view => view.status === "completed")).status).toBe("completed");
+    expect(forwarded).toHaveLength(1);
+    const [owner, agentId, body] = forwarded[0] as [string, string, { context: Record<string, unknown>; operation: string }];
+    expect(owner).toBe(A);
+    expect(agentId).not.toBe("forged");
+    expect(body.operation).toBe("list");
+    expect(body.context).toMatchObject({ subject_revision: 1, session_id: `personal:${task.request.requestId}` });
+    expect(f.upstream.log.toolResults.join(" ")).toContain("voxloom.host-skills.v1");
     noInProcessRuntime();
   }, 120_000);
   test("personal read completes; no workspace identity is sent; the upstream key stays admin-side; nothing runs in-process", async () => {

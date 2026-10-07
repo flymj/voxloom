@@ -20,7 +20,7 @@ test("owner section names identity, model, effort, skills, resources and source"
 
 test("an owner of an interactive run sees update_config available", () => {
   const view = describeSelf(base);
-  expect(view.available_operations).toEqual(["describe", "update_config"]);
+  expect(view.available_operations).toEqual(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
   expect(selfContextSection(base)).toContain("update_config");
 });
 

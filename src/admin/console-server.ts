@@ -91,6 +91,8 @@ import {
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
+import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
+import { hostSkillsRoute } from "./host-skills-route.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
   AdminKnowledgeSourceError,
@@ -117,22 +119,22 @@ const SECURITY_HEADERS = {
   "x-frame-options": "DENY",
 } as const;
 
-/** Host-internal PATCH of one Agent in its owner's worker (the same transport the gateway uses; the parent never opens the tenant registry). */
-function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
-  return async (ownerAccountId, agentId, body) => {
+/** Host-internal call into one Agent's owner worker (the gateway's transport; the parent never opens the tenant registry). */
+function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", suffix: string) {
+  return async (ownerAccountId: string, agentId: string, body: unknown): Promise<{ status: number; body: unknown }> => {
     const worker = await workers.ensure(ownerAccountId);
     const target = new URL(worker.origin);
     if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || target.port === "" ||
         target.username !== "" || target.password !== "" || target.pathname !== "/" || target.search !== "" || target.hash !== "") {
       throw new Error("worker_origin_invalid");
     }
-    target.pathname = `/api/admin/v1/agents/${encodeURIComponent(agentId)}`;
+    target.pathname = `/api/admin/v1/agents/${encodeURIComponent(agentId)}${suffix}`;
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 30_000);
     timer.unref?.();
     try {
       const response = await fetch(target, {
-        method: "PATCH",
+        method,
         headers: { authorization: `Bearer ${worker.token}`, origin: worker.origin, "content-type": "application/json", accept: "application/json" },
         body: JSON.stringify(body), signal: abort.signal, redirect: "manual",
       });
@@ -152,6 +154,14 @@ function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
       return { status: response.status, body: parsed };
     } finally { clearTimeout(timer); }
   };
+}
+function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
+  const call = workerAgentCall(workers, "PATCH", "");
+  return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
+}
+function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
+  const call = workerAgentCall(workers, "POST", "/host-skills");
+  return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
 const agentPatchSchema = agentCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
@@ -649,7 +659,7 @@ export async function startAdminConsole(options: {
         platformRoot: personalRoot,
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
-        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers) }),
+        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths, executor: {
@@ -1280,6 +1290,14 @@ async function routeRequest(
   if (agentSkillRemove !== null && request.method === "DELETE") {
     admin.removeAgentSkill(decodeURIComponent(agentSkillRemove[1]!), decodeURIComponent(agentSkillRemove[2]!));
     return jsonResponse(200, { removed: true });
+  }
+  const agentHostSkills = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/host-skills$/u);
+  if (agentHostSkills !== null && request.method === "POST") {
+    const result = await hostSkillsRoute({
+      manager: admin.hostSkillManager(), agentId: decodeURIComponent(agentHostSkills[1]!),
+      body: await requestBody(request), signal: request.signal,
+    });
+    return jsonResponse(result.status, result.body);
   }
   const agentMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)$/u);
   if (agentMatch !== null && request.method === "PATCH") {

@@ -184,6 +184,8 @@ let activeHost = false;
 export interface GenericRunInput {
   /** Host-only authority, passed through trusted in-process dispatch options; strip from external run input. */
   hostCapabilityBinding?: inProcess.HostCapabilityBinding;
+  /** Trusted, host-set only (the executor adds it after stripping raw input); honoured with a forwarding port only. */
+  hostSkillBinding?: inProcess.HostSkillBinding;
   // Metadata only: this does not grant tools, repository access or host control.
   telemetry?: { source: TelemetrySource; installationId?: string; taskId?: string; attemptId?: string };
   // Human-triggered provenance; host control grants are attached only when set.
@@ -400,6 +402,11 @@ export interface RuntimeHostOptions {
   /** Host-only personal execution port and per-run hook (both or neither); never an RPC input. */
   personalExecution?: inProcess.InProcessRuntimeOptions["personalExecution"];
   generalPersonalTools?: inProcess.InProcessRuntimeOptions["generalPersonalTools"];
+  /**
+   * Forwarding host_skills.* port for hosts without a Registry (the isolated executor). Used only with the trusted
+   * `GenericRunInput.hostSkillBinding`; never alongside a Registry-backed manager.
+   */
+  hostSkillManagement?: inProcess.HostSkillManagementPort;
   /**
    * Multi-user mode in a process running under the administrator's OS account: refuse every run that
    * requests `write` and every coding run before anything reaches the embedded Runtime. The agent
@@ -679,6 +686,7 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #sessionStore: RuntimeSessionStore;
   readonly #workspaces: Pick<WorkspaceManager, "open">;
   readonly #agentSkillManager: AgentSkillManagerService | null;
+  readonly #hostSkillForwarding: inProcess.HostSkillManagementPort | undefined;
   #knowledgeScopes: RunKnowledgeScopeCoordinator | undefined;
   #ownsKnowledgeScopes = false;
   // Standalone hosts (CLI, doctor) own their coordinator, but it must start
@@ -723,6 +731,7 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#sessionStore = options.sessionStore;
     this.#workspaces = workspaces;
     this.#agentSkillManager = agentSkillManager;
+    this.#hostSkillForwarding = options.hostSkillManagement;
     this.#knowledgeScopes = options.knowledgeScopes;
     this.#webAccess = options.webAccess;
     this.#previousPackRoots = previousPackRoots;
@@ -772,6 +781,7 @@ export class RuntimeHost implements CodingRuntimePort {
         revision: "1",
         invoke: (context, operation, args) => agentSkillManager.invoke(context, operation, args),
       };
+      else if (options.hostSkillManagement !== undefined) runtimeOptions.hostSkillManagement = options.hostSkillManagement;
       const workspaces = options.workspaces ?? new WorkspaceManager(options.paths.workspacesDir);
       if (options.sessionStore instanceof Registry) {
         runtimeOptions.hostCapabilities = [
@@ -2204,7 +2214,17 @@ export class RuntimeHost implements CodingRuntimePort {
     };
   }
 
+  /** The trusted forwarded binding, honoured only on a host with a forwarding port and no Registry manager. */
+  #forwardedHostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {
+    if (input.hostSkillBinding === undefined || this.#agentSkillManager !== null || this.#hostSkillForwarding === undefined) return undefined;
+    if (input.agentId === undefined || input.hostSkillBinding.subject_id !== input.agentId ||
+      input.hostSkillBinding.subject_revision !== input.instructionRevision) throw runtimeContractError("Host Skill binding does not match the Agent identity");
+    return input.hostSkillBinding;
+  }
+
   #hostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {
+    const forwarded = this.#forwardedHostSkillBinding(input);
+    if (forwarded !== undefined) return forwarded;
     // Host control grants belong only to human-triggered runs (spec
     // 2026-09-27 V0): dream/observer/team/routine runs read untrusted
     // transcripts and must not mutate the Agent's profile.
@@ -2218,6 +2238,14 @@ export class RuntimeHost implements CodingRuntimePort {
 
   #agentSkillInstructions(input: GenericRunInput, binding: inProcess.HostSkillBinding | undefined): string[] {
     if (binding === undefined) return [...input.instructions];
+    if (binding === input.hostSkillBinding) return [...input.instructions, [
+      "你的专属 Skill 管理：",
+      "host_skills.info 查看 Agent 修订号与安装说明；host_skills.list 查看已安装和已启用的 Skill。",
+      "host_skills.install 使用 source 安装 Skill，来源必须是 HTTPS/SSH Git 仓库（本地路径在本次运行中不可达），可选 subdirectory、ref；默认只安装，enable=true 同时为后续运行启用，force=true 替换已有安装。",
+      "host_skills.enable 使用完整的 names 列表与 info/list 返回的 current_revision 作为 expected_revision；空列表停用全部 Skill。",
+      "这些工具已绑定你自己的身份，不接受其他 Agent ID。所有变更只对之后的新运行生效，当前运行的 Skill 选择固定不变。",
+      "安装不会执行 Skill 脚本，也不增加 shell、代码库、网络和知识库写入权限。普通答复不要披露内部路径。",
+    ].join("\n")];
     const locations = new AgentSkillStore(this.#paths.root).locations(binding.subject_id);
     return [...input.instructions, [
       "你的专属 Skill 管理：",
