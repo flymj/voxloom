@@ -447,3 +447,28 @@
 @media (max-width: 800px) { .trace-bar { flex-wrap: wrap; } .trace-bar .trace-status { flex-basis: 100%; } .telemetry-fields { grid-template-columns: 80px minmax(0, 1fr); } }
 
 .publish-result .publish-state { align-self: center; color: var(--muted, inherit); font-size: 0.9em; }
+/* Work-account metadata uses the available row width instead of a narrow status rail. */
+.personal-resources .account-row {
+  grid-template-columns: 31px minmax(180px, 260px) minmax(0, 1fr) 132px;
+  gap: 16px;
+  padding: 12px 0;
+}
+.personal-resources .account-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+}
+.personal-resources .account-state strong,
+.personal-resources .account-state small {
+  display: inline;
+  margin: 0;
+  max-width: 100%;
+  line-height: 1.6;
+}
+.personal-resources .account-action { flex-wrap: nowrap; gap: 14px; }
+@media (max-width: 760px) {
+  .personal-resources .account-row { grid-template-columns: 31px minmax(0, 1fr); gap: 8px 12px; }
+  .personal-resources .account-row .account-state,
+  .personal-resources .account-row .account-action { grid-column: 2; justify-content: flex-start; }
+}
