@@ -357,7 +357,10 @@ export class ChannelTaskCoordinator {
         this.#step(w.userId, w.requestId, "channel.session_tainted", "任务触及个人数据，此会话的回复不再对群公开", { epoch: w.epoch }, "warn");
       }
     }
-    if (outcome.status === w.last) return false;
+    if (outcome.status === w.last) {
+      if (w.mode === "streaming") await this.#publishLogGrowth(w);
+      return false;
+    }
     const shortId = w.requestId.slice(0, 8);
     const kind = w.intake.conversationKind;
     const status = outcome.status;
@@ -402,11 +405,16 @@ export class ChannelTaskCoordinator {
         w.counts.account = n;
       } else if (status === "completed") {
         terminal = true;
-        logged = await sink.writeTerminal("completed", { producerDrained: drained });
+        const resultOutputId = drained ? await this.#commitResult(w, sink, outcome.resultText) : undefined;
+        logged = await sink.writeTerminal("completed", { producerDrained: drained, ...(resultOutputId === undefined ? {} : { resultOutputId }) });
         published = "terminal";
       } else if (status === "failed" || status === "cancelled" || status === "unavailable" || status === "unknown") {
         terminal = true;
-        logged = await sink.writeTerminal(status === "failed" ? "failed" : status === "cancelled" ? "cancelled" : "stream_lost", { producerDrained: drained });
+        const finished = outcome.finishedFinal;
+        const code = status === "failed" ? "failed" : status === "cancelled" ? "cancelled"
+          : finished === "completed" || finished === "failed" || finished === "cancelled" ? finished
+          : "stream_lost";
+        logged = await sink.writeTerminal(code, { producerDrained: drained || code === "stream_lost" });
         published = "terminal";
       }
       if (logged !== null && published !== null) {
@@ -459,6 +467,34 @@ export class ChannelTaskCoordinator {
     }
     w.last = status;
     return terminal;
+  }
+
+  /** Publish one stream version when the log grew while the task status stayed the same. */
+  async #publishLogGrowth(w: Watch): Promise<void> {
+    const record = this.#p.ledger.streamRecord(w.streamId);
+    if (record === null || record.mode !== "streaming" || record.terminalVersion !== null) return;
+    const fresh = this.#loggedEvents(w).filter((event) => event.readSeq > w.lastReadSeq);
+    const last = fresh[fresh.length - 1];
+    if (last === undefined) return;
+    const readSeqTo = last.readSeq;
+    const readSeqFrom = Math.min(w.lastReadSeq + 1, readSeqTo);
+    const version = record.targetVersion + 1;
+    this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest("body", readSeqFrom, readSeqTo));
+    this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
+      { kind: "body", mode: "streaming", stream_version: version, read_seq_from: readSeqFrom, read_seq_to: readSeqTo });
+    w.lastReadSeq = readSeqTo;
+  }
+
+  /** Persist the in-memory result when the log has no committed body yet. Returns the output id to cite on the terminal event. */
+  async #commitResult(w: Watch, sink: ParentEventSink, resultText: string | null): Promise<string | undefined> {
+    let outputId: string | undefined;
+    for (const event of this.#loggedEvents(w)) {
+      if (event.event.kind === "body.commit" && event.event.text.trim() !== "") outputId = event.event.outputId;
+    }
+    if (outputId !== undefined || resultText === null || resultText.trim() === "") return outputId;
+    const logged = await sink.writeParentEvent({ kind: "body.commit", outputId: "result", text: resultText }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+    void logged;
+    return "result";
   }
 
   /** Everything the event log already holds for this task, oldest first; bounded so one bad task cannot stall a pass. */

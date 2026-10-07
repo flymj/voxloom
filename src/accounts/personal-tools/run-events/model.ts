@@ -2,6 +2,13 @@ export const STATUS_CODES = ["received", "running", "waiting_input", "waiting_ap
 export type StatusCode = typeof STATUS_CODES[number];
 export const STAGE_CODES = ["run_started", "tool_batch", "tool_batch_done", "reply_started"] as const;
 export type StageCode = typeof STAGE_CODES[number];
+export const STATUS_TEXT: Record<StatusCode, string> = {
+  received: "已接收",
+  running: "执行中",
+  waiting_input: "等你回复",
+  waiting_approval: "等你确认",
+  waiting_account: "等连接账号",
+};
 export const STAGE_TEXT: Record<StageCode, string> = {
   run_started: "已开始执行",
   tool_batch: "正在调用工具",

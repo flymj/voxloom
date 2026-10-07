@@ -21,6 +21,7 @@ import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/persona
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
 import { createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
 import { StreamDeliveryPump, type StreamSendPort } from "./dispatch/stream-pump.ts";
+import { personalRequestRevoked } from "./accounts/personal-tools/run-events/approval.ts";
 import { RunEventLog } from "./accounts/personal-tools/run-events/log-store.ts";
 import { loadTaskCardVerdict, taskCardPolicy } from "./accounts/personal-tools/run-events/e0-verdict.ts";
 import { projectOutputEvent } from "./accounts/personal-tools/run-events/projection.ts";
@@ -986,9 +987,13 @@ export class AppHost {
           verdictPath: taskCardVerdictPath,
           syncSource: (connectionId) => ({ ...adapter.capabilities(connectionId), isolatesStaleUpdates: taskCardStreaming?.isolatesStaleUpdates ?? false }),
         });
+        const taskLogId = (id: string): string => ledger.getIntake(id)?.requestId ?? id;
         streamPump = new StreamDeliveryPump({
           ledger,
-          log,
+          log: {
+            readPage: (id, after, limit) => log.readPage(taskLogId(id), after, limit),
+            finalBody: (id) => log.finalBody(taskLogId(id)),
+          },
           send,
           visibility: (streamId) => {
             const record = ledger.streamRecord(streamId);
@@ -997,11 +1002,13 @@ export class AppHost {
             const intake = ledger.getIntake(record.intakeId);
             if (intake === null || intake.userId === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
             const session = ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId });
+            const revoked = intake.requestId !== null && personalRequestRevoked(paths.root, intake.requestId) === true;
+            const enabled = registry.accounts().getUser(intake.userId)?.enabled === true;
             return {
               conversationKind: record.conversationKind,
               tainted: session.taintedAt !== null,
               epoch: session.epoch,
-              approvalActive: intake.state === "settled" && intake.outcome === "task",
+              approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,
               recipientAddressable,
             };
           },

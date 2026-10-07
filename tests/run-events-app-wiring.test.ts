@@ -158,7 +158,7 @@ test("resume round 2 worker envelope survives the service round filter", async (
     isLive: () => true,
     dispatchRun: async ({ input }) => {
       wires.push(input as unknown as GenericRunInput);
-      return { runRef: String(input.sessionScopeId).slice("personal:".length), runtimeRunId: "rt-1", taskId: "tk-1" };
+      return { runRef: "executor-ref-not-the-task-id", runtimeRunId: "rt-1", taskId: "tk-1" };
     },
     resumeRun: async (_ref, input) => { wires.push(input as unknown as GenericRunInput); return { runtimeRunId: "rt-1", taskId: "tk-1" }; },
     runStatus: async () => ({ status: "completed" }),
@@ -261,7 +261,7 @@ test("console assembly binds the production sink and the root service receives w
     isLive: () => true,
     dispatchRun: async ({ input }) => {
       wires.push(input as unknown as GenericRunInput);
-      return { runRef: String(input.sessionScopeId).slice("personal:".length), runtimeRunId: "rt-1", taskId: "tk-1" };
+      return { runRef: "executor-ref-not-the-task-id", runtimeRunId: "rt-1", taskId: "tk-1" };
     },
     resumeRun: async (_ref, input) => { wires.push(input as unknown as GenericRunInput); return { runtimeRunId: "rt-1", taskId: "tk-1" }; },
     runStatus: async () => ({ status: "completed" }),

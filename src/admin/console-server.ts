@@ -664,7 +664,8 @@ export async function startAdminConsole(options: {
         },
       });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!,
-        agents: userId => personalAgentViews(agentDirectory!, userId) });
+        agents: userId => personalAgentViews(agentDirectory!, userId),
+        runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
       const reconcile = () => {
         if (closed) return;
         void knowledge?.reconcile();

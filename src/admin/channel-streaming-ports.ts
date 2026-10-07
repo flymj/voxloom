@@ -24,7 +24,7 @@ export function createChannelStreamingPorts(ports: ChannelStreamingFactsPorts): 
         producerSupported: ports.service.producesRunEvents,
       };
     },
-    sink: ({ taskId }) => ports.service.taskEventSink(taskId),
+    sink: ({ userId, taskId }) => ports.service.taskEventSink(taskId, userId),
     readPage: (taskId, after, limit) => ports.service.runEventLog.readPage(taskId, after, limit),
     producerDrained: (taskId) => ports.service.taskProducerDrained(taskId),
   };
