@@ -133,6 +133,42 @@ ae_run_ignore() {
   "$@" || true
 }
 
+# launchd's bootout returns before service removal is complete. A bootstrap in
+# that interval fails with EIO (launchd logs "Operation already in progress").
+# Wait for removal and bound retries of that transient bootstrap error.
+ae_reload_launchdaemon() {
+  local target="$1" plist="$2" attempt output="" status=1 unloaded=0
+  if (( AE_DRY_RUN )); then
+    ae_run launchctl bootout "$target"
+    ae_say "+ wait for $target to finish unloading (bounded)"
+    ae_run launchctl bootstrap "${target%%/*}" "$plist"
+    ae_run launchctl enable "$target"
+    return 0
+  fi
+  launchctl bootout "$target" >/dev/null 2>&1 || true
+  for attempt in {1..50}; do
+    if ! launchctl print "$target" >/dev/null 2>&1; then unloaded=1; break; fi
+    sleep 0.2
+  done
+  if (( ! unloaded )); then
+    printf 'agent-executor install: %s did not finish unloading\n' "$target" >&2
+    return 1
+  fi
+  for attempt in {1..50}; do
+    if output="$(launchctl bootstrap "${target%%/*}" "$plist" 2>&1)"; then
+      launchctl enable "$target"
+      return 0
+    else
+      status=$?
+    fi
+    # Preserve permanent errors. EIO can outlast the job's visible removal.
+    if (( status != 5 || attempt == 50 )); then break; fi
+    sleep 0.2
+  done
+  printf '%s\n' "$output" >&2
+  return "$status"
+}
+
 AE_FILE_CHANGED=0
 # ae_write_file <path> <mode> <owner> <group> <content>   (atomic; sets AE_FILE_CHANGED)
 ae_write_file() {

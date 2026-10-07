@@ -326,10 +326,8 @@ plist_text="$(ae_render "$HERE/$LABEL.plist" \
   "AGENT_USER=$AE_AGENT_USER" "EXECUTOR_ROOT=$AE_EXECUTOR_ROOT" "LINK_DIR=$AE_LINK_DIR" \
   "CODE_DIR=$AE_CODE_DIR" "SECRET_FILE=$AGENT_SECRET")"
 ae_write_file "$PLIST_PATH" 0644 root wheel "$plist_text"
-# bootout + bootstrap always restarts the daemon, so a new secret or binary is picked up.
-ae_run_ignore launchctl bootout "system/$LABEL"
-ae_run launchctl bootstrap system "$PLIST_PATH"
-ae_run launchctl enable "system/$LABEL"
+# Wait for asynchronous removal before registering the new secret/binary.
+ae_reload_launchdaemon "system/$LABEL" "$PLIST_PATH"
 
 dws_lines=""
 [[ -z "$AE_DWS_BINARY" ]] || dws_lines+="  VOXLOOM_DWS_BINARY=$AE_DWS_BINARY"$'\n'
