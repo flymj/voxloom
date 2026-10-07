@@ -12,7 +12,7 @@ export const ALL_SELF_OPERATIONS = [
   "describe", "update_config", "skills_list", "skill_install", "skills_enable",
   "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config"]);
 const OWNER_ONLY = new Set(["update_config", "skills_list", "skill_install", "skills_enable"]);
 
 export function selfOperationStatuses(input: {
@@ -42,6 +42,8 @@ export interface SelfContextInput {
   sourceProvider: SelfSourceProvider;
   machinesAvailable: boolean;
   defaultProviderSkills: boolean;
+  /** Set once this run applied an update_config; the run itself keeps `revision`. */
+  latestRevision?: number;
   operations: readonly SelfOperationStatus[];
 }
 
@@ -62,6 +64,7 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
     agent: {
       display_name: input.displayName, agent_id: input.agentId, revision: input.revision,
       ownership: input.owned ? "owner" : "shared", owner_display_name: input.owned ? null : input.ownerDisplayName,
+      ...(input.latestRevision === undefined ? {} : { latest_revision: input.latestRevision }),
     },
     model: { model_id: input.modelId, thinking_effort: input.thinkingEffort },
     skills: { enabled: [...input.skillNames], default_provider: input.defaultProviderSkills },

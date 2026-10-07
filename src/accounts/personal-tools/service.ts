@@ -12,7 +12,7 @@ import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
-import { buildPersonalAgentRun, type PersonalAgentLoader, type ResultDeliveryHint } from "./agent-run.ts";
+import { buildPersonalAgentRun, resolveDispatchModel, type PersonalAgentLoader, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
@@ -43,6 +43,7 @@ import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
 import { describeSelf, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { SelfExecutionError, type SelfExecutionPort } from "./self-protocol.ts";
+import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -169,6 +170,8 @@ interface Tracked {
   privateRoute: PrivateModelRoute | null;
   /** Inputs of the injected self-context; ownership and source are re-derived from the live request on every describe. */
   self: SelfContextInput | null;
+  /** Newest Agent revision this run wrote through update_config; the run itself stays on the pinned revision. */
+  latestRevision: number | null;
   /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
   projector: RunTraceProjector;
   /** Execution round counter: every dispatch and every reply resume increments it; the event source identity carries it. */
@@ -195,6 +198,8 @@ export interface PersonalToolsServiceOptions {
   machines?: (userId: string) => MachineExecutionPort;
   /** Host-only display name of a shared Agent's owner, shown in the Agent's self-context. */
   ownerDisplayName?: (ownerAccountId: string) => string | null;
+  /** Host-only write of one Agent in its owner's account worker (agent_self.update_config). Absent: the operation is unavailable. */
+  updateAgent?: SelfUpdateAgent;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /**
@@ -333,6 +338,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #isUserEnabled: (userId: string) => boolean;
   readonly #machines: PersonalToolsServiceOptions["machines"];
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
+  readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
   readonly #detachedSinks = new Map<string, ParentEventSink>();
   readonly #eventBatch = new Map<string, number>();
   readonly #applyingBatch = new Map<string, number>();
@@ -362,6 +368,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#isUserEnabled = options.isUserEnabled;
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
+    this.#updateAgent = options.updateAgent;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#runEventLog = new RunEventLog(options.platformRoot);
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -786,7 +793,7 @@ export class PersonalToolsService implements PersonalHttpService {
       maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
-      sessionKey: session?.key ?? null, privateRoute: null, self: null, projector: new RunTraceProjector(this.#traceMasks),
+      sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, projector: new RunTraceProjector(this.#traceMasks),
       runRound: 0, producer: null, sink: null,
     };
     this.#tracked.set(tracked.requestId, tracked);
@@ -921,15 +928,36 @@ export class PersonalToolsService implements PersonalHttpService {
           return await this.#machines!(tracked.userId).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
-        self: { invoke: async (operation) => {
-          if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new SelfExecutionError("self_unavailable");
+        self: { invoke: async (operation, args) => {
+          const live = () => this.#store.readRequest(tracked.userId, tracked.requestId);
+          const usable = async () => (await this.#executionTrusted(tracked.target)) && tracked.final === null && !tracked.retired && !tracked.waitingForInput && !this.#revoked(tracked) && this.#isUserEnabled(tracked.userId);
+          if (operation === "update_config") {
+            // Every outcome leaves a keys-only receipt note: no values, no ids beyond the new revision.
+            try {
+              if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
+              const result = await updateAgentConfig({
+                request: live(), userId: tracked.userId, args,
+                resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(this.#execution!.paths, ownerAccountId, modelId); },
+                ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
+              });
+              tracked.latestRevision = result.agent_revision;
+              this.#note(tracked, "task.self_management", "Agent 配置已更新，对之后的运行生效", { operation: "update_config", outcome: "applied", agent_revision: result.agent_revision, changed: result.changed });
+              return result;
+            } catch (error) {
+              const code = error instanceof SelfExecutionError ? error.code : "self_failed";
+              this.#note(tracked, "task.self_management", `Agent 配置未修改：${code}`, { operation: "update_config", outcome: "refused", code }, "warn");
+              throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
+            }
+          }
+          if (!(await usable())) throw new SelfExecutionError("self_unavailable");
           if (operation !== "describe" || tracked.self === null) throw new SelfExecutionError("self_unavailable");
-          const live = this.#store.readRequest(tracked.userId, tracked.requestId);
-          const owned = live.agent.ownerAccountId === tracked.userId;
-          const sourceProvider = live.source.provider;
+          const request = live();
+          const owned = request.agent.ownerAccountId === tracked.userId;
+          const sourceProvider = request.source.provider;
           return describeSelf({
             ...tracked.self, owned, sourceProvider,
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
+            ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
             operations: selfOperationStatuses({ owned, sourceProvider }),
           });
         } } satisfies SelfExecutionPort,

@@ -60,6 +60,36 @@ export interface PersonalAgentRun {
   privateRoute?: PrivateModelRoute | null;
 }
 
+/**
+ * Resolves an Agent's configured model to what the executor is dispatched with: shared catalog, then the owner's managed
+ * provisions (translated alias), then the owner's private route. Throws the fixed `personal_model_unavailable`.
+ */
+export function resolveDispatchModel(paths: VoxLoomPaths, ownerAccountId: string, configuredModelId: string): { modelId: string; privateRoute: PrivateModelRoute | null } {
+  const file = tenantRegistryFile(paths, ownerAccountId);
+  const tenantRoot = file === null ? null : dirname(file);
+  let modelId = configuredModelId;
+  let foundShared = false;
+  const catalog = buildExecutorModelConfig(paths.root).runtimeModels.catalog;
+  if (Object.hasOwn(catalog, modelId)) {
+    foundShared = true;
+  } else {
+    for (const managed of tenantRoot === null ? [] : readManagedProviderProvisions(tenantRoot)) {
+      const upstream = Object.entries(managed.state.modelIds ?? {}).find(([, id]) => id === modelId)?.[0];
+      if (upstream === undefined) continue;
+      const target = Object.values(catalog).find(row => row.provider === managed.provision.providerId && row.model === upstream);
+      if (!target) throw new Error("personal_model_unavailable");
+      modelId = target.id;
+      foundShared = true;
+      break;
+    }
+  }
+  if (foundShared) return { modelId, privateRoute: null };
+  if (tenantRoot === null) throw new Error("personal_model_unavailable");
+  const privateRoute = readPrivateModelRoute(tenantRoot, configuredModelId);
+  if (privateRoute === null) throw new Error("personal_model_unavailable");
+  return { modelId, privateRoute };
+}
+
 /** Throws a fixed-code Error (never a path or definition text) when the admitted revision is not runnable. */
 export function buildPersonalAgentRun(options: {
   paths: VoxLoomPaths;
@@ -95,30 +125,7 @@ export function buildPersonalAgentRun(options: {
   const maxWallSeconds = definition.limits.maxTaskRuntimeSeconds ?? 300;
   let modelId = definition.modelId;
   let privateRoute: PrivateModelRoute | null = null;
-  if (options.adminWorkspace === false) {
-    const file = tenantRegistryFile(options.paths, options.agent.ownerAccountId);
-    const tenantRoot = file === null ? null : dirname(file);
-    let foundShared = false;
-    const catalog = buildExecutorModelConfig(options.paths.root).runtimeModels.catalog;
-    if (Object.hasOwn(catalog, modelId)) {
-      foundShared = true;
-    } else {
-      for (const managed of tenantRoot === null ? [] : readManagedProviderProvisions(tenantRoot)) {
-        const upstream = Object.entries(managed.state.modelIds ?? {}).find(([, id]) => id === modelId)?.[0];
-        if (upstream === undefined) continue;
-        const target = Object.values(catalog).find(row => row.provider === managed.provision.providerId && row.model === upstream);
-        if (!target) throw new Error("personal_model_unavailable");
-        modelId = target.id;
-        foundShared = true;
-        break;
-      }
-    }
-    if (!foundShared) {
-      if (tenantRoot === null) throw new Error("personal_model_unavailable");
-      privateRoute = readPrivateModelRoute(tenantRoot, definition.modelId);
-      if (privateRoute === null) throw new Error("personal_model_unavailable");
-    }
-  }
+  if (options.adminWorkspace === false) ({ modelId, privateRoute } = resolveDispatchModel(options.paths, options.agent.ownerAccountId, definition.modelId));
   let self: SelfContextInput | undefined;
   if (options.self !== undefined) {
     const sourceProvider = options.source?.provider ?? "web";

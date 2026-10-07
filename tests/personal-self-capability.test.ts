@@ -7,7 +7,7 @@ import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID,
 const clientId = "voxloom:self-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe"] }],
+  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config"] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: SELF_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
@@ -33,9 +33,28 @@ test("describe round-trips through the admitted run and a Runtime continuation",
     async invoke(runRef, operation, args) { calls.push({ runRef, operation, args }); return described; },
   });
   expect(provider.namespace).toBe("agent_self");
-  expect(Object.keys(provider.operations)).toEqual(["describe"]);
+  expect(Object.keys(provider.operations)).toEqual(["describe", "update_config"]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
+});
+
+test("update_config validates strict args, round-trips and rejects forbidden keys", async () => {
+  const record = run();
+  const calls: Array<{ operation: string; args: Record<string, unknown> }> = [];
+  const provider = createSelfCapabilityProvider({
+    runForClientRequestId: () => record,
+    async invoke(_ref, operation, args) { calls.push({ operation, args }); return { agent_revision: 4, effective: "future_run", changed: ["displayName"] }; },
+  });
+  const good = { expected_revision: 3, patch: { displayName: "New" } };
+  expect(await provider.invoke(context(), "update_config", good)).toEqual({ agent_revision: 4, effective: "future_run", changed: ["displayName"] });
+  expect(calls).toEqual([{ operation: "update_config", args: good }]);
+  for (const bad of [{ patch: { displayName: "x" } }, { expected_revision: 0, patch: { displayName: "x" } }, { expected_revision: 3, patch: {} },
+    { expected_revision: 3, patch: { pzoneAccess: "off" } }, { expected_revision: 3, patch: { skills: [] } }, { ...good, agentId: "other" }]) {
+    await expect(provider.invoke(context(), "update_config", bad)).rejects.toMatchObject({ code: "self_invalid_input" });
+  }
+  expect(calls).toHaveLength(1);
+  await expect(createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke() { return described; } })
+    .invoke(context(), "update_config", good)).rejects.toMatchObject({ code: "self_failed" });
 });
 
 test("unknown, forged, disabled, finished and conflicting identities are refused without calling the host", async () => {

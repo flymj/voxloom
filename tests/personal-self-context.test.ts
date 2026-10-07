@@ -18,6 +18,12 @@ test("owner section names identity, model, effort, skills, resources and source"
   expect(text).toContain("agent_self.describe");
 });
 
+test("an owner of an interactive run sees update_config available", () => {
+  const view = describeSelf(base);
+  expect(view.available_operations).toEqual(["describe", "update_config"]);
+  expect(selfContextSection(base)).toContain("update_config");
+});
+
 test("shared Agent names the owner and states it cannot be changed; operations carry reasons", () => {
   const input = { ...base, owned: false, ownerDisplayName: "Alice", operations: selfOperationStatuses({ owned: false, sourceProvider: "dingtalk" }), sourceProvider: "dingtalk" as const };
   const text = selfContextSection(input);
