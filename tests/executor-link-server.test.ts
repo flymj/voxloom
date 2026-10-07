@@ -537,3 +537,38 @@ describe("run.trace (step trace, observation only)", () => {
     expect(server.isLive()).toBe(true);
   });
 });
+
+test("personal bridge traces bind, authorize and execute without arguments or credentials", async () => {
+  const fp = fakePort();
+  const { server, dir } = await startServer({}, fp);
+  const executor = await connectReady(server, dir);
+  const steps: any[] = [];
+  const { runRef } = await server.dispatchRun({ ...dispatchArgs(), trace: batch => steps.push(...batch) });
+  await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+  await executor.channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" });
+  for await (const _ of executor.channel.stream("personal.execute", { runRef, ...CTX, attemptId: "a", leaseGeneration: 1, cancellationRevision: 0, action: ACTION })) { /* drain */ }
+  expect(steps.map(s => s.kind)).toEqual(["personal.bind.started", "personal.bind.completed", "personal.authorize.started", "personal.authorize.completed", "personal.execute.started", "personal.execute.completed"]);
+  expect(steps.find(s => s.kind === "personal.execute.started").detail.action_id).toBe(ACTION.actionId);
+  expect(steps.find(s => s.kind === "personal.execute.completed").detail.elapsed_ms).toBeGreaterThanOrEqual(0);
+  expect(JSON.stringify(steps)).not.toContain(ADMISSION);
+  expect(JSON.stringify(steps)).not.toContain('"arguments"');
+});
+
+test("personal bridge traces refused binding without changing its safe wire error", async () => {
+  const { server, dir } = await startServer();
+  const executor = await connectReady(server, dir);
+  const steps: any[] = [];
+  const { runRef } = await server.dispatchRun({ ...dispatchArgs(ADMISSION, async () => { throw new Error("private-credential-detail"); }), trace: batch => steps.push(...batch) });
+  await expect(executor.channel.call("personal.bindRun", { runRef, ...IDS })).rejects.toMatchObject({ code: "personal_binding_invalid" });
+  expect(steps.at(-1)).toMatchObject({ kind: "personal.bind.failed", detail: { reason: "binding_rejected" } });
+  expect(JSON.stringify(steps)).not.toContain("private-credential-detail");
+});
+
+test("personal trace observer failure cannot reject an allowed operation", async () => {
+  const fp = fakePort();
+  const { server, dir } = await startServer({}, fp);
+  const executor = await connectReady(server, dir);
+  const { runRef } = await server.dispatchRun({ ...dispatchArgs(), trace: () => { throw new Error("trace unavailable"); } });
+  await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+  expect(await executor.channel.call("personal.authorize", { runRef, ...CTX, action: ACTION, phase: "pre" })).toMatchObject({ status: "allow" });
+});
