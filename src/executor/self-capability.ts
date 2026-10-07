@@ -1,6 +1,6 @@
 import { inProcess } from "@aerie/agent-core";
 import {
-  SELF_ERROR_CODES, selfInvocationSchema, selfResultSchema,
+  SELF_ERROR_CODES, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
   type SelfErrorCode, type SelfOperation,
 } from "../accounts/personal-tools/self-protocol.ts";
 
@@ -44,7 +44,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe"] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config"] }],
   };
 }
 
@@ -55,6 +55,26 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       describe: {
         description: "返回你自己当前的配置：名称、版本、所有权、模型、技能、资源、任务来源，以及可用与不可用的自我管理操作。不接受任何参数；身份由系统确定。",
         parameters: { type: "object", properties: {}, additionalProperties: false },
+      },
+      update_config: {
+        description: "修改你自己的配置（仅所有者、仅交互式任务可用）。先调用 describe 获取当前版本，把它作为 expected_revision 传入；patch 只能包含 displayName、serviceProfile、instructions、modelId、thinkingEffort、knowloomKbs 中的字段，至少一个。修改只对之后的新运行生效，不影响当前这次运行。返回新的 agent_revision 与 changed；原样转述给用户。",
+        parameters: {
+          type: "object", additionalProperties: false, required: ["expected_revision", "patch"],
+          properties: {
+            expected_revision: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            patch: {
+              type: "object", additionalProperties: false, minProperties: 1,
+              properties: {
+                displayName: { type: "string", minLength: 1, maxLength: 120 },
+                serviceProfile: { type: "object" },
+                instructions: { type: "string", minLength: 1, maxLength: 64_000 },
+                modelId: { type: "string", minLength: 1, maxLength: 200 },
+                thinkingEffort: { enum: ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null] },
+                knowloomKbs: { type: "array", maxItems: 16, items: { type: "string" } },
+              },
+            },
+          },
+        },
       },
     },
     async invoke(context, operation, args) {
@@ -76,7 +96,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       try {
         const result = await options.invoke(record.runRef, invocation.data.operation, invocation.data.args, { signal: context.signal, deadlineAt: record.deadlineAt });
         if (context.signal.aborted || record.cancelled) throw refusal("self_cancelled");
-        const safe = selfResultSchema.safeParse(result);
+        const safe = (invocation.data.operation === "describe" ? selfDescribeResultSchema : selfUpdateConfigResultSchema).safeParse(result);
         if (!safe.success) throw refusal("self_failed");
         return safe.data;
       } catch (error) {

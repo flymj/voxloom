@@ -17,9 +17,18 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 - 身份由系统决定。不要把 agent id、账号、会话或路径当作参数传入；也不要向用户索要它们。
 - 用户问“能不能……”而「关于你自己」没写明，或你怀疑配置刚被修改过时，先调用 describe 再回答。
 
-## 其他操作（修改配置、技能、定时任务）
+## 修改自己的配置（update_config）
 
-修改配置（update_config）、管理技能（skills_list、skill_install、skills_enable）、定时任务（schedule_*）这些操作在不同部署中可能不可用，以 describe 返回的 `available_operations` 为准；没有出现在其中就不要尝试，也不要承诺用户能做到。
+仅当 describe 的 `available_operations` 里有 `update_config` 时可用（只有所有者、且是交互式任务）。
+
+1. 先调用 `agent_self.describe`，取 `agent.latest_revision`（如果有）否则取 `agent.revision`，作为 `expected_revision`。
+2. 调用 `agent_self.update_config`，参数 `{ expected_revision, patch }`。`patch` 只允许这些键：`displayName`、`serviceProfile`、`instructions`、`modelId`、`thinkingEffort`、`knowloomKbs`，至少一个；其他任何键都会被拒绝（`self_invalid_input`），不要尝试。
+3. 成功会返回 `agent_revision` 和 `changed`。把这两项原样告诉用户，并说明：修改只对之后的新运行生效，当前这次运行不变。
+4. 修改 `instructions` 或 `modelId` 这类影响大的项之前，先向用户确认具体内容。拒绝时按下面的表转告。
+
+## 其他操作（技能、定时任务）
+
+管理技能（skills_list、skill_install、skills_enable）、定时任务（schedule_*）这些操作在不同部署中可能不可用，以 describe 返回的 `available_operations` 为准；没有出现在其中就不要尝试，也不要承诺用户能做到。
 
 ## 回执
 

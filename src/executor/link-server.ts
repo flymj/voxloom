@@ -44,7 +44,7 @@ import { LinkError } from "./link-protocol.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
-import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfResultSchema, type SelfExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfResultSchema, selfUpdateConfigArgsSchema, type SelfExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
 import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
@@ -122,6 +122,7 @@ export const linkSchemas = {
   machineResult: machineResultSchema,
   selfParams: z.discriminatedUnion("operation", [
     z.object({ runRef, operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("update_config"), args: selfUpdateConfigArgsSchema }).strict(),
   ]),
   selfResult: selfResultSchema,
   dispatched: z.object({ runtimeRunId: id256, taskId: id256 }).strict(),

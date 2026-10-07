@@ -90,6 +90,7 @@ import {
   withoutProviderProvision,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
+import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
   AdminKnowledgeSourceError,
@@ -116,6 +117,42 @@ const SECURITY_HEADERS = {
   "x-frame-options": "DENY",
 } as const;
 
+/** Host-internal PATCH of one Agent in its owner's worker (the same transport the gateway uses; the parent never opens the tenant registry). */
+function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
+  return async (ownerAccountId, agentId, body) => {
+    const worker = await workers.ensure(ownerAccountId);
+    const target = new URL(worker.origin);
+    if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" || target.port === "" ||
+        target.username !== "" || target.password !== "" || target.pathname !== "/" || target.search !== "" || target.hash !== "") {
+      throw new Error("worker_origin_invalid");
+    }
+    target.pathname = `/api/admin/v1/agents/${encodeURIComponent(agentId)}`;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 30_000);
+    timer.unref?.();
+    try {
+      const response = await fetch(target, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${worker.token}`, origin: worker.origin, "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(body), signal: abort.signal, redirect: "manual",
+      });
+      if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); return { status: 502, body: null }; }
+      const reader = response.body?.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (reader !== undefined) {
+        const item = await reader.read();
+        if (item.done) break;
+        size += item.value.byteLength;
+        if (size > 1_048_576) { await reader.cancel(); return { status: 502, body: null }; }
+        chunks.push(item.value);
+      }
+      let parsed: unknown = null;
+      try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON body */ }
+      return { status: response.status, body: parsed };
+    } finally { clearTimeout(timer); }
+  };
+}
 const agentPatchSchema = agentCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
 }).strict();
@@ -612,6 +649,7 @@ export async function startAdminConsole(options: {
         platformRoot: personalRoot,
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
+        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths, executor: {
