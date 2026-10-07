@@ -5287,7 +5287,13 @@ export class Registry {
           // The Runtime settled an intermediate tool-turn stream: keep its
           // content as visible progress without claiming final acceptance;
           // a later "started" may reopen a replacement candidate stream.
+          // The optional delta is the filtered tail the delivery layer
+          // released from its stream buffer at settle time; append it so the
+          // persisted content keeps the full prose.
           disposition = "progressed";
+          if (event.delta !== undefined && event.delta !== "") {
+            content += event.delta;
+          }
         } else if (event.kind === "discarded") {
           disposition = "discarded";
           content = "";

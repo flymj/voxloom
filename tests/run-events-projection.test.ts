@@ -1,9 +1,47 @@
 import { describe, expect, test } from "bun:test";
 import { projectOutputEvent, projectRunEnvelope } from "../src/accounts/personal-tools/run-events/projection.ts";
+import { RunEventSender } from "../src/executor/run-event-sender.ts";
+import type { RuntimeOutputEvent } from "../src/domain.ts";
 test("output events map one-to-one", () => {
   expect(projectOutputEvent({ kind: "started", sequence: 1, outputId: "o", occurredAt: 1 })).toEqual([{ kind: "body.start", outputId: "o" }]);
   expect(projectOutputEvent({ kind: "delta", sequence: 2, outputId: "o", occurredAt: 1, delta: "hi" })).toEqual([{ kind: "body.delta", outputId: "o", delta: "hi" }]);
   expect(projectOutputEvent({ kind: "discarded", sequence: 3, outputId: "o", occurredAt: 1, reasonCode: "weird" })).toEqual([{ kind: "body.reset", outputId: "o", reasonCode: "provider_error" }]);
+});
+test("settled tool-turn progress projects to no additional user events", () => {
+  // The raw run.output.progress envelope is already mapped to a settle
+  // (body.commit of the streamed deltas) by projectRunEnvelope through the
+  // onEvent path; the projected RuntimeOutputEvent must not duplicate that
+  // settle nor turn intermediate progress into a final commit.
+  expect(projectOutputEvent({ kind: "progress", sequence: 4, outputId: "turn-1", occurredAt: 1 })).toEqual([]);
+  expect(projectOutputEvent({ kind: "progress", sequence: 5, outputId: "turn-1", occurredAt: 1, delta: "README.md" })).toEqual([]);
+});
+test("executor output pipeline survives a tool-turn progress event", async () => {
+  // Mirrors executor-main: onOutput pipes each projected RuntimeOutputEvent
+  // through projectOutputEvent into RunEventSender.send. A settle between
+  // streamed turns must neither crash the sender (undefined events) nor
+  // disturb the events that follow it.
+  const batches: Array<Array<ReturnType<typeof projectOutputEvent>[number]>> = [];
+  const sender = new RunEventSender({
+    runRound: 1,
+    send: async (batch) => { batches.push(batch.events as never); },
+  });
+  const onOutput = async (event: RuntimeOutputEvent): Promise<void> => {
+    await sender.send(projectOutputEvent(event));
+  };
+  await onOutput({ kind: "started", sequence: 1, outputId: "turn-1", occurredAt: 1 });
+  await onOutput({ kind: "delta", sequence: 2, outputId: "turn-1", occurredAt: 2, delta: "I will inspect README.md" });
+  await onOutput({ kind: "progress", sequence: 3, outputId: "turn-1", occurredAt: 3 });
+  await onOutput({ kind: "started", sequence: 4, outputId: "answer", occurredAt: 4 });
+  await onOutput({ kind: "delta", sequence: 5, outputId: "answer", occurredAt: 5, delta: "最终答案" });
+  await onOutput({ kind: "accepted", sequence: 6, outputId: "answer", occurredAt: 6 });
+  await sender.flush();
+  expect(batches.flat()).toEqual([
+    { kind: "body.start", outputId: "turn-1" },
+    { kind: "body.delta", outputId: "turn-1", delta: "I will inspect README.md" },
+    { kind: "body.start", outputId: "answer" },
+    { kind: "body.delta", outputId: "answer", delta: "最终答案" },
+    { kind: "body.commit", outputId: "answer", text: "" },
+  ]);
 });
 test("envelopes with payloads project to category-only stages", () => {
   expect(projectRunEnvelope({ type: "tool_call_started", tool: "exec", args: { cmd: "rm -rf /" } })).toEqual([{ kind: "stage", code: "tool_batch" }]);
