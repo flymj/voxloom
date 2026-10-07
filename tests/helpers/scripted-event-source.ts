@@ -1025,6 +1025,8 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
         decideApproval: unused,
         cancelTask: unused,
         trace: unused,
+        channelPublishState: unused,
+        publishChannelResult: unused,
       };
       const runEvents: PersonalRunEventsPort = { log, approvalActive: (taskId) => tasks.get(taskId)?.facts.approvalActive ?? true };
       const http = new PersonalHttp({
