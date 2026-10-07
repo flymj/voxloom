@@ -10,10 +10,11 @@ import { liveStates, taskDetail, type DetailTab, type TaskActions } from "./deta
 import type { PublishInput } from "./publish.ts";
 import { TRACE_PAGE_LIMIT, tracePage } from "./trace.ts";
 import { EVENT_PAGE_LIMIT, eventPage } from "./event-stream.ts";
+import { scheduleList, scheduleRuns, scheduleSection, type ScheduleItem, type ScheduleRun } from "./schedules.ts";
 import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type TaskFilter } from "./view.ts";
 
 const pageSize = 20;
-const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents";
+const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents", schedulesPath = "/api/auth/v1/personal-schedules";
 /** Filter and search survive the remount that every row selection causes; they are per signed-in user. */
 const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number; source: string; agent: string; initiator: string } = { owner: undefined, filter: "all", query: "", limit: pageSize, source: "", agent: "", initiator: "" };
 const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
@@ -26,6 +27,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   let disposed = false, loading = false, acting = false, selecting = false, epoch = 0, renderEpoch = 0;
   let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = "result";
   let names = new Map<string, string>(), namesLoaded = false;
+  let schedules: ScheduleItem[] | null = null, schedulesFailed = false, openSchedule: { id: string | null; runs: ScheduleRun[] | null } = { id: null, runs: null };
   let rowsBox: HTMLElement | null = null, foot: HTMLElement | null = null, detailBox: HTMLElement | null = null, shownDetail: string | null = null;
   // A task whose event log reached its terminal event is reloaded once per request revision: the key carries the revision, so a later round of the same task is a new key. The two deletes (non-live render, live re-entry) re-arm it; the set stops a refresh loop if the server still calls it live.
   const terminalTasks = new Set<string>(), lastLive = new Map<string, boolean>();
@@ -35,8 +37,61 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   const start = button("开始新任务", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary");
   heading.append(el("h1", "", "我的任务"), note("网页、Aerie 和钉钉发起的工作，统一归到本人。"));
   const tools = el("div", "buttons"); tools.append(retry, start); header.append(heading, tools);
-  node.append(header, mode, message, content);
+  const scheduleSlot = el("div", "schedules-slot");
+  node.append(header, mode, scheduleSlot, message, content);
   if (operator) { retry.remove(); start.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
+  /** The 定时任务 section: hidden when the read succeeded and there is nothing, one short line when the read failed. */
+  function renderSchedules() {
+    scrub(scheduleSlot); scheduleSlot.replaceChildren();
+    if (operator) return;
+    if (schedulesFailed) { const line = el("section", "panel schedules-section"); line.append(note("定时任务暂时无法读取，请重新读取。")); scheduleSlot.append(line); return; }
+    if (schedules === null || !schedules.length) return;
+    scheduleSlot.append(scheduleSection(schedules, openSchedule, {
+      pause: item => { void scheduleAct(item, "pause"); }, resume: item => { void scheduleAct(item, "resume"); },
+      remove: item => { void scheduleRemove(item); }, runs: item => { void scheduleHistory(item); },
+    }));
+  }
+  function applySchedules(read: { ok: true; value: unknown } | { ok: false; error: unknown }) {
+    schedules = null; schedulesFailed = false;
+    if (read.ok) { try { schedules = scheduleList(read.value); } catch { schedulesFailed = true; } } else schedulesFailed = true;
+    if (openSchedule.id !== null && !(schedules ?? []).some(item => item.id === openSchedule.id)) openSchedule = { id: null, runs: null };
+    renderSchedules();
+  }
+  async function loadSchedules(): Promise<void> {
+    if (operator || !current()) return;
+    const read = await settle(ctx.request(schedulesPath));
+    if (current()) applySchedules(read);
+  }
+  async function scheduleAct(item: ScheduleItem, action: "pause" | "resume" | "delete") {
+    if (!current() || acting || loading) return;
+    acting = true; lock(true); message.textContent = "正在提交…";
+    try {
+      await ctx.request(schedulesPath + "/" + item.id + "/" + action, { method: "POST", body: { expectedRevision: item.revision } });
+      acting = false; if (current()) { await loadSchedules(); message.textContent = action === "delete" ? "定时任务已删除。" : action === "pause" ? "定时任务已暂停。" : "定时任务已恢复。"; }
+    } catch (error) {
+      if (!current()) return;
+      acting = false;
+      if (error instanceof ApiError && error.status === 409) { await loadSchedules(); message.textContent = "定时任务已变化，已刷新。"; }
+      else if (error instanceof ApiError && error.status === 404) { await loadSchedules(); message.textContent = "未找到此定时任务或无法访问。"; }
+      else message.textContent = "操作未完成，请重新读取并核对状态。";
+    } finally { acting = false; if (current()) lock(false); }
+  }
+  async function scheduleRemove(item: ScheduleItem) {
+    if (!current() || acting || loading) return;
+    if (await ctx.dialogs.ask("确认删除定时任务", "删除后不再自动运行：" + item.summary + "。已创建的任务不受影响。", [["cancel", "返回"], ["yes", "确认删除"]] as const, "cancel") !== "yes") return;
+    await scheduleAct(item, "delete");
+  }
+  async function scheduleHistory(item: ScheduleItem) {
+    if (!current()) return;
+    if (openSchedule.id === item.id) { openSchedule = { id: null, runs: null }; renderSchedules(); return; }
+    openSchedule = { id: item.id, runs: null };
+    try {
+      const runs = scheduleRuns(await ctx.request(schedulesPath + "/" + item.id + "/runs?limit=5"));
+      if (!current() || openSchedule.id !== item.id) return;
+      openSchedule = { id: item.id, runs };
+    } catch { if (!current()) return; openSchedule = { id: null, runs: null }; message.textContent = "运行记录读取失败，请重新读取。"; }
+    renderSchedules();
+  }
   function lock(value: boolean) { for (const control of content.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
   /** The task the right-hand detail shows: the routed one, else the chosen / first visible row. */
   function selected(): TaskView | null {
@@ -187,14 +242,16 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
     try {
       uuid(owner); if (taskId !== undefined) uuid(taskId);
       const query = memory.filter === "all" ? "" : "&filter=" + memory.filter;
-      const [one, many, summary, directory] = await Promise.all([
+      const [one, many, summary, directory, scheduleRead] = await Promise.all([
         taskId === undefined ? Promise.resolve(null) : settle(ctx.request(base + "/" + taskId)),
         settle(ctx.request(base + "?limit=" + memory.limit + query)),
         settle(ctx.request(base + "/summary")),
         namesLoaded ? Promise.resolve(null) : settle(ctx.request(agentsPath)),
+        settle(ctx.request(schedulesPath)),
       ]);
       if (!current() || ticket !== epoch) return;
       renderEpoch++;
+      applySchedules(scheduleRead);
       let failure: unknown = null;
       detail = null; list = null; listFailed = false;
       if (one) { if (!one.ok) failure = one.error; else try { detail = taskView(one.value, owner, taskId); } catch (error) { failure = error; } }

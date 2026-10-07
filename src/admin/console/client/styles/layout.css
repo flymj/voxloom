@@ -423,6 +423,14 @@
 .pick-item .pick-service:not(:last-child) { padding-bottom: 4px; }
 .pick-item .pick-prompt { margin: 0 8px 14px 84px; }
 .rehearsal-slot:empty { display: none; }
+.schedules-slot:empty { display: none; }
+.schedules-section { padding: 10px 14px; margin-bottom: 10px; }
+.schedules-section .section-title { margin: 0 0 6px; font-size: 12px; }
+.schedule-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
+.schedule-copy { min-width: 0; }
+.schedule-copy .hint { margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.schedule-runs { padding: 2px 0 8px 12px; }
+.schedule-runs .hint { margin: 1px 0; }
 .notice.rehearsal-banner, .participant-tasks .notice.rehearsal-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 12px; padding: 10px 14px; border: 1px solid #e6c97a; border-radius: 3px; background: #fff4d6; color: #7a5a14; font-size: 12px; }
 .rehearsal-banner > span { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .rehearsal-banner svg { width: 14px; height: 14px; flex: none; }

@@ -57,6 +57,7 @@ import { PersonalControlError } from "../accounts/personal-tools/control-validat
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
+import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { readSettings } from "../config/settings.ts";
@@ -778,6 +779,7 @@ export async function startAdminConsole(options: {
       });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!,
         agents: userId => personalAgentViews(agentDirectory!, userId),
+        schedules: createSchedulesPort(personalService!.schedules()),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
       const reconcile = () => {
         if (closed) return;

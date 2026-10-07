@@ -307,3 +307,29 @@ export const personalPublishStateSchema = z.object({
   targets: z.array(z.object({ target: z.enum(["conversation", "robot"]), state: z.enum(["available", "queued", "sent", "failed"]) }).strict()).max(2),
 }).strict() satisfies z.ZodType<PersonalPublishStateView>;
 export const personalPublishBodySchema = z.object({ target: z.enum(["conversation", "robot"]), digest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+
+/** Personal schedules as the Console sees them: the Agent name is resolved by the HTTP layer from the directory (else null). */
+export interface PersonalScheduleView {
+  scheduleId: string; summary: string; agent: { ownerAccountId: string; agentId: string; name: string | null };
+  message: string; enabled: boolean; revision: number; nextRunAt: string | null; lastFiredAt: string | null; destination: { kind: "task_page" };
+}
+export interface PersonalScheduleRunView { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null; requestId: string | null }
+/** Reads and the three actions of the caller's own schedules. Throws PersonalScheduleError (not_found for foreign ids, stale with the current revision). */
+export interface PersonalSchedulesPort {
+  list(userId: string): PersonalScheduleView[];
+  runs(userId: string, scheduleId: string, limit: number): PersonalScheduleRunView[];
+  act(userId: string, scheduleId: string, action: "pause" | "resume" | "delete", expectedRevision: number): PersonalScheduleView;
+}
+const isoWithZone = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
+export const personalScheduleSchema = z.object({
+  scheduleId: personalUuidSchema, summary: text(400),
+  agent: z.object({ ownerAccountId: text(), agentId: text(), name: text(120).nullable() }).strict(),
+  message: text(120), enabled: z.boolean(), revision: positive, nextRunAt: isoWithZone.nullable(), lastFiredAt: isoWithZone.nullable(),
+  destination: z.object({ kind: z.literal("task_page") }).strict(),
+}).strict() satisfies z.ZodType<PersonalScheduleView>;
+export const PERSONAL_SCHEDULES_MAX = 20;
+export const personalSchedulesSchema = z.object({ schedules: z.array(personalScheduleSchema).max(PERSONAL_SCHEDULES_MAX) }).strict();
+export const PERSONAL_SCHEDULE_RUNS_MAX = 50;
+export const personalScheduleRunsSchema = z.object({ runs: z.array(z.object({
+  scheduledFor: isoWithZone, outcome: z.enum(["pending", "created", "skipped"]), reason: text(64).nullable(), requestId: text(128).nullable(),
+}).strict() satisfies z.ZodType<PersonalScheduleRunView>).max(PERSONAL_SCHEDULE_RUNS_MAX) }).strict();

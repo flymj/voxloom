@@ -197,7 +197,7 @@ export class PersonalScheduleStore {
   }
   listRuns(userId: string, scheduleId: string, limit: number): ScheduleRun[] {
     if (this.#row(userId, scheduleId) === null) return [];
-    const bounded = Math.min(Math.max(1, Math.trunc(limit)), 20);
+    const bounded = Math.min(Math.max(1, Math.trunc(limit)), 50);
     return this.#db.query<{ scheduled_for: number; outcome: ScheduleRunOutcome; reason: string | null; request_id: string | null; created_at: number }, [string, number]>(
       "SELECT scheduled_for,outcome,reason,request_id,created_at FROM personal_schedule_runs WHERE schedule_id=? ORDER BY scheduled_for DESC LIMIT ?").all(scheduleId, bounded)
       .map(row => ({ scheduledFor: row.scheduled_for, outcome: row.outcome, reason: row.reason, requestId: row.request_id, createdAt: row.created_at }));
