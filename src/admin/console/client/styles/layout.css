@@ -234,7 +234,9 @@
 .participant-tasks .notice svg { width: 13px; height: 13px; }
 .participant-tasks .text-btn { display: inline-flex; align-items: center; gap: 4px; padding: 0; font-size: 10px; color: #8a713f; white-space: nowrap; }
 .participant-tasks .text-btn svg { width: 11px; height: 11px; }
-.task-tools { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.task-tools { display: flex; align-items: center; justify-content: flex-start; gap: 8px; flex-wrap: wrap; padding: 10px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.task-tools .filters { flex-basis: 100%; }
+.participant-tasks .task-tools .search { flex: 1 1 120px; min-width: 120px; width: auto; }
 .participant-tasks .filters { display: flex; gap: 3px; align-items: center; flex-wrap: wrap; margin: 0; padding: 0; }
 .participant-tasks .filters button { padding: 5px 10px; font-size: 11px; border: 1px solid transparent; border-radius: 3px; color: var(--muted); white-space: nowrap; }
 .participant-tasks .filters button.active { background: var(--surface); border-color: var(--line); color: var(--ink); font-weight: 550; }
@@ -244,7 +246,7 @@
 .participant-tasks .search svg { width: 13px; height: 13px; }
 .participant-tasks .search input { font-size: 10px; }
 .participant-tasks .search:focus-within { box-shadow: none; outline: 2px solid var(--accent); outline-offset: 2px; }
-.task-workspace { display: grid; grid-template-columns: minmax(440px, 1.15fr) minmax(360px, 1fr); height: clamp(360px, calc(100dvh - 230px), 900px); min-height: 0; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: 3px; }
+.task-workspace { display: grid; grid-template-columns: minmax(500px, .65fr) minmax(360px, 1fr); height: clamp(360px, calc(100dvh - 230px), 900px); min-height: 0; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: 3px; }
 .task-list { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--line); }
 .table-head, .task-row { display: grid; grid-template-columns: minmax(0, 1fr) 42px 55px 65px 70px 64px; gap: 7px; align-items: center; }
 .table-head { padding: 7px 14px; border-bottom: 1px solid var(--line); background: #f9fbfc; font-size: 10px; color: var(--muted); }
@@ -272,8 +274,8 @@
 .task-body { flex: 1; min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .task-rows { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .task-cell { min-width: 0; font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.task-facets { display: flex; gap: 6px; margin-left: auto; }
-.task-facets select { max-width: 125px; padding: 5px 7px; font-size: 11px; }
+.task-facets { display: flex; gap: 6px; margin-left: 0; }
+.task-facets select { max-width: 110px; padding: 5px 7px; font-size: 11px; }
 .participant-tasks .detail-tabs, .participant-tasks .detail-top, .detail-meta { flex-shrink: 0; }
 .request { margin: 0 0 16px; font-size: 11px; color: var(--muted); }
 .request summary { cursor: pointer; font-size: 10px; color: #85929c; }
