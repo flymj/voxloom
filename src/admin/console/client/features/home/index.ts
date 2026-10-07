@@ -35,7 +35,7 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
   const grid = el("div", "home-grid"); grid.append(picker, compose);
   node.append(head, mode, message, grid, recent);
 
-  const textarea = el("textarea"); textarea.id = "home-input"; textarea.name = "home-input"; textarea.rows = 5;
+  const textarea = el("textarea"); textarea.id = "home-input"; textarea.name = "home-input"; textarea.rows = 3;
   textarea.setAttribute("placeholder", "告诉它要做什么，或者补充这次工作的背景…");
   const submitButton = button("开始任务", () => { void submit(); }, "button primary");
   const target = el("p", "home-target hint"), limit = el("p", "home-limit error"); limit.hidden = true;
