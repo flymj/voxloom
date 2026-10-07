@@ -573,16 +573,38 @@ describe("parked intake (pending_binding)", () => {
 });
 
 
+test("knowledge access is task-durable, owner-bound and refuses a stale session atomically", () => {
+  const root = tmp(), l = ledger(root), requestId = randomUUID();
+  const input = intake(), { intakeId } = l.submitIntake(input);
+  l.claimIntake("console", { limit: 1, staleAfterMs: 1000 });
+  l.settleIntake("console", intakeId, { outcome: "task", userId: OWNER, requestId });
+  const session = l.openSession({ userId: OWNER, agentOwnerId: OWNER, agentId: input.agentId, connectionScope: "dingtalk:ding-app:corp-1", conversationId: input.conversationId });
+  expect(l.requestUsedKnowledge(OWNER, requestId)).toBe(false);
+  expect(code(() => l.markRequestPrivateContext(randomUUID(), requestId))).toBe("NOT_FOUND");
+  expect(code(() => l.markRequestKnowledgeAccess(randomUUID(), requestId, session.scopeKey, session.epoch))).toBe("CONFLICT");
+  const reset = l.resetSession(session.scopeKey);
+  expect(code(() => l.markRequestKnowledgeAccess(OWNER, requestId, session.scopeKey, session.epoch))).toBe("CONFLICT");
+  expect(l.requestUsedKnowledge(OWNER, requestId)).toBe(false);
+  expect(l.getSession(session.scopeKey)?.taintedAt).toBeNull();
+  l.markRequestKnowledgeAccess(OWNER, requestId, reset.scopeKey, reset.epoch);
+  expect(l.getSession(session.scopeKey)?.taintedAt).not.toBeNull();
+  l.resetSession(session.scopeKey); l.close();
+  const restarted = ledger(root);
+  expect(restarted.requestUsedKnowledge(OWNER, requestId)).toBe(true);
+  expect(restarted.requestUsedKnowledge(randomUUID(), requestId)).toBe(false);
+  expect(restarted.getSession(session.scopeKey)?.taintedAt).toBeNull();
+});
+
 describe("independent release-line migrations", () => {
   // GitLab v4/v5/v6 added streams/fallback/images; Origin v4/v5/v6 added
   // ingress isolation/streams/fallback. Equal versions do not mean equal schemas.
-  for (const line of ["GitLab", "Origin"] as const) for (const version of [1, 2, 3, 4, 5, 6]) {
-    test(`${line} v${version} upgrades to v7 preserving queued requests, sessions and stream state`, () => {
+  for (const line of ["GitLab", "Origin"] as const) for (const version of [1, 2, 3, 4, 5, 6, 7]) {
+    test(`${line} v${version} upgrades preserving queued requests, sessions and stream state`, () => {
       const root = tmp(); const l = ledger(root);
-      const hasIngress = line === "Origin" && version >= 4;
+      const hasIngress = version >= 7 || line === "Origin" && version >= 4;
       const hasStreams = version >= (line === "GitLab" ? 4 : 5);
       const hasFallback = version >= (line === "GitLab" ? 5 : 6);
-      const hasImages = line === "GitLab" && version >= 6;
+      const hasImages = version >= 7 || line === "GitLab" && version >= 6;
       const image = { mime: "image/png", filename: "private.png", dataBase64: "AQID" };
       const input = intake({ ingressIsolated: hasIngress, ...(hasImages ? { images: [image] } : {}) });
       const { intakeId } = l.submitIntake(input);
@@ -594,6 +616,7 @@ describe("independent release-line migrations", () => {
       l.publishStreamVersion("retained-stream", 3, "draft");
       l.close();
       const db = new Database(dbPath(root));
+      db.exec("ALTER TABLE intake DROP COLUMN knowledge_tainted_at;");
       if (version === 1) db.exec("DROP TABLE sessions;");
       if (version < 3) for (const name of ["result_robot_id", "result_robot_binding_id", "result_robot_note"]) db.exec(`ALTER TABLE intake DROP COLUMN ${name};`);
       if (!hasIngress) db.exec("ALTER TABLE intake DROP COLUMN ingress_isolated;");
@@ -620,7 +643,7 @@ describe("independent release-line migrations", () => {
       upgraded.ensureStreamRecord({ streamId: "new-stream", intakeId, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
       expect(upgraded.streamRecord("new-stream")?.fallbackState).toBe("none");
       const raw = new Database(dbPath(root), { readonly: true });
-      expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(7);
+      expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
       expect(raw.query<{ images_json: string | null }, [string]>("SELECT images_json FROM intake WHERE intake_id=?").get(intakeId)?.images_json).toBe(hasImages ? JSON.stringify([image]) : null);
       raw.close(); upgraded.close();
       expect(ledger(root).getIntake(intakeId)?.state).toBe("claimed");

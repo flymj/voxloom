@@ -43,13 +43,14 @@ import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
 import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
 import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
-import { describeSelf, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
+import { describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
+import type { PersonalKnowledgeLease } from "../../knowledge/personal-knowledge.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -74,6 +75,11 @@ export const PERSONAL_DEDICATED_EXECUTOR_REQUIRED = "personal_dedicated_executor
 
 export interface PersonalExecutionWiring {
   paths: VoxLoomPaths;
+  /** Parent-owned KB authorization. Only its revocable run grant crosses the executor link. */
+  knowledge?: (input: {
+    userId: string; agent: PersonalRequestAgent; requestedKbIds: readonly string[];
+    isLive: () => boolean; beforeAccess: () => void | Promise<void>;
+  }) => Promise<PersonalKnowledgeLease>;
   /**
    * Production execution: the Agent runs in the executor process behind the link. The link may be absent or not live
    * (not configured, not connected, session lost): tasks are then admitted but never started and report `unavailable`.
@@ -142,6 +148,8 @@ interface ExecTarget { link: () => PersonalExecutorLink | null; boundaryVerified
 interface Tracked {
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
+  knowledge?: PersonalKnowledgeLease;
+  knowledgeClosing?: Promise<void>;
   userId: string; requestId: string; clientRequestId: string;
   claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number;
   runtimeRunId: string | null; ref: string | null; hook: GeneralPersonalToolsRequest | null;
@@ -190,6 +198,8 @@ interface Tracked {
 
 /** The channel side that can queue an explicit publication; wired by the Console, never reachable from chat or model output. */
 export interface ChannelPublisherPort {
+  /** Persist visibility restrictions before protected content can enter the model context. */
+  protectKnowledge?(userId: string, requestId: string): void;
   publishState(userId: string, requestId: string): { conversationKind: "direct" | "group"; tainted: boolean; targets: PersonalPublishStateView["targets"] } | null;
   publish(userId: string, requestId: string, input: { target: "conversation" | "robot"; text: string }): unknown;
 }
@@ -993,17 +1003,39 @@ export class PersonalToolsService implements PersonalHttpService {
       throw new Error("executor_unavailable");
     }
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
-    // The executor's RuntimeHost has no knowledge coordinator and rejects any non-empty binding, which would fail every such task: send none.
-    const { workspaceRoot: _root, workspaceId: _id, knowloomKbs: ignoredKbs, ...rest } = input;
-    const wire = { ...rest, knowloomKbs: [] as string[], runRound: tracked.runRound };
+    const { workspaceRoot: _root, workspaceId: _id, ...rest } = input;
+    const wire = { ...rest, runRound: tracked.runRound };
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(tracked.userId, tracked.requestId);
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
-      // Once per task (a reply resumes through the other branch). Counts only: ids and names stay out of the trace.
-      if ((ignoredKbs?.length ?? 0) > 0) this.#note(tracked, "run.capability_unavailable", `执行服务暂不支持知识库，已忽略 ${ignoredKbs!.length} 个知识库绑定`, { capability: "knowledge", ignored: ignoredKbs!.length }, "warn");
+      if ((input.knowloomKbs?.length ?? 0) > 0) {
+        const prepare = this.#execution?.knowledge;
+        if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
+        tracked.knowledge = await prepare({
+          userId: tracked.userId, agent: request.agent, requestedKbIds: input.knowloomKbs!,
+          isLive: () => !tracked.retired && tracked.final === null && !this.#revoked(tracked)
+            && this.#isUserEnabled(tracked.userId) && link.isLive(),
+          beforeAccess: async () => {
+            if (!(await this.#executionTrusted(tracked.target))) throw new Error("personal_knowledge_execution_untrusted");
+            if (request.source.provider === "dingtalk") {
+              if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_knowledge_visibility_unavailable");
+              this.#channelPublisher.protectKnowledge(tracked.userId, tracked.requestId);
+            }
+          },
+        });
+        // Cancellation can race listener startup. Never dispatch a grant after the task ended.
+        if (tracked.retired || this.#revoked(tracked)) { await this.#closeKnowledge(tracked); return null; }
+        wire.knowloomKbs = [...tracked.knowledge.grant.kbIds];
+        if (tracked.self) {
+          tracked.self.knowledgeAttached = true;
+          wire.instructions = wire.instructions.map(section => section.startsWith("关于你自己\n") ? selfContextSection(tracked.self!) : section);
+        }
+        this.#note(tracked, "knowledge.attached", "已接入本次任务获准的知识库", { count: wire.knowloomKbs.length });
+      }
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = this.#nativeBridgeRefusal(tracked.userId, tracked.target) === null;
       const dispatch = link.dispatchRun({
+        ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
           if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
@@ -1268,6 +1300,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async #persistAndRetire(tracked: Tracked, final: Final, reason: string): Promise<void> {
     if (final === "failed" && tracked.diagnosticReason !== null) reason = tracked.diagnosticReason;
     tracked.retired = true;
+    await this.#closeKnowledge(tracked);
     if (final !== "completed" && this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; }
     await this.#drainProducer(tracked);
     if ((tracked.producer?.pendingBatches().length ?? 0) > 0) this.#lostEvents(tracked);
@@ -1326,7 +1359,18 @@ export class PersonalToolsService implements PersonalHttpService {
   #revoked(tracked: Tracked): boolean {
     try { return this.#store.readRequest(tracked.userId, tracked.requestId).revokedAt !== null; } catch { return true; }
   }
+  #closeKnowledge(tracked: Tracked): Promise<void> {
+    const lease = tracked.knowledge;
+    if (!lease) return Promise.resolve();
+    // close revokes synchronously before cleanup awaits. Cleanup failure must not
+    // prevent executor cancellation or leave the task's terminal state unwritten.
+    return tracked.knowledgeClosing ??= (async () => {
+      try { await lease.close(); }
+      catch { this.#note(tracked, "knowledge.cleanup_failed", "知识库任务接入清理未完成", undefined, "warn"); }
+    })();
+  }
   async #cancelRun(tracked: Tracked): Promise<void> {
+    await this.#closeKnowledge(tracked);
     try {
       if (this.#inProcess !== null) {
         if (tracked.runtimeRunId === null) return;

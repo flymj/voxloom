@@ -52,6 +52,7 @@ import {
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { resolveKnowLoomScopeConnection, type KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
 import { isScopeServerId } from "../knowledge/scope-grants.ts";
+import { prepareExecutorKnowledge, type PersonalKnowledgeGrant } from "../executor/knowledge.ts";
 import {
   appendWebAccessInstruction,
   warnWebAccessMcp,
@@ -192,6 +193,8 @@ export interface GenericRunInput {
   hostGrant?: HostRunGrant;
   // Explicit knowledge authorization context, never inferred from telemetry.
   knowledgeInstallationId?: string;
+  /** Trusted executor dispatch authority; stripped from untrusted run/resume input. */
+  externalKnowledge?: PersonalKnowledgeGrant;
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   // Shared Chat uses completion-only execution: no repository, native tools,
@@ -698,6 +701,8 @@ export class RuntimeHost implements CodingRuntimePort {
   #mcpScopeSupported: boolean | null = null;
   // Standalone hosts can select public tools, but cannot mint knowledge grants.
   readonly #publicScopes = new Map<string, { identity: string; prepared: PreparedRunKnowledgeScope }>();
+  /** Private executor MCP rows that still hold a scoped bearer; no credentials are copied into this index. */
+  readonly #externalKnowledgeServers = new Map<string, Set<string>>();
   readonly #webAccess: (() => WebAccessBinding | null) | undefined;
   readonly #webAccessMcpState = new Map<
     string,
@@ -1701,10 +1706,29 @@ export class RuntimeHost implements CodingRuntimePort {
     await this.#completionTelemetry?.flush();
   }
 
+  /** Retire only this host's captured private entry; parent revocation remains the access fence. */
+  async releaseExternalKnowledge(serverId: string): Promise<void> {
+    const repositories = this.#externalKnowledgeServers.get(serverId);
+    if (repositories === undefined) return;
+    for (const repositoryId of [...repositories]) {
+      try {
+        await this.#dispatchResult("runtime.coding.upsert_mcp", {
+          repository_id: repositoryId, name: serverId,
+          config: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, enabled: false, run_scoped: true },
+        });
+        repositories.delete(repositoryId);
+      } catch {
+        warnKnowloomMcpBounded("executor knowledge retirement deferred", "executor_knowledge_retirement_deferred");
+      }
+    }
+    if (repositories.size === 0) this.#externalKnowledgeServers.delete(serverId);
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     try {
+      for (const serverId of [...this.#externalKnowledgeServers.keys()]) await this.releaseExternalKnowledge(serverId);
       try { await this.#completionTelemetry?.close(); }
       finally {
         try { await this.#telemetry?.close(); }
@@ -2499,7 +2523,7 @@ export class RuntimeHost implements CodingRuntimePort {
     );
     if (!this.#mcpScopeSupported) throw runtimeContractError("Runtime does not support safe explicit MCP scopes");
     const coordinator = await this.#knowledgeCoordinator();
-    if (!coordinator && (input.knowloomKbs?.length ?? 0) > 0) {
+    if (!coordinator && input.externalKnowledge === undefined && (input.knowloomKbs?.length ?? 0) > 0) {
       throw runtimeContractError("Knowledge scope requires an account coordinator");
     }
     // Public web tools remain installed; denial is per Run, never a repository-wide
@@ -2526,6 +2550,20 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     const saved = await this.#lookupKnowledge(identity);
     if (saved) return saved;
+    if (input.externalKnowledge !== undefined) {
+      await this.#retireLegacyKnowloom(repositoryId, adapter);
+      const prepared = await prepareExecutorKnowledge(identity, input.externalKnowledge, {
+        ...adapter,
+        upsert: (name, config) => {
+          const repositories = this.#externalKnowledgeServers.get(name) ?? new Set<string>();
+          repositories.add(repositoryId);
+          this.#externalKnowledgeServers.set(name, repositories);
+          return adapter.upsert(name, config);
+        },
+      }, input.webAccessEnabled === true);
+      this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared });
+      return prepared;
+    }
     // Non-Registry standalone hosts still MUST select public inventory explicitly.
     // Never infer availability from legacy status or include unknown/private rows.
     const inventory = record(await adapter.inventory([]), "MCP inventory");

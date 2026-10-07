@@ -37,6 +37,7 @@ export interface SelfContextInput {
   thinkingEffort: string | null;
   skillNames: readonly string[];
   knowledgeBaseCount: number;
+  knowledgeAttached?: boolean;
   owned: boolean;
   ownerDisplayName: string | null;
   sourceProvider: SelfSourceProvider;
@@ -70,7 +71,7 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
     },
     model: { model_id: input.modelId, thinking_effort: input.thinkingEffort },
     skills: { enabled: [...input.skillNames], default_provider: input.defaultProviderSkills },
-    resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: false, machines_available: input.machinesAvailable },
+    resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: input.knowledgeAttached === true, machines_available: input.machinesAvailable },
     source: { provider: input.sourceProvider },
     available_operations: input.operations.filter(row => row.available).map(row => row.op),
     unavailable: input.operations.filter(row => !row.available).map(row => ({ op: row.op, code: row.code ?? "self_unavailable" })),
@@ -90,7 +91,7 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 身份：${input.displayName}，agent id ${input.agentId}，版本 ${input.revision}；${identity}。`,
     `- 模型：${input.modelId}；思考强度：${input.thinkingEffort ?? "默认"}。`,
     `- 技能：${skills.length === 0 ? "无" : skills.join("、")}。`,
-    `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（当前执行路径不会挂载知识库）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
+    `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),

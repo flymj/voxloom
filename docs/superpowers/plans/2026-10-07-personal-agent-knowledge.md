@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-10-07-personal-agent-knowledge-design.md`。
 
+**2026-10-08 实施状态：** M1/M2 接线与 M3 输出保护已完成专项验证；真实用户知识库验收、完整发布验证尚未完成。用户级 token 长期保存在本人帐号下，每个任务自动取得临时执行凭证，后续任务无需重新登录。详见 [执行与验证记录](2026-10-08-personal-knowledge-execution.md)。
+
 ## Global Constraints
 
 - 不启动 KnowLoom；不复制账号源 token/数据库到执行器。
@@ -27,26 +29,26 @@
 
 **Files:** `knowledge/run-knowledge-scope.ts`、`knowloom-scope-server.ts`、`scope-grants.ts`、知识库源/供给解析；Test `tests/personal-knowledge-scope.test.ts`。
 
-- [ ] 阅读现有代理，核对哪些校验绑定 installation、哪些可直接用于个人任务；选择最小任务身份扩展，不伪造 installation。
-- [ ] 写失败测试：只见绑定且获准 KB；owner-self 与 caller-self 同名不串源；无共享不能借 owner token；中途撤权/源变化拒绝；新增授权不扩旧任务。运行确认 FAIL。
-- [ ] 扩展现有 scope 的可信任务授权入口，结果仍为原生 MCP scope 与受限 endpoint；使用现有多源路由、有界请求、撤权检查。端点无效时返回明确失败。
-- [ ] 本片及原知识库 scope/federation 测试 PASS 后提交。
+- [x] 阅读现有代理，核对哪些校验绑定 installation、哪些可直接用于个人任务；选择最小任务身份扩展，不伪造 installation。
+- [x] 写失败测试：只见绑定且获准 KB；owner-self 与 caller-self 同名不串源；无共享不能借 owner token；中途撤权/源变化拒绝；新增授权不扩旧任务。运行确认 FAIL。
+- [x] 扩展现有 scope 的可信任务授权入口，结果仍为原生 MCP scope 与受限 endpoint；使用现有多源路由、有界请求、撤权检查。端点无效时返回明确失败。
+- [x] 本片及原知识库 scope/federation 测试 PASS 后提交。
 
 ## M2：独立执行器 MCP scope 接线
 
 **Files:** `executor/link-protocol.ts`、`link-server.ts`、`executor-main.ts`、`runtime/runtime-host.ts`、`personal-tools/service.ts`；Test `tests/personal-knowledge-executor.test.ts`。
 
-- [ ] 写失败测试：真实 executor 能通过 Runtime 原生 MCP 目录发现工具、调用受限知识库；伪造 scope、访问其它任务 endpoint 拒绝；取消/结束/断链失效；提问续跑保持原授权。运行确认 FAIL。
-- [ ] 父进程准备受限 endpoint，经可信 dispatch 供给运行；执行器仅配置本运行 MCP。宿主上游 token 不出界。使用 Runtime 公共 scope 协议核验实际返回的 Run，不修改私有 Runtime 数据结构。
-- [ ] 替换 `service.ts` 当前“忽略 KB”分支：有绑定则接线或明确失败；无绑定仍正常运行。旧版本缺支持时解释不兼容，不静默略过。
-- [ ] 生命周期复用 existing task/scope 清理；同一执行会话的新任务不继承旧授权。测试与 executor/link 回归 PASS 后提交。
+- [x] 写失败测试：真实 executor 能通过 Runtime 原生 MCP 目录发现工具、调用受限知识库；伪造 scope、访问其它任务 endpoint 拒绝；取消/结束/断链失效；提问续跑保持原授权。运行确认 FAIL。
+- [x] 父进程准备受限 endpoint，经可信 dispatch 供给运行；执行器仅配置本运行 MCP。宿主上游 token 不出界。使用 Runtime 公共 scope 协议核验实际返回的 Run，不修改私有 Runtime 数据结构。
+- [x] 替换 `service.ts` 当前“忽略 KB”分支：有绑定则接线或明确失败；无绑定仍正常运行。旧版本缺支持时解释不兼容，不静默略过。
+- [x] 生命周期复用 existing task/scope 清理；同一会话的新任务自动按本人现有权限取得新凭证，不复用旧任务已作废的凭证。测试与 executor/link 回归 PASS 后提交。
 
 ## M3：输出、引用与真实验收
 
 **Files:** `tests/personal-knowledge-e2e.test.ts`、现有用户事件流的可见范围接线、单用户试用手册。
 
-- [ ] 写失败端到端测试：网页/钉钉同一路径；模型自行检索/读文档并引用真实来源；无绑定普通任务不变；跨用户并发不串源。运行确认 FAIL。
-- [ ] MCP 接触受保护知识库前由宿主标记会话；群里固定状态可见，私人内容按已有规则私发。工具失败保留具体脱敏原因，流式阶段复用既有投影。
+- [x] 写失败端到端测试：网页/钉钉同一路径；模型自行检索/读文档并引用 fixture 来源；无绑定普通任务不变；跨用户授权不串源。真实用户内容验收另列如下。
+- [x] MCP 接触受保护知识库前由宿主标记会话和任务；群里固定状态可见，私人内容遵守既有投递权限，不新增主动单聊权限。工具失败保留具体脱敏原因，流式阶段复用既有投影。
 - [ ] 用户指定已授权测试文档做真实验收；确认答案引用可追溯、撤权有效、Trace 无 token。未取得真人测试时记录待验收。
 - [ ] `bun install --frozen-lockfile`、`bun test`、`bun run typecheck`、`bun run verify`；双端提交。无须逐个业务工具单独包装或验收其重实现。
 

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { LinkChannel, bunLinkSocketHandlers } from "../src/executor/link-channel.ts";
-import { startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
+import { linkSchemas, startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
 
 const SECRET = "link-server-secret-0123456789abcdef";
 const ADMISSION = "admission-ref-SECRET-0000000000000000";
@@ -78,7 +78,8 @@ interface FakeExecutor {
   awaitGate: PromiseWithResolvers<{ status: string; resultText?: string }>;
   close(): void;
 }
-async function connectExecutor(dir: string, secret = SECRET): Promise<FakeExecutor> {
+interface FakeExecutorOptions { dispatchParams?: z.ZodTypeAny; dispatchError?: string }
+async function connectExecutor(dir: string, secret = SECRET, options: FakeExecutorOptions = {}): Promise<FakeExecutor> {
   const received: Uint8Array[] = [];
   const dispatches: Array<Record<string, unknown>> = [];
   const awaitGate = Promise.withResolvers<{ status: string; resultText?: string }>();
@@ -86,8 +87,12 @@ async function connectExecutor(dir: string, secret = SECRET): Promise<FakeExecut
   let channel!: LinkChannel;
   const handlers = bunLinkSocketHandlers((transport) => {
     channel = new LinkChannel({ side: "client", secret, transport });
-    channel.register("run.dispatch", { params: z.object({ runRef: z.string() }).passthrough(), codes: [],
-      handler: (p) => { dispatches.push(p); return { runtimeRunId: "rt-1", taskId: "task-1" }; } });
+    channel.register("run.dispatch", { params: options.dispatchParams ?? z.object({ runRef: z.string() }).passthrough(), codes: options.dispatchError === undefined ? [] : [options.dispatchError],
+      handler: (p) => {
+        dispatches.push(p);
+        if (options.dispatchError !== undefined) throw new Error(options.dispatchError);
+        return { runtimeRunId: "rt-1", taskId: "task-1" };
+      } });
     channel.register("run.resume", { params: z.object({ runRef: z.string() }).passthrough(), codes: [],
       handler: () => ({ runtimeRunId: "rt-1", taskId: "task-1" }) });
     channel.register("run.status", { params: z.object({ runRef: z.string() }).strict(), codes: [], handler: () => ({ status: "running" }) });
@@ -106,8 +111,8 @@ async function connectExecutor(dir: string, secret = SECRET): Promise<FakeExecut
   cleanup.push(() => socket.end());
   return executor;
 }
-async function connectReady(server: ExecutorLinkServer, dir: string): Promise<FakeExecutor> {
-  const executor = await connectExecutor(dir);
+async function connectReady(server: ExecutorLinkServer, dir: string, options: FakeExecutorOptions = {}): Promise<FakeExecutor> {
+  const executor = await connectExecutor(dir, SECRET, options);
   await executor.channel.ready;
   await until(() => server.isLive());
   return executor;
@@ -125,6 +130,46 @@ const ACTION = { actionId: "a1.workitem.get", arguments: { id: "WI-1" } };
 const CTX = { runtimeRunId: "rt-1", executionRunId: "task-1", callId: "c1", deadlineAt: 123456 };
 
 function bytesOf(chunks: Uint8Array[]): string { return Buffer.concat(chunks).toString("utf8"); }
+
+describe("knowledge dispatch compatibility", () => {
+  const knowledge = { serverId: "knowloom-scope-" + "a".repeat(36), url: "http://127.0.0.1:43210/mcp", token: "b".repeat(43), kbIds: ["kb_a"] };
+  test("an old strict executor rejects knowledge with a bounded compatibility diagnostic and still accepts ordinary runs", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir, { dispatchParams: linkSchemas.dispatchParams.omit({ knowledge: true }) });
+    await expect(server.dispatchRun({ ...dispatchArgs(), knowledge })).rejects.toMatchObject({
+      code: "executor_knowledge_unsupported", message: "executor_knowledge_unsupported",
+    });
+    expect(executor.dispatches).toEqual([]);
+    expect(binds).toEqual([]);
+    expect(server.isLive()).toBe(true);
+    await expect(server.dispatchRun(dispatchArgs())).resolves.toMatchObject({ runtimeRunId: "rt-1", taskId: "task-1" });
+    expect(executor.dispatches).toHaveLength(1);
+    expect(executor.dispatches[0]).not.toHaveProperty("knowledge");
+  });
+  test("the current strict executor receives the knowledge grant unchanged", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir, { dispatchParams: linkSchemas.dispatchParams });
+    await expect(server.dispatchRun({ ...dispatchArgs(), knowledge })).resolves.toMatchObject({ runtimeRunId: "rt-1", taskId: "task-1" });
+    expect(executor.dispatches[0]?.knowledge).toEqual(knowledge);
+  });
+  test.each([false, true])("ordinary run failure keeps its existing code (knowledge=%s)", async attached => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir, { dispatchParams: linkSchemas.dispatchParams, dispatchError: "run_failed" });
+    await expect(server.dispatchRun({ ...dispatchArgs(), ...(attached ? { knowledge } : {}) })).rejects.toMatchObject({ code: "executor_run_failed" });
+    expect(executor.dispatches).toHaveLength(1);
+  });
+  test("schema rejection without knowledge keeps the existing generic diagnostic", async () => {
+    const { server, dir } = await startServer();
+    await connectReady(server, dir, { dispatchParams: z.object({ runRef: z.string() }).strict() });
+    await expect(server.dispatchRun(dispatchArgs())).rejects.toMatchObject({ code: "executor_call_failed" });
+  });
+  test("malformed local dispatch fields are not mislabeled as executor incompatibility", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir, { dispatchParams: linkSchemas.dispatchParams });
+    await expect(server.dispatchRun({ ...dispatchArgs(), knowledge, nativeCliGuidance: "x".repeat(8193) })).rejects.toMatchObject({ code: "executor_call_failed" });
+    expect(executor.dispatches).toEqual([]);
+  });
+});
 
 describe("account machine bridge", () => {
   const result = { machines: [{ targetId: "machine-a", displayName: "GPU", configVersion: 1, host: "gpu.example", user: "alice", port: 22 }] };

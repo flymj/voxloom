@@ -125,7 +125,7 @@ export class PrivateTaskDeliveryPump {
     let tainted: boolean;
     try {
       const session = this.#p.ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId });
-      tainted = session.taintedAt !== null;
+      tainted = session.taintedAt !== null || (intake.requestId !== null && this.#p.ledger.requestUsedKnowledge(intake.userId, intake.requestId));
     } catch { throw new PrivateTaskSendRejected("session unreadable", "robot_session_unknown"); }
     if (tainted) throw new PrivateTaskSendRejected("session tainted", "robot_session_tainted");
   }

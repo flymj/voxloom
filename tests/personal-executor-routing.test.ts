@@ -5,7 +5,7 @@
 import type { InvokeAgentSkills } from "../src/accounts/personal-tools/self-skills.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +29,8 @@ import { LOOPBACK_ORIGIN } from "../src/executor/model-connection.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 import type { MachineExecutionPort } from "../src/accounts/machine-protocol.ts";
+import { preparePersonalKnowledge } from "../src/knowledge/personal-knowledge.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
@@ -44,14 +46,14 @@ afterEach(async () => {
 });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
-type Step = { tool: "personal" | "ask"; args: Record<string, unknown> } | { tool: "named"; match: RegExp; args: (seen: string[]) => Record<string, unknown> };
+type Step = { tool: "personal" | "ask"; args: Record<string, unknown> } | { tool: "knowledge"; operation: string; args: Record<string, unknown> } | { tool: "named"; match: RegExp; args: (seen: string[]) => Record<string, unknown> };
 const SEARCH: Step = { tool: "personal", args: { actionId: "dws.doc.search", arguments: { query: "roadmap" } } };
 const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
 const create = (marker: string): Step => ({ tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: `Review ${marker}` } } });
 
 /** Fake upstream model provider (the real LLM proxy forwards to it with the admin-only key). */
 function fakeUpstream(scripts: Record<string, Step[]>) {
-  const log = { auth: [] as string[], requests: 0, toolNames: new Set<string>(), toolResults: [] as string[] };
+  const log = { auth: [] as string[], requests: 0, toolNames: new Set<string>(), toolResults: [] as string[], knowledgeServerId: "" };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -61,17 +63,23 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
       log.requests += 1;
       const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
       const text = JSON.stringify(body.messages);
-      const marker = Object.keys(scripts).find((m) => text.includes(m));
-      const step = marker === undefined ? undefined : scripts[marker]![body.messages.filter((m) => m.role === "tool").length];
+      const messageTexts = body.messages.map(message => JSON.stringify(message));
+      const markerIndex = body.messages.findLastIndex((message, i) => message.role === "user" && Object.keys(scripts).some(marker => messageTexts[i]!.includes(marker)));
+      const marker = markerIndex < 0 ? undefined : Object.keys(scripts).find(marker => messageTexts[markerIndex]!.includes(marker));
+      const step = marker === undefined ? undefined : scripts[marker]![body.messages.slice(markerIndex).filter((m) => m.role === "tool").length];
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
       for (const n of names) log.toolNames.add(n);
       log.toolResults = (body.messages as Array<{ role: string; content?: unknown }>).filter((m) => m.role === "tool").map((m) => JSON.stringify(m.content));
-      const name = step === undefined ? undefined : step.tool === "named" ? names.find((n) => step.match.test(n)) : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
+      const nativeName = step?.tool === "knowledge" ? `mcp.${log.knowledgeServerId}.${step.operation}` : "";
+      // The provider's public function name is bounded; the full MCP operation lives behind a hash suffix.
+      const knowledgeName = nativeName.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 51) + "_" + createHash("sha256").update(`flyclaw.${nativeName}@1`).digest("hex").slice(0, 12);
+      const name = step === undefined ? undefined : step.tool === "knowledge" ? names.find(n => n === knowledgeName) : step.tool === "named" ? names.find((n) => step.match.test(n)) : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
       if (step !== undefined && step.tool === "named" && name === undefined) log.toolNames.add("NO_MATCH:" + step.match.source);
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = step !== undefined && name !== undefined
         ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests}`, type: "function", function: { name, arguments: JSON.stringify(step.tool === "named" ? step.args([...log.toolNames]) : step.args) } }] }, null), chunk({}, "tool_calls")]
-        : [chunk({ role: "assistant", content: "Done." }, null), chunk({}, "stop")];
+        : [chunk({ role: "assistant", content: text.includes("Fixture evidence: frost is blue")
+          ? "Frost is blue. [Design source](https://example.test/manual#design)" : "Done." }, null), chunk({}, "stop")];
       if (body.stream === false) {
         const m = chunks[0]!.choices[0]!.delta as Record<string, unknown>;
         return Response.json({ id: "c1", object: "chat.completion", created: 1, model: "m", choices: [{ index: 0, message: m, finish_reason: step ? "tool_calls" : "stop" }] });
@@ -83,7 +91,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -94,7 +102,28 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const proxy = ensureLlmProxy(root);
   cleanups.push(() => proxy.stop());
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
-  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: options.knowloomKbs }) });
+  let userId = A, agentRegistry = registry;
+  const kbCalls: string[] = [];
+  const kbSecret = "UPSTREAM-KNOWLEDGE-" + "z".repeat(40);
+  if (options.realKnowledge) {
+    const accounts = registry.accounts();
+    userId = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 1 }).code, username: "researcher", password: "Fixture-password-1234" })).user.userId;
+    const tenant = prepareAccountTenant(paths, userId);
+    agentRegistry = Registry.open(tenant.paths.registryDb); cleanups.push(() => agentRegistry.close());
+    const kb = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      if (request.headers.get("authorization") !== `Bearer ${kbSecret}`) return new Response(null, { status: 401 });
+      const body = await request.json() as { id: unknown; params: { name: string } };
+      kbCalls.push(body.params.name);
+      const text = body.params.name === "list_kbs" ? JSON.stringify({ schema: "knowloom.kb-list.v1", status: "completed", knowledge_bases:
+        ["manual", "secret-other"].map(kb_id => ({ kb_id, name: kb_id, document_count: 1, state: "ready", queryable: true, reason_codes: [], active_job_id: null })) })
+        : "Fixture evidence: frost is blue. [Design source](https://example.test/manual#design)";
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } });
+    } });
+    cleanups.push(() => kb.stop(true));
+    mkdirSync(join(tenant.root, "knowloom"), { recursive: true });
+    writeFileSync(join(tenant.root, "knowloom/endpoint.json"), JSON.stringify({ schema: "voxloom.knowloom.endpoint.v1", url: `http://127.0.0.1:${kb.port}/mcp/`, token: kbSecret }));
+  }
+  const agent = agentRegistry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: options.knowloomKbs }) });
 
   const driverCalls: Array<{ userId: string; action: unknown }> = [];
   const driver: PersonalActionDriver = {
@@ -108,6 +137,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
     dispatchRun: (input) => {
       calls.dispatch.push(input.input);
       calls.dispatchArgs.push(input as unknown as Record<string, unknown>);
+      if (input.knowledge) upstream.log.knowledgeServerId = input.knowledge.serverId;
       const dispatched = server!.dispatchRun({ ...input, input: options.mutateDispatch?.(input.input) ?? input.input });
       void dispatched.then((r) => { calls.runRefs.push(r.runRef); }, () => { /* refused dispatches are asserted by the tests */ });
       return dispatched;
@@ -125,7 +155,12 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: (options.actionIds ?? ["dws.doc.search", "dws.todo.self.create"]) as PersonalActionId[] }),
     ...(options.nativeCliOwner !== undefined ? { nativeCliOwner: options.nativeCliOwner } : {}),
     ...(options.dwsHost ? { dws: { create: (store: PersonalControlStore) => createDwsProviderRuntime({ platformRoot: root, store }) } } : {}),
-    execution: { paths, executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}),
+    execution: { paths,
+      ...(options.realKnowledge ? { knowledge: async (input: Parameters<NonNullable<import("../src/accounts/personal-tools/service.ts").PersonalExecutionWiring["knowledge"]>>[0]) => {
+        const lease = await preparePersonalKnowledge({ ...input, platformPaths: paths });
+        return options.knowledgeCloseFails ? { grant: lease.grant, close: async () => { await lease.close(); throw new Error("PRIVATE-CLEANUP-DETAIL"); } } : lease;
+      } } : {}),
+      executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}),
       ...(options.dedicated === undefined ? {} : { dedicated: () => options.dedicated!() ? { link: () => server === null ? null : observed, boundaryVerified: options.boundary ?? (() => true) } : null }),
       boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
@@ -158,28 +193,28 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
 
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const connect = (provider: PersonalProvider) => {
-    const claim = side.claimProvider(A, provider, "auth");
+    const claim = side.claimProvider(userId, provider, "auth");
     const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
     side.activateCandidate(claim, attempt, candidate.generation, identity,
       (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })));
     side.releaseClaim(claim);
   };
   for (const provider of options.connect ?? ["dws"]) connect(provider);
-  const input = (marker: string) => ({ agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: `Task ${marker}`, idempotencyKey: randomUUID() });
+  const input = (marker: string) => ({ agent: { ownerAccountId: userId, agentId: agent.agentId, revision: agent.revision }, input: `Task ${marker}`, idempotencyKey: randomUUID() });
   const until = async (id: string, pick: (view: PersonalTaskView) => boolean, ms = 90_000): Promise<PersonalTaskView> => {
     const end = Date.now() + ms;
     for (;;) {
-      const view = await service.task(A, id);
+      const view = await service.task(userId, id);
       if (pick(view)) return view;
       if (Date.now() > end) {
         // Say why: the task's own trace holds the reason a bare status never shows.
-        const why = await service.trace(A, id, { after: 0, limit: 500 }).then((page) => page.steps.filter((step) => step.level !== "info").map((step) => `${step.kind}:${JSON.stringify(step.detail ?? {})}`).join(" | "), () => "trace unavailable");
+        const why = await service.trace(userId, id, { after: 0, limit: 500 }).then((page) => page.steps.filter((step) => step.level !== "info").map((step) => `${step.kind}:${JSON.stringify(step.detail ?? {})}`).join(" | "), () => "trace unavailable");
         throw new Error(`timeout: ${view.status} stderr=${stderr.text.slice(0, 300)} trace=${why.slice(0, 1500)}`);
       }
       await Bun.sleep(25);
     }
   };
-  return { root, paths, executorRoot, secretFile, linkDir, proxy, upstream, service, server: server!, side, driverCalls, calls, connect, input, until, spawnExecutor, stderr, proc: () => proc!, registry };
+  return { root, paths, executorRoot, secretFile, linkDir, proxy, upstream, service, server: server!, side, driverCalls, calls, connect, input, until, spawnExecutor, stderr, proc: () => proc!, registry, agentRegistry, userId, kbCalls, kbSecret };
 }
 
 const waitingApproval = (v: PersonalTaskView) => v.status === "waiting_for_approval" && v.approvals.length === 1;
@@ -305,22 +340,140 @@ describe("personal tasks over the executor link (real executor child)", () => {
   }, 180_000);
 
 
-  test("an Agent with knowledge bases still completes over the executor: no binding is sent, one warn step records the ignored count", async () => {
-    const f = await fixture({ scripts: { "MARK-KB": [SEARCH] }, knowloomKbs: ["kb-one", "kb-two"] });
-    const created = await f.service.createTask(A, f.input("MARK-KB"));
-    const id = created.request.requestId;
-    const done = await f.until(id, (v) => ["completed", "failed", "cancelled"].includes(v.status));
-    const steps = (await f.service.trace(A, id, { after: 0, limit: 500 })).steps;
+  test("bound knowledge without a usable parent grant fails explicitly instead of dropping bindings", async () => {
+    const f = await fixture({ knowloomKbs: ["kb-one"] });
+    const task = await f.service.createTask(A, f.input("MARK-KB-UNAVAILABLE"));
+    const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
+    expect(done.status).toBe("failed");
+    expect(f.calls.dispatch).toHaveLength(0);
+    const trace = await f.service.trace(A, task.request.requestId, { after: 0, limit: 500 });
+    expect(JSON.stringify(trace)).toContain("personal_knowledge_unavailable");
+  }, 120_000);
+
+  test("real personal executor discovers native KB tools, reads cited evidence and revokes its endpoint at completion", async () => {
+    const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-LIVE": [
+      { tool: "knowledge", operation: "list_kbs", args: {} },
+      { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
+      { tool: "knowledge", operation: "get_document", args: { kb: "manual", doc_id: "design" } },
+    ] } });
+    const task = await f.service.createTask(f.userId, f.input("MARK-KB-LIVE"));
+    const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
     expect(done.status).toBe("completed");
-    expect(f.calls.dispatch).toHaveLength(1);
-    const sent = f.calls.dispatch[0]!.knowloomKbs as unknown[] | undefined;
-    expect(sent === undefined || sent.length === 0).toBe(true);
-    const unavailable = steps.filter((s) => s.kind === "run.capability_unavailable");
-    expect(unavailable).toHaveLength(1);
-    expect(unavailable[0]).toMatchObject({ level: "warn", origin: "host", detail: { capability: "knowledge", ignored: 2 } });
-    expect(JSON.stringify(unavailable)).not.toContain("kb-one");
+    expect(done.result?.text).toContain("[Design source](https://example.test/manual#design)");
+    expect(f.kbCalls).toContain("search"); expect(f.kbCalls).toContain("get_document");
+    expect(f.upstream.log.toolResults.join(" ")).not.toContain("secret-other");
+    const grant = f.calls.dispatchArgs[0]!.knowledge as { url: string; token: string };
+    expect(grant).toBeDefined(); expect(grant.token).not.toBe(f.kbSecret);
+    await expect(fetch(grant.url, { method: "POST", headers: { Authorization: `Bearer ${grant.token}` }, body: "{}" })).rejects.toThrow();
+    const trace = JSON.stringify(await f.service.trace(f.userId, task.request.requestId, { after: 0, limit: 500 }));
+    expect(trace).not.toContain(grant.token); expect(trace).not.toContain(f.kbSecret);
+    for (const file of files(f.executorRoot)) expect(readFileSync(file).includes(Buffer.from(f.kbSecret))).toBe(false);
     noInProcessRuntime();
-  }, 180_000);
+  }, 120_000);
+
+  test("knowledge grant remains usable across a clarification and is closed on cancellation", async () => {
+    const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-WAIT": [
+      { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } }, ASK,
+    ] } });
+    const task = await f.service.createTask(f.userId, f.input("MARK-KB-WAIT"));
+    await f.until(task.request.requestId, waitingInput);
+    const grant = f.calls.dispatchArgs[0]!.knowledge as { url: string; token: string };
+    const probe = () => fetch(grant.url, { method: "POST", headers: { Authorization: `Bearer ${grant.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"list_kbs",arguments:{}}}) });
+    expect((await probe()).status).toBe(200);
+    await f.service.cancelTask(f.userId, task.request.requestId);
+    await expect(probe()).rejects.toThrow();
+  }, 120_000);
+
+  test("knowledge cleanup failure cannot strand cancellation or expose cleanup details", async () => {
+    const f = await fixture({ realKnowledge: true, knowledgeCloseFails: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-CLOSE": [ASK] } });
+    const task = await f.service.createTask(f.userId, f.input("MARK-KB-CLOSE"));
+    await f.until(task.request.requestId, waitingInput);
+    await expect(f.service.cancelTask(f.userId, task.request.requestId)).resolves.toBeUndefined();
+    expect(f.calls.cancel).toBeGreaterThan(0);
+    await f.until(task.request.requestId, v => v.status === "cancelled");
+    expect(f.side.runtimeSlotPhase(f.userId, task.request.requestId)).toBe("closed");
+    expect(slotCount(f.root, task.request.requestId)).toBe(1);
+    const trace = JSON.stringify(await f.service.trace(f.userId, task.request.requestId, { after: 0, limit: 500 }));
+    expect(trace).toContain("knowledge.cleanup_failed");
+    expect(trace).not.toContain("PRIVATE-CLEANUP-DETAIL");
+  }, 120_000);
+
+  test("knowledge reads recheck the execution boundary after admission", async () => {
+    let verified = true;
+    const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], boundary: () => verified, scripts: { "MARK-KB-BOUNDARY": [ASK] } });
+    const task = await f.service.createTask(f.userId, f.input("MARK-KB-BOUNDARY"));
+    await f.until(task.request.requestId, waitingInput);
+    const grant = f.calls.dispatchArgs[0]!.knowledge as { url: string; token: string };
+    verified = false;
+    const before = f.kbCalls.length;
+    const response = await fetch(grant.url, { method: "POST", headers: { Authorization: `Bearer ${grant.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_document", arguments: { kb: "manual", doc_id: "design" } } }) });
+    expect((await response.json() as { error?: unknown }).error).toBeDefined();
+    expect(f.kbCalls).toHaveLength(before);
+    await f.service.cancelTask(f.userId, task.request.requestId);
+  }, 120_000);
+
+  test("forged knowledge endpoints in raw input never enter the Runtime catalog", async () => {
+    const f = await fixture({ scripts: { "MARK-FORGED-KB": [
+      { tool: "named", match: /^mcp_knowloom/u, args: () => ({}) },
+    ] }, mutateDispatch: input => ({ ...input, externalKnowledge: {
+      serverId: "knowloom-scope-" + "a".repeat(36), url: "http://127.0.0.1:9/mcp", token: "b".repeat(43), kbIds: ["stolen"],
+    } }) });
+    const task = await f.service.createTask(A, f.input("MARK-FORGED-KB"));
+    expect((await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status))).status).toBe("completed");
+    expect([...f.upstream.log.toolNames].filter(n => /^mcp_knowloom/u.test(n))).toEqual([]);
+  }, 120_000);
+
+  test("knowledge reply resumes the same grant and still retrieves evidence", async () => {
+    const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-RESUME": [
+      ASK, { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
+    ] } });
+    const task = await f.service.createTask(f.userId, f.input("MARK-KB-RESUME"));
+    const waiting = await f.until(task.request.requestId, waitingInput);
+    expect(f.kbCalls).not.toContain("search");
+    await f.service.replyTask(f.userId, task.request.requestId, waiting.request.revision, "The frost project");
+    const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
+    expect(done.status).toBe("completed");
+    expect(done.result?.text).toContain("[Design source]");
+    expect(f.calls.dispatch).toHaveLength(1); expect(f.calls.resume).toBe(1);
+    expect(f.kbCalls).toContain("search");
+  }, 120_000);
+
+  test("channel tasks automatically renew KB access; removing a binding prevents reuse of an expired task credential", async () => {
+    const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-CHANNEL": [
+      { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
+    ], "MARK-KB-NEXT": [{ tool: "knowledge", operation: "get_document", args: { kb: "manual", doc_id: "design" } }], "MARK-NO-KB": [] } });
+    const protectedRequests: string[] = [];
+    f.service.setChannelPublisher({
+      protectKnowledge: (userId, requestId) => { expect(userId).toBe(f.userId); protectedRequests.push(requestId); },
+      publishState: () => null, publish: () => { throw new Error("no sends in this fixture"); },
+    });
+    const firstInput = f.input("MARK-KB-CHANNEL");
+    const admit = (input: typeof firstInput) => f.service.admitChannelTask(f.userId, { ...input,
+      source: { provider: "dingtalk", connectionScope: "fixture-channel", conversationId: "fixture-room", messageId: input.idempotencyKey },
+      policy: { revision: input.agent.revision, catalogRevision: 1, actionIds: ["dws.doc.search"] }, session: { key: "a".repeat(64) },
+    });
+    const first = await admit(firstInput);
+    expect((await f.until(first.request.requestId, v => ["completed", "failed"].includes(v.status))).status).toBe("completed");
+    expect(protectedRequests).toContain(first.request.requestId);
+    const next = await admit(f.input("MARK-KB-NEXT"));
+    const continued = await f.until(next.request.requestId, v => ["completed", "failed"].includes(v.status));
+    expect(continued.status).toBe("completed");
+    expect(continued.result?.text).toContain("[Design source]");
+    expect(f.kbCalls).toContain("get_document");
+    expect(f.calls.dispatchArgs[1]!.knowledge).not.toEqual(f.calls.dispatchArgs[0]!.knowledge);
+    const count = f.kbCalls.length;
+    const revised = f.agentRegistry.updateAgent(firstInput.agent.agentId, firstInput.agent.revision, { knowloomKbs: [] });
+    f.upstream.log.toolNames.clear();
+    const second = await admit({ ...f.input("MARK-NO-KB"), agent: { ...firstInput.agent, revision: revised.revision } });
+    expect((await f.until(second.request.requestId, v => ["completed", "failed"].includes(v.status))).status).toBe("completed");
+    expect(f.calls.dispatchArgs[2]!.knowledge).toBeUndefined();
+    expect(f.calls.dispatchArgs[0]!.session).toEqual(f.calls.dispatchArgs[1]!.session);
+    expect(f.calls.dispatchArgs[1]!.session).toEqual(f.calls.dispatchArgs[2]!.session);
+    expect([...f.upstream.log.toolNames].filter(n => /^mcp_knowloom/u.test(n))).toEqual([]);
+    expect(f.kbCalls).toHaveLength(count);
+  }, 120_000);
 
   test("capability inventory: tools the model is offered inside an executor run (read+write, verified boundary)", async () => {
     const f = await fixture({ scripts: { "MARK-INV": [SEARCH] } });

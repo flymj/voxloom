@@ -143,6 +143,20 @@ describe("PrivateTaskDeliveryPump", () => {
     expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "robot_session_unknown" });
   });
 
+  test("a session reset cannot release a queued robot result from a knowledge-protected task", async () => {
+    const f = setup(), id = f.submit({ conversationKind: "group" });
+    const requestId = "22222222-2222-4222-8222-222222222222";
+    f.ledger.claimIntake("console", { limit: 1, staleAfterMs: 1000 });
+    f.ledger.settleIntake("console", id, { outcome: "task", userId: OWNER, requestId });
+    const session = f.ledger.openSession({ userId: OWNER, agentOwnerId: OWNER, agentId: "assistant", connectionScope: "dingtalk:app:corp", conversationId: "cid" });
+    f.enqueue(id, "result:robot", "KB-SECRET", { targetKind: "robot", robotId: "robot-1" });
+    f.ledger.markRequestKnowledgeAccess(OWNER, requestId, session.scopeKey, session.epoch);
+    f.ledger.resetSession(session.scopeKey);
+    await f.pump().tick();
+    expect(f.sent).toEqual([]);
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "robot_session_tainted" });
+  });
+
   test("console-unreachable notice: once, after the threshold, only for queued intake of this host", async () => {
     const f = setup();
     const claimed = f.submit(); const settled = f.submit(); const other = f.submit({ hostAccountId: OTHER_HOST });

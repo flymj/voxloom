@@ -122,7 +122,7 @@ function requestKey(input: RunKnowledgeScopeIdentity): { identity: RunKnowledgeS
   return { identity, originKey: hash(subject.slice(0, 3)), scopeId: `run-knowledge-${hash(subject)}` };
 }
 
-function inventoryRows(value: unknown): RunMcpInventory["servers"] {
+export function inventoryRows(value: unknown): RunMcpInventory["servers"] {
   if (!object(value) || value.schema_version !== "flyclaw.runtime.mcp-inventory.v1" || value.complete !== true
     || !Array.isArray(value.servers) || value.servers.length > 1000 || value.total !== value.servers.length
     || Object.keys(value).some(key => !["schema_version", "servers", "complete", "total"].includes(key))) return fail();

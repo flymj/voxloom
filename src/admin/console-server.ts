@@ -75,6 +75,7 @@ import { readManagedProviderProvisions } from "../accounts/provision-connection.
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
+import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
 import { handleKnowledgeVisibleRequest } from "../knowledge/knowledge-visible-api.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
@@ -672,7 +673,10 @@ export async function startAdminConsole(options: {
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
-        execution: { paths: options.paths, executor: {
+        execution: { paths: options.paths,
+          knowledge: input => preparePersonalKnowledge({ ...input, platformPaths: options.paths,
+            entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],
+          }), executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
           link: () => personalDispatchLink(executorLink),
           boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }),
