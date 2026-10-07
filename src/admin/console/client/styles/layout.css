@@ -493,3 +493,61 @@
 .agent-row-identity > div { min-width:0; }
 .config-switch { flex-wrap:nowrap; overflow-x:auto; }
 .config-switch > button { flex-shrink:0; }
+
+/* Concentrated Agent desk: persistent chooser, common controls, folded extras. */
+.agent-config-desk { display:grid; grid-template-columns:minmax(190px, .28fr) minmax(0, 1fr); gap:16px; align-items:start; }
+.agent-config-rail { position:sticky; top:12px; display:flex; flex-direction:column; gap:10px; padding:12px; border:1px solid var(--line); background:var(--surface); border-radius:3px; min-width:0; max-height:calc(100dvh - 165px); }
+.agent-config-rows { overflow:auto; min-height:0; }
+.agent-config-choice { display:flex; align-items:center; gap:9px; width:100%; padding:10px 6px; border-bottom:1px solid var(--line); text-align:left; }
+.agent-config-choice.selected { background:var(--tint); box-shadow:inset 2px 0 var(--accent); }
+.agent-config-choice > span:last-child { min-width:0; }
+.agent-config-choice strong, .agent-config-choice small { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.agent-config-choice strong { font-size:12px; }
+.agent-config-choice small { font-size:12px; color:var(--muted); margin-top:3px; }
+.agent-config-dense.page { padding:0; min-width:0; max-height:calc(100dvh - 145px); overflow:auto; scrollbar-gutter:stable; }
+.agent-config-dense > .page-head { position:sticky; top:0; z-index:2; background:var(--canvas); padding:8px 0; margin-bottom:8px; }
+.agent-config-dense .editor-layout { display:flex; flex-direction:column; gap:10px; }
+.agent-config-dense .editor-form, .agent-config-dense .form-panel { width:100%; min-width:0; padding:0; }
+.agent-config-dense .config-section { padding:12px; border:1px solid var(--line); background:var(--surface); border-radius:3px; margin:0; }
+.agent-config-dense .config-section h2 { margin:0 0 10px; padding:0 0 8px; font-size:13px; }
+.agent-config-dense .field { margin-bottom:10px; }
+.agent-config-dense .field-label { font-size:12px; }
+.agent-config-dense .field-hint, .agent-config-dense .hint { font-size:12px; line-height:1.5; }
+.agent-config-dense .field input, .agent-config-dense .field select { min-height:30px; padding:5px 8px; }
+.agent-config-dense .check { padding:6px 8px; margin:4px 0; }
+.agent-common-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.agent-common-grid > section:last-child { grid-column:1 / -1; }
+.agent-config-folds { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
+.agent-config-folds > details { border:1px solid var(--line); background:var(--surface); }
+.agent-config-folds summary { cursor:pointer; padding:9px 12px; font-weight:550; font-size:12px; }
+.agent-config-folds .config-section { border:0; }
+.agent-config-dense .instructions-input { min-height:100px; max-height:250px; overflow:auto; }
+.agent-binding-lock { padding:0; margin:0; border:0; min-width:0; }
+.agent-bindings-inline .form-panel { padding:12px; }
+.agent-bindings-inline h3 { font-size:12px; margin:8px 0; }
+.agent-bindings-inline .config-section article { display:flex; align-items:center; gap:10px; padding:7px 0; border:0; border-bottom:1px solid var(--line); }
+.agent-bindings-inline .config-section article > p { flex:1; margin:0; font-size:12px; }
+.agent-bindings-inline .config-section article > strong { font-size:12px; }
+.agent-bindings-inline .config-section article .button { min-height:28px; padding:4px 8px; font-size:12px; }
+.agent-bindings-inline .field { margin-bottom:8px; }
+.agent-bindings-inline p { margin:5px 0; }
+.agent-config-dense .page-foot { margin-top:10px; font-size:12px; }
+@media (max-width:1000px) {
+ .agent-config-desk { grid-template-columns:minmax(160px, .3fr) minmax(0, 1fr); gap:10px; }
+ .agent-common-grid { grid-template-columns:1fr; }
+}
+@media (max-width:700px) {
+ .agent-config-desk { grid-template-columns:1fr; }
+ .agent-config-rail { position:static; max-height:200px; }
+}
+
+.agent-avatar-line { display:flex; align-items:center; gap:12px; margin-bottom:8px; }
+.agent-avatar-line .field { flex:1; margin:0; }
+.agent-capability-checks { display:flex; flex-wrap:wrap; gap:6px; }
+.agent-config-dense .agent-capability-checks .check-row { flex:1 1 110px; padding:6px 8px; margin:0; font-size:12px; }
+.agent-common-grid .field-hint { display:none; }
+.agent-location-add summary { padding:8px 0; color:var(--accent); cursor:pointer; font-size:12px; }
+
+.agent-skills-fold { margin:8px 0; }
+.agent-skills-fold > summary { cursor:pointer; color:var(--accent); padding:8px 0; font-size:12px; font-weight:550; }
+@media (max-width:700px) { .agent-config-dense.page { max-height:none; overflow:visible; } }

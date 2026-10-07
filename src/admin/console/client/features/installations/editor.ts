@@ -1,3 +1,4 @@
+import type { Provider } from "../connections/model.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { createWorkflowScope, type WorkflowResource } from "../../core/workflow.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
@@ -62,7 +63,7 @@ export function installationEditorDefinition({ agents, workspaces, item, presele
 }
 
 export interface ContextualInstallationEditorOptions {
-  agentId: string; connectionId: string; conversationId: string; installationId?: string;
+  agentId: string; connectionId: string; conversationId: string; installationId?: string; provider?: Provider;
   onSaved: (resource: WorkflowResource) => void | Promise<void>;
 }
 interface BindingSnapshot extends FixedBindingTarget { item: Installation | undefined; workspaces: Workspace[] }
@@ -180,7 +181,7 @@ export function createContextualInstallationEditor(ctx: FeatureContext, options:
       const connection = exactly(list<BindingConnection>(data[1]), row => row.connectionId === connectionId);
       const conversation = exactly(list<Conversation>(data[2]), row => row.connectionId === connectionId && row.conversationId === conversationId);
       if (!text(agentId) || !text(connectionId) || !text(conversationId) || agent.enabled !== true || agent.kind !== "local" || !revision(agent.revision) || !text(agent.displayName) ||
-        connection.provider !== "dingtalk" || !text(connection.displayName) || typeof connection.enabled !== "boolean" || conversation.provider !== "dingtalk" || !text(conversation.displayName)) throw new Error("Unavailable binding context");
+        connection.provider !== (options.provider ?? "dingtalk") || !text(connection.displayName) || typeof connection.enabled !== "boolean" || conversation.provider !== connection.provider || !text(conversation.displayName)) throw new Error("Unavailable binding context");
       const rows = list<Installation>(data[3]);
       if (rows.some(row => !text(row.installationId) || !text(row.connectionId) || !text(row.conversationId))) throw new Error("Invalid installation list");
       const bound = rows.filter(row => row.connectionId === connectionId && row.conversationId === conversationId);
@@ -189,7 +190,7 @@ export function createContextualInstallationEditor(ctx: FeatureContext, options:
         failure = "此会话已有绑定；请核对后明确选择编辑已有绑定，不会自动更换绑定。可重新读取核对。";
         throw new Error("Unexpected existing binding");
       }
-      if (item && (bound.length !== 1 || bound[0] !== item || item.agentId !== agentId || item.provider !== "dingtalk" || !revision(item.revision))) throw new Error("Mismatched installation");
+      if (item && (bound.length !== 1 || bound[0] !== item || item.agentId !== agentId || item.provider !== connection.provider || !revision(item.revision))) throw new Error("Mismatched installation");
       if (item && list<{ codingWorkspaceId: string }>(repositories(item)).some(binding => !text(binding.codingWorkspaceId))) throw new Error("Invalid prior repositories");
       const workspaces = list<Workspace>(data[4]);
       if (workspaces.some(w => !text(w.codingWorkspaceId) || !text(w.displayName) || typeof w.enabled !== "boolean") || new Set(workspaces.map(w => w.codingWorkspaceId)).size !== workspaces.length) throw new Error("Invalid workspace list");

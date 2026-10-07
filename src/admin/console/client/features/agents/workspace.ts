@@ -53,9 +53,9 @@ function health(item: ConnectionSummary): string {
 
 /** Saved Agent workspace. Same host/context as Resources; only the shared
  * editors write, and only public receipts return to this page. */
-export function createAgentWorkspace(ctx: FeatureContext, agentId: string): FeaturePage {
+export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compact = false): FeaturePage {
   const scope = createWorkflowScope(ctx, "Agent workspace"), local = scope.context;
-  const node = el("section", "page"); node.dataset.design = "v2";
+  const node = el("section", compact ? "agent-bindings-inline" : "page"); node.dataset.design = "v2";
   const header = el("header", "page-head"), identity = el("div"), title = el("h1", "", "Agent 工作区"), summary = note("");
   identity.append(title, summary);
   const tools = el("div", "buttons"), message = status(), progress = status();
@@ -76,16 +76,17 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
   const capabilityDetails = el("dl", "properties"); capabilities.append(capabilityDetails, note("知识库属于 Agent 级能力，影响所有使用位置；此处不提供群级知识权限开关。能力不等于仓库授权。"));
   const savedList = el("div"), connectionSelect = select("workspace-connection", [], ""), conversationSelect = select("workspace-conversation", [], "");
   const connectionHealth = note(""), controls = el("div", "buttons"), bindingHost = el("fieldset"), result = el("div");
+  const closeBinding = button("收起会话配置", () => { void transition(() => { dropBinding(); renderDestinations(); }); });
   const addConnection = button("添加钉钉连接", () => { void openConnection(); });
   const editConnection = button("配置连接", () => { void openConnection(selectedConnection); });
   const check = button("重新检查", () => { if (interactive() && !busy() && !overlayPage && !opening) void readLocations(); });
   const configure = button("配置此会话", () => { void startBinding({ connectionId: selectedConnection, conversationId: selectedConversation }); }, "button primary");
   controls.append(addConnection, editConnection, check);
-  destinations.append(el("h3", "", "已保存的使用位置"), savedList, el("h3", "", "接入钉钉会话"), field("钉钉入站连接", connectionSelect, "只显示当前身份拥有的入站连接，不包括推送机器人。"), controls, connectionHealth,
+  destinations.append(el("h3", "", "已保存的使用位置"), savedList, el("h3", "", "接入钉钉会话"), field(compact ? "入站连接" : "钉钉入站连接", connectionSelect, "只显示当前身份拥有的入站连接，不包括推送机器人。"), controls, connectionHealth,
     note("重新检查只读取服务器已记录的健康状态，不启动或重启连接。新连接由后台尝试连接，启用不等于已连接。"), field("已发现会话", conversationSelect, "请选择此连接下的确切会话。已有绑定须明确编辑，不会替换其他 Agent。未发现时可在钉钉侧检查机器人是否已加入目标会话。"), configure, progress, bindingHost, result, note(verificationGate));
   const routineList = el("div"); routines.append(routineList, button("重新读取定时任务", () => { if (interactive()) void readRoutines(); }), button("管理定时任务", () => go("#routines"), "button primary"), note("这里只读取现有定时任务；个人只读任务的定时保存尚未接入。"));
 
-  let disposed = false, section: Section = "use", changing = false, opening = false;
+  let disposed = false, section: Section = compact ? "destinations" : "use", changing = false, opening = false;
   let agent: AgentRecord | undefined, agentMatches = false, agentRead = 0, locationsRead = 0, routineRead = 0;
   let readingAgent = false, readingLocations = false, locationsLoaded = false, locationsReady = false, installationsLoaded = false, routinesLoaded = false;
   let channelRows: ConnectionSummary[] = [], conversationRows: Conversation[] = [], installationRows: InstallationSummary[] = [];
@@ -96,13 +97,13 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
   const interactive = () => current() && node.isConnected;
   const busy = () => current() && (changing || (!!binding && readingAgent) || !!binding?.isBusy());
   const availableAgent = () => !readingAgent && agentMatches && agent?.enabled === true && agent.kind === "local";
-  const dingTalkConnections = () => channelRows.filter(row => row.provider === "dingtalk");
+  const dingTalkConnections = () => channelRows.filter(row => compact || row.provider === "dingtalk");
   const selectedChannel = () => dingTalkConnections().find(row => row.connectionId === selectedConnection);
-  const targetConversation = (target: Target & { provider?: string }) => conversationRows.find(row => row.provider === (target.provider ?? "dingtalk") && row.connectionId === target.connectionId && row.conversationId === target.conversationId);
+  const targetConversation = (target: Target & { provider?: string }) => conversationRows.find(row => row.provider === (target.provider ?? (compact ? channelRows.find(row => row.connectionId === target.connectionId)?.provider : "dingtalk")) && row.connectionId === target.connectionId && row.conversationId === target.conversationId);
   function available(target: Target): boolean {
     if (!locationsReady || !availableAgent() || !dingTalkConnections().some(row => row.connectionId === target.connectionId) || !targetConversation(target)) return false;
     const mapped = installationRows.filter(row => row.connectionId === target.connectionId && row.conversationId === target.conversationId);
-    return target.installationId === undefined ? mapped.length === 0 : mapped.length === 1 && mapped[0]!.installationId === target.installationId && mapped[0]!.agentId === agentId && mapped[0]!.provider === "dingtalk";
+    return target.installationId === undefined ? mapped.length === 0 : mapped.length === 1 && mapped[0]!.installationId === target.installationId && mapped[0]!.agentId === agentId && mapped[0]!.provider === (compact ? channelRows.find(row => row.connectionId === target.connectionId)?.provider : "dingtalk");
   }
   function dropBinding() { bindingEpoch++; const old = binding; binding = undefined; old?.dispose(); bindingHost.replaceChildren(); }
   function go(hash: string) { if (interactive()) ctx.navigate(hash); }
@@ -145,15 +146,15 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
     if (!saved || !locationsReady) return false;
     const resource = saved.resource;
     const matches = installationRows.filter(row => row.installationId === resource.resourceId);
-    return matches.length === 1 && matches[0]!.revision === saved.resource.revision && matches[0]!.agentId === agentId && matches[0]!.connectionId === saved.connectionId && matches[0]!.conversationId === saved.conversationId && matches[0]!.provider === "dingtalk" && matches[0]!.state === "active" && matches[0]!.enabled && !!targetConversation(saved) && dingTalkConnections().some(row => row.connectionId === saved!.connectionId);
+    return matches.length === 1 && matches[0]!.revision === saved.resource.revision && matches[0]!.agentId === agentId && matches[0]!.connectionId === saved.connectionId && matches[0]!.conversationId === saved.conversationId && matches[0]!.provider === (compact ? channelRows.find(row => row.connectionId === saved!.connectionId)?.provider : "dingtalk") && matches[0]!.state === "active" && matches[0]!.enabled && !!targetConversation(saved) && dingTalkConnections().some(row => row.connectionId === saved!.connectionId);
   }
   function renderDestinations() {
     if (!current()) return;
-    setOptions(connectionSelect, [["", "请选择钉钉连接"], ...dingTalkConnections().map(row => [row.connectionId, row.displayName + " · " + row.connectionId] as [string, string])], selectedConnection);
+    setOptions(connectionSelect, [["", compact ? "请选择入站连接" : "请选择钉钉连接"], ...dingTalkConnections().map(row => [row.connectionId, row.displayName + " · " + row.connectionId] as [string, string])], selectedConnection);
     const candidates = conversationRows.filter(row => row.connectionId === selectedConnection && available(row));
     setOptions(conversationSelect, [["", "请选择已发现会话"], ...candidates.map(row => [row.conversationId, row.displayName + " · " + row.conversationId] as [string, string])], selectedConversation);
     const channel = selectedChannel();
-    connectionHealth.textContent = channel ? health(channel) : selectedConnection ? "所选连接不可用，请重新检查当前身份的连接。" : "选择或添加钉钉入站连接后，再选择会话。";
+    connectionHealth.textContent = channel ? health(channel) : selectedConnection ? "所选连接不可用，请重新检查当前身份的连接。" : compact ? "选择入站连接，再选择已发现会话。" : "选择或添加钉钉入站连接后，再选择会话。";
     if (agent && !availableAgent()) connectionHealth.append(note(agent.kind === "qca" ? "QCA Agent 不能接待会话。" : !agent.enabled ? "请先在完整配置中确认 Agent 启用状态。" : "Agent 配置已变化，请重新读取 Agent 后再配置。"));
     addConnection.disabled = !availableAgent() || !!binding?.isBusy();
     editConnection.disabled = !availableAgent() || !channel || !locationsReady || !!binding?.isBusy();
@@ -162,13 +163,15 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
     configure.hidden = !!binding || !selectedConnection;
     addConnection.className = !selectedConnection && !binding ? "button primary" : "button";
     check.disabled = readingLocations;
+    closeBinding.hidden = !compact || !binding; closeBinding.disabled = !!binding?.isBusy();
     savedList.replaceChildren();
     const own = installationRows.filter(row => row.agentId === agentId);
     if (!own.length) savedList.append(note(installationsLoaded ? "尚无已保存的使用位置。" : locationsLoaded ? "未能读取已保存的使用位置，当前状态尚未确认，请重新检查。" : "尚未读取使用位置。"));
     for (const item of own) {
       const conn = channelRows.find(row => row.connectionId === item.connectionId), conv = targetConversation(item);
       const row = el("article", "config-section"), name = conv?.displayName ?? item.conversationId;
-      row.append(el("h3", "", name), note(`${conn?.displayName ?? item.connectionId} · ${item.connectionId} · ${item.conversationId}`), note(`绑定：${({ active: "已启用", paused: "已暂停", unbound_retained: "已解除（历史保留）" })[item.state]} · ${item.enabled ? "启用" : "停用"} · v${item.revision} · ${item.agentRevisionPolicy === "pinned" ? "固定 Agent v" + item.pinnedAgentRevision : "跟随最新 Agent"}`), note(conn ? health(conn) : "连接健康不可用"));
+      if (compact) row.append(el("strong", "", name), note(`${conn?.displayName ?? item.provider} · ${item.state === "active" && item.enabled ? "已绑定" : "已暂停或解除"} · ${item.agentRevisionPolicy === "pinned" ? "固定 v" + item.pinnedAgentRevision : "跟随最新"}`));
+      else row.append(el("h3", "", name), note(`${conn?.displayName ?? item.connectionId} · ${item.connectionId} · ${item.conversationId}`), note(`绑定：${({ active: "已启用", paused: "已暂停", unbound_retained: "已解除（历史保留）" })[item.state]} · ${item.enabled ? "启用" : "停用"} · v${item.revision} · ${item.agentRevisionPolicy === "pinned" ? "固定 Agent v" + item.pinnedAgentRevision : "跟随最新 Agent"}`), note(conn ? health(conn) : "连接健康不可用"));
       const edit = button("编辑会话 · " + name, () => { void startBinding(item); }); edit.disabled = !available(item); row.append(edit); savedList.append(row);
     }
     result.replaceChildren();
@@ -232,7 +235,7 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
       try {
         const outcome = await ctx.openEditor({ purpose: "Agent DingTalk connection", title: connectionId ? "配置钉钉连接" : "添加钉钉连接", create(editorContext, actions) {
           scope.guard();
-          overlayPage = createContextualConnectionEditor(editorContext, { provider: "dingtalk", ...(connectionId === undefined ? {} : { connectionId }), onSaved(ref) { scope.guard(); actions.complete(ref); } });
+          overlayPage = createContextualConnectionEditor(editorContext, { provider: compact && connectionId ? channelRows.find(row => row.connectionId === connectionId)!.provider : "dingtalk", ...(connectionId === undefined ? {} : { connectionId }), onSaved(ref) { scope.guard(); actions.complete(ref); } });
           return overlayPage;
         } });
         if (!current()) return;
@@ -268,7 +271,7 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
           }
           return value;
         } };
-      binding = createContextualInstallationEditor(childContext, { agentId, ...fixed, onSaved: async ref => {
+      binding = createContextualInstallationEditor(childContext, { agentId, ...fixed, ...(compact ? { provider: channelRows.find(row => row.connectionId === fixed.connectionId)!.provider } : {}), onSaved: async ref => {
         guard(); saved = { ...fixed, resource: scope.validateResource(ref) }; verified = false; renderDestinations();
         await readLocations(); guard();
         if (!verified) throw new Error("Saved binding not confirmed");
@@ -292,6 +295,16 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string): Feat
     for (const control of node.querySelectorAll<HTMLInputElement>("input,select,textarea")) control.value = "";
     for (const child of Array.from(node.querySelectorAll("*")).reverse()) child.textContent = "";
     node.replaceChildren();
+  }
+  if (compact) {
+    header.hidden = true; nav.hidden = true;
+    const panel = panels.get("destinations")!;
+    panel.querySelector("h2")!.textContent = "会话与代码仓库";
+    const add = el("details", "agent-location-add"), summary = el("summary", "", "添加会话");
+    add.append(summary, connectionSelect.parentNode!, controls, connectionHealth, conversationSelect.parentNode!, configure);
+    panel.replaceChildren(el("h2", "", "会话与代码仓库"), savedList, add, progress, bindingHost, closeBinding, result,
+      note("代码仓库在会话配置中授权；个人工具与机器使用任务发起者的个人资源。"));
+    node.replaceChildren(message, panel);
   }
   renderSections(); renderAgent(); renderDestinations();
   return { node, isBusy: busy, isDirty: () => current() && !!binding?.isDirty(), beforeLeave, dispose,

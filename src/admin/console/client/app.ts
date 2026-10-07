@@ -3,6 +3,7 @@ import { createEditor, type EditorDocument } from "./core/editor.ts";
 import { ApiError, staleScope } from "./core/errors.ts";
 import { agentDraft, emptyAgentDraft, loadAgents, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
 import { createAgentEditor, createAgentList, type ListFilters } from "./features/agents/view.ts";
+import { servicePortrait } from "./features/agents/service-profile.ts";
 import { createAgentWorkspace } from "./features/agents/workspace.ts";
 import { button, el, field, icon, input, note, status } from "./ui/dom.ts";
 import { createDialogs } from "./ui/dialog.ts";
@@ -109,6 +110,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   let countHook: (() => void) | null = null;
   const navigationButtons = new Map<string, HTMLButtonElement>();
   let editorReloading = false;
+  let embeddedBinding: FeaturePage | null = null;
   const dialogs = createDialogs(root);
   function resetFeature() {
     featureEpoch++;
@@ -123,8 +125,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (transaction) transaction.pending++;
     return () => { if (transaction) transaction.pending--; };
   }
-  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty() || contextualEditor?.isDirty());
-  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy() || contextualEditor?.isBusy());
+  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty() || embeddedBinding?.isDirty() || contextualEditor?.isDirty());
+  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy() || embeddedBinding?.isBusy() || contextualEditor?.isBusy());
   let position = historyPosition(window.history.state) ?? 0;
   let observed: HistoryEntry = { position, hash: window.location.hash };
   let historyNavigation: number | null = null;
@@ -177,7 +179,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     return settled && valid();
   }
   function current(epoch: number) { return !disposed && epoch === generation && session.view().status === "ready"; }
-  function resetEditor() { offEditor?.(); offEditor = null; editorUI?.dispose(); editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
+  function resetEditor() { embeddedBinding?.dispose(); embeddedBinding = null; if (editor) { contextualEditor?.dispose(); contextualEditor = null; } offEditor?.(); offEditor = null; editorUI?.dispose(); editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
   function reset() {
     generation++; loadEpoch++; modelEpoch++; navEpoch++; actionEpoch++;
     historyNavigation = null;
@@ -268,7 +270,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     finally {
       if (current(epoch) && load === loadEpoch) {
         loading = false; updateList(); countHook?.();
-        if (route(currentHash).page === "edit" && !editor) renderRoute();
+        if (!editor && (route(currentHash).page === "edit" || (audience === "participant" && route(currentHash).page === "list"))) renderRoute();
       }
     }
   }
@@ -293,7 +295,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const enabled = !target.enabled;
     const confirmed = await dialogs.ask("确认" + (enabled ? "启用" : "停用") + " Agent", `${target.displayName} · ${target.agentId} · v${target.revision}。此操作只修改启用状态，不运行 Agent 或发送消息。`, [["cancel", "取消"], ["confirm", enabled ? "确认启用" : "确认停用"]], "cancel");
     if (confirmed !== "confirm" || !current(epoch) || action !== actionEpoch) return;
-    actionBusy = true; loadEpoch++; loading = false; updateList();
+    actionBusy = true; loadEpoch++; loading = false; updateList(); if (editor) editorUI?.update(editor.view(), true);
     try {
       const saved = await toggleAgent(request, target, enabled);
       if (!current(epoch) || action !== actionEpoch) return;
@@ -301,7 +303,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     } catch (error) { if (current(epoch) && action === actionEpoch) listMessage = errorMessage(error) + " 请重新加载确认当前状态。"; }
     // The outcome is reported in the list, so a navigation-refusal notice set
     // while this action was in flight must not outlive it.
-    finally { if (current(epoch) && action === actionEpoch) { actionBusy = false; notice(""); updateList(); } }
+    finally { if (current(epoch) && action === actionEpoch) { actionBusy = false; notice(""); updateList(); if (editor) editorUI?.update(editor.view()); } }
   }
   function dirtyQuestion() { return dialogs.ask("有未保存的更改", "所有配置分类共用一份草稿。请选择继续编辑、放弃草稿，或保存后离开。", [["stay", "继续编辑"], ["discard", "放弃并离开"], ["save", "保存并离开"]] as const, "stay"); }
   function rememberList(next: string) {
@@ -319,7 +321,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   }
   async function navigate(hash: string, logout = false) {
     const next = canonical(hash), epoch = generation;
-    if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || historyNavigation !== null || historyMove) {
+    if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || embeddedBinding?.isBusy() || historyNavigation !== null || historyMove) {
       // A refused navigation must say why; a silent return reads as a dead console.
       if (!ready) return;
       if (actionBusy || editorReloading) notice("当前有操作正在进行，请等待完成后再切换。");
@@ -334,6 +336,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const restoreNavigationFocus = hasWorkspaceNavigationFocus();
     const navigation = ++navEpoch, finishLeave = beginFeatureLeave();
     try {
+      if (embeddedBinding) {
+        const child = embeddedBinding;
+        if (!(await contextualEditor?.beforeLeave() ?? true) || !(await child.beforeLeave()) || embeddedBinding !== child) { notice("会话配置有未保存修改，请先保存或取消。"); return; }
+      }
       if (editor) {
         const target = editor;
         if (!await target.leave(dirtyQuestion) || !current(epoch) || navigation !== navEpoch || editor !== target) return;
@@ -401,6 +407,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       }
       if (!valid()) return;
       if (blocked) { notice("当前有操作正在进行，请等待完成后再返回。"); return; }
+      if (embeddedBinding) {
+        const child = embeddedBinding;
+        if (!(await contextualEditor?.beforeLeave() ?? true) || !(await child.beforeLeave()) || embeddedBinding !== child) { notice("会话配置有未保存修改，请先保存或取消。"); return; }
+      }
       if (editor) {
         const target = editor;
         if (!await target.leave(dirtyQuestion) || !valid() || editor !== target) return;
@@ -755,6 +765,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         button(back, () => { if (live()) void navigate(backHash); }));
       pageHost.replaceChildren(page); return;
     }
+    if (participant && value.page === "list" && loaded && records.length) {
+      const id = value.selected ?? records[0]!.agentId;
+      currentHash = editHash(id); replaceHash(currentHash); renderRoute(); return;
+    }
     if (value.page === "list") {
       editorUI?.dispose(); editorUI = null;
       const activeList = () => current(epoch) && listUI === list && route(currentHash).page === "list";
@@ -780,7 +794,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const epoch = generation;
     let original = record ? structuredClone(record) : null;
     const instance = createEditor<AgentDraft>({
-      validate: value => validateAgentDraft(value, original === null) ?? validateAgentSelection(value, models, original),
+      validate: value => embeddedBinding?.isDirty() || embeddedBinding?.isBusy() || contextualEditor?.isOpen() ? "请先保存或取消会话配置，再保存 Agent。" : validateAgentDraft(value, original === null) ?? validateAgentSelection(value, models, original),
       async save(input: EditorDocument<AgentDraft>) {
         const sourcePosition = position;
         const assert = () => {
@@ -829,12 +843,28 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (!pageHost || editor !== instance || !instance.view().draft) return;
     const epoch = generation, viewEpoch = ++editorViewEpoch, snapshot = instance.view();
     const section = editorUI?.section() ?? "basic";
+    embeddedBinding?.dispose(); embeddedBinding = null; contextualEditor?.dispose(); contextualEditor = null;
     editorUI?.dispose();
     const live = () => current(epoch) && editor === instance && viewEpoch === editorViewEpoch
       && instance.view().objectId === snapshot.objectId && instance.view().revision === snapshot.revision;
-    const valid = () => live() && !editorReloading;
+    const valid = () => live() && !editorReloading && !actionBusy;
     const guard = () => { if (!live()) throw staleScope(); };
+    if (audience === "participant" && snapshot.objectId) {
+      const bindingContext: FeatureContext = {
+        session: session.view(), isCurrent: live, guard,
+        request: async (path, options) => {
+          guard();
+          if (options?.method && options.method !== "GET" && (instance.view().dirty || instance.view().status === "saving" || actionBusy)) throw new Error("请先保存 Agent 配置，再修改会话。");
+          const result = await request(path, options); guard(); return result;
+        },
+        notify: message => { guard(); notice(message); }, navigate: hash => { guard(); void navigate(hash); }, dialogs,
+        openEditor: async options => { guard(); const result = await overlay.open(options); guard(); return result; },
+      };
+      const overlay = createContextualEditorHost(bindingContext, root); contextualEditor = overlay;
+      embeddedBinding = createAgentWorkspace(bindingContext, snapshot.objectId, true);
+    }
     editorUI = createAgentEditor(snapshot, models, modelMessage, {
+      compact: audience === "participant", ...(embeddedBinding ? { bindings: embeddedBinding } : {}),
       skills: { isCurrent: live, guard, request: async (path, options) => {
         guard(); const result = await request(path, options); guard(); return result;
       } },
@@ -844,7 +874,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       change: draft => { if (valid()) { instance.change(draft); notice(""); } },
       save: () => { if (valid()) void instance.save(); },
       back: () => { if (valid()) void navigate(returnHash); },
-      reload: () => { if (valid()) void reloadEditor(instance); },
+      reload: () => { if (valid() && !embeddedBinding?.isDirty() && !embeddedBinding?.isBusy() && !contextualEditor?.isOpen()) void reloadEditor(instance); },
       reloadModels: () => { if (valid()) void reloadModels(); },
       async confirmInstructionReset() {
         if (!valid()) return false;
@@ -852,7 +882,33 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         return valid() && decision === "confirm";
       },
     }, section);
-    pageHost.replaceChildren(...(audience === "participant" ? [configNavigation("agents")] : []), editorUI.node); editorUI.update(instance.view(), editorReloading);
+    if (audience === "participant") {
+      const desk = el("div", "agent-config-desk"), rail = el("aside", "agent-config-rail"), rows = el("div", "agent-config-rows");
+      const search = input("agent-search", filters.search, "search"); search.placeholder = "搜索 Agent"; search.setAttribute("aria-label", "搜索 Agent");
+      const renderRows = () => {
+        rows.replaceChildren();
+        for (const agent of records.filter(item => (item.displayName + " " + item.modelId).toLowerCase().includes(filters.search.toLowerCase()))) {
+          const choose = button("", () => { if (valid()) void navigate(editHash(agent.agentId)); }, "agent-config-choice" + (agent.agentId === snapshot.objectId ? " selected" : ""));
+          const copy = el("span"); copy.append(el("strong", "", agent.displayName), el("small", "", (agent.enabled ? "已启用" : "已停用") + " · " + agent.modelId));
+          choose.append(servicePortrait(agent.serviceProfile.portrait), copy); choose.setAttribute("aria-current", agent.agentId === snapshot.objectId ? "page" : "false"); rows.append(choose);
+        }
+      };
+      search.addEventListener("input", () => { if (live()) { filters.search = search.value; renderRows(); } }); renderRows();
+      const selectedAgent = records.find(item => item.agentId === snapshot.objectId);
+      if (selectedAgent) rail.append(button(selectedAgent.enabled ? "停用 Agent" : "启用 Agent", () => {
+        if (!valid() || instance.view().dirty || embeddedBinding?.isDirty() || embeddedBinding?.isBusy() || contextualEditor?.isOpen()) { notice("请先保存或取消当前修改，再更改启用状态。"); return; }
+        void toggle(selectedAgent).then(() => {
+          if (!live()) return;
+          const latest = records.find(item => item.agentId === selectedAgent.agentId);
+          if (latest && latest.revision !== snapshot.revision) { resetEditor(); openEditor(latest); }
+          else notice(listMessage);
+        });
+      }));
+      rail.append(button("创建 Agent", () => { if (valid()) void navigate("#agents/new"); }, "button primary"), search, rows);
+      desk.append(rail, editorUI.node); pageHost.replaceChildren(configNavigation("agents"), desk);
+    } else pageHost.replaceChildren(editorUI.node);
+    editorUI.update(instance.view(), editorReloading);
+    void embeddedBinding?.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
     void editorUI.load();
   }
   async function reloadEditor(instance: Editor) {
