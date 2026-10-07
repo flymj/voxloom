@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { Registry } from "../storage/registry.ts";
 import { accountFailure, accountJson, readAccountJson } from "./http.ts";
 import type { AgentCatalog, CatalogRow } from "./agent-catalog.ts";
+import type { AccountWorkerPool } from "./worker-manager.ts";
+import { readThroughWorker, platformReadTarget } from "./platform-reads.ts";
 import { GROUP_AGENT_LIMIT, type AccountGroup, type AgentGrantRef } from "./store.ts";
 
 const invitationSchema = z.object({
@@ -25,10 +27,10 @@ const emptySchema = z.object({}).strict();
 export async function handleAccountAdminRequest(
   request: Request,
   registry: Registry,
-  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog } = {},
+  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog; health?: () => unknown; workers?: AccountWorkerPool } = {},
 ): Promise<Response | null> {
   const path = new URL(request.url).pathname;
-  if (!/^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog)(?:\/|$)/u.test(path)) return null;
+  if (!/^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|platform)(?:\/|$)/u.test(path)) return null;
   try {
     const accounts = registry.accounts();
     const catalog = options.catalog;
@@ -36,6 +38,26 @@ export async function handleAccountAdminRequest(
     const grantRows = (refs: AgentGrantRef[]): Array<CatalogRow | (AgentGrantRef & { missing: true })> =>
       refs.map((ref) => catalog?.get(ref) ?? { ...ref, missing: true as const });
     const withAgents = (group: AccountGroup) => ({ ...group, agents: grantRows(accounts.listGroupAgents(group.groupId)) });
+    if (path === "/api/admin/v1/platform/health") {
+      if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
+      return options.health === undefined ? accountJson(503, { code: "unavailable", message: "Platform health is unavailable." }) : accountJson(200, options.health());
+    }
+    if (path === "/api/admin/v1/platform/accounts") {
+      if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
+      return accountJson(200, { accounts: accounts.listUsers().map(user => ({ userId: user.userId, displayName: user.displayName || user.username, enabled: user.enabled })) });
+    }
+    const platformRead = path.match(/^\/api\/admin\/v1\/platform\/accounts\/([^/]+)\/(.+)$/u);
+    if (platformRead !== null) {
+      // Read-only window onto one account: the tenant comes from the path alone and must be an existing, enabled account.
+      if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Platform views are read-only." });
+      const accountId = decodeURIComponent(platformRead[1]!);
+      const user = accounts.getUser(accountId);
+      if (user === null) return accountJson(404, { code: "not_found", message: "Account not found." });
+      const target = platformReadTarget(platformRead[2]!, new URL(request.url).search);
+      if (target === null) return accountJson(404, { code: "not_found", message: "Not found." });
+      if (options.workers === undefined || !user.enabled) return accountJson(503, { code: "unavailable", message: "Account view is unavailable." });
+      return await readThroughWorker(options.workers, accountId, target, request.signal);
+    }
     if (request.method === "GET" && path === "/api/admin/v1/agent-catalog") return accountJson(200, { agents: catalog?.rows() ?? [] });
     const userRead = path.match(/^\/api\/admin\/v1\/users\/([^/]+)$/u);
     if (userRead !== null && request.method === "GET") {

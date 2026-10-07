@@ -88,7 +88,7 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
     if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)) {
       return accountJson(404, { code: "not_found", message: "Not found." });
     }
-    if (options.kind === "console" && /^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|provisions|knowledge\/catalog)(?:\/|$)/u.test(decodeURIComponent(url.pathname))) {
+    if (options.kind === "console" && /^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|platform|provisions|knowledge\/catalog)(?:\/|$)/u.test(decodeURIComponent(url.pathname))) {
       return accountJson(403, { code: "operator_required", message: "Platform administration requires operator access." });
     }
     if (!["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {

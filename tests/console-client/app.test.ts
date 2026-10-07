@@ -6,7 +6,7 @@ describe("real Console app bundle", () => {
     const h = await harness(operator ? { stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined } : {});
     if (operator) { h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick(); }
     else await h.login("home");
-    expect(h.location.hash).toBe(operator ? "#access/accounts" : "#home");
+    expect(h.location.hash).toBe(operator ? "#health" : "#home");
     const nav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
     const labels = nav.querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""));
     expect(labels).toEqual(operator ? ["用户与授权", "供给", "群接入", "运行与健康"] : ["首页", "我的任务", "个人资源", "我的账号"]);
@@ -148,6 +148,7 @@ describe("real Console app bundle", () => {
       return undefined;
     } });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
+    h.button("用户与授权").click(); await tick();
     expect(h.calls.some(call => call.path.endsWith("/users"))).toBe(true);
     expect(h.calls.some(call => call.path.endsWith("/invitations"))).toBe(true);
     h.button("供给").click(); await tick();
@@ -447,7 +448,7 @@ describe("real Console app bundle", () => {
     // Platform navigation and private reads appear only after verification.
     expect(h.root.getAttribute("aria-busy")).toBe("false");
     for (const label of ["用户与授权", "供给", "退出登录", "平台操作者"]) expect(h.root.textContent).toContain(label);
-    h.button("用户组").click(); await tick();
+    h.button("用户与授权").click(); await tick(); h.button("用户组").click(); await tick();
     expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === "accessGroups")).toBe(true);
     expect(h.root.textContent).not.toContain("fake-fragment-operator");
   });

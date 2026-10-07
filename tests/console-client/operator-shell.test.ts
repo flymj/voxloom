@@ -32,10 +32,10 @@ describe("operator shell", () => {
     expect(labels).toEqual(["切换到个人账号", "退出登录"]);
     expect(bar.textContent).toContain("平台管理");
   });
-  test("an empty hash lands on 用户与授权 / 帐号 and the matching feature mounts", async () => {
+  test("an empty hash lands on 运行与健康 exceptions (what needs the operator now) and the matching feature mounts", async () => {
     const h = await operator("");
-    expect(h.location.hash).toBe("#access/accounts");
-    expect(mounted(h)).toContain("accessAccounts");
+    expect(h.location.hash).toBe("#health");
+    expect(mounted(h)).toContain("healthExceptions");
   });
   test.each([
     ["#agents", "#access/agents", "accessAgents"], ["#groups", "#access/groups", "accessGroups"], ["#provisions", "#supply", "provisions"],
@@ -61,8 +61,8 @@ describe("operator shell", () => {
     const before = h.calls.length;
     expect(h.root.textContent).toContain("P4");
     expect(h.calls.slice(before)).toEqual([]);
-    const badge = primary(h).querySelectorAll("button").find((b: any) => b.textContent.includes("群接入"))!.querySelector(".nav-count");
-    expect(!badge || badge.hidden === true).toBe(true);
+    const badge = h.root.querySelectorAll("*").find((node: any) => node.className === "nav-count" && node.parentNode?.textContent.startsWith("群接入"))!;
+    expect(badge.hidden).toBe(true);
   });
   test("the 运行与健康 switcher moves between its views", async () => {
     const h = await operator("#health");

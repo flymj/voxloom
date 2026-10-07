@@ -58,6 +58,7 @@ import { PersonalControlError } from "../accounts/personal-tools/control-validat
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
+import { collectPlatformHealth, type PersonalHealthPort } from "./platform-health.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
@@ -652,6 +653,7 @@ export async function startAdminConsole(options: {
     let agentResolver: PersonalAgentResolver | null = null;
     if (!accountContext.worker) {
       // One definition of "the Agents this person may use": grants of their groups plus their own (the PZone directory is separate).
+      accountContext.health = () => collectPlatformHealth({ accounts: registry.accounts(), paths: options.paths, ...(accountContext.healthPersonal === undefined ? {} : { personal: accountContext.healthPersonal }) });
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
@@ -698,6 +700,7 @@ export async function startAdminConsole(options: {
         },
       });
       bindParentLinkRunEventsSink(personalService);
+      accountContext.healthPersonal = { waitingForAccount: () => personalService!.waitingForAccount(), activeAuthProviders: (userId, at) => personalService!.activeAuthProviders(userId, at) };
       if (!rehearsal.enabled) {
         const service = personalService;
         scheduleHost = new PersonalScheduleHost({
@@ -1025,6 +1028,10 @@ interface ConsoleAccountContext {
   worker: boolean;
   /** Parent only: read-only catalog of every enabled account's Agents (operator grants). */
   catalog?: AgentCatalog;
+  /** Parent only: the running personal service's view of tasks parked on an account (operator health). */
+  healthPersonal?: PersonalHealthPort;
+  /** Parent only: the operator health collection, bound to this process's paths and personal service. */
+  health?: () => unknown;
   knowledge?: { provisioner: KnowledgeProvisioner; reconcile: () => void; listKbs?: KnowledgeCatalogLister } | null;
   /** Account-worker only: the user's own KB MCP sources (settings + credential store). */
   sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
@@ -1134,6 +1141,8 @@ async function handleRequest(
       },
       onGroupMembersChanged: () => accounts.knowledge?.reconcile(),
       ...(accounts.catalog === undefined ? {} : { catalog: accounts.catalog }),
+      ...(accounts.workers === null ? {} : { workers: accounts.workers }),
+      ...(accounts.health === undefined ? {} : { health: accounts.health }),
     });
     if (accountResponse !== null) return accountResponse;
     if (!accounts.worker && accounts.knowledge != null) {

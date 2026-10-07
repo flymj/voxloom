@@ -514,7 +514,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     audience = participant ? "participant" : "operator";
     // Settle the hash for who this is: a default landing becomes Home, and
     // participant-only spellings (#tasks/mine) or operator-only ones (#home) are normalised.
-    const settled = landingPending ? (participant ? "#home" : "#access/accounts") : canonical(currentHash);
+    const settled = landingPending ? (participant ? "#home" : "#health") : canonical(currentHash);
     landingPending = false;
     if (settled !== currentHash) { currentHash = settled; replaceHash(currentHash); }
     const epoch = generation, app = el("div", participant ? "app participant-shell" : "app"), sidebar = el("aside", "sidebar");
@@ -582,6 +582,23 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     countHook = updateAgentsCount;
   }
   const personalTasksBase = "/api/auth/v1/personal-tasks";
+  /** Operator badge on 群接入: rooms.pending from the platform health read, hidden at 0 or whenever the count cannot be read. */
+  function showRooms(count: number) {
+    const badge = roomsBadge; if (!badge) return;
+    badge.replaceChildren();
+    if (count > 0) badge.append(String(count), el("span", "visually-hidden", "，" + count + " 个群待分配"));
+    badge.hidden = count <= 0;
+  }
+  const roomsPending = (value: unknown): number => { const count = (value as { rooms?: { pending?: unknown } } | null)?.rooms?.pending; return typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : 0; };
+  let roomsEpoch = 0;
+  async function refreshRooms() {
+    if (!ready || audience !== "operator" || !roomsBadge) return;
+    const epoch = generation, sequence = ++roomsEpoch;
+    try {
+      const value = await request("/platform/health");
+      if (current(epoch) && sequence === roomsEpoch) showRooms(roomsPending(value));
+    } catch { if (current(epoch) && sequence === roomsEpoch) showRooms(0); }
+  }
   /** Participant badge: summary.attention, hidden at 0 or whenever the count cannot be read. */
   function showAttention(count: number) {
     const badge = attentionBadge; if (!badge) return;
@@ -665,13 +682,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         guard();
         try {
           const value = await request(path, options); guard();
+          if (path === "/platform/health" && audience === "operator" && (!options?.method || options.method === "GET")) { roomsEpoch++; showRooms(roomsPending(value)); }
           if (path === personalTasksBase + "/summary" && (!options?.method || options.method === "GET")) { attentionEpoch++; showAttention(attentionCount(value)); }
           // A personal-task command changes what needs attention; the badge must not wait for navigation.
           // On My tasks the page re-reads the summary right after the command, which updates the badge.
           else if (options?.method && options.method !== "GET" && path.startsWith(personalTasksBase) && !tasksPageActive()) void refreshAttention();
           return value;
         }
-        catch (error) { guard(); if (path === personalTasksBase + "/summary") { attentionEpoch++; showAttention(0); } throw error; }
+        catch (error) { guard(); if (path === personalTasksBase + "/summary") { attentionEpoch++; showAttention(0); } if (path === "/platform/health" && audience === "operator") { roomsEpoch++; showRooms(0); } throw error; }
       },
       notify: message => { guard(); notice(message); },
       navigate: hash => { guard(); void navigate(hash); },
@@ -760,6 +778,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     }
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
     if (!tasksPageActive() && value.page !== "home") void refreshAttention();
+    if (!participant && !(value.page === "feature" && value.key === "healthExceptions")) void refreshRooms();
     if (value.page === "feature") { listUI = null; renderFeature(value); return; }
     if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id); return; }
     if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }

@@ -221,21 +221,21 @@ describe("navigation convergence", () => {
   });
 
   test("same-root subview navigation retains the live draft on Stay, scrubs on Discard, and preserves Back/Forward", async () => {
-    const h = await operatorHarness(path => path.endsWith("/routines") ? Promise.resolve(Response.json([])) : undefined);
-    h.button("运行与健康").click(); await tick(); h.button("定时任务").click(); await tick();
-    h.button("创建定时任务").click(); await tick(); h.input("routine-name", "Keep task draft");
-    const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "healthSchedules")!;
-    const tab = h.button("运行记录"); tab.focus(); tab.click(); await tick(); h.button("留在此页").click(); await tick();
+    const h = await operatorHarness(path => path.endsWith("/groups") || path.endsWith("/users") || path.endsWith("/invitations") ? Promise.resolve(Response.json([])) : undefined);
+    h.button("用户与授权").click(); await tick(); h.button("用户组").click(); await tick();
+    h.button("新建用户组").click(); await tick(); h.input("group-name", "Keep group draft");
+    const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "accessGroups")!;
+    const tab = h.button("帐号"); tab.focus(); tab.click(); await tick(); h.button("继续编辑").click(); await tick();
     expect(h.document.activeElement === tab).toBe(true); expect(tab.isConnected).toBe(true);
-    // Routines may rebuild its own controls while asking; the host must retain
+    // The page may rebuild its own controls while asking; the host must retain
     // the authored page and draft rather than create another child instance.
-    expect(h.location.hash).toBe("#health/schedules"); expect(page.isConnected).toBe(true);
-    const input = h.byId("routine-name"); expect(input.value).toBe("Keep task draft");
-    h.button("运行记录").click(); await tick(); h.button("放弃修改").click(); await tick();
-    expect(mounted(h)).toEqual(["healthRuns"]); expect(input.value).toBe(""); expect(page.isConnected).toBe(false);
-    expect(h.document.activeElement?.isConnected).toBe(true); expect(h.document.activeElement === h.button("运行记录")).toBe(true);
-    const stack = h.history.entries; h.history.back(); await tick(); expect(mounted(h)).toEqual(["healthSchedules"]);
-    h.history.forward(); await tick(); expect(mounted(h)).toEqual(["healthRuns"]); expect(h.history.entries).toEqual(stack);
+    expect(h.location.hash).toBe("#access/groups"); expect(page.isConnected).toBe(true);
+    const input = h.byId("group-name"); expect(input.value).toBe("Keep group draft");
+    h.button("帐号").click(); await tick(); h.button("放弃并离开").click(); await tick();
+    expect(mounted(h)).toEqual(["accessAccounts"]); expect(input.value).toBe(""); expect(page.isConnected).toBe(false);
+    expect(h.document.activeElement?.isConnected).toBe(true); expect(h.document.activeElement === h.button("帐号")).toBe(true);
+    const stack = h.history.entries; h.history.back(); await tick(); expect(mounted(h)).toEqual(["accessGroups"]);
+    h.history.forward(); await tick(); expect(mounted(h)).toEqual(["accessAccounts"]); expect(h.history.entries).toEqual(stack);
   });
 
   test("same-root Save-and-leave keeps the authored editor mounted until its write settles", async () => {
@@ -290,7 +290,7 @@ import snapshot from "./fixtures/route-tables.snapshot.json" with { type: "json"
 const op = (hash: string) => canonicalHash(hash, "operator");
 /** [old or new spelling, canonical destination]. Every row of spec §4.6 plus the new roots themselves. */
 export const operatorMatrix: ReadonlyArray<readonly [string, string]> = [
-  ["", "#access/accounts"], ["#", "#access/accounts"],
+  ["", "#health"], ["#", "#health"],
   ["#agents", "#access/agents"], ["#agents/new", "#access/agents"], ["#agents/agent_one/edit", "#access/agents"], ["#agents/agent_one", "#access/agents"], ["#agents?selected=agent_one", "#access/agents"],
   ["#platform", "#access/accounts"], ["#platform/accounts", "#access/accounts"], ["#accounts", "#access/accounts"],
   ["#platform/user-groups", "#access/groups"], ["#groups", "#access/groups"],

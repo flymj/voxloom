@@ -109,7 +109,7 @@ const sameWorkspaceView = (hash: string, root: "tasks", views: Record<string, Op
 };
 /** Operator audience: new roots, plus the deterministic mapping of every old operator spelling (spec §4.6). */
 function parseOperatorRoute(hash: string): Route {
-  if (hash === "" || hash === "#") return operatorTarget("access", "accounts");
+  if (hash === "" || hash === "#") return operatorTarget("health", "exceptions");
   for (const root of Object.keys(operatorRoutes) as OperatorRoot[]) {
     const group = operatorRoutes[root];
     if (hash === "#" + root) return operatorTarget(root, group.defaultView);
