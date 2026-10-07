@@ -170,10 +170,12 @@ describe("personal native CLI e2e", () => {
   test("transport death mid-route fails closed instead of replaying", async () => {
     const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-e2e-")));
     roots.push(executorRoot);
+    let entered!: () => void;
+    const routeEntered = new Promise<void>(resolve => { entered = resolve; });
     const wiring = setupExecutorNativeCli({
       executorRoot,
       hasRun: () => true,
-      route: () => new Promise<NativeCliWireResult>(() => {}),
+      route: () => { entered(); return new Promise<NativeCliWireResult>(() => {}); },
     });
     closers.push(wiring);
     const realBin = join(executorRoot, "real-bin");
@@ -189,7 +191,8 @@ describe("personal native CLI e2e", () => {
       stdout: "pipe",
       stderr: "pipe",
     });
-    await new Promise(resolve => setTimeout(resolve, 400));
+    // Exercise a dispatched command losing transport, not a slow child finding no socket at startup.
+    await routeEntered;
     await wiring.close();
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(),
