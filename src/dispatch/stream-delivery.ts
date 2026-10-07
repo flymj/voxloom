@@ -244,11 +244,21 @@ export class StreamDelivery {
       ) {
         this.#outputStartedAt = event.occurredAt;
       }
-      if (event.kind === "started" || event.kind === "discarded") {
+      // A settle must first complete the pending stream filtering: a
+      // trailing token buffered while waiting for path context (e.g.
+      // "README.md" after "I will inspect ") is released into the settled
+      // text instead of being dropped when the projector resets below.
+      let settleRemainder = "";
+      if (event.kind === "progress") {
+        settleRemainder = this.#projector.finish();
+      }
+      if (event.kind === "started" || event.kind === "discarded" || event.kind === "progress") {
         this.#projector.reset();
       }
-      const projectedEvent = event.kind === "delta"
+      const projectedEvent: RuntimeOutputEvent = event.kind === "delta"
         ? { ...event, delta: this.#projector.push(event.delta) }
+        : event.kind === "progress" && settleRemainder !== ""
+        ? { ...event, delta: settleRemainder }
         : event;
       this.#registry.recordOutputEvent(this.#inbox.inboxId, projectedEvent);
       let effect = this.#registry.getMessageEffect(this.#inbox.inboxId)!;
@@ -268,6 +278,17 @@ export class StreamDelivery {
         this.#cancelTimer();
         if (isCardVisible(effect.cardState)) {
           await this.#sendUpdate(PROCESSING_CONTENT, false, false);
+        }
+        return;
+      }
+      if (event.kind === "progress") {
+        // A tool turn settled its intermediate prose. Unlike a discard, the
+        // settled content stays on the card (still processing, never final)
+        // until the Runtime reopens a candidate stream or completes the run.
+        this.#pendingCharacters = 0;
+        this.#cancelTimer();
+        if (isCardVisible(effect.cardState) && effect.content.trim() !== "") {
+          await this.#sendUpdate(effect.content, false, false);
         }
         return;
       }

@@ -1359,6 +1359,74 @@ describe("registry", () => {
     expect(effect?.lastError).not.toContain("do-not-store");
   });
 
+  test("settles an intermediate progress stream and reopens a replacement candidate", () => {
+    const registry = createRegistry();
+    const accepted = registry.acceptEvent(directEvent("d1", "dm-progress"));
+
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 10,
+      kind: "started",
+      outputId: "candidate-1",
+      occurredAt: 1,
+    });
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 11,
+      kind: "delta",
+      outputId: "candidate-1",
+      delta: "我先查一下知识库",
+      occurredAt: 2,
+    });
+    // The Runtime settles the tool-turn prose without claiming acceptance.
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 12,
+      kind: "progress",
+      outputId: "candidate-1",
+      occurredAt: 3,
+    });
+    expect(registry.getMessageEffect(accepted.inboxId)).toMatchObject({
+      runtimeCursor: 12,
+      outputId: "candidate-1",
+      outputDisposition: "progressed",
+      content: "我先查一下知识库",
+    });
+    // A settled stream no longer accepts deltas: the kernel closed it.
+    expect(() =>
+      registry.recordOutputEvent(accepted.inboxId, {
+        sequence: 13,
+        kind: "delta",
+        outputId: "candidate-1",
+        delta: "late",
+        occurredAt: 4,
+      }),
+    ).toThrow(PersistenceConflictError);
+    // A later "started" reopens a replacement candidate stream.
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 13,
+      kind: "started",
+      outputId: "candidate-2",
+      occurredAt: 4,
+    });
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 14,
+      kind: "delta",
+      outputId: "candidate-2",
+      delta: "最终答案",
+      occurredAt: 5,
+    });
+    registry.recordOutputEvent(accepted.inboxId, {
+      sequence: 15,
+      kind: "accepted",
+      outputId: "candidate-2",
+      occurredAt: 6,
+    });
+    expect(registry.getMessageEffect(accepted.inboxId)).toMatchObject({
+      runtimeCursor: 15,
+      outputId: "candidate-2",
+      outputDisposition: "accepted",
+      content: "最终答案",
+    });
+  });
+
   test("reclaims an expired inbox lease", () => {
     const registry = createRegistry();
     const accepted = registry.acceptEvent(mentionedEvent());

@@ -9,6 +9,13 @@ export function projectOutputEvent(event: RuntimeOutputEvent): UserRunEvent[] {
   switch (event.kind) {
     case "started": return [{ kind: "body.start", outputId: event.outputId }];
     case "delta": return [{ kind: "body.delta", outputId: event.outputId, delta: event.delta }];
+    // A tool turn settled its prose without claiming the final answer. The
+    // raw run.output.progress envelope already reaches projectRunEnvelope
+    // through onEvent, which commits the streamed deltas as settled text;
+    // mapping the projected event again here would duplicate that settle and
+    // turn intermediate progress into a final body.commit, so the projected
+    // progress contributes no additional user events.
+    case "progress": return [];
     case "discarded": return [{ kind: "body.reset", outputId: event.outputId, reasonCode: mapResetReason(event.reasonCode) }];
     case "accepted": return [{ kind: "body.commit", outputId: event.outputId, text: "" }];
   }

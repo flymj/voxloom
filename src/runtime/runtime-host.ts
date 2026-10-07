@@ -482,6 +482,10 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
       }
       return { ...base, kind: "delta", delta: data.delta };
     }
+    // Tool-turn prose settled without claiming final acceptance; the
+    // stream's accumulated content stays visible as intermediate progress.
+    case "run.output.progress":
+      return { ...base, kind: "progress" };
     case "run.output.discarded":
       return {
         ...base,
@@ -490,10 +494,6 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
       };
     case "run.output.accepted":
       return { ...base, kind: "accepted" };
-    case "run.output.progress":
-      // Tool-turn prose is progress, not a final answer. The raw event remains
-      // available to onEvent observers for user progress; it must neither abort the run nor accept a final output.
-      return null;
     default:
       throw runtimeContractError(
         `Runtime returned an unsupported public output event: ${type}`,

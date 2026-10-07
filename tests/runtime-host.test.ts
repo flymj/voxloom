@@ -1231,6 +1231,96 @@ test(
   30_000,
 );
 
+test("projects a run.output.progress event without rejecting the contract", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-output-progress-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const outputs: RuntimeOutputEvent[] = [];
+  const handle = {
+    async dispatch(method: string) {
+      const result = (() => {
+        switch (method) {
+          case "runtime.coding.register_repository":
+            return { repository: { repository_id: "repo-progress" } };
+          case "runtime.coding.create_session":
+            return {
+              session: { session_id: "session-progress", capability_defaults: ["read"] },
+            };
+          case "runtime.coding.lookup_submission":
+            return {
+              receipt: { run_id: "run-progress" },
+              run: { run_id: "run-progress", session_id: "session-progress" },
+            };
+          case "runtime.coding.get_run":
+            return {
+              task: { task_id: "task-progress", status: "completed", message: "完成", error: "" },
+            };
+          default:
+            throw new Error(`Unexpected Runtime dispatch: ${method}`);
+        }
+      })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents(_runId: string, afterSequence: number) {
+      if (afterSequence < 3) {
+        yield {
+          type: "run.output.delta",
+          sequence: 3,
+          occurred_at: 1_788_031_230.5,
+          data: { output_id: "output-progress", delta: "我先查一下" },
+        };
+      }
+      if (afterSequence < 4) {
+        yield {
+          type: "run.output.progress",
+          sequence: 4,
+          occurred_at: 1_788_031_231.25,
+          data: { output_id: "output-progress" },
+        };
+      }
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined]) as RuntimeHost;
+  try {
+    const result = await host.run(
+      {
+        correlationId: "inbox-progress",
+        sessionScopeId: "scope-progress",
+        workspaceId: "workspace-progress",
+        instructionRevision: 1,
+        requestedCapabilities: ["read"],
+        instructions: [],
+        modelId: "fixture:model",
+        message: "检索后回答",
+      },
+      {
+        onOutput: async (event) => {
+          outputs.push(event);
+        },
+      },
+    );
+    expect(result.status).toBe("completed");
+  } finally {
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+  expect(outputs).toEqual([
+    {
+      sequence: 3,
+      outputId: "output-progress",
+      occurredAt: 1_788_031_230_500,
+      kind: "delta",
+      delta: "我先查一下",
+    },
+    {
+      sequence: 4,
+      outputId: "output-progress",
+      occurredAt: 1_788_031_231_250,
+      kind: "progress",
+    },
+  ]);
+});
+
 test("projects Runtime run-stream occurred_at seconds into domain milliseconds", async () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-output-units-"));
   const paths = resolvePaths(root);
@@ -1377,6 +1467,12 @@ test("tool-turn output progress does not abort the run or publish a final answer
     rmSync(root, { recursive: true, force: true });
   }
   expect(outputs).toEqual([
+    {
+      sequence: 2,
+      outputId: "model-turn-5",
+      occurredAt: 1_788_031_230_400,
+      kind: "progress",
+    },
     {
       sequence: 3,
       outputId: "output-units",
