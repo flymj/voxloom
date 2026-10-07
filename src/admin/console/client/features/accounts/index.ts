@@ -83,6 +83,25 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
       showCode(response.code);
     } });
   }
+  /** Read-only: the Agents this account gets through its groups, derived by the server from memberships. */
+  async function effectiveAgents(user: User) {
+    const epoch = editorEpoch;
+    let value: unknown;
+    try { value = await ctx.request("/users/" + encodeURIComponent(user.userId)); }
+    catch { if (current() && epoch === editorEpoch) message.textContent = "有效 Agent 读取失败，请重新读取。"; return; }
+    if (!current() || epoch !== editorEpoch) return;
+    const rows = ((value as { effectiveAgents?: Array<{ name?: string; ownerDisplayName?: string; enabled?: boolean; groups?: Array<{ name: string }> }> } | null)?.effectiveAgents ?? []);
+    const panel = el("section", "panel"), title = el("div", "panel-title");
+    title.append(el("h2", "", "有效 Agent · " + (user.displayName || user.username)), el("span", "", "由用户组授权得出；该帐号自己的 Agent 不在此列。"));
+    panel.append(title);
+    if (!rows.length) panel.append(note("没有通过用户组获得 Agent。"));
+    else {
+      const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["Agent", "所有者", "状态", "来自用户组"]) head.append(el("th", "", label)); table.append(head);
+      for (const item of rows) table.append((() => { const row = el("tr"); row.append(el("td", "", item.name ?? ""), el("td", "", item.ownerDisplayName ?? ""), el("td", "", item.enabled === false ? "已停用" : "可用"), el("td", "", (item.groups ?? []).map(group => group.name).join("、"))); return row; })());
+      panel.append(tableScroll(table));
+    }
+    editor.append(panel);
+  }
   function resetForm(user: User) {
     const epoch = editorEpoch;
     open({ id: "reset", title: "重置密码 · " + user.username, fields: [{ key: "password", label: "新密码", kind: "password", required: true, hint: "10–256 个字符；保存会使原登录会话失效。" }], validate(values) {
@@ -110,7 +129,7 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
     for (const title of ["帐号", "标识", "状态", "操作"]) head.append(el("th", "", title)); table.append(head);
     for (const user of users) {
       const row = el("tr"), actions = el("td");
-      actions.append(button("重置密码 " + user.username, () => { void transition(() => resetForm(user)); }), button((user.enabled ? "停用 " : "启用 ") + user.username, () => { void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"), (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？"); }));
+      actions.append(button("有效 Agent " + user.username, () => { void transition(() => effectiveAgents(user)); }), button("重置密码 " + user.username, () => { void transition(() => resetForm(user)); }), button((user.enabled ? "停用 " : "启用 ") + user.username, () => { void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"), (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？"); }));
       row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.enabled ? "已启用" : "已停用"), actions); table.append(row);
     }
     accountsPanel.append(tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，请创建邀请码让用户注册。"));

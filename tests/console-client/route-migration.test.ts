@@ -71,8 +71,8 @@ describe("pure route contract", () => {
 });
 
 describe("navigation convergence", () => {
-  test.each([["#tasks", "运行记录"], ["#resources", "入站连接"], ["#platform", "共享资源"]])("focused secondary navigation survives a successful %s view replacement", async (hash, label) => {
-    const asOperator = hash === "#platform" || hash === "#tasks";
+  test.each([["#health", "运行记录"], ["#resources", "入站连接"], ["#access", "用户组"]])("focused secondary navigation survives a successful %s view replacement", async (hash, label) => {
+    const asOperator = hash === "#access" || hash === "#health";
     const h = asOperator ? await operatorHarness() : await harness(); if (!asOperator) await h.login();
     h.location.hash = hash!; await tick(); const source = h.button(label!); source.focus(); source.click(); await tick();
     expect(source.isConnected).toBe(false);
@@ -86,19 +86,19 @@ describe("navigation convergence", () => {
   });
 
   test("a destination without secondary navigation gets a focused heading only from a focused secondary origin", async () => {
-    const h = await operatorHarness(); h.location.hash = "#tasks"; await tick(); h.button("概览").focus();
+    const h = await operatorHarness(); h.location.hash = "#health"; await tick(); h.button("运行记录").focus();
     h.location.hash = "#unknown"; await tick();
     expect(h.document.activeElement?.isConnected).toBe(true); expect(h.document.activeElement?.tagName).toBe("H1");
     expect(h.document.activeElement?.textContent).toBe("未找到页面"); expect(h.document.activeElement?.tabIndex).toBe(-1);
   });
 
   test("initial load, refresh and navigation from outside secondary controls never claim focus", async () => {
-    const h = await operatorHarness(path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : undefined);
-    h.location.hash = "#tasks/overview"; await tick();
-    expect(h.document.activeElement).toBeNull(); const account = h.button("我的账号"); account.focus();
-    h.button("运行记录").click(); await tick(); expect(h.document.activeElement === account).toBe(true);
-    h.location.hash = "#tasks/overview"; await tick(); const tab = h.button("概览"); tab.focus();
-    h.button("重新读取概览").click(); await tick(); expect(h.document.activeElement === tab).toBe(true); expect(tab.isConnected).toBe(true);
+    const h = await operatorHarness(path => path.endsWith("/users") || path.endsWith("/invitations") ? Promise.resolve(Response.json([])) : undefined);
+    h.location.hash = "#access/accounts"; await tick();
+    expect(h.document.activeElement).toBeNull(); const outside = h.button("切换到个人账号"); outside.focus();
+    h.button("用户组").click(); await tick(); expect(h.document.activeElement === outside).toBe(true);
+    h.location.hash = "#access/accounts"; await tick(); const tab = h.button("帐号"); tab.focus();
+    h.button("重新读取").click(); await tick(); expect(h.document.activeElement === tab).toBe(true); expect(tab.isConnected).toBe(true);
   });
 
   test("reset while a focused navigation awaits a leave answer cannot autofocus the next account", async () => {
@@ -121,19 +121,23 @@ describe("navigation convergence", () => {
     expect(h.location.hash).toBe("#not-found"); expect(h.root.textContent).toContain("未找到页面");
   });
 
+  // The operator's old platform rows land on the new roots (spec §4.6); everything else keeps its participant child.
+  const operatorLanding: Record<string, [string, string, string]> = { accounts: ["access/accounts", "accessAccounts", "用户与授权 / 帐号"], groups: ["access/groups", "accessGroups", "用户与授权 / 用户组"], provisions: ["supply", "provisions", "供给"] };
   test.each(mappings)("legacy #%s selects its exact canonical child %s", async (legacy, target, label) => {
-    const h = target.startsWith("platform/") ? await operatorHarness() : await harness();
-    if (!target.startsWith("platform/")) await h.login();
+    const platform = target.startsWith("platform/");
+    const h = platform ? await operatorHarness() : await harness();
+    if (!platform) await h.login();
     h.location.hash = "#" + legacy; await tick();
+    const [hash, feature, crumbText] = platform ? operatorLanding[legacy]! : [legacy === "personalTasks" ? "tasks" : target, legacy, label];
     // Participants spell their own task list #tasks; every other row keeps the canonical child.
-    expect(h.location.hash).toBe("#" + (legacy === "personalTasks" && !target.startsWith("platform/") ? "tasks" : target));
-    expect(mounted(h)).toEqual([legacy]);
+    expect(h.location.hash).toBe("#" + hash);
+    expect(mounted(h)).toEqual([feature]);
     const crumb = h.root.querySelectorAll("*").find(node => node.className === "breadcrumbs")!;
-    expect(crumb.textContent).toContain(label);
+    expect(crumb.textContent).toContain(crumbText);
     expect(h.calls.filter(call => call.init.method !== "GET" && !call.path.endsWith("/login"))).toEqual([]);
   });
 
-  test.each([["tasks", "tasks/mine", "personalTasks"], ["resources", "resources/libraries", "library"], ["platform", "platform/accounts", "accounts"]])("#%s has an explicit default", async (root, target, feature) => {
+  test.each([["tasks", "tasks/mine", "personalTasks"], ["resources", "resources/libraries", "library"], ["platform", "access/accounts", "accessAccounts"]])("#%s has an explicit default", async (root, target, feature) => {
     const h = root === "platform" ? await operatorHarness() : await harness(); if (root !== "platform") await h.login();
     h.location.hash = "#" + root; await tick(); expect(h.location.hash).toBe("#" + (root === "tasks" ? "tasks" : target)); expect(mounted(h)).toEqual([feature]);
   });
@@ -150,26 +154,29 @@ describe("navigation convergence", () => {
     for (const [key, target, name] of expected) { h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); }
   });
 
-  for (const operator of [true]) test(`only three primary destinations; complete secondary coverage (operator=${operator})`, async () => {
-    const h = operator ? await operatorHarness() : await harness(); if (!operator) await h.login();
-    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["Agents", "任务", "资源", "个人资源"]);
-    expect(h.button("我的账号").ancestors().some(node => node.className === "topbar")).toBe(true);
-    const platform = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "平台管理");
-    expect(Boolean(platform)).toBe(operator);
-    if (platform) expect(platform.querySelectorAll("button").map(node => node.textContent)).toEqual(["平台管理"]);
+  test("operator: four primary destinations; complete secondary coverage of 用户与授权 and 运行与健康", async () => {
+    const h = await operatorHarness(path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : undefined);
+    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["用户与授权", "供给", "群接入", "运行与健康"]);
+    expect(h.root.querySelectorAll("button").some(node => node.textContent === "我的账号")).toBe(false);
+    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     const found: string[] = [];
-    for (const [root, label] of [["tasks", "任务"], ["resources", "资源"], ["personal", "个人资源"], ...(operator ? [["platform", "平台管理"]] : [])]) {
-      h.button(label!).click(); await tick();
+    for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["Agent 目录", "access/agents", "accessAgents"]]],
+      ["运行与健康", [["需要处理", "health", "healthExceptions"], ["运行记录", "health/runs", "healthRuns"], ["诊断", "health/diagnostics", "healthDiagnostics"], ["定时任务", "health/schedules", "healthSchedules"], ["主动广播", "health/announcements", "healthAnnouncements"]]]] as const) {
+      h.button(label).click(); await tick();
       const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === label + "视图")!;
       expect(subnav).toBeTruthy();
-      const expected = mappings.filter(([, path]) => path.startsWith(root + "/"));
-      expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(expected.map(([, , name]) => name));
-      for (const [key, target, name] of expected) {
+      expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(views.map(([name]) => name));
+      for (const [name, target, key] of views) {
         h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); found.push(key);
-        expect(h.button(label!).getAttribute("aria-current")).toBe("page");
+        expect(h.button(label).getAttribute("aria-current")).toBe("page");
       }
     }
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(operator ? 20 : 17);
+    // 供给 and 群接入 are single pages: no secondary navigation, one feature each.
+    for (const [label, target, key] of [["供给", "supply", "provisions"], ["群接入", "rooms", "rooms"]] as const) {
+      h.button(label).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]);
+      expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === label + "视图")).toBe(false); found.push(key);
+    }
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(10);
   });
 
   test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#platform/user-groups", "#accounts", "#groups", "#provisions"])("personal %s is denied before platform reads", async hash => {
@@ -192,7 +199,7 @@ describe("navigation convergence", () => {
     expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.root.textContent).toContain("未找到此任务或无法访问");
     expect(mounted(h)).toEqual(["personalTasks"]); expect(h.document.getElementById("agent-search")).toBeNull();
     const before = h.calls.length; h.button("重新读取我的任务").click(); await tick();
-    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid, "/api/auth/v1/personal-tasks?limit=20", "/api/auth/v1/personal-tasks/summary", "/api/auth/v1/agents"]); // the page now loads the list, counts and agent names beside the task
+    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid, "/api/auth/v1/personal-tasks?limit=20", "/api/auth/v1/personal-tasks/summary", "/api/auth/v1/agents", "/api/auth/v1/personal-schedules"]); // the page now loads the list, counts, agent names and the person's schedules beside the task
     h.button("我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); expect(mounted(h)).toEqual(["personalTasks"]);
     expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);
   });
@@ -215,20 +222,20 @@ describe("navigation convergence", () => {
 
   test("same-root subview navigation retains the live draft on Stay, scrubs on Discard, and preserves Back/Forward", async () => {
     const h = await operatorHarness(path => path.endsWith("/routines") ? Promise.resolve(Response.json([])) : undefined);
-    h.button("任务").click(); await tick(); h.button("定时任务").click(); await tick();
+    h.button("运行与健康").click(); await tick(); h.button("定时任务").click(); await tick();
     h.button("创建定时任务").click(); await tick(); h.input("routine-name", "Keep task draft");
-    const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "routines")!;
+    const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "healthSchedules")!;
     const tab = h.button("运行记录"); tab.focus(); tab.click(); await tick(); h.button("留在此页").click(); await tick();
     expect(h.document.activeElement === tab).toBe(true); expect(tab.isConnected).toBe(true);
     // Routines may rebuild its own controls while asking; the host must retain
     // the authored page and draft rather than create another child instance.
-    expect(h.location.hash).toBe("#tasks/schedules"); expect(page.isConnected).toBe(true);
+    expect(h.location.hash).toBe("#health/schedules"); expect(page.isConnected).toBe(true);
     const input = h.byId("routine-name"); expect(input.value).toBe("Keep task draft");
     h.button("运行记录").click(); await tick(); h.button("放弃修改").click(); await tick();
-    expect(mounted(h)).toEqual(["runs"]); expect(input.value).toBe(""); expect(page.isConnected).toBe(false);
+    expect(mounted(h)).toEqual(["healthRuns"]); expect(input.value).toBe(""); expect(page.isConnected).toBe(false);
     expect(h.document.activeElement?.isConnected).toBe(true); expect(h.document.activeElement === h.button("运行记录")).toBe(true);
-    const stack = h.history.entries; h.history.back(); await tick(); expect(mounted(h)).toEqual(["routines"]);
-    h.history.forward(); await tick(); expect(mounted(h)).toEqual(["runs"]); expect(h.history.entries).toEqual(stack);
+    const stack = h.history.entries; h.history.back(); await tick(); expect(mounted(h)).toEqual(["healthSchedules"]);
+    h.history.forward(); await tick(); expect(mounted(h)).toEqual(["healthRuns"]); expect(h.history.entries).toEqual(stack);
   });
 
   test("same-root Save-and-leave keeps the authored editor mounted until its write settles", async () => {
@@ -274,5 +281,64 @@ describe("navigation convergence", () => {
     old.click(); pending.resolve(Response.json([lateRobot])); await tick();
     expect(pageCalls(h, after)).toEqual([]); expect(h.location.hash).toBe("#agents"); expect(h.root.textContent).not.toContain(lateRobot.displayName);
     expect(h.calls.slice(before).filter(call => call.path.endsWith("/agents")).every(call => call.init.headers.get("x-voxloom-account-id") === "user_second")).toBe(true);
+  });
+});
+
+// ---- operator route mapping (operator console spec §4.6) ----
+import snapshot from "./fixtures/route-tables.snapshot.json" with { type: "json" };
+
+const op = (hash: string) => canonicalHash(hash, "operator");
+/** [old or new spelling, canonical destination]. Every row of spec §4.6 plus the new roots themselves. */
+export const operatorMatrix: ReadonlyArray<readonly [string, string]> = [
+  ["", "#access/accounts"], ["#", "#access/accounts"],
+  ["#agents", "#access/agents"], ["#agents/new", "#access/agents"], ["#agents/agent_one/edit", "#access/agents"], ["#agents/agent_one", "#access/agents"], ["#agents?selected=agent_one", "#access/agents"],
+  ["#platform", "#access/accounts"], ["#platform/accounts", "#access/accounts"], ["#accounts", "#access/accounts"],
+  ["#platform/user-groups", "#access/groups"], ["#groups", "#access/groups"],
+  ["#platform/shared-resources", "#supply"], ["#provisions", "#supply"],
+  ["#installations", "#rooms"], ["#resources/destinations", "#rooms"],
+  ["#overview", "#health"], ["#tasks/overview", "#health"],
+  ["#runs", "#health/runs"], ["#tasks/history", "#health/runs"],
+  ["#telemetry", "#health/diagnostics"], ["#tasks/diagnostics", "#health/diagnostics"],
+  ["#routines", "#health/schedules"], ["#tasks/schedules", "#health/schedules"],
+  ["#announcements", "#health/announcements"], ["#tasks/announcements", "#health/announcements"],
+  ["#access", "#access/accounts"], ["#access/accounts", "#access/accounts"], ["#access/groups", "#access/groups"], ["#access/agents", "#access/agents"],
+  ["#supply", "#supply"], ["#rooms", "#rooms"],
+  ["#health", "#health"], ["#health/exceptions", "#health"], ["#health/runs", "#health/runs"], ["#health/diagnostics", "#health/diagnostics"],
+  ["#health/schedules", "#health/schedules"], ["#health/announcements", "#health/announcements"],
+];
+/** Old tenant-workspace routes with no operator destination: a recoverable not-found, never a silent reset. */
+export const operatorNotFound: readonly string[] = [
+  "#tasks", "#tasks/mine", "#personalTasks", "#tasks/boards", "#ops", "#tasks/" + uuid, "#account", "#home",
+  "#personal", "#personal/accounts", "#personal/delivery-robots", "#personal/machines", "#resources", "#resources/libraries", "#resources/conversation-knowledge",
+  "#resources/connections", "#resources/repositories", "#resources/skills", "#resources/models", "#resources/delivery-robots", "#resources/machines",
+  "#health/bogus", "#access/bogus", "#bogus", "#agents/%FF", "#agents/%2f/edit",
+];
+describe("operator route mapping", () => {
+  test.each(operatorMatrix.map(row => [...row] as [string, string]))("%s -> %s", (hash, target) => {
+    expect(op(hash)).toBe(target);
+    expect(op(target)).toBe(target); // canonical hashes are stable
+    expect(parseRoute(hash, "operator").page).toBe("feature");
+  });
+  test.each([...operatorNotFound])("%s is a recoverable not-found", (hash: string) => {
+    expect(parseRoute(hash, "operator")).toEqual({ page: "not-found" });
+    expect(op(hash)).toBe("#not-found");
+  });
+  test("the operator routes carry root, view and a registered feature key", () => {
+    expect(parseRoute("#access/groups", "operator")).toMatchObject({ page: "feature", root: "access", view: "groups", key: "accessGroups" });
+    expect(parseRoute("#supply", "operator")).toMatchObject({ page: "feature", root: "supply", key: "provisions" });
+    expect(parseRoute("#health", "operator")).toMatchObject({ page: "feature", root: "health", view: "exceptions" });
+    expect(parseRoute("#rooms", "operator")).toMatchObject({ page: "feature", root: "rooms" });
+  });
+  test("the matrix covers every old operator spelling named in the spec (table size guard)", () => {
+    expect(operatorMatrix.length + operatorNotFound.length).toBeGreaterThanOrEqual(60);
+  });
+});
+describe("participant, pending and default parsing are byte-for-byte what they were", () => {
+  const table = snapshot as Record<string, Record<"participant" | "pending" | "default", { route: unknown; canonical: string }>>;
+  test("snapshot size", () => { expect(Object.keys(table).length).toBeGreaterThanOrEqual(50); });
+  test.each(Object.keys(table))("%j", (hash: string) => {
+    expect({ route: parseRoute(hash, "participant"), canonical: canonicalHash(hash, "participant") }).toEqual(table[hash]!.participant as never);
+    expect({ route: parseRoute(hash, "pending"), canonical: canonicalHash(hash, "pending") }).toEqual(table[hash]!.pending as never);
+    expect({ route: parseRoute(hash), canonical: canonicalHash(hash) }).toEqual(table[hash]!.default as never);
   });
 });

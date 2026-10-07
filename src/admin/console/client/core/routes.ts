@@ -41,11 +41,41 @@ export const workspaceRoutes = {
     ],
   },
 } as const;
+/**
+ * The operator console's own roots (operator spec §4). Kept apart from `workspaceRoutes` so participant parsing,
+ * which iterates that table, cannot reach them. Each view has its own feature key; the page factory gets the view.
+ */
+export const operatorRoutes = {
+  access: {
+    label: "用户与授权", defaultView: "accounts",
+    views: [
+      { view: "accounts", key: "accessAccounts", label: "帐号" },
+      { view: "groups", key: "accessGroups", label: "用户组" },
+      { view: "agents", key: "accessAgents", label: "Agent 目录" },
+    ],
+  },
+  supply: { label: "供给", defaultView: "offer", views: [{ view: "offer", key: "provisions", label: "平台供给" }] },
+  rooms: { label: "群接入", defaultView: "inbox", views: [{ view: "inbox", key: "rooms", label: "群接入" }] },
+  health: {
+    label: "运行与健康", defaultView: "exceptions",
+    views: [
+      { view: "exceptions", key: "healthExceptions", label: "需要处理" },
+      { view: "runs", key: "healthRuns", label: "运行记录" },
+      { view: "diagnostics", key: "healthDiagnostics", label: "诊断" },
+      { view: "schedules", key: "healthSchedules", label: "定时任务" },
+      { view: "announcements", key: "healthAnnouncements", label: "主动广播" },
+    ],
+  },
+} as const;
+export type OperatorRoot = keyof typeof operatorRoutes;
+export type OperatorRoute = {
+  [Root in OperatorRoot]: { page: "feature"; root: Root } & Pick<(typeof operatorRoutes)[Root]["views"][number], "view" | "key">;
+}[OperatorRoot];
 export type WorkspaceRoot = keyof typeof workspaceRoutes;
 export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot];
-export type FeatureRoute = WorkspaceRoute | { page: "feature"; root: "account"; key: "account" }
+export type FeatureRoute = WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" }
   | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
   | FeatureRoute | { page: "task"; id: string } | { page: "home" } | { page: "not-found" };
@@ -56,6 +86,7 @@ export type Route = { page: "list"; selected: string | null } | { page: "new" } 
  * reload keeps it, and otherwise parses like `operator`.
  */
 export type Audience = "operator" | "participant" | "pending";
+/** The pre-operator-console table: what a caller that does not name an audience, and the pending state, still get. */
 
 const notFound = (): Route => ({ page: "not-found" });
 const privateTaskId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -68,8 +99,43 @@ function identifier(encoded: string, query = false): string | null {
   } catch { return null; }
 }
 const personalTasksRoute = (): Route => ({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" });
-export function parseRoute(hash: string, audience: Audience = "operator"): Route {
-  if (audience !== "operator" && hash === "#home") return { page: "home" };
+const operatorTarget = (root: OperatorRoot, view: string): Route => {
+  const child = operatorRoutes[root].views.find(item => item.view === view)!;
+  return { page: "feature", root, view: child.view, key: child.key } as OperatorRoute;
+};
+const sameWorkspaceView = (hash: string, root: "tasks", views: Record<string, OperatorRoute["view"]>): string | null => {
+  const match = new RegExp("^#" + root + "/([a-z-]+)$").exec(hash);
+  return match && views[match[1]!] ? views[match[1]!]! : null;
+};
+/** Operator audience: new roots, plus the deterministic mapping of every old operator spelling (spec §4.6). */
+function parseOperatorRoute(hash: string): Route {
+  if (hash === "" || hash === "#") return operatorTarget("access", "accounts");
+  for (const root of Object.keys(operatorRoutes) as OperatorRoot[]) {
+    const group = operatorRoutes[root];
+    if (hash === "#" + root) return operatorTarget(root, group.defaultView);
+    for (const child of group.views) if (hash === `#${root}/${child.view}`) return operatorTarget(root, child.view);
+  }
+  if (hash === "#agents" || hash === "#agents/new" || /^#agents\?selected=[^&#]*$/.test(hash)) return operatorTarget("access", "agents");
+  const agent = /^#agents\/([^/?#]+?)(\/edit)?$/.exec(hash);
+  if (agent) return identifier(agent[1]!) === null || agent[1] === "new" ? notFound() : operatorTarget("access", "agents");
+  const exact: Record<string, [OperatorRoot, string]> = {
+    "#platform": ["access", "accounts"], "#platform/accounts": ["access", "accounts"], "#accounts": ["access", "accounts"],
+    "#platform/user-groups": ["access", "groups"], "#groups": ["access", "groups"],
+    "#platform/shared-resources": ["supply", "offer"], "#provisions": ["supply", "offer"],
+    "#installations": ["rooms", "inbox"], "#resources/destinations": ["rooms", "inbox"],
+    "#overview": ["health", "exceptions"], "#tasks/overview": ["health", "exceptions"],
+    "#runs": ["health", "runs"], "#telemetry": ["health", "diagnostics"], "#routines": ["health", "schedules"], "#announcements": ["health", "announcements"],
+  };
+  const target = exact[hash] ?? (() => {
+    const view = sameWorkspaceView(hash, "tasks", { history: "runs", diagnostics: "diagnostics", schedules: "schedules", announcements: "announcements" });
+    return view === null ? undefined : (["health", view] as [OperatorRoot, string]);
+  })();
+  // Everything else from the old tenant workspace has no operator home: a recoverable not-found, never a silent reset.
+  return target ? operatorTarget(target[0], target[1]) : notFound();
+}
+export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy"): Route {
+  if (audience === "operator") return parseOperatorRoute(hash);
+  if (audience !== "legacy" && hash === "#home") return { page: "home" };
   if (audience === "participant") {
     if (hash === "" || hash === "#") return { page: "home" };
     if (hash === "#tasks" || hash === "#tasks/mine" || hash === "#personalTasks") return personalTasksRoute();
@@ -113,15 +179,16 @@ export const agentWorkspaceHash = (id: string): string => {
   return identifier(encoded) === null || id === "new" ? "#not-found" : "#agents/" + encoded;
 };
 /** Unknown input is deliberately discarded, never retained as a return URL. */
-export function routeHash(route: Route, audience: Audience = "operator"): string {
+export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"): string {
   switch (route.page) {
     case "home": return "#home";
     case "list": return agentListHash(route.selected);
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
-    case "feature": return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "agents" ? agentWorkspaceHash(route.id) : `#${route.root}/${route.view}`;
+    case "feature": if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : root === "supply" || root === "rooms" ? "#" + root : `#${root}/${route.view}`; }
+      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "agents" ? agentWorkspaceHash(route.id) : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id;
     case "not-found": return "#not-found";
   }
 }
-export const canonicalHash = (hash: string, audience: Audience = "operator"): string => routeHash(parseRoute(hash, audience), audience);
+export const canonicalHash = (hash: string, audience: Audience | "legacy" = "legacy"): string => routeHash(parseRoute(hash, audience), audience);

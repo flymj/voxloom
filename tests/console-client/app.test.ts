@@ -6,14 +6,19 @@ describe("real Console app bundle", () => {
     const h = await harness(operator ? { stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined } : {});
     if (operator) { h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick(); }
     else await h.login("home");
-    expect(h.location.hash).toBe(operator ? "#agents" : "#home");
-    const account = h.button("我的账号");
-    expect(account.ancestors().some(node => node.className === "topbar")).toBe(operator);
+    expect(h.location.hash).toBe(operator ? "#access/accounts" : "#home");
     const nav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
     const labels = nav.querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""));
-    expect(labels).toEqual(operator ? ["Agents", "任务", "资源", "个人资源"] : ["首页", "我的任务", "个人资源", "我的账号"]);
-    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(operator);
+    expect(labels).toEqual(operator ? ["用户与授权", "供给", "群接入", "运行与健康"] : ["首页", "我的任务", "个人资源", "我的账号"]);
+    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     expect(new Set(labels).size).toBe(labels.length);
+    if (operator) {
+      // The operator has no account of their own to manage: the top bar offers the switch instead.
+      expect(h.root.querySelectorAll("button").some(node => node.textContent === "我的账号")).toBe(false);
+      expect(h.button("切换到个人账号").ancestors().some(node => node.className === "topbar")).toBe(true);
+      return;
+    }
+    const account = h.button("我的账号");
     const agents = h.button(operator ? "Agents" : "首页"), before = h.calls.length;
     account.click(); await tick();
     expect(h.location.hash).toBe("#account");
@@ -143,10 +148,9 @@ describe("real Console app bundle", () => {
       return undefined;
     } });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
-    h.button("平台管理").click(); await tick();
     expect(h.calls.some(call => call.path.endsWith("/users"))).toBe(true);
     expect(h.calls.some(call => call.path.endsWith("/invitations"))).toBe(true);
-    h.button("共享资源").click(); await tick();
+    h.button("供给").click(); await tick();
     expect(h.calls.some(call => call.path.endsWith("/provisions"))).toBe(true);
     h.store.set("voxloom.console.logout-epoch", "other-login"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" });
     pending.resolve(Response.json({ revision: 1, providers: [{ providerId: "private-provider", label: "Obsolete platform record" }], channels: [] })); await tick();
@@ -194,7 +198,8 @@ describe("real Console app bundle", () => {
   test("operator identity cannot load personal knowledge management data", async () => {
     const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
-    h.button("资源").click(); await tick();
+    h.location.hash = "#resources/libraries"; await tick();
+    expect(h.root.textContent).toContain("未找到页面");
     expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(false);
   });
 
@@ -435,16 +440,15 @@ describe("real Console app bundle", () => {
     expect(h.root.getAttribute("aria-busy")).toBe("true");
     expect(h.location.hash).not.toContain("fake-fragment-operator");
     expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature"))).toBe(false);
-    for (const label of ["帐号管理", "用户组", "平台供给", "退出登录", "Fake Agent"]) expect(h.root.textContent).not.toContain(label);
+    for (const label of ["用户与授权", "运行与健康", "平台操作者", "退出登录", "Fake Agent"]) expect(h.root.textContent).not.toContain(label);
     expect(h.root.textContent).not.toContain("fake-fragment-operator");
     gate.resolve(Response.json({ operator: true, user: null }));
     await tick();
     // Platform navigation and private reads appear only after verification.
     expect(h.root.getAttribute("aria-busy")).toBe("false");
-    expect(h.calls.some(call => call.path === "/api/admin/v1/agents")).toBe(true);
-    for (const label of ["平台管理", "退出登录", "平台操作者"]) expect(h.root.textContent).toContain(label);
-    h.button("平台管理").click(); await tick();
-    for (const label of ["帐号管理", "用户组", "共享资源"]) expect(h.root.textContent).toContain(label);
+    for (const label of ["用户与授权", "供给", "退出登录", "平台操作者"]) expect(h.root.textContent).toContain(label);
+    h.button("用户组").click(); await tick();
+    expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === "accessGroups")).toBe(true);
     expect(h.root.textContent).not.toContain("fake-fragment-operator");
   });
 
@@ -835,7 +839,7 @@ test("a fragment credential arriving in an already-open console document is cons
   // Same-document arrival: the console document is already live at this origin.
   h.location.hash = "#token=fake-operator-only-credential";
   await tick();
-  expect(h.root.textContent).toContain("Agents");
+  expect(h.root.textContent).toContain("用户与授权");
   expect(h.location.hash).not.toContain("token=");
   expect(h.calls.some(call => call.path.endsWith("/session") && new Headers(call.init.headers).get("authorization") === "Bearer fake-operator-only-credential")).toBe(true);
   expect(h.store.get("voxloom.console.token")).toBe("fake-operator-only-credential");

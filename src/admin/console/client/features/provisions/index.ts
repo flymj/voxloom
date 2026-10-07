@@ -172,32 +172,31 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
         ...catalog.kbs.map(kb => ({ key: "kb:" + kb.kbId, label: kb.name, kind: "checkbox" as const, section: "kbs", meta: kb.kbId + " · " + kb.docs + " 篇", ...(kb.queryable ? {} : { tag: "暂不可查询" }) })),
         ...missing.map(id => ({ key: "kb:" + id, label: id, kind: "checkbox" as const, section: "kbs", meta: id, tag: "未在目录中" })),
       ];
-      const groupFields = available.map(g => ({ key: "group:" + g.groupId, label: g.name, kind: "checkbox" as const, section: "groups" }));
       const initial: Record<string, string | boolean> = { knowledgeId: start.knowledgeId, label: start.label, sourceAccountId: start.sourceAccountId };
       for (const f of kbFields) initial[f.key] = start.kbIds.includes(f.key.slice(3));
-      for (const f of groupFields) initial[f.key] = start.groupIds.includes(f.key.slice(6));
       open({ id: "provision-knowledge", title: k ? "编辑知识库供给 · " + k.knowledgeId : "新增知识库供给", sections: {
         kbs: { title: "知识库", hint: "来自源账号的知识库目录；勾选后才会下发。", filterable: true },
-        groups: { title: "下发用户组", hint: "只下发给这些用户组的成员；不勾选则暂不下发。", filterable: true },
       }, fields: [
         { key: "knowledgeId", label: "供给 ID", required: true, disabled: !!k, hint: "小写字母、数字或连字符，创建后不可修改。" },
         { key: "label", label: "名称", required: true },
         { key: "sourceAccountId", label: "源账号", kind: "select", options: sourceOptions, required: true },
-        ...kbFields, ...groupFields,
+        ...kbFields,
       ], initial, validate(v) {
         if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(text(v, "knowledgeId"))) return "供给 ID 须为 1–64 位小写字母、数字或连字符。";
         if (text(v, "label").length > 200) return "名称过长。";
         if (!text(v, "sourceAccountId")) return "请选择源账号。";
         const kbs = kbFields.filter(f => v[f.key] === true).length;
         if (kbs < 1 || kbs > 64) return "请勾选 1–64 个知识库。";
-        if (groupFields.filter(f => v[f.key] === true).length > 64) return "最多选择 64 个用户组。";
         return null;
       }, async submit(v) {
         const id = k?.knowledgeId ?? text(v, "knowledgeId");
-        const kbIds = kbFields.filter(f => v[f.key] === true).map(f => f.key.slice(3)), groupIds = groupFields.filter(f => v[f.key] === true).map(f => f.key.slice(6));
+        const kbIds = kbFields.filter(f => v[f.key] === true).map(f => f.key.slice(3)), groupIds = [...start.groupIds];
         await write("/provisions/knowledge/" + encodeURIComponent(id), { label: text(v, "label"), sourceAccountId: text(v, "sourceAccountId"), kbIds, groupIds },
-          `保存知识库供给 ${id}？将把 ${kbIds.length} 个知识库按受限令牌下发给 ${groupIds.length} 个用户组的成员；移出的成员会失去访问。`, epoch, "PUT");
+          `保存知识库供给 ${id}？将把 ${kbIds.length} 个知识库按受限令牌下发给 ${groupIds.length} 个用户组的成员（用户组在“用户与授权”中设置，此处保持不变）。`, epoch, "PUT");
       } });
+      // The groups are read-only here: the group grants a provision from 用户与授权.
+      const shown = el("div", "panel"), line = el("p", "hint", "下发用户组：" + (start.groupIds.map(groupLabel).join("、") || "未下发") + "（只读）");
+      shown.append(line, button("在用户与授权中管理用户组", () => { if (current()) ctx.navigate("#access/groups"); }, "text-btn")); editor.append(shown);
       if (catalog.error) editor.append(note(catalog.error + "；选择的知识库不会被改动。"));
       else if (start.sourceAccountId && !catalog.kbs.length) editor.append(note("该账号尚无知识库。"));
       // A source change reloads the catalog for the new account, keeping the draft.
@@ -206,7 +205,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
         if (!target || target.id !== "provision-knowledge-sourceAccountId" || target.value === start.sourceAccountId) return;
         const read = (key: string) => form!.node.querySelector("#provision-knowledge-" + key) as HTMLInputElement | null;
         const draft: KnowledgeSeed = { knowledgeId: k?.knowledgeId ?? read("knowledgeId")?.value ?? "", label: read("label")?.value ?? "", sourceAccountId: target.value,
-          kbIds: kbFields.filter(f => read(f.key)?.checked).map(f => f.key.slice(3)), groupIds: groupFields.filter(f => read(f.key)?.checked).map(f => f.key.slice(6)) };
+          kbIds: kbFields.filter(f => read(f.key)?.checked).map(f => f.key.slice(3)), groupIds: start.groupIds };
         clearForm(); void knowledgeForm(k, draft);
       });
     } finally { switching = false; }
