@@ -1,4 +1,4 @@
-import { button, el, icon, input } from "../../ui/dom.ts";
+import { button, el, icon, input, select } from "../../ui/dom.ts";
 import type { TaskCounts, TaskView } from "./model.ts";
 import { relativeTime } from "./badge.ts";
 import { taskBadgeNode } from "./badge-view.ts";
@@ -16,7 +16,7 @@ export function attentionNotice(count: number, apply: () => void): HTMLElement {
   box.append(line, go); return box;
 }
 
-export interface ToolbarOptions { filter: TaskFilter; counts: TaskCounts | null; query: string; pick(filter: TaskFilter): void; search(query: string): void }
+export interface ToolbarOptions { filter: TaskFilter; counts: TaskCounts | null; query: string; facets?: { source: string; agent: string; initiator: string; caller: string; agents: ReadonlyArray<readonly [string, string]>; change(key: "source" | "agent" | "initiator", value: string): void }; pick(filter: TaskFilter): void; search(query: string): void }
 export function taskToolbar(options: ToolbarOptions): HTMLElement {
   const tools = el("div", "task-tools"), filters = el("nav", "filters");
   filters.setAttribute("aria-label", "任务筛选");
@@ -26,10 +26,23 @@ export function taskToolbar(options: ToolbarOptions): HTMLElement {
     if (options.counts) item.append(el("span", "count", String(options.counts[key])));
     filters.append(item);
   }
+  const facets = el("div", "task-facets");
+  if (options.facets) {
+    const values = options.facets;
+    for (const [key, label, choices] of [
+      ["source", "来源", [["", "全部来源"], ...Object.entries(sources)]],
+      ["agent", "Agent", [["", "全部 Agent"], ...values.agents]],
+      ["initiator", "发起者", [["", "全部发起者"], ["self", values.caller]]],
+    ] as const) {
+      const control = select("task-filter-" + key, choices, values[key]);
+      control.setAttribute("aria-label", "按" + label + "筛选");
+      control.addEventListener("change", () => values.change(key, control.value)); facets.append(control);
+    }
+  }
   const search = el("label", "search"), box = input("task-search", options.query, "search");
   box.setAttribute("placeholder", "在已加载的任务中搜索"); box.setAttribute("aria-label", "搜索我的任务"); box.setAttribute("maxlength", "100");
   box.addEventListener("input", () => options.search(box.value));
-  search.append(icon("search"), box); tools.append(filters, search); return tools;
+  search.append(icon("search"), box); tools.append(filters, facets, search); return tools;
 }
 
 /** Client-side search over the loaded list: title and request text. */
@@ -52,10 +65,11 @@ export function taskLink(href: string, open: () => void): HTMLAnchorElement {
   return link;
 }
 
-export function taskRow(task: TaskView, agentName: string | undefined, selected: boolean, open: () => void): HTMLAnchorElement {
+export function taskRow(task: TaskView, agentName: string | undefined, selected: boolean, open: () => void, caller = "本人"): HTMLAnchorElement {
   const row = taskLink("#tasks/" + task.id, open), title = el("span", "task-row-title"), copy = el("span", "grow");
   row.className = selected ? "task-row active" : "task-row";
   if (selected) row.setAttribute("aria-current", "true");
-  copy.append(el("strong", "", task.title || "（未命名任务）"), el("p", "", agentName ? sources[task.source] + " · " + agentName : sources[task.source]));
-  title.append(copy); if (task.rehearsal) title.append(rehearsalBadge()); row.append(title, taskBadgeNode(task), el("span", "time", relativeTime(task.createdAt))); return row;
+  copy.append(el("strong", "", task.title || "（未命名任务）"));
+  title.title = task.title;
+  title.append(copy); if (task.rehearsal) title.append(rehearsalBadge()); row.append(title, el("span", "task-cell", sources[task.source]), el("span", "task-cell", caller), el("span", "task-cell", agentName ?? "助手"), taskBadgeNode(task), el("span", "time", relativeTime(task.createdAt))); return row;
 }

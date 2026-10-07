@@ -15,15 +15,15 @@ import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type Ta
 const pageSize = 20;
 const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents";
 /** Filter and search survive the remount that every row selection causes; they are per signed-in user. */
-const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number } = { owner: undefined, filter: "all", query: "", limit: pageSize };
+const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number; source: string; agent: string; initiator: string } = { owner: undefined, filter: "all", query: "", limit: pageSize, source: "", agent: "", initiator: "" };
 const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
 
 export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): FeaturePage {
   const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status(), mode = el("div", "rehearsal-slot");
   node.dataset.design = "v2";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
-  if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; memory.limit = pageSize; }
-  let disposed = false, loading = false, acting = false, epoch = 0, renderEpoch = 0, scrolled = false;
+  if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; memory.limit = pageSize; memory.source = memory.agent = memory.initiator = ""; }
+  let disposed = false, loading = false, acting = false, selecting = false, epoch = 0, renderEpoch = 0;
   let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = "result";
   let names = new Map<string, string>(), namesLoaded = false;
   let rowsBox: HTMLElement | null = null, foot: HTMLElement | null = null, detailBox: HTMLElement | null = null, shownDetail: string | null = null;
@@ -41,14 +41,14 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   /** The task the right-hand detail shows: the routed one, else the chosen / first visible row. */
   function selected(): TaskView | null {
     if (taskId !== undefined) return detail;
-    const visible = (list ?? []).filter(item => matchesQuery(item, memory.query));
+    const visible = (list ?? []).filter(matchesFilters);
     const task = visible.find(item => item.id === chosen) ?? visible[0] ?? null; chosen = task?.id ?? null; return task;
   }
   function target() { return selected()?.id ?? null; }
   /** One command at a time. A 409 means the view was stale: reload it and say so. */
   async function command(path: string, body: unknown, validate?: () => string | null, confirmText?: string) {
     const id = target();
-    if (!current() || acting || loading || !id) return;
+    if (!current() || acting || loading || selecting || !id) return;
     const invalid = validate?.() ?? null; if (invalid) { message.textContent = invalid; return; }
     acting = true; lock(true); message.textContent = "正在提交…";
     const ticket = epoch;
@@ -68,7 +68,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   let retryDraft: { signature: string; key: string } | null = null;
   async function restart(messageText: string) {
     const task = selected(), input = messageText.trim();
-    if (!current() || acting || loading || !task || task.state !== "failed" || task.revokedAt !== null || !owner || operator) return;
+    if (!current() || acting || loading || selecting || !task || task.state !== "failed" || task.revokedAt !== null || !owner || operator) return;
     if (!input || new TextEncoder().encode(input).length > 65536) { message.textContent = "请输入任务内容，最多 65536 字节。"; return; }
     acting = true; lock(true);
     message.textContent = "正在检查助手并提交新任务…";
@@ -97,6 +97,20 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
     cancel: () => { void command("/cancel", {}, undefined, "取消后任务不再继续，已进行的操作不会自动撤回。确认取消？"); },
     go: hash => { if (current() && !loading) ctx.navigate(hash); },
   };
+  const caller = ctx.session.user?.displayName || ctx.session.user?.username || "本人";
+  const matchesFilters = (task: TaskView) => matchesQuery(task, memory.query) && (!memory.source || task.source === memory.source) && (!memory.agent || agentKey(task.agent) === memory.agent) && (!memory.initiator || task.owner === owner);
+  async function chooseTask(item: TaskView) {
+    if (!current() || loading || acting) return;
+    if (!ctx.replaceSubviewHash) { ctx.navigate("#tasks/" + item.id); return; }
+    taskId = chosen = item.id; detail = item; selecting = true; renderEpoch++; tab = "result";
+    ctx.replaceSubviewHash("#tasks/" + item.id); renderRegion(true);
+    const selectionEpoch = renderEpoch;
+    try {
+      const full = taskView(await ctx.request(base + "/" + item.id), owner!, item.id);
+      if (!current() || selectionEpoch !== renderEpoch || chosen !== item.id) return;
+      detail = full; selecting = false; renderEpoch++; renderRegion(true);
+    } catch { if (current() && selectionEpoch === renderEpoch) { selecting = false; renderEpoch++; renderRegion(true); message.textContent = "任务详情读取失败，请重新读取。"; } }
+  }
   const agentName = (task: TaskView) => names.get(agentKey(task.agent));
   /** Tells the truth about what is loaded: a recent window, searched locally, extendable up to the server's cap. */
   function renderFoot(shown: number) {
@@ -113,12 +127,14 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
   }
   function renderRegion(forceDetail: boolean) {
     if (!rowsBox || !foot || !detailBox) return;
-    const visible = (list ?? []).filter(item => matchesQuery(item, memory.query)), task = selected(), viewEpoch = renderEpoch;
+    const visible = (list ?? []).filter(matchesFilters), task = selected(), viewEpoch = renderEpoch;
+    const scrollTop = rowsBox.scrollTop;
     if (task !== null && !liveStates.includes(task.state)) terminalTasks.delete(task.id + "@" + task.revision);
     scrub(rowsBox); rowsBox.replaceChildren();
     if (listFailed) rowsBox.append(listEmpty("任务列表暂时无法读取", "请点击右上角“重新读取我的任务”。"));
     else if (!visible.length) rowsBox.append(listEmpty("没有匹配的任务", "换个关键词，或切换任务筛选。"));
-    for (const item of visible) rowsBox.append(taskRow(item, agentName(item), item.id === task?.id, () => { if (current() && !loading && viewEpoch === renderEpoch) ctx.navigate("#tasks/" + item.id); }));
+    for (const item of visible) rowsBox.append(taskRow(item, agentName(item), item.id === task?.id, () => { if (current() && !loading && viewEpoch === renderEpoch) void chooseTask(item); }, caller));
+    rowsBox.scrollTop = scrollTop;
     renderFoot(visible.length);
     if (!forceDetail && (task?.id ?? null) === shownDetail) return;
     scrub(detailBox); detailBox.replaceChildren(); shownDetail = task?.id ?? null;
@@ -146,7 +162,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       if (!current() || !alive()) throw new Error("Stream view closed");
       return eventPage(value);
     }, onTerminal: () => { const key = traceId + "@" + task.revision; if (terminalTasks.has(key)) return; terminalTasks.add(key); void refresh("任务已结束，已刷新。"); } };
-    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: true, trace, events, publish }));
+    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: !selecting, trace, events, publish }));
   }
   function render() {
     scrub(content); content.replaceChildren(); rowsBox = foot = detailBox = null; shownDetail = null;
@@ -156,13 +172,13 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       content.append(empty); return;
     }
     if (counts && counts.attention > 0) content.append(attentionNotice(counts.attention, () => pick("attention")));
-    content.append(taskToolbar({ filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } }));
+    content.append(taskToolbar({ facets: { source: memory.source, agent: memory.agent, initiator: memory.initiator, caller, agents: [...names.entries()], change: (key, value) => { if (!current()) return; memory[key] = value; renderRegion(false); } }, filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } }));
     const workspace = el("section", "task-workspace"), left = el("div", "task-list"), head = el("div", "table-head");
-    head.setAttribute("aria-hidden", "true"); head.append(el("span", "", "任务 / 来源"), el("span", "", "状态"), el("span", "", "更新"));
+    head.setAttribute("aria-hidden", "true"); for (const label of ["任务", "来源", "发起者", "Agent", "状态", "更新"]) head.append(el("span", "", label));
     rowsBox = el("div", "task-rows"); foot = el("div", "list-foot"); detailBox = el("article", "detail"); detailBox.setAttribute("aria-label", "任务详情");
     left.append(head, rowsBox, foot); workspace.append(left, detailBox); content.append(workspace);
     renderRegion(true);
-    if (taskId !== undefined && !scrolled) { scrolled = true; detailBox.scrollIntoView?.({ block: "nearest" }); }
+
   }
   function pick(filter: TaskFilter) { if (!current() || loading || acting || memory.filter === filter) return; memory.filter = filter; memory.limit = pageSize; void refresh(); }
   async function refresh(notice = "") {

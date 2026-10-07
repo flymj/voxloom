@@ -661,6 +661,11 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       },
       notify: message => { guard(); notice(message); },
       navigate: hash => { guard(); void navigate(hash); },
+      replaceSubviewHash: hash => {
+        guard();
+        if (value.key !== "personalTasks" || !/^#tasks\/[a-f0-9-]{36}$/.test(hash)) return;
+        currentHash = hash; activeFeatureRoute = hash; replaceHash(hash);
+      },
       openEditor: async options => {
         guard();
         if (leave.pending) throw new Error("当前页面正在切换，请等待完成后再打开编辑器。");
