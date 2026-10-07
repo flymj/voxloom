@@ -1,0 +1,160 @@
+// agent_self.schedule_*: gates, receipts and destination rules at the stub-link level.
+import { afterEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
+import { runScheduleOperation } from "../src/accounts/personal-tools/self-schedule.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import type { SelfExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cleanup(); } catch { /* best effort */ } } });
+const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 400; i += 1) { if (await check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
+const ctx = () => ({ signal: new AbortController().signal, deadlineAt: Date.now() + 30_000 });
+const daily = { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" };
+
+describe("runScheduleOperation gates", () => {
+  const harness = () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "self-schedule-unit-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
+    const request = (provider: "web" | "dingtalk" | "routine" = "web") => ({
+      source: { provider, connectionScope: "s", conversationId: "c", messageId: "m" }, agent: { ownerAccountId: B, agentId: "agent-1", revision: 4 },
+    });
+    const run = (op: Parameters<typeof runScheduleOperation>[0]["operation"], args: unknown, extra: { userId?: string; provider?: "web" | "dingtalk" | "routine" } = {}) =>
+      runScheduleOperation({ store: control.schedules(), request: request(extra.provider), userId: extra.userId ?? A, requestId: "req-1", operation: op, args, now: Date.parse("2026-10-07T00:00:00Z") });
+    return { run, store: () => control.schedules() };
+  };
+  test("every operation is refused for a routine-origin run, even with invalid args", async () => {
+    const h = harness();
+    for (const op of ["schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const) {
+      await expect(h.run(op, {}, { provider: "routine" })).rejects.toMatchObject({ code: "self_scheduled_run" });
+    }
+  });
+  test("create receipt, list, update, pause/resume, history and delete; the Agent is the task's own, shared or not", async () => {
+    const h = harness();
+    const created = await h.run("schedule_create", { message: "daily check", schedule: daily }) as Record<string, unknown>;
+    expect(created).toMatchObject({ revision: 1, destination: { kind: "task_page" }, next_run_at: "2026-10-07T09:00:00+08:00" });
+    expect(String(created.summary)).toContain("每天 09:00");
+    const id = created.schedule_id as string;
+    expect(await h.run("schedule_list", {})).toMatchObject({ schedules: [{ schedule_id: id, revision: 1, enabled: true, next_run_at: "2026-10-07T09:00:00+08:00" }] });
+    expect(await h.run("schedule_update", { schedule_id: id, expected_revision: 1, patch: { message: "other" } })).toEqual({ schedule_id: id, revision: 2, enabled: true, next_run_at: "2026-10-07T09:00:00+08:00" });
+    await expect(h.run("schedule_pause", { schedule_id: id, expected_revision: 1 })).rejects.toMatchObject({ code: "self_stale_revision" });
+    expect(await h.run("schedule_pause", { schedule_id: id, expected_revision: 2 })).toEqual({ schedule_id: id, revision: 3, enabled: false, next_run_at: null });
+    expect(await h.run("schedule_resume", { schedule_id: id, expected_revision: 3 })).toMatchObject({ revision: 4, enabled: true });
+    expect(await h.run("schedule_history", { schedule_id: id })).toEqual({ schedule_id: id, runs: [] });
+    expect(await h.run("schedule_delete", { schedule_id: id, expected_revision: 4 })).toMatchObject({ schedule_id: id, enabled: false, next_run_at: null });
+    expect(await h.run("schedule_list", {})).toEqual({ schedules: [] });
+  });
+  test("schedule_history reports a pending occurrence", async () => {
+    const h = harness();
+    const created = await h.run("schedule_create", { message: "m", schedule: daily }) as { schedule_id: string };
+    const at = h.store().get(A, created.schedule_id)!.nextRunAt!;
+    h.store().materializeDue(at + 10);
+    expect(await h.run("schedule_history", { schedule_id: created.schedule_id })).toMatchObject({ runs: [{ outcome: "pending", reason: null, request_id: null }] });
+  });
+  test("a foreign schedule id is self_unavailable for every operation and never reveals existence", async () => {
+    const h = harness();
+    const mine = await h.run("schedule_create", { message: "m", schedule: daily }) as { schedule_id: string };
+    for (const [op, args] of [["schedule_update", { expected_revision: 1, patch: { message: "x" } }], ["schedule_pause", { expected_revision: 1 }], ["schedule_resume", { expected_revision: 1 }],
+      ["schedule_delete", { expected_revision: 1 }], ["schedule_history", {}]] as const) {
+      await expect(h.run(op, { schedule_id: mine.schedule_id, ...args }, { userId: B })).rejects.toMatchObject({ code: "self_unavailable" });
+      await expect(h.run(op, { schedule_id: randomUUID(), ...args }, { userId: B })).rejects.toMatchObject({ code: "self_unavailable" });
+    }
+    expect(await h.run("schedule_list", {}, { userId: B })).toEqual({ schedules: [] });
+  });
+  test("destination rules: conversation is refused with self_unavailable; extra or identity keys are invalid", async () => {
+    const h = harness();
+    await expect(h.run("schedule_create", { message: "m", schedule: daily, destination: "conversation" }, { provider: "dingtalk" })).rejects.toMatchObject({ code: "self_unavailable" });
+    await expect(h.run("schedule_create", { message: "m", schedule: daily, destination: "task_page" }, { provider: "dingtalk" })).resolves.toMatchObject({ destination: { kind: "task_page" } });
+    for (const bad of [{ message: "m", schedule: daily, agentId: "x" }, { message: "m", schedule: daily, destination: { kind: "conversation", conversationId: "c" } }, { message: "", schedule: daily },
+      { message: "m", schedule: { kind: "interval", everySeconds: 60 } }, { message: "m", schedule: { kind: "once", at: "2020-01-01T00:00:00Z" } }]) {
+      await expect(h.run("schedule_create", bad)).rejects.toMatchObject({ code: "self_invalid_input" });
+    }
+  });
+  test("the 21st schedule is refused with self_schedule_limit", async () => {
+    const h = harness();
+    for (let i = 0; i < 20; i += 1) await h.run("schedule_create", { message: `m${i}`, schedule: daily });
+    await expect(h.run("schedule_create", { message: "extra", schedule: daily })).rejects.toMatchObject({ code: "self_schedule_limit" });
+  });
+});
+
+function stub() {
+  const state = { self: null as SelfExecutionPort | null, await: Promise.withResolvers<{ status: string }>() };
+  const link: PersonalExecutorLink = {
+    isLive: () => true,
+    dispatchRun: async (a) => { state.self = a.self ?? null; return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
+    resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }),
+    runStatus: async () => ({ status: "completed" }), cancelRun: async () => {}, awaitRun: () => state.await.promise, releaseRun: () => {},
+  };
+  return { state, link };
+}
+function fixture(owner = A) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-self-schedule-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+    { providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:1", apiKey: "key", apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+  ] });
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
+  const s = stub();
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+    execution: { paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId), executor: { link: () => s.link, boundaryVerified: () => true } },
+  });
+  cleanups.push(() => service.close());
+  service.executorCallbacks();
+  const start = async () => {
+    const id = (await service.createTask(A, { agent: { ownerAccountId: owner, agentId: agent.agentId, revision: agent.revision }, input: "Task", idempotencyKey: randomUUID() })).request.requestId;
+    await until(() => s.state.self !== null);
+    return { id, port: s.state.self! };
+  };
+  const notes = async (id: string) => (await service.trace(A, id, { after: 0, limit: 200 })).steps.filter(step => step.kind === "task.self_management");
+  return { service, start, notes, agent };
+}
+
+describe("schedule_* through the service port", () => {
+  test("admitting the same occurrence twice returns the same task and creates one", async () => {
+    const f = fixture();
+    const input = { scheduleId: randomUUID(), scheduledFor: Date.parse("2026-10-08T01:00:00Z"), agent: { ownerAccountId: A, agentId: f.agent.agentId, revision: f.agent.revision }, input: "run the check" };
+    const first = await f.service.admitScheduledTask(A, input);
+    const second = await f.service.admitScheduledTask(A, input);
+    expect(second.request.requestId).toBe(first.request.requestId);
+    expect(first.request.source).toMatchObject({ provider: "routine", connectionScope: `routine:${input.scheduleId}` });
+    expect((await f.service.tasks(A, 50)).filter((t: { request: { requestId: string } }) => t.request.requestId === first.request.requestId)).toHaveLength(1);
+    const other = await f.service.admitScheduledTask(A, { ...input, scheduledFor: input.scheduledFor + 86_400_000 });
+    expect(other.request.requestId).not.toBe(first.request.requestId);
+  });
+  test("create stores the task's own Agent, notes carry keys only, describe lists the ops", async () => {
+    const f = fixture(B); // shared Agent: schedules are still allowed
+    const { id, port } = await f.start();
+    const created = await port.invoke("schedule_create" as never, { message: "very secret text", schedule: daily }, ctx()) as { schedule_id: string; next_run_at: string };
+    expect(f.service.schedules().get(A, created.schedule_id)).toMatchObject({ ownerAccountId: B, agentId: f.agent.agentId, createdFromRequestId: id, message: "very secret text" });
+    await port.invoke("schedule_pause" as never, { schedule_id: created.schedule_id, expected_revision: 1 }, ctx());
+    const notes = await f.notes(id);
+    expect(notes.map(n => n.detail)).toEqual([
+      { operation: "schedule_create", outcome: "applied", schedule_id: created.schedule_id, next_run_at: created.next_run_at },
+      { operation: "schedule_pause", outcome: "applied", schedule_id: created.schedule_id },
+    ]);
+    expect(JSON.stringify(notes)).not.toContain("very secret");
+    const view = await port.invoke("describe", {}, ctx()) as { available_operations: string[] };
+    expect(view.available_operations).toEqual(expect.arrayContaining(["schedule_create", "schedule_list", "schedule_history"]));
+  });
+  test("refusals are recorded for mutating operations", async () => {
+    const f = fixture();
+    const { id, port } = await f.start();
+    await expect(port.invoke("schedule_create" as never, { message: "m", schedule: { kind: "daily", time: "99:00" } }, ctx())).rejects.toMatchObject({ code: "self_invalid_input" });
+    await expect(port.invoke("schedule_pause" as never, { schedule_id: randomUUID(), expected_revision: 1 }, ctx())).rejects.toMatchObject({ code: "self_unavailable" });
+    expect((await f.notes(id)).map(n => n.detail)).toEqual([
+      { operation: "schedule_create", outcome: "refused", code: "self_invalid_input" },
+      { operation: "schedule_pause", outcome: "refused", code: "self_unavailable" },
+    ]);
+  });
+});

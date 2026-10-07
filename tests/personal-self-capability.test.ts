@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { inProcess } from "@aerie/agent-core";
 import { LinkError } from "../src/executor/link-protocol.ts";
-import { SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
+import { SCHEDULE_OPERATIONS, SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
 import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID, type SelfCapabilityRun } from "../src/executor/self-capability.ts";
 
 const clientId = "voxloom:self-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config"] }],
+  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: SELF_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
@@ -33,7 +33,7 @@ test("describe round-trips through the admitted run and a Runtime continuation",
     async invoke(runRef, operation, args) { calls.push({ runRef, operation, args }); return described; },
   });
   expect(provider.namespace).toBe("agent_self");
-  expect(Object.keys(provider.operations)).toEqual(["describe", "update_config"]);
+  expect(Object.keys(provider.operations)).toEqual(["describe", "update_config", ...SCHEDULE_OPERATIONS]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
 });
@@ -55,6 +55,21 @@ test("update_config validates strict args, round-trips and rejects forbidden key
   expect(calls).toHaveLength(1);
   await expect(createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke() { return described; } })
     .invoke(context(), "update_config", good)).rejects.toMatchObject({ code: "self_failed" });
+});
+
+test("schedule operations validate strict args and round-trip; identity keys are invalid input", async () => {
+  const record = run();
+  const calls: Array<{ operation: string; args: Record<string, unknown> }> = [];
+  const state = { schedule_id: "33333333-3333-4333-8333-333333333333", revision: 2, enabled: false, next_run_at: null };
+  const provider = createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke(_ref, operation, args) { calls.push({ operation, args }); return state; } });
+  const id = state.schedule_id;
+  expect(await provider.invoke(context(), "schedule_pause", { schedule_id: id, expected_revision: 1 })).toEqual(state);
+  expect(calls).toEqual([{ operation: "schedule_pause", args: { schedule_id: id, expected_revision: 1 } }]);
+  for (const [op, bad] of [["schedule_pause", { schedule_id: "nope", expected_revision: 1 }], ["schedule_pause", { schedule_id: id, expected_revision: 1, userId: "x" }],
+    ["schedule_create", { message: "m", schedule: {}, agentId: "other" }], ["schedule_history", { schedule_id: id, limit: 21 }], ["schedule_update", { schedule_id: id, expected_revision: 1, patch: {} }]] as const) {
+    await expect(provider.invoke(context(), op, bad)).rejects.toMatchObject({ code: "self_invalid_input" });
+  }
+  expect(calls).toHaveLength(1);
 });
 
 test("unknown, forged, disabled, finished and conflicting identities are refused without calling the host", async () => {

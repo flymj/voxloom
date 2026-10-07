@@ -36,9 +36,16 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 4. 把结果里的 `current_revision` / `agent_revision`、已安装或已启用的技能名原样告诉用户，并说明：技能的变更只对之后的新运行生效，当前这次运行的技能不变。
 5. 出错时按下面“被拒绝时怎么告诉用户”转告；`self_stale_revision` 时重新 list 后再向用户确认。
 
-## 其他操作（定时任务）
+## 定时任务（schedule_*）
 
-定时任务（schedule_*）在不同部署中可能不可用，以 describe 返回的 `available_operations` 为准；没有出现在其中就不要尝试，也不要承诺用户能做到。
+用户说“每天 9 点跑一次这个检查”“下周一提醒我”时使用；`describe` 的 `available_operations` 里有 `schedule_*` 才可用。到点后系统会以一个普通的个人任务运行（在任务页可见，标记为定时任务），按创建者当时有效的账号和权限执行。定时触发的运行本身不能再管理定时任务（`self_scheduled_run`）。
+
+1. 创建前先把计划摘要（做什么、什么时候、哪个时区）向用户确认。时间按 `schedule` 里的 `timezone` 解释，默认 `Asia/Shanghai`；用户的时间有歧义时先问清时区。
+2. `schedule_create`：`message` 是到点要执行的指令；`schedule` 为 `{kind:"once",at}`、`{kind:"interval",everySeconds(不小于 900),startAt?}`、`{kind:"daily",time:"HH:mm"}` 或 `{kind:"weekly",time:"HH:mm",daysOfWeek:[0-6]}`，可带 `timezone`。`destination` 目前只有 `task_page`（结果显示在任务页）；`conversation` 不可用。每人最多 20 个。
+3. 把返回的 `schedule_id`、`next_run_at`、`summary` 原样告诉用户。
+4. `schedule_list` 取得每个计划的 `revision`；`schedule_update`、`schedule_pause`、`schedule_resume`、`schedule_delete` 都需要 `schedule_id` 和 `expected_revision`。删除前先向用户确认。`self_stale_revision` 时重新 `schedule_list` 再确认。
+5. `schedule_history` 看最近的运行记录：`created` 表示已创建任务（附 `request_id`），`skipped` 表示被跳过及原因（如 `agent_unavailable`、`model_unavailable`、`user_disabled`、`missed_while_down`）。
+6. 超出上限返回 `self_schedule_limit`：告诉用户先删除不用的。找不到的 `schedule_id` 一律是 `self_unavailable`，不要猜测别人的计划。
 
 ## 回执
 
@@ -54,6 +61,7 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 | `self_scheduled_run` | 本次运行由定时任务触发 | 定时触发的运行不能修改自己；请用户在普通对话中提出修改。 |
 | `self_stale_revision` | Agent 在此期间被更新 | 配置已被更新；先重新调用 describe 看最新版本，再向用户确认后重试。 |
 | `self_model_unavailable` | 所选模型当前不可用 | 该模型现在不可用；请用户换一个可用的模型。 |
+| `self_schedule_limit` | 定时任务已达 20 个上限 | 先删除不用的定时任务再创建。 |
 | `self_unavailable` | 此部署或此次运行未开放该能力 | 当前环境没有开放这项能力；不要绕过，也不要尝试用其他工具达成同样的修改。 |
 
 遇到上述任一代码，用上面的意思如实转告，不要重试同一个被拒绝的操作，不要尝试通过其他途径绕过限制。

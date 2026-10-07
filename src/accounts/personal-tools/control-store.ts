@@ -4,6 +4,7 @@ import { isAsyncFunction, isProxy } from "node:util/types";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
+import { PERSONAL_SCHEDULE_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
   type PersonalAuthoritativeOperation, type PersonalAuthoritativeRequest, type PersonalCandidate,
@@ -126,7 +127,7 @@ function storagePath(platformRoot: string, readOnly = false): string {
 
 // Current schema is v6. Only the exact v4 -> v5 approvals rebuild and the additive v5 -> v6 auth-session table below are
 // migrated; v1/v2/v3 and unknown versions are never dropped or silently reinterpreted.
-const SCHEMA = `
+const SCHEMA_V8 = `
 CREATE TABLE personal_accounts (
   user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws','github')),
   counter INTEGER NOT NULL DEFAULT 0 CHECK(counter BETWEEN 0 AND 9007199254740991),
@@ -301,16 +302,21 @@ const MIGRATE_V7_TO_V8 = `
 PRAGMA defer_foreign_keys=ON;
 CREATE TEMP TABLE account_migration AS SELECT * FROM personal_accounts;
 DROP TABLE personal_accounts;
-${SCHEMA.slice(SCHEMA.indexOf("CREATE TABLE personal_accounts"), SCHEMA.indexOf("CREATE TABLE personal_requests"))}
+${SCHEMA_V8.slice(SCHEMA_V8.indexOf("CREATE TABLE personal_accounts"), SCHEMA_V8.indexOf("CREATE TABLE personal_requests"))}
 INSERT INTO personal_accounts SELECT * FROM account_migration;
 DROP TABLE account_migration;
 CREATE TEMP TABLE auth_migration AS SELECT * FROM personal_auth_sessions;
 DROP TABLE personal_auth_sessions;
-${SCHEMA.slice(SCHEMA.indexOf("CREATE TABLE personal_auth_sessions"), SCHEMA.indexOf("PRAGMA user_version"))}
+${SCHEMA_V8.slice(SCHEMA_V8.indexOf("CREATE TABLE personal_auth_sessions"), SCHEMA_V8.indexOf("PRAGMA user_version"))}
 INSERT INTO personal_auth_sessions SELECT * FROM auth_migration;
 DROP TABLE auth_migration;
 PRAGMA user_version=8;
 `;
+/** v8 -> v9: purely additive personal schedules. */
+const MIGRATE_V8_TO_V9 = `${PERSONAL_SCHEDULE_SCHEMA}
+PRAGMA user_version = 9;
+`;
+const SCHEMA = SCHEMA_V8.replace("PRAGMA user_version = 8;", PERSONAL_SCHEDULE_SCHEMA + "PRAGMA user_version = 9;");
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -456,6 +462,7 @@ export class PersonalControlStore {
    */
   readonly #rehearsal: boolean;
   readonly #db: Database;
+  #schedules: PersonalScheduleStore | null = null;
   readonly #isUserEnabled: (userId: string) => boolean;
 
   static open(platformRoot: string, options: PersonalControlStoreOptions): PersonalControlStore {
@@ -471,11 +478,12 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
           if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
           if (version >= 4 && version <= 7) database.exec(MIGRATE_V7_TO_V8);
+          if (version >= 4 && version <= 8) database.exec(MIGRATE_V8_TO_V9);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -519,14 +527,21 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version === 4 || version === 5 || version === 6 || version === 7) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version === 4 || version === 5 || version === 6 || version === 7 || version === 8) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 8) fail("UNAVAILABLE");
+        if (version !== 9) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
         throw error;
       }
+    });
+  }
+  /** Personal schedules share this database; every method of the returned store is scoped by user id. */
+  schedules(): PersonalScheduleStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#schedules ??= new PersonalScheduleStore(this.#db);
     });
   }
   close(): void { guarded(() => {

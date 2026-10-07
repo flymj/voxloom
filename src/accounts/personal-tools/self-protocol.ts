@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { agentCreateObjectSchema } from "../../domain.ts";
 
-export type SelfOperation = "describe" | "update_config";
+export const SCHEDULE_OPERATIONS = ["schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const;
+export type ScheduleOperation = (typeof SCHEDULE_OPERATIONS)[number];
+export type SelfOperation = "describe" | "update_config" | ScheduleOperation;
 export interface SelfExecutionPort {
   invoke(operation: SelfOperation, args: Record<string, unknown>, context: {
     signal: AbortSignal; deadlineAt: number | null;
@@ -10,7 +12,7 @@ export interface SelfExecutionPort {
 
 export const SELF_ERROR_CODES = [
   "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_stale_revision", "self_model_unavailable",
-  "self_unavailable", "self_cancelled", "self_timed_out", "self_failed",
+  "self_unavailable", "self_schedule_limit", "self_cancelled", "self_timed_out", "self_failed",
 ] as const;
 export type SelfErrorCode = (typeof SELF_ERROR_CODES)[number];
 
@@ -31,7 +33,30 @@ export const selfUpdateConfigArgsSchema = z.object({
   patch: selfConfigPatchSchema,
 }).strict();
 export type SelfConfigPatch = z.output<typeof selfConfigPatchSchema>;
+const scheduleId = z.string().uuid();
+const expectedRevision = z.number().int().positive();
+export const scheduleCreateArgsSchema = z.object({
+  message: z.string().min(1).max(8_192),
+  schedule: z.record(z.string(), z.unknown()),
+  destination: z.enum(["task_page", "conversation"]).optional(),
+}).strict();
+export const scheduleUpdateArgsSchema = z.object({
+  schedule_id: scheduleId, expected_revision: expectedRevision,
+  patch: z.object({
+    message: z.string().min(1).max(8_192).optional(), schedule: z.record(z.string(), z.unknown()).optional(),
+    destination: z.enum(["task_page", "conversation"]).optional(),
+  }).strict().refine(value => Object.values(value).some(entry => entry !== undefined), "empty_patch"),
+}).strict();
+export const scheduleRevisionArgsSchema = z.object({ schedule_id: scheduleId, expected_revision: expectedRevision }).strict();
+export const scheduleHistoryArgsSchema = z.object({ schedule_id: scheduleId, limit: z.number().int().min(1).max(20).optional() }).strict();
 export const selfInvocationSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("schedule_create"), args: scheduleCreateArgsSchema }).strict(),
+  z.object({ operation: z.literal("schedule_list"), args: z.object({}).strict() }).strict(),
+  z.object({ operation: z.literal("schedule_update"), args: scheduleUpdateArgsSchema }).strict(),
+  z.object({ operation: z.literal("schedule_pause"), args: scheduleRevisionArgsSchema }).strict(),
+  z.object({ operation: z.literal("schedule_resume"), args: scheduleRevisionArgsSchema }).strict(),
+  z.object({ operation: z.literal("schedule_delete"), args: scheduleRevisionArgsSchema }).strict(),
+  z.object({ operation: z.literal("schedule_history"), args: scheduleHistoryArgsSchema }).strict(),
   z.object({ operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
   z.object({ operation: z.literal("update_config"), args: selfUpdateConfigArgsSchema }).strict(),
 ]);
@@ -57,7 +82,22 @@ export const selfUpdateConfigResultSchema = z.object({
   effective: z.literal("future_run"),
   changed: z.array(z.enum(SELF_CONFIG_KEYS)).min(1).max(SELF_CONFIG_KEYS.length),
 }).strict();
-export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema]);
+const iso = z.string().min(20).max(40);
+export const scheduleCreateResultSchema = z.object({
+  schedule_id: scheduleId, next_run_at: iso.nullable(), summary: z.string().max(400), destination: z.object({ kind: z.literal("task_page") }).strict(), revision: z.number().int().min(1),
+}).strict();
+export const scheduleStateResultSchema = z.object({ schedule_id: scheduleId, revision: z.number().int().min(1), enabled: z.boolean(), next_run_at: iso.nullable() }).strict();
+export const scheduleListResultSchema = z.object({ schedules: z.array(z.object({
+  schedule_id: scheduleId, revision: z.number().int().min(1), enabled: z.boolean(), summary: z.string().max(400), next_run_at: iso.nullable(), message: z.string().max(200),
+}).strict()).max(20) }).strict();
+export const scheduleHistoryResultSchema = z.object({ schedule_id: scheduleId, runs: z.array(z.object({
+  scheduled_for: iso, outcome: z.enum(["pending", "created", "skipped"]), reason: z.string().max(64).nullable(), request_id: z.string().max(128).nullable(),
+}).strict()).max(20) }).strict();
+export const scheduleResultSchemas = {
+  schedule_create: scheduleCreateResultSchema, schedule_list: scheduleListResultSchema, schedule_update: scheduleStateResultSchema, schedule_pause: scheduleStateResultSchema,
+  schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
+} as const;
+export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigResultSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;
 

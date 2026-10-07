@@ -53,12 +53,12 @@ const deps = (over: Record<string, unknown> = {}) => ({ uid: () => admin(), boot
 const recover = (root: string, d = deps(), dryRun = false) => runPersonalRecover({ root, userId: A, provider: "dws", dryRun }, d);
 const busy = (root: string) => { const s = open(root); try { s.claimProvider(A, "dws", "auth", NOW + 10); return false; } catch { return true; } finally { s.close(); stores.pop(); } };
 
-describe("schema v8", () => {
-  test("fresh database is v8 with nullable evidence columns", () => {
+describe("schema v9", () => {
+  test("fresh database is v9 with nullable evidence columns", () => {
     const root = tmp(); open(root).accounts(A);
     const db = new Database(dbFile(root));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
       const columns = (db.query("PRAGMA table_info(personal_process_intents)").all() as Array<{ name: string; notnull: number }>);
       for (const name of ["os_pgid", "os_start_fingerprint", "os_boot_id", "os_boot_time_ms"]) expect(columns.find((c) => c.name === name)?.notnull).toBe(0);
     } finally { db.close(); }
@@ -67,11 +67,11 @@ describe("schema v8", () => {
   test("migrates an actual v6 database keeping rows, evidence NULL for old intents", () => {
     const { root } = crashed(synthetic());
     const db = new Database(dbFile(root));
-    db.exec("ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint;"
+    db.exec("DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint;"
       + "ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; PRAGMA user_version=6;");
     db.close();
     const migrated = open(root);
-    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 8 }]);
+    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 9 }]);
     expect(evidenceRow(root)).toMatchObject({ phase: "spawned", supervisor_handle: "supervisor-handle-0001", os_pgid: null, os_start_fingerprint: null, os_boot_id: null, os_boot_time_ms: null });
     expect(rows(root, "PRAGMA foreign_key_check")).toEqual([]);
     migrated.close(); stores.pop();
@@ -81,7 +81,7 @@ describe("schema v8", () => {
     expect(recover(root, deps({ bootTimeMs: () => LATER_BOOT })).code).toBe("recovered");
   });
 
-  test.each([9, 10, 99])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([10, 11, 99])("refuses schema version %s without clobbering the database", async (version) => {
     const { root } = crashed(null);
     const db = new Database(dbFile(root)); db.exec(`PRAGMA user_version=${version}`); db.close();
     const before = await Bun.file(dbFile(root)).bytes();

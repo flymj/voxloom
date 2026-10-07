@@ -134,7 +134,9 @@ export function buildPersonalAgentRun(options: {
     const owned = options.agent.ownerAccountId === options.self.userId;
     let defaultProviderSkills = false;
     try { defaultProviderSkills = resolveDefaultProviderSkillRootsForRoot(options.paths.root).length > 0; } catch { /* bundle not deployed */ }
+    const scheduleId = sourceProvider === "routine" ? /^routine:([0-9a-f-]{36})$/u.exec(options.source?.connectionScope ?? "")?.[1] : undefined;
     self = {
+      ...(scheduleId === undefined ? {} : { scheduleId }),
       displayName: definition.displayName, agentId: definition.agentId, revision: definition.revision, modelId,
       thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
       knowledgeBaseCount: definition.knowloomKbs.length, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
