@@ -83,7 +83,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); actionIds?: string[]; dwsHost?: boolean } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -121,11 +121,13 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(options.machines === undefined ? {} : { machines: options.machines }),
+    ...(options.invokeAgentSkills === undefined ? {} : { invokeAgentSkills: options.invokeAgentSkills }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: (options.actionIds ?? ["dws.doc.search", "dws.todo.self.create"]) as PersonalActionId[] }),
     ...(options.nativeCliOwner !== undefined ? { nativeCliOwner: options.nativeCliOwner } : {}),
     ...(options.dwsHost ? { dws: { create: (store: PersonalControlStore) => createDwsProviderRuntime({ platformRoot: root, store }) } } : {}),
-    ...(options.invokeAgentSkills === undefined ? {} : { invokeAgentSkills: options.invokeAgentSkills }),
-    execution: { paths, executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
+    execution: { paths, executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.dedicated === undefined ? {} : { dedicated: () => options.dedicated!() ? { link: () => server === null ? null : observed, boundaryVerified: options.boundary ?? (() => true) } : null }),
+      boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
   cleanups.push(() => service.close());
 
@@ -619,6 +621,25 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(darkWire.nativeCliGuidance).toBeUndefined();
     expect(policyOf(darkWire)).toEqual([...actionIds].sort());
     dark.proxy.stop();
+  }, 180_000);
+
+  test("a dedicated target keeps native CLI unavailable even with a pinned local-mode owner", async () => {
+    let dedicated = true;
+    const actionIds = ["dws.doc.search", "a1.workitem.get", "acode.project.get"];
+    const f = await fixture({ mode: "local", spawn: false, boundary: () => true,
+      scripts: { "NATIVE-DEDICATED": [ASK] }, nativeCliOwner: A, actionIds, dwsHost: true, dedicated: () => dedicated });
+    await f.spawnExecutor();
+    const created = await f.service.createTask(A, f.input("NATIVE-DEDICATED"));
+    await f.until(created.request.requestId, waitingInput);
+    const wire = f.calls.dispatchArgs[0]!;
+    expect(wire.nativeCliGuidance).toBeUndefined();
+    expect((wire.personal as { policyInput: { allowedActionIds: string[] } }).policyInput.allowedActionIds).toEqual([...actionIds].sort());
+    const call = () => f.service.executorCallbacks()!.nativeCli!({ runRef: f.calls.runRefs[0]! }, "dws", ["doc", "search"], { signal: new AbortController().signal });
+    expect(await call()).toMatchObject({ status: "failed", reason: "native_cli_requires_single_user_local_mode" });
+    // Removing the live dedicated configuration cannot widen this already-dispatched run's captured target.
+    dedicated = false;
+    expect(await call()).toMatchObject({ status: "failed", reason: "native_cli_requires_single_user_local_mode" });
+    f.proxy.stop();
   }, 180_000);
 
   test("a resolver pin re-evaluates the single-user invariant on every native call", async () => {

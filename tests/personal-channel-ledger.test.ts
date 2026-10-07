@@ -543,6 +543,23 @@ describe("parked intake (pending_binding)", () => {
     for (const id of ids) expect(l.listDeliveries({ intakeId: id })).toEqual([]);
   });
 
+  test("expiry and the per-identity cap clear parked private images with the text", () => {
+    const root = tmp(); const l = ledger(root);
+    const image = { mime: "image/png", filename: "private.png", dataBase64: "AQID" };
+    const ids = Array.from({ length: 6 }, (_, index) => {
+      clock += 1;
+      return parked(l, { messageId: `image-${index}`, images: [image] });
+    });
+    const db = raw(root);
+    const stored = (id: string) => db.query("SELECT body,images_json FROM intake WHERE intake_id=?").get(id);
+    expect(stored(ids[0]!)).toEqual({ body: null, images_json: null });
+    expect(stored(ids[1]!)).toMatchObject({ images_json: JSON.stringify([image]) });
+    clock += TTL;
+    l.expireParkedIntake({ now: clock, limit: 10 });
+    for (const id of ids) expect(stored(id)).toEqual({ body: null, images_json: null });
+    db.close();
+  });
+
   test("prune keeps parked rows until they expire", () => {
     const l = ledger(tmp());
     const a = parked(l, { messageId: "a" });

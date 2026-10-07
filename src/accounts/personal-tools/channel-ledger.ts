@@ -670,7 +670,7 @@ export class ChannelTaskLedger {
         .run(expiresAt, now, id);
       // A sender that stays unbound cannot grow private text without limit: older parked rows of this exact identity expire now.
       this.#db.query(
-        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,updated_at=? WHERE intake_id IN (
+        `UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id IN (
            SELECT intake_id FROM intake WHERE state='settled' AND outcome='pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?
            ORDER BY received_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
       ).run(now, row.client_id, row.corp_id, row.subject_kind, row.subject_id, PARKED_PER_IDENTITY);
@@ -716,7 +716,7 @@ export class ChannelTaskLedger {
       const rows = this.#db.query<IntakeRow, [number, number]>(
         `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND outcome='pending_binding' AND expires_at<=? ORDER BY received_at, rowid LIMIT ?`,
       ).all(at, limit);
-      const update = this.#db.query("UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,updated_at=? WHERE intake_id=?");
+      const update = this.#db.query("UPDATE intake SET outcome='rejected',reason='binding_expired',body=NULL,images_json=NULL,updated_at=? WHERE intake_id=?");
       return rows.map((r) => { update.run(now, r.intake_id); return intakeView({ ...r, outcome: "rejected", reason: "binding_expired", updated_at: now }); });
     });
   }

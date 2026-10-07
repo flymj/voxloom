@@ -674,10 +674,11 @@ export async function startAdminConsole(options: {
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths, executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
-          link: () => personalDispatchLink(executorLink), boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }),
+          link: () => personalDispatchLink(executorLink),
+          boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }),
           dedicated: (userId) => {
             const verifier = dedicatedVerifiers.get(userId);
-            return verifier === undefined ? null : { link: () => dedicatedLinks.get(userId) ?? null, boundaryVerified: verifier };
+            return verifier === undefined ? null : { link: () => personalDispatchLink(dedicatedLinks.get(userId) ?? null), boundaryVerified: verifier };
           },
           requireDedicated: () => computeRequireDedicated({ channelTaskAccess: readSettings(options.paths).channelTaskAccess, poolReason: executorPool.reason }),
         } },
