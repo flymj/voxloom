@@ -40,11 +40,14 @@ export interface NativeCliHostOptions {
 const DEFAULT_LIFETIME_MS = 120_000;
 const SELECTOR_PART = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/;
 const HOST_PRE_START = new Set(["INVALID_INPUT", "NOT_READY", "CANCELLED", "START_DENIED"]);
-/** Heuristic redaction of credential-looking assignments in native stdout/stderr, including quoted and JSON forms. */
-const CREDENTIAL_KEY = "[A-Za-z0-9_.-]*(?:token|secret|password|passwd|credential|api[_-]?key)[A-Za-z0-9_.-]*";
-const CREDENTIAL_ASSIGNMENT = new RegExp(`(["']?${CREDENTIAL_KEY}["']?\\s*[:=]\\s*["']?)([^\\s"'\\\\,;]+)`, "gi");
-const CREDENTIAL_BEARER = /(authorization\s*[:=]\s*["']?)bearer\s+([^\s"'\\,;]+)/gi;
-const SECRET_VALUE = new RegExp(`["']?${CREDENTIAL_KEY}["']?\\s*[:=]\\s*["']?([A-Za-z0-9._~+/-]{16,})["']?`, "gi");
+/** Match whole credential labels, never metadata such as tokenCount or passwordResetRequired. */
+const CREDENTIAL_KEY = "(?:token|(?:access|refresh|id|auth|oauth|session)[_-]?token|(?:app|client)[_-]?secret|secret|password|passwd|credential|api[_-]?key)";
+/** Capped or interrupted output can stop inside a quoted credential, including after an escape. */
+const CREDENTIAL_ASSIGNMENT = new RegExp(String.raw`(?<![A-Za-z0-9_.-])(["']?${CREDENTIAL_KEY}["']?\s*[:=]\s*)("(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|[^\s"'\\,;]+)`, "gi");
+const CREDENTIAL_BEARER = /(?<![A-Za-z0-9_.-])(["']?authorization["']?\s*[:=]\s*["']?)bearer\s+([^\s"'\\,;]+)/gi;
+/** Vendor-specific field names are read only from credential files, then their exact values are masked in output. */
+const STORED_CREDENTIAL_KEY = "[A-Za-z0-9_.-]*(?:token|secret|password|passwd|credential|api[_-]?key)[A-Za-z0-9_.-]*";
+const SECRET_VALUE = new RegExp(`["']?${STORED_CREDENTIAL_KEY}["']?\\s*[:=]\\s*["']?([A-Za-z0-9._~+/-]{16,})["']?`, "gi");
 
 function refused(reason: string): NativeCliOutcome {
   return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason };
@@ -54,7 +57,10 @@ function dropInvocationDir(launch: { invocationDir?: string | null } | undefined
   if (launch?.invocationDir) try { rmSync(launch.invocationDir, { recursive: true, force: true }); } catch { /* best effort */ }
 }
 function redact(text: string, secrets: readonly string[] = []): string {
-  let safe = text.replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]").replace(CREDENTIAL_BEARER, "$1Bearer [redacted]");
+  let safe = text.replace(CREDENTIAL_ASSIGNMENT, (_match, label: string, value: string) => {
+    const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : "";
+    return `${label}${quote}[redacted]${quote}`;
+  }).replace(CREDENTIAL_BEARER, "$1Bearer [redacted]");
   for (const secret of secrets) if (secret) safe = safe.replaceAll(secret, "[redacted]");
   return safe;
 }

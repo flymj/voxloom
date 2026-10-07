@@ -46,6 +46,7 @@ MODE=$(cat "$D/mode" 2>/dev/null || echo ok)
 case "$MODE" in
   fail) echo "boom" >&2; exit 3 ;;
   slow) echo $$ > "$D/parent.pid"; sleep 30 & echo $! > "$D/child.pid"; wait ;;
+  output-only) printf '%s' ${quoteSh(echoLine ?? "")}; exit 0 ;;
 esac
 case "$1 $2" in
   "--profile "*) shift 2 ;;
@@ -163,6 +164,60 @@ describe("native CLI host: personal environment", () => {
       expect(outcome.stdout).not.toContain(secret);
     }
     expect(outcome.stdout).toContain("[redacted]");
+  });
+
+  test("ordinary credential-related metadata remains intact and valid JSON", async () => {
+    const metadata = {
+      total_tokens: 1200, tokenCount: 3, secretary: "Alice", passwordResetRequired: false,
+      not_a_token: "public-label", has_api_key: true, publicCredential: "login-state",
+      id: "0123456789abcdef0123456789abcdef", title: "Token usage report",
+    };
+    const f = fixture({ echo: JSON.stringify(metadata) });
+    const outcome = await f.run(USER_A, ["doc", "search"]);
+    expect(outcome.status).toBe("completed");
+    const line = outcome.stdout.split("\n").find(value => value.startsWith('{"total_tokens":'))!;
+    expect(line).toBe(JSON.stringify(metadata));
+    expect(JSON.parse(line)).toEqual(metadata);
+  });
+
+  test("complete credential labels redact snake-case and camelCase JSON values", async () => {
+    const credentials = {
+      accessToken: "access-token-value", refresh_token: "refresh-token-value", idToken: "id-token-value",
+      authToken: "auth-token-value", oauth_token: "oauth-token-value", sessionToken: "session-token-value",
+      clientSecret: "client-secret-value", app_secret: "app-secret-value", apiKey: "api-key-value",
+      password: "password with spaces", passwd: "passwd-value", credential: "credential-value",
+    };
+    const f = fixture({ echo: JSON.stringify(credentials) });
+    const outcome = await f.run(USER_A, ["doc", "search"]);
+    expect(outcome.status).toBe("completed");
+    for (const value of Object.values(credentials)) expect(outcome.stdout).not.toContain(value);
+    const line = outcome.stdout.split("\n").find(value => value.startsWith('{"accessToken":'))!;
+    expect(Object.values(JSON.parse(line))).toEqual(Array(Object.keys(credentials).length).fill("[redacted]"));
+  });
+
+  test.each([
+    '{"password":"synthetic-password-prefix',
+    '{"password":"synthetic-password-prefix\\',
+    '{"password":"synthetic-password-prefix\\"tail\\',
+    "password='synthetic-password-prefix\\",
+    "password='synthetic-password-prefix\\'tail\\",
+  ])("interrupted quoted credentials redact through end of output: %s", async (output) => {
+    const f = fixture({ echo: output });
+    f.mode("output-only");
+    const outcome = await f.run(USER_A, ["doc", "search"]);
+    expect(outcome.status).toBe("completed");
+    expect(outcome.stdout).not.toContain("synthetic-password-prefix");
+    expect(outcome.stdout).not.toContain("tail");
+    expect(outcome.stdout).toContain("[redacted]");
+  });
+
+  test("quoted Authorization bearer values are redacted without matching longer field names", async () => {
+    const f = fixture({ echo: '{"authorization":"Bearer synthetic-bearer-value","preauthorization":"Bearer public-label"}' });
+    const outcome = await f.run(USER_A, ["doc", "search"]);
+    expect(outcome.status).toBe("completed");
+    expect(outcome.stdout).not.toContain("synthetic-bearer-value");
+    const line = outcome.stdout.split("\n").find(value => value.startsWith('{"authorization":'))!;
+    expect(JSON.parse(line)).toEqual({ authorization: "Bearer [redacted]", preauthorization: "Bearer public-label" });
   });
 
   test("A/B runs never mix: each child sees only its own user directory", async () => {

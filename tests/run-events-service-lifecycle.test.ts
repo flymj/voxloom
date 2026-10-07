@@ -77,6 +77,45 @@ test("web task persists authoritative final and completed state across service r
   expect(reopened.runEventLog.readPage(f.id, 0, 100).events.at(-1)?.event.kind).toBe("terminal");
 });
 
+const technicalContent = [
+  "Task: 79eb1b2d-610f-4b7f-9efa-48da930b1bfc",
+  "CP.RING_BUFFER_DECODE_MAXIMUM_WORKLOAD",
+  "Commit: 0123456789abcdef0123456789abcdef01234567",
+  "SHA256: " + "abcdef0123456789".repeat(4),
+  "https://example.test/runs/79eb1b2d-610f-4b7f-9efa-48da930b1bfc?model=pre-qwen3.8-max-2026-09-02-multimodal-think-prefill",
+  "The token count is 1200; the ticket is ISSUE-123; stream: ws://localhost:8080/events.",
+].join("\n");
+
+test("technical content survives streaming, final delivery and persisted replay verbatim", async () => {
+  const f = await fixture();
+  await f.send({ runRound: 1, batchSeq: 1, events: [
+    { kind: "body.delta", outputId: "answer", delta: technicalContent },
+    { kind: "body.commit", outputId: "answer", text: technicalContent },
+  ] });
+  f.done[0]!.resolve({ status: "completed", resultText: technicalContent });
+  await until(async () => (await f.service.task(f.user, f.id)).status === "completed");
+  expect((await f.service.task(f.user, f.id)).result?.text).toBe(technicalContent);
+  expect((await f.service.channelTaskOutcome(f.user, f.id)).resultText).toBe(technicalContent);
+  const events = f.service.runEventLog.readPage(f.id, 0, 100).events.map(e => e.event);
+  expect(events.filter(e => e.kind === "body.delta").map(e => e.delta).join("")).toBe(technicalContent);
+  expect(new RunEventLog(f.root).finalBody(f.id)).toBe(technicalContent);
+  f.service.close();
+  const reopened = new PersonalToolsService(f.options); cleanup.push(() => reopened.close());
+  expect((await reopened.task(f.user, f.id)).result?.text).toBe(technicalContent);
+  expect((await reopened.channelTaskOutcome(f.user, f.id)).resultText).toBe(technicalContent);
+});
+
+test("questions preserve code symbols and identifiers in the task, channel and event log", async () => {
+  const f = await fixture();
+  f.done[0]!.resolve({ status: "waiting", waitingStatus: "waiting_user", resultText: `\u0007${technicalContent}\u0085` });
+  await until(async () => (await f.service.task(f.user, f.id)).status === "waiting_for_input");
+  expect((await f.service.task(f.user, f.id)).question).toBe(technicalContent);
+  expect((await f.service.channelTaskOutcome(f.user, f.id)).question).toBe(technicalContent);
+  const questions = f.service.runEventLog.readPage(f.id, 0, 100).events.map(e => e.event).filter(e => e.kind === "question");
+  expect(questions).toHaveLength(1);
+  expect(questions[0]!.text).toBe(technicalContent);
+});
+
 test("failed execution has durable terminal without a channel coordinator", async () => {
   const f = await fixture();
   f.done[0]!.resolve({ status: "failed", resultText: "" });
