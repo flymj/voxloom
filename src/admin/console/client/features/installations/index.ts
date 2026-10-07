@@ -1,10 +1,10 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, el, field, note, select, status } from "../../ui/dom.ts";
+import { button, el, field, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker, type VisibleKb } from "../../ui/kb-picker.ts";
 import { parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
 import { installationEditorDefinition } from "./editor.ts";
-import { discovery, dreamJournal, type DreamJournal } from "./view.ts";
+import { dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), headActions = el("div", "buttons"), list = el("div", "object-list"), detail = el("div", "panel"), message = status(); node.dataset.feature = "installations"; node.dataset.design = "v2"; detail.hidden = true;
@@ -196,14 +196,32 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   }
   function render() {
     list.replaceChildren(); renderHeadActions();
+    const table = el("table", "agents-table fluid dense"), head = el("tr"), thead = el("thead"), body = el("tbody");
+    for (const label of ["会话", "渠道 / 连接", "Agent", "绑定状态", "操作"]) head.append(el("th", "", label));
+    thead.append(head);
+    const key = (item: { connectionId: string; conversationId: string }) => JSON.stringify([item.connectionId, item.conversationId]);
+    const bindings = new Map<string, Installation>();
     for (const item of rows) {
-      const row = el("article", "panel"); row.append(el("h2", "", conversations.find(c => c.connectionId === item.connectionId && c.conversationId === item.conversationId)?.displayName ?? item.conversationId), note(`${item.connectionId} · ${item.installationId} · ${item.state} · 修订 ${item.revision}`), note(`Agent ${agents.find(a => a.agentId === item.agentId)?.displayName ?? item.agentId} · ${item.agentRevisionPolicy} ${item.pinnedAgentRevision ?? ""}`), note("仓库：" + (repositories(item).map(r => `${workspaces.find(w => w.codingWorkspaceId === r.codingWorkspaceId)?.displayName ?? r.codingWorkspaceId} · ${r.accessMode} ${r.isDefault ? "默认" : ""}`).join("；") || "未授权")), control("更换绑定", () => { void edit(item); }), control("自省日志", () => { void journal(item); }, false));
-      if (item.state === "active" || item.state === "paused") row.append(control(item.state === "active" ? "暂停" : "恢复", () => { void action(item, item.state === "active" ? "pause" : "resume"); }));
-      if (item.state !== "unbound_retained") row.append(control("解绑并保留历史", () => { void action(item, "unbind"); }));
-      row.append(control(item.replyMode === "adaptive" ? "仅提及时回复" : "启用自适应回复", () => { void action(item, "reply-mode"); }), control(item.webAccessEnabled ? "关闭网页访问" : "启用网页访问", () => { void action(item, "web-access"); })); list.append(row);
+      const previous = bindings.get(key(item));
+      if (!previous || (previous.state === "unbound_retained" && item.state !== "unbound_retained") || (previous.state === item.state && item.revision > previous.revision)) bindings.set(key(item), item);
     }
-    if (!rows.length) list.append(note("尚无会话绑定；只列出非 public chat 的安装。"));
-    list.append(discovery(conversations, rows, conversation => { void edit(undefined, conversation); }));
+    const sessions = new Map(conversations.filter(c => c.provider !== "chat").map(c => [key(c), c]));
+    const keys = new Set([...sessions.keys(), ...bindings.keys()]);
+    for (const id of keys) {
+      const item = bindings.get(id), conversation = sessions.get(id), row = el("tr"), actions = el("td");
+      const state = !item || item.state === "unbound_retained" ? "未绑定" : item.state === "paused" ? "已绑定 · 已暂停" : "已绑定";
+      row.append(el("td", "", conversation?.displayName ?? item!.conversationId), el("td", "", (conversation?.provider ?? "") + " · " + (conversation?.connectionId ?? item!.connectionId)), el("td", "", item && item.state !== "unbound_retained" ? agents.find(a => a.agentId === item.agentId)?.displayName ?? item.agentId : "—"), el("td", "", state));
+      if (item) {
+        const menu = el("details", "row-menu"), summary = el("summary", "", "管理"); menu.append(summary);
+        menu.append(control("更换绑定", () => { void edit(item); }), control("自省日志", () => { void journal(item); }, false));
+        if (item.state === "active" || item.state === "paused") menu.append(control(item.state === "active" ? "暂停" : "恢复", () => { void action(item, item.state === "active" ? "pause" : "resume"); }));
+        if (item.state !== "unbound_retained") menu.append(control("解绑并保留历史", () => { void action(item, "unbind"); }));
+        menu.append(control(item.replyMode === "adaptive" ? "仅提及时回复" : "启用自适应回复", () => { void action(item, "reply-mode"); }), control(item.webAccessEnabled ? "关闭网页访问" : "启用网页访问", () => { void action(item, "web-access"); })); actions.append(menu);
+      } else if (conversation) actions.append(control("绑定", () => { void edit(undefined, conversation); }));
+      row.append(actions); body.append(row);
+    }
+    table.append(thead, body); list.append(tableScroll(table));
+    if (!keys.size) list.append(note("尚未发现会话。"));
   }
   const reload = button("重新读取", () => { void refresh(); });
   async function acceptLatest() {

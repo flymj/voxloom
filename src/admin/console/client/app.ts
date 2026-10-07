@@ -28,6 +28,7 @@ import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
+import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
 import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
 import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
@@ -50,6 +51,7 @@ const features = {
   ops: { label: "任务看板", create: createOpsPage, operatorOnly: false },
   targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
+  workAccounts: { label: "工作帐号", create: createPersonalResourcesPage, operatorOnly: false },
   account: { label: "我的账号", create: createPersonalAccountPage, operatorOnly: false },
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
   groups: { label: "用户组", create: createGroupsPage, operatorOnly: true },
@@ -500,8 +502,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     navigationButtons.clear();
     let agentsCount: HTMLElement | null = null;
     const entries = participant
-      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["account", features.account.label, "user"]] as const
-      : [["agents", "Agents", "agents"], ["tasks", workspaceRoutes.tasks.label, "board"], ["resources", workspaceRoutes.resources.label, "library"]] as const;
+      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["personal", "个人资源", "tool"], ["account", features.account.label, "user"]] as const
+      : [["agents", "Agents", "agents"], ["tasks", workspaceRoutes.tasks.label, "board"], ["resources", workspaceRoutes.resources.label, "library"], ["personal", "个人资源", "tool"]] as const;
     for (const [key, label, symbol] of entries) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); });
       control.prepend(icon(symbol));
@@ -593,6 +595,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (value.page === "not-found") return null;
     if (value.page !== "feature") return "config";
     if (value.root === "account") return "account";
+    if (value.root === "personal") return "personal";
     if (value.key === "personalTasks") return "tasks";
     if (value.root === "platform") return null;
     return "config";
@@ -606,6 +609,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         if (value.root === "account") return "我的账号";
         if (value.key === "personalTasks") return "我的任务";
         if (value.root === "platform") return "无权访问";
+        if (value.root === "personal") return "个人资源 / " + features[value.key].label;
         if (value.key === "agentWorkspace") return "创建与配置 Agent";
         return "创建与配置 Agent / " + (workspaceRoutes[value.root].views.find(child => child.key === value.key)?.label ?? features[value.key].label);
       }

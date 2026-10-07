@@ -1,28 +1,28 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
 import { button as domButton, el, field, note, sectionHeading, select, status, tableScroll } from "../../ui/dom.ts";
-import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
-import { isConflict, parseAnswer, parseBundle, parseCandidate, parseInstallations, parseKbs, parseKnowledge, parseReachable, parseReleases, safeText, validReleasePath, type Bundle, type Candidate, type Installation, type Kb, type Knowledge } from "./model.ts";
+import { createFeatureForm } from "../../ui/feature-form.ts";
+import { isConflict, parseBundle, parseCandidate, parseInstallations, parseKbs, parseKnowledge, parseReachable, parseReleases, safeText, validReleasePath, type Bundle, type Candidate, type Installation, type Kb, type Knowledge } from "./model.ts";
 
 type Form = ReturnType<typeof createFeatureForm>;
 type Conflict = { scope: string; kind: "candidate" | "bundle"; id: string; latest: Candidate | Bundle | null };
 export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "feature-page"), header = el("header", "page-head"), catalog = el("section", "panel"), privateSection = el("section", "panel");
   node.dataset.design = "v2";
-  const catalogMessage = status(), directory = el("div", "object-list"), releases = el("div"), queryHost = el("div"), answer = el("pre"); answer.id = "knowledge-answer";
+  const catalogMessage = status(), directory = el("div", "object-list"), releases = el("div");
   const selectorHost = el("div"), privateMessage = status(), records = el("div", "object-list"), editorHost = el("div"), conflictsHost = el("div");
   const catalogTitle = el("div", "panel-title"); catalogTitle.append(el("h2", "", "账号可见 KnowLoom 知识资源"));
-  catalog.append(catalogTitle, note("目录、查询和发布版本。此处不会自动为 Agent 绑定知识库。"), catalogMessage, directory, releases, queryHost, answer);
+  catalog.append(catalogTitle, note("目录与发布版本。此处不会自动为 Agent 绑定知识库。"), catalogMessage, directory, releases);
   const privateTitle = el("div", "panel-title"); privateTitle.append(el("h2", "", "会话实例知识：动态经验与静态副本"));
   privateSection.append(privateTitle, note("请显式选择目标实例；知识不会在实例间共享。"), selectorHost, privateMessage, records, conflictsHost, editorHost);
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "知识"));
-  titleWrap.append(titleLine, note("账号可见的 KnowLoom 资源目录；查询、发布导入与实例知识均需显式选择目标。"));
+  titleWrap.append(titleLine, note("账号可见的 KnowLoom 资源目录；发布导入与实例知识均需显式选择目标。"));
   header.append(titleWrap);
   node.append(header, catalog, privateSection);
-  let disposed = false, catalogEpoch = 0, queryEpoch = 0, scopeEpoch = 0, releaseEpoch = 0, renderEpoch = 0, selecting = 0, busy = false;
+  let disposed = false, catalogEpoch = 0, scopeEpoch = 0, releaseEpoch = 0, renderEpoch = 0, selecting = 0, busy = false;
   let kbs: Kb[] = [], installations: Installation[] = [], selected = "", data: Knowledge | null = null, releaseDir = "", releaseLabel = "";
-  let query: Form | null = null, editor: Form | null = null, editing: Candidate | null = null;
+  let editor: Form | null = null, editing: Candidate | null = null;
   const conflicts = new Map<string, Conflict>();
   const current = () => !disposed && ctx.isCurrent() && node.isConnected;
   function button(text: string, action: () => void) { const control = domButton(text, () => { if (current() && control.isConnected) action(); }); return control; }
@@ -34,50 +34,6 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
   const conflictKey = (kind: string, id: string) => selected + ":" + kind + ":" + id;
   function scoped(test: () => boolean): FeatureContext { return { ...ctx, isCurrent: current, guard() { ctx.guard(); if (!test()) throw error(); }, async request(url, options) { ctx.guard(); if (!test()) throw error(); const result = await ctx.request(url, options); if (!test()) throw error(); return result; } }; }
   function clearEditor() { editor?.dispose(); editor = null; editing = null; clear(editorHost); }
-  function buildQuery(initial: FormValues = {}, keepAnswer = false) {
-    query?.dispose(); clear(queryHost); if (!keepAnswer) answer.textContent = "";
-    const token = ++queryEpoch;
-    const live = () => current() && token === queryEpoch;
-    let completed: FormValues | null = null;
-    query = createFeatureForm(scoped(live), { id: "knowledge-query", title: "显式查询知识库", saveLabel: "执行查询", fields: [
-      { key: "targetSource", label: "查询目标输入方式", kind: "select", options: [["catalog", "从账号目录选择"], ["manual", "手动输入已有知识库"]] },
-      { key: "kb", label: "目录中的知识库", kind: "select", options: [["", "请选择知识库"], ...kbs.filter(kb => kb.queryable).map(kb => [kb.kbId, safeText(kb.name)] as [string, string])] },
-      { key: "manualKb", label: "手动知识库标识、唯一名称或授权路径", hint: "仅在手动输入方式下使用。目录为空或读取失败时仍可显式查询已有库；最终访问授权由服务端校验，不新增权限。" },
-      { key: "question", label: "问题", kind: "textarea", required: true },
-      { key: "mode", label: "查询模式", kind: "select", options: [["fast", "fast · 快速查询"], ["deep", "deep · 综合答案"], ["research", "research · 深入研究"]] },
-      { key: "topK", label: "检索条数（可选 1–50）", kind: "number", min: "1", max: "50", step: "1" },
-      { key: "retrievalOnly", label: "仅检索，不生成答案", kind: "checkbox", hint: "取消后执行答案查询，可能调用模型和知识服务；仅检索也会访问知识服务。" },
-    ], initial: { targetSource: "catalog", kb: "", mode: "fast", retrievalOnly: true, ...initial }, validate(values) {
-      const target = values.targetSource === "manual" ? String(values.manualKb).trim() : String(values.kb);
-      if (values.targetSource === "manual") { if (!target) return "请显式填写手动查询目标。"; }
-      else if (values.targetSource !== "catalog" || !kbs.some(kb => kb.kbId === target && kb.queryable)) return "请显式选择可查询的知识库，或切换到手动输入已有库。";
-      if (String(values.question).trim().length > 4000 || target.length > 512) return "问题最多 4000 字符，知识库标识最多 512 字符。";
-      const top = String(values.topK).trim(); return top && (!Number.isInteger(Number(top)) || Number(top) < 1 || Number(top) > 50) ? "检索条数必须是 1–50 的整数。" : null;
-    }, async submit(values, context) {
-      answer.textContent = "";
-      const body = { question: String(values.question).trim(), kb: values.targetSource === "manual" ? String(values.manualKb).trim() : String(values.kb), mode: String(values.mode), ...(String(values.topK).trim() ? { topK: Number(values.topK) } : {}), retrievalOnly: values.retrievalOnly === true };
-      try { const markdown = parseAnswer(await context.request("/knowloom/query", { method: "POST", body }), body.kb, body.question); if (live()) { answer.textContent = safeText(markdown); completed = values; } }
-      catch { throw error("查询未完成；未生成成功结果。请重试或核对知识服务状态。"); }
-    }, onSaved() { if (live() && completed) { buildQuery(completed, true); queryHost.append(note("查询已完成，完整结果显示如下；未创建或修改知识库。")); } } }); queryHost.append(query.node);
-  }
-  function updateQueryCatalog() {
-    const control = query?.node.querySelector<HTMLSelectElement>("#knowledge-query-kb"); if (!control) return;
-    const previous = control.value; clear(control);
-    for (const [value, label] of [["", "请选择知识库"], ...kbs.filter(kb => kb.queryable).map(kb => [kb.kbId, safeText(kb.name)])]) {
-      const option = el("option", "", label); option.value = value!; control.append(option);
-    }
-    control.value = kbs.some(kb => kb.queryable && kb.kbId === previous) ? previous : "";
-  }
-  async function leaveQuery(): Promise<boolean> {
-    const owner = query, token = queryEpoch;
-    if (!current() || owner?.isBusy()) return false;
-    if (!owner?.isDirty()) return true;
-    const snapshot = () => JSON.stringify(Array.from(owner.node.querySelectorAll<HTMLInputElement>("input,select,textarea")).map(control => [control.value, control.checked]));
-    const captured = snapshot();
-    const decision = await ctx.dialogs.ask("查询尚未执行", "离开不会执行查询或调用模型。请选择继续编辑，或放弃查询输入后离开。", [["stay", "继续编辑"], ["discard", "放弃并离开"]] as const, "stay");
-    if (!current() || queryEpoch !== token || query !== owner || owner.isBusy() || captured !== snapshot() || decision !== "discard") return false;
-    buildQuery(); return true;
-  }
   function renderCatalog() {
     clear(directory);
     if (!kbs.length) { directory.append(note("账号可见目录为空。")); return; }
@@ -95,7 +51,7 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
       row.append(name, id, el("td", "", safeText(kb.state)), el("td", "", String(kb.docs)), el("td", "", safeText(kb.recipe || "默认")), el("td", "", kb.queryable ? "可查询" : "当前不可查询"), action);
       body.append(row);
     }
-    table.append(thead, body); directory.append(tableScroll(table));
+    table.append(thead, body); const scroll = tableScroll(table); scroll.classList.add("resource-scroll"); directory.append(scroll);
   }
   async function loadReleases(kb: Kb) {
     const token = ++releaseEpoch; clear(releases); releaseDir = ""; releaseLabel = "";
@@ -219,24 +175,22 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
     finally { busy = false; if (scopeCurrent(token) && editor === owner && fields && (!editing || editing.status === "pending") && active()) fields.disabled = wasDisabled; }
   }
   async function refresh() {
-    if (!current() || busy || query?.isBusy() || editor?.isBusy()) return;
-    if (editor?.isDirty() || query?.isDirty() || conflicts.size) { privateMessage.textContent = "保留草稿和待接受状态，请先处理后刷新。"; return; }
+    if (!current() || busy || editor?.isBusy()) return;
+    if (editor?.isDirty() || conflicts.size) { privateMessage.textContent = "保留草稿和待接受状态，请先处理后刷新。"; return; }
     const token = ++catalogEpoch; releaseEpoch++; clearEditor(); clear(directory); clear(releases); releaseDir = ""; releaseLabel = ""; scopeEpoch++; clear(records); clear(selectorHost); data = null;
-    if (!query) buildQuery();
     catalogMessage.textContent = "正在读取账号目录…";
     const results = await Promise.allSettled([ctx.request("/knowloom/status"), ctx.request("/knowloom/kbs"), ctx.request("/installations")]);
     if (!current() || token !== catalogEpoch) return;
     const [health, directoryResult, scopes] = results;
     let healthMessage = "知识服务状态读取失败，状态未知。";
-    try { if (health.status === "fulfilled") healthMessage = parseReachable(health.value) ? "知识服务可连接。" : "知识服务不可连接；目录不代表服务可用。"; } catch { /* A status failure cannot remove the manual query form. */ }
+    try { if (health.status === "fulfilled") healthMessage = parseReachable(health.value) ? "知识服务可连接。" : "知识服务不可连接；目录不代表服务可用。"; } catch { /* Keep the catalog independent of health reads. */ }
     try { if (directoryResult.status !== "fulfilled") throw error(); kbs = parseKbs(directoryResult.value); renderCatalog(); catalogMessage.textContent = healthMessage; }
-    catch { kbs = []; catalogMessage.textContent = "知识目录读取失败，当前状态未知；仍可显式手动查询已有库。" + healthMessage; }
-    updateQueryCatalog();
+    catch { kbs = []; catalogMessage.textContent = "知识目录读取失败，当前状态未知。" + healthMessage; }
     try { if (scopes.status !== "fulfilled") throw error(); installations = parseInstallations(scopes.value); if (!installations.some(item => item.installationId === selected)) selected = ""; renderSelector(); privateMessage.textContent = installations.length ? "请选择会话实例。" : "尚无会话实例。"; await loadScope(); }
     catch { installations = []; selected = ""; privateMessage.textContent = "会话实例读取失败，当前状态未知。"; }
   }
-  return { node, refresh, isDirty: () => !!(query?.isDirty() || editor?.isDirty()), isBusy: () => busy || !!(query?.isBusy() || editor?.isBusy()),
-    async beforeLeave() { if (!current()) return true; if (busy) return false; if (editor && !await editor.beforeLeave()) return false; return leaveQuery(); },
-    dispose() { disposed = true; catalogEpoch++; scopeEpoch++; releaseEpoch++; renderEpoch++; selecting++; query?.dispose(); query = null; clearEditor(); kbs = []; installations = []; selected = ""; data = null; releaseDir = ""; releaseLabel = ""; conflicts.clear(); clear(node); },
+  return { node, refresh, isDirty: () => !!(editor?.isDirty()), isBusy: () => busy || !!(editor?.isBusy()),
+    async beforeLeave() { if (!current()) return true; if (busy) return false; if (editor && !await editor.beforeLeave()) return false; return true; },
+    dispose() { disposed = true; catalogEpoch++; scopeEpoch++; releaseEpoch++; renderEpoch++; selecting++; clearEditor(); kbs = []; installations = []; selected = ""; data = null; releaseDir = ""; releaseLabel = ""; conflicts.clear(); clear(node); },
   };
 }

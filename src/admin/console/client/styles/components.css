@@ -586,3 +586,10 @@ a.task-row:focus-visible, a.recent-row:focus-visible { outline: 2px solid var(--
 .binding-help { margin-top: 8px; font-size: 10px; color: var(--muted); }
 .binding-help > summary { cursor: pointer; }
 .binding-help ol { margin: 6px 0 4px; padding-left: 18px; line-height: 1.7; }
+/* Compact resource inventories retain the existing console typography and palette. */
+.resource-scroll { max-height: 352px; overflow: auto; scrollbar-gutter: stable; }
+.resource-scroll thead { position: sticky; top: 0; background: var(--panel, #fff); z-index: 1; }
+.agents-table.dense td { padding-top: 10px; padding-bottom: 10px; }
+.row-menu summary { cursor: pointer; color: #176f75; white-space: nowrap; }
+.row-menu[open] { min-width: 220px; }
+.row-menu button { margin: 6px 8px 0 0; }

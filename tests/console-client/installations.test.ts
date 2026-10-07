@@ -180,7 +180,7 @@ test("an empty workspace catalog names the registration page inside the dialog",
 
 test("installation discovery is readable without opening a binding form", async () => {
   const h = await featureHarness(modulePath, "createInstallationsPage", async path => path === "/installations" ? [installation] : path === "/conversations/discovered" ? [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "Bound group", lastSeenAt: 123 }, { provider: "feishu", connectionId: "c2", conversationId: "u1", conversationKind: "direct", displayName: "Unbound direct", lastSeenAt: 456 }, { provider: "chat", connectionId: "chat", conversationId: "chat", displayName: "Excluded chat", lastSeenAt: 789 }] : []);
-  h.context.session = { status: "ready", operator: false, user: null }; await h.page.refresh(); const text = h.page.node.textContent; for (const value of ["已发现会话", "Bound group", "Unbound direct", "群聊", "单聊", "已绑定", "待绑定", "最近发现", "123", "456"]) expect(text).toContain(value); expect(text).not.toContain("Excluded chat"); expect(writes(h)).toHaveLength(0); h.dispose();
+  h.context.session = { status: "ready", operator: false, user: null }; await h.page.refresh(); const text = h.page.node.textContent; for (const value of ["Bound group", "Unbound direct", "已绑定", "未绑定"]) expect(text).toContain(value); expect(text).not.toContain("Excluded chat"); expect(writes(h)).toHaveLength(0); h.dispose();
 });
 test("post-save delayed installation GET owns the original save-and-switch", async () => {
   const wait = deferred<unknown>(); let reads = 0;

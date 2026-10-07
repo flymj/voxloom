@@ -8,10 +8,11 @@ const mappings = [
   ["overview", "tasks/overview", "概览"], ["ops", "tasks/boards", "任务看板"],
   ["runs", "tasks/history", "运行记录"], ["telemetry", "tasks/diagnostics", "诊断"],
   ["routines", "tasks/schedules", "定时任务"], ["announcements", "tasks/announcements", "主动广播"],
+  ["workAccounts", "personal/accounts", "工作帐号"],
   ["library", "resources/libraries", "知识库"], ["knowledge", "resources/conversation-knowledge", "群知识"],
   ["connections", "resources/connections", "入站连接"], ["installations", "resources/destinations", "Agent 会话"],
-  ["robots", "resources/delivery-robots", "推送机器人"], ["workspaces", "resources/repositories", "代码仓库"],
-  ["targets", "resources/machines", "执行机器"], ["extensions", "resources/skills", "技能"],
+  ["robots", "personal/delivery-robots", "推送机器人"], ["workspaces", "resources/repositories", "代码仓库"],
+  ["targets", "personal/machines", "执行机器"], ["extensions", "resources/skills", "技能"],
   ["settings", "resources/models", "模型与运行"],
   ["accounts", "platform/accounts", "帐号管理"], ["groups", "platform/user-groups", "用户组"], ["provisions", "platform/shared-resources", "共享资源"],
 ] as const;
@@ -139,7 +140,7 @@ describe("navigation convergence", () => {
 
   test("participant: three destinations, no platform nav; resources stay reachable from the secondary area", async () => {
     const h = await harness(); await h.login("home");
-    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "我的账号"]);
+    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "个人资源", "我的账号"]);
     expect(h.button("我的账号").ancestors().some(node => node.className === "topbar")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     h.button("创建与配置 Agent").click(); await tick(); h.button("资源").click(); await tick();
@@ -151,13 +152,13 @@ describe("navigation convergence", () => {
 
   for (const operator of [true]) test(`only three primary destinations; complete secondary coverage (operator=${operator})`, async () => {
     const h = operator ? await operatorHarness() : await harness(); if (!operator) await h.login();
-    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["Agents", "任务", "资源"]);
+    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["Agents", "任务", "资源", "个人资源"]);
     expect(h.button("我的账号").ancestors().some(node => node.className === "topbar")).toBe(true);
     const platform = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "平台管理");
     expect(Boolean(platform)).toBe(operator);
     if (platform) expect(platform.querySelectorAll("button").map(node => node.textContent)).toEqual(["平台管理"]);
     const found: string[] = [];
-    for (const [root, label] of [["tasks", "任务"], ["resources", "资源"], ...(operator ? [["platform", "平台管理"]] : [])]) {
+    for (const [root, label] of [["tasks", "任务"], ["resources", "资源"], ["personal", "个人资源"], ...(operator ? [["platform", "平台管理"]] : [])]) {
       h.button(label!).click(); await tick();
       const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === label + "视图")!;
       expect(subnav).toBeTruthy();
@@ -168,7 +169,7 @@ describe("navigation convergence", () => {
         expect(h.button(label!).getAttribute("aria-current")).toBe("page");
       }
     }
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(operator ? 19 : 16);
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(operator ? 20 : 17);
   });
 
   test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#platform/user-groups", "#accounts", "#groups", "#provisions"])("personal %s is denied before platform reads", async hash => {
@@ -265,8 +266,8 @@ describe("navigation convergence", () => {
     const pending = deferred<Response>(); let userId = "user_first";
     const lateRobot = { robotId: "r_old", provider: "dingtalk_robot", createdAt: 0, updatedAt: 0, lastError: "", sendsLastMinute: 0, displayName: "Obsolete private robot", aliases: [], enabled: true, revision: 1, securityMode: "sign", credentialStatus: "ok", credentialGeneration: 1, ratePerMinute: 15, health: "unknown", blockedUntil: 0, bindingCount: 0 };
     const h = await harness({ transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId, username: userId, enabled: true } })) : path.endsWith("/login") ? Promise.resolve(Response.json({ userId })) : path.endsWith("/robots") ? pending.promise : undefined });
-    await h.login(); h.location.hash = "#robots"; await tick(); const old = h.button("群知识");
-    h.button("入站连接").click(); await tick(); const before = h.calls.length; old.click(); await tick();
+    await h.login(); h.location.hash = "#robots"; await tick(); const old = h.button("执行机器");
+    h.button("创建与配置 Agent").click(); await tick(); h.button("资源").click(); await tick(); h.button("入站连接").click(); await tick(); const before = h.calls.length; old.click(); await tick();
     expect(h.location.hash).toBe("#resources/connections"); expect(h.calls.length).toBe(before);
     h.store.set("voxloom.console.logout-epoch", "new-owner"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     userId = "user_second"; await h.login(); const after = h.calls.length;

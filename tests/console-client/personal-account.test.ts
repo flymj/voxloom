@@ -27,7 +27,7 @@ describe("我的账号", () => {
     expect(h.page.node.dataset.design).toBe("v2");
     expect(h.page.node.textContent).toContain("我的账号"); expect(h.page.node.textContent).toContain("Current person");
     expect(h.page.node.textContent).toContain("当前模式：个人账号"); expect(h.page.node.textContent).toContain("user_test");
-    expect(h.calls.map(call => call.path)).toEqual(["/integrations", "/api/auth/v1/tokens", "/api/auth/v1/personal-accounts", root]); expect(writes(h)).toEqual([]);
+    expect(h.calls.map(call => call.path)).toEqual(["/integrations", "/api/auth/v1/tokens", root]); expect(writes(h)).toEqual([]);
     expect(h.byId("integrations-qcaEndpoint").value).toBe("https://qca.test");
     for (const key of ["qcaToken", "exaApiKey", "braveApiKey"]) { expect(h.byId("integrations-" + key).value).toBe(""); expect(h.byId("integrations-" + key).type).toBe("password"); }
     expect(h.page.node.querySelectorAll("form")).toHaveLength(1);
@@ -51,7 +51,7 @@ describe("我的账号", () => {
     const nodes = h.page.node.querySelectorAll("*");
     expect(nodes.indexOf(h.byId("dingtalk-binding"))).toBeLessThan(nodes.indexOf(h.byId("integrations")));
     await click(h, "重新读取"); expect(h.byId("integrations").scrollIntoViewCalls).toEqual([]);
-    expect(h.calls.map(call => call.path)).toEqual(["/integrations", "/api/auth/v1/tokens", "/api/auth/v1/personal-accounts", root, "/integrations", "/api/auth/v1/tokens", "/api/auth/v1/personal-accounts", root]); expect(writes(h)).toEqual([]); h.dispose();
+    expect(h.calls.map(call => call.path)).toEqual(["/integrations", "/api/auth/v1/tokens", root, "/integrations", "/api/auth/v1/tokens", root]); expect(writes(h)).toEqual([]); h.dispose();
   });
 
   test("integrations preserve blank secrets, endpoint clearing, explicit secret clearing and HTTPS validation", async () => {
