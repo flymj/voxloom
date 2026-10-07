@@ -6,9 +6,9 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tenantRegistryFile } from "../chat/directory.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { readProvisionsStateRoot } from "../config/provisions.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import { Registry } from "../storage/registry.ts";
+import { roomsOfTenant } from "./platform-rooms.ts";
 
 export const HEALTH_STALE_AFTER_MS = 15_000;
 export const HEALTH_EXCEPTION_CAP = 200;
@@ -28,7 +28,7 @@ const LINKS: Record<ExceptionKind, string> = {
   connection_attention: "#health/diagnostics", delivery_failed: "#health/runs", routine_stopped: "#health/schedules", task_waiting_expired: "#health/runs",
 };
 
-function tenantRegistry(paths: VoxLoomPaths, accountId: string): { registry: Registry | null; reason: string | null } {
+export function openTenantRegistry(paths: VoxLoomPaths, accountId: string): { registry: Registry | null; reason: string | null } {
   let file: string | null;
   try { file = tenantRegistryFile(paths, accountId); } catch { return { registry: null, reason: "registry_unsafe" }; }
   if (file === null) {
@@ -56,7 +56,7 @@ export function collectPlatformHealth(input: { accounts: Pick<AccountStore, "lis
     const found: HealthException[] = [];
     const add = (kind: ExceptionKind, objectId: string, label: string, since?: number) =>
       found.push({ kind, accountId: user.userId, accountDisplayName: name, objectId, label, ...(since === undefined ? {} : { since }), link: LINKS[kind] });
-    const { registry, reason } = tenantRegistry(input.paths, user.userId);
+    const { registry, reason } = openTenantRegistry(input.paths, user.userId);
     if (reason !== null) unknown.push({ accountId: user.userId, reason });
     if (registry !== null) {
       try {
@@ -76,13 +76,8 @@ export function collectPlatformHealth(input: { accounts: Pick<AccountStore, "lis
           const last = registry.listAutomationJobs({ routineId: routine.routineId, limit: 1, summary: true })[0];
           if (last?.status === "failed") add("routine_stopped", routine.routineId, `${routine.displayName}：最近一次运行失败`, last.completedAt ?? last.updatedAt);
         }
-        // A provisioned connection is one the platform applier created in this tenant; conversations on it without an active installation await assignment.
-        const state = readProvisionsStateRoot(join(input.paths.root, "users", user.userId));
-        const provisioned = new Set(Object.values(state?.channels ?? {}).filter(item => !item.retired).map(item => item.connectionId));
-        if (provisioned.size > 0) {
-          const active = new Set(registry.listInstallations().filter(item => item.state === "active" && item.enabled).map(item => item.connectionId + "\0" + item.conversationId));
-          pending += registry.listDiscovered().filter(item => provisioned.has(item.connectionId) && !active.has(item.connectionId + "\0" + item.conversationId)).length;
-        }
+        // The same definition the 群接入 page uses, so the badge and the page cannot disagree.
+        pending += roomsOfTenant({ registry, tenantRoot: join(input.paths.root, "users", user.userId), accountId: user.userId, accountDisplayName: name }).pending.length;
       } catch {
         unknown.push({ accountId: user.userId, reason: "registry_read_failed" });
       } finally { registry.close(); }

@@ -27,7 +27,7 @@ const emptySchema = z.object({}).strict();
 export async function handleAccountAdminRequest(
   request: Request,
   registry: Registry,
-  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog; health?: () => unknown; workers?: AccountWorkerPool } = {},
+  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog; health?: () => unknown; rooms?: () => unknown; workers?: AccountWorkerPool } = {},
 ): Promise<Response | null> {
   const path = new URL(request.url).pathname;
   if (!/^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|platform)(?:\/|$)/u.test(path)) return null;
@@ -41,6 +41,10 @@ export async function handleAccountAdminRequest(
     if (path === "/api/admin/v1/platform/health") {
       if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
       return options.health === undefined ? accountJson(503, { code: "unavailable", message: "Platform health is unavailable." }) : accountJson(200, options.health());
+    }
+    if (path === "/api/admin/v1/platform/rooms") {
+      if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
+      return options.rooms === undefined ? accountJson(503, { code: "unavailable", message: "Platform rooms are unavailable." }) : accountJson(200, options.rooms());
     }
     if (path === "/api/admin/v1/platform/accounts") {
       if (request.method !== "GET") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });

@@ -58,6 +58,7 @@ import { PersonalControlError } from "../accounts/personal-tools/control-validat
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
+import { collectPlatformRooms } from "./platform-rooms.ts";
 import { collectPlatformHealth, type PersonalHealthPort } from "./platform-health.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
@@ -654,6 +655,7 @@ export async function startAdminConsole(options: {
     if (!accountContext.worker) {
       // One definition of "the Agents this person may use": grants of their groups plus their own (the PZone directory is separate).
       accountContext.health = () => collectPlatformHealth({ accounts: registry.accounts(), paths: options.paths, ...(accountContext.healthPersonal === undefined ? {} : { personal: accountContext.healthPersonal }) });
+      accountContext.rooms = () => collectPlatformRooms({ accounts: registry.accounts(), paths: options.paths });
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
@@ -1028,6 +1030,7 @@ interface ConsoleAccountContext {
   healthPersonal?: PersonalHealthPort;
   /** Parent only: the operator health collection, bound to this process's paths and personal service. */
   health?: () => unknown;
+  rooms?: () => unknown;
   knowledge?: { provisioner: KnowledgeProvisioner; reconcile: () => void; listKbs?: KnowledgeCatalogLister } | null;
   /** Account-worker only: the user's own KB MCP sources (settings + credential store). */
   sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
@@ -1139,6 +1142,7 @@ async function handleRequest(
       ...(accounts.catalog === undefined ? {} : { catalog: accounts.catalog }),
       ...(accounts.workers === null ? {} : { workers: accounts.workers }),
       ...(accounts.health === undefined ? {} : { health: accounts.health }),
+      ...(accounts.rooms === undefined ? {} : { rooms: accounts.rooms }),
     });
     if (accountResponse !== null) return accountResponse;
     if (!accounts.worker && accounts.knowledge != null) {
