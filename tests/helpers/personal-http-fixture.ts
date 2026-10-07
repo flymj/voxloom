@@ -44,6 +44,7 @@ export async function personalHttpFixture(): Promise<PersonalHttpFixture> {
       return { request: { userId: OWNER, requestId: taskId }, status } as PersonalTaskView;
     },
     resumeTask: unused, replyTask: unused, decideApproval: unused, cancelTask: unused, trace: unused,
+    channelPublishState: unused, publishChannelResult: unused,
   };
   const runEvents: PersonalRunEventsPort = { log, approvalActive: (taskId: string) => released.get(taskId) ?? true };
   const http = new PersonalHttp({
