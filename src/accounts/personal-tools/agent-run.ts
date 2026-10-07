@@ -1,7 +1,7 @@
 /**
  * Builds the single general Runtime run of a personal task from the owner's pinned Agent definition.
- * Read-only capabilities (read+write only for an executor-verified dispatch), no host grant and no knowledge installation: the personal tools are the only
- * added authority and they come from the parent port, never from this input.
+ * Read-only capabilities (read+write only for an executor-verified dispatch), no host grant and no knowledge installation.
+ * Personal tools and saved machine connections get their authority from the parent, never from this input.
  */
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";

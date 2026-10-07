@@ -35,6 +35,7 @@ import type {
 import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
 import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
 import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
+import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -169,6 +170,8 @@ export interface PersonalToolsServiceOptions {
   channelPublisher?: ChannelPublisherPort;
   isUserEnabled: (userId: string) => boolean;
   resolveAgent: (userId: string, agent: PersonalRequestAgent) => PersonalTaskPolicy | null;
+  /** Host-only resolver for the caller's saved machines; shared Agents never lend their owner's credentials. */
+  machines?: (userId: string) => MachineExecutionPort;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /**
@@ -305,6 +308,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #executor: NonNullable<PersonalExecutionWiring["executor"]> | null;
   readonly #byRunRef = new Map<string, Tracked>();
   readonly #isUserEnabled: (userId: string) => boolean;
+  readonly #machines: PersonalToolsServiceOptions["machines"];
   readonly #detachedSinks = new Map<string, ParentEventSink>();
   readonly #eventBatch = new Map<string, number>();
   readonly #applyingBatch = new Map<string, number>();
@@ -329,6 +333,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
     this.#traces = traces;
     this.#isUserEnabled = options.isUserEnabled;
+    this.#machines = options.machines;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#runEventLog = new RunEventLog(options.platformRoot);
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -834,6 +839,11 @@ export class PersonalToolsService implements PersonalHttpService {
       if ((ignoredKbs?.length ?? 0) > 0) this.#note(tracked, "run.capability_unavailable", `执行服务暂不支持知识库，已忽略 ${ignoredKbs!.length} 个知识库绑定`, { capability: "knowledge", ignored: ignoredKbs!.length }, "warn");
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const dispatch = link.dispatchRun({
+        // The captured caller is the authority. No account id, paths or credentials enter the executor input.
+        ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
+          if (!(await this.#boundaryOk(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
+          return await this.#machines!(tracked.userId).invoke(operation, args, context);
+        } } satisfies MachineExecutionPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => this.#noteSteps(tracked, steps),
         events: (batch) => this.#acceptExecutorEvents(tracked, batch),

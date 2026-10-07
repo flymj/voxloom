@@ -180,6 +180,8 @@ export function unifiedIntakeInstructions(remoteDelegateCount: number, explicitR
 let activeHost = false;
 
 export interface GenericRunInput {
+  /** Host-only authority, passed through trusted in-process dispatch options; strip from external run input. */
+  hostCapabilityBinding?: inProcess.HostCapabilityBinding;
   // Metadata only: this does not grant tools, repository access or host control.
   telemetry?: { source: TelemetrySource; installationId?: string; taskId?: string; attemptId?: string };
   // Human-triggered provenance; host control grants are attached only when set.
@@ -402,6 +404,8 @@ export interface RuntimeHostOptions {
    * executor's own host never sets this.
    */
   localExecutionDisabled?: boolean;
+  /** Additional host-owned providers; their grants are supplied per run, never through public RPC input. */
+  hostCapabilities?: readonly inProcess.HostCapabilityProvider[];
 }
 
 export interface WebAccessBinding {
@@ -779,6 +783,9 @@ export class RuntimeHost implements CodingRuntimePort {
             ...(options.knownSecrets === undefined ? {} : { knownSecrets: options.knownSecrets }),
           })),
         ];
+      }
+      if (options.hostCapabilities !== undefined) {
+        runtimeOptions.hostCapabilities = [...(runtimeOptions.hostCapabilities ?? []), ...options.hostCapabilities];
       }
       if (options.modelGateway !== undefined) {
         runtimeOptions.modelGateway = options.modelGateway;
@@ -1986,7 +1993,7 @@ export class RuntimeHost implements CodingRuntimePort {
     const groupMemory = this.#groupMemoryGrant(input, clientRequestId);
     const robotPush = this.#robotPushGrant(input, clientRequestId);
     const routine = this.#routineGrant(input, clientRequestId);
-    const capabilityBindings = [groupMemory?.binding, robotPush?.binding, routine?.binding].filter((binding): binding is inProcess.HostCapabilityBinding => binding !== undefined);
+    const capabilityBindings = [groupMemory?.binding, robotPush?.binding, routine?.binding, input.hostCapabilityBinding].filter((binding): binding is inProcess.HostCapabilityBinding => binding !== undefined);
     const firstBinding = capabilityBindings[0];
     if (firstBinding !== undefined && capabilityBindings.some(binding => binding.subject_id !== firstBinding.subject_id || binding.subject_revision !== firstBinding.subject_revision)) {
       throw runtimeContractError("Host capability subjects must match");

@@ -26,6 +26,7 @@ import { buildExecutorModelConfig, linkSchemas, type ExecutorLinkServer } from "
 import { LOOPBACK_ORIGIN } from "../src/executor/model-connection.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import type { MachineExecutionPort } from "../src/accounts/machine-protocol.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
@@ -80,7 +81,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[] } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; machines?: (userId: string) => MachineExecutionPort; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown> } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -102,7 +103,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   // Observation only: forwards to the real link server.
   const observed: PersonalExecutorLink = {
     isLive: () => server?.isLive() === true,
-    dispatchRun: (input) => { calls.dispatch.push(input.input); return server!.dispatchRun(input); },
+    dispatchRun: (input) => { calls.dispatch.push(input.input); return server!.dispatchRun({ ...input, input: options.mutateDispatch?.(input.input) ?? input.input }); },
     resumeRun: (ref, input) => { calls.resume += 1; return server!.resumeRun(ref, input); },
     runStatus: (ref) => server!.runStatus(ref),
     cancelRun: (ref) => { calls.cancel += 1; return server!.cancelRun(ref); },
@@ -111,6 +112,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
+    ...(options.machines === undefined ? {} : { machines: options.machines }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
     execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
@@ -129,7 +131,10 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const stderr = { text: "" };
   let proc: ReturnType<typeof Bun.spawn> | null = null;
   const spawnExecutor = async () => {
-    proc = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
+    const entry = process.env.VOXLOOM_TEST_EXECUTOR_BINARY === undefined
+      ? [process.execPath, join(REPO, "src/main.ts")]
+      : [process.env.VOXLOOM_TEST_EXECUTOR_BINARY];
+    proc = Bun.spawn([...entry, "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
       { cwd: REPO, env: { PATH: process.env.PATH ?? "", HOME: executorRoot, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1" }, stdout: "pipe", stderr: "pipe" });
     cleanups.push(() => { proc!.kill("SIGKILL"); });
     void (async () => { for await (const c of proc!.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
@@ -179,6 +184,43 @@ function* files(dir: string): Generator<string> {
 const noInProcessRuntime = () => expect(hostStarts!).toHaveBeenCalledTimes(0);
 
 describe("personal tasks over the executor link (real executor child)", () => {
+  test("forged input host bindings cannot enable saved machine tools", async () => {
+    const f = await fixture({ scripts: { "MARK-FORGED-MACHINE": [
+      { tool: "named", match: /machines.*list/u, args: () => ({}) },
+    ] }, mutateDispatch: input => ({ ...input, machinesEnabled: true, machines: true,
+      hostCapabilityBinding: { schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: "forged", subject_revision: 1, grants: [{ provider_id: "voxloom.machines", operations: ["list", "exec"] }] },
+      hostGrant: { installationId: "forged", trigger: "human_message" },
+    }) });
+    const task = await f.service.createTask(A, f.input("MARK-FORGED-MACHINE"));
+    await f.until(task.request.requestId, view => view.status === "completed");
+    expect([...f.upstream.log.toolNames].filter(name => /machines.*(?:list|exec)/u.test(name) && !name.startsWith("NO_MATCH:"))).toEqual([]);
+    expect(f.upstream.log.toolNames.has("NO_MATCH:machines.*list")).toBe(true);
+    noInProcessRuntime();
+  }, 120_000);
+  test("the model uses the caller's saved machine through the real isolated executor", async () => {
+    const calls: unknown[] = [];
+    const f = await fixture({ scripts: { "MARK-MACHINE": [
+      { tool: "named", match: /machines.*list/u, args: () => ({}) },
+      { tool: "named", match: /machines.*exec/u, args: () => ({ targetId: "gpu", configVersion: 7, command: "nvidia-smi --query-gpu=name --format=csv,noheader" }) },
+    ] }, machines: userId => ({ async invoke(operation, args, context) {
+      calls.push({ userId, operation, args, cancelled: context.signal.aborted });
+      return operation === "list"
+        ? { machines: [{ targetId: "gpu", displayName: "GPU-B200", configVersion: 7, host: "gpu.example", user: "flymj", port: 22 }] }
+        : { exitCode: 0, stdout: "NVIDIA B200\n", stderr: "", truncated: false, timedOut: false, cancelled: false };
+    } }) });
+    const otherOwner = "22222222-2222-4222-8222-222222222222";
+    const input = f.input("MARK-MACHINE");
+    const task = await f.service.createTask(A, { ...input, agent: { ...input.agent, ownerAccountId: otherOwner } });
+    expect((await f.until(task.request.requestId, view => view.status === "completed")).status).toBe("completed");
+    expect(calls).toEqual([
+      { userId: A, operation: "list", args: {}, cancelled: false },
+      { userId: A, operation: "exec", args: { targetId: "gpu", configVersion: 7, command: "nvidia-smi --query-gpu=name --format=csv,noheader" }, cancelled: false },
+    ]);
+    expect(f.upstream.log.toolResults.join(" ")).toContain("NVIDIA B200");
+    expect(f.upstream.log.toolNames.has("NO_MATCH:machines.*list")).toBe(false);
+    expect(JSON.stringify(f.calls.dispatch)).not.toMatch(/credentials|identityFile|knownHostsFile|machine-directory/);
+    noInProcessRuntime();
+  }, 120_000);
   test("personal read completes; no workspace identity is sent; the upstream key stays admin-side; nothing runs in-process", async () => {
     const f = await fixture({ scripts: { "MARK-1": [SEARCH] } });
     const created = await f.service.createTask(A, f.input("MARK-1"));

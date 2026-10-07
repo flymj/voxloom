@@ -126,6 +126,65 @@ const CTX = { runtimeRunId: "rt-1", executionRunId: "task-1", callId: "c1", dead
 
 function bytesOf(chunks: Uint8Array[]): string { return Buffer.concat(chunks).toString("utf8"); }
 
+describe("account machine bridge", () => {
+  const result = { machines: [{ targetId: "machine-a", displayName: "GPU", configVersion: 1, host: "gpu.example", user: "alice", port: 22 }] };
+  test("only a live bound run can invoke its own account port", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const seen: unknown[] = [];
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), machines: {
+      async invoke(operation, args, context) { seen.push({ operation, args, deadlineAt: context.deadlineAt }); return result; },
+    } });
+    expect(executor.dispatches[0]!.machines).toBe(true);
+    expect(JSON.stringify(executor.dispatches)).not.toContain("invoke");
+    const invoke = (ref = runRef, extra = {}) => executor.channel.call("machines.invoke", { runRef: ref, operation: "list", args: {}, ...extra });
+    await expect(invoke()).rejects.toThrow("machine_unavailable");
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(await invoke()).toEqual(result);
+    expect(seen).toEqual([{ operation: "list", args: {}, deadlineAt: 4_000_000_000_000 }]);
+    await expect(invoke(runRef, { userId: "another-user" })).rejects.toThrow();
+    await expect(invoke("unknown")).rejects.toThrow("machine_unavailable");
+    server.releaseRun(runRef);
+    await expect(invoke()).rejects.toThrow("machine_unavailable");
+    expect(seen).toHaveLength(1);
+  });
+  test("ungranted and expired runs cannot reach machine ports", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    let calls = 0;
+    const port = { async invoke() { calls += 1; return result; } };
+    const plain = await server.dispatchRun(dispatchArgs());
+    const expired = await server.dispatchRun({ ...dispatchArgs(), personal: { ...dispatchArgs().personal!, deadlineAt: Date.now() - 1 }, machines: port });
+    for (const { runRef } of [plain, expired]) {
+      await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+      await expect(executor.channel.call("machines.invoke", { runRef, operation: "list", args: {} })).rejects.toThrow();
+    }
+    expect(calls).toBe(0);
+    expect(executor.dispatches[0]!.machines).toBeUndefined();
+  });
+  test.each(["cancel", "release", "disconnect"] as const)("%s aborts an in-flight remote call", async (action) => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    let signal: AbortSignal | null = null;
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), machines: {
+      async invoke(_operation, _args, context) {
+        signal = context.signal;
+        await new Promise<void>((resolve) => context.signal.addEventListener("abort", () => resolve(), { once: true }));
+        return result;
+      },
+    } });
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const pending = executor.channel.call("machines.invoke", { runRef, operation: "list", args: {} }).catch(() => null);
+    await until(() => signal !== null);
+    if (action === "cancel") await server.cancelRun(runRef);
+    else if (action === "release") server.releaseRun(runRef);
+    else executor.close();
+    await until(() => signal!.aborted);
+    await pending;
+    if (action !== "disconnect") await expect(executor.channel.call("machines.invoke", { runRef, operation: "list", args: {} })).rejects.toThrow();
+  });
+});
+
 describe("directory and socket verification", () => {
   test("refuses a directory with the wrong mode", async () => {
     for (const mode of [0o755, 0o700, 0o770]) {
