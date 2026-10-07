@@ -206,6 +206,37 @@ export class TaskRunner implements CodingTaskExecutor {
                 }),
           },
     );
+    // Lease-expiry re-claims can race two executors onto one runtime run. The
+    // first finisher settles the Run; a late start or terminal observation
+    // from the second executor must replay against that terminal record
+    // instead of opening a fresh generation (startRun would reject the
+    // non-queued attempt and fail an already-settled task). waiting_input
+    // stays excluded: resuming a waiting run under the same external run id
+    // is a legitimate new generation.
+    const findReplayableTerminal = (
+      runtimeRunId: string,
+      runtimeSessionId: string,
+      role: CodingExecutionRun["role"],
+    ): CodingExecutionRun | null => {
+      const match = store.listCodingExecutionRuns(attempt.attemptId)
+        .filter((item) =>
+          item.runtimeRunId === runtimeRunId && item.role === role
+        )
+        .sort((left, right) => right.generation - left.generation)[0] ?? null;
+      return match !== null &&
+        [
+          "succeeded",
+          "failed",
+          "timed_out",
+          "cancelled",
+          "lost",
+        ].includes(match.status) &&
+        match.runtimeSessionId === runtimeSessionId &&
+        match.authorityDigest === permission.snapshotDigest &&
+        match.effectiveInputDigest === effectiveInputDigest
+        ? match
+        : null;
+    };
     const recordDurableRun = (record: {
       runtimeRunId: string;
       runtimeSessionId: string;
@@ -225,10 +256,15 @@ export class TaskRunner implements CodingTaskExecutor {
       // Aerie resumes a waiting run under the same external run id. A terminal
       // observation after that resume is a new execution generation, not a
       // mutation of the already-terminal waiting generation.
+      const previousSameRuntime = matchingRuns[0] ?? null;
+      const terminalReplay = findReplayableTerminal(
+        record.runtimeRunId,
+        record.runtimeSessionId,
+        record.role,
+      );
       const existing = record.role === "parent"
         ? matchingRuns.find((item) => item.status === "running")
         : matchingRuns[0];
-      const previousSameRuntime = matchingRuns[0] ?? null;
       const replayedTerminal = eventSourced &&
         record.role === "parent" &&
         record.status !== "running" &&
@@ -240,6 +276,13 @@ export class TaskRunner implements CodingTaskExecutor {
         previousSameRuntime.effectiveInputDigest === effectiveInputDigest &&
         previousSameRuntime.receipt["terminalDigest"] === record.terminalDigest;
       if (replayedTerminal) return previousSameRuntime;
+      // A matched terminal replay must not overwrite the settled record on
+      // either persistence path. The legacy (non-event-sourced) store would
+      // otherwise let a late executor callback regress a terminal Run back
+      // to running with an emptied receipt (e.g. onStarted after the new
+      // executor already succeeded); the event-sourced path would merely
+      // re-derive the same projection. Both return the existing record.
+      if (terminalReplay) return previousSameRuntime;
       const latestParentGeneration = Math.max(
         0,
         ...runs.filter((item) => item.role === "parent")
@@ -446,6 +489,18 @@ export class TaskRunner implements CodingTaskExecutor {
           runtimeSessionId: started.runtimeSessionId,
         };
         if (repositoryLease?.lost) cancelForLeaseLoss();
+        // A lease-expiry race can deliver this start callback after a newer
+        // executor already settled the same runtime run terminally. The late
+        // replay must not regress the settled records: the task row, its run
+        // history, and the durable attempt Run stay exactly as the first
+        // finisher wrote them.
+        if (findReplayableTerminal(
+          started.runtimeRunId,
+          started.runtimeSessionId,
+          "parent",
+        ) !== null) {
+          return;
+        }
         const current = store.getCodingTask(task.taskId);
         if (
           current !== null &&
