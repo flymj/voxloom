@@ -109,3 +109,17 @@ test("capabilities: read by default (in-process test mode); read+write only for 
   expect(verified.requestedCapabilities).toEqual(["read", "write"]);
   expect("hostGrant" in verified || "repositoryRoot" in verified || "repositories" in verified).toBe(false);
 });
+
+test("trusted delivery hint explains host routing without exposing source identifiers", () => {
+  const f = fixture();
+  const base = { paths: f.paths, requestId: "delivery", correlationId: "c", agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision }, message: "send it" };
+  const instructions = buildPersonalAgentRun({ ...base, source: { provider: "dingtalk", connectionScope: "secret-scope", conversationId: "private-chat", messageId: "message" }, resultDelivery: "selected" }).input.instructions!.join("\n");
+  expect(instructions).toContain("automatically returns");
+  expect(instructions).toContain("additional result destination");
+  expect(instructions).not.toContain("secret-scope");
+  expect(instructions).not.toContain("private-chat");
+  expect(instructions).toContain("not proof of delivery");
+  const web = buildPersonalAgentRun({ ...base, source: { provider: "web", connectionScope: "web", conversationId: "user", messageId: "m" } }).input.instructions!.join("\n");
+  expect(web).toContain("web");
+  expect(web).toContain("machines.list");
+});

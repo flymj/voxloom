@@ -197,7 +197,7 @@ describe("recent tasks", () => {
     expect(rows.length).toBe(2);
     expect(rows[0].textContent).toContain("整理本周周报"); expect(rows[0].textContent).toContain("助手 a-one"); expect(rows[0].textContent).toContain("待回复"); expect(rows[0].textContent).toContain("5 分钟前");
     expect(rows[0].querySelectorAll(".badge")[0].className).toBe("badge wait");
-    expect(rows[1].textContent).toContain("助手 a-two"); expect(rows[1].querySelectorAll(".badge")[0].className).toBe("badge good");
+    expect(rows[1].textContent).toContain("助手 a-two"); expect(rows[1].querySelectorAll(".badge")[0].className).toBe("badge");
     expect(rows[1].tagName.toLowerCase()).toBe("a"); expect(rows[1].getAttribute("href")).toBe("#tasks/" + taskB);
     rows[1].click(); expect(h.navigations).toEqual(["#tasks/" + taskB]);
     const all = cls(h, "recent-all")[0]; expect(all.textContent).toBe("查看全部");
@@ -217,7 +217,7 @@ describe("badge mapping", () => {
   test("covers all 10 statuses", () => {
     const expected: Record<string, [string, string]> = {
       waiting_for_account: ["待授权", "wait"], waiting_for_approval: ["待确认", "wait"], waiting_for_input: ["待回复", "wait"],
-      queued: ["进行中", ""], running: ["进行中", ""], completed: ["已完成", "good"], failed: ["已停止", ""], cancelled: ["已停止", ""],
+      queued: ["进行中", ""], running: ["进行中", ""], completed: ["运行已结束", ""], failed: ["已停止", ""], cancelled: ["已停止", ""],
       unknown: ["状态未知", ""], unavailable: ["暂不可用", ""],
     };
     expect([...taskStates].sort() as string[]).toEqual(Object.keys(expected).sort());

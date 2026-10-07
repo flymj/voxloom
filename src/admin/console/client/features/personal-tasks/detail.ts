@@ -105,11 +105,11 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: 
     case "completed": {
       const card = el("section", "result");
       if (task.result === null) {
-        card.append(el("h3", "", "执行已完成"), el("p", "muted", "结果在此会话中不可用"));
+        card.append(el("h3", "", "本轮运行已结束"), el("p", "muted", "结果在此会话中不可用"));
         return card;
       }
       const label = el("div", "result-label");
-      label.append(el("span", "", "任务结果"), el("span", "", "执行已完成 · " + relativeTime(task.result.completedAt)));
+      label.append(el("span", "", "任务结果"), el("span", "", "本轮运行已结束 · " + relativeTime(task.result.completedAt)));
       card.append(label, el("p", "result-text", task.result.text)); return card;
     }
     case "failed": case "cancelled": {

@@ -147,7 +147,7 @@ describe("trusted account machine execution", () => {
     if (failure === "stale") f.admin.update("lab-01", 1, { displayName: "Changed" });
     const service = new Broker(f, { spawn() { throw new Error("unavailable target reached SSH"); } });
     await expect(service.invoke("exec", { ...execArgs, ...(failure === "missing" ? { targetId: "missing" } : {}) }, context()))
-      .rejects.toThrow(failure === "stale" ? "machine_config_changed" : "machine_unavailable");
+      .rejects.toThrow(failure === "stale" ? "machine_config_changed" : failure === "missing" ? "machine_target_unknown" : "machine_unavailable");
   });
 
   test.each(["updated", "disabled", "retired"])("rechecks a profile %s during execution", async change => {

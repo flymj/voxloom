@@ -14,10 +14,22 @@ import { Registry } from "../../storage/registry.ts";
 import { readManagedProviderProvisions } from "../provision-connection.ts";
 import { buildExecutorModelConfig } from "../../executor/link-server.ts";
 import { readPrivateModelRoute, type PrivateModelRoute } from "../private-model-route.ts";
-import type { PersonalRequestAgent } from "./model.ts";
+import type { PersonalRequestAgent, PersonalRequestSource } from "./model.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
   "This is the owner's private task. Personal account actions go through personal_tools; write actions wait for the owner's confirmation in the Console. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State what you are doing, what you found, and what comes next; do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
+
+export type ResultDeliveryHint = "selected" | "ambiguous" | "unknown" | "none";
+
+/** Trusted routing metadata only; no addresses, credentials or model-controlled authority. */
+export function taskDeliveryHint(source: PersonalRequestSource, destination: ResultDeliveryHint = "none"): string {
+  const route = destination === "selected"
+    ? "The host has selected an additional result destination and will attempt to copy your final result there, subject to privacy and current authorization."
+    : destination === "ambiguous" ? "The additional result destination is ambiguous; ask the user to name it."
+    : destination === "unknown" ? "The requested additional result destination was not found or is disabled; explain that limitation."
+    : "No additional result destination is selected. Ask for a destination name if the user requests an extra copy; do not guess an endpoint.";
+  return `Task return context: source=${source.provider}. The host automatically returns public progress, questions and the final response to this task's originating conversation or web task page. The executor's local channel/provisions configuration does not describe this return route. Do not search machines, files or webhooks to reply to the current conversation. ${route} A generated answer is not proof of delivery; only a host delivery receipt proves an extra copy was sent. Distinguish successful actions, failed or pending actions, and answers awaiting clarification. For remote execution, call machines.list and use its exact targetId and configVersion; display names are not IDs. A target lookup failure is not evidence of SSH authentication or network failure.`;
+}
 
 export type PersonalAgentLoader = (paths: VoxLoomPaths, agent: PersonalRequestAgent) => AgentDefinition | null;
 
@@ -43,6 +55,8 @@ export function buildPersonalAgentRun(options: {
   correlationId: string;
   agent: PersonalRequestAgent;
   message: string;
+  source?: PersonalRequestSource;
+  resultDelivery?: ResultDeliveryHint;
   load?: PersonalAgentLoader;
   /**
    * Create the admin-side workspace directory. False when the Agent runs in the executor: it owns the workspace and the
@@ -106,7 +120,7 @@ export function buildPersonalAgentRun(options: {
       skills: definition.skills,
       // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
       requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
-      instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE],
+      instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : [])],
       modelId,
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,

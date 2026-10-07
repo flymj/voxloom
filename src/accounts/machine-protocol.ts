@@ -9,7 +9,7 @@ export interface MachineExecutionPort {
 }
 
 export const MACHINE_ERROR_CODES = [
-  "machine_invalid_input", "machine_unavailable", "machine_config_changed", "machine_credentials_unavailable",
+  "machine_invalid_input", "machine_target_unknown", "machine_unavailable", "machine_config_changed", "machine_credentials_unavailable",
   "machine_busy", "machine_cancelled", "machine_timed_out", "machine_execution_failed",
 ] as const;
 export type MachineErrorCode = (typeof MACHINE_ERROR_CODES)[number];

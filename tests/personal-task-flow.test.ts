@@ -529,7 +529,7 @@ test("17 trace: a completed task records host, Runtime and operation steps in or
   const call = steps.find((step) => step.kind === "model.tool.request.completed")!;
   expect(call).toMatchObject({ origin: "runtime", detail: { name: "read_file", arguments: { path: "seed.txt" } } });
   expect(steps.find((step) => step.kind === "operation.completed")).toMatchObject({ origin: "host", level: "info", detail: { action: "dws.doc.search", outcome: "completed" } });
-  expect(steps.at(-1)).toMatchObject({ kind: "task.finished", level: "info", title: "任务完成", detail: { final: "completed", reason: "completed" } });
+  expect(steps.at(-1)).toMatchObject({ kind: "task.finished", level: "info", title: "本轮运行已结束", detail: { final: "completed", reason: "completed" } });
   expect(steps.filter((step) => step.level === "error")).toEqual([]);
   // The same steps are a plain local file, readable without the service.
   const file = join(f.root, "traces", "personal", A, `${id}.jsonl`);
