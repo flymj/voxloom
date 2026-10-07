@@ -14,6 +14,11 @@ export function projectOutputEvent(event: RuntimeOutputEvent): UserRunEvent[] {
   }
 }
 const ENVELOPE_STAGES: ReadonlyArray<[string, UserRunEvent]> = [
+  ["tool.requested", { kind: "stage", code: "tool_batch" }],
+  ["tool.completed", { kind: "stage", code: "tool_batch_done" }],
+  ["tool.failed", { kind: "stage", code: "tool_batch_done" }],
+  ["model.requested", { kind: "stage", code: "reply_started" }],
+  ["run.started", { kind: "stage", code: "run_started" }],
   ["tool_call_started", { kind: "stage", code: "tool_batch" }],
   ["tool_call_finished", { kind: "stage", code: "tool_batch_done" }],
   ["assistant_reply_started", { kind: "stage", code: "reply_started" }],
@@ -21,6 +26,13 @@ const ENVELOPE_STAGES: ReadonlyArray<[string, UserRunEvent]> = [
 export function projectRunEnvelope(envelope: Record<string, unknown>): UserRunEvent[] {
   const type = envelope.type;
   if (typeof type !== "string") return [];
+  if (type === "run.output.progress") {
+    const data = envelope.data;
+    if (data === null || typeof data !== "object" || Array.isArray(data)) return [];
+    const outputId = (data as Record<string, unknown>).output_id;
+    // The producer settles the already-streamed public deltas. No raw model/analysis text is exposed.
+    return typeof outputId === "string" && outputId.trim() !== "" ? [{ kind: "body.commit", outputId, text: "" }] : [];
+  }
   const hit = ENVELOPE_STAGES.find(([k]) => k === type);
   return hit === undefined ? [] : [hit[1]];
 }

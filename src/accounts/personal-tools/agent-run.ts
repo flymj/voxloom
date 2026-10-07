@@ -17,7 +17,7 @@ import { readPrivateModelRoute, type PrivateModelRoute } from "../private-model-
 import type { PersonalRequestAgent } from "./model.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
-  "This is the owner's private task. Personal account actions go through personal_tools; write actions wait for the owner's confirmation in the Console.";
+  "This is the owner's private task. Personal account actions go through personal_tools; write actions wait for the owner's confirmation in the Console. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State what you are doing, what you found, and what comes next; do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
 
 export type PersonalAgentLoader = (paths: VoxLoomPaths, agent: PersonalRequestAgent) => AgentDefinition | null;
 

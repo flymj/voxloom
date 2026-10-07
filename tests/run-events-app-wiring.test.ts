@@ -370,3 +370,22 @@ test("unbound root sink warns instead of silently dropping, and a repeat bind ke
   expect(first).toEqual(["task-2"]);
   expect(second).toEqual([]);
 });
+test("worker raw public progress and native stages reach the parent without analysis or tool payloads", async () => {
+  const messages: unknown[] = [], observed: string[] = [];
+  const base: RuntimePort = {
+    resolveIntake: async () => { throw new Error("unused"); },
+    run: async (input, options) => {
+      await options?.onOutput?.({ kind:"delta",outputId:"turn-1",sequence:1,occurredAt:1,delta:"Next, verify the connection." });
+      options?.onEvent?.({type:"run.output.progress",data:{output_id:"turn-1"}});
+      options?.onEvent?.({type:"tool.requested",data:{secret:"NEVER_FORWARD"}});
+      options?.onEvent?.({type:"model.reasoning",data:{text:"NEVER_FORWARD"}});
+      return {correlationId:input.correlationId,runtimeSessionId:"s",runtimeRunId:"r",status:"completed",resultText:"done",errorText:""};
+    },
+  };
+  await projectWorkerRunEvents(base, {sendRunEvents: message => { messages.push(message); return true; }}).run({correlationId:"task-42",sessionScopeId:"s",workspaceId:"w",instructionRevision:1,requestedCapabilities:[],instructions:[],modelId:"m",message:"hi"}, {onEvent: event => observed.push(String(event.type))});
+  expect(messages).toHaveLength(3);
+  expect(JSON.stringify(messages)).toContain('"kind":"body.commit"');
+  expect(JSON.stringify(messages)).toContain('"code":"tool_batch"');
+  expect(JSON.stringify(messages)).not.toContain("NEVER_FORWARD");
+  expect(observed).toEqual(["run.output.progress","tool.requested","model.reasoning"]);
+});

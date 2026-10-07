@@ -500,7 +500,7 @@ function projectOutputEvent(event: Record<string, unknown>): RuntimeOutputEvent 
       return { ...base, kind: "accepted" };
     case "run.output.progress":
       // Tool-turn prose is progress, not a final answer. The raw event remains
-      // available to tracing; it must neither abort the run nor accept output.
+      // available to onEvent observers for user progress; it must neither abort the run nor accept a final output.
       return null;
     default:
       throw runtimeContractError(
