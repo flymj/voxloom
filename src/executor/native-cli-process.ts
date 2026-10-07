@@ -13,7 +13,7 @@ export interface NativeCliWireResult {
 }
 export interface NativeCliRouteRequest {
   runRef: string;
-  cli: "dws" | "a1";
+  cli: "dws" | "a1" | "gh";
   argv: string[];
 }
 export interface NativeCliSocketServerOptions {
@@ -37,7 +37,7 @@ function parseRequest(line: string): NativeCliRouteRequest | null {
   const record = value as Record<string, unknown>;
   const { runRef, cli, argv } = record;
   if (typeof runRef !== "string" || !RUN_REF.test(runRef)) return null;
-  if (cli !== "dws" && cli !== "a1") return null;
+  if (cli !== "dws" && cli !== "a1" && cli !== "gh") return null;
   if (!Array.isArray(argv) || argv.length > 256 || argv.some((arg) => typeof arg !== "string" || arg.length > 4096)) return null;
   return { runRef, cli, argv: argv as string[] };
 }
@@ -96,7 +96,7 @@ export function materializeNativeCliBin(input: { executorRoot: string; socketPat
   const compiled = !input.bun.endsWith("/bun") && !input.bun.endsWith("/bun.exe");
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   const invocation = [input.bun, ...(compiled ? [] : [source]), "--personal-native-cli-forwarder"].map(quote).join(" ");
-  for (const cli of ["dws", "a1"] as const) {
+  for (const cli of ["dws", "a1", "gh"] as const) {
     const target = join(binDir, cli);
     writeFileSync(target, `#!/bin/sh\nexec ${invocation} --cli ${cli} --socket ${quote(input.socketPath)} -- "$@"\n`, { mode: 0o700 });
     chmodSync(target, 0o700);

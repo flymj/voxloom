@@ -137,7 +137,7 @@ export const linkSchemas = {
     action: personalAction,
   }).strict(),
   nativeCliParams: z.object({
-    runRef, cli: z.enum(["dws", "a1"]),
+    runRef, cli: z.enum(["dws", "a1", "gh"]),
     argv: z.array(z.string().max(4096)).max(256),
   }).strict(),
   nativeCliResult: z.object({
@@ -276,7 +276,7 @@ export interface ExecutorLinkServerOptions {
    * `personal_native_cli_failed`). Absent means the parent cannot run native CLIs.
    */
   nativeCli?: (
-    trustedRun: { runRef: string }, cli: "dws" | "a1", argv: string[],
+    trustedRun: { runRef: string }, cli: "dws" | "a1" | "gh", argv: string[],
     ctx: { signal: AbortSignal },
   ) => Promise<{ status: "completed" | "failed" | "cancelled" | "timeout" | "cleanup_pending"; stdout: string; stderr: string; returncode: number | null; truncated: boolean; reason: string | null }>;
   /** Fresh LLM-proxy token and the proxy's current loopback origin; called on every `model.token` request. */

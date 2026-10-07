@@ -207,7 +207,7 @@ describe("native CLI host: personal environment", () => {
 });
 
 describe("native CLI transport: executor forwarder to parent route", () => {
-  test("a shell child resolving `dws` through PATH reaches the parent route with run identity from cwd", async () => {
+  test.each(["dws", "a1", "gh"] as const)("a shell child resolving %s through PATH reaches the parent route", async (cli) => {
     const executorRoot = realpathSync(mkdtempSync(join(tmpdir(), "native-cli-transport-"))); roots.push(executorRoot);
     const socketPath = join(executorRoot, "native-cli.sock");
     const seen: Array<{ runRef: string; cli: string; argv: string[] }> = [];
@@ -232,18 +232,18 @@ describe("native CLI transport: executor forwarder to parent route", () => {
       const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
       return { stdout, stderr, exitCode };
     };
-    const proc = await runSh("dws doc search", workspace);
+    const proc = await runSh(`${cli} doc search`, workspace);
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout).toContain("via-parent run-a doc search");
-    expect(seen).toEqual([{ runRef: "run-a", cli: "dws", argv: ["doc", "search"] }]);
+    expect(seen).toEqual([{ runRef: "run-a", cli, argv: ["doc", "search"] }]);
 
     const unknown = join(executorRoot, "workspaces", "personal", "run-z");
     mkdirSync(unknown, { recursive: true });
-    const refused = await runSh("dws doc search", unknown);
+    const refused = await runSh(`${cli} doc search`, unknown);
     expect(refused.exitCode).not.toBe(0);
     expect(refused.stderr).toContain("native_cli_run_unknown");
 
-    const failing = await runSh("dws boom", workspace);
+    const failing = await runSh(`${cli} boom`, workspace);
     expect(failing.exitCode).toBe(3);
     expect(failing.stderr).toContain("boom");
   });
