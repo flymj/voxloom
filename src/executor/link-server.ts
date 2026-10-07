@@ -446,6 +446,14 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     return bound;
   }
 
+  /** Observation only: no arguments, admission references, upstream payloads or exception messages. */
+  function personalTrace(session: Session, runRef: string, stage: string, detail: Record<string, string | number | boolean>, level: "info" | "warn" | "error" = "info"): void {
+    const entry = session.ended ? null : session.runs.get(runRef);
+    if (!entry?.trace) return;
+    try { entry.trace([{ at: Date.now(), origin: "executor", kind: `personal.${stage}`, title: `个人工具桥接：${stage}`, level,
+      detail: { ...detail, deadline_expired: entry.deadlineAt !== null && entry.deadlineAt <= Date.now(), deadline_remaining_ms: entry.deadlineAt === null ? -1 : Math.max(0, entry.deadlineAt - Date.now()) } }]); } catch { /* a trace sink never changes execution */ }
+  }
+
   function registerHandlers(session: Session, channel: LinkChannel): void {
     channel.register(PARENT_METHODS.machineInvoke, {
       params: linkSchemas.machineParams, result: linkSchemas.machineResult, codes: [...MACHINE_ERROR_CODES],
@@ -471,31 +479,46 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     channel.register("personal.bindRun", {
       params: linkSchemas.bindParams, result: linkSchemas.empty, codes: ["personal_binding_invalid"],
       async handler(p, ctx) {
-        const bound = await bindOnce(session, p.runRef, p);
-        try { await port.bindRun({ admissionRef: bound.admissionRef }, { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, signal: ctx.signal }); }
-        catch { throw new Error("personal_binding_invalid"); }
+        const started = Date.now();
+        personalTrace(session, p.runRef, "bind.started", {});
+        try {
+          const bound = await bindOnce(session, p.runRef, p);
+          await port.bindRun({ admissionRef: bound.admissionRef }, { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, signal: ctx.signal });
+          personalTrace(session, p.runRef, "bind.completed", { elapsed_ms: Date.now() - started });
+        } catch {
+          personalTrace(session, p.runRef, "bind.failed", { reason: "binding_rejected", elapsed_ms: Date.now() - started }, "error");
+          throw new Error("personal_binding_invalid");
+        }
         return {};
       },
     });
     channel.register("personal.authorize", {
       params: linkSchemas.authorizeParams, result: linkSchemas.decision, codes: [],
       async handler(p, ctx) {
+        const started = Date.now();
+        const facts = { action_id: p.action.actionId, call_id: p.callId, phase: p.phase };
+        personalTrace(session, p.runRef, "authorize.started", facts);
         const bound = boundFor(session, p.runRef, p);
-        if (!bound) return deny("personal_binding_invalid");
+        if (!bound) { personalTrace(session, p.runRef, "authorize.failed", { ...facts, reason: "binding_invalid" }, "error"); return deny("personal_binding_invalid"); }
         try {
           const decision = await port.authorize({ admissionRef: bound.admissionRef },
             { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: clampDeadline(session, p.runRef, p.deadlineAt), signal: ctx.signal },
             { actionId: p.action.actionId, arguments: p.action.arguments as never }, p.phase);
-          return linkSchemas.decision.parse(decision);
-        } catch { return deny("personal_authority_unavailable"); }
+          const parsed = linkSchemas.decision.parse(decision);
+          personalTrace(session, p.runRef, "authorize.completed", { ...facts, status: parsed.status, ...(parsed.status === "deny" && /^[a-z][a-z0-9_]{0,63}$/.test(parsed.code) ? { reason: parsed.code } : {}), elapsed_ms: Date.now() - started });
+          return parsed;
+        } catch { personalTrace(session, p.runRef, "authorize.failed", { ...facts, reason: "authority_unavailable", elapsed_ms: Date.now() - started }, "error"); return deny("personal_authority_unavailable"); }
       },
     });
     channel.register("personal.execute", {
       params: linkSchemas.executeParams, stream: linkSchemas.event, codes: [],
       async *handler(p, ctx) {
+        const started = Date.now();
+        const facts = { action_id: p.action.actionId, call_id: p.callId };
+        personalTrace(session, p.runRef, "execute.started", facts);
         const bound = boundFor(session, p.runRef, p);
-        if (!bound) { yield failedEvent("personal_binding_invalid"); return; }
-        let terminal = false;
+        if (!bound) { personalTrace(session, p.runRef, "execute.failed", { ...facts, reason: "binding_invalid" }, "error"); yield failedEvent("personal_binding_invalid"); return; }
+        let terminal = false, driverThrew = false;
         try {
           const events = port.execute({ admissionRef: bound.admissionRef },
             { runtimeRunId: p.runtimeRunId, executionRunId: p.executionRunId, callId: p.callId, deadlineAt: clampDeadline(session, p.runRef, p.deadlineAt), signal: ctx.signal,
@@ -503,21 +526,38 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
             { actionId: p.action.actionId, arguments: p.action.arguments as never });
           for await (const raw of events) {
             const event = linkSchemas.event.parse(raw);
-            if (event.kind !== "progress") terminal = true;
+            if (event.kind !== "progress") {
+              terminal = true;
+              const errorCode = event.payload.error_code;
+              personalTrace(session, p.runRef, "execute.completed", { ...facts, outcome: event.kind, ...(typeof errorCode === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(errorCode) ? { error_code: errorCode } : {}), elapsed_ms: Date.now() - started }, event.kind === "completed" ? "info" : "warn");
+            }
             yield event;
             if (terminal) return;
           }
-        } catch { /* fall through to the uncertain terminal */ }
+        } catch { driverThrew = true; /* fall through to the uncertain terminal */ }
+        if (!terminal) personalTrace(session, p.runRef, "execute.failed", { ...facts, reason: ctx.signal.aborted ? "call_cancelled" : driverThrew ? "driver_exception" : "driver_no_terminal", elapsed_ms: Date.now() - started }, "error");
         if (!terminal && !ctx.signal.aborted) yield { kind: "unknown_outcome" as const, payload: { error_code: "personal_driver_failed" } };
       },
     });
     channel.register("inspection.readiness", {
       params: linkSchemas.readinessParams, result: linkSchemas.readiness, codes: ["inspection_run_unknown", "inspection_readiness_failed"],
       async handler(p) {
+        const started = Date.now();
+        const facts = { action_id: p.actionId };
+        personalTrace(session, p.runRef, "readiness.started", facts);
         const entry = lookup(session, p.runRef);
-        if (!entry || entry.refused || entry.bound === null) throw new Error("inspection_run_unknown");
-        try { return linkSchemas.readiness.parse(await options.readiness({ runRef: p.runRef }, p.actionId)); }
-        catch { throw new Error("inspection_readiness_failed"); }
+        if (!entry || entry.refused || entry.bound === null) {
+          personalTrace(session, p.runRef, "readiness.failed", { ...facts, reason: "run_unbound" }, "error");
+          throw new Error("inspection_run_unknown");
+        }
+        try {
+          const result = linkSchemas.readiness.parse(await options.readiness({ runRef: p.runRef }, p.actionId));
+          personalTrace(session, p.runRef, "readiness.completed", { ...facts, elapsed_ms: Date.now() - started });
+          return result;
+        } catch {
+          personalTrace(session, p.runRef, "readiness.failed", { ...facts, reason: "readiness_unavailable", elapsed_ms: Date.now() - started }, "error");
+          throw new Error("inspection_readiness_failed");
+        }
       },
     });
     channel.register("run.trace", {

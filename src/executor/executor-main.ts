@@ -273,12 +273,21 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const hook = async (run: GeneralPersonalToolsRunRef): Promise<GeneralPersonalToolsRequest | null> => {
       const record = byClient.get(run.clientRequestId);
       if (!record) return null;
-      if (record.runtimeRunId !== null && record.runtimeRunId !== run.runId) throw new Error("personal_tools_unavailable");
+      record.tracer.note("personal.hook.started", "个人工具挂接开始", { personal_enabled: record.personal !== null, policy_cached: record.policy !== null, same_runtime_run: record.runtimeRunId === null || record.runtimeRunId === run.runId, deadline_expired: record.deadlineAt <= Date.now(), deadline_remaining_ms: Math.max(0, record.deadlineAt - Date.now()) });
+      if (record.runtimeRunId !== null && record.runtimeRunId !== run.runId) {
+        record.tracer.note("personal.hook.failed", "个人工具挂接被拒绝", { reason: "runtime_run_mismatch" }, "error");
+        throw new Error("personal_tools_unavailable");
+      }
       record.runtimeRunId = run.runId;
       record.taskId = run.taskId;
       record.hookSeen.resolve();
       if (record.personal === null) return null;
-      record.policy ??= preparePersonalActionPolicy({ policy: record.personal.policyInput as never, inspection });
+      try { record.policy ??= preparePersonalActionPolicy({ policy: record.personal.policyInput as never, inspection }); }
+      catch {
+        record.tracer.note("personal.hook.failed", "个人工具策略准备失败", { reason: "policy_prepare_failed" }, "error");
+        throw new Error("personal_tools_unavailable");
+      }
+      record.tracer.note("personal.hook.ready", "个人工具挂接参数已准备", { deadline_expired: record.deadlineAt <= Date.now(), deadline_remaining_ms: Math.max(0, record.deadlineAt - Date.now()) });
       return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: record.deadlineAt };
     };
 
