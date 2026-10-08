@@ -4,7 +4,7 @@ import { isAsyncFunction, isProxy } from "node:util/types";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
-import { A2A_INBOUND_SCHEMA, A2aInboundStore } from "./a2a-inbound-store.ts";
+import { A2A_ARTIFACT_V13_SCHEMA, A2A_INBOUND_SCHEMA, A2aArtifactLinkStore, A2aInboundStore } from "./a2a-inbound-store.ts";
 import { PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
 import { PERSONAL_SCHEDULE_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
@@ -337,7 +337,13 @@ export const SCHEMA_V11 = SCHEMA_V10.replace("PRAGMA user_version = 10;", A2A_IN
 const MIGRATE_V11_TO_V12 = `${PERSONAL_ARTIFACT_V12_SCHEMA}
 PRAGMA user_version = 12;
 `;
-const SCHEMA = SCHEMA_V11.replace("PRAGMA user_version = 11;", PERSONAL_ARTIFACT_V12_SCHEMA + "PRAGMA user_version = 12;");
+/** The v12 schema, exported for migration tests only. */
+export const SCHEMA_V12 = SCHEMA_V11.replace("PRAGMA user_version = 11;", PERSONAL_ARTIFACT_V12_SCHEMA + "PRAGMA user_version = 12;");
+/** v12 -> v13: purely additive A2A artifact exchange (download links, projected revisions, external references). */
+const MIGRATE_V12_TO_V13 = `${A2A_ARTIFACT_V13_SCHEMA}
+PRAGMA user_version = 13;
+`;
+const SCHEMA = SCHEMA_V12.replace("PRAGMA user_version = 12;", A2A_ARTIFACT_V13_SCHEMA + "PRAGMA user_version = 13;");
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -486,6 +492,7 @@ export class PersonalControlStore {
   #schedules: PersonalScheduleStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
   #a2aInbound: A2aInboundStore | null = null;
+  #a2aArtifactLinks: A2aArtifactLinkStore | null = null;
   readonly #isUserEnabled: (userId: string) => boolean;
 
   static open(platformRoot: string, options: PersonalControlStoreOptions): PersonalControlStore {
@@ -501,7 +508,7 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
           if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -510,6 +517,7 @@ export class PersonalControlStore {
           if (version >= 4 && version <= 9) database.exec(MIGRATE_V9_TO_V10);
           if (version >= 4 && version <= 10) database.exec(MIGRATE_V10_TO_V11);
           if (version >= 4 && version <= 11) database.exec(MIGRATE_V11_TO_V12);
+          if (version >= 4 && version <= 12) database.exec(MIGRATE_V12_TO_V13);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -555,7 +563,7 @@ export class PersonalControlStore {
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
         if (version === 4 || version === 5 || version === 6 || version === 7 || version === 8) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 12) fail("UNAVAILABLE");
+        if (version !== 13) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -594,6 +602,13 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#a2aInbound ??= new A2aInboundStore(this.#db);
+    });
+  }
+  /** Short-lived download links for artifacts served to A2A peers. */
+  a2aArtifactLinks(): A2aArtifactLinkStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#a2aArtifactLinks ??= new A2aArtifactLinkStore(this.#db);
     });
   }
   close(): void { guarded(() => {

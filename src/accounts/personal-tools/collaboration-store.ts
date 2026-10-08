@@ -82,7 +82,11 @@ export interface AgentCallRecord {
   callerOwnerAccountId: string; callerAgentId: string; targetOwnerAccountId: string; targetAgentId: string;
   depth: number; path: string[]; state: AgentCallState; reason: string | null; resultText: string | null; question: string | null;
   deadlineAt: number; createdAt: number; updatedAt: number;
+  /** Remote artifacts this call saw but did not import (v13); never backed by a store revision. */
+  externalRefs: ExternalArtifactRef[];
 }
+export interface ExternalArtifactRef { id: string; name: string; mediaType: string; sizeBytes: number; url?: string }
+export const EXTERNAL_REFS_MAX = 64;
 export type AgentMessageDirection = "to_child" | "from_child";
 export type AgentMessagePurpose = "request" | "question" | "reply" | "result" | "rework" | "cancel";
 export interface AgentMessageRecord {
@@ -100,7 +104,7 @@ interface CallRow {
   child_request_id: string | null; remote_task_id: string | null; remote_context_id: string | null;
   caller_owner_account_id: string; caller_agent_id: string; target_owner_account_id: string; target_agent_id: string;
   depth: number; path_json: string; state: AgentCallState; reason: string | null; result_text: string | null; question: string | null;
-  deadline_at: number; created_at: number; updated_at: number;
+  deadline_at: number; created_at: number; updated_at: number; external_refs_json?: string;
 }
 interface MessageRow {
   message_id: string; call_id: string; user_id: string; protocol_message_id: string | null; direction: AgentMessageDirection;
@@ -116,7 +120,11 @@ const callRecord = (r: CallRow): AgentCallRecord => ({
   callerOwnerAccountId: r.caller_owner_account_id, callerAgentId: r.caller_agent_id, targetOwnerAccountId: r.target_owner_account_id,
   targetAgentId: r.target_agent_id, depth: r.depth, path: JSON.parse(r.path_json) as string[], state: r.state, reason: r.reason,
   resultText: r.result_text, question: r.question, deadlineAt: r.deadline_at, createdAt: r.created_at, updatedAt: r.updated_at,
+  externalRefs: parseRefs(r.external_refs_json),
 });
+function parseRefs(raw: string | undefined): ExternalArtifactRef[] {
+  try { const parsed: unknown = JSON.parse(raw ?? "[]"); return Array.isArray(parsed) ? parsed as ExternalArtifactRef[] : []; } catch { return []; }
+}
 const messageRecord = (r: MessageRow): AgentMessageRecord => ({
   messageId: r.message_id, callId: r.call_id, userId: r.user_id, protocolMessageId: r.protocol_message_id, direction: r.direction,
   purpose: r.purpose, replyToMessageId: r.reply_to_message_id, text: r.text, seq: r.seq, createdAt: r.created_at,
@@ -197,6 +205,16 @@ export class PersonalCollaborationStore {
       if (row.remote_task_id !== null) return fail("conflict");
       this.#db.query("UPDATE agent_calls SET child_kind='a2a',remote_task_id=?,remote_context_id=?,updated_at=? WHERE call_id=?").run(taskId, contextId, at, row.call_id);
       return callRecord(this.#byId(row.call_id)!);
+    }).immediate();
+  }
+
+  /** Records a remote artifact that was not imported; one entry per id, newest kept, bounded. */
+  addExternalRef(callId: string, ref: ExternalArtifactRef): void {
+    this.#db.transaction(() => {
+      const row = this.#required(callId);
+      const refs = parseRefs(row.external_refs_json).filter(existing => existing.id !== ref.id);
+      refs.push(ref);
+      this.#db.query("UPDATE agent_calls SET external_refs_json=? WHERE call_id=?").run(JSON.stringify(refs.slice(-EXTERNAL_REFS_MAX)), row.call_id);
     }).immediate();
   }
 

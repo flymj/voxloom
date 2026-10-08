@@ -4,6 +4,7 @@
  * sent on the wire and how far the run-event log has been projected. Reads for a client are always scoped by token id.
  */
 import type { Database } from "bun:sqlite";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 export const A2A_INBOUND_SCHEMA = `
 CREATE TABLE a2a_inbound_tasks (
@@ -16,6 +17,20 @@ CREATE TABLE a2a_inbound_tasks (
 );
 CREATE INDEX a2a_inbound_token ON a2a_inbound_tasks(token_id, created_at);
 CREATE INDEX a2a_inbound_request ON a2a_inbound_tasks(request_id);
+`;
+
+/**
+ * v13 (additive): object-scoped download links for artifacts served to A2A peers (only the token's digest is stored),
+ * the revisions already projected onto an inbound task, and the remote artifacts an outbound call saw but did not import.
+ */
+export const A2A_ARTIFACT_V13_SCHEMA = `
+CREATE TABLE a2a_artifact_links (
+  link_id TEXT PRIMARY KEY NOT NULL, token_digest TEXT NOT NULL UNIQUE, revision_id TEXT NOT NULL REFERENCES agent_artifacts(revision_id),
+  client_token_id TEXT NOT NULL, task_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER
+);
+CREATE INDEX a2a_artifact_links_revision ON a2a_artifact_links(revision_id);
+ALTER TABLE a2a_inbound_tasks ADD COLUMN projected_revisions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE agent_calls ADD COLUMN external_refs_json TEXT NOT NULL DEFAULT '[]';
 `;
 
 export interface A2aInboundRecord {
@@ -93,8 +108,54 @@ export class A2aInboundStore {
   isActiveRequest(requestId: string, since = 0): boolean {
     return this.#db.query("SELECT 1 FROM a2a_inbound_tasks WHERE request_id=? AND terminal_projected=0 AND updated_at>?").get(requestId, since) !== null;
   }
+  /** Artifact revisions already sent on the wire for this task (a revision is announced once). */
+  projectedRevisions(taskId: string): Set<string> {
+    const row = this.#db.query<{ projected_revisions_json: string }, [string]>("SELECT projected_revisions_json FROM a2a_inbound_tasks WHERE task_id=?").get(taskId);
+    try { const parsed: unknown = JSON.parse(row?.projected_revisions_json ?? "[]"); return new Set(Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : []); } catch { return new Set(); }
+  }
+  markRevisionProjected(taskId: string, revisionId: string): void {
+    this.#db.query("UPDATE a2a_inbound_tasks SET projected_revisions_json=json_insert(projected_revisions_json,'$[#]',?) WHERE task_id=? AND NOT EXISTS (SELECT 1 FROM json_each(projected_revisions_json) WHERE value=?)")
+      .run(revisionId, taskId, revisionId);
+  }
   /** Binds the personal request once; a second, different id is ignored. */
   setRequestId(taskId: string, requestId: string): void {
     this.#db.query("UPDATE a2a_inbound_tasks SET request_id=?, updated_at=? WHERE task_id=? AND request_id IS NULL").run(requestId, this.#now(), taskId);
+  }
+}
+
+const digestOf = (token: string): string => createHash("sha256").update(token).digest("hex");
+const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Download links for artifact revisions. The token is the capability: 256 random bits, returned once, stored only as a
+ * digest, scoped to one revision, short-lived and revocable. Revoking only stops future downloads.
+ */
+export class A2aArtifactLinkStore {
+  readonly #db: Database;
+  constructor(db: Database) { this.#db = db; }
+
+  issue(input: { revisionId: string; clientTokenId: string; taskId: string; ttlMs: number; now: number }): { linkId: string; token: string } {
+    const token = randomBytes(32).toString("base64url"), linkId = randomUUID();
+    this.#db.query(`INSERT INTO a2a_artifact_links(link_id,token_digest,revision_id,client_token_id,task_id,expires_at,created_at) VALUES(?,?,?,?,?,?,?)`)
+      .run(linkId, digestOf(token), input.revisionId, input.clientTokenId, input.taskId, input.now + input.ttlMs, input.now);
+    return { linkId, token };
+  }
+
+  /** Unknown, expired, revoked and unavailable are one answer: null. */
+  resolve(token: string, now: number): { revisionId: string; clientTokenId: string } | null {
+    if (!TOKEN.test(token)) return null;
+    const row = this.#db.query<{ revision_id: string; client_token_id: string }, [string, number]>(
+      `SELECT l.revision_id, l.client_token_id FROM a2a_artifact_links l JOIN agent_artifacts a ON a.revision_id=l.revision_id
+       WHERE l.token_digest=? AND l.revoked_at IS NULL AND l.expires_at>? AND a.state='available'`).get(digestOf(token), now);
+    return row === null ? null : { revisionId: row.revision_id, clientTokenId: row.client_token_id };
+  }
+
+  revokeForRevision(revisionId: string, now: number): number {
+    return this.#db.query("UPDATE a2a_artifact_links SET revoked_at=? WHERE revision_id=? AND revoked_at IS NULL").run(now, revisionId).changes;
+  }
+
+  /** Drops links that stopped mattering a day ago. */
+  prune(now: number): number {
+    return this.#db.query("DELETE FROM a2a_artifact_links WHERE expires_at<? OR (revoked_at IS NOT NULL AND revoked_at<?)").run(now - 86_400_000, now - 86_400_000).changes;
   }
 }

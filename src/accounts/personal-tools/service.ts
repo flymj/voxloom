@@ -479,15 +479,15 @@ export class PersonalToolsService implements PersonalHttpService {
     if (options.agentCalls !== undefined && this.#execution !== null && !this.#rehearsal) {
       const callable = options.agentCalls.callableAgents;
       const a2a = options.agentCalls.a2a;
-      const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token,
-        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), onChange: callId => this.#agentCalls?.wake(callId) });
-      this.#a2a = adapter ?? null;
       {
         const root = join(options.agentArtifacts?.platformRoot ?? options.platformRoot, "artifacts");
         // Live = the task is still tracked and not final; anything else (finished, forgotten after a restart) may be retired by retention.
         this.#artifacts = this.#store.artifacts({ root, isRequestLive: id => { const t = this.#tracked.get(id); return t !== undefined && t.final === null && !t.retired; } });
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
       }
+      const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
+        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), onChange: callId => this.#agentCalls?.wake(callId) });
+      this.#a2a = adapter ?? null;
       this.#agentCalls = new AgentCallCoordinator({
         store: this.#store.collaboration(), callableAgents: callable, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         startChild: async ({ userId, parent, callId, target, message }) => {
@@ -844,6 +844,15 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Inbound A2A task records (same control database). */
   a2aInbound(): ReturnType<PersonalControlStore["a2aInbound"]> { return this.#store.a2aInbound(); }
+
+  /** Revisions a task published (the inbound A2A projection announces them); empty without the artifact store. */
+  artifactsFor(requestId: string): ReturnType<ArtifactStore["listByProducer"]> { return this.#artifacts === null ? [] : this.#artifacts.listByProducer(requestId); }
+  /** Bytes of an available revision for a capability link; null when it is gone. */
+  artifactForLink(revisionId: string): ReturnType<ArtifactStore["readForLink"]> | null {
+    try { return this.#artifacts?.readForLink(revisionId) ?? null; } catch { return null; }
+  }
+  /** Download links of artifacts served to A2A peers (same control database). */
+  a2aArtifactLinks(): ReturnType<PersonalControlStore["a2aArtifactLinks"]> { return this.#store.a2aArtifactLinks(); }
 
   /** Installs the "keep this task's run events" hook (a consumer that projects the log, built after the service). */
   setRunEventRetain(retain: ((taskId: string) => boolean) | null): void { this.#runEventLog.setRetain(retain); }

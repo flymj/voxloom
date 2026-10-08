@@ -30,9 +30,13 @@ export interface ArtifactRecord {
   supersedesRevisionId: string | null; derivedFromRevisionId: string | null; state: ArtifactState; retentionUntil: number | null; createdAt: number;
 }
 export type ArtifactContent = { text: string } | { data: Record<string, unknown> } | { bytes: Uint8Array; sha256: string };
+/** Provenance of a revision imported from a remote A2A peer; recorded in source_json.remote and marks the revision external. */
+export interface ArtifactExternalOrigin { remoteTaskId: string; remoteArtifactId: string; remoteContextId: string; url?: string; cardUrl: string }
 export interface ArtifactPublishInput {
   userId: string; producerRequestId: string; callId?: string | null; kind: AgentArtifactKind; name: string; description?: string; mediaType: string;
   content: ArtifactContent; source?: Record<string, unknown>; supersedesRevisionId?: string; derivedFromRevisionId?: string; now: number;
+  /** Set only by the A2A client for content a remote peer returned; it can never be supplied by a model. */
+  external?: ArtifactExternalOrigin;
 }
 
 interface Row {
@@ -121,7 +125,7 @@ export class ArtifactStore {
         this.#db.query(`INSERT INTO agent_artifacts(artifact_id,revision_id,user_id,producer_request_id,call_id,kind,name,description,media_type,size_bytes,sha256,
           storage_ref,source_json,supersedes_revision_id,derived_from_revision_id,state,retention_until,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)`)
           .run(artifactId, revisionId, userId, producerRequestId, callId, input.kind, input.name, input.description ?? "", input.mediaType, bytes.byteLength, sha256,
-            revisionId, input.source === undefined ? null : JSON.stringify(input.source), supersedes?.revisionId ?? null, derived?.revisionId ?? null, now + this.#retentionMs, now);
+            revisionId, this.#sourceJson(input), supersedes?.revisionId ?? null, derived?.revisionId ?? null, now + this.#retentionMs, now);
         this.#grantRow(revisionId, producerRequestId, "producer", null, now);
       }).immediate();
       inserted = true;
@@ -134,6 +138,15 @@ export class ArtifactStore {
       return fail("agent_artifact_failed");
     }
     return this.#row(revisionId) ?? fail("agent_artifact_failed");
+  }
+
+  #sourceJson(input: ArtifactPublishInput): string | null {
+    const { external } = input;
+    if (external === undefined) return input.source === undefined ? null : JSON.stringify(input.source);
+    const remote = { task_id: external.remoteTaskId, artifact_id: external.remoteArtifactId, context_id: external.remoteContextId, card_url: external.cardUrl,
+      ...(external.url === undefined ? {} : { url: external.url }) };
+    // The reserved key wins over anything else in source: provenance of imported content is not forgeable.
+    return JSON.stringify({ ...(input.source ?? {}), remote });
   }
 
   #contentBytes(input: ArtifactPublishInput): Uint8Array {
@@ -215,6 +228,13 @@ export class ArtifactStore {
 
   // ------------------------------------------------------------------ reads
 
+  /** Bytes of an available revision for a capability link; authorization was decided by the link, not by a reader. */
+  readForLink(revisionId: string): { record: ArtifactRecord; bytes: Uint8Array } {
+    const found = UUID.test(revisionId) ? this.#row(revisionId) : null;
+    if (found === null || found.state !== "available") return fail("agent_artifact_not_found");
+    return { record: found, bytes: this.#readFile(found) };
+  }
+
   readBytes(requestId: string, revisionId: string): { record: ArtifactRecord; bytes: Uint8Array } {
     const found = this.describe(requestId, revisionId) ?? fail("agent_artifact_not_found");
     return { record: found, bytes: this.#readFile(found) };
@@ -265,8 +285,9 @@ export class ArtifactStore {
     let origin: AgentArtifactView["origin"];
     const grant = this.#db.query<{ source: ArtifactGrantSource }, [string, string]>(
       "SELECT source FROM agent_artifact_grants WHERE revision_id=? AND grantee_request_id=? AND revoked_at IS NULL").get(found.revisionId, viewerRequestId);
-    if (found.producerRequestId === viewerRequestId) origin = "self";
-    else if (found.source !== null && Object.hasOwn(found.source, "remote")) origin = "external";
+    // Imported content is "external" even for the task that received it (that task is only its recipient).
+    if (found.source !== null && Object.hasOwn(found.source, "remote")) origin = "external";
+    else if (found.producerRequestId === viewerRequestId) origin = "self";
     else if (grant?.source === "call_result" || (found.callId !== null && this.#callerOf(found.userId, found.callId) === viewerRequestId)) origin = "child";
     else origin = "parent";
     return {

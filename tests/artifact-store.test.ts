@@ -186,3 +186,38 @@ describe("artifact store", () => {
     expect(readdirSync(join(dir, USER)).filter(n => n !== ".staging")).toHaveLength(1);
   });
 });
+
+describe("external artifacts and A2A download links", () => {
+  const external = { remoteTaskId: "rt1", remoteArtifactId: "ra1", remoteContextId: "rc1", cardUrl: "https://peer.example/card", url: "https://peer.example/f/1" };
+
+  test("an external publish records source.remote, shows origin external to the receiving task and cannot be forged by source", () => {
+    const { store } = fixture();
+    const record = text(store, "p1", { source: { remote: { forged: true }, machine: "m" }, external });
+    expect(record.source).toEqual({ machine: "m", remote: { task_id: "rt1", artifact_id: "ra1", context_id: "rc1", card_url: "https://peer.example/card", url: "https://peer.example/f/1" } });
+    expect(store.canRead("p1", record.revisionId)).toBe(true);
+    expect(store.toView(record, "p1").origin).toBe("external");
+    // a plain publish by the same task is still its own
+    expect(store.toView(text(store, "p1"), "p1").origin).toBe("self");
+  });
+
+  test("download links: opaque 43-char token, digest only at rest, expiry, revocation, availability", () => {
+    const { store, control } = fixture();
+    const links = control.a2aArtifactLinks();
+    const rev = text(store, "p1").revisionId;
+    const { linkId, token } = links.issue({ revisionId: rev, clientTokenId: "tok", taskId: "t1", ttlMs: 1000, now: NOW });
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(linkId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(links.resolve(token, NOW + 10)).toEqual({ revisionId: rev, clientTokenId: "tok" });
+    expect(links.resolve(token, NOW + 10)).not.toBeNull(); // repeatable within the TTL
+    expect(links.resolve(token.slice(0, 42) + (token.endsWith("A") ? "B" : "A"), NOW + 10)).toBeNull();
+    expect(links.resolve("short", NOW + 10)).toBeNull();
+    expect(links.resolve(token, NOW + 1000)).toBeNull(); // expired
+    const second = links.issue({ revisionId: rev, clientTokenId: "tok", taskId: "t1", ttlMs: 60_000, now: NOW });
+    expect(links.revokeForRevision(rev, NOW + 5)).toBe(2);
+    expect(links.resolve(second.token, NOW + 6)).toBeNull();
+    const third = links.issue({ revisionId: rev, clientTokenId: "tok", taskId: "t1", ttlMs: 60_000, now: NOW });
+    store.expire(NOW + AGENT_ARTIFACT_LIMITS.retentionDays * 86_400_000 + 1);
+    expect(links.resolve(third.token, NOW + 7)).toBeNull(); // the artifact is no longer available
+    expect(links.prune(NOW + 10 * 86_400_000)).toBeGreaterThan(0);
+  });
+});

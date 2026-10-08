@@ -84,6 +84,8 @@ export class AgentArtifactService {
     const parsed = agentArtifactArgsSchemas.publish.safeParse(shared);
     if (!parsed.success) return fail(parsed.error.issues.some(issue => issue.message === "agent_artifact_path_invalid") ? "agent_artifact_path_invalid" : "agent_artifact_invalid_input");
     const args = parsed.data;
+    // `remote` is the host's own provenance key for imported content; a model cannot claim it.
+    if (args.source !== undefined && Object.hasOwn(args.source, "remote")) return fail("agent_artifact_invalid_input");
     let content: Parameters<ArtifactStore["publish"]>[0]["content"];
     if (args.kind === "text") content = { text: args.text };
     else if (args.kind === "json") content = { data: args.data };

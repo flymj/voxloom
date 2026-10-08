@@ -1,10 +1,10 @@
 // S3-E: inbound A2A endpoint end to end. Real in-process RuntimeHost + PersonalToolsService + control store; the model and the
 // driver are scripted. The server is mounted on Bun.serve and driven by the SDK client over real HTTP/SSE.
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Role, TaskState } from "@a2a-js/sdk";
 import type { Message, StreamResponse, Task } from "@a2a-js/sdk";
 import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory } from "@a2a-js/sdk/client";
@@ -24,10 +24,12 @@ const identity = { subjectId: "person", organizationId: "org", displayName: "Ali
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-type Step = { tool: "personal" | "ask"; args: Record<string, unknown> };
+type Step = { tool: "personal" | "ask" | "publish"; args: Record<string, unknown> };
 const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
 const CREATE: Step = { tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: "Review" } } };
 const FINAL = "Final answer for the client.";
+const FILE_BYTES = Buffer.from([0, 1, 2, 255, 254, 128, 65, 66]);
+const flat = (name: string) => name.replace(/[._-]/g, "");
 
 const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
 const toolCall = (name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] => {
@@ -52,10 +54,16 @@ async function fixture() {
     schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
     catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
   }));
-  const scripts: Record<string, Step[]> = { "MARK-4": [ASK], "MARK-8": [CREATE] };
+  const scripts: Record<string, Step[]> = { "MARK-4": [ASK], "MARK-8": [CREATE], "MARK-9": [
+    { tool: "publish", args: { kind: "json", name: "findings", description: "structured findings", data: { open: 2, hosts: ["a", "b"] }, source: { machine: "m1" } } },
+    { tool: "publish", args: { kind: "file", name: "evidence.bin", media_type: "application/x-voxloom-test", path: "out/evidence.bin" } },
+  ] };
   const hold = new Set<string>();
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      // The run workspace is allocated by the service; seed the file a "publish" step reads (as personal-task-flow does).
+      const base = join(paths.resourceWorkspacesDir, "personal");
+      try { for (const dir of readdirSync(base)) { mkdirSync(join(base, dir, "runtime-root", "out"), { recursive: true }); writeFileSync(join(base, dir, "runtime-root", "out", "evidence.bin"), FILE_BYTES); } } catch { /* none yet */ }
       const text = JSON.stringify(request.messages);
       const marker = /MARK-\d+/u.exec(text)?.[0];
       if (marker === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
@@ -64,7 +72,7 @@ async function fixture() {
       const step = scripts[marker]?.[index];
       if (step !== undefined) {
         const names = request.tool_schemas.map(schemaName);
-        const name = step.tool === "ask" ? "ask_user_question" : names.find(n => n.startsWith("personal_tools_execute"));
+        const name = step.tool === "ask" ? "ask_user_question" : step.tool === "publish" ? names.find(n => flat(n) === "agentartifactspublish") : names.find(n => n.startsWith("personal_tools_execute"));
         expect(name).toBeDefined();
         yield* toolCall(name!, step.args, `call-${marker}-${index}`);
         return;
@@ -80,6 +88,7 @@ async function fixture() {
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
+    agentCalls: { callableAgents: () => [] },
     execution: {
       paths, driver,
       inProcessForTests: { runtime: async () => ({
@@ -92,7 +101,7 @@ async function fixture() {
   });
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
-  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools });
+  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => { hold.clear(); }, () => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const claim = side.claimProvider(USER, "dws", "auth");
@@ -359,4 +368,69 @@ test("10 retention: a task is retained until its terminal is projected, and prun
   expect(f.server.retains(requestId)).toBe(false);
   f.service.runEventLog.prune(farFuture);
   expect(f.service.runEventLog.terminal(requestId)).toBeNull();
+}, 60_000);
+
+test("12 published revisions are announced: json as a data part, a file as one url part behind a short-lived object link", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const events = await collect(client.sendMessageStream(f.request(f.message("MARK-9 publish things"))));
+  const updates = events.flatMap(e => e.payload?.$case === "artifactUpdate" ? [e.payload.value.artifact!] : []);
+  const json = updates.find(a => a.name === "findings")!;
+  const file = updates.find(a => a.name === "evidence.bin")!;
+  expect(json.parts).toHaveLength(1);
+  expect(json.parts[0]!.content).toEqual({ $case: "data", value: { open: 2, hosts: ["a", "b"] } });
+  expect(json.description).toBe("structured findings");
+  const meta = (a: typeof json) => (a.metadata as { voxloom: Record<string, unknown> }).voxloom;
+  expect(meta(json)).toMatchObject({ revision_id: json.artifactId, kind: "json", source: { machine: "m1" } });
+  expect(meta(json).sha256).toMatch(/^[0-9a-f]{64}$/);
+  // the final answer artifact is still there and distinguishable
+  expect(updates.some(a => a.name === "result" && a.parts[0]!.content?.$case === "text")).toBe(true);
+  expect(kindOf(events.at(-1)!)).toBe("status:TASK_STATE_COMPLETED");
+  // artifacts were announced before the terminal status
+  const order = events.map(kindOf);
+  expect(order.indexOf("status:TASK_STATE_COMPLETED")).toBeGreaterThan(order.findIndex(k => k.startsWith("artifact:")));
+
+  expect(file.parts).toHaveLength(1);
+  const part = file.parts[0]!;
+  expect(part.content?.$case).toBe("url");
+  expect(part.filename).toBe("evidence.bin");
+  expect(part.mediaType).toBe("application/x-voxloom-test");
+  expect(meta(file)).toMatchObject({ revision_id: file.artifactId, kind: "file", size_bytes: FILE_BYTES.length });
+  const url = (part.content as { value: string }).value;
+  expect(url).toMatch(new RegExp(`^${f.base}/a2a/artifacts/[A-Za-z0-9_-]{43}$`));
+  // the link carries neither a path nor a credential
+  expect(url).not.toContain(tmpdir());
+
+  const first = await fetch(url); // no Authorization: the token is the capability
+  expect(first.status).toBe(200);
+  expect(first.headers.get("content-type")).toBe("application/x-voxloom-test");
+  expect(first.headers.get("content-disposition")).toBe('attachment; filename="evidence.bin"');
+  expect(first.headers.get("cache-control")).toBe("no-store");
+  expect(first.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(Buffer.from(await first.arrayBuffer()).equals(FILE_BYTES)).toBe(true);
+  expect(createHash("sha256").update(FILE_BYTES).digest("hex")).toBe(meta(file).sha256 as string);
+  expect((await fetch(url)).status).toBe(200); // repeatable within the TTL
+
+  const forged = `${f.base}/a2a/artifacts/${"A".repeat(43)}`;
+  expect((await fetch(forged)).status).toBe(404);
+  expect((await fetch(`${f.base}/a2a/artifacts/short`)).status).toBe(404);
+  expect((await fetch(url, { method: "POST" })).status).toBe(405);
+
+  expect(f.service.a2aArtifactLinks().revokeForRevision(file.artifactId, Date.now())).toBe(1);
+  expect((await fetch(url)).status).toBe(404); // revocation only stops future downloads
+  expect((await fetch(url)).status).toBe(404);
+}, 60_000);
+
+test("13 a revision is announced once: a later poll or a follow-up does not repeat it, and the projection survives in the row", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const events = await collect(client.sendMessageStream(f.request(f.message("MARK-9 publish things"))));
+  const id = taskIdOf(events);
+  const record = f.inbound.get(id)!;
+  expect(f.inbound.projectedRevisions(id).size).toBe(2);
+  expect(f.service.artifactsFor(record.requestId!).map(r => r.revisionId).sort()).toEqual([...f.inbound.projectedRevisions(id)].sort());
+  f.inbound.markRevisionProjected(id, [...f.inbound.projectedRevisions(id)][0]!);
+  expect(f.inbound.projectedRevisions(id).size).toBe(2);
+  const task = await client.getTask({ tenant: "", id, historyLength: 0, metadata: undefined } as never);
+  expect(task.artifacts.filter(a => a.name === "evidence.bin")).toHaveLength(1);
 }, 60_000);

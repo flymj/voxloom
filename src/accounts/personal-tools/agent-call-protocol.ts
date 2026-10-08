@@ -74,6 +74,8 @@ export const agentCallArgsSchemas = {
 export const agentCallArtifactRefSchema = z.object({
   artifact_id: z.string().uuid(), revision_id: z.string().uuid(), kind: z.enum(["text", "json", "file"]),
   name: z.string().min(1).max(200), media_type: z.string().min(3).max(120), size_bytes: z.number().int().min(0),
+  /** True for something a remote Agent returned that was NOT saved: there is no revision behind the ids, so it cannot be read; `url` is only the remote https address. */
+  external_reference: z.literal(true).optional(), url: z.string().url().max(2_048).optional(),
 }).strict();
 
 export const agentCallInvocationSchema = z.discriminatedUnion("operation", [

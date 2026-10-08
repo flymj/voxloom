@@ -4,12 +4,14 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Role, TaskState } from "@a2a-js/sdk";
-import type { AgentCard, Message, Task } from "@a2a-js/sdk";
+import type { AgentCard, Message, Part, Task } from "@a2a-js/sdk";
 import { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, JsonRpcTransportHandler, defaultServerCallContextBuilder, validateVersion } from "@a2a-js/sdk/server";
 import type { AgentExecutor, ExecutionEventBus, RequestContext } from "@a2a-js/sdk/server";
 import type { llmGateway } from "@aerie/agent-core";
+import { AGENT_ARTIFACT_LIMITS } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
+import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
 import { A2aCallAdapter, validateCardUrl } from "../src/accounts/personal-tools/a2a-client.ts";
 import type { CallableAgent } from "../src/accounts/personal-tools/agent-calls.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
@@ -32,9 +34,13 @@ class PeerExecutor implements AgentExecutor {
   hanging = new Map<string, () => void>();
   cancelled: string[] = [];
   received: string[] = [];
+  receivedParts: Part[][] = [];
+  /** URLs the "arts" scenario points at; set by the test once the servers are up. */
+  urls = { same: "", httpsOther: "", httpOther: "" };
   async execute(ctx: RequestContext, bus: ExecutionEventBus): Promise<void> {
     const text = textOf(ctx.userMessage);
     this.received.push(text);
+    this.receivedParts.push([...ctx.userMessage.parts]);
     const now = new Date().toISOString();
     const status = (state: TaskState, message?: Message) => AgentEvent.statusUpdate({ taskId: ctx.taskId, contextId: ctx.contextId, status: { state, message, timestamp: now }, metadata: undefined } as never);
     if (text.startsWith("direct")) { bus.publish(AgentEvent.message({ ...reply(ctx, "direct reply"), taskId: "" })); return; }
@@ -45,6 +51,20 @@ class PeerExecutor implements AgentExecutor {
     if (text.startsWith("hang")) {
       await new Promise<void>(resolve => { this.hanging.set(ctx.taskId, resolve); });
       bus.publish(status(TaskState.TASK_STATE_CANCELED));
+      return;
+    }
+    if (text.startsWith("arts")) {
+      const part = (content: Part["content"], filename = "", mediaType = ""): Part => ({ content, metadata: undefined, filename, mediaType });
+      const art = (artifactId: string, name: string, parts: Part[]) => bus.publish(AgentEvent.artifactUpdate({ taskId: ctx.taskId, contextId: ctx.contextId,
+        artifact: { artifactId, name, description: `desc ${name}`, parts, metadata: undefined, extensions: [] }, append: false, lastChunk: true, metadata: undefined } as never));
+      art("a-raw", "blob.bin", [part({ $case: "raw", value: Buffer.from([1, 2, 3]) }, "blob.bin", "application/octet-stream")]);
+      art("a-same", "same.bin", [part({ $case: "url", value: this.urls.same }, "same.bin", "application/x-same")]);
+      art("a-https", "other https", [part({ $case: "url", value: this.urls.httpsOther }, "other.bin", "application/octet-stream")]);
+      art("a-http", "other http", [part({ $case: "url", value: this.urls.httpOther }, "elsewhere.bin", "application/octet-stream")]);
+      art("a-big", "too big", [part({ $case: "raw", value: Buffer.alloc(AGENT_ARTIFACT_LIMITS.fileMaxBytes + 1, 7) }, "big.bin", "application/octet-stream")]);
+      art("a-data", "datum", [part({ $case: "data", value: { k: 1, nested: { ok: true } } })]);
+      art("a-text", "summary", [part({ $case: "text", value: "peer summary" })]);
+      bus.publish(status(TaskState.TASK_STATE_COMPLETED));
       return;
     }
     bus.publish(AgentEvent.artifactUpdate({ taskId: ctx.taskId, contextId: ctx.contextId, artifact: { artifactId: "a1", name: "echo", description: "", parts: [{ content: { $case: "text", value: `echo:${text}` }, metadata: undefined, filename: "", mediaType: "" }], metadata: undefined, extensions: [] }, append: false, lastChunk: true, metadata: undefined } as never));
@@ -66,11 +86,16 @@ function peer(options: { bearer?: boolean; streaming?: boolean } = {}) {
   const store = new InMemoryTaskStore();
   const rpc = new JsonRpcTransportHandler(new DefaultRequestHandler(card(), store, executor));
   const seenAuth: Array<string | null> = [];
+  const fileHits: Array<{ path: string; auth: string | null }> = [];
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const url = new URL(req.url);
       seenAuth.push(req.headers.get("authorization"));
+      if (url.pathname.startsWith("/files/")) {
+        fileHits.push({ path: url.pathname, auth: req.headers.get("authorization") });
+        return new Response(Buffer.from([9, 8, 7]), { headers: { "content-type": "application/x-served" } });
+      }
       if (options.bearer && req.headers.get("authorization") !== "Bearer secret-token") return new Response("no", { status: 401 });
       if (req.method === "GET" && url.pathname === "/.well-known/agent-card.json") return Response.json(card());
       if (req.method === "POST" && url.pathname === "/a2a") {
@@ -90,12 +115,12 @@ function peer(options: { bearer?: boolean; streaming?: boolean } = {}) {
   });
   port = server.port!;
   cleanups.push(() => { for (const resolve of executor.hanging.values()) resolve(); server.stop(true); });
-  return { executor, port, cardUrl: `http://127.0.0.1:${port}/.well-known/agent-card.json`, seenAuth };
+  return { executor, port, cardUrl: `http://127.0.0.1:${port}/.well-known/agent-card.json`, seenAuth, fileHits };
 }
 
 // ---------------------------------------------------------------- in-process service fixture (as agent-call-local.test.ts)
 type Args = Record<string, unknown> | ((toolResults: string[]) => Record<string, unknown>);
-type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "list"; args: Args };
+type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "list" | "art_publish" | "art_list"; args: Args };
 const MARK = "AGENT-ALPHA-MARK";
 const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
 const flat = (name: string) => name.replace(/[._-]/g, "");
@@ -135,7 +160,7 @@ async function fixture(options: { remotes: CallableAgent[]; token?: () => string
       lastResults.value = results;
       const step = script.steps[results.length];
       if (!step) { yield { kind: "model.content.delta", payload: { delta: "A-DONE" } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
-      const wanted = request.tool_schemas.map(schemaName).find(n => flat(n) === `agentcall${step.tool.replace(/_/g, "")}`);
+      const wanted = request.tool_schemas.map(schemaName).find(n => flat(n) === (step.tool.startsWith("art_") ? `agentartifacts${step.tool.slice(4)}` : `agentcall${step.tool.replace(/_/g, "")}`));
       expect(wanted).toBeDefined();
       yield* toolCall(wanted!, typeof step.args === "function" ? step.args(results) : step.args, `call-alpha-${results.length}`);
     },
@@ -173,7 +198,7 @@ async function fixture(options: { remotes: CallableAgent[]; token?: () => string
     expect(view.status).toBe("completed");
     return { id, calls: side.collaboration().listByParent(USER, id), results: lastResults.value };
   };
-  return { run };
+  return { run, refsOf: (callId: string) => side.collaboration().get(USER, callId)?.externalRefs ?? [] };
 }
 
 const remoteAgent = (agentId: string, cardUrl: string, auth: "none" | "bearer" = "none"): CallableAgent =>
@@ -285,4 +310,85 @@ test("9 validateCardUrl policy", () => {
   expect(adapter(true).validateCardUrl("not a url")).toBe(false);
   expect(adapter(true).validateCardUrl(`https://example.com/${"a".repeat(2100)}`)).toBe(false);
   expect(validateCardUrl("https://example.com/c", false)?.hostname).toBe("example.com");
+});
+
+// ---------------------------------------------------------------- S4-B artifact exchange
+const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const revisionOf = (results: string[]): string => {
+  const found = /"revision_id"\s*:\s*"([0-9a-f-]{36})"/.exec(results.at(-1) ?? "");
+  if (!found) throw new Error("no revision_id in the last tool result");
+  return found[1]!;
+};
+const jsonOf = (text: string): any => JSON.parse(text);
+
+test("10 returned content is imported as external revisions; what is not imported stays an external_reference", async () => {
+  const p = peer({ bearer: true });
+  const other = peer(); // a second origin the policy must never fetch from
+  p.executor.urls = { same: `http://127.0.0.1:${p.port}/files/same.bin?x=1`, httpsOther: "https://other.example/files/other.bin", httpOther: `http://127.0.0.1:${other.port}/files/x.bin` };
+  const f = await fixture({ remotes: [remoteAgent("remote-arts", p.cardUrl, "bearer")] });
+  const { calls, results } = await f.run([
+    { tool: "call", args: { target: to("remote-arts"), message: "arts please" } },
+    { tool: "art_list", args: { limit: 100 } },
+  ]);
+  expect(calls[0]).toMatchObject({ state: "completed", childKind: "a2a" });
+  const status = jsonOf(results[0]!).output;
+  const byName = (list: any[], name: string) => list.find(a => a.name === name);
+  const refs = status.artifacts as any[];
+  // saved ones carry no external_reference flag
+  for (const name of ["blob.bin", "same.bin", "datum", "summary"]) expect(byName(refs, name)).toBeDefined();
+  for (const name of ["blob.bin", "same.bin", "datum", "summary"]) expect(byName(refs, name).external_reference).toBeUndefined();
+  // not saved: other origin (https keeps its url), other origin over http (no url), oversize
+  expect(byName(refs, "other.bin")).toMatchObject({ external_reference: true, url: "https://other.example/files/other.bin", kind: "file", size_bytes: 0 });
+  expect(byName(refs, "elsewhere.bin")).toMatchObject({ external_reference: true, kind: "file" });
+  expect(byName(refs, "elsewhere.bin").url).toBeUndefined();
+  expect(byName(refs, "big.bin")).toMatchObject({ external_reference: true, size_bytes: AGENT_ARTIFACT_LIMITS.fileMaxBytes + 1 });
+  expect(other.fileHits).toEqual([]); // the other origin was never contacted
+  // the same-origin download carried the bearer and followed no redirect
+  expect(p.fileHits).toEqual([{ path: "/files/same.bin", auth: "Bearer secret-token" }]);
+
+  const listed = jsonOf(results[1]!).output.artifacts as any[];
+  expect(listed.map(a => a.name).sort()).toEqual(["datum", "blob.bin", "same.bin", "summary"].sort());
+  for (const view of listed) {
+    expect(view.origin).toBe("external");
+    expect(view.source.remote).toMatchObject({ task_id: calls[0]!.remoteTaskId, context_id: expect.any(String) });
+    expect(view.call_id).toBe(calls[0]!.callId);
+  }
+  const raw = listed.find(a => a.name === "blob.bin");
+  expect(raw).toMatchObject({ kind: "file", size_bytes: 3, sha256: sha(Buffer.from([1, 2, 3])), source: { remote: { artifact_id: "a-raw" } } });
+  const same = listed.find(a => a.name === "same.bin");
+  expect(same).toMatchObject({ kind: "file", media_type: "application/x-same", size_bytes: 3, sha256: sha(Buffer.from([9, 8, 7])), source: { remote: { artifact_id: "a-same" } } });
+  expect(same.source.remote.url).toBe(`http://127.0.0.1:${p.port}/files/same.bin?x=1`);
+  expect(listed.find(a => a.name === "datum")).toMatchObject({ kind: "json", description: "desc datum" });
+  // references are durable on the call, not in the artifact store
+  expect(f.refsOf(calls[0]!.callId).map(r => r.name).sort()).toEqual(["big.bin", "elsewhere.bin", "other.bin"]);
+}, 60_000);
+
+test("11 the artifacts argument forwards a readable json revision to the remote as a data part; text goes as a text part", async () => {
+  const p = peer();
+  const f = await fixture({ remotes: [remoteAgent("remote-echo", p.cardUrl)] });
+  const { calls } = await f.run([
+    { tool: "art_publish", args: { kind: "json", name: "plan", data: { x: 1, list: ["a"] } } },
+    { tool: "art_publish", args: { kind: "text", name: "notes", text: "remember this" } },
+    { tool: "call", args: r => ({ target: to("remote-echo"), message: MSG, artifacts: [revisionOf(r.slice(0, 1)), revisionOf(r)] }) },
+  ]);
+  expect(calls[0]).toMatchObject({ state: "completed" });
+  const parts = p.executor.receivedParts[0]!;
+  expect(parts).toHaveLength(3);
+  expect(parts[0]!.content).toEqual({ $case: "text", value: MSG });
+  expect(parts[1]).toMatchObject({ content: { $case: "data", value: { x: 1, list: ["a"] } }, filename: "plan", mediaType: "application/json" });
+  expect(parts[2]).toMatchObject({ content: { $case: "text", value: "remember this" }, filename: "notes" });
+}, 60_000);
+
+test("12 a file revision cannot be handed to an external Agent in this slice (agent_call_not_permitted); unreadable ones neither", async () => {
+  const revision = "33333333-3333-4333-8333-333333333333";
+  const make = (kind: "file" | "text") => new AgentCallCoordinator({
+    store: null as never, callableAgents: () => [{ ownerAccountId: USER, agentId: "r", revision: 1, name: "r", summary: "", kind: "a2a", a2aCardUrl: "http://127.0.0.1:1/c" }],
+    startChild: async () => { throw new Error("unused"); }, replyChild: async () => undefined, cancelChild: async () => undefined,
+    remote: { start: async () => undefined, sendInput: async () => undefined, cancel: async () => undefined },
+    artifacts: { canRead: () => true, describe: () => ({ kind, name: "n", sizeBytes: 1 }) as never, grant: () => undefined, listByProducer: () => [],
+      readText: () => ({ record: {} as never, text: "t" }), readJson: () => ({ record: {} as never, data: {} }) },
+  });
+  const parent = { userId: USER, requestId: "req", agent: { ownerAccountId: USER, agentId: "a" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true };
+  const invoke = (c: AgentCallCoordinator) => c.port(parent).invoke("submit", { target: { agent_id: "r", owner_account_id: USER }, message: "m", artifacts: [revision] }, { toolCallId: "t1", signal: new AbortController().signal, deadlineAt: null });
+  await expect(invoke(make("file"))).rejects.toMatchObject({ code: "agent_call_not_permitted" });
 });

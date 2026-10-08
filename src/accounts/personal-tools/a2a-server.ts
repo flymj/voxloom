@@ -45,13 +45,16 @@ const MAX_BODY = 1 << 20;
 const AGENT_ID = /^[A-Za-z0-9._-]{1,128}$/u;
 const METHODS = new Set(["SendMessage", "SendStreamingMessage", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask"]);
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } as const;
+const LINK_TTL_MS = 3_600_000;
+const LINK_TOKEN = /^\/a2a\/artifacts\/([A-Za-z0-9_-]{43})$/u;
+const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
 const PROJECTION_RETENTION_MS = 31 * 86_400_000;
 const HISTORY_CAP = 100;
 const TERMINAL = new Set<TaskState>([TaskState.TASK_STATE_COMPLETED, TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED, TaskState.TASK_STATE_REJECTED]);
 const TEXT = {
   approval: "等待所有者在 Console 中确认",
   notAccepting: "任务当前不接受新输入",
-  textOnly: "仅支持文本输入",
+  textOnly: "仅支持文本与结构化数据（JSON）输入",
   invalidInput: "输入无效或过长",
   notAdmitted: "暂时无法受理任务",
   failed: "任务执行失败",
@@ -72,7 +75,28 @@ const agentMessage = (taskId: string, contextId: string, parts: Part[]): Message
   messageId: crypto.randomUUID(), contextId, taskId, role: Role.ROLE_AGENT, parts, metadata: undefined, extensions: [], referenceTaskIds: [] });
 const textOf = (message: Message | undefined): string =>
   (message?.parts ?? []).map(part => part.content?.$case === "text" ? part.content.value : "").filter(text => text !== "").join("\n");
-const hasOnlyText = (message: Message): boolean => message.parts.every(part => part.content?.$case === "text");
+const INLINE_DATA_MAX_BYTES = 64 * 1024;
+/**
+ * The task input a message yields: text parts joined, data parts rendered as fenced JSON (the same rendering agent_call
+ * uses for `data`, so a VoxLoom peer forwarding a json revision is understood). Null when a part is neither (raw/url
+ * files are not accepted as input in this slice) or a data part is oversized.
+ */
+const inputTextOf = (message: Message): string | null => {
+  const chunks: string[] = [];
+  for (const part of message.parts ?? []) {
+    const content = part.content;
+    if (content?.$case === "text") { if (content.value !== "") chunks.push(content.value); continue; }
+    if (content?.$case === "data") {
+      let json: string;
+      try { json = JSON.stringify(content.value ?? null, null, 2); } catch { return null; }
+      if (json === undefined || Buffer.byteLength(json, "utf8") > INLINE_DATA_MAX_BYTES) return null;
+      chunks.push(`结构化数据（JSON）：\n\`\`\`json\n${json}\n\`\`\``);
+      continue;
+    }
+    return null;
+  }
+  return chunks.join("\n\n").trim();
+};
 const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
 const stateName = (state: TaskState): string => TaskState[state] ?? "TASK_STATE_UNSPECIFIED";
 const stateOf = (record: A2aInboundRecord): TaskState => (TaskState as unknown as Record<string, TaskState>)[record.state] ?? TaskState.TASK_STATE_UNSPECIFIED;
@@ -177,7 +201,26 @@ export class A2aInboundServer {
     if (card !== null) return request.method === "GET" ? this.#card(card[1]!) : plain(405);
     const rpc = /^\/a2a\/agents\/([^/]+)$/u.exec(url.pathname);
     if (rpc !== null) return request.method === "POST" ? await this.#rpc(request, rpc[1]!) : plain(405);
+    const link = LINK_TOKEN.exec(url.pathname);
+    if (link !== null) return request.method === "GET" ? this.#download(link[1]!) : plain(405);
     return plain(404);
+  }
+
+  /**
+   * Artifact download. The token IS the capability, so no bearer key is required (peers may fetch out of band). Unknown,
+   * expired, revoked and gone are one 404. Nothing here logs the token.
+   */
+  #download(token: string): Response {
+    let found: ReturnType<PersonalToolsService["artifactForLink"]> = null;
+    try {
+      const revisionId = this.#options.service.a2aArtifactLinks().resolve(token, this.#now())?.revisionId;
+      found = revisionId === undefined ? null : this.#options.service.artifactForLink(revisionId);
+    } catch { found = null; }
+    if (found === null) return plain(404);
+    const { record, bytes } = found;
+    const safeName = record.name.replace(/[^A-Za-z0-9._ -]/gu, "_").slice(0, 120) || "artifact";
+    return new Response(Buffer.from(bytes), { headers: { ...HEADERS, "Content-Type": MEDIA_TYPE.test(record.mediaType) ? record.mediaType : "application/octet-stream",
+      "Content-Length": String(bytes.byteLength), "Content-Disposition": `attachment; filename="${safeName}"` } });
   }
 
   #lookup(agentId: string): A2aPublishedAgent | null {
@@ -277,6 +320,8 @@ export class A2aInboundServer {
 
   get service(): PersonalToolsService { return this.#options.service; }
   get store(): A2aInboundStore { return this.#options.store; }
+  get now(): number { return this.#now(); }
+  get origin(): string { return this.#options.origin; }
   get pollMs(): number { return this.#options.pollMs ?? 300; }
   resolve(userId: string, ref: AgentGrantRef): PersonalAgentView | null { return this.#options.resolveAgent(userId, ref); }
   follower(taskId: string): Follower | undefined { return this.#followers.get(taskId); }
@@ -353,8 +398,8 @@ class Projector implements AgentExecutor {
       throw new Error("a2a_task_not_recorded");
     }
     bus.publish(AgentEvent.task(task));
-    const text = (message.parts ?? []).map(part => part.content?.$case === "text" ? part.content.value : "").join("\n").trim();
-    if (!hasOnlyText(message) || text === "") return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.textOnly);
+    const text = inputTextOf(message);
+    if (text === null || text === "") return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.textOnly);
     const view = this.server.resolve(client.userId, this.agent);
     if (view === null || !view.a2aPublished) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.notAdmitted);
     let admitted: PersonalTaskView;
@@ -398,9 +443,9 @@ class Projector implements AgentExecutor {
     const record = this.server.store.getForToken(client.tokenId, ctx.taskId);
     if (record === null || record.requestId === null) throw new Error("a2a_task_not_recorded");
     const waiting = task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED;
-    const text = (ctx.userMessage.parts ?? []).map(part => part.content?.$case === "text" ? part.content.value : "").join("\n").trim();
+    const text = inputTextOf(ctx.userMessage) ?? "";
     let accepted = false;
-    if (waiting && text !== "" && hasOnlyText(ctx.userMessage)) {
+    if (waiting && text !== "") {
       try { await this.server.service.replyChannelTask(record.userId, record.requestId, text); accepted = true; } catch { /* a concurrent reply won, or the task moved on */ }
     }
     if (accepted) {
@@ -450,6 +495,8 @@ class Projector implements AgentExecutor {
           while (more) {
             const page = this.server.service.taskEventsPage(c.userId, c.requestId, after, 200);
             for (const logged of page.events) {
+              // Anything the task published before it asked or ended is announced before that status.
+              if (logged.event.kind === "question" || logged.event.kind === "terminal") this.#revisions(c);
               const outcome = this.#project(c, logged, committed);
               after = logged.readSeq;
               if (outcome !== null) { store.setProjection(c.taskId, after, outcome === "terminal"); return; }
@@ -457,6 +504,7 @@ class Projector implements AgentExecutor {
             }
             more = page.next !== null;
           }
+          this.#revisions(c);
           const view = await this.server.service.task(c.userId, c.requestId);
           failures = 0;
           const outcome = this.#fromView(c, view, committed, grace);
@@ -518,6 +566,7 @@ class Projector implements AgentExecutor {
       case "completed": case "failed": case "cancelled": case "unavailable":
         // The terminal log event normally lands with (or just before) the status; give it a moment before inferring.
         if (grace < 5) return "grace";
+        this.#revisions(c);
         this.#finish(c, view.status === "unavailable" ? "failed" : view.status, view.status === "unavailable" ? "unavailable" : undefined, committed, view.result?.text);
         return "terminal";
       default:
@@ -541,6 +590,50 @@ class Projector implements AgentExecutor {
       taskId: c.taskId, contextId: c.contextId, append: false, lastChunk: true, metadata: undefined,
       artifact: { artifactId: outputId, name: "result", description: "", parts: [textPart(text)], metadata: undefined, extensions: [] },
     }));
+  }
+
+  /**
+   * Announces every revision the personal task published since the last look: text as a text part, json as a data part,
+   * a file as ONE url part pointing at a short-lived, object-scoped link (never a path or a long-lived credential).
+   * Metadata is additive: a peer that ignores it still gets the content. Failures here never fail the task.
+   */
+  #revisions(c: FollowContext): void {
+    const store = this.server.store, service = this.server.service;
+    let known: Set<string>;
+    let records: ReturnType<PersonalToolsService["artifactsFor"]>;
+    try { known = store.projectedRevisions(c.taskId); records = service.artifactsFor(c.requestId); } catch { return; }
+    for (const found of records) {
+      // Content this task itself imported from another peer is not the task's own output: it is never relayed onward.
+      if (known.has(found.revisionId) || (found.source !== null && Object.hasOwn(found.source, "remote"))) continue;
+      try {
+        let part: Part;
+        if (found.kind === "file") {
+          const links = service.a2aArtifactLinks();
+          links.prune(this.server.now);
+          const client = store.get(c.taskId)?.tokenId;
+          if (client === undefined) continue;
+          const { token } = links.issue({ revisionId: found.revisionId, clientTokenId: client, taskId: c.taskId, ttlMs: LINK_TTL_MS, now: this.server.now });
+          part = { content: { $case: "url", value: `${this.server.origin}/a2a/artifacts/${token}` }, metadata: undefined, filename: found.name, mediaType: found.mediaType };
+        } else {
+          const read = service.artifactForLink(found.revisionId);
+          if (read === null) continue;
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(read.bytes);
+          part = found.kind === "text"
+            ? { content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: found.mediaType }
+            : { content: { $case: "data", value: JSON.parse(text) as Record<string, unknown> }, metadata: undefined, filename: "", mediaType: "application/json" };
+        }
+        c.bus.publish(AgentEvent.artifactUpdate({
+          taskId: c.taskId, contextId: c.contextId, append: false, lastChunk: true, metadata: undefined,
+          artifact: { artifactId: found.revisionId, name: found.name, description: found.description, parts: [part], extensions: [],
+            metadata: { voxloom: { artifact_id: found.artifactId, revision_id: found.revisionId, sha256: found.sha256, size_bytes: found.sizeBytes, kind: found.kind,
+              ...(found.supersedesRevisionId === null ? {} : { supersedes_revision_id: found.supersedesRevisionId }),
+              ...(found.derivedFromRevisionId === null ? {} : { derived_from_revision_id: found.derivedFromRevisionId }),
+              ...(found.source === null ? {} : { source: found.source }) } } },
+        }));
+        store.markRevisionProjected(c.taskId, found.revisionId);
+        known.add(found.revisionId);
+      } catch { /* a revision that cannot be projected is skipped; the answer artifact and the status still flow */ }
+    }
   }
 
   #finish(c: FollowContext, code: string, reason: string | undefined, committed: Set<string>, fallbackText?: string): void {

@@ -89,8 +89,17 @@ S3 实现中确认的事实：
 - 客户端断开后服务端继续消费流（SDK 只在有消费者时保存任务状态），每 5 秒发 SSE 注释保活。
 - 已知局限：进程重启后未投影完的入站任务不自动续跟随（只保留日志 31 天）；所有者在 Console 回答了被 A2A 挂起的问题时不会投影到 A2A 任务；续问消息不按 messageId 去重。
 | S4-A | 本地产物：受管存储、不可变版本与授权、`agent_artifacts.*` 宿主能力、调用消息带 `data` 与产物引用 | **已完成**。`tests/artifact-store.test.ts`、`tests/agent-artifacts-local.test.ts`、`tests/agent-artifact-capability.test.ts` 覆盖发布/列举/描述/读取、哈希与大小校验、每任务与每链配额、supersedes/derived、按版本按任务授权、父子交接、过期清理 |
-| S4-B | A2A 产物交换：入站把文件产物作为短时下载链接交付，出站导入远端 raw/url 产物 | 待做 |
-| S4-C | PM 驱动 hang 诊断四角色验收场景；手写（非 SDK）A2A 对端双向互操作 | 待做 |
+| S4-B | A2A 产物交换：入站把文件产物作为短时下载链接交付，出站导入远端 raw/url 产物 | **已完成**。入站：任务发布的每个版本作为 artifactUpdate 出站一次（文本 → text part，JSON → data part，文件 → 一小时有效的 `/a2a/artifacts/<token>` url part，metadata 带 revision/sha256/来源）；下载路由凭 token 本身授权，撤销后 404。出站：远端 text/data/raw 产物导入为 origin external 的本地版本并授予调用方可读，url 只在 https（或回环）且与 Card 同源时导入；不能导入的记为 external_reference。`artifacts` 参数可把 text/json 版本转发给 A2A 目标 |
+| S4-C | PM 驱动 hang 诊断四角色验收场景；手写（非 SDK）A2A 对端双向互操作 | **已完成**。`tests/a2a-pm-scenario.test.ts`：PM→Diag→Collect×2（补采）→Report，证据引用可解析，第 4 次子调用被预算拒绝，返工为新调用且报告版本 supersedes；`tests/a2a-handrolled-peer.test.ts`：不用 SDK 的手写 1.0 服务端（流式/直接 Message/续问/取消/无流式轮询）与手写客户端（原始 JSON-RPC + SSE 解析）双向互通 |
+
+S4-B / S4-C 实现中确认的事实：
+
+- control-store v13：`a2a_artifact_links`（只存 token 摘要）、`a2a_inbound_tasks.projected_revisions_json`、`agent_calls.external_refs_json`。
+- 入站端点接受 text 与 data part（data 渲染为 JSON 代码块进任务输入，上限 64 KiB），raw/url 文件不作为输入；本任务从其它对端导入的产物不会再对外转发。
+- 外部引用（未导入的远端产物）在调用状态里用确定性生成的 uuid 形状 id 占位并标 `external_reference: true`，通过 `agent_artifacts` 读取会得到 not_found；对端返回的答案文本产物也会被存成一个文本版本。
+- PM 不能直接读孙任务的原始证据：子任务只把自己发布的产物交回父任务（设计 §6.3），诊断 Agent 需要重新发布证据包供上游引用；跨任务 supersede 被拒，改用 derived_from。
+- 四角色流程记录到的开销（脚本化模型）：模型请求 PM/Diag/Collect/Report = 7/7/5/4，工具调用 18 次，产物 6 个；含一次返工为 8/7/5/8、22 次、7 个。
+- 手写对端互操作覆盖 SendMessage / SendStreamingMessage / GetTask / CancelTask；SubscribeToTask 与 ListTasks 的原始 wire 校验未覆盖。
 
 S4-A 实现中确认的事实：
 
