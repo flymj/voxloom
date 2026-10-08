@@ -90,3 +90,14 @@ bun run smoke:compiled
 | 失败文件 | 26（console-client 9 个共 84 条；其余 17 个文件共 18 条） |
 
 26 个失败文件全部在 A2A 之前就失败的环境清单内（见测试基线与补充 1 的基线对照）：account-console、account-runtime-integration、chat-worker-live、doctor、executor-process、knowloom-endpoint、managed-knowledge-e2e、personal-account-console、personal-console-root、personal-dws-account、personal-fixed-runtime-launch、personal-service、run-event-sender-process、run-events-service-lifecycle、skill-catalog、skill-cli、telemetry-delivery，以及 console-client 的 agent-skill-editor、app、contextual-shell、library-leave、participant-visual、personal-tools-http、personal-tools、route-migration、settings。本轮引入的 4 类测试回归（补充 1）修复后全部通过；A2A 新增的全部测试文件（a2a-*、agent-*、artifact-store、net-policy、personal-executor-agent-call）在本次运行中 0 失败。
+
+## 补充 3：typecheck 的两条 agent-core 错误已消除（2026-10-08）
+
+`node_modules/@aerie/agent-core` 是 flyclaw-runtime 的安装副本，其 `rpc-server/run-submission.ts` 引用 `../../../migration_fixtures/...`，而包里不含该目录。把检出里的目录链入即可：
+
+```bash
+ln -s /workspace/fly-family/flyclaw-runtime/migration_fixtures node_modules/@aerie/migration_fixtures
+bun run typecheck   # typecheck:server 与 typecheck:console 均通过
+```
+
+这是本机 node_modules 的环境修复，不改仓库。至此 `bun run verify` 四步中 typecheck、compile、smoke 在本机均通过；`bun test` 全量仍有 102 条既有环境失败（补充 2），与 A2A 工作无关。
