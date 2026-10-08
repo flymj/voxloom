@@ -8,7 +8,8 @@ import { dirname, join } from "node:path";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { readSettings } from "../../config/settings.ts";
-import type { AgentDefinition } from "../../domain.ts";
+import type { AgentDefinition, AgentTeam } from "../../domain.ts";
+import { AGENT_CALL_LIMITS } from "./agent-call-protocol.ts";
 import type { GenericRunInput } from "../../runtime/runtime-host.ts";
 import { Registry } from "../../storage/registry.ts";
 import { readManagedProviderProvisions } from "../provision-connection.ts";
@@ -33,6 +34,41 @@ export function taskDeliveryHint(source: PersonalRequestSource, destination: Res
   if (source.provider === "a2a") return `Task return context: source=a2a. This task was started by an external A2A caller. The host returns your final answer, any question for the caller and the task status to the external A2A caller through the protocol, not to a conversation or web task page. Do not search machines, files or webhooks to reply. ${route} Distinguish successful actions, failed or pending actions, and answers awaiting clarification.`;
   if (source.provider === "agent") return `Task return context: source=agent. This task was started by another Agent's call. The host returns your final answer (or a question for the caller) to the calling Agent's task, not to a conversation or web task page. Do not search machines, files or webhooks to reply. ${route} Distinguish successful actions, failed or pending actions, and answers awaiting clarification.`;
   return `Task return context: source=${source.provider}. The host automatically returns public progress, questions and the final response to this task's originating conversation or web task page. The executor's local channel/provisions configuration does not describe this return route. Do not search machines, files or webhooks to reply to the current conversation. ${route} A generated answer is not proof of delivery; only a host delivery receipt proves an extra copy was sent. Distinguish successful actions, failed or pending actions, and answers awaiting clarification. For remote execution, call machines.list and use its exact targetId and configVersion; display names are not IDs. A target lookup failure is not evidence of SSH authentication or network failure.`;
+}
+
+/** Which side of a team this run is on; `names` maps `${ownerAccountId}/${agentId}` to a display name (absent: the id is shown). */
+export interface PersonalTeamContext { role: "coordinator" | "member"; team: AgentTeam; memberRole?: string; names?: Readonly<Record<string, string>> }
+
+const oneLine = (text: string): string => text.replace(/\s+/gu, " ").trim();
+
+/**
+ * The host-generated team section (design 2026-10-08 §2.2), appended to the instructions after the Agent's own text so the
+ * model cannot edit it. Pure, so the Console previews exactly what a run receives.
+ */
+export function renderTeamInstruction(team: AgentTeam, role: "coordinator" | "member", memberRole?: string, names: Readonly<Record<string, string>> = {}): string {
+  if (role === "member") {
+    const me = team.members.find(member => member.role === memberRole);
+    return [`你在团队「${team.name}」中担任「${memberRole ?? ""}」${me?.brief ? `：${oneLine(me.brief)}` : "。"}`,
+      team.policy.allowMemberToMember ? "完成后把结果和产物交回调用你的协调者。" : "结果和产物交回协调者，不要自行调用其他成员。"].join("\n");
+  }
+  const children = Math.min(team.policy.maxChildrenPerTask ?? Infinity, AGENT_CALL_LIMITS.maxChildrenPerTask);
+  const depth = Math.min(team.policy.maxDepth ?? Infinity, AGENT_CALL_LIMITS.maxDepth);
+  const lines = [`## 团队工作流：${team.name}`, ...(team.description ? [oneLine(team.description)] : []), "",
+    `你是这个团队的协调者，${team.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
+  team.members.forEach((member, index) => {
+    const name = names[`${member.ref.ownerAccountId}/${member.ref.agentId}`] ?? member.ref.agentId;
+    lines.push(`${index + 1}. 角色「${member.role}」 Agent：${name}（agent_id=${member.ref.agentId}，owner_account_id=${member.ref.ownerAccountId}）`,
+      `   职责：${oneLine(member.brief) || "（未填写）"}`, `   何时调用：${oneLine(member.whenToCall) || "（未填写）"}`, `   期望产出：${oneLine(member.expectedOutputs) || "（未填写）"}`,
+      `   建议等待：${member.suggestedWaitSeconds === null ? "按 agent_call.list 给出的 max_task_runtime_seconds 自行设定" : `${member.suggestedWaitSeconds} 秒`}`);
+  });
+  lines.push("", "调用约定：",
+    "- 先用 agent_call.list 确认可调用的成员；每次调用写清楚范围、完成标准和需要的产出。",
+    "- 需要传递结构化信息用 data，需要把已有产物交给成员用 artifacts（只传 artifact 的 revision id）；成员产出的文件和结果在返回的 artifacts 中，用 agent_artifacts 读取。",
+    "- 需要把某个成员的产物转交给另一个成员（handoff），把它的 revision id 放进下一次调用的 artifacts，并在 message 里说明用途。",
+    "- 成员返回 input_required 时先用 agent_call.send_input 回答，答不了再问用户；不要把同一件事重复提交。",
+    `- 本团队限额：每个任务最多 ${children} 次子调用，调用深度最多 ${depth} 层。`);
+  if (team.instructionsAddendum.trim() !== "") lines.push("", "团队补充说明：", team.instructionsAddendum);
+  return lines.join("\n");
 }
 
 export type PersonalAgentLoader = (paths: VoxLoomPaths, agent: PersonalRequestAgent) => AgentDefinition | null;
@@ -117,6 +153,8 @@ export function buildPersonalAgentRun(options: {
    */
   executorVerified?: boolean;
   self?: PersonalSelfOptions;
+  /** Resolved by the service for this Agent; its section is appended to the instructions (host-side, model-immutable). */
+  team?: PersonalTeamContext;
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
   if (definition === null || !definition.enabled || definition.kind !== "local"
@@ -162,7 +200,8 @@ export function buildPersonalAgentRun(options: {
       // The definition carries capability packs, not Runtime capabilities; the scheduler uses read-only too.
       requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
       instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
-        ...(self === undefined ? [] : [selfContextSection(self)])],
+        ...(self === undefined ? [] : [selfContextSection(self)]),
+        ...(options.team === undefined ? [] : [renderTeamInstruction(options.team.team, options.team.role, options.team.memberRole, options.team.names)])],
       modelId,
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,

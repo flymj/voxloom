@@ -23,6 +23,10 @@ import { parseRobotCredential } from "../notify/robot-credentials.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
   agentCreateObjectSchema,
+  agentTeamCreateObjectSchema,
+  agentTeamCreateSchema,
+  agentTeamPolicyPatchSchema,
+  type AgentTeamCreateInput,
   agentCreateSchema,
   type AgentCreateInput,
 } from "../domain.ts";
@@ -49,6 +53,7 @@ import { TaskModeApprovals } from "../accounts/personal-tools/task-mode-approval
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
+import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
@@ -65,6 +70,7 @@ import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.t
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { readSettings } from "../config/settings.ts";
+import { SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
@@ -105,6 +111,7 @@ import {
   AdminKnowledgeSourceError,
   AdminRevisionConflictError,
   AdminService,
+  AdminTeamError,
   type RuntimeConfigDispatch,
 } from "./admin-service.ts";
 import {
@@ -170,6 +177,11 @@ function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
   const call = workerAgentCall(workers, "POST", "/host-skills");
   return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
+const teamPatchSchema = agentTeamCreateObjectSchema.partial().extend({
+  expectedRevision: z.number().int().positive(),
+  // A partial policy tightens only the named fields (the registry merges it over the stored one).
+  policy: agentTeamPolicyPatchSchema.optional(),
+}).strict();
 const agentPatchSchema = agentCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
 }).strict();
@@ -209,6 +221,12 @@ const settingsPatchSchema = z.object({
   codingBriefTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
   maxConcurrentInbox: z.number().int().min(1).max(32).optional(),
+  // Replaces the whole list; path rules are enforced by writeSettings (fixed error codes + row index).
+  skillRoots: z.array(z.object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/u),
+    label: z.string().trim().min(1).max(60),
+    path: z.string().min(1).max(1_024),
+  }).strict()).max(16).optional(),
 }).strict();
 const integrationsPatchSchema = z.object({
   qcaEndpoint: z.string().trim().max(2_000).optional(),
@@ -661,6 +679,7 @@ export async function startAdminConsole(options: {
       accountContext.rooms = () => collectPlatformRooms({ accounts: registry.accounts(), paths: options.paths });
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
+      const teamResolver = new TeamResolver(options.paths, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
       const rehearsal = resolvePersonalRehearsal(process.env, options.personalRehearsal);
       const machines = machineDirectory = new AccountMachineDirectory(options.paths, userId => registry.accounts().getUser(userId)?.enabled === true);
@@ -690,9 +709,20 @@ export async function startAdminConsole(options: {
         } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         // agent_call may only reach the Agents the initiator can already use.
-        agentCalls: { callableAgents: userId => resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
+        agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
           name: view.name.slice(0, 400), summary: (view.serviceProfile?.tagline || view.serviceProfile?.specialty || view.serviceProfile?.intro || view.name).slice(0, 400),
-          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })),
+          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })), parent, teamResolver),
+          // Team limits only tighten the global defaults; teamFor feeds the host-injected team section.
+          limitsFor: parent => { const team = teamResolver.coordinatorTeam(parent.ownerAccountId, parent.agentId); return team === null ? null : { maxChildrenPerTask: team.policy.maxChildrenPerTask, maxDepth: team.policy.maxDepth }; },
+          teamFor: parent => {
+            const coordinated = teamResolver.coordinatorTeam(parent.ownerAccountId, parent.agentId);
+            const member = coordinated === null ? teamResolver.memberTeams(parent)[0] : undefined;
+            const team = coordinated ?? member;
+            if (team === undefined) return null;
+            const names = Object.fromEntries(team.members.map(item => [`${item.ref.ownerAccountId}/${item.ref.agentId}`, agentCatalog.get(item.ref)?.name ?? item.ref.agentId]));
+            return coordinated !== null ? { role: "coordinator" as const, team, names }
+              : { role: "member" as const, team, memberRole: team.members.find(item => item.ref.ownerAccountId === parent.ownerAccountId && item.ref.agentId === parent.agentId)?.role ?? "", names };
+          },
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.
           a2a: { publicOrigin: publicOrigin ?? null, token: (owner, agentId) => {
@@ -1219,6 +1249,9 @@ async function handleRequest(
     if (error instanceof AgentSkillCatalogAdminError) {
       return jsonResponse(error.status, error.toJSON());
     }
+    if (error instanceof AdminTeamError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
     if (error instanceof AdminKnowledgeSourceError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
@@ -1338,6 +1371,24 @@ async function routeRequest(
   const path = url.pathname;
   if (request.method === "GET" && path === "/api/admin/v1/overview") {
     return jsonResponse(200, admin.overview());
+  }
+  // Agent teams: in multi-account mode the gateway has already proxied these to the owner's worker (they are not root-only paths).
+  if (request.method === "GET" && path === "/api/admin/v1/teams") return jsonResponse(200, admin.listTeams());
+  if (request.method === "POST" && path === "/api/admin/v1/teams") {
+    return jsonResponse(201, admin.createTeam(agentTeamCreateSchema.parse(await requestBody(request))));
+  }
+  const teamPreview = path.match(/^\/api\/admin\/v1\/teams\/([^/]+)\/preview$/u);
+  if (teamPreview !== null && request.method === "GET") return jsonResponse(200, admin.previewTeam(decodeURIComponent(teamPreview[1]!)));
+  const teamMatch = path.match(/^\/api\/admin\/v1\/teams\/([^/]+)$/u);
+  if (teamMatch !== null && request.method === "GET") return jsonResponse(200, admin.team(decodeURIComponent(teamMatch[1]!)));
+  if (teamMatch !== null && request.method === "PATCH") {
+    const { expectedRevision, ...rawPatch } = teamPatchSchema.parse(await requestBody(request));
+    const patch = Object.fromEntries(Object.entries(rawPatch).filter(([, value]) => value !== undefined)) as Partial<AgentTeamCreateInput>;
+    return jsonResponse(200, admin.updateTeam(decodeURIComponent(teamMatch[1]!), expectedRevision, patch));
+  }
+  if (teamMatch !== null && request.method === "DELETE") {
+    admin.deleteTeam(decodeURIComponent(teamMatch[1]!));
+    return jsonResponse(200, { deleted: true });
   }
   if (request.method === "GET" && path === "/api/admin/v1/agents") {
     return jsonResponse(200, admin.listAgentViews());
@@ -1498,12 +1549,20 @@ async function routeRequest(
     )));
   }
   if (request.method === "GET" && path === "/api/admin/v1/settings") {
-    return jsonResponse(200, admin.settings());
+    const settings = admin.settings();
+    // Live validation result per configured Skill root, so the settings page can flag roots that went stale.
+    return jsonResponse(200, { ...settings, skillRootStatus: settings.skillRoots.map((root) => ({
+      id: root.id, ...(() => { const code = skillRootFailure(dataRoot, root.path); return code === null ? { ok: true } : { ok: false, error: code }; })(),
+    })) });
   }
   if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
-    return jsonResponse(200, admin.updateSettings(
-      settingsPatchSchema.parse(await requestBody(request)),
-    ));
+    const patch = settingsPatchSchema.parse(await requestBody(request));
+    try {
+      return jsonResponse(200, admin.updateSettings(patch as Parameters<AdminService["updateSettings"]>[0]));
+    } catch (error) {
+      if (error instanceof SkillRootError) return jsonResponse(400, { error: error.code, code: error.code, index: error.index });
+      throw error;
+    }
   }
   if (request.method === "GET" && path === "/api/admin/v1/provisions") {
     return jsonResponse(200, presentProvisions(readProvisionsRoot(provisionsRoot)));

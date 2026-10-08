@@ -7,6 +7,7 @@
  * coordinator. Fixed codes only: no causes, paths or identifiers ever travel in an error.
  */
 import { z } from "zod";
+import { AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 
 export const AGENT_CALL_OPERATIONS = ["list", "call", "submit", "wait", "get", "send_input", "cancel"] as const;
 export type AgentCallOperation = (typeof AGENT_CALL_OPERATIONS)[number];
@@ -29,21 +30,7 @@ export class AgentCallError extends Error {
   constructor(readonly code: AgentCallErrorCode) { super(code); this.name = "AgentCallError"; }
 }
 
-/** Default limits of the controlled call graph (see the collaboration design §7). Enforced by the parent only. */
-export const AGENT_CALL_LIMITS = Object.freeze({
-  /** Root tasks have depth 0; a call from depth d creates a child at d+1, refused once d+1 would exceed this. */
-  maxDepth: 2,
-  /** Direct child calls one task may create (reworks and follow-ups included). */
-  maxChildrenPerTask: 3,
-  /** Tasks in one chain, the root included. */
-  maxChainTasks: 12,
-  /** Default and ceiling of one blocking wait; the parent's own deadline always wins. */
-  defaultWaitSeconds: 120,
-  maxWaitSeconds: 600,
-  /** Bounds of the text the model may send and the text it gets back. */
-  messageMaxChars: 32_000,
-  resultMaxChars: 60_000,
-} as const);
+export { AGENT_CALL_LIMITS };
 
 export const AGENT_CALL_PROVIDER_ID = "voxloom.agent-call";
 export const AGENT_CALL_NAMESPACE = "agent_call";
@@ -100,6 +87,9 @@ export const agentCallTargetViewSchema = z.object({
   agent_id: agentId, owner_account_id: accountId, name: short, summary: short,
   /** How long one run of the target may take at most; the caller sizes wait_seconds from it. */
   max_task_runtime_seconds: z.number().int().min(1),
+  /** Team role view; present only when the caller coordinates a team (design 2026-10-08 §2.2). */
+  role: z.string().max(60).optional(), when_to_call: z.string().max(1000).optional(),
+  expected_outputs: z.string().max(1000).optional(), suggested_wait_seconds: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional(),
 }).strict();
 export const agentCallListResultSchema = z.object({ targets: z.array(agentCallTargetViewSchema).max(256) }).strict();
 

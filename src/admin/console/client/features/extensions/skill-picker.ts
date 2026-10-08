@@ -125,7 +125,7 @@ export function createSkillPicker(ctx: SkillPickerContext, options: SkillPickerO
     for (const root of roots) {
       const available = root.status === "ready" || root.status === "empty";
       const control = action(root.label, () => { rootId = root.id; relativePath = ""; void loadDirectory(); }); control.className = "skill-picker-root"; control.disabled = !available || externalBusy; control.setAttribute("aria-current", String(root.id === rootId));
-      browser.append(control, note(available ? root.status === "empty" ? "空目录" : "可浏览" : "不可用 · " + root.status, "skill-picker-meta"));
+      browser.append(control, note((root.configured ? "管理员配置 · " : "") + (available ? root.status === "empty" ? "空目录" : "可浏览" : "不可用 · " + root.status), "skill-picker-meta"));
     }
     browser.append(el("h3", "skill-picker-group-title", "文件夹"), note(relativePath || "/", "skill-picker-path"));
     if (relativePath) browser.append(action("上一级", () => { relativePath = relativePath.split("/").slice(0, -1).join("/"); void loadDirectory(); }));

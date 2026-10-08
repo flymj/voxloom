@@ -5,6 +5,11 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import {
   agentCreateSchema,
+  agentTeamCreateSchema,
+  agentTeamSchema,
+  type AgentTeam,
+  type AgentTeamCreate,
+  type AgentTeamCreateInput,
   channelConnectionIdentity,
   channelEventSchema,
   dreamTimeOverrideSchema,
@@ -69,7 +74,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 59;
+export const REGISTRY_SCHEMA_VERSION = 60;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -228,6 +233,35 @@ CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   version INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_teams(
+  team_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 120),
+  description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 2000),
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+  coordinator_owner_account_id TEXT NOT NULL,
+  coordinator_agent_id TEXT NOT NULL,
+  policy_json TEXT NOT NULL CHECK(json_valid(policy_json)),
+  instructions_addendum TEXT NOT NULL DEFAULT '' CHECK(length(instructions_addendum) <= 8000),
+  revision INTEGER NOT NULL CHECK(revision >= 1),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_teams_coordinator ON agent_teams(coordinator_owner_account_id,coordinator_agent_id);
+CREATE TABLE IF NOT EXISTS agent_team_members(
+  team_id TEXT NOT NULL REFERENCES agent_teams(team_id) ON DELETE CASCADE,
+  position INTEGER NOT NULL CHECK(position >= 0),
+  owner_account_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(length(role) BETWEEN 1 AND 60),
+  brief TEXT NOT NULL DEFAULT '' CHECK(length(brief) <= 1000),
+  when_to_call TEXT NOT NULL DEFAULT '' CHECK(length(when_to_call) <= 1000),
+  expected_outputs TEXT NOT NULL DEFAULT '' CHECK(length(expected_outputs) <= 1000),
+  suggested_wait_seconds INTEGER CHECK(suggested_wait_seconds IS NULL OR suggested_wait_seconds BETWEEN 1 AND 600),
+  PRIMARY KEY(team_id,position),
+  UNIQUE(team_id,owner_account_id,agent_id),
+  UNIQUE(team_id,role)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_team_members_agent ON agent_team_members(owner_account_id,agent_id);
 CREATE TABLE IF NOT EXISTS agents(
   agent_id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -767,6 +801,8 @@ const COUNTABLE_TABLES = new Set([
 export type CountableTable = (typeof COUNTABLE_TABLES extends Set<infer T> ? T : never);
 
 export class RevisionConflictError extends Error {}
+interface TeamRow { team_id: string; name: string; description: string; enabled: number; coordinator_owner_account_id: string; coordinator_agent_id: string; policy_json: string; instructions_addendum: string; revision: number; created_at: number; updated_at: number }
+interface TeamMemberRow { owner_account_id: string; agent_id: string; role: string; brief: string; when_to_call: string; expected_outputs: string; suggested_wait_seconds: number | null }
 export class PersistenceConflictError extends Error {}
 
 export interface InstallationBindingOptions {
@@ -3000,6 +3036,10 @@ export class Registry {
           }
           current = 59;
         }
+        if (current === 59) {
+          // Agent teams: both tables are created by SCHEMA above (IF NOT EXISTS); nothing to rebuild or backfill.
+          current = 60;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3163,6 +3203,89 @@ export class Registry {
     return (this.db.query("SELECT * FROM agents ORDER BY created_at,agent_id").all() as AgentRow[]).map(
       agentFromRow,
     );
+  }
+
+  /* ---- Agent teams (design 2026-10-08 §2.1). Members are replaced wholesale on every update. ---- */
+  #teamFromRow(row: TeamRow): AgentTeam {
+    const members = (this.db.query("SELECT * FROM agent_team_members WHERE team_id=? ORDER BY position").all(row.team_id) as TeamMemberRow[]).map(member => ({
+      ref: { ownerAccountId: member.owner_account_id, agentId: member.agent_id }, role: member.role, brief: member.brief,
+      whenToCall: member.when_to_call, expectedOutputs: member.expected_outputs, suggestedWaitSeconds: member.suggested_wait_seconds,
+    }));
+    return agentTeamSchema.parse({
+      teamId: row.team_id, name: row.name, description: row.description, enabled: row.enabled === 1,
+      coordinator: { ownerAccountId: row.coordinator_owner_account_id, agentId: row.coordinator_agent_id },
+      members, policy: JSON.parse(row.policy_json), instructionsAddendum: row.instructions_addendum,
+      revision: row.revision, createdAt: row.created_at, updatedAt: row.updated_at,
+    });
+  }
+
+  #writeTeamMembers(teamId: string, members: AgentTeamCreate["members"]): void {
+    this.db.query("DELETE FROM agent_team_members WHERE team_id=?").run(teamId);
+    const insert = this.db.query("INSERT INTO agent_team_members(team_id,position,owner_account_id,agent_id,role,brief,when_to_call,expected_outputs,suggested_wait_seconds) VALUES(?,?,?,?,?,?,?,?,?)");
+    members.forEach((member, position) => insert.run(teamId, position, member.ref.ownerAccountId, member.ref.agentId, member.role, member.brief, member.whenToCall, member.expectedOutputs, member.suggestedWaitSeconds));
+  }
+
+  createTeam(input: AgentTeamCreateInput): AgentTeam {
+    const parsed = agentTeamCreateSchema.parse(input);
+    const teamId = crypto.randomUUID();
+    const now = Date.now();
+    this.db.transaction(() => {
+      this.db.query("INSERT INTO agent_teams(team_id,name,description,enabled,coordinator_owner_account_id,coordinator_agent_id,policy_json,instructions_addendum,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,?,?)")
+        .run(teamId, parsed.name, parsed.description, parsed.enabled ? 1 : 0, parsed.coordinator.ownerAccountId, parsed.coordinator.agentId, JSON.stringify(parsed.policy), parsed.instructionsAddendum, now, now);
+      this.#writeTeamMembers(teamId, parsed.members);
+    }).immediate();
+    return this.getTeam(teamId)!;
+  }
+
+  getTeam(teamId: string): AgentTeam | null {
+    const row = this.db.query("SELECT * FROM agent_teams WHERE team_id=?").get(teamId) as TeamRow | null;
+    return row === null ? null : this.#teamFromRow(row);
+  }
+
+  listTeams(): AgentTeam[] {
+    return (this.db.query("SELECT * FROM agent_teams ORDER BY created_at,team_id").all() as TeamRow[]).map(row => this.#teamFromRow(row));
+  }
+
+  /** Compare-and-swap on `revision`; a stale or unknown team throws RevisionConflictError. `members`, when given, replaces the whole list. */
+  updateTeam(teamId: string, expectedRevision: number, patch: Partial<AgentTeamCreateInput>): AgentTeam {
+    if (Object.keys(patch).length === 0) throw new Error("Team update requires at least one field");
+    return this.db.transaction(() => {
+      const current = this.getTeam(teamId);
+      if (current === null || current.revision !== expectedRevision) throw new RevisionConflictError(`team ${teamId} revision conflict`);
+      const parsed = agentTeamCreateSchema.parse({
+        name: patch.name ?? current.name, description: patch.description ?? current.description, enabled: patch.enabled ?? current.enabled,
+        coordinator: patch.coordinator ?? current.coordinator, members: patch.members ?? current.members,
+        policy: patch.policy === undefined ? current.policy : { ...current.policy, ...patch.policy },
+        instructionsAddendum: patch.instructionsAddendum ?? current.instructionsAddendum,
+      });
+      const changed = this.db.query("UPDATE agent_teams SET name=?,description=?,enabled=?,coordinator_owner_account_id=?,coordinator_agent_id=?,policy_json=?,instructions_addendum=?,revision=revision+1,updated_at=? WHERE team_id=? AND revision=?")
+        .run(parsed.name, parsed.description, parsed.enabled ? 1 : 0, parsed.coordinator.ownerAccountId, parsed.coordinator.agentId, JSON.stringify(parsed.policy), parsed.instructionsAddendum, Date.now(), teamId, expectedRevision);
+      if (Number(changed.changes) !== 1) throw new RevisionConflictError(`team ${teamId} revision conflict`);
+      this.#writeTeamMembers(teamId, parsed.members);
+      return this.getTeam(teamId)!;
+    }).immediate();
+  }
+
+  deleteTeam(teamId: string): boolean {
+    // Existence is read first: a cascaded member delete would inflate `changes`.
+    return this.db.transaction(() => {
+      if (this.db.query("SELECT 1 FROM agent_teams WHERE team_id=?").get(teamId) === null) return false;
+      this.db.query("DELETE FROM agent_teams WHERE team_id=?").run(teamId);
+      return true;
+    }).immediate();
+  }
+
+  /** Teams (enabled or not, creation order) that the Agent coordinates. `ownerAccountId` omitted = any owner (single-tenant callers). */
+  teamsCoordinatedBy(ownerAccountId: string | undefined, agentId: string): AgentTeam[] {
+    const rows = ownerAccountId === undefined
+      ? this.db.query("SELECT * FROM agent_teams WHERE coordinator_agent_id=? ORDER BY created_at,team_id").all(agentId)
+      : this.db.query("SELECT * FROM agent_teams WHERE coordinator_owner_account_id=? AND coordinator_agent_id=? ORDER BY created_at,team_id").all(ownerAccountId, agentId);
+    return (rows as TeamRow[]).map(row => this.#teamFromRow(row));
+  }
+
+  teamsWithMember(ref: { ownerAccountId: string; agentId: string }): AgentTeam[] {
+    const rows = this.db.query("SELECT t.* FROM agent_teams t WHERE t.team_id IN (SELECT team_id FROM agent_team_members WHERE owner_account_id=? AND agent_id=?) ORDER BY t.created_at,t.team_id").all(ref.ownerAccountId, ref.agentId);
+    return (rows as TeamRow[]).map(row => this.#teamFromRow(row));
   }
 
   getAgentRevision(agentId: string, revision: number): AgentDefinition | null {

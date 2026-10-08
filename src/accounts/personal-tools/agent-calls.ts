@@ -20,6 +20,8 @@ export interface CallableAgent {
   maxTaskRuntimeSeconds: number;
   /** Absent means "local" (a personal Agent run as a child task). */
   kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer";
+  /** Team role view (design 2026-10-08 §2.2): present only for a coordinator's team members; shown by agent_call.list. */
+  role?: string; whenToCall?: string; expectedOutputs?: string; suggestedWaitSeconds?: number | null;
 }
 /** Outbound side for remote (A2A) Agents. Implementations record every state change in the store and call back through `wake`. */
 export interface RemoteAgentCalls {
@@ -66,7 +68,10 @@ export interface AgentCallOutboundFiles {
 
 export interface AgentCallCoordinatorOptions {
   store: PersonalCollaborationStore;
-  callableAgents: (userId: string) => CallableAgent[];
+  /** `parent` is the calling Agent, so a team can narrow the set; a one-argument function (no team awareness) is fine. */
+  callableAgents: (userId: string, parent: AgentKey) => CallableAgent[];
+  /** Team limits of a coordinator; they can only tighten the global defaults. Null/absent: global limits. */
+  limitsFor?: (parent: AgentKey) => { maxChildrenPerTask: number | null; maxDepth: number | null } | null;
   startChild(input: { userId: string; parent: { requestId: string; agent: AgentKey; deadlineAt: number }; callId: string; target: AgentKey; message: string;
     /** Pre-assigned id the child task must be admitted under (so input grants exist before it runs). */ requestId: string }): Promise<{ childRequestId: string }>;
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
@@ -123,8 +128,10 @@ export class AgentCallCoordinator {
     switch (operation) {
       case "list": {
         const self = keyOf(parent.agent);
-        const targets = this.#o.callableAgents(parent.userId).filter(agent => keyOf(agent) !== self)
-          .map(agent => ({ agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), summary: agent.summary.slice(0, 400), max_task_runtime_seconds: agent.maxTaskRuntimeSeconds }));
+        const targets = this.#o.callableAgents(parent.userId, parent.agent).filter(agent => keyOf(agent) !== self)
+          .map(agent => ({ agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), summary: agent.summary.slice(0, 400), max_task_runtime_seconds: agent.maxTaskRuntimeSeconds,
+            ...(agent.role === undefined ? {} : { role: agent.role.slice(0, 60) }), ...(agent.whenToCall ? { when_to_call: agent.whenToCall.slice(0, 1000) } : {}),
+            ...(agent.expectedOutputs ? { expected_outputs: agent.expectedOutputs.slice(0, 1000) } : {}), ...(agent.suggestedWaitSeconds ? { suggested_wait_seconds: agent.suggestedWaitSeconds } : {}) }));
         const result = agentCallListResultSchema.safeParse({ targets });
         return result.success ? result.data : fail("agent_call_failed");
       }
@@ -172,7 +179,7 @@ export class AgentCallCoordinator {
 
   async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, rawMessage: string, toolCallId: string,
     data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined): Promise<AgentCallRecord> {
-    const agent = this.#resolveTarget(parent.userId, targetArg);
+    const agent = this.#resolveTarget(parent, targetArg);
     // Handing over is checked before any state is created. External Agents get text/json revisions as message parts and
     // files as a link or inline bytes; links are issued only once the call exists (they are bound to its id).
     const revisions = this.#handOver(parent, artifactArgs, agent.kind === "a2a");
@@ -194,8 +201,9 @@ export class AgentCallCoordinator {
       const chainId = own?.chainId ?? parent.requestId;
       const depth = (own?.depth ?? 0) + 1;
       const path = own !== null ? [...own.path, targetKey] : [parentKey, targetKey];
-      if (depth > AGENT_CALL_LIMITS.maxDepth) fail("agent_call_depth_exceeded");
-      if (this.#guard(() => store.childCount(parent.requestId)) >= AGENT_CALL_LIMITS.maxChildrenPerTask) fail("agent_call_budget_exceeded");
+      const team = this.#o.limitsFor?.(parent.agent) ?? null;
+      if (depth > Math.min(team?.maxDepth ?? Infinity, AGENT_CALL_LIMITS.maxDepth)) fail("agent_call_depth_exceeded");
+      if (this.#guard(() => store.childCount(parent.requestId)) >= Math.min(team?.maxChildrenPerTask ?? Infinity, AGENT_CALL_LIMITS.maxChildrenPerTask)) fail("agent_call_budget_exceeded");
       if (this.#guard(() => store.chainSize(chainId)) >= AGENT_CALL_LIMITS.maxChainTasks) fail("agent_call_budget_exceeded");
       if ((own?.path ?? [parentKey]).includes(targetKey)) fail("agent_call_cycle");
       created = this.#guard(() => store.createCall(this.#callInput(parent, target, chainId, depth, path, own?.deadlineAt ?? parent.deadlineAt(), toolCallId, remote)));
@@ -329,8 +337,9 @@ export class AgentCallCoordinator {
       callerAgentId: parent.agent.agentId, target, chainId, depth, path, deadlineAt, now: this.#now(), ...(remote ? { childKind: "a2a" as const } : {}) };
   }
 
-  #resolveTarget(userId: string, target: { agent_id: string; owner_account_id?: string }): CallableAgent {
-    const matches = this.#o.callableAgents(userId).filter(agent => agent.agentId === target.agent_id
+  #resolveTarget(parent: AgentCallParent, target: { agent_id: string; owner_account_id?: string }): CallableAgent {
+    const userId = parent.userId;
+    const matches = this.#o.callableAgents(userId, parent.agent).filter(agent => agent.agentId === target.agent_id
       && (target.owner_account_id === undefined || agent.ownerAccountId === target.owner_account_id));
     if (matches.length === 0) return fail("agent_call_not_permitted");
     if (matches.length > 1) {

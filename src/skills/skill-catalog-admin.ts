@@ -5,6 +5,8 @@ import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { skillRootFailure } from "../config/skill-roots.ts";
+import { readSettings } from "../config/settings.ts";
 import { agentCreateObjectSchema, agentCreateSchema, agentSkillRefSchema, idSchema, type AgentCreateInput, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import { RevisionConflictError, type Registry } from "../storage/registry.ts";
 import { AgentSkillInspectionError, AgentSkillStore, inspectAgentSkillPackage, type AgentSkillPreparedInstall } from "./agent-skill-store.ts";
@@ -145,7 +147,22 @@ export class AgentSkillCatalogAdmin {
     }
     const home = process.env.HOME || homedir();
     if (!this.#accountWorker && isAbsolute(home)) roots.push({ id: "home", label: "Home", path: home });
+    for (const root of this.#configuredRoots()) {
+      // A configured root that no longer validates is skipped here (so browse/scan/apply deny it) and reported by roots().
+      if (root.failure === null && !seen.has(root.path) && this.#allowed(agentId, root.path)) {
+        seen.add(root.path);
+        roots.push({ id: root.id, label: root.label, path: root.path });
+      }
+    }
     return roots;
+  }
+
+  /** Read on every call so the administrator's edits apply without a restart. Account workers never use platform-wide roots. */
+  #configuredRoots(): Array<{ id: string; label: string; path: string; failure: string | null }> {
+    if (this.#accountWorker) return [];
+    let configured: ReturnType<typeof readSettings>["skillRoots"];
+    try { configured = readSettings(this.#paths).skillRoots; } catch { return []; }
+    return configured.map(root => ({ id: `cfg-${root.id}`, label: root.label, path: root.path, failure: skillRootFailure(this.#paths.root, root.path) }));
   }
 
   #catalog(agentId: string): SkillCatalogService {
@@ -153,7 +170,17 @@ export class AgentSkillCatalogAdmin {
     return new SkillCatalogService({ paths: this.#paths, agentId: agent.agentId, roots: this.#roots(agent.agentId) });
   }
 
-  async roots(agentId: string): Promise<SkillCatalogRoot[]> { return this.#catalog(agentId).roots(); }
+  async roots(agentId: string): Promise<SkillCatalogRoot[]> {
+    const configured = new Map(this.#configuredRoots().map(root => [root.id, root]));
+    const listed = (await this.#catalog(agentId).roots()).map((root): SkillCatalogRoot => ({ ...root, source: configured.has(root.id) ? "configured" : "builtin" }));
+    const present = new Set(listed.map(root => root.id));
+    // Invalid configured roots never reach the catalog; surface them as unreadable with the fixed code.
+    for (const root of configured.values()) {
+      if (root.failure !== null) listed.push({ id: root.id, label: root.label, status: "unreadable", source: "configured", reason: root.failure });
+      else if (!present.has(root.id)) listed.push({ id: root.id, label: root.label, status: "unreadable", source: "configured", reason: "skill_root_private" });
+    }
+    return listed;
+  }
   async browse(agentId: string, rootId: string, path: string, signal?: AbortSignal): Promise<SkillCatalogBrowseResult> {
     const query = this.#query(rootId, path);
     const catalog = this.#catalog(agentId);

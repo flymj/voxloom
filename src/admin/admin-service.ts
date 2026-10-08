@@ -1,14 +1,19 @@
 import { z } from "zod";
 import {
+  agentTeamCreateSchema,
   channelConnectionIdentity,
   normalizePzoneBaseUrl,
   type AgentCreateInput,
   type AgentDefinition,
+  type AgentTeam,
+  type AgentTeamCreateInput,
   type ChannelConnection,
   type CodingWorkspaceDefinition,
   type ConversationInstallation,
   type Provider,
 } from "../domain.ts";
+import { renderTeamInstruction } from "../accounts/personal-tools/agent-run.ts";
+import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
@@ -150,6 +155,15 @@ export class AdminRevisionConflictError extends Error {
   constructor(readonly currentRevision: number) {
     super("administration revision conflict");
     this.name = "AdminRevisionConflictError";
+  }
+}
+
+/** Fixed-code 400 for a team whose coordinator or own-account member cannot be used. */
+export class AdminTeamError extends Error {
+  readonly status = 400;
+  constructor(readonly code: "team_coordinator_invalid" | "team_member_invalid") {
+    super(code === "team_coordinator_invalid" ? "The coordinator must be an enabled local Agent of this account." : "A team member of this account must be an existing Agent.");
+    this.name = "AdminTeamError";
   }
 }
 
@@ -411,6 +425,54 @@ export class AdminService {
     this.#a2aAgent(agentId);
     this.#credentials.deleteA2aToken(this.#a2aTokenRef(agentId));
     return { a2aTokenConfigured: false };
+  }
+
+  // ------------------------------------------------------------------ Agent teams (design 2026-10-08 §2.1)
+
+  /** The coordinator must be an enabled local Agent of THIS registry; own-account members must exist (not qca); foreign refs are shape-only (existence is checked per run). */
+  #assertTeamRefs(coordinator: AgentGrantRef | undefined, members: AgentTeamCreateInput["members"]): void {
+    if (coordinator !== undefined) {
+      const agent = coordinator.ownerAccountId === this.#ownerAccountId ? this.#registry.getAgent(coordinator.agentId) : null;
+      if (agent === null || agent.kind !== "local" || !agent.enabled) throw new AdminTeamError("team_coordinator_invalid");
+    }
+    for (const member of members ?? []) {
+      if (member.ref.ownerAccountId !== this.#ownerAccountId) continue;
+      const agent = this.#registry.getAgent(member.ref.agentId);
+      if (agent === null || agent.kind === "qca") throw new AdminTeamError("team_member_invalid");
+    }
+  }
+
+  listTeams(): AgentTeam[] { return this.#registry.listTeams(); }
+
+  team(teamId: string): AgentTeam { return this.#registry.getTeam(teamId) ?? notFound("Team"); }
+
+  createTeam(input: AgentTeamCreateInput): AgentTeam {
+    const parsed = agentTeamCreateSchema.parse(input);
+    this.#assertTeamRefs(parsed.coordinator, parsed.members);
+    return this.#registry.createTeam(parsed);
+  }
+
+  updateTeam(teamId: string, expectedRevision: number, patch: Partial<AgentTeamCreateInput>): AgentTeam {
+    this.team(teamId);
+    this.#assertTeamRefs(patch.coordinator, patch.members ?? []);
+    return revisionChecked(() => this.#registry.updateTeam(teamId, expectedRevision, patch), () => this.team(teamId).revision);
+  }
+
+  deleteTeam(teamId: string): void {
+    if (!this.#registry.deleteTeam(teamId)) notFound("Team");
+  }
+
+  /** The exact team text a run would receive (coordinator and each member), for the Console preview. */
+  previewTeam(teamId: string): { coordinator: string; members: Record<string, string> } {
+    const team = this.team(teamId);
+    const names: Record<string, string> = {};
+    for (const ref of [team.coordinator, ...team.members.map(member => member.ref)]) {
+      if (ref.ownerAccountId === this.#ownerAccountId) names[`${ref.ownerAccountId}/${ref.agentId}`] = this.#registry.getAgent(ref.agentId)?.displayName ?? ref.agentId;
+    }
+    return {
+      coordinator: renderTeamInstruction(team, "coordinator", undefined, names),
+      members: Object.fromEntries(team.members.map(member => [member.ref.agentId, renderTeamInstruction(team, "member", member.role, names)])),
+    };
   }
 
   agent(agentId: string): AgentDefinition {

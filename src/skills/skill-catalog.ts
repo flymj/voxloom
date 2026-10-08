@@ -30,6 +30,10 @@ export interface SkillCatalogRoot {
   id: string;
   label: string;
   status: SkillCatalogStatus;
+  /** `configured` roots come from administrator settings; the rest are built in. */
+  source?: "builtin" | "configured";
+  /** Fixed code explaining a configured root that failed re-validation. */
+  reason?: string;
 }
 export interface SkillCatalogPluginRef {
   id: string;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 import { parseKbRef } from "./knowledge/kb-ref.ts";
+import { AGENT_CALL_LIMITS } from "./accounts/personal-tools/agent-call-limits.ts";
 
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
@@ -619,3 +620,64 @@ export function externalConversationKey(
 ): string {
   return `${provider}\u0000${connectionId}\u0000${conversationId}`;
 }
+
+/* ---- Agent teams (design 2026-10-08 §2.1): one coordinator Agent plus role members, owned by one account. ---- */
+export const agentGrantRefSchema = z.object({ ownerAccountId: z.string().uuid(), agentId: z.string().min(1).max(200) }).strict();
+export const agentTeamMemberSchema = z.object({
+  ref: agentGrantRefSchema,
+  role: z.string().trim().min(1).max(60),
+  brief: z.string().max(1000).default(""),
+  whenToCall: z.string().max(1000).default(""),
+  expectedOutputs: z.string().max(1000).default(""),
+  suggestedWaitSeconds: z.number().int().min(1).max(600).nullable().default(null),
+}).strict();
+/** Limits may only tighten the global call-graph defaults, never exceed them. */
+const teamPolicyFields = {
+  restrictCalls: z.boolean(),
+  maxChildrenPerTask: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxChildrenPerTask).nullable(),
+  maxDepth: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxDepth).nullable(),
+  allowMemberToMember: z.boolean(),
+};
+export const agentTeamPolicySchema = z.object({
+  restrictCalls: teamPolicyFields.restrictCalls.default(true),
+  maxChildrenPerTask: teamPolicyFields.maxChildrenPerTask.default(null),
+  maxDepth: teamPolicyFields.maxDepth.default(null),
+  allowMemberToMember: teamPolicyFields.allowMemberToMember.default(false),
+}).strict();
+/** PATCH shape: only named fields change (no defaults, so an omitted field keeps its stored value). */
+export const agentTeamPolicyPatchSchema = z.object(teamPolicyFields).partial().strict();
+const refKey = (ref: { ownerAccountId: string; agentId: string }): string => `${ref.ownerAccountId}\u0000${ref.agentId}`;
+/** Shared by create and update: a coordinator is never also a member, and members/roles are unique. */
+function validateTeamShape(team: { coordinator: { ownerAccountId: string; agentId: string }; members: Array<{ ref: { ownerAccountId: string; agentId: string }; role: string }> }, ctx: z.RefinementCtx): void {
+  const refs = new Set<string>();
+  const roles = new Set<string>();
+  team.members.forEach((member, index) => {
+    const key = refKey(member.ref);
+    if (key === refKey(team.coordinator)) ctx.addIssue({ code: "custom", path: ["members", index, "ref"], message: "the coordinator cannot also be a member" });
+    else if (refs.has(key)) ctx.addIssue({ code: "custom", path: ["members", index, "ref"], message: "team members must be unique" });
+    refs.add(key);
+    const role = member.role.toLowerCase();
+    if (roles.has(role)) ctx.addIssue({ code: "custom", path: ["members", index, "role"], message: "team role names must be unique" });
+    roles.add(role);
+  });
+}
+const agentTeamFields = {
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(2000).default(""),
+  enabled: z.boolean().default(true),
+  coordinator: agentGrantRefSchema,
+  members: z.array(agentTeamMemberSchema).max(12).default([]),
+  policy: agentTeamPolicySchema.default({ restrictCalls: true, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: false }),
+  instructionsAddendum: z.string().max(8000).default(""),
+};
+export const agentTeamCreateObjectSchema = z.object(agentTeamFields).strict();
+export const agentTeamCreateSchema = agentTeamCreateObjectSchema.superRefine(validateTeamShape);
+export const agentTeamSchema = z.object({
+  teamId: z.string().uuid(), ...agentTeamFields,
+  revision: z.number().int().min(1), createdAt: z.number().int(), updatedAt: z.number().int(),
+}).strict().superRefine(validateTeamShape);
+export type AgentTeamMember = z.output<typeof agentTeamMemberSchema>;
+export type AgentTeamPolicy = z.output<typeof agentTeamPolicySchema>;
+export type AgentTeamCreate = z.output<typeof agentTeamCreateSchema>;
+export type AgentTeamCreateInput = z.input<typeof agentTeamCreateSchema>;
+export type AgentTeam = z.output<typeof agentTeamSchema>;
