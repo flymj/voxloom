@@ -1,0 +1,60 @@
+# A2A 真实执行器子进程回执（H6 / L13）
+
+**记录日期：** 2026-10-08
+**范围：** `agent_call` 与 `agent_artifacts` 经真实 `voxloom agent-executor` 子进程和 link 的往返。仅脚本化上游模型；不涉及真实 DWS/a1。
+
+## 环境
+
+- 仓库：`/workspace/fly-family/voxloom`，HEAD `00a00f5`（工作树含其他切片的未提交改动，本回执只覆盖下列测试文件）。
+- Bun 1.4.2，Linux x64，`@aerie/agent-core` 0.1.10（`file:../flyclaw-runtime/agent-core`，runtime 仓库 HEAD `4f5b7d2b`）。
+- provider skills 包：`tests/provider-skills-fixture.ts` 的 `seedDefaultProviderSkills` 在临时目录中生成 `provider-skills/dws-v1.0.58+a1-0.64.0`（夹具内容，不是真实发布包），通过 `VOXLOOM_PROVIDER_SKILLS_DIR` 指向该目录。新测试会把该变量转给执行器子进程。
+- 执行器子进程与父进程同 uid，使用 `VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1`，所以 **没有验证隔离边界**。
+
+## 命令与结果
+
+```text
+bun -e 'import { seedDefaultProviderSkills } from "./tests/provider-skills-fixture.ts"; console.log(seedDefaultProviderSkills(process.argv[1]))' <scratch>
+VOXLOOM_PROVIDER_SKILLS_DIR=<bundle> bun test tests/personal-executor-routing.test.ts
+  -> 50 pass, 0 fail (107.9 s)   基线：现有真实执行器夹具在播种后可用
+
+VOXLOOM_PROVIDER_SKILLS_DIR=<bundle> bun test tests/personal-executor-agent-call.test.ts
+  -> 6 pass, 0 fail, 49 expect() (约 22 s)；连续跑两次结果一致
+
+bun run compile
+  -> 通过（dist/voxloom）
+
+bun run typecheck
+  -> 新测试文件无类型错误；剩余两条为已知的 run-submission.ts migration_fixtures TS2307（环境，见基线记录）
+
+bun run smoke:compiled
+  -> 失败：compiled provenance has a stale VoxLoom revision
+     (scripts/compiled-provenance.ts:18，由 scripts/smoke-compiled.ts:144 调用)
+```
+
+`smoke:compiled` 的失败原因与基线记录（`doctor --deep` 的 runtime.unavailable）不同：本次在到达 doctor 之前就因为工作树有未提交改动、编译产物的 VoxLoom 修订被判定为过期而停止。没有修改，也没有重新用干净提交验证。因此 `bun run verify` 没有完整跑过。
+
+## 场景（tests/personal-executor-agent-call.test.ts）
+
+所有场景都经真实 executor 子进程、真实 LLM 代理，上游模型按请求里的工具 schema 选工具；断言同时看模型收到的 tool result、控制库里的 `collaboration` 记录和两端任务视图；并断言父进程没有启动 Runtime。
+
+| 场景 | 结果 | 断言要点 |
+| --- | --- | --- |
+| a) A 调 B 并继续 | 通过 | A 下一轮 tool result 含 B 的答复与 `completed`；调用记录 `completed`、depth 1；B 的来源为 `agent`，`collaboration.parent` / A 的 `collaboration.children` 互相指向；两个运行都走了执行器 |
+| b) B 提问，A `send_input` | 通过 | 第一轮结果为 `input_required` 且带问题；`send_input` 后 B 完成，A 拿到最终答复，调用 `question` 清空 |
+| c) 发布 json 与工作目录文件，读取文件版本 | 通过 | 文件发布成功；`agent_artifacts.read` 落盘到 `artifacts/<revision>-stack.txt`，字节一致；`list` 同时列出 json 与文件 |
+| c2) 8 MiB 文件（上限） | 通过 | 经 link 发布并 materialize，大小与全部字节一致 |
+| d) 交接产物 `artifacts:[rev]` | 通过 | B 首轮即可读到 A 发布的 json（含内容），A 收到 B 的结果 |
+| e) 取消 A 时 B 运行中 | 通过 | A、B 任务与调用记录均为 `cancelled` |
+
+## 发现（对后续测试有用，不是缺陷）
+
+- 个人任务在执行器内以 read+write 派发，运行工作区就是 `<executor-root>/workspaces/personal/<runRef>/` 本身；只有只读运行才会落在 `.../runtime-root`。`agent_artifacts` 的相对路径以前者为准。测试用 `runRefs[0]`（派发结果）定位工作区，并在模型选择发布步骤时才写入夹具文件。
+- 模型侧工具名与点号名一致地被规范化（例如 `agent_call.call` 对应的函数名去掉分隔符后相等），脚本化上游按去掉 `._-` 后的名字匹配。若某个名字缺失，夹具会让模型返回 `NO_TOOL ...` 并在断言里暴露，不会静默通过。
+
+## 仍未验证
+
+- 真实 DWS / a1 provider 与真实 provider skills 发布包（本次是夹具包）。
+- 隔离边界（独立 Unix 用户、`mode: isolated` 的真实边界校验）；本次是同 uid 测试路径。
+- `bun run smoke:compiled` 与完整 `bun run verify`（见上，需要在干净提交上重跑）。
+- 真实模型的工具选择与长任务行为（见 `2026-10-08-a2a-four-role-evaluation-protocol.md`，尚未执行）。
+- 重启后对账（H1）、跨平台文件交换（H2）、入站问题回复（H3）经真实执行器的端到端本次没有覆盖。

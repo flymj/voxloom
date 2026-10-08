@@ -1,0 +1,325 @@
+// H6: agent_call and agent_artifacts through the REAL `voxloom agent-executor` child (same uid, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1).
+// REAL pieces: PersonalToolsService (with agentCalls/agentArtifacts) + PersonalControlStore + parent port + executor link server + LLM proxy
+// and the executor child with its embedded Runtime. Only the upstream model (behind the real proxy) is scripted.
+// Needs the pinned provider skills bundle in the executor data root: seed it with tests/provider-skills-fixture.ts and run with
+//   VOXLOOM_PROVIDER_SKILLS_DIR=<printed bundle path> bun test tests/personal-executor-agent-call.test.ts
+// If the executor child cannot start (environment), the tests FAIL with the child's stderr; they never pass silently.
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadTenantAgentDefinition } from "../src/accounts/personal-tools/agent-run.ts";
+import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import type { PersonalActionId } from "../src/accounts/personal-tools/model.ts";
+import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
+import { startPersonalExecutorLink } from "../src/admin/console-server.ts";
+import { ensureLlmProxy } from "../src/admin/llm-proxy.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
+import type { ExecutorLinkServer } from "../src/executor/link-server.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const USER = "11111111-1111-4111-8111-111111111111";
+const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
+const SECRET = "executor-agent-call-secret-0123456789abcdef";
+const UPSTREAM_KEY = "sk-live-UPSTREAM-KEY-a2a-h6-1716";
+const GID = process.getgid!();
+const REPO = join(import.meta.dir, "..");
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+
+const cleanups: Array<() => void | Promise<void>> = [];
+let hostStarts: ReturnType<typeof spyOn> | null = null;
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } }
+  hostStarts?.mockRestore(); hostStarts = null;
+});
+const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+
+const AGENT_NAMES = ["ALPHA", "BETA"] as const;
+type AgentName = (typeof AGENT_NAMES)[number];
+const marker = (name: AgentName) => `MARK-${name}-H6`;
+
+/** One scripted model turn: the tool to call (dotted, e.g. "agent_call.call" or "ask_user_question") and its arguments, or "block" to hold until aborted. */
+type Turn = { tool: string; args: Record<string, unknown> } | "block";
+interface Ctx { results: string[]; userText: string; names: string[] }
+type Script = Array<(ctx: Ctx) => Turn>;
+const flat = (value: string) => value.replace(/[._-]/gu, "").toLowerCase();
+
+function fakeUpstream() {
+  const scripts: Partial<Record<AgentName, Script>> = {};
+  const finals: Partial<Record<AgentName, string>> = {};
+  /** Per agent: the tool results its latest model request carried, and every tool name resolved. */
+  const seen: Record<AgentName, { results: string[]; requests: number; resolved: string[]; missing: string[] }> = {
+    ALPHA: { results: [], requests: 0, resolved: [], missing: [] }, BETA: { results: [], requests: 0, resolved: [], missing: [] },
+  };
+  const allNames = new Set<string>();
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname !== "/chat/completions") return new Response("no", { status: 404 });
+      const body = await request.json() as { messages: Array<{ role: string; content?: unknown }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const texts = body.messages.map(message => JSON.stringify(message));
+      const markerIndex = body.messages.findLastIndex((message, i) => message.role === "user" && AGENT_NAMES.some(name => texts[i]!.includes(marker(name))));
+      const who = markerIndex < 0 ? undefined : AGENT_NAMES.find(name => texts[markerIndex]!.includes(marker(name)));
+      const names = (body.tools ?? []).map(tool => String(tool.function?.name ?? ""));
+      for (const name of names) allNames.add(name);
+      const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
+      const respond = (delta: Record<string, unknown>, finish: "stop" | "tool_calls") => {
+        if (body.stream === false) return Response.json({ id: "c1", object: "chat.completion", created: 1, model: "m", choices: [{ index: 0, message: delta, finish_reason: finish }] });
+        return new Response([chunk(delta, null), chunk({}, finish)].map(c => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+      };
+      if (who === undefined) return respond({ role: "assistant", content: "Done." }, "stop");
+      const afterMarker = body.messages.slice(markerIndex);
+      const results = afterMarker.filter(m => m.role === "tool").map(m => String(typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
+      const record = seen[who]; record.results = results; record.requests += 1;
+      const make = scripts[who]?.[results.length];
+      if (make === undefined) return respond({ role: "assistant", content: finals[who] ?? "Done." }, "stop");
+      const turn = make({ results, userText: texts[markerIndex]!, names });
+      if (turn === "block") {
+        for (let i = 0; i < 3200 && !request.signal.aborted; i += 1) await Bun.sleep(25);
+        return new Response("aborted", { status: 499 });
+      }
+      const wanted = flat(turn.tool);
+      const name = turn.tool === "ask_user_question" ? names.find(n => n === "ask_user_question") : names.find(n => flat(n) === wanted) ?? names.find(n => flat(n).startsWith(wanted) && !names.some(o => flat(o) === wanted));
+      if (name === undefined) { record.missing.push(turn.tool); return respond({ role: "assistant", content: `NO_TOOL ${turn.tool}` }, "stop"); }
+      record.resolved.push(name);
+      return respond({ role: "assistant", tool_calls: [{ index: 0, id: `call-${who}-${results.length}`, type: "function", function: { name, arguments: JSON.stringify(turn.args) } }] }, "tool_calls");
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { url: `http://127.0.0.1:${server.port}`, scripts, finals, seen, allNames };
+}
+
+async function fixture() {
+  hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
+  const root = tmp("a2a-exec-");
+  const paths = resolvePaths(root);
+  const upstream = fakeUpstream();
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
+    { providerId: "fixture", label: "Fixture", baseUrl: upstream.url, apiKey: UPSTREAM_KEY, apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+  ] });
+  const proxy = ensureLlmProxy(root); cleanups.push(() => proxy.stop());
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agents = {} as Record<AgentName, { agentId: string; revision: number }>;
+  for (const name of AGENT_NAMES) {
+    const created = registry.createAgent({ displayName: name[0] + name.slice(1).toLowerCase(), modelId: "fixture.model", instructions: "Be brief." });
+    agents[name] = { agentId: created.agentId, revision: created.revision };
+  }
+  const driver: PersonalActionDriver = { async *execute() { yield { kind: "completed", payload: { ok: true } }; } };
+  let server: ExecutorLinkServer | null = null;
+  const runRefs: string[] = [];
+  const observed: PersonalExecutorLink = {
+    isLive: () => server?.isLive() === true,
+    dispatchRun: input => { const p = server!.dispatchRun(input); void p.then(r => { runRefs.push(r.runRef); }, () => undefined); return p; },
+    resumeRun: (ref, input) => server!.resumeRun(ref, input),
+    runStatus: ref => server!.runStatus(ref),
+    cancelRun: ref => server!.cancelRun(ref),
+    awaitRun: ref => server!.awaitRun(ref),
+    releaseRun: ref => server!.releaseRun(ref),
+  };
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as PersonalActionId[] }),
+    agentCalls: { callableAgents: () => AGENT_NAMES.map(n => ({ ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })) },
+    execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
+  });
+  cleanups.push(() => service.close());
+
+  const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
+  const executorRoot = tmp("exe-root-"); chmodSync(executorRoot, 0o700);
+  const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, `${SECRET}\n`, { mode: 0o600 });
+  server = await startPersonalExecutorLink({ config: { linkDir, linkGroupGid: GID, secretFile }, callbacks: service.executorCallbacks()!, platformRoot: root });
+  expect(server).not.toBeNull();
+  cleanups.push(() => server!.stop());
+
+  const stderr = { text: "" };
+  const entry = process.env.VOXLOOM_TEST_EXECUTOR_BINARY === undefined ? [process.execPath, join(REPO, "src/main.ts")] : [process.env.VOXLOOM_TEST_EXECUTOR_BINARY];
+  const proc = Bun.spawn([...entry, "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
+    { cwd: REPO, env: { PATH: process.env.PATH ?? "", HOME: executorRoot, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1",
+      ...(process.env.VOXLOOM_PROVIDER_SKILLS_DIR === undefined ? {} : { VOXLOOM_PROVIDER_SKILLS_DIR: process.env.VOXLOOM_PROVIDER_SKILLS_DIR }) }, stdout: "pipe", stderr: "pipe" });
+  cleanups.push(() => { proc.kill("SIGKILL"); });
+  void (async () => { for await (const c of proc.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
+  const end = Date.now() + 60_000;
+  while (!server!.isLive()) {
+    if (Date.now() > end || proc.exitCode !== null) throw new Error("executor child did not connect (environment? seed VOXLOOM_PROVIDER_SKILLS_DIR): " + stderr.text.slice(0, 600));
+    await Bun.sleep(25);
+  }
+
+  const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const claim = side.claimProvider(USER, "dws", "auth");
+  const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
+  side.activateCandidate(claim, attempt, candidate.generation, identity, [{ id: "dws", ready: true, reason: null }]);
+  side.releaseClaim(claim);
+
+  const start = (name: AgentName, text: string) => service.createTask(USER, { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision }, input: `${marker(name)} ${text}`, idempotencyKey: randomUUID() });
+  const until = async (id: string, pick: (view: PersonalTaskView) => boolean, ms = 80_000): Promise<PersonalTaskView> => {
+    const limit = Date.now() + ms;
+    for (;;) {
+      const view = await service.task(USER, id);
+      if (pick(view)) return view;
+      if (Date.now() > limit) {
+        const why = await service.trace(USER, id, { after: 0, limit: 500 }).then(page => page.steps.filter(s => s.level !== "info").map(s => `${s.kind}:${JSON.stringify(s.detail ?? {})}`).join(" | "), () => "trace unavailable");
+        throw new Error(`timeout: ${view.status} stderr=${stderr.text.slice(0, 300)} trace=${why.slice(0, 1500)}`);
+      }
+      await Bun.sleep(25);
+    }
+  };
+  const calls = (parentId: string) => side.collaboration().listByParent(USER, parentId);
+  const untilCall = async (parentId: string, pick: (state: string) => boolean) => {
+    const limit = Date.now() + 60_000;
+    for (;;) { const found = calls(parentId); if (found.length > 0 && pick(found[0]!.state)) return found; if (Date.now() > limit) throw new Error("call timeout: " + found.map(c => c.state)); await Bun.sleep(25); }
+  };
+  /** The executor-owned run workspace of a dispatched run. A personal run is dispatched with read+write, so the workspace is the
+   *  per-run directory itself (a read-only run would resolve paths under `<dir>/runtime-root` instead). */
+  const workspaceOf = (runRef: string) => join(executorRoot, "workspaces", "personal", runRef);
+  return { root, executorRoot, upstream, service, side, agents, runRefs, start, until, calls, untilCall, workspaceOf, stderr };
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const target = (f: Fixture, name: AgentName) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
+const lastUuidAfter = (results: string[], key: string): string => {
+  const found = new RegExp(`"${key}"\\s*:\\s*"(${UUID_RE.source})"`, "u").exec(results.at(-1) ?? "");
+  if (!found) throw new Error(`no ${key} in the last tool result: ${(results.at(-1) ?? "").slice(0, 300)}`);
+  return found[1]!;
+};
+const REQ = "Please answer with your result.";
+
+test("a) A calls B through the executor; B answers; A's next turn sees the result and completes", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [() => ({ tool: "agent_call.call", args: { target: target(f, "BETA"), message: `${marker("BETA")} ${REQ}` } })];
+  f.upstream.finals.ALPHA = "A-FINAL-ANSWER"; f.upstream.finals.BETA = "B-RESULT-TEXT";
+  const aId = (await f.start("ALPHA", "delegate")).request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  expect(done.result?.text).toBe("A-FINAL-ANSWER");
+  expect(f.upstream.seen.ALPHA.results).toHaveLength(1);
+  expect(f.upstream.seen.ALPHA.results[0]).toContain("B-RESULT-TEXT");
+  expect(f.upstream.seen.ALPHA.results[0]).toContain("completed");
+  const [call] = f.calls(aId);
+  expect(call).toMatchObject({ state: "completed", resultText: "B-RESULT-TEXT", depth: 1, targetAgentId: f.agents.BETA.agentId });
+  const bId = call!.childRequestId!;
+  const b = await f.until(bId, v => v.status === "completed");
+  expect(b.request.source.provider).toBe("agent");
+  expect(b.request.source.conversationId).toBe(aId);
+  expect(b.collaboration?.parent).toMatchObject({ parentRequestId: aId, callId: call!.callId, callerAgentId: f.agents.ALPHA.agentId });
+  const aView = await f.service.task(USER, aId);
+  expect(aView.collaboration?.children[0]).toMatchObject({ childRequestId: bId, state: "completed", targetAgentId: f.agents.BETA.agentId, depth: 1 });
+  expect(f.runRefs).toHaveLength(2); // both runs went through the executor child
+  expect(hostStarts!).toHaveBeenCalledTimes(0);
+}, 90_000);
+
+test("b) B asks a question: A's call returns input_required, send_input resumes B, B completes", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [
+    () => ({ tool: "agent_call.call", args: { target: target(f, "BETA"), message: `${marker("BETA")} ${REQ}` } }),
+    ctx => ({ tool: "agent_call.send_input", args: { call_id: lastUuidAfter(ctx.results, "call_id"), message: "Project Orion" } }),
+  ];
+  f.upstream.scripts.BETA = [() => ({ tool: "ask_user_question", args: { prompt: "Which project?" } })];
+  f.upstream.finals.ALPHA = "A-FINAL-ANSWER"; f.upstream.finals.BETA = "B-RESULT-TEXT";
+  const aId = (await f.start("ALPHA", "delegate")).request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  const results = f.upstream.seen.ALPHA.results;
+  expect(results).toHaveLength(2);
+  expect(results[0]).toContain("input_required");
+  expect(results[0]).toContain("Which project?");
+  expect(results[1]).toContain("B-RESULT-TEXT");
+  expect(done.result?.text).toBe("A-FINAL-ANSWER");
+  const [call] = f.calls(aId);
+  expect(call).toMatchObject({ state: "completed", resultText: "B-RESULT-TEXT", question: null });
+  const b = await f.until(call!.childRequestId!, v => v.status === "completed");
+  expect(b.status).toBe("completed");
+}, 90_000);
+
+test("c) A publishes json and a workspace file, reads the file revision back: it is materialized under the executor workspace", async () => {
+  const f = await fixture();
+  const payload = Buffer.from("line one\nline two\n");
+  f.upstream.scripts.ALPHA = [
+    () => ({ tool: "agent_artifacts.publish", args: { kind: "json", name: "report.json", data: { verdict: "hang in lock", frames: 3 } } }),
+    () => {
+      // The run is dispatched by now: place the file where agent_artifacts resolves relative paths.
+      const dir = f.workspaceOf(f.runRefs[0]!); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "stack.txt"), payload);
+      return { tool: "agent_artifacts.publish", args: { kind: "file", name: "stack.txt", path: "stack.txt", media_type: "text/plain" } };
+    },
+    ctx => ({ tool: "agent_artifacts.read", args: { revision_id: lastUuidAfter(ctx.results, "revision_id") } }),
+    () => ({ tool: "agent_artifacts.list", args: {} }),
+  ];
+  f.upstream.finals.ALPHA = "A-PUBLISHED";
+  const aId = (await f.start("ALPHA", "publish")).request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  expect(done.result?.text).toBe("A-PUBLISHED");
+  const results = f.upstream.seen.ALPHA.results;
+  expect(results).toHaveLength(4);
+  expect(results[0]).toContain("report.json");
+  expect(results[1]).toContain("stack.txt");
+  const revisionId = /"revision_id"\s*:\s*"([^"]+)"/u.exec(results[1]!)![1]!;
+  expect(results[2]).toContain(`artifacts/${revisionId}-stack.txt`);
+  const materialized = join(f.workspaceOf(f.runRefs[0]!), "artifacts", `${revisionId}-stack.txt`);
+  expect(existsSync(materialized)).toBe(true);
+  expect(readFileSync(materialized).equals(payload)).toBe(true);
+  expect(results[3]).toContain("report.json");
+  expect(results[3]).toContain("stack.txt");
+}, 90_000);
+
+test("c2) an 8 MiB file (the limit) is published through the link and materialized byte for byte", async () => {
+  const f = await fixture();
+  const size = 8 * 1024 * 1024;
+  const bytes = Buffer.alloc(size); for (let i = 0; i < size; i += 4096) bytes.writeUInt32LE((i / 4096) >>> 0, i);
+  f.upstream.scripts.ALPHA = [
+    () => {
+      const dir = f.workspaceOf(f.runRefs[0]!); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "big.bin"), bytes);
+      return { tool: "agent_artifacts.publish", args: { kind: "file", name: "big.bin", path: "big.bin", media_type: "application/octet-stream" } };
+    },
+    ctx => ({ tool: "agent_artifacts.read", args: { revision_id: lastUuidAfter(ctx.results, "revision_id") } }),
+  ];
+  f.upstream.finals.ALPHA = "A-BIG-DONE";
+  const aId = (await f.start("ALPHA", "publish big")).request.requestId;
+  await f.until(aId, v => v.status === "completed", 85_000);
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  const results = f.upstream.seen.ALPHA.results;
+  expect(results).toHaveLength(2);
+  expect(results[0]).toContain(String(size));
+  const revisionId = /"revision_id"\s*:\s*"([^"]+)"/u.exec(results[0]!)![1]!;
+  const materialized = join(f.workspaceOf(f.runRefs[0]!), "artifacts", `${revisionId}-big.bin`);
+  expect(statSync(materialized).size).toBe(size);
+  expect(readFileSync(materialized).equals(bytes)).toBe(true);
+}, 90_000);
+
+test("d) A hands an artifact to B with artifacts:[rev]; B reads it", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [
+    () => ({ tool: "agent_artifacts.publish", args: { kind: "json", name: "evidence.json", data: { culprit: "mutex-7", holder: "thread-12" } } }),
+    ctx => { const rev = lastUuidAfter(ctx.results, "revision_id"); return { tool: "agent_call.call", args: { target: target(f, "BETA"), message: `${marker("BETA")} read revision ${rev} and summarize`, artifacts: [rev] } }; },
+  ];
+  f.upstream.scripts.BETA = [ctx => ({ tool: "agent_artifacts.read", args: { revision_id: UUID_RE.exec(ctx.userText)![0] } })];
+  f.upstream.finals.ALPHA = "A-HANDOFF-DONE"; f.upstream.finals.BETA = "B-SAW-EVIDENCE";
+  const aId = (await f.start("ALPHA", "hand off")).request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  expect(f.upstream.seen.BETA.missing).toEqual([]);
+  expect(f.upstream.seen.BETA.results).toHaveLength(1);
+  expect(f.upstream.seen.BETA.results[0]).toContain("mutex-7");
+  expect(f.upstream.seen.BETA.results[0]).toContain("thread-12");
+  expect(f.upstream.seen.ALPHA.results[1]).toContain("B-SAW-EVIDENCE");
+  const [call] = f.calls(aId);
+  expect(call).toMatchObject({ state: "completed", resultText: "B-SAW-EVIDENCE" });
+}, 90_000);
+
+test("e) cancelling A while B runs cancels B and the call", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [() => ({ tool: "agent_call.call", args: { target: target(f, "BETA"), message: `${marker("BETA")} ${REQ}` } })];
+  f.upstream.scripts.BETA = [() => "block"];
+  const aId = (await f.start("ALPHA", "delegate")).request.requestId;
+  const [running] = await f.untilCall(aId, state => state === "running");
+  const bId = running!.childRequestId!;
+  await f.until(bId, v => v.status === "running");
+  await f.service.cancelTask(USER, aId);
+  await f.until(aId, v => v.status === "cancelled");
+  await f.until(bId, v => v.status === "cancelled");
+  const [call] = await f.untilCall(aId, state => state === "cancelled");
+  expect(call!.state).toBe("cancelled");
+}, 90_000);
