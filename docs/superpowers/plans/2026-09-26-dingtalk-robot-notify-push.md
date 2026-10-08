@@ -1,5 +1,9 @@
 # DingTalk Robot Notify Push Implementation Plan
 
+> **已被取代，勿按本计划实施。** 设计已改为“群机器人作为广播投递对端 + Agent 显式绑定 + Agent 感知推送”，见
+> [`docs/superpowers/specs/2026-09-27-robot-delivery-targets-design.md`](../specs/2026-09-27-robot-delivery-targets-design.md)。
+> 本文件仅保留协议事实与评审背景。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let each Agent push outbound-only notifications to a DingTalk custom-robot webhook group, exposed to the Runtime as one MCP tool and rate-limited below DingTalk's throttle cliff.
