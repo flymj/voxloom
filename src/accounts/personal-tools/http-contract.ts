@@ -419,3 +419,15 @@ export const personalScheduleRunsSchema = z.object({ runs: z.array(z.object({
 }).strict() satisfies z.ZodType<PersonalScheduleRunView>).max(PERSONAL_SCHEDULE_RUNS_MAX) }).strict();
 
 export const personalAgentGrantsSchema = z.object({ groups: z.array(z.object({ groupId: text(), name: text(80) }).strict()).max(200) }).strict();
+
+export const PERSONAL_AGENT_GRANTS_MAX_REFS = 32;
+export interface PersonalAgentGrants {
+  groups: Array<{ groupId: string; name: string }>;
+  grants: Array<{ ownerAccountId: string; agentId: string; visible: boolean; ownedByCaller: boolean; groupIds: string[] }>;
+}
+export const personalAgentGrantsQuerySchema = z.object({
+  groups: z.array(z.object({ groupId: text(), name: text(80) }).strict()).max(200),
+  grants: z.array(z.object({
+    ownerAccountId: personalUuidSchema, agentId: text(), visible: z.boolean(), ownedByCaller: z.boolean(), groupIds: z.array(text()).max(200),
+  }).strict()).max(PERSONAL_AGENT_GRANTS_MAX_REFS),
+}).strict() satisfies z.ZodType<PersonalAgentGrants>;

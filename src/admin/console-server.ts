@@ -845,6 +845,7 @@ export async function startAdminConsole(options: {
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!,
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
+        agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
         schedules: createSchedulesPort(personalService!.schedules()),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
       if (personalService !== null) {

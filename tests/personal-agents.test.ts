@@ -42,7 +42,7 @@ async function fixture() {
   const resolver = new PersonalAgentResolver(new AgentCatalog(paths, accounts), accounts);
   const service = new Proxy({}, { get: () => () => { throw new Error("service must not be reached"); } }) as PersonalHttpService;
   const auth = new AccountHttp(accounts, origin);
-  const http = new PersonalHttp({ origin, auth, service, agents: userId => resolver.list(userId), ownedAgentGrants: (userId, agentId) => resolver.grantsOfOwnAgent(userId, agentId) });
+  const http = new PersonalHttp({ origin, auth, service, agents: userId => resolver.list(userId), ownedAgentGrants: (userId, agentId) => resolver.grantsOfOwnAgent(userId, agentId), agentGrantsFor: (userId, refs) => resolver.grantsFor(userId, refs) });
   const get = (session: typeof alice | null) => http.handle(new Request(origin + AGENTS, {
     headers: session ? { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId } : {},
   }));
@@ -147,4 +147,45 @@ test("a disabled account is refused", async () => {
   const f = await fixture();
   f.accounts.setUserEnabled(f.alice.user.userId, false);
   expect((await f.get(f.alice))!.status).toBe(401);
+});
+
+// ---- GET /api/auth/v1/agent-grants: participant-readable grant facts for the team editor's check ----
+const GRANTS = "/api/auth/v1/agent-grants";
+const grantsGet = (f: Awaited<ReturnType<typeof fixture>>, session: typeof f.alice | null, agents: string) => f.http.handle(new Request(origin + GRANTS + "?agents=" + agents, {
+  headers: session ? { cookie: `voxloom_session=${session.sessionToken}` } : {},
+}));
+test("agent-grants: an owned Agent lists every group, a foreign granted Agent only the caller's groups, and an unusable Agent is invisible", async () => {
+  const f = await fixture();
+  const mine = f.accounts.createGroup({ name: "Mine" }), other = f.accounts.createGroup({ name: "Other" }), hidden = f.accounts.createGroup({ name: "Hidden" });
+  f.accounts.setGroupMembers(mine.groupId, [f.alice.user.userId]);
+  f.accounts.setGroupMembers(other.groupId, [f.alice.user.userId, f.bob.user.userId]);
+  f.accounts.setGroupMembers(hidden.groupId, [f.bob.user.userId]);
+  const bobRef = { ownerAccountId: f.bob.user.userId, agentId: f.bobPrivate.agentId };
+  f.accounts.setGroupAgents(mine.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId }, bobRef]);
+  f.accounts.setGroupAgents(hidden.groupId, [bobRef, { ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId }]);
+  f.accounts.setGroupAgents(other.groupId, [{ ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId }]);
+  const aliceRef = `${f.alice.user.userId}/${f.aliceMine.agentId}`, bobKey = `${bobRef.ownerAccountId}/${bobRef.agentId}`;
+  const unusable = `${f.bob.user.userId}/${f.bobPublic.agentId}`;
+  const response = await grantsGet(f, f.alice, [aliceRef, bobKey, unusable].join(","));
+  expect(response!.status).toBe(200);
+  const body = await response!.json() as { groups: Array<{ groupId: string }>; grants: Array<{ agentId: string; visible: boolean; ownedByCaller: boolean; groupIds: string[] }> };
+  expect(body.groups.map(group => group.groupId).sort()).toEqual([mine.groupId, other.groupId].sort());
+  const [own, foreign, none] = body.grants;
+  expect(own).toMatchObject({ visible: true, ownedByCaller: true });
+  expect([...own!.groupIds].sort()).toEqual([mine.groupId, other.groupId, hidden.groupId].sort());
+  expect(foreign).toMatchObject({ visible: true, ownedByCaller: false, groupIds: [mine.groupId] });
+  expect(JSON.stringify(body)).not.toContain("Hidden");
+  expect(none).toMatchObject({ agentId: f.bobPublic.agentId, visible: false, ownedByCaller: false, groupIds: [] });
+});
+test("agent-grants: malformed or oversized lists are 400, and an unauthenticated call is 401", async () => {
+  const f = await fixture();
+  const uuid = f.alice.user.userId, good = `${uuid}/agent_a`;
+  for (const agents of ["", "nope", `${uuid}`, `${uuid}/`, `${uuid}/bad id`, `${good},${good}`, `${good},`, "x/agent_a",
+    Array.from({ length: 33 }, (_, i) => `${uuid}/agent_${i}`).join(",")]) expect((await grantsGet(f, f.alice, agents))!.status).toBe(400);
+  const extra = await f.http.handle(new Request(origin + GRANTS + `?agents=${good}&x=1`, { headers: { cookie: `voxloom_session=${f.alice.sessionToken}` } }));
+  expect(extra!.status).toBe(400);
+  expect((await f.http.handle(new Request(origin + GRANTS, { headers: { cookie: `voxloom_session=${f.alice.sessionToken}` } })))!.status).toBe(400);
+  expect((await grantsGet(f, f.alice, Array.from({ length: 32 }, (_, i) => `${uuid}/agent_${i}`).join(",")))!.status).toBe(200);
+  expect((await grantsGet(f, null, good))!.status).toBe(401);
+  expect((await grantsGet(f, f.alice, encodeURIComponent(good)))!.status).toBe(200);
 });
