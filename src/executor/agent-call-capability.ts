@@ -50,13 +50,15 @@ export function agentCallBindingForDispatch(input: {
   };
 }
 
+// The Runtime's schema validator has no "uuid" format; an explicit pattern is equivalent for these ids.
+const UUID_PATTERN = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
 const target = {
   type: "object", additionalProperties: false, required: ["agent_id"],
-  properties: { agent_id: { type: "string", minLength: 1, maxLength: 200 }, owner_account_id: { type: "string", format: "uuid" } },
+  properties: { agent_id: { type: "string", minLength: 1, maxLength: 200 }, owner_account_id: { type: "string", pattern: UUID_PATTERN } },
 } as const;
 const message = { type: "string", minLength: 1, maxLength: AGENT_CALL_LIMITS.messageMaxChars } as const;
 const waitSeconds = { type: "integer", minimum: 0, maximum: AGENT_CALL_LIMITS.maxWaitSeconds } as const;
-const callId = { type: "string", format: "uuid" } as const;
+const callId = { type: "string", pattern: UUID_PATTERN } as const;
 
 export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOptions): inProcess.HostCapabilityProvider {
   return {

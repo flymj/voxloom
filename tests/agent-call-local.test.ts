@@ -1,0 +1,313 @@
+// S1-C: agent_call end to end. Real in-process RuntimeHost + PersonalToolsService + real control store; only the model is scripted.
+// The fake model picks the agent_call.* tool from request.tool_schemas, one scripted step per tool result seen so far.
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { llmGateway } from "@aerie/agent-core";
+import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { randomUUID } from "node:crypto";
+
+const USER = "11111111-1111-4111-8111-111111111111";
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+type Args = Record<string, unknown> | ((toolResults: string[]) => Record<string, unknown>);
+type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "list" | "ask"; args: Args; id?: string };
+const NAMES = ["ALPHA", "BETA", "GAMMA", "DELTA"] as const;
+type Name = (typeof NAMES)[number];
+const marker = (name: Name) => `AGENT-${name}-MARK`;
+
+const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
+const flat = (name: string) => name.replace(/[._-]/g, "");
+const toolCall = (name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] => {
+  const json = JSON.stringify(args);
+  return [
+    { kind: "model.request.started", payload: { request_id: id } },
+    { kind: "model.tool.request.started", payload: { index: 0, call_id: id, name } },
+    { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: id, delta: json } },
+    { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name, arguments: json } },
+    { kind: "model.stop", payload: { reason: "tool_calls" } },
+  ];
+};
+const callIdOf = (results: string[]): string => {
+  const found = /"call_id"\s*:\s*"([0-9a-f-]{36})"/.exec(results.at(-1) ?? "");
+  if (!found) throw new Error("no call_id in the last tool result");
+  return found[1]!;
+};
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-local-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agents = {} as Record<Name, { agentId: string; revision: number }>;
+  for (const name of NAMES) {
+    const created = registry.createAgent({ displayName: name[0] + name.slice(1).toLowerCase(), modelId: "fixture:model", instructions: `Be brief. ${marker(name)}` });
+    agents[name] = { agentId: created.agentId, revision: created.revision };
+  }
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const scripts: Partial<Record<Name, Step[]>> = {};
+  const finals: Partial<Record<Name, string>> = {};
+  /** Per agent: model latency in ms, or "block" until released/aborted. */
+  const hold: Partial<Record<Name, number | "block">> = {};
+  const released = new Set<Name>();
+  const requests = new Map<Name, llmGateway.ModelRequest[]>();
+  const callable = { excluded: new Set<Name>() };
+  const gateway: llmGateway.ModelGateway = {
+    async *astream(request) {
+      const text = JSON.stringify(request.messages);
+      const name = NAMES.find(n => text.includes(marker(n)));
+      if (name === undefined) {
+        yield { kind: "model.content.delta", payload: { delta: "Done." } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      requests.set(name, [...(requests.get(name) ?? []), request]);
+      const wait = hold[name];
+      if (wait === "block") { for (let i = 0; i < 400 && !released.has(name) && (request as { signal?: AbortSignal }).signal?.aborted !== true; i += 1) await Bun.sleep(25); }
+      else if (typeof wait === "number") await Bun.sleep(wait);
+      const results = request.messages.filter(m => m.role === "tool").map(m => String(m.content));
+      const step = scripts[name]?.[results.length];
+      if (!step) {
+        yield { kind: "model.content.delta", payload: { delta: finals[name] ?? "Done." } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      const names = request.tool_schemas.map(schemaName);
+      const wanted = step.tool === "ask" ? "ask_user_question" : names.find(n => flat(n) === `agentcall${step.tool.replace(/_/g, "")}`);
+      expect(wanted).toBeDefined();
+      const args = typeof step.args === "function" ? step.args(results) : step.args;
+      yield* toolCall(wanted!, args, step.id ?? `call-${name}-${results.length}`);
+    },
+  };
+  let host: RuntimeHost | null = null;
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+    agentCalls: { callableAgents: () => NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
+      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent` })) },
+    execution: {
+      paths,
+      inProcessForTests: { runtime: async () => ({
+        run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a),
+        runStatus: (id: string) => host!.runStatus(id),
+        cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
+      }) as never },
+      loadAgent: (_paths, ref) => registry.getAgent(ref.agentId),
+    },
+  });
+  cleanups.push(() => service.close());
+  const inner = service.hostOptions()!;
+  expect(inner.hostCapabilities).toHaveLength(1);
+  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
+    generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
+  cleanups.push(() => { for (const n of NAMES) released.add(n); }, () => host!.close());
+  const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const start = (name: Name) => service.createTask(USER, { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision },
+    input: `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID() });
+  const until = async (id: string, pick: (view: PersonalTaskView) => boolean): Promise<PersonalTaskView> => {
+    for (let i = 0; i < 1200; i += 1) { const view = await service.task(USER, id); if (pick(view)) return view; await Bun.sleep(25); }
+    throw new Error("timeout: " + (await service.task(USER, id)).status);
+  };
+  const untilCall = async (parentId: string, pick: (state: string) => boolean) => {
+    for (let i = 0; i < 1200; i += 1) {
+      const calls = side.collaboration().listByParent(USER, parentId);
+      if (calls.length > 0 && pick(calls[0]!.state)) return calls;
+      await Bun.sleep(25);
+    }
+    throw new Error("call timeout");
+  };
+  const results = (name: Name): string[] => (requests.get(name) ?? []).at(-1)?.messages.filter(m => m.role === "tool").map(m => String(m.content)) ?? [];
+  const calls = (parentId: string) => side.collaboration().listByParent(USER, parentId);
+  return { service, side, agents, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
+}
+
+const target = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
+const REQ = "Please answer with your result.";
+
+test("1+10 A calls B: A continues with B-RESULT, call completed, B is an agent-sourced child of A, views link both ways", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(done.result?.text).toBe("A-DONE");
+  const toolResult = f.results("ALPHA");
+  expect(toolResult).toHaveLength(1);
+  expect(toolResult[0]).toContain("B-RESULT");
+  expect(toolResult[0]).toContain("completed");
+  const [call] = f.calls(aId);
+  expect(call).toMatchObject({ state: "completed", resultText: "B-RESULT", depth: 1, targetAgentId: f.agents.BETA.agentId });
+  const bId = call!.childRequestId!;
+  const b = await f.until(bId, v => v.status === "completed");
+  expect(b.request.source.provider).toBe("agent");
+  expect(b.request.source.conversationId).toBe(aId);
+  expect(b.request.userId).toBe(USER);
+  // 10: task views.
+  const aDetail = await f.service.task(USER, aId);
+  expect(aDetail.collaboration?.parent).toBeNull();
+  expect(aDetail.collaboration?.children[0]).toMatchObject({ childRequestId: bId, state: "completed", targetAgentId: f.agents.BETA.agentId, depth: 1 });
+  expect(b.collaboration?.parent).toMatchObject({ parentRequestId: aId, callId: call!.callId, callerAgentId: f.agents.ALPHA.agentId });
+  expect(b.collaboration?.children).toEqual([]);
+}, 60_000);
+
+test("2 replaying the same tool call id starts one child; a different id with the same text starts a second", async () => {
+  // Through the model the Runtime namespaces every tool call id by run and round, so an identical replay can only arrive
+  // as a retried link/capability invocation. That is exercised on the port itself, with the real store.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-dedup-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
+  const B = { ownerAccountId: USER, agentId: "agent-b", revision: 1, name: "B", summary: "B agent" };
+  const started: string[] = [];
+  const coordinator = new AgentCallCoordinator({
+    store: control.collaboration(), callableAgents: () => [B],
+    startChild: async input => { started.push(input.callId); return { childRequestId: `child-${started.length}` }; },
+    replyChild: async () => undefined, cancelChild: async () => undefined,
+  });
+  const port = coordinator.port({ userId: USER, requestId: "parent-1", agent: { ownerAccountId: USER, agentId: "agent-a" },
+    deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true });
+  const context = (toolCallId: string) => ({ toolCallId, signal: new AbortController().signal, deadlineAt: null });
+  const args = { target: { agent_id: "agent-b", owner_account_id: USER }, message: REQ };
+  const first = await port.invoke("submit", args, context("tool-1"));
+  const replay = await port.invoke("submit", args, context("tool-1"));
+  expect(replay.call_id).toBe(first.call_id);
+  expect(started).toHaveLength(1);
+  const second = await port.invoke("submit", args, context("tool-2"));
+  expect(second.call_id).not.toBe(first.call_id);
+  expect(started).toHaveLength(2);
+  // A replay with a different target is a conflict, never a second child.
+  await expect(port.invoke("submit", { ...args, target: { agent_id: "agent-c", owner_account_id: USER } }, context("tool-1"))).rejects.toMatchObject({ code: "agent_call_not_permitted" });
+  expect(started).toHaveLength(2);
+}, 60_000);
+
+test("3 depth: A->B->C is allowed, C->D is refused with agent_call_depth_exceeded", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.scripts.BETA = [{ tool: "call", args: { target: target(f, "GAMMA"), message: REQ } }];
+  f.scripts.GAMMA = [{ tool: "call", args: { target: target(f, "DELTA"), message: REQ } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-DONE"; f.finals.GAMMA = "C-DONE";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  expect(f.results("GAMMA").join("")).toMatch(/agent_call_depth_exceeded|调用层级已达上限/);
+  expect(f.results("BETA").join("")).toContain("C-DONE");
+  expect(f.results("ALPHA").join("")).toContain("B-DONE");
+  const [ab] = f.calls(created.request.requestId);
+  const [bc] = f.calls(ab!.childRequestId!);
+  expect([ab!.depth, bc!.depth]).toEqual([1, 2]);
+  expect(f.calls(bc!.childRequestId!)).toEqual([]); // the refused call left no row and started nothing
+  expect(f.requests.get("DELTA")).toBeUndefined();
+}, 60_000);
+
+test("4 the fourth submit is refused with agent_call_budget_exceeded", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [0, 1, 2, 3].map(() => ({ tool: "submit" as const, args: { target: target(f, "BETA"), message: REQ } }));
+  f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  const results = f.results("ALPHA");
+  expect(results).toHaveLength(4);
+  for (const ok of results.slice(0, 3)) expect(ok).not.toMatch(/agent_call_budget_exceeded|调用次数或总预算/);
+  expect(results[3]).toMatch(/agent_call_budget_exceeded|调用次数或总预算/);
+  expect(f.calls(created.request.requestId)).toHaveLength(3);
+}, 60_000);
+
+test("5 cycle: A->B->A is refused with agent_call_cycle", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.scripts.BETA = [{ tool: "call", args: { target: target(f, "ALPHA"), message: REQ } }];
+  f.finals.BETA = "B-DONE"; f.finals.ALPHA = "A-DONE";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  expect(f.results("BETA").join("")).toMatch(/agent_call_cycle|不能循环调用/);
+  const [ab] = f.calls(created.request.requestId);
+  expect(f.calls(ab!.childRequestId!)).toEqual([]);
+}, 60_000);
+
+test("6 a target outside the callable set is refused with agent_call_not_permitted", async () => {
+  const f = await fixture();
+  f.callable.excluded.add("DELTA");
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "DELTA"), message: REQ } }];
+  f.finals.ALPHA = "A-DONE";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  expect(f.results("ALPHA").join("")).toMatch(/agent_call_not_permitted|没有权限调用/);
+  expect(f.calls(created.request.requestId)).toEqual([]);
+  expect(f.requests.get("DELTA")).toBeUndefined();
+}, 60_000);
+
+test("7 B asks a question: A's call returns input_required with it, send_input resumes B, A gets B-RESULT", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "call", args: { target: target(f, "BETA"), message: REQ } },
+    { tool: "send_input", args: results => ({ call_id: callIdOf(results), message: "Project Orion" }) },
+  ];
+  f.scripts.BETA = [{ tool: "ask", args: { prompt: "Which project?" } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  const results = f.results("ALPHA");
+  expect(results).toHaveLength(2);
+  expect(results[0]).toContain("input_required");
+  expect(results[0]).toContain("Which project?");
+  expect(results[1]).toContain("B-RESULT");
+  expect(results[1]).toContain("completed");
+  expect(done.result?.text).toBe("A-DONE");
+  expect(f.calls(aId)[0]).toMatchObject({ state: "completed", resultText: "B-RESULT", question: null });
+}, 60_000);
+
+test("8 cancelling A cancels the running B and the call", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.hold.BETA = "block";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  const [running] = await f.untilCall(aId, state => state === "running");
+  const bId = running!.childRequestId!;
+  await f.until(bId, v => v.status === "running");
+  await f.service.cancelTask(USER, aId);
+  await f.until(aId, v => v.status === "cancelled");
+  await f.until(bId, v => v.status === "cancelled");
+  const [call] = await f.untilCall(aId, state => state === "cancelled");
+  expect(call!.state).toBe("cancelled");
+}, 60_000);
+
+test("9 wait_seconds 0 returns still_waiting; a later wait returns the result", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "call", args: { target: target(f, "BETA"), message: REQ, wait_seconds: 0 } },
+    { tool: "wait", args: results => ({ call_id: callIdOf(results), wait_seconds: 30 }) },
+  ];
+  f.hold.BETA = 800;
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  const results = f.results("ALPHA");
+  expect(results).toHaveLength(2);
+  expect(results[0]).toContain("still_waiting");
+  expect(results[0]).not.toContain("B-RESULT");
+  expect(results[1]).toContain("B-RESULT");
+  expect(results[1]).not.toContain("still_waiting");
+}, 60_000);
+
+test("list shows the callable agents except the caller", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "list", args: {} }];
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  const listed = f.results("ALPHA").join("");
+  for (const other of ["BETA", "GAMMA", "DELTA"] as const) expect(listed).toContain(f.agents[other].agentId);
+  expect(listed).not.toContain(f.agents.ALPHA.agentId);
+}, 60_000);

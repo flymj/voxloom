@@ -56,6 +56,12 @@ export interface PersonalTaskView {
    * on every real task, so real-mode views are unchanged.
    */
   rehearsal?: true | undefined;
+  /** Agent-to-agent calls (agent_call): the call that started this task and the calls this task made. Absent when agent_call is not enabled. */
+  collaboration?: PersonalCollaborationView | undefined;
+}
+export interface PersonalCollaborationView {
+  parent: { callId: string; parentRequestId: string; callerAgentId: string } | null;
+  children: Array<{ callId: string; childRequestId: string | null; targetAgentId: string; targetOwnerAccountId: string; state: string; depth: number }>;
 }
 export type PersonalOperationJson = null | boolean | number | string | PersonalOperationJson[] | { [key: string]: PersonalOperationJson };
 export interface PersonalOperationView {
