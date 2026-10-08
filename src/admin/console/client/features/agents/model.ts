@@ -24,6 +24,8 @@ export interface AgentDraft {
   limits: AgentLimits; knowloomKbs: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
   dreamTime: string | null; kind: "local" | "qca" | "a2a"; qcaAgentId: string; qcaEnvironmentId: string;
   a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aSkills: string[];
+  /** Inbound A2A: only a local Agent may be published behind the A2A server. */
+  a2aPublished: boolean;
   pzoneAccess: "off" | "registered" | "public"; skills: Array<{ name: string; digest: string }>;
   /** Editor-only provenance. Never part of an Agent create/PATCH payload. */
   pendingSkills?: SkillSelectionDraft | undefined;
@@ -68,7 +70,7 @@ export function emptyAgentDraft(): AgentDraft {
     capabilityPacks: ["assistant"], codingExecutionMode: "background",
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
-    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], pzoneAccess: "off", skills: [] };
+    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [] };
 }
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
@@ -111,6 +113,8 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (isNew && value.skills.length > 0) return "请先创建 Agent，再安装或选择技能。";
   value = { ...value, a2aCardUrl: value.a2aCardUrl ?? "", a2aAuth: value.a2aAuth ?? "none", a2aSkills: value.a2aSkills ?? [] };
   if (!["none", "bearer"].includes(value.a2aAuth) || !Array.isArray(value.a2aSkills) || value.a2aSkills.length > 64 || value.a2aSkills.some(id => !bounded(id, 1, 200))) return "A2A 认证方式或技能标识无效。";
+  if (value.a2aPublished === true && value.kind !== "local") return "只有本地 Agent 可以对外发布（A2A）。";
+  if (value.a2aPublished !== undefined && typeof value.a2aPublished !== "boolean") return "对外发布选项无效。";
   if (value.kind === "a2a") {
     if (!validA2aCardUrl(value.a2aCardUrl) || value.a2aCardUrl.trim().length > 2048) return "请填写有效的 Agent Card 地址（https，或本机回环 http）。";
     if (value.qcaAgentId !== "" || value.qcaEnvironmentId !== "") return "外部 A2A Agent 不能带 QCA 标识。";

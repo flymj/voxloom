@@ -143,9 +143,45 @@ describe("registry", () => {
     const upgraded = Registry.open(path);
     registries.push(upgraded);
     expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
-    expect(REGISTRY_SCHEMA_VERSION).toBe(58);
+    expect(REGISTRY_SCHEMA_VERSION).toBe(59);
     expect(upgraded.getAgent(created.agentId)).toMatchObject({ a2aCardUrl: "", a2aAuth: "none", a2aSkills: [] });
     expect(upgraded.getAgentRevision(created.agentId, 1)).toMatchObject({ a2aCardUrl: "", a2aAuth: "none" });
+  });
+
+  test("round-trips the A2A published flag and migrates v58 agents and access keys", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v58-publish-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const first = Registry.open(path);
+    const created = first.createAgent({ displayName: "Published", modelId: "fixture:model", a2aPublished: true });
+    expect(created.a2aPublished).toBe(true);
+    expect(first.createAgent({ displayName: "Plain", modelId: "fixture:model" }).a2aPublished).toBe(false);
+    const updated = first.updateAgent(created.agentId, 1, { a2aPublished: false });
+    expect(updated.a2aPublished).toBe(false);
+    expect(first.getAgentRevision(created.agentId, 1)?.a2aPublished).toBe(true);
+    expect(first.updateAgent(created.agentId, 2, { a2aPublished: true }).a2aPublished).toBe(true);
+    expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "https://agent.example.com/c", a2aPublished: true })).toThrow();
+    expect(() => first.createAgent({ displayName: "Bad", modelId: "fixture:model", kind: "qca", qcaAgentId: "agent_x", qcaEnvironmentId: "env_x", a2aPublished: true })).toThrow();
+    first.close();
+    const legacy = new Database(path, { strict: true });
+    for (const table of ["agents", "agent_revisions"]) legacy.exec(`ALTER TABLE ${table} DROP COLUMN a2a_published;`);
+    legacy.exec(`DROP INDEX account_access_tokens_user; DROP TABLE account_access_tokens;
+      CREATE TABLE account_access_tokens (
+        token_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+        token_digest TEXT NOT NULL UNIQUE, audience TEXT NOT NULL, scope TEXT NOT NULL CHECK (scope = 'chat'),
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES('u1','old','Old','x',1,1);
+      INSERT INTO account_access_tokens VALUES('t1','u1','${"a".repeat(64)}','https://o.test','chat',1,2,0);
+      UPDATE schema_meta SET version=58 WHERE singleton=1;`);
+    legacy.close();
+    const upgraded = Registry.open(path);
+    registries.push(upgraded);
+    expect(upgraded.schemaVersion()).toBe(59);
+    expect(upgraded.getAgent(created.agentId)?.a2aPublished).toBe(false);
+    expect(upgraded.getAgentRevision(created.agentId, 1)?.a2aPublished).toBe(false);
+    const keys = upgraded.accounts().listAccessTokens("u1");
+    expect(keys).toMatchObject([{ tokenId: "t1", scope: "chat", agents: [] }]);
+    expect(upgraded.accounts().issueAccessToken("u1", "https://o.test", Date.now(), { scope: "a2a", agents: [{ ownerAccountId: "u1", agentId: "x" }] }).scope).toBe("a2a");
   });
 
   test("migrates v41 thinking effort columns with null defaults and stable continuity", () => {

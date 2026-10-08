@@ -1,0 +1,100 @@
+/**
+ * Durable inbound A2A task records (control-store schema v11). One row per task an external client created through the
+ * A2A endpoint: the client token that owns it (isolation key), the personal request it maps to, the last Task snapshot
+ * sent on the wire and how far the run-event log has been projected. Reads for a client are always scoped by token id.
+ */
+import type { Database } from "bun:sqlite";
+
+export const A2A_INBOUND_SCHEMA = `
+CREATE TABLE a2a_inbound_tasks (
+  task_id TEXT PRIMARY KEY NOT NULL, context_id TEXT NOT NULL, token_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  owner_account_id TEXT NOT NULL, agent_id TEXT NOT NULL, request_id TEXT UNIQUE, message_id TEXT NOT NULL,
+  task_json TEXT NOT NULL CHECK(json_valid(task_json)), state TEXT NOT NULL,
+  projected_read_seq INTEGER NOT NULL DEFAULT 0, terminal_projected INTEGER NOT NULL DEFAULT 0 CHECK(terminal_projected IN (0,1)),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE(token_id, owner_account_id, agent_id, message_id)
+);
+CREATE INDEX a2a_inbound_token ON a2a_inbound_tasks(token_id, created_at);
+CREATE INDEX a2a_inbound_request ON a2a_inbound_tasks(request_id);
+`;
+
+export interface A2aInboundRecord {
+  taskId: string; contextId: string; tokenId: string; userId: string; ownerAccountId: string; agentId: string;
+  requestId: string | null; messageId: string; taskJson: string; state: string;
+  projectedReadSeq: number; terminalProjected: boolean; createdAt: number; updatedAt: number;
+}
+interface Row {
+  task_id: string; context_id: string; token_id: string; user_id: string; owner_account_id: string; agent_id: string;
+  request_id: string | null; message_id: string; task_json: string; state: string;
+  projected_read_seq: number; terminal_projected: number; created_at: number; updated_at: number;
+}
+const record = (row: Row): A2aInboundRecord => ({
+  taskId: row.task_id, contextId: row.context_id, tokenId: row.token_id, userId: row.user_id, ownerAccountId: row.owner_account_id,
+  agentId: row.agent_id, requestId: row.request_id, messageId: row.message_id, taskJson: row.task_json, state: row.state,
+  projectedReadSeq: row.projected_read_seq, terminalProjected: row.terminal_projected === 1, createdAt: row.created_at, updatedAt: row.updated_at,
+});
+
+export class A2aInboundStore {
+  readonly #db: Database;
+  readonly #now: () => number;
+  constructor(db: Database, now: () => number = Date.now) { this.#db = db; this.#now = now; }
+
+  /**
+   * Inserts the row, or replaces only the mutable columns (snapshot, state, request id) of an existing one: ownership,
+   * agent and message identity never change after creation, and the projection watermark moves only through setProjection.
+   */
+  upsertTask(input: Omit<A2aInboundRecord, "createdAt" | "updatedAt" | "projectedReadSeq" | "terminalProjected">): void {
+    const at = this.#now();
+    this.#db.query(`INSERT INTO a2a_inbound_tasks(task_id,context_id,token_id,user_id,owner_account_id,agent_id,request_id,message_id,task_json,state,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(task_id) DO UPDATE SET task_json=excluded.task_json, state=excluded.state,
+        request_id=COALESCE(excluded.request_id, a2a_inbound_tasks.request_id), updated_at=excluded.updated_at
+      WHERE a2a_inbound_tasks.token_id=excluded.token_id`)
+      .run(input.taskId, input.contextId, input.tokenId, input.userId, input.ownerAccountId, input.agentId, input.requestId, input.messageId, input.taskJson, input.state, at, at);
+  }
+  get(taskId: string): A2aInboundRecord | null {
+    const row = this.#db.query<Row, [string]>("SELECT * FROM a2a_inbound_tasks WHERE task_id=?").get(taskId);
+    return row ? record(row) : null;
+  }
+  /** A task of another token is indistinguishable from a missing one. */
+  getForToken(tokenId: string, taskId: string): A2aInboundRecord | null {
+    const row = this.#db.query<Row, [string, string]>("SELECT * FROM a2a_inbound_tasks WHERE token_id=? AND task_id=?").get(tokenId, taskId);
+    return row ? record(row) : null;
+  }
+  /** Newest first. `after` is a (createdAt, taskId) cursor from the previous page's last row. */
+  listForToken(tokenId: string, options: { agent?: { ownerAccountId: string; agentId: string }; contextId?: string; state?: string; limit: number; after?: { createdAt: number; taskId: string } }): A2aInboundRecord[] {
+    const where = ["token_id=?"]; const args: Array<string | number> = [tokenId];
+    if (options.agent) { where.push("owner_account_id=? AND agent_id=?"); args.push(options.agent.ownerAccountId, options.agent.agentId); }
+    if (options.contextId) { where.push("context_id=?"); args.push(options.contextId); }
+    if (options.state) { where.push("state=?"); args.push(options.state); }
+    if (options.after) { where.push("(created_at<? OR (created_at=? AND task_id<?))"); args.push(options.after.createdAt, options.after.createdAt, options.after.taskId); }
+    args.push(Math.max(1, Math.min(200, options.limit)));
+    return this.#db.query<Row, Array<string | number>>(`SELECT * FROM a2a_inbound_tasks WHERE ${where.join(" AND ")} ORDER BY created_at DESC, task_id DESC LIMIT ?`).all(...args).map(record);
+  }
+  byMessage(tokenId: string, ownerAccountId: string, agentId: string, messageId: string): A2aInboundRecord | null {
+    const row = this.#db.query<Row, [string, string, string, string]>(
+      "SELECT * FROM a2a_inbound_tasks WHERE token_id=? AND owner_account_id=? AND agent_id=? AND message_id=?").get(tokenId, ownerAccountId, agentId, messageId);
+    return row ? record(row) : null;
+  }
+  byRequest(requestId: string): A2aInboundRecord | null {
+    const row = this.#db.query<Row, [string]>("SELECT * FROM a2a_inbound_tasks WHERE request_id=?").get(requestId);
+    return row ? record(row) : null;
+  }
+  /** The watermark only moves forward; a terminal mark is final. */
+  setProjection(taskId: string, readSeq: number, terminalProjected: boolean): void {
+    this.#db.query(`UPDATE a2a_inbound_tasks SET projected_read_seq=MAX(projected_read_seq,?), terminal_projected=MAX(terminal_projected,?), updated_at=? WHERE task_id=?`)
+      .run(readSeq, terminalProjected ? 1 : 0, this.#now(), taskId);
+  }
+  /** Request ids whose terminal event has not been projected yet (their run-event log must be kept). */
+  activeRequestIds(): Set<string> {
+    return new Set(this.#db.query<{ request_id: string }, []>("SELECT request_id FROM a2a_inbound_tasks WHERE request_id IS NOT NULL AND terminal_projected=0").all().map(row => row.request_id));
+  }
+  /** `since` bounds retention: a row nobody has touched since then no longer holds its log (a projection that died with a restart). */
+  isActiveRequest(requestId: string, since = 0): boolean {
+    return this.#db.query("SELECT 1 FROM a2a_inbound_tasks WHERE request_id=? AND terminal_projected=0 AND updated_at>?").get(requestId, since) !== null;
+  }
+  /** Binds the personal request once; a second, different id is ignored. */
+  setRequestId(taskId: string, requestId: string): void {
+    this.#db.query("UPDATE a2a_inbound_tasks SET request_id=?, updated_at=? WHERE task_id=? AND request_id IS NULL").run(requestId, this.#now(), taskId);
+  }
+}

@@ -1,0 +1,561 @@
+/**
+ * Inbound A2A endpoint (JSON-RPC 1.0 + SSE): external agents drive a published local Agent as personal tasks.
+ *
+ * The SDK's DefaultRequestHandler/JsonRpcTransportHandler do the protocol; this file supplies what is VoxLoom's:
+ *  - client authentication (an `a2a` access key) and the key's Agent grants, on a route group that never touches the
+ *    cookie-only PersonalHttp;
+ *  - a TaskStore over the control-store table a2a_inbound_tasks, keyed by the key id, so one client can never read,
+ *    list, subscribe to or cancel another client's task;
+ *  - an AgentExecutor that admits a personal task and projects its run-event log onto the SDK event bus. Only committed
+ *    bodies leave (body.start/delta/reset never do), questions become INPUT_REQUIRED, approvals become AUTH_REQUIRED.
+ * Wire errors are the SDK's fixed ones; tokens, request ids and user ids never appear in a message.
+ */
+import { createHash } from "node:crypto";
+import { Role, Task, TaskState } from "@a2a-js/sdk";
+import type { AgentCard, Message, Part } from "@a2a-js/sdk";
+import { AgentEvent, DefaultRequestHandler, JsonRpcTransportHandler, defaultServerCallContextBuilder, validateVersion } from "@a2a-js/sdk/server";
+import type { AgentExecutor, ExecutionEventBus, RequestContext, ServerCallContext, TaskStore, User } from "@a2a-js/sdk/server";
+import type { AgentGrantRef } from "../store.ts";
+import type { A2aInboundRecord, A2aInboundStore } from "./a2a-inbound-store.ts";
+import type { PersonalAgentView, PersonalTaskView } from "./http-contract.ts";
+import type { LoggedEvent } from "./run-events/model.ts";
+import { STAGE_TEXT } from "./run-events/model.ts";
+import type { PersonalToolsService } from "./service.ts";
+
+export interface A2aClientIdentity { tokenId: string; userId: string; agents: AgentGrantRef[] }
+export interface A2aPublishedAgent { ownerAccountId: string; view: PersonalAgentView }
+export interface A2aInboundServerOptions {
+  /** Public base URL (canonical origin) the Card advertises. */
+  origin: string;
+  service: PersonalToolsService;
+  store: A2aInboundStore;
+  /** The key holder's own view of the Agent (policy gate input); null when the holder may not use it any more. */
+  resolveAgent: (userId: string, ref: AgentGrantRef) => PersonalAgentView | null;
+  authenticate: (request: Request) => A2aClientIdentity | null;
+  /** The enabled account's published local Agent with this id, if any. */
+  publishedAgent: (agentId: string) => A2aPublishedAgent | null;
+  now?: () => number;
+  /** How long a publishedAgent lookup is reused (it scans tenant registries). 0 disables the cache. */
+  publishedTtlMs?: number;
+  /** Follow-loop poll interval; the run-event log has no push channel. */
+  pollMs?: number;
+}
+
+const MAX_BODY = 1 << 20;
+const AGENT_ID = /^[A-Za-z0-9._-]{1,128}$/u;
+const METHODS = new Set(["SendMessage", "SendStreamingMessage", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask"]);
+const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } as const;
+const PROJECTION_RETENTION_MS = 31 * 86_400_000;
+const HISTORY_CAP = 100;
+const TERMINAL = new Set<TaskState>([TaskState.TASK_STATE_COMPLETED, TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED, TaskState.TASK_STATE_REJECTED]);
+const TEXT = {
+  approval: "等待所有者在 Console 中确认",
+  notAccepting: "任务当前不接受新输入",
+  textOnly: "仅支持文本输入",
+  invalidInput: "输入无效或过长",
+  notAdmitted: "暂时无法受理任务",
+  failed: "任务执行失败",
+  cancelled: "任务已取消",
+} as const;
+
+class ClientUser implements User {
+  constructor(readonly tokenId: string, readonly userId: string, readonly agents: readonly AgentGrantRef[]) {}
+  get isAuthenticated(): boolean { return true; }
+  /** The SDK scopes its event buses by this name, so it is the key id. */
+  get userName(): string { return this.tokenId; }
+}
+const clientOf = (context: ServerCallContext): ClientUser | null => context.user instanceof ClientUser ? context.user : null;
+
+const textPart = (value: string): Part => ({ content: { $case: "text", value }, metadata: undefined, filename: "", mediaType: "text/plain" });
+const dataPart = (value: Record<string, unknown>): Part => ({ content: { $case: "data", value }, metadata: undefined, filename: "", mediaType: "application/json" });
+const agentMessage = (taskId: string, contextId: string, parts: Part[]): Message => ({
+  messageId: crypto.randomUUID(), contextId, taskId, role: Role.ROLE_AGENT, parts, metadata: undefined, extensions: [], referenceTaskIds: [] });
+const textOf = (message: Message | undefined): string =>
+  (message?.parts ?? []).map(part => part.content?.$case === "text" ? part.content.value : "").filter(text => text !== "").join("\n");
+const hasOnlyText = (message: Message): boolean => message.parts.every(part => part.content?.$case === "text");
+const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
+const stateName = (state: TaskState): string => TaskState[state] ?? "TASK_STATE_UNSPECIFIED";
+const stateOf = (record: A2aInboundRecord): TaskState => (TaskState as unknown as Record<string, TaskState>)[record.state] ?? TaskState.TASK_STATE_UNSPECIFIED;
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const reasonCode = (value: string | undefined, fallback: string): string => value !== undefined && /^[a-z0-9_]{1,64}$/u.test(value) ? value : fallback;
+const taskOf = (record: A2aInboundRecord): Task => Task.fromJSON(JSON.parse(record.taskJson));
+
+/** TaskStore over a2a_inbound_tasks for ONE published Agent; every read is scoped by the calling key. */
+class InboundTaskStore implements TaskStore {
+  readonly cancelling = new Set<string>();
+  constructor(
+    private readonly store: A2aInboundStore, private readonly agent: AgentGrantRef,
+    private readonly cancelRequest: (record: A2aInboundRecord) => void,
+  ) {}
+
+  async load(taskId: string, context: ServerCallContext): Promise<Task | undefined> {
+    const client = clientOf(context);
+    if (client === null) return undefined;
+    const record = this.store.getForToken(client.tokenId, taskId);
+    return record !== null && this.mine(record) ? taskOf(record) : undefined;
+  }
+
+  async save(task: Task, context: ServerCallContext): Promise<void> {
+    const client = clientOf(context);
+    if (client === null) return;
+    const existing = this.store.get(task.id);
+    if (existing !== null && (existing.tokenId !== client.tokenId || !this.mine(existing))) return; // never write into another client's task
+    const state = task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED;
+    // A stale snapshot (a replayed submit racing the live projection) must not reopen a finished task.
+    if (existing !== null && TERMINAL.has(stateOf(existing)) && !TERMINAL.has(state)) return;
+    const history = task.history ?? [];
+    const kept = history.length > HISTORY_CAP ? [history[0]!, ...history.slice(history.length - (HISTORY_CAP - 1))] : history;
+    const taskJson = JSON.stringify(Task.toJSON({ ...task, history: kept }));
+    try {
+      this.store.upsertTask({
+        taskId: task.id, contextId: task.contextId, tokenId: client.tokenId, userId: client.userId, ownerAccountId: this.agent.ownerAccountId,
+        agentId: this.agent.agentId, requestId: existing?.requestId ?? null, messageId: existing?.messageId ?? history[0]?.messageId ?? task.id,
+        taskJson, state: stateName(state),
+      });
+    } catch { return; /* a duplicate message identity: the first row stays authoritative */ }
+    // The SDK settles a task with no live bus itself (CANCELED) without asking the executor: make the personal task follow.
+    if (state === TaskState.TASK_STATE_CANCELED && existing !== null && existing.state !== stateName(state) && !this.cancelling.has(task.id)) this.cancelRequest(existing);
+    if (TERMINAL.has(state)) this.cancelling.delete(task.id);
+  }
+
+  async list(params: Parameters<TaskStore["list"]>[0], context: ServerCallContext): Promise<Awaited<ReturnType<TaskStore["list"]>>> {
+    const client = clientOf(context);
+    const pageSize = params.pageSize ?? 50;
+    if (client === null) return { tasks: [], nextPageToken: "", pageSize, totalSize: 0 };
+    let tasks = this.store.listForToken(client.tokenId, { agent: this.agent, limit: 200 }).map(taskOf);
+    if (params.contextId) tasks = tasks.filter(task => task.contextId === params.contextId);
+    if (params.status !== undefined && params.status !== TaskState.TASK_STATE_UNSPECIFIED) tasks = tasks.filter(task => task.status?.state === params.status);
+    if (params.statusTimestampAfter) {
+      const after = new Date(params.statusTimestampAfter).getTime();
+      tasks = tasks.filter(task => task.status?.timestamp !== undefined && new Date(task.status.timestamp).getTime() > after);
+    }
+    tasks.sort((a, b) => (b.status?.timestamp ?? "").localeCompare(a.status?.timestamp ?? "") || b.id.localeCompare(a.id));
+    const totalSize = tasks.length;
+    if (params.pageToken) {
+      let cursor: { id?: unknown; timestamp?: unknown } = {};
+      try { cursor = JSON.parse(Buffer.from(params.pageToken, "base64url").toString("utf8")) as typeof cursor; } catch { /* an unreadable cursor yields an empty page */ }
+      const index = tasks.findIndex(task => task.id === cursor.id && (task.status?.timestamp ?? "") === cursor.timestamp);
+      tasks = index === -1 ? [] : tasks.slice(index + 1);
+    }
+    const page = tasks.slice(0, pageSize).map(task => params.includeArtifacts ? task : { ...task, artifacts: [] });
+    const last = page[page.length - 1];
+    const next = last !== undefined && tasks.length > page.length
+      ? Buffer.from(JSON.stringify({ id: last.id, timestamp: last.status?.timestamp ?? "" })).toString("base64url") : "";
+    return { tasks: page, nextPageToken: next, pageSize, totalSize };
+  }
+
+  private mine(record: A2aInboundRecord): boolean {
+    return record.ownerAccountId === this.agent.ownerAccountId && record.agentId === this.agent.agentId;
+  }
+}
+
+interface FollowContext { taskId: string; contextId: string; requestId: string; userId: string; bus: ExecutionEventBus; lastState: TaskState }
+interface Follower { done: Promise<void>; kick: () => void }
+type Outcome = "terminal" | "parked" | null;
+
+export class A2aInboundServer {
+  readonly #options: A2aInboundServerOptions;
+  readonly #now: () => number;
+  readonly #published = new Map<string, { at: number; value: A2aPublishedAgent | null }>();
+  readonly #bundles = new Map<string, { revision: number; rpc: JsonRpcTransportHandler; card: AgentCard; tasks: InboundTaskStore }>();
+  readonly #followers = new Map<string, Follower>();
+
+  constructor(options: A2aInboundServerOptions) {
+    this.#options = options;
+    this.#now = options.now ?? Date.now;
+  }
+
+  /** True while an inbound task still has run events to project; the run-event log keeps those. */
+  retains(requestId: string): boolean {
+    try { return this.#options.store.isActiveRequest(requestId, this.#now() - PROJECTION_RETENTION_MS); } catch { return true; }
+  }
+
+  async handle(request: Request): Promise<Response | null> {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith("/a2a/")) return null;
+    const card = /^\/a2a\/agents\/([^/]+)\/\.well-known\/agent-card\.json$/u.exec(url.pathname);
+    if (card !== null) return request.method === "GET" ? this.#card(card[1]!) : plain(405);
+    const rpc = /^\/a2a\/agents\/([^/]+)$/u.exec(url.pathname);
+    if (rpc !== null) return request.method === "POST" ? await this.#rpc(request, rpc[1]!) : plain(405);
+    return plain(404);
+  }
+
+  #lookup(agentId: string): A2aPublishedAgent | null {
+    if (!AGENT_ID.test(agentId)) return null;
+    const ttl = this.#options.publishedTtlMs ?? 5_000;
+    const now = this.#now();
+    const cached = this.#published.get(agentId);
+    if (cached !== undefined && now - cached.at < ttl) return cached.value;
+    let value: A2aPublishedAgent | null = null;
+    try { value = this.#options.publishedAgent(agentId); } catch { value = null; }
+    if (value !== null && (value.view.kind !== "local" || !value.view.a2aPublished)) value = null;
+    if (ttl > 0) {
+      if (this.#published.size >= 1024) this.#published.clear();
+      this.#published.set(agentId, { at: now, value });
+    }
+    return value;
+  }
+
+  #card(agentId: string): Response {
+    const published = this.#lookup(agentId);
+    if (published === null) return plain(404);
+    return Response.json(this.#bundle(agentId, published).card, { headers: HEADERS });
+  }
+
+  #cardOf(agentId: string, view: PersonalAgentView): AgentCard {
+    const description = view.serviceProfile?.intro || view.serviceProfile?.tagline || "";
+    return {
+      name: view.name, description, version: String(view.revision), provider: undefined, documentationUrl: undefined,
+      supportedInterfaces: [{ url: `${this.#options.origin}/a2a/agents/${agentId}`, protocolBinding: "JSONRPC", protocolVersion: "1.0", tenant: "" }],
+      capabilities: { streaming: true, pushNotifications: false, extensions: [], extendedAgentCard: false },
+      securitySchemes: { bearer: { scheme: { $case: "httpAuthSecurityScheme", value: { description: "VoxLoom A2A access key", scheme: "bearer", bearerFormat: "vlu" } } } },
+      securityRequirements: [{ schemes: { bearer: { list: [] } } }],
+      defaultInputModes: ["text/plain"], defaultOutputModes: ["text/plain"],
+      skills: [{ id: "default", name: view.name, description, tags: [view.serviceProfile?.specialty ?? ""].filter(tag => tag !== ""),
+        examples: [], inputModes: [], outputModes: [], securityRequirements: [] }],
+      signatures: [],
+    };
+  }
+
+  #bundle(agentId: string, published: A2aPublishedAgent) {
+    const cached = this.#bundles.get(agentId);
+    if (cached !== undefined && cached.revision === published.view.revision) return cached;
+    const agent: AgentGrantRef = { ownerAccountId: published.ownerAccountId, agentId };
+    const tasks = new InboundTaskStore(this.#options.store, agent, record => this.#cancelRecord(tasks, record));
+    const card = this.#cardOf(agentId, published.view);
+    const handler = new DefaultRequestHandler(card, tasks, new Projector(this, agent, published.view.revision, tasks), undefined, undefined, undefined, undefined, undefined, { validateInputModes: true });
+    const bundle = { revision: published.view.revision, rpc: new JsonRpcTransportHandler(handler), card, tasks };
+    this.#bundles.set(agentId, bundle);
+    return bundle;
+  }
+
+  #cancelRecord(tasks: InboundTaskStore, record: A2aInboundRecord): void {
+    if (record.requestId === null) return;
+    tasks.cancelling.add(record.taskId);
+    this.#options.store.setProjection(record.taskId, record.projectedReadSeq, true);
+    void this.#options.service.cancelTask(record.userId, record.requestId).catch(() => undefined);
+  }
+
+  async #rpc(request: Request, agentId: string): Promise<Response> {
+    const client = this.#options.authenticate(request);
+    if (client === null) return new Response(null, { status: 401, headers: { ...HEADERS, "WWW-Authenticate": "Bearer" } });
+    const published = this.#lookup(agentId);
+    if (published === null || !client.agents.some(ref => ref.ownerAccountId === published.ownerAccountId && ref.agentId === agentId)) return plain(403);
+    if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) return plain(415);
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > MAX_BODY) return plain(413);
+    const body = await request.text();
+    if (Buffer.byteLength(body, "utf8") > MAX_BODY) return plain(413);
+
+    const bundle = this.#bundle(agentId, published);
+    let parsed: unknown;
+    try { parsed = JSON.parse(body); } catch { parsed = undefined; }
+    const record = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    if (record !== null) {
+      if (typeof record.method === "string" && !METHODS.has(record.method)) {
+        return Response.json({ jsonrpc: "2.0", id: rpcId(record.id), error: { code: -32601, message: "Invalid method." } }, { headers: HEADERS });
+      }
+      const params = record.params;
+      if (typeof params === "object" && params !== null && !Array.isArray(params)) delete (params as Record<string, unknown>).tenant; // no tenants here
+    }
+    const headers: Record<string, string> = {};
+    request.headers.forEach((value, key) => { if (key !== "authorization" && key !== "cookie") headers[key] = value; });
+    const context = defaultServerCallContextBuilder({
+      extensions: undefined, user: new ClientUser(client.tokenId, client.userId, client.agents), headers,
+      ...(request.headers.get("A2A-Version") ? { requestedVersion: request.headers.get("A2A-Version")! } : {}),
+    });
+    try { validateVersion(context.requestedVersion, bundle.card, "JSONRPC"); }
+    catch (error) {
+      return Response.json({ jsonrpc: "2.0", id: rpcId(record?.id), error: JsonRpcTransportHandler.mapToJSONRPCError(error) }, { status: 400, headers: HEADERS });
+    }
+    const out = await bundle.rpc.handle(record ?? body, context);
+    if (typeof (out as AsyncGenerator<unknown>)?.[Symbol.asyncIterator] !== "function") return Response.json(out, { headers: HEADERS });
+    return sse(out as AsyncGenerator<unknown>, rpcId(record?.id));
+  }
+
+  // ---- used by the executor ----
+
+  get service(): PersonalToolsService { return this.#options.service; }
+  get store(): A2aInboundStore { return this.#options.store; }
+  get pollMs(): number { return this.#options.pollMs ?? 300; }
+  resolve(userId: string, ref: AgentGrantRef): PersonalAgentView | null { return this.#options.resolveAgent(userId, ref); }
+  follower(taskId: string): Follower | undefined { return this.#followers.get(taskId); }
+  setFollower(taskId: string, follower: Follower | null): void { if (follower === null) this.#followers.delete(taskId); else this.#followers.set(taskId, follower); }
+}
+
+const plain = (status: number): Response => new Response(null, { status, headers: HEADERS });
+const rpcId = (value: unknown): string | number | null => typeof value === "string" || typeof value === "number" ? value : null;
+
+/**
+ * One `data: <json>\n\n` per JSON-RPC response. If the client goes away the generator keeps draining: the SDK persists the
+ * task snapshot only while somebody consumes the stream, and an inbound task must keep its state after a dropped connection.
+ */
+function sse(source: AsyncGenerator<unknown>, id: string | number | null): Response {
+  const encoder = new TextEncoder();
+  let open = true;
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const write = (value: unknown) => { if (open) { try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(value)}\n\n`)); } catch { open = false; } } };
+      // The listener closes idle connections; a quiet projection (a long tool call) must not look idle. SSE comments are ignored by clients.
+      const keepalive = setInterval(() => { if (open) { try { controller.enqueue(encoder.encode(": keepalive\n\n")); } catch { open = false; } } }, 5_000);
+      try { for await (const event of source) write(event); }
+      catch (error) { write({ jsonrpc: "2.0", id, error: JsonRpcTransportHandler.mapToJSONRPCError(error) }); }
+      finally { clearInterval(keepalive); if (open) { try { controller.close(); } catch { /* already closed */ } } }
+    },
+    cancel() { open = false; },
+  });
+  return new Response(stream, { headers: { ...HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" } });
+}
+
+/** AgentExecutor: admits personal tasks and projects their run events. One instance per published Agent revision. */
+class Projector implements AgentExecutor {
+  constructor(private readonly server: A2aInboundServer, private readonly agent: AgentGrantRef, private readonly revision: number, private readonly tasks: InboundTaskStore) {}
+
+  execute = async (ctx: RequestContext, bus: ExecutionEventBus): Promise<void> => {
+    const client = clientOf(ctx.context);
+    if (client === null) throw new Error("unauthenticated");
+    try {
+      if (ctx.task === undefined) await this.#fresh(ctx, bus, client);
+      else await this.#followUp(ctx, bus, client, ctx.task);
+    } catch {
+      // Fixed text only: an internal error message must never reach an external client.
+      this.#status(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_FAILED, agentMessage(ctx.taskId, ctx.contextId, [textPart(TEXT.failed)]));
+      this.server.store.setProjection(ctx.taskId, 0, true);
+    }
+  };
+
+  cancelTask = async (taskId: string, bus: ExecutionEventBus): Promise<void> => {
+    const record = this.server.store.get(taskId);
+    if (record === null) return;
+    this.tasks.cancelling.add(taskId);
+    if (record.requestId !== null) await this.server.service.cancelTask(record.userId, record.requestId).catch(() => undefined);
+    const follower = this.server.follower(taskId);
+    if (follower !== undefined) { follower.kick(); await follower.done; return; } // the loop reports CANCELED
+    // Parked (INPUT_REQUIRED) or not yet admitted: nobody is following, so report it here.
+    this.#status(bus, taskId, record.contextId, TaskState.TASK_STATE_CANCELED, agentMessage(taskId, record.contextId, [textPart(TEXT.cancelled)]));
+    this.server.store.setProjection(taskId, record.projectedReadSeq, true);
+  };
+
+  async #fresh(ctx: RequestContext, bus: ExecutionEventBus, client: ClientUser): Promise<void> {
+    const store = this.server.store;
+    const message = ctx.userMessage;
+    const existing = store.byMessage(client.tokenId, this.agent.ownerAccountId, this.agent.agentId, message.messageId);
+    if (existing !== null) return this.#replay(existing, bus);
+    const now = new Date().toISOString();
+    const task: Task = { id: ctx.taskId, contextId: ctx.contextId, status: { state: TaskState.TASK_STATE_SUBMITTED, message: undefined, timestamp: now }, artifacts: [], history: [message], metadata: undefined };
+    try {
+      store.upsertTask({ taskId: task.id, contextId: task.contextId, tokenId: client.tokenId, userId: client.userId, ownerAccountId: this.agent.ownerAccountId, agentId: this.agent.agentId,
+        requestId: null, messageId: message.messageId, taskJson: JSON.stringify(Task.toJSON(task)), state: stateName(TaskState.TASK_STATE_SUBMITTED) });
+    } catch {
+      // A concurrent submit of the same message won the unique key: answer with its task.
+      const winner = store.byMessage(client.tokenId, this.agent.ownerAccountId, this.agent.agentId, message.messageId);
+      if (winner !== null) return this.#replay(winner, bus);
+      throw new Error("a2a_task_not_recorded");
+    }
+    bus.publish(AgentEvent.task(task));
+    const text = (message.parts ?? []).map(part => part.content?.$case === "text" ? part.content.value : "").join("\n").trim();
+    if (!hasOnlyText(message) || text === "") return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.textOnly);
+    const view = this.server.resolve(client.userId, this.agent);
+    if (view === null || !view.a2aPublished) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.notAdmitted);
+    let admitted: PersonalTaskView;
+    try {
+      const conversationId = /^[A-Za-z0-9._:-]{1,128}$/u.test(ctx.contextId) ? ctx.contextId : sha(ctx.contextId);
+      admitted = await this.server.service.admitA2aTask(client.userId, {
+        source: { provider: "a2a", connectionScope: `a2a:${client.tokenId}`, conversationId, messageId: sha(message.messageId) },
+        agent: { ...this.agent, revision: view.revision }, input: text,
+        idempotencyKey: sha(`${client.tokenId}|${this.agent.agentId}|${message.messageId}`),
+      });
+    } catch (error) {
+      const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+      return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, code === "INVALID_INPUT" ? TEXT.invalidInput : TEXT.notAdmitted);
+    }
+    store.setRequestId(task.id, admitted.request.requestId);
+    // A cancel that arrived while the task was being admitted had no request to cancel yet: honour it now.
+    if (this.tasks.cancelling.has(task.id)) { await this.server.service.cancelTask(client.userId, admitted.request.requestId).catch(() => undefined); return; }
+    await this.#follow({ taskId: task.id, contextId: task.contextId, requestId: admitted.request.requestId, userId: client.userId, bus, lastState: TaskState.TASK_STATE_SUBMITTED });
+  }
+
+  /** A retried submit: the original task is the answer; the retry never starts a second personal task. */
+  async #replay(existing: A2aInboundRecord, bus: ExecutionEventBus): Promise<void> {
+    const snapshot = taskOf(existing);
+    bus.publish(AgentEvent.task(snapshot));
+    for (;;) {
+      const row = this.server.store.get(existing.taskId);
+      if (row === null) return;
+      const state = stateOf(row);
+      const current = taskOf(row);
+      // Terminal and INPUT_REQUIRED end this request's stream; any other state ends it when the original follower is gone.
+      if (TERMINAL.has(state) || state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        if (current.status !== undefined) bus.publish(AgentEvent.statusUpdate({ taskId: current.id, contextId: current.contextId, status: current.status, metadata: undefined }));
+        return;
+      }
+      if (this.server.follower(existing.taskId) === undefined) return;
+      await sleep(this.server.pollMs);
+    }
+  }
+
+  async #followUp(ctx: RequestContext, bus: ExecutionEventBus, client: ClientUser, task: Task): Promise<void> {
+    const record = this.server.store.getForToken(client.tokenId, ctx.taskId);
+    if (record === null || record.requestId === null) throw new Error("a2a_task_not_recorded");
+    const waiting = task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED;
+    const text = (ctx.userMessage.parts ?? []).map(part => part.content?.$case === "text" ? part.content.value : "").join("\n").trim();
+    let accepted = false;
+    if (waiting && text !== "" && hasOnlyText(ctx.userMessage)) {
+      try { await this.server.service.replyChannelTask(record.userId, record.requestId, text); accepted = true; } catch { /* a concurrent reply won, or the task moved on */ }
+    }
+    if (accepted) {
+      this.#status(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING);
+      await this.#follow({ taskId: ctx.taskId, contextId: ctx.contextId, requestId: record.requestId, userId: record.userId, bus, lastState: TaskState.TASK_STATE_WORKING });
+      return;
+    }
+    // No state change. Returning while another request still projects on this bus would close it under that request, so wait it out.
+    const current = this.server.store.get(ctx.taskId);
+    const state = current === null ? task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED : stateOf(current);
+    this.#status(bus, ctx.taskId, ctx.contextId, state, agentMessage(ctx.taskId, ctx.contextId, [textPart(TEXT.notAccepting)]));
+    await this.server.follower(ctx.taskId)?.done;
+  }
+
+  #status(bus: ExecutionEventBus, taskId: string, contextId: string, state: TaskState, message?: Message): void {
+    bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: { state, message, timestamp: new Date().toISOString() }, metadata: undefined }));
+  }
+
+  #end(bus: ExecutionEventBus, task: Task, state: TaskState, text: string): void {
+    this.#status(bus, task.id, task.contextId, state, agentMessage(task.id, task.contextId, [textPart(text)]));
+    this.server.store.setProjection(task.id, 0, true);
+  }
+
+  /** Polls the run-event log and the task view until the task parks (question) or ends. */
+  async #follow(c: FollowContext): Promise<void> {
+    const signal = { wake: () => undefined as void };
+    const follower: Follower = { kick: () => signal.wake(), done: Promise.resolve() };
+    follower.done = this.#followLoop(c, signal).finally(() => { if (this.server.follower(c.taskId) === follower) this.server.setFollower(c.taskId, null); });
+    this.server.setFollower(c.taskId, follower);
+    await follower.done;
+  }
+
+  async #followLoop(c: FollowContext, signal: { wake: () => void }): Promise<void> {
+    const store = this.server.store;
+    let stopped = false;
+    const onFinished = () => { stopped = true; signal.wake(); };
+    c.bus.on("finished", onFinished);
+    let after = store.get(c.taskId)?.projectedReadSeq ?? 0;
+    let failures = 0;
+    let grace = 0;
+    const committed = new Set<string>();
+    try {
+      while (!stopped) {
+        let wait = this.server.pollMs;
+        try {
+          let more = true;
+          while (more) {
+            const page = this.server.service.taskEventsPage(c.userId, c.requestId, after, 200);
+            for (const logged of page.events) {
+              const outcome = this.#project(c, logged, committed);
+              after = logged.readSeq;
+              if (outcome !== null) { store.setProjection(c.taskId, after, outcome === "terminal"); return; }
+              store.setProjection(c.taskId, after, false);
+            }
+            more = page.next !== null;
+          }
+          const view = await this.server.service.task(c.userId, c.requestId);
+          failures = 0;
+          const outcome = this.#fromView(c, view, committed, grace);
+          if (outcome === "terminal") { store.setProjection(c.taskId, after, true); return; }
+          if (outcome === "grace") { grace += 1; wait = 100; }
+        } catch {
+          failures += 1;
+          if (failures >= 5) {
+            this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.failed), dataPart({ reason: "task_unavailable" })]));
+            store.setProjection(c.taskId, after, true);
+            return;
+          }
+        }
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, wait);
+          signal.wake = () => { clearTimeout(timer); resolve(); };
+        });
+      }
+    } finally { c.bus.off("finished", onFinished); }
+  }
+
+  /** One logged event onto the wire. Candidate bodies (start/delta/reset) are deliberately dropped. */
+  #project(c: FollowContext, logged: LoggedEvent, committed: Set<string>): Outcome {
+    const event = logged.event;
+    switch (event.kind) {
+      case "status":
+        if (event.code === "running") this.#state(c, TaskState.TASK_STATE_WORKING);
+        else if (event.code === "waiting_approval" || event.code === "waiting_account") this.#state(c, TaskState.TASK_STATE_AUTH_REQUIRED, TEXT.approval);
+        return null;
+      case "stage":
+        c.lastState = TaskState.TASK_STATE_WORKING;
+        this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_WORKING, agentMessage(c.taskId, c.contextId, [textPart(STAGE_TEXT[event.code]), dataPart({ stage: event.code })]));
+        return null;
+      case "body.commit":
+        this.#artifact(c, event.outputId, event.text, committed);
+        return null;
+      case "question":
+        c.lastState = TaskState.TASK_STATE_INPUT_REQUIRED;
+        this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_INPUT_REQUIRED, agentMessage(c.taskId, c.contextId, [textPart(event.text)]));
+        return "parked";
+      case "terminal":
+        this.#finish(c, event.code, event.reasonCode, committed);
+        return "terminal";
+      default:
+        return null;
+    }
+  }
+
+  /** The live task view is the backstop for states the log may not carry (approvals) and for a terminal whose event is late. */
+  #fromView(c: FollowContext, view: PersonalTaskView, committed: Set<string>, grace: number): Outcome | "grace" {
+    switch (view.status) {
+      case "waiting_for_approval":
+      case "waiting_for_account":
+        this.#state(c, TaskState.TASK_STATE_AUTH_REQUIRED, TEXT.approval);
+        return null;
+      case "running":
+        if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED) this.#state(c, TaskState.TASK_STATE_WORKING);
+        return null;
+      case "completed": case "failed": case "cancelled": case "unavailable":
+        // The terminal log event normally lands with (or just before) the status; give it a moment before inferring.
+        if (grace < 5) return "grace";
+        this.#finish(c, view.status === "unavailable" ? "failed" : view.status, view.status === "unavailable" ? "unavailable" : undefined, committed, view.result?.text);
+        return "terminal";
+      default:
+        return null;
+    }
+  }
+
+  #state(c: FollowContext, state: TaskState, text?: string): void {
+    if (c.lastState === state) return;
+    // SUBMITTED never follows WORKING; INPUT_REQUIRED is reported only by the question event.
+    c.lastState = state;
+    this.#status(c.bus, c.taskId, c.contextId, state, text === undefined ? undefined : agentMessage(c.taskId, c.contextId, [textPart(text)]));
+  }
+
+  #artifact(c: FollowContext, outputId: string, text: string, committed: Set<string>): void {
+    // The run commits each model turn and then the chosen result again under its own id: the same text is one artifact on the wire.
+    const key = `${outputId}\u0000`, textKey = `\u0001${sha(text)}`;
+    if (committed.has(key) || committed.has(textKey) || text.trim() === "") return;
+    committed.add(key); committed.add(textKey);
+    c.bus.publish(AgentEvent.artifactUpdate({
+      taskId: c.taskId, contextId: c.contextId, append: false, lastChunk: true, metadata: undefined,
+      artifact: { artifactId: outputId, name: "result", description: "", parts: [textPart(text)], metadata: undefined, extensions: [] },
+    }));
+  }
+
+  #finish(c: FollowContext, code: string, reason: string | undefined, committed: Set<string>, fallbackText?: string): void {
+    const log = this.server.service.runEventLog;
+    if (code === "completed") {
+      if (committed.size === 0) {
+        const body = log.finalBody(c.requestId) ?? fallbackText ?? null;
+        if (body !== null) this.#artifact(c, "result", body, committed);
+      }
+      this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_COMPLETED);
+      return;
+    }
+    if (code === "cancelled") return this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_CANCELED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.cancelled)]));
+    if (code === "not_started") return this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_REJECTED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.notAdmitted), dataPart({ reason: reasonCode(reason, "not_started") })]));
+    // failed / stream_lost / partial: what was committed stays available as an artifact.
+    this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.failed), dataPart({ reason: reasonCode(reason, code) })]));
+  }
+}

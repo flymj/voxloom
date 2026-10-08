@@ -61,6 +61,7 @@ test("cookie issuance creates a 14-day chat token and only persists its digest a
     token_digest: createHash("sha256").update(issued.token).digest("hex"),
     audience: ORIGIN,
     scope: "chat",
+    agents_json: "[]",
     created_at: issued.expiresAt - 14 * 86_400_000,
     expires_at: issued.expiresAt,
     revoked: 0,
@@ -96,7 +97,7 @@ test("token listing reveals only the current owner's metadata and never usable c
   expect(response.status).toBe(200);
   const body = await response.json() as { tokens: Array<Record<string, unknown>> };
   expect(body.tokens).toEqual([{
-    tokenId: issued.tokenId, accountId: alice.user.userId, audience: ORIGIN, scope: "chat",
+    tokenId: issued.tokenId, accountId: alice.user.userId, audience: ORIGIN, scope: "chat", agents: [],
     createdAt: issued.expiresAt - 14 * 86_400_000, expiresAt: issued.expiresAt, revoked: false,
   }]);
   expect(JSON.stringify(body)).not.toContain(issued.token);
@@ -233,4 +234,49 @@ test("revoking a session while the token request body is streaming prevents issu
   controller.enqueue(new TextEncoder().encode("{}"));
   controller.close();
   expect((await pending)?.status).toBe(401);
+});
+
+const AGENT = { ownerAccountId: "11111111-1111-4111-8111-111111111111", agentId: "helper" };
+const view = (extra: object) => ({ ...AGENT, revision: 1, name: "H", access: "off", serviceProfile: null, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: true, ...extra }) as never;
+
+test("a2a keys carry their Agents, resolve only through getA2aAccessToken and never as chat credentials", async () => {
+  const { store, alice } = await fixture();
+  const issued = store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "a2a", agents: [AGENT, AGENT] });
+  expect(issued).toMatchObject({ scope: "a2a", agents: [AGENT] });
+  expect(store.getA2aAccessToken(issued.token, ORIGIN)).toEqual({ tokenId: issued.tokenId, userId: alice.user.userId, agents: [AGENT] });
+  expect(store.getA2aAccessToken(issued.token, "https://other.example.test")).toBeNull();
+  expect(store.getAccessToken(issued.token, ORIGIN)).toBeNull();
+  const chat = store.issueAccessToken(alice.user.userId, ORIGIN);
+  expect(store.getA2aAccessToken(chat.token, ORIGIN)).toBeNull();
+  expect(store.getA2aAccessToken(issued.token, ORIGIN, Date.now() + 15 * 86_400_000)).toBeNull();
+  expect(store.listAccessTokens(alice.user.userId).map(item => [item.scope, item.agents.length])).toEqual([["a2a", 1], ["chat", 0]]);
+  expect(() => store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "a2a" })).toThrow();
+  expect(() => store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "a2a", agents: [] })).toThrow();
+  expect(() => store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "a2a", agents: Array.from({ length: 33 }, (_, i) => ({ ownerAccountId: "o", agentId: `a${i}` })) })).toThrow();
+  expect(() => store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "chat", agents: [AGENT] })).toThrow();
+  store.revokeAccessToken(alice.user.userId, issued.tokenId);
+  expect(store.getA2aAccessToken(issued.token, ORIGIN)).toBeNull();
+});
+
+test("the token route mints a2a keys only for published local Agents the user may use", async () => {
+  const { db, store, alice } = await fixture();
+  const http = new AccountHttp(store, ORIGIN, { resolveAgent: (_user, ref) => ref.agentId === "helper" ? view({}) : ref.agentId === "draft" ? view({ a2aPublished: false }) : ref.agentId === "remote" ? view({ kind: "a2a" }) : null });
+  const mint = async (body: unknown) => (await http.handle(request("tokens", { body, session: alice })))!;
+  const ok = await mint({ scope: "a2a", agents: [AGENT] });
+  expect(ok.status).toBe(201);
+  const created = await ok.json() as { token: string; scope: string; agents: unknown[] };
+  expect(created).toMatchObject({ scope: "a2a", agents: [AGENT] });
+  expect(store.getA2aAccessToken(created.token, ORIGIN)?.agents).toEqual([AGENT]);
+  for (const body of [{ scope: "a2a" }, { scope: "a2a", agents: [] }, { scope: "a2a", agents: [{ ...AGENT, agentId: "draft" }] },
+    { scope: "a2a", agents: [{ ...AGENT, agentId: "remote" }] }, { scope: "a2a", agents: [{ ...AGENT, agentId: "gone" }] }, { agents: [AGENT] }]) {
+    expect((await mint(body)).status).toBe(400);
+  }
+  expect((await mint({ scope: "bogus" })).status).toBeGreaterThanOrEqual(400);
+  const listed = await (await http.handle(request("tokens", { session: alice })))!.json() as { tokens: Array<{ scope: string; agents: unknown[] }> };
+  expect(listed.tokens.map(item => item.scope)).toEqual(["a2a"]);
+  expect(listed.tokens[0]!.agents).toEqual([AGENT]);
+  const noResolver = new AccountHttp(store, ORIGIN);
+  expect((await noResolver.handle(request("tokens", { body: { scope: "a2a", agents: [AGENT] }, session: alice })))!.status).toBe(400);
+  expect(noResolver.chatUser(request("me", { token: created.token }))).toBeNull();
+  expect(db.query("SELECT count(*) AS n FROM account_access_tokens").get()).toEqual({ n: 1 });
 });

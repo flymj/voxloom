@@ -4,7 +4,7 @@
  */
 import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
 
-export type SelfSourceProvider = "web" | "dingtalk" | "routine" | "agent";
+export type SelfSourceProvider = "web" | "dingtalk" | "routine" | "agent" | "a2a";
 export interface SelfOperationStatus { op: string; available: boolean; code: SelfErrorCode | null }
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
@@ -55,12 +55,13 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_scheduled_run: "定时触发的运行不能修改自己",
   self_unavailable: "此部署暂未开放",
 };
-const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", routine: "定时任务", agent: "另一个 Agent 的调用" };
+const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方" };
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   web: "过程与最终结果由系统自动回到该任务页。",
   dingtalk: "过程与最终结果由系统自动回到发起任务的钉钉会话。",
   routine: "过程与最终结果由系统自动回到该定时任务的任务页或配置的目的地。",
   agent: "结果由系统自动回到调用方 Agent。",
+  a2a: "结果经 A2A 返回给外部调用方。",
 };
 
 export function describeSelf(input: SelfContextInput): SelfDescribeResult {
@@ -96,6 +97,7 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),
+    ...(input.sourceProvider === "a2a" ? ["- 本次运行由外部 A2A 调用方发起；结果经 A2A 返回给外部调用方。"] : []),
     ...(input.sourceProvider === "agent" ? ["- 本次运行由另一个 Agent 的调用发起；结果会返回给调用方 Agent。"] : []),
     "不确定时调用 agent_self.describe 获取最新状态；对配置的任何修改只对之后的运行生效，不影响当前这次运行。",
   ].join("\n");

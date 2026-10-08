@@ -22,12 +22,21 @@ interface TaskMeta { userId: string; createdAt: number; updatedAt: number; termi
 export class RunEventLog {
   private readonly base: string;
   private readonly now: () => number;
+  /** Tasks a consumer still has to read (e.g. an A2A projection below its terminal): never pruned, by age or by count. */
+  private retain: (taskId: string) => boolean;
   private readonly seqs = new Map<string, number>();
   private readonly seen = new Map<string, Set<string>>();
 
-  constructor(root: string, options?: { now?: () => number }) {
+  constructor(root: string, options?: { now?: () => number; retain?: (taskId: string) => boolean }) {
     this.base = join(root, "run-events");
     this.now = options?.now ?? (() => Date.now());
+    this.retain = options?.retain ?? (() => false);
+  }
+
+  /** Installed after construction when the consumer is built later than the log. */
+  setRetain(retain: ((taskId: string) => boolean) | null): void { this.retain = retain ?? (() => false); }
+  #retained(taskId: string): boolean {
+    try { return this.retain(taskId); } catch { return true; } // an unreadable hook must not delete a log somebody may still need
   }
 
   appendBatch(taskId: string, userId: string, terminal: boolean, batch: AppendItem[], taskStatus?: TaskFinal): LoggedEvent[] {
@@ -165,7 +174,7 @@ export class RunEventLog {
       for (const entry of readdirSync(dir)) {
         if (!entry.endsWith(".meta.json")) continue;
         const meta = this.readMeta(join(dir, entry));
-        if (meta !== null && meta.terminalAt !== null) {
+        if (meta !== null && meta.terminalAt !== null && !this.#retained(entry.slice(0, -".meta.json".length))) {
           terminal.push({ taskId: entry.slice(0, -".meta.json".length), terminalAt: meta.terminalAt });
         }
       }

@@ -51,6 +51,7 @@ import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
+import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
 import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
 import { bindParentLinkRunEventsSink, stampPersonalRunRound } from "../app.ts";
@@ -632,7 +633,7 @@ export async function startAdminConsole(options: {
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
   const accountContext: ConsoleAccountContext = {
-    auth: null, personal: null, workers: null, worker: options.accountWorker === true,
+    auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     ...(options.accountWorker === true ? { sources: { paths: options.paths, credentials } } : {}),
   };
   try {
@@ -804,6 +805,7 @@ export async function startAdminConsole(options: {
     origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
     if (!accountContext.worker) {
       accountContext.auth = new AccountHttp(registry.accounts(), origin, {
+        resolveAgent: (userId, ref) => agentResolver?.get(userId, ref) ?? null,
         afterRegister: (userId) => {
           if (closed) return;
           prepareAccountTenant(options.paths, userId);
@@ -815,6 +817,30 @@ export async function startAdminConsole(options: {
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         schedules: createSchedulesPort(personalService!.schedules()),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
+      if (personalService !== null) {
+        const service = personalService;
+        const resolver = agentResolver;
+        const catalog = accountContext.catalog;
+        const accounts = registry.accounts();
+        const a2a = accountContext.a2a = new A2aInboundServer({
+          origin, service, store: service.a2aInbound(),
+          authenticate: (request) => {
+            const raw = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
+            return raw === undefined ? null : accounts.getA2aAccessToken(raw, origin);
+          },
+          resolveAgent: (userId, ref) => resolver?.get(userId, ref) ?? null,
+          publishedAgent: (agentId) => {
+            for (const row of catalog?.rows() ?? []) {
+              if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || !row.a2aPublished) continue;
+              return { ownerAccountId: row.ownerAccountId, view: { ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name,
+                access: row.pzoneAccess, serviceProfile: row.serviceProfile, kind: row.kind, a2aCardUrl: row.a2aCardUrl === "" ? null : row.a2aCardUrl, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished } };
+            }
+            return null;
+          },
+        });
+        // An inbound task's run events stay on disk until the A2A projection has delivered the terminal.
+        service.setRunEventRetain(taskId => a2a.retains(taskId));
+      }
       const reconcile = () => {
         if (closed) return;
         void knowledge?.reconcile();
@@ -1047,6 +1073,8 @@ export async function startPersonalExecutorLink(input: {
 interface ConsoleAccountContext {
   auth: AccountHttp | null;
   personal: PersonalHttp | null;
+  /** Inbound A2A endpoint (`/a2a/...`, API-key auth); null in an account worker or without a personal service. */
+  a2a: A2aInboundServer | null;
   workers: AccountWorkerPool | null;
   worker: boolean;
   /** Parent only: read-only catalog of every enabled account's Agents (operator grants). */
@@ -1091,6 +1119,8 @@ async function handleRequest(
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
   }
+  const a2a = await accounts.a2a?.handle(request);
+  if (a2a != null) return a2a;
   const personal = await accounts.personal?.handle(request);
   if (personal != null) return personal;
   const authentication = await accounts.auth?.handle(request);

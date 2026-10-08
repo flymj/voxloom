@@ -136,7 +136,7 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
   });
 
-  test.each([1, 2, 3, 11, 12])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([1, 2, 3, 12, 13])("refuses schema version %s without clobbering the database", async (version) => {
     const { store, path } = fixture(); store.close();
     const dbPath = join(path, "control/personal-tools.sqlite");
     const db = new Database(dbPath);
@@ -171,13 +171,13 @@ describe("private SQLite control store", () => {
         FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id));
       INSERT INTO personal_approvals SELECT * FROM old_approvals; DROP TABLE old_approvals;
       CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
-      DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; PRAGMA user_version=4; COMMIT;`);
+      DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; PRAGMA user_version=4; COMMIT;`);
     expect(() => db.exec("UPDATE personal_approvals SET state='rejected'")).toThrow();
     db.close();
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
     const check = new Database(dbPath);
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
       expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
       expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
@@ -206,7 +206,7 @@ describe("private SQLite control store", () => {
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {

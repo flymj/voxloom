@@ -4,6 +4,7 @@ import { isAsyncFunction, isProxy } from "node:util/types";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
+import { A2A_INBOUND_SCHEMA, A2aInboundStore } from "./a2a-inbound-store.ts";
 import { PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { PERSONAL_SCHEDULE_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
@@ -323,7 +324,13 @@ export const SCHEMA_V9 = SCHEMA_V8.replace("PRAGMA user_version = 8;", PERSONAL_
 const MIGRATE_V9_TO_V10 = `${PERSONAL_COLLABORATION_SCHEMA}
 PRAGMA user_version = 10;
 `;
-const SCHEMA = SCHEMA_V9.replace("PRAGMA user_version = 9;", PERSONAL_COLLABORATION_SCHEMA + "PRAGMA user_version = 10;");
+/** The v10 schema, exported for migration tests only. */
+export const SCHEMA_V10 = SCHEMA_V9.replace("PRAGMA user_version = 9;", PERSONAL_COLLABORATION_SCHEMA + "PRAGMA user_version = 10;");
+/** v10 -> v11: purely additive inbound A2A task records. */
+const MIGRATE_V10_TO_V11 = `${A2A_INBOUND_SCHEMA}
+PRAGMA user_version = 11;
+`;
+const SCHEMA = SCHEMA_V10.replace("PRAGMA user_version = 10;", A2A_INBOUND_SCHEMA + "PRAGMA user_version = 11;");
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -471,6 +478,7 @@ export class PersonalControlStore {
   readonly #db: Database;
   #schedules: PersonalScheduleStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
+  #a2aInbound: A2aInboundStore | null = null;
   readonly #isUserEnabled: (userId: string) => boolean;
 
   static open(platformRoot: string, options: PersonalControlStoreOptions): PersonalControlStore {
@@ -486,13 +494,14 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
           if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
           if (version >= 4 && version <= 7) database.exec(MIGRATE_V7_TO_V8);
           if (version >= 4 && version <= 8) database.exec(MIGRATE_V8_TO_V9);
           if (version >= 4 && version <= 9) database.exec(MIGRATE_V9_TO_V10);
+          if (version >= 4 && version <= 10) database.exec(MIGRATE_V10_TO_V11);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -538,7 +547,7 @@ export class PersonalControlStore {
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
         if (version === 4 || version === 5 || version === 6 || version === 7 || version === 8) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 10) fail("UNAVAILABLE");
+        if (version !== 11) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -563,6 +572,13 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#collaboration ??= new PersonalCollaborationStore(this.#db);
+    });
+  }
+  /** Inbound A2A task records share this database. */
+  a2aInbound(): A2aInboundStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#a2aInbound ??= new A2aInboundStore(this.#db);
     });
   }
   close(): void { guarded(() => {

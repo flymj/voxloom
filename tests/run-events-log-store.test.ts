@@ -72,3 +72,26 @@ test("barrier leaves pre-terminal appends untouched", () => {
     expect(log.readPage("t1", 0, 10).events.map(e => e.readSeq)).toEqual([1, 2, 3, 4]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+test("prune keeps a retained task by age and by count, and prunes it once the hook releases it", () => {
+  const root = mkdtempSync(join(tmpdir(), "rev-retain-"));
+  try {
+    const held = new Set<string>(["old", "c0"]);
+    const log = new RunEventLog(root, { now: () => 1_000, retain: id => held.has(id) });
+    const finish = (id: string) => log.appendBatch(id, "u1", true, [{ source: { taskId: id, runRound: 1, sourceSeq: 1 }, event: terminal() }]);
+    finish("old");
+    for (let i = 0; i < 502; i += 1) finish(`c${i}`);
+    log.prune(2_000); // count rule only: 503 terminal tasks, 2 retained, so exactly one unretained task is dropped
+    expect(log.terminal("old")).not.toBeNull();
+    expect(log.terminal("c0")).not.toBeNull();
+    expect(Array.from({ length: 502 }, (_, i) => log.terminal(`c${i}`)).filter(e => e !== null)).toHaveLength(501);
+    const later = 1_000 + 31 * 86_400_000;
+    log.prune(later);
+    expect(log.terminal("old")).not.toBeNull(); // past the 30 day rule, but retained
+    expect(log.terminal("c0")).not.toBeNull();
+    expect(log.terminal("c7")).toBeNull();
+    held.clear();
+    log.prune(later);
+    expect(log.terminal("old")).toBeNull();
+    expect(log.terminal("c0")).toBeNull();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

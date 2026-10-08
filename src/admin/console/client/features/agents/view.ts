@@ -91,7 +91,7 @@ export function createAgentList(filters: ListFilters, actions: {
     const content = el("div", "detail-body");
     const properties = el("dl", "properties");
     const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : agent.kind === "a2a" ? [["Agent Card", agent.a2aCardUrl], ["认证", agent.a2aAuth === "bearer" ? "Bearer 令牌" + (agent.a2aTokenConfigured ? "（已配置）" : "（未配置）") : "无"]] : [["模型", agent.modelId]];
-    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess]]) { properties.append(el("dt", "", key), el("dd", "", value)); }
+    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"]] : []), ...(agent.kind === "local" && agent.a2aPublished ? [["Agent Card", `/a2a/agents/${agent.agentId}/.well-known/agent-card.json`]] : [])]) { properties.append(el("dt", "", key), el("dd", "", value)); }
     const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), actions.openWorkspace ? "button" : "button primary");
     if (actions.openWorkspace) {
       const workspace = button("打开工作区", () => actions.openWorkspace?.(agent.agentId), "button primary");
@@ -273,9 +273,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     if (next === "qca" && !qcaReady(catalog) && !savedRemote()) { kind.value = draft.kind; return; }
     if (draft.kind === "local") localDraft = executionDraft(draft); else remoteDrafts[draft.kind] = executionDraft(draft);
     if (draft.kind === "a2a") a2aStash = { a2aCardUrl: draft.a2aCardUrl, a2aAuth: draft.a2aAuth, a2aSkills: draft.a2aSkills };
-    change({ kind: next, ...(next === "a2a" ? a2aStash : { a2aCardUrl: "", a2aAuth: "none" as const, a2aSkills: [] }), ...(next === "local" ? localDraft : remoteDrafts[next]), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
+    change({ kind: next, ...(next === "local" ? {} : { a2aPublished: false }), ...(next === "a2a" ? a2aStash : { a2aCardUrl: "", a2aAuth: "none" as const, a2aSkills: [] }), ...(next === "local" ? localDraft : remoteDrafts[next]), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
     conversion.textContent = next === "a2a" ? "已切换为外部 A2A Agent：使用远端模型 a2a:remote，仅通过 agent_call 被调用，不使用本地技能、思考强度，也不能接待会话。填写 Agent Card 地址后保存；返回本地会恢复本地草稿。" : "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
-    renderRemote(); renderCapabilities(); refreshModels(); renderSkills();
+    renderRemote(); renderCapabilities(); renderPublish(); refreshModels(); renderSkills();
     if (activeSection === "resources") { void loadSkills(); void loadKbs(); }
   });
   const capabilityTitle = el("h3", "", "基础能力");
@@ -287,6 +287,15 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   }));
   function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind !== "local"; control.checked = draft.capabilityPacks.includes(control.id.slice("field-capability-".length) as AgentDraft["capabilityPacks"][number]); } }
   const capabilityNote = note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。已有 QCA 记录的模型与能力原值保留，编辑其他字段不会隐式升级。"); basic.append(capabilities, capabilityNote);
+  const publishRow = check("field-a2aPublished", "对外发布（A2A）", draft.a2aPublished === true, checked => { if (draft.kind === "local") change({ a2aPublished: checked }); });
+  const publishHint = note("", "hint");
+  function renderPublish() {
+    const control = publishRow.querySelector("input")!;
+    control.disabled = draft.kind !== "local"; control.checked = draft.kind === "local" && draft.a2aPublished === true;
+    publishHint.textContent = draft.kind !== "local" ? "仅本地 Agent 可以对外发布；QCA 与外部 A2A Agent 不可发布。"
+      : draft.a2aPublished ? "发布后，持有 A2A Key 且获准使用该 Agent 的外部 A2A 调用方可通过 /a2a/agents/<agentId>/.well-known/agent-card.json 发现并调用它。" : "未发布的 Agent 不会出现在 A2A 服务中。";
+  }
+  renderPublish(); basic.append(publishRow, publishHint);
   function modelChoices(): Array<[string, string]> {
     const choices: Array<[string, string]> = [["", "请选择模型"]];
     if (draft.modelId && !catalog.options.some(option => option.id === draft.modelId)) choices.push([draft.modelId, draft.modelId + "（当前模型，目录未返回）"]);
