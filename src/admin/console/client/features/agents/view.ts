@@ -9,6 +9,7 @@ import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-pick
 import { selectionValue } from "../extensions/picker-model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 
+const kindLabel = (kind: AgentDraft["kind"], long = false) => kind === "local" ? (long ? "本地 Agent" : "本地") : kind === "a2a" ? (long ? "外部 A2A Agent" : "A2A") : (long ? "QCA Agent" : "QCA");
 export interface ListFilters { search: string; kind: string; enabled: string }
 export function createAgentList(filters: ListFilters, actions: {
   create(): void; reload(): void; select(id: string | null): void;
@@ -31,7 +32,7 @@ export function createAgentList(filters: ListFilters, actions: {
   const search = input("agent-search", filters.search, "search"); search.placeholder = "搜索名称、模型…";
   search.setAttribute("aria-label", "搜索 Agent");
   const searchLabel = el("label", "search"); searchLabel.append(icon("search"), search);
-  const kind = select("agent-kind-filter", [["all", "全部类型"], ["local", "本地"], ["qca", "QCA"]], filters.kind);
+  const kind = select("agent-kind-filter", [["all", "全部类型"], ["local", "本地"], ["qca", "QCA"], ["a2a", "外部 A2A"]], filters.kind);
   const enabled = select("agent-status-filter", [["all", "全部状态"], ["enabled", "已启用"], ["disabled", "已停用"]], filters.enabled);
   toolbar.append(searchLabel, field("类型", kind), field("状态", enabled));
   const message = status(); const summary = el("div", "summary-line"); summary.hidden = true;
@@ -61,8 +62,8 @@ export function createAgentList(filters: ListFilters, actions: {
       const identity = el("div", "agent-row-identity"), label = el("div");
       label.append(choose, el("span", "agent-sub mono", agent.agentId));
       identity.append(servicePortrait(agent.serviceProfile.portrait), label); name.append(identity);
-      const capabilities = el("td"); capabilities.append(el("span", "", agent.kind === "local" ? "本地" : "QCA"), el("span", "agent-sub", agent.capabilityPacks.join(" · ")));
-      const target = el("td", "mono", agent.kind === "qca" ? agent.qcaAgentId : agent.modelId);
+      const capabilities = el("td"); capabilities.append(el("span", "", kindLabel(agent.kind)), el("span", "agent-sub", agent.capabilityPacks.join(" · ")));
+      const target = el("td", "mono", agent.kind === "qca" ? agent.qcaAgentId : agent.kind === "a2a" ? agent.a2aCardUrl : agent.modelId);
       if (agent.kind === "qca") target.append(el("span", "agent-sub", "环境 · " + agent.qcaEnvironmentId));
       const state = el("td"); state.append(el("span", agent.enabled ? "status" : "status off", agent.enabled ? "已启用" : "已停用"));
       row.append(name, capabilities, target, el("td", "mono", "v" + agent.revision), state);
@@ -89,8 +90,8 @@ export function createAgentList(filters: ListFilters, actions: {
     heading.append(identity, button("关闭详情", () => actions.select(null), "button small"));
     const content = el("div", "detail-body");
     const properties = el("dl", "properties");
-    const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : [["模型", agent.modelId]];
-    for (const [key, value] of [["执行位置", agent.kind === "local" ? "本地 Agent" : "QCA Agent"], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess]]) { properties.append(el("dt", "", key), el("dd", "", value)); }
+    const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : agent.kind === "a2a" ? [["Agent Card", agent.a2aCardUrl], ["认证", agent.a2aAuth === "bearer" ? "Bearer 令牌" + (agent.a2aTokenConfigured ? "（已配置）" : "（未配置）") : "无"]] : [["模型", agent.modelId]];
+    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess]]) { properties.append(el("dt", "", key), el("dd", "", value)); }
     const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), actions.openWorkspace ? "button" : "button primary");
     if (actions.openWorkspace) {
       const workspace = button("打开工作区", () => actions.openWorkspace?.(agent.agentId), "button primary");
@@ -198,7 +199,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   renderPortrait();
   const name = input("field-displayName", draft.displayName); name.required = true; name.maxLength = 120;
   name.addEventListener("input", () => change({ displayName: name.value }));
-  const kind = select("field-kind", [["local", "本地 Agent"], ["qca", "QCA Agent"]], draft.kind);
+  const kind = select("field-kind", [["local", "本地 Agent"], ["qca", "QCA Agent"], ["a2a", "外部 A2A Agent"]], draft.kind);
   const remote = el("div"), readiness = note("", "hint warning"), conversion = note("", "hint warning");
   const identityControls = new Map<"qcaAgentId" | "qcaEnvironmentId", HTMLSelectElement>();
   const savedRemote = () => state.objectId !== null && state.original?.kind === "qca" ? state.original : null;
@@ -212,8 +213,38 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     });
     identityControls.set(key, control); remote.append(field(label, control, hint));
   }
+  const a2a = el("div"), a2aUrl = input("field-a2aCardUrl", draft.a2aCardUrl), a2aAuth = select("field-a2aAuth", [["none", "无认证"], ["bearer", "Bearer 令牌"]], draft.a2aAuth);
+  a2aUrl.maxLength = 2048; a2aUrl.placeholder = "https://agent.example.com/.well-known/agent-card.json";
+  a2aUrl.addEventListener("input", () => change({ a2aCardUrl: a2aUrl.value }));
+  a2aAuth.addEventListener("change", () => { change({ a2aAuth: a2aAuth.value === "bearer" ? "bearer" : "none" }); renderA2a(); });
+  const a2aToken = input("field-a2aToken", ""); a2aToken.type = "password"; a2aToken.autocomplete = "off"; a2aToken.maxLength = 4096;
+  const a2aTokenState = note("", "hint"), a2aTokenMessage = note("", "hint warning"), a2aTokenBox = el("div");
+  let a2aConfigured = (state.original as Partial<AgentRecord> | null)?.a2aTokenConfigured === true, a2aTokenBusy = false;
+  const a2aRequest = () => actions.skills ?? actions.kbs;
+  async function a2aTokenCall(clear: boolean) {
+    const ctx = a2aRequest(), objectId = state.objectId, token = a2aToken.value.trim();
+    if (!ctx || !objectId || a2aTokenBusy || disposed || (!clear && token.length < 8)) { if (!clear && token.length < 8) { a2aTokenMessage.textContent = "令牌至少 8 个字符，不含空白。"; } return; }
+    a2aTokenBusy = true; a2aTokenMessage.textContent = ""; renderA2a();
+    try {
+      ctx.guard();
+      await ctx.request("/agents/" + encodeURIComponent(objectId) + "/a2a-token", clear ? { method: "DELETE" } : { method: "PUT", body: { token } });
+      if (disposed || !ctx.isCurrent()) return;
+      a2aConfigured = !clear; a2aToken.value = ""; a2aTokenMessage.textContent = clear ? "令牌已清除。" : "令牌已保存（不再显示）。";
+    } catch { if (!disposed) a2aTokenMessage.textContent = clear ? "清除令牌失败，请重试。" : "保存令牌失败：请检查令牌格式（可见 ASCII，8-4096 字符，无空白）后重试。"; }
+    finally { a2aTokenBusy = false; if (!disposed) renderA2a(); }
+  }
+  const a2aSave = button("保存令牌", () => { void a2aTokenCall(false); }, "button small"), a2aClear = button("清除令牌", () => { void a2aTokenCall(true); }, "button small");
+  a2aTokenBox.append(field("Bearer 令牌（只写）", a2aToken, "令牌不会回显；保存或清除立即生效，无需保存配置。"), a2aSave, a2aClear, a2aTokenState, a2aTokenMessage);
+  a2a.append(field("Agent Card 地址", a2aUrl, "外部 A2A Agent 的 Agent Card URL：https，或本机回环 http。该 Agent 只能通过 agent_call 被调用，不能接待会话或启动个人任务。"), field("认证", a2aAuth), a2aTokenBox);
+  function renderA2a() {
+    a2a.hidden = draft.kind !== "a2a"; a2aUrl.value = draft.a2aCardUrl; a2aAuth.value = draft.a2aAuth;
+    a2aTokenBox.hidden = draft.a2aAuth !== "bearer";
+    const saved = state.objectId !== null && state.original?.kind === "a2a";
+    a2aToken.disabled = !saved || a2aTokenBusy; a2aSave.disabled = !saved || a2aTokenBusy || !a2aRequest(); a2aClear.disabled = !saved || a2aTokenBusy || !a2aConfigured || !a2aRequest();
+    a2aTokenState.textContent = !saved ? "先保存创建（或转换为）外部 A2A Agent，再设置令牌。" : a2aConfigured ? "已配置令牌" : "尚未配置令牌";
+  }
   function renderRemote() {
-    remote.hidden = draft.kind !== "qca";
+    remote.hidden = draft.kind !== "qca"; renderA2a();
     const ready = qcaReady(catalog);
     for (const option of kind.querySelectorAll("option")) if (option.value === "qca") option.disabled = !ready && !savedRemote();
     readiness.hidden = !!actions.compact && draft.kind !== "qca";
@@ -231,25 +262,30 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "capabilityPacks" | "skills" | "qcaAgentId" | "qcaEnvironmentId">;
   const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, capabilityPacks: value.capabilityPacks, skills: value.skills, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
   let localDraft = executionDraft(draft.kind === "local" ? draft : state.original?.kind === "local" ? state.original : emptyAgentDraft());
-  let remoteDraft: ExecutionDraft = draft.kind === "qca" ? executionDraft(draft) : { modelId: "qca:remote", thinkingEffort: null, capabilityPacks: ["coding"], skills: [], qcaAgentId: "", qcaEnvironmentId: "" };
+  let a2aStash: Pick<AgentDraft, "a2aCardUrl" | "a2aAuth" | "a2aSkills"> = { a2aCardUrl: "", a2aAuth: "none", a2aSkills: [] };
+  const remoteDrafts: Record<"qca" | "a2a", ExecutionDraft> = {
+    qca: draft.kind === "qca" ? executionDraft(draft) : { modelId: "qca:remote", thinkingEffort: null, capabilityPacks: ["coding"], skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+    a2a: draft.kind === "a2a" ? executionDraft(draft) : { modelId: "a2a:remote", thinkingEffort: null, capabilityPacks: ["assistant"], skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+  };
   kind.addEventListener("change", () => {
-    const next = kind.value === "qca" ? "qca" : "local";
+    const next = kind.value === "qca" ? "qca" : kind.value === "a2a" ? "a2a" : "local";
     if (next === draft.kind) return;
     if (next === "qca" && !qcaReady(catalog) && !savedRemote()) { kind.value = draft.kind; return; }
-    if (draft.kind === "local") localDraft = executionDraft(draft); else remoteDraft = executionDraft(draft);
-    change({ kind: next, ...(next === "local" ? localDraft : remoteDraft), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
-    conversion.textContent = "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
+    if (draft.kind === "local") localDraft = executionDraft(draft); else remoteDrafts[draft.kind] = executionDraft(draft);
+    if (draft.kind === "a2a") a2aStash = { a2aCardUrl: draft.a2aCardUrl, a2aAuth: draft.a2aAuth, a2aSkills: draft.a2aSkills };
+    change({ kind: next, ...(next === "a2a" ? a2aStash : { a2aCardUrl: "", a2aAuth: "none" as const, a2aSkills: [] }), ...(next === "local" ? localDraft : remoteDrafts[next]), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
+    conversion.textContent = next === "a2a" ? "已切换为外部 A2A Agent：使用远端模型 a2a:remote，仅通过 agent_call 被调用，不使用本地技能、思考强度，也不能接待会话。填写 Agent Card 地址后保存；返回本地会恢复本地草稿。" : "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
     renderRemote(); renderCapabilities(); refreshModels(); renderSkills();
     if (activeSection === "resources") { void loadSkills(); void loadKbs(); }
   });
   const capabilityTitle = el("h3", "", "基础能力");
   const qcaReload = button("重新读取 QCA 目录", actions.reloadModels, "button small");
-  basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地与 QCA 转换。新远端选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, qcaReload, remote, conversion, capabilityTitle);
+  basic.append(field("Agent 名称", name, "最多 120 个字符。"), field("执行位置", kind, "支持本地、QCA 与外部 A2A。新 QCA 选择必须来自就绪目录；已有归档标识可明确保留。"), readiness, qcaReload, remote, a2a, conversion, capabilityTitle);
   const capabilities = el("div", "agent-capability-checks");
   for (const [capability, label] of [["assistant", "问答与协作"], ["coding", "编程任务"], ["exec", "执行任务"]] as const) capabilities.append(check("field-capability-" + capability, label, draft.capabilityPacks.includes(capability), checked => {
     if (draft.kind === "local") change({ capabilityPacks: checked ? [...draft.capabilityPacks.filter(value => value !== capability), capability] : draft.capabilityPacks.filter(value => value !== capability) });
   }));
-  function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind === "qca"; control.checked = draft.capabilityPacks.includes(control.id.slice("field-capability-".length) as AgentDraft["capabilityPacks"][number]); } }
+  function renderCapabilities() { for (const control of capabilities.querySelectorAll("input")) { control.disabled = draft.kind !== "local"; control.checked = draft.capabilityPacks.includes(control.id.slice("field-capability-".length) as AgentDraft["capabilityPacks"][number]); } }
   const capabilityNote = note("能力不等于授权；具体仓库、网络和投递权限仍由会话与宿主控制。已有 QCA 记录的模型与能力原值保留，编辑其他字段不会隐式升级。"); basic.append(capabilities, capabilityNote);
   function modelChoices(): Array<[string, string]> {
     const choices: Array<[string, string]> = [["", "请选择模型"]];
@@ -266,9 +302,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     const supported: Effort[] = draft.kind === "local" ? ["auto", ...(catalog.efforts[draft.modelId] ?? []).filter(value => value !== "auto")] : [];
     const unsupported = draft.thinkingEffort !== null && !supported.includes(draft.thinkingEffort);
     const effort = select("field-thinkingEffort", [["", "使用模型默认"], ...supported.map(value => [value, value === "auto" ? "自动（Runtime 每轮选择）" : value] as [string, string])], unsupported ? "" : draft.thinkingEffort ?? "");
-    effort.disabled = draft.kind === "qca" || unsupported;
+    effort.disabled = draft.kind !== "local" || unsupported;
     effort.addEventListener("change", () => { const value = supported.find(item => item === effort.value) ?? null; change({ thinkingEffort: value }); });
-    effortHost.append(field("思考强度", effort, draft.kind === "qca" ? "QCA 不使用本地思考强度。" : "自动由 Runtime 根据任务和每轮进展选择；固定强度按模型目录提供。默认值交由模型决定。"));
+    effortHost.append(field("思考强度", effort, draft.kind !== "local" ? "远端 Agent 不使用本地思考强度。" : "自动由 Runtime 根据任务和每轮进展选择；固定强度按模型目录提供。默认值交由模型决定。"));
     if (unsupported) effortHost.append(note(`目录未确认当前强度 ${draft.thinkingEffort}；保存其他字段会保留原值。可显式清除并使用模型默认。`, "hint warning"), button("清除当前思考强度", () => { change({ thinkingEffort: null }); renderEffort("已清除当前思考强度，使用模型默认。"); }, "button small"));
     if (message) effortHost.append(note(message, "hint warning"));
   }
@@ -284,9 +320,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const catalogNote = note("", "hint warning");
   function updateCatalogNote() {
     catalogNote.textContent = modelMessage || catalog.modelMessage || (!catalog.options.length ? "模型目录为空。可手动填写模型标识，或到设置配置模型后重新读取；不会自动选择模型。" : "");
-    catalogNote.hidden = draft.kind === "qca" || !catalogNote.textContent;
-    manualField.hidden = draft.kind === "qca" || (!!catalog.options.length && !modelMessage && !catalog.modelMessage && catalog.options.some(option => option.id === draft.modelId));
-    manualModel.disabled = draft.kind === "qca"; model.disabled = draft.kind === "qca";
+    catalogNote.hidden = draft.kind !== "local" || !catalogNote.textContent;
+    manualField.hidden = draft.kind !== "local" || (!!catalog.options.length && !modelMessage && !catalog.modelMessage && catalog.options.some(option => option.id === draft.modelId));
+    manualModel.disabled = draft.kind !== "local"; model.disabled = draft.kind !== "local";
   }
   function refreshModels() {
     model.replaceChildren();
@@ -337,12 +373,12 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   function disposePicker() { picker?.dispose(); picker = null; loadedPicker = null; }
   function renderSkills() {
     disposePicker(); skills.replaceChildren(); skillMessage.textContent = "";
-    if (draft.kind === "qca") {
-      skills.append(note("QCA 不使用本地技能，远端技能由平台管理。"));
+    if (draft.kind !== "local") {
+      skills.append(note("远端 Agent 不使用本地技能，远端技能由平台管理。"));
       if (draft.pendingSkills) skills.append(note("本地技能草稿已保留；切回本地后可继续配置。保存 QCA 前须先处理该草稿。", "hint warning"));
       return;
     }
-    if (!state.objectId || state.original?.kind === "qca") {
+    if (!state.objectId || state.original?.kind !== "local") {
       const prompt = state.objectId ? "先保存切换为本地，再选择技能。" : "先保存创建，再选择技能。";
       skills.append(note(prompt + "保存后会留在这里继续配置，不会运行 Agent。"), button("保存并继续配置", () => { switchSection("resources"); requestSave(); }, "button primary")); return;
     }

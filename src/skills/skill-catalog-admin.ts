@@ -127,7 +127,7 @@ export class AgentSkillCatalogAdmin {
     if (!idSchema.safeParse(agentId).success) throw new AgentSkillCatalogAdminError("invalid_request");
     const agent = this.#registry.getAgent(agentId);
     if (!agent) throw new AgentSkillCatalogAdminError("agent_not_found");
-    if (agent.kind === "qca") throw new AgentSkillCatalogAdminError("local_skills_unsupported");
+    if (agent.kind !== "local") throw new AgentSkillCatalogAdminError("local_skills_unsupported");
     return agent;
   }
 
@@ -226,7 +226,7 @@ export class AgentSkillCatalogAdmin {
       checkRevision();
       cancelled(signal);
       const agentPatch = Object.fromEntries(Object.entries(body.agentPatch ?? {}).filter(([, value]) => value !== undefined)) as Partial<Omit<AgentCreateInput, "skills" | "knowloomKb">>;
-      if (agentPatch.kind === "qca" && (body.sources.length > 0 || body.retained.length > 0)) {
+      if (agentPatch.kind !== undefined && agentPatch.kind !== "local" && (body.sources.length > 0 || body.retained.length > 0)) {
         throw new AgentSkillCatalogAdminError("local_skills_unsupported");
       }
       const { agentId: _id, revision: _revision, enabled: _enabled, ...currentDefinition } = agent;

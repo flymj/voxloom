@@ -314,3 +314,21 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/bwrap"))("reco
   expect(await writer!.exited).toBe(0);
   expect(CredentialStore.open(storePath).getDingTalkSecret("worker/pidns").value).toBe("secret");
 }, 15_000);
+
+test("stores, redacts and deletes A2A agent tokens", () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-a2a-"));
+  roots.push(root);
+  const store = CredentialStore.open(join(root, "credentials.json"));
+  const ref = "acct-1/agent-1";
+  expect(store.getA2aToken(ref)).toBeNull();
+  expect(store.putA2aToken(ref, "  a2a-secret-token-123  ")).toBe(1);
+  expect(store.putA2aToken(ref, "a2a-secret-token-456")).toBe(2);
+  expect(store.getA2aToken(ref)).toBe("a2a-secret-token-456");
+  expect(store.redactionSecrets()).toContain("a2a-secret-token-456");
+  expect(() => store.putA2aToken(ref, "short")).toThrow("a2a token is invalid");
+  expect(() => store.putA2aToken(ref, "has space in token")).toThrow("a2a token is invalid");
+  expect(() => store.putA2aToken("no-slash", "a2a-secret-token-456")).toThrow("a2a token ref is invalid");
+  store.deleteA2aToken(ref);
+  expect(store.getA2aToken(ref)).toBeNull();
+  store.deleteA2aToken(ref);
+});

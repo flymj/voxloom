@@ -11,12 +11,13 @@ import type { AccountStore, AgentGrantRef } from "./store.ts";
 export interface CatalogRow {
   ownerAccountId: string; ownerDisplayName: string; agentId: string; name: string; serviceProfile: AgentServiceProfile;
   enabled: boolean; revision: number; pzoneAccess: "off" | "registered" | "public";
+  kind: "local" | "a2a"; a2aCardUrl: string; a2aAuth: "none" | "bearer";
 }
 
 export class AgentCatalog {
   constructor(private readonly paths: VoxLoomPaths, private readonly accounts: Pick<AccountStore, "listUsers" | "getUser">) {}
 
-  /** Every local Agent of one enabled account; nothing when the account is disabled, unknown or its registry cannot be read. */
+  /** Every local or external A2A Agent of one enabled account; nothing when the account is disabled, unknown or its registry cannot be read. */
   rowsOf(ownerAccountId: string): CatalogRow[] {
     const owner = this.accounts.getUser(ownerAccountId);
     if (owner === null || !owner.enabled) return [];
@@ -25,9 +26,10 @@ export class AgentCatalog {
       const file = tenantRegistryFile(this.paths, ownerAccountId);
       registry = file === null ? null : Registry.openReadOnly(file);
       if (registry === null) return [];
-      return registry.listAgents().filter(agent => agent.kind === "local").map(agent => ({
+      return registry.listAgents().filter(agent => agent.kind !== "qca").map(agent => ({
         ownerAccountId, ownerDisplayName: owner.displayName, agentId: agent.agentId, name: agent.displayName,
         serviceProfile: { ...agent.serviceProfile }, enabled: agent.enabled, revision: agent.revision, pzoneAccess: agent.pzoneAccess,
+        kind: agent.kind as "local" | "a2a", a2aCardUrl: agent.a2aCardUrl, a2aAuth: agent.a2aAuth,
       }));
     } catch { return []; }
     finally { registry?.close(); }

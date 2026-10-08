@@ -99,7 +99,7 @@ function foldKnowloomInput(value: unknown): unknown {
 export const pzoneAccessSchema = z.enum(["off", "registered", "public"]);
 export type PzoneAccess = z.infer<typeof pzoneAccessSchema>;
 
-export const agentKindSchema = z.enum(["local", "qca"]);
+export const agentKindSchema = z.enum(["local", "qca", "a2a"]);
 const QCA_AGENT_ID_PATTERN = /^agent_[A-Za-z0-9_-]{1,120}$/;
 const QCA_ENVIRONMENT_ID_PATTERN = /^env_[A-Za-z0-9_-]{1,120}$/;
 
@@ -170,20 +170,56 @@ export const agentCreateObjectSchema = z
     kind: agentKindSchema.default("local"),
     qcaAgentId: z.string().trim().max(200).default(""),
     qcaEnvironmentId: z.string().trim().max(200).default(""),
+    // External A2A Agent: Agent Card URL, auth mode, and informational remote skill ids.
+    a2aCardUrl: z.string().trim().max(2048).default(""),
+    a2aAuth: z.enum(["none", "bearer"]).default("none"),
+    a2aSkills: z.array(z.string().trim().min(1).max(200)).max(64).default([]),
     skills: agentSkillsSchema,
   })
   .strict();
 
+export function isA2aCardUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:"
+      || (url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost"));
+  } catch {
+    return false;
+  }
+}
+
 function validateAgentKindIdentity(
   value: {
-    kind: "local" | "qca";
+    kind: "local" | "qca" | "a2a";
     qcaAgentId: string;
     qcaEnvironmentId: string;
+    a2aCardUrl: string;
+    a2aAuth: "none" | "bearer";
+    a2aSkills: string[];
     skills: AgentSkillRef[];
     thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
   },
   ctx: z.RefinementCtx,
 ): void {
+  if (value.kind === "a2a") {
+    const issue = (path: string, message: string) =>
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+    if (value.thinkingEffort !== null) issue("thinkingEffort", "an a2a Agent must not set thinking effort");
+    if (!isA2aCardUrl(value.a2aCardUrl)) {
+      issue("a2aCardUrl", "an a2a Agent requires an https Agent Card URL (http only for localhost/127.0.0.1)");
+    }
+    if (value.qcaAgentId !== "") issue("qcaAgentId", "an a2a Agent must not carry a qcaAgentId");
+    if (value.qcaEnvironmentId !== "") issue("qcaEnvironmentId", "an a2a Agent must not carry a qcaEnvironmentId");
+    if (value.skills.length > 0) issue("skills", "an a2a Agent does not support local Skills");
+    return;
+  }
+  if (value.a2aCardUrl !== "" || value.a2aSkills.length > 0 || value.a2aAuth !== "none") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["a2aCardUrl"],
+      message: "only an a2a Agent may carry A2A settings",
+    });
+  }
   if (value.kind === "qca") {
     if (value.thinkingEffort !== null) {
       ctx.addIssue({

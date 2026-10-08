@@ -57,6 +57,7 @@ export function runsCodingLocally(
     case "local":
       return true;
     case "qca":
+    case "a2a":
       return false;
     default:
       throw new Error(

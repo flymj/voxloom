@@ -22,12 +22,16 @@ export interface AgentDraft {
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
   capabilityPacks: Array<"assistant" | "coding" | "exec">; codingExecutionMode: "background" | "foreground";
   limits: AgentLimits; knowloomKbs: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
-  dreamTime: string | null; kind: "local" | "qca"; qcaAgentId: string; qcaEnvironmentId: string;
+  dreamTime: string | null; kind: "local" | "qca" | "a2a"; qcaAgentId: string; qcaEnvironmentId: string;
+  a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aSkills: string[];
   pzoneAccess: "off" | "registered" | "public"; skills: Array<{ name: string; digest: string }>;
   /** Editor-only provenance. Never part of an Agent create/PATCH payload. */
   pendingSkills?: SkillSelectionDraft | undefined;
 }
-export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number; serviceProfile: AgentServiceProfile }
+export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number; serviceProfile: AgentServiceProfile; a2aTokenConfigured: boolean }
+export function validA2aCardUrl(raw: string): boolean {
+  try { const url = new URL(raw.trim()); return url.protocol === "https:" || (url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost")); } catch { return false; }
+}
 export interface QcaCatalog {
   kind: "qca"; status: "ready" | "unused" | "failed"; endpointConfigured: boolean; tokenConfigured: boolean;
   agents: Array<{ id: string; name: string; version: number }>; environments: Array<{ id: string; name: string }>; issues: string[];
@@ -44,6 +48,10 @@ export type AgentRequest = (path: string, options?: ApiOptions) => Promise<unkno
 // Also used by controller validation, including save-and-leave. Only persisted
 // remote IDs are grandfathered; a vanished unsaved choice is not an archive.
 export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices, original: AgentDraft | null): string | null {
+  if (draft.kind === "a2a") {
+    if (original?.kind !== "a2a" && draft.modelId !== "a2a:remote") return "转换为外部 A2A Agent 必须明确使用远端模型 a2a:remote。";
+    return draft.pzoneAccess !== "off" ? "外部 A2A Agent 不能接待会话，请明确将 PZone 可见范围设为不开放。" : null;
+  }
   if (draft.kind !== "qca") return null;
   if (original?.kind !== "qca" && (draft.modelId !== "qca:remote" || draft.capabilityPacks.length !== 1 || draft.capabilityPacks[0] !== "coding")) return "转换为 QCA 必须明确使用远端模型 qca:remote 与编程能力。";
   for (const key of ["qcaAgentId", "qcaEnvironmentId"] as const) {
@@ -60,7 +68,7 @@ export function emptyAgentDraft(): AgentDraft {
     capabilityPacks: ["assistant"], codingExecutionMode: "background",
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
-    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", pzoneAccess: "off", skills: [] };
+    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], pzoneAccess: "off", skills: [] };
 }
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
@@ -81,7 +89,7 @@ export function validServiceProfile(value: unknown): value is AgentServiceProfil
 export function validateAgentSkills(value: AgentDraft, isNew: boolean): string | null {
   if (!value.pendingSkills) return null;
   if (isNew) return "请先创建 Agent，再选择技能。";
-  if (value.kind === "qca") return "仍有本地技能草稿；请切回本地保存或取消选择后，再转换为 QCA。";
+  if (value.kind !== "local") return "仍有本地技能草稿；请切回本地保存或取消选择后，再转换为 QCA。";
   return selectionIssues(value.pendingSkills)[0] ?? (!sameRefs(value.skills, selectionValue(value.pendingSkills).skills) ? "技能预览与选择草稿不一致，请重新检查。" : null);
 }
 export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | null {
@@ -91,7 +99,7 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (!bounded(value.displayName, 1, 120)) return "请填写名称（最多 120 个字符）。";
   if (!bounded(value.modelId, 1, 200)) return "请选择模型。";
   if (!bounded(value.instructions, isNew ? 0 : 1, 64_000)) return "请检查指令内容（最多 64000 个字符）。";
-  if (!["local", "qca"].includes(value.kind) || !["off", "registered", "public"].includes(value.pzoneAccess)) return "Agent 类型或可见范围无效。";
+  if (!["local", "qca", "a2a"].includes(value.kind) || !["off", "registered", "public"].includes(value.pzoneAccess)) return "Agent 类型或可见范围无效。";
   if (value.thinkingEffort !== null && !effortValues.includes(value.thinkingEffort)) return "思考强度无效。";
   if (!Array.isArray(value.capabilityPacks) || value.capabilityPacks.length < 1 || value.capabilityPacks.length > 3 || new Set(value.capabilityPacks).size !== value.capabilityPacks.length || value.capabilityPacks.some(item => !["assistant", "coding", "exec"].includes(item))) return "至少选择一种能力。";
   if (!["background", "foreground"].includes(value.codingExecutionMode)) return "编程执行方式无效。";
@@ -101,6 +109,16 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (value.dreamTime !== null && (typeof value.dreamTime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value.dreamTime))) return "自省时间必须为 HH:mm。";
   if (!Array.isArray(value.skills) || value.skills.length > 64 || value.skills.some(skill => !object(skill) || typeof skill.name !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || skill.name.length > 128 || typeof skill.digest !== "string" || !/^[a-f0-9]{64}$/.test(skill.digest))) return "技能绑定格式无效。";
   if (isNew && value.skills.length > 0) return "请先创建 Agent，再安装或选择技能。";
+  value = { ...value, a2aCardUrl: value.a2aCardUrl ?? "", a2aAuth: value.a2aAuth ?? "none", a2aSkills: value.a2aSkills ?? [] };
+  if (!["none", "bearer"].includes(value.a2aAuth) || !Array.isArray(value.a2aSkills) || value.a2aSkills.length > 64 || value.a2aSkills.some(id => !bounded(id, 1, 200))) return "A2A 认证方式或技能标识无效。";
+  if (value.kind === "a2a") {
+    if (!validA2aCardUrl(value.a2aCardUrl) || value.a2aCardUrl.trim().length > 2048) return "请填写有效的 Agent Card 地址（https，或本机回环 http）。";
+    if (value.qcaAgentId !== "" || value.qcaEnvironmentId !== "") return "外部 A2A Agent 不能带 QCA 标识。";
+    if (value.thinkingEffort !== null || value.skills.length > 0) return "外部 A2A Agent 不支持本地思考强度或技能绑定。";
+    if (isNew && value.modelId !== "a2a:remote") return "新建外部 A2A Agent 使用远端模型 a2a:remote。";
+    return null;
+  }
+  if (value.a2aCardUrl !== "" || value.a2aSkills.length > 0 || value.a2aAuth !== "none") return "本地与 QCA Agent 不能带 A2A 设置。";
   if (value.kind === "qca") {
     if (!/^agent_[A-Za-z0-9_-]{1,120}$/.test(value.qcaAgentId) || !/^env_[A-Za-z0-9_-]{1,120}$/.test(value.qcaEnvironmentId)) return "请填写远端 Agent 与环境标识。";
     if (value.thinkingEffort !== null || value.skills.length > 0) return "远端 Agent 不支持本地思考强度或技能绑定。";
@@ -118,12 +136,13 @@ export function parseAgent(payload: unknown): AgentRecord {
     (draft as unknown as Record<string, unknown>)[key] = structuredClone(payload[key]);
   }
   if (!validServiceProfile(draft.serviceProfile) || validateAgentDraft(draft, false)) throw invalidResponse();
-  return { ...draft, serviceProfile: draft.serviceProfile!, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled };
+  return { ...draft, serviceProfile: draft.serviceProfile!, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled, a2aTokenConfigured: payload.a2aTokenConfigured === true };
 }
 export function agentDraft(agent: AgentRecord | AgentDraft): AgentDraft {
   // A persisted-field allowlist also excludes editor state from untyped callers.
   const draft = emptyAgentDraft();
   for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
+    if (agent[key] === undefined && key.startsWith("a2a")) continue;
     (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : agent[key]);
   }
   return draft;

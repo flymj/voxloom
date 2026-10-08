@@ -85,6 +85,15 @@ function knowledgeSourceRef(sourceId: string): string {
   return `knowledge-source:${sourceId}`;
 }
 
+export const A2A_TOKEN_PATTERN = /^[\x21-\x7e]{8,4096}$/u;
+
+function a2aRef(ref: string): string {
+  if (!/^[A-Za-z0-9_.-]{1,128}\/[A-Za-z0-9_.-]{1,128}$/u.test(ref)) {
+    throw new Error("a2a token ref is invalid");
+  }
+  return `a2a:${ref}`;
+}
+
 export class CredentialStore {
   private constructor(private readonly path: string) {}
 
@@ -186,6 +195,34 @@ export class CredentialStore {
       const document = this.read();
       if (!(ref in document.values)) return;
       delete document.values[ref];
+      this.writeDocument(document);
+    });
+  }
+
+  /** External A2A Agent bearer tokens live under `a2a:<ownerAccountId>/<agentId>`. */
+  putA2aToken(ref: string, token: string): number {
+    const key = a2aRef(ref);
+    const normalized = token.trim();
+    if (!A2A_TOKEN_PATTERN.test(normalized)) throw new Error("a2a token is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value: normalized, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getA2aToken(ref: string): string | null {
+    return this.read().values[a2aRef(ref)]?.value ?? null;
+  }
+
+  deleteA2aToken(ref: string): void {
+    const key = a2aRef(ref);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
       this.writeDocument(document);
     });
   }

@@ -141,6 +141,7 @@ export class PersonalCollaborationStore {
   createCall(input: {
     userId: string; parentRequestId: string; parentToolCallId: string; callerOwnerAccountId: string; callerAgentId: string;
     target: { ownerAccountId: string; agentId: string }; chainId: string; depth: number; path: string[]; deadlineAt: number; now: number;
+    childKind?: "personal" | "a2a";
   }): { record: AgentCallRecord; created: boolean } {
     const userId = text(input.userId), parentRequestId = text(input.parentRequestId), parentToolCallId = text(input.parentToolCallId);
     const callerOwner = text(input.callerOwnerAccountId), callerAgent = text(input.callerAgentId);
@@ -148,6 +149,8 @@ export class PersonalCollaborationStore {
     const depth = int(input.depth, 1), deadlineAt = int(input.deadlineAt), now = int(input.now);
     if (depth > 16 || !Array.isArray(input.path) || input.path.length > 17) return fail("invalid_input");
     const path = input.path.map(entry => text(entry, 400));
+    const childKind = input.childKind ?? "personal";
+    if (childKind !== "personal" && childKind !== "a2a") return fail("invalid_input");
     return this.#db.transaction(() => {
       const existing = this.#db.query<CallRow, [string, string, string]>(
         "SELECT * FROM agent_calls WHERE user_id=? AND parent_request_id=? AND parent_tool_call_id=?").get(userId, parentRequestId, parentToolCallId);
@@ -160,8 +163,8 @@ export class PersonalCollaborationStore {
       const callId = randomUUID();
       this.#db.query(`INSERT INTO agent_calls(call_id,chain_id,user_id,parent_request_id,parent_tool_call_id,child_kind,child_request_id,remote_task_id,remote_context_id,
         caller_owner_account_id,caller_agent_id,target_owner_account_id,target_agent_id,depth,path_json,state,reason,result_text,question,deadline_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,'personal',NULL,NULL,NULL,?,?,?,?,?,?,'submitted',NULL,NULL,NULL,?,?,?)`)
-        .run(callId, chainId, userId, parentRequestId, parentToolCallId, callerOwner, callerAgent, targetOwner, targetAgent, depth, JSON.stringify(path), deadlineAt, now, now);
+        VALUES(?,?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?,?,'submitted',NULL,NULL,NULL,?,?,?)`)
+        .run(callId, chainId, userId, parentRequestId, parentToolCallId, childKind, callerOwner, callerAgent, targetOwner, targetAgent, depth, JSON.stringify(path), deadlineAt, now, now);
       return { record: callRecord(this.#byId(callId)!), created: true };
     }).immediate();
   }

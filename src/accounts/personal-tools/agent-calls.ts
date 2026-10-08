@@ -11,7 +11,17 @@ import {
 } from "./agent-call-protocol.ts";
 import { PersonalCollaborationError, type AgentCallRecord, type PersonalCollaborationStore } from "./collaboration-store.ts";
 
-export interface CallableAgent { ownerAccountId: string; agentId: string; revision: number; name: string; summary: string }
+export interface CallableAgent {
+  ownerAccountId: string; agentId: string; revision: number; name: string; summary: string;
+  /** Absent means "local" (a personal Agent run as a child task). */
+  kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer";
+}
+/** Outbound side for remote (A2A) Agents. Implementations record every state change in the store and call back through `wake`. */
+export interface RemoteAgentCalls {
+  start(input: { userId: string; callId: string; target: { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }; message: string; deadlineAt: number }): Promise<void>;
+  sendInput(callId: string, message: string): Promise<void>;
+  cancel(callId: string): Promise<void>;
+}
 type AgentKey = { ownerAccountId: string; agentId: string };
 const keyOf = (agent: AgentKey): string => `${agent.ownerAccountId}/${agent.agentId}`;
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
@@ -28,6 +38,7 @@ export interface AgentCallCoordinatorOptions {
   startChild(input: { userId: string; parent: { requestId: string; agent: AgentKey; deadlineAt: number }; callId: string; target: AgentKey; message: string }): Promise<{ childRequestId: string }>;
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
   cancelChild(userId: string, childRequestId: string): Promise<void>;
+  remote?: RemoteAgentCalls;
   now?: () => number;
 }
 export interface AgentCallParent {
@@ -37,7 +48,8 @@ export interface AgentCallParent {
 type EarlyEvent = { kind: "question"; question: string } | { kind: "final"; final: "completed" | "failed" | "cancelled"; resultText: string | null; reason: string | null };
 
 const fail = (code: AgentCallErrorCode): never => { throw new AgentCallError(code); };
-const settled = (state: AgentCallState): boolean => isTerminalCallState(state) || state === "input_required" || state === "auth_required";
+// "unknown" is settled too: the outcome of that submission will not change by waiting, and it is never resent.
+const settled = (state: AgentCallState): boolean => isTerminalCallState(state) || state === "input_required" || state === "auth_required" || state === "unknown";
 
 export class AgentCallCoordinator {
   readonly #o: AgentCallCoordinatorOptions;
@@ -87,7 +99,8 @@ export class AgentCallCoordinator {
       case "send_input": {
         if (!parent.isLive()) fail("agent_call_unavailable");
         const record = this.#own(parent, args.call_id);
-        if (record.state !== "input_required" || record.childRequestId === null) fail("agent_call_not_waiting");
+        const remote = record.childKind === "a2a";
+        if (record.state !== "input_required" || (remote ? record.remoteTaskId === null : record.childRequestId === null)) fail("agent_call_not_waiting");
         // A task accepts at most this many characters per answer; refuse before the call changes state.
         if (Array.from(args.message as string).length > CHILD_REPLY_MAX_CHARS) fail("agent_call_invalid_input");
         const now = this.#now();
@@ -95,7 +108,10 @@ export class AgentCallCoordinator {
           this.#o.store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "reply", text: args.message, now });
           this.#o.store.transition(record.callId, "running", { now });
         });
-        try { await this.#o.replyChild(parent.userId, record.childRequestId!, args.message); }
+        try {
+          if (remote) await (this.#o.remote ?? fail("agent_call_target_unavailable")).sendInput(record.callId, args.message);
+          else await this.#o.replyChild(parent.userId, record.childRequestId!, args.message);
+        }
         catch {
           // The child cannot take the answer (it ended or was revoked meanwhile): the call is over rather than silently stuck.
           this.#finishCall(record.callId, "failed", null, "child_reply_failed");
@@ -110,14 +126,17 @@ export class AgentCallCoordinator {
   // ------------------------------------------------------------------ call / dedup / limits
 
   async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, message: string, toolCallId: string): Promise<AgentCallRecord> {
-    const target = this.#resolveTarget(parent.userId, targetArg);
+    const agent = this.#resolveTarget(parent.userId, targetArg);
+    const target: AgentKey = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
+    const remote = agent.kind === "a2a";
+    if (remote && (this.#o.remote === undefined || !agent.a2aCardUrl)) fail("agent_call_target_unavailable");
     const store = this.#o.store;
     const existing = this.#guard(() => store.listByParent(parent.userId, parent.requestId)).find(record => record.parentToolCallId === toolCallId);
     const parentKey = keyOf(parent.agent), targetKey = keyOf(target);
     let created: { record: AgentCallRecord; created: boolean };
     if (existing !== undefined) {
       // A replay must never start a second child, whatever the budget says now.
-      created = this.#guard(() => store.createCall(this.#callInput(parent, target, existing.chainId, existing.depth, existing.path, existing.deadlineAt, toolCallId)));
+      created = this.#guard(() => store.createCall(this.#callInput(parent, target, existing.chainId, existing.depth, existing.path, existing.deadlineAt, toolCallId, remote)));
     } else {
       const own = this.#guard(() => store.findByChild(parent.requestId));
       const chainId = own?.chainId ?? parent.requestId;
@@ -127,7 +146,7 @@ export class AgentCallCoordinator {
       if (this.#guard(() => store.childCount(parent.requestId)) >= AGENT_CALL_LIMITS.maxChildrenPerTask) fail("agent_call_budget_exceeded");
       if (this.#guard(() => store.chainSize(chainId)) >= AGENT_CALL_LIMITS.maxChainTasks) fail("agent_call_budget_exceeded");
       if ((own?.path ?? [parentKey]).includes(targetKey)) fail("agent_call_cycle");
-      created = this.#guard(() => store.createCall(this.#callInput(parent, target, chainId, depth, path, own?.deadlineAt ?? parent.deadlineAt(), toolCallId)));
+      created = this.#guard(() => store.createCall(this.#callInput(parent, target, chainId, depth, path, own?.deadlineAt ?? parent.deadlineAt(), toolCallId, remote)));
     }
     const record = created.record;
     if (!created.created) return record;
@@ -135,6 +154,14 @@ export class AgentCallCoordinator {
     this.#starting += 1;
     try {
       this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message, now: this.#now() }));
+      if (remote) {
+        // The remote task id arrives with its first event; the adapter records every transition itself (and never resends).
+        try {
+          await this.#o.remote!.start({ userId: parent.userId, callId: record.callId, message, deadlineAt,
+            target: { ...target, cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none" } });
+        } catch { this.#markUnknown(record.callId); }
+        return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");
+      }
       const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, deadlineAt }, callId: record.callId, target, message });
       this.#guard(() => { store.bindChild(record.callId, child.childRequestId, this.#now()); store.transition(record.callId, "running", { now: this.#now() }); });
       this.#replayEarly(record.callId, child.childRequestId);
@@ -144,21 +171,21 @@ export class AgentCallCoordinator {
     return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");
   }
 
-  #callInput(parent: AgentCallParent, target: AgentKey, chainId: string, depth: number, path: string[], deadlineAt: number, toolCallId: string) {
+  #callInput(parent: AgentCallParent, target: AgentKey, chainId: string, depth: number, path: string[], deadlineAt: number, toolCallId: string, remote = false) {
     return { userId: parent.userId, parentRequestId: parent.requestId, parentToolCallId: toolCallId, callerOwnerAccountId: parent.agent.ownerAccountId,
-      callerAgentId: parent.agent.agentId, target, chainId, depth, path, deadlineAt, now: this.#now() };
+      callerAgentId: parent.agent.agentId, target, chainId, depth, path, deadlineAt, now: this.#now(), ...(remote ? { childKind: "a2a" as const } : {}) };
   }
 
-  #resolveTarget(userId: string, target: { agent_id: string; owner_account_id?: string }): AgentKey {
+  #resolveTarget(userId: string, target: { agent_id: string; owner_account_id?: string }): CallableAgent {
     const matches = this.#o.callableAgents(userId).filter(agent => agent.agentId === target.agent_id
       && (target.owner_account_id === undefined || agent.ownerAccountId === target.owner_account_id));
     if (matches.length === 0) return fail("agent_call_not_permitted");
     if (matches.length > 1) {
       const mine = matches.filter(agent => agent.ownerAccountId === userId);
       if (mine.length !== 1) return fail("agent_call_invalid_input");
-      return { ownerAccountId: mine[0]!.ownerAccountId, agentId: mine[0]!.agentId };
+      return mine[0]!;
     }
-    return { ownerAccountId: matches[0]!.ownerAccountId, agentId: matches[0]!.agentId };
+    return matches[0]!;
   }
 
   // ------------------------------------------------------------------ wait / cancel
@@ -202,8 +229,9 @@ export class AgentCallCoordinator {
   async #cancel(parent: AgentCallParent, record: AgentCallRecord): Promise<AgentCallStatus> {
     if (isTerminalCallState(record.state)) return this.#status(record);
     this.#appendCancel(record);
-    if (record.childRequestId === null) { this.#finishCall(record.callId, "cancelled", null, "caller_cancelled"); return this.#status(this.#own(parent, record.callId)); }
-    try { await this.#o.cancelChild(parent.userId, record.childRequestId); } catch { /* the revocation below stays authoritative */ }
+    const remote = record.childKind === "a2a";
+    if (remote ? record.remoteTaskId === null : record.childRequestId === null) { this.#finishCall(record.callId, "cancelled", null, "caller_cancelled"); return this.#status(this.#own(parent, record.callId)); }
+    try { await this.#cancelOne(parent.userId, record); } catch { /* the revocation below stays authoritative */ }
     let current = this.#own(parent, record.callId);
     if (!isTerminalCallState(current.state)) {
       // Give the child a moment to confirm; the caller asked for cancellation, so it is final either way.
@@ -244,7 +272,7 @@ export class AgentCallCoordinator {
     try { records = this.#o.store.activeChildren(parentRequestId).filter(record => record.userId === userId); } catch { return; }
     await Promise.all(records.map(async record => {
       this.#appendCancel(record);
-      if (record.childRequestId !== null) { try { await this.#o.cancelChild(userId, record.childRequestId); } catch { /* best effort */ } }
+      try { await this.#cancelOne(userId, record); } catch { /* best effort */ }
       this.#wake(record.callId);
     }));
   }
@@ -274,6 +302,18 @@ export class AgentCallCoordinator {
     } catch (error) { if (!(error instanceof PersonalCollaborationError)) throw error; }
     this.#wake(callId);
   }
+
+  async #cancelOne(userId: string, record: AgentCallRecord): Promise<void> {
+    if (record.childKind === "a2a") await this.#o.remote?.cancel(record.callId);
+    else if (record.childRequestId !== null) await this.#o.cancelChild(userId, record.childRequestId);
+  }
+
+  #markUnknown(callId: string): void {
+    try { this.#o.store.transition(callId, "unknown", { now: this.#now(), reason: "submission_unknown" }); } catch (error) { if (!(error instanceof PersonalCollaborationError)) throw error; }
+  }
+
+  /** Wakes blocked waits of one call; used by remote adapters after they record a state change. */
+  wake(callId: string): void { this.#wake(callId); }
 
   #appendCancel(record: AgentCallRecord): void {
     try { this.#o.store.appendMessage({ callId: record.callId, userId: record.userId, direction: "to_child", purpose: "cancel", text: "cancel", now: this.#now() }); } catch { /* best effort */ }

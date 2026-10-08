@@ -114,6 +114,40 @@ describe("registry", () => {
     expect(registry.getAgentRevision(created.agentId, 3)?.thinkingEffort).toBeNull();
   });
 
+  test("persists an external A2A Agent and migrates v57 rows to carry empty A2A columns", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v57-a2a-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const first = Registry.open(path);
+    const local = first.createAgent({ displayName: "Legacy", modelId: "fixture:model" });
+    const created = first.createAgent({
+      displayName: "Remote A2A", modelId: "a2a:remote", capabilityPacks: ["assistant"], kind: "a2a",
+      a2aCardUrl: "https://agent.example.com/.well-known/agent-card.json", a2aAuth: "bearer", a2aSkills: ["summarize"],
+    });
+    expect(created).toMatchObject({ kind: "a2a", a2aAuth: "bearer", a2aSkills: ["summarize"], skills: [] });
+    const updated = first.updateAgent(created.agentId, 1, { a2aCardUrl: "http://127.0.0.1:9000/card.json", a2aAuth: "none", a2aSkills: [] });
+    expect(updated).toMatchObject({ revision: 2, a2aCardUrl: "http://127.0.0.1:9000/card.json", a2aAuth: "none", a2aSkills: [] });
+    expect(first.getAgentRevision(created.agentId, 1)).toMatchObject({ a2aAuth: "bearer", a2aSkills: ["summarize"] });
+    expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "http://example.com/card" })).toThrow();
+    expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a" })).toThrow();
+    expect(() => first.createAgent({ displayName: "Bad", modelId: "fixture:model", a2aCardUrl: "https://agent.example.com/c" })).toThrow();
+    expect(() => first.updateAgent(local.agentId, 1, { kind: "a2a", a2aCardUrl: "https://agent.example.com/c" })).not.toThrow();
+    expect(canFrontConversation({ kind: "a2a" })).toBe(false);
+    first.close();
+    const legacy = new Database(path, { strict: true });
+    for (const table of ["agents", "agent_revisions"]) {
+      legacy.exec(`ALTER TABLE ${table} DROP COLUMN a2a_card_url; ALTER TABLE ${table} DROP COLUMN a2a_auth; ALTER TABLE ${table} DROP COLUMN a2a_skills_json;`);
+    }
+    legacy.exec("UPDATE schema_meta SET version=57 WHERE singleton=1; UPDATE agents SET kind='local'; UPDATE agent_revisions SET kind='local';");
+    legacy.close();
+    const upgraded = Registry.open(path);
+    registries.push(upgraded);
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    expect(REGISTRY_SCHEMA_VERSION).toBe(58);
+    expect(upgraded.getAgent(created.agentId)).toMatchObject({ a2aCardUrl: "", a2aAuth: "none", a2aSkills: [] });
+    expect(upgraded.getAgentRevision(created.agentId, 1)).toMatchObject({ a2aCardUrl: "", a2aAuth: "none" });
+  });
+
   test("migrates v41 thinking effort columns with null defaults and stable continuity", () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v41-thinking-"));
     roots.push(root);

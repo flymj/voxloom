@@ -685,3 +685,21 @@ test("binding a non-self KB ref requires a source the account can resolve", () =
   const renamed = service.updateAgent(agent.agentId, agent.revision, { displayName: "Renamed", knowloomKbs: ["u:mine/kb_1"] });
   expect(renamed.knowloomKbs).toEqual(["u:mine/kb_1"]);
 });
+
+test("A2A tokens are write-only, scoped to a2a Agents and reported as configured", () => {
+  const { service, registry, credentials } = fixture();
+  const local = service.createAgent({ displayName: "L", modelId: "m" });
+  const remote = service.createAgent({ displayName: "R", modelId: "a2a:remote", capabilityPacks: ["assistant"], kind: "a2a", a2aCardUrl: "https://a.example.com/c", a2aAuth: "bearer" });
+  expect(() => service.putA2aToken(local.agentId, "secret-token-1234")).toThrow("not found");
+  expect(() => service.deleteA2aToken("missing")).toThrow("not found");
+  expect(service.agentView(remote).a2aTokenConfigured).toBe(false);
+  expect(service.putA2aToken(remote.agentId, "secret-token-1234")).toEqual({ a2aTokenConfigured: true });
+  expect(credentials.getA2aToken(`platform/${remote.agentId}`)).toBe("secret-token-1234");
+  const view = service.listAgentViews().find(item => item.agentId === remote.agentId)!;
+  expect(view.a2aTokenConfigured).toBe(true);
+  expect(JSON.stringify(view)).not.toContain("secret-token-1234");
+  expect(service.listAgentViews().find(item => item.agentId === local.agentId)!.a2aTokenConfigured).toBe(false);
+  expect(service.deleteA2aToken(remote.agentId)).toEqual({ a2aTokenConfigured: false });
+  expect(credentials.getA2aToken(`platform/${remote.agentId}`)).toBeNull();
+  registry.close();
+});

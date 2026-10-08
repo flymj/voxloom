@@ -15,6 +15,29 @@ import {
 } from "../src/domain.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 
+describe("a2a agent kind", () => {
+  const base = { displayName: "R", modelId: "a2a:remote", capabilityPacks: ["assistant"], kind: "a2a" };
+  test("requires an https (or loopback http) card URL and refuses other identities", () => {
+    const ok = (extra: object) => agentCreateSchema.safeParse({ ...base, ...extra }).success;
+    expect(ok({ a2aCardUrl: "https://a.example.com/card.json" })).toBe(true);
+    expect(ok({ a2aCardUrl: "http://localhost:8080/card.json" })).toBe(true);
+    expect(ok({ a2aCardUrl: "http://127.0.0.1/card.json" })).toBe(true);
+    expect(ok({ a2aCardUrl: "http://a.example.com/card.json" })).toBe(false);
+    expect(ok({ a2aCardUrl: "ftp://a.example.com/x" })).toBe(false);
+    expect(ok({})).toBe(false);
+    expect(ok({ a2aCardUrl: "https://a.example.com/c", qcaAgentId: "agent_x" })).toBe(false);
+    expect(ok({ a2aCardUrl: "https://a.example.com/c", thinkingEffort: "high" })).toBe(false);
+    expect(ok({ a2aCardUrl: "https://a.example.com/c", skills: [{ name: "x", digest: "a".repeat(64) }] })).toBe(false);
+    expect(ok({ a2aCardUrl: "https://a.example.com/c", a2aAuth: "basic" })).toBe(false);
+  });
+  test("local and qca agents must not carry A2A settings", () => {
+    expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m", a2aCardUrl: "https://a.example.com/c" }).success).toBe(false);
+    expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m", a2aAuth: "bearer" }).success).toBe(false);
+    expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m", a2aSkills: ["s"] }).success).toBe(false);
+    expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m" }).success).toBe(true);
+  });
+});
+
 describe("domain boundary", () => {
   test("resolves every persistent path below the selected data directory", () => {
     const paths = resolvePaths("/tmp/voxloom-domain-test");
