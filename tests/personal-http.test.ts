@@ -81,6 +81,8 @@ async function fixture() {
     decideApproval: async (...args) => record("decideApproval", args, task),
     cancelTask: async (...args) => record("cancelTask", args, undefined),
     trace: async (...args) => record("trace", args, { taskId, steps: [], nextAfter: 0, hasMore: false, total: 0 }),
+    collaboration: async (...args) => record("collaboration" as keyof PersonalHttpService, args, { calls: [], messages: [], artifacts: [], evidence: [] }),
+    artifactDownload: async (...args) => record("artifactDownload" as keyof PersonalHttpService, args, { name: "报告 v1.md", mediaType: "text/markdown", bytes: new TextEncoder().encode("# body") }),
     channelPublishState: async (...args) => record("channelPublishState", args, publishState),
     publishChannelResult: async (...args) => record("publishChannelResult", args, publishState),
   };
@@ -827,6 +829,70 @@ test("the trace read is owner-scoped, takes only canonical after/limit, and retu
     expect(result.status).toBe(503);
     expect(await result.text()).not.toMatch(/admissionRef|\/root/);
   }
+});
+
+test("the collaboration read is owner-scoped, strict, and returns the detail shape", async () => {
+  const f = await fixture();
+  const callId = "77777777-7777-4777-8777-777777777777", rev = "88888888-8888-4888-8888-888888888888";
+  const detail = {
+    calls: [{ callId, direction: "child", counterpartRequestId: otherId, targetAgentId: "beta", targetOwnerAccountId: f.bob.user.userId, childKind: "personal", state: "running", depth: 1,
+      deadlineAt: 2_000, reason: null, createdAt: 1_000, updatedAt: 1_500, externalRefs: [] }],
+    messages: [{ messageId: "99999999-9999-4999-8999-999999999999", callId, direction: "to_child", purpose: "request", seq: 1, createdAt: 1_000,
+      parts: [{ kind: "text", text: "hi" }, { kind: "data", data: { a: 1 } }, { kind: "artifact_ref", revision_id: rev, name: "n", artifact_kind: "json" }] }],
+    artifacts: [{ artifactId: rev, revisionId: rev, kind: "text", name: "n", description: "", mediaType: "text/plain", sizeBytes: 2, sha256: "c".repeat(64), origin: "self", state: "available",
+      createdAt: 1_000, supersedesRevisionId: null, derivedFromRevisionId: null, source: null }],
+    evidence: [{ revisionId: rev, available: true, name: "n" }, { revisionId: otherId, available: false }],
+  };
+  f.recorder.reply = (call) => (call.method as string) === "collaboration" ? detail : undefined;
+  const path = tasks + `/${taskId}/collaboration`;
+  const ok = await response(f.http, request(f.alice, path));
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toEqual(detail);
+  expect(f.calls.at(-1)).toEqual({ method: "collaboration", args: [f.alice.user.userId, taskId] });
+  const before = f.calls.length;
+  expect((await response(f.http, request(f.alice, path + "?x=1"))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, path, "POST", {}))).status).toBe(404);
+  expect((await response(f.http, request(f.alice, tasks + "/NOT-A-UUID/collaboration"))).status).toBe(400);
+  expect((await response(f.http, request(null, path))).status).toBe(401);
+  expect(f.calls.length).toBe(before);
+  // Unknown part kinds and extra fields fail closed.
+  for (const wrong of [{ ...detail, messages: [{ ...detail.messages[0], parts: [{ kind: "html", html: "<b>" }] }] }, { ...detail, calls: [{ ...detail.calls[0], remoteCardUrl: "https://x" }] }, { ...detail, path: "/root" }]) {
+    f.recorder.reply = (call) => (call.method as string) === "collaboration" ? wrong : undefined;
+    const bad = await response(f.http, request(f.alice, path));
+    expect(bad.status).toBe(503);
+    expect(await bad.text()).not.toMatch(/html|remoteCardUrl|\/root/);
+  }
+  // A task of someone else is the service's NOT_FOUND, exactly like the other task routes.
+  f.recorder.reply = (call) => { if ((call.method as string) === "collaboration") throw new PersonalControlError("NOT_FOUND"); return undefined; };
+  expect((await response(f.http, request(f.alice, path))).status).toBe(404);
+});
+
+test("the artifact download is an attachment with safe headers; an unreadable revision is the service's NOT_FOUND", async () => {
+  const f = await fixture();
+  const rev = "88888888-8888-4888-8888-888888888888";
+  const path = tasks + `/${taskId}/artifacts/${rev}`;
+  const ok = await response(f.http, request(f.alice, path));
+  expect(ok.status).toBe(200);
+  expect(await ok.text()).toBe("# body");
+  expect(ok.headers.get("content-type")).toBe("text/markdown");
+  expect(ok.headers.get("content-disposition")).toBe(`attachment; filename="_v1.md"; filename*=UTF-8''%E6%8A%A5%E5%91%8A%20v1.md`);
+  expect(f.calls.at(-1)).toEqual({ method: "artifactDownload", args: [f.alice.user.userId, taskId, rev] });
+  // A hostile stored media type or name never reaches a header unfiltered.
+  f.recorder.reply = (call) => (call.method as string) === "artifactDownload" ? { name: 'a"\r\nx: y/../../b', mediaType: "text/html; charset=utf-8\r\nSet-Cookie: a=b", bytes: new Uint8Array([1]) } : undefined;
+  const hostile = await response(f.http, request(f.alice, path));
+  expect(hostile.headers.get("content-type")).toBe("application/octet-stream");
+  expect(hostile.headers.get("content-disposition")).toMatch(/^attachment; filename="[A-Za-z0-9._-]+"; filename\*=UTF-8''[A-Za-z0-9%._-]+$/);
+  expect(hostile.headers.get("set-cookie")).toBeNull();
+  const before = f.calls.length;
+  expect((await response(f.http, request(f.alice, path, "POST", {}))).status).toBe(404);
+  expect((await response(f.http, request(f.alice, tasks + `/${taskId}/artifacts/NOT-A-UUID`))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, path + "?x=1"))).status).toBe(400);
+  expect((await response(f.http, request(null, path))).status).toBe(401);
+  expect(f.calls.length).toBe(before);
+  f.recorder.reply = (call) => { if ((call.method as string) === "artifactDownload") throw new PersonalControlError("NOT_FOUND"); return undefined; };
+  const missing = await response(f.http, request(f.alice, path));
+  expect(missing.status).toBe(404);
+  expect(missing.headers.get("content-disposition")).toBeNull();
 });
 
 test("the publish routes are owner-scoped, strict about the body, and return a strict state", async () => {

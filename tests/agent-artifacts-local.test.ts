@@ -277,3 +277,51 @@ test("f: structured data renders into the callee's input as a JSON block", async
   expect(seen).toContain("```json");
   expect(seen).toContain('\\"ticket\\": \\"T-42\\"');
 }, 60_000);
+
+test("g: request and result messages carry structured parts; the collaboration detail resolves evidence and serves downloads", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "art.publish", args: { kind: "text", name: "evidence", text: "EVIDENCE-TEXT" } },
+    { tool: "call", args: results => ({ target: target(f, "BETA"), message: REQ, data: { ticket: "T-42" }, artifacts: [revisionIn(results[0])] }) },
+  ];
+  f.scripts.BETA = [{ tool: "art.publish", args: { kind: "json", name: "findings", data: { ok: true } } }];
+  f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  // The report cites the handed-over revision and one nobody can read.
+  const ghost = "99999999-9999-4999-8999-999999999999";
+  await f.until(aId, v => v.status === "completed");
+  const evidenceRev = revisionIn(f.results("ALPHA")[0]);
+  const call = f.calls(aId)[0]!;
+  const messages = f.side.collaboration().listMessages(USER, call.callId, 10);
+  const request = messages.find(m => m.purpose === "request")!;
+  expect(request.parts).toEqual([
+    { kind: "text", text: REQ }, { kind: "data", data: { ticket: "T-42" } },
+    { kind: "artifact_ref", revision_id: evidenceRev, artifact_id: expect.any(String), name: "evidence", artifact_kind: "text" },
+  ]);
+  expect(request.text).toContain("结构化数据（JSON）"); // the rendered model input is kept
+  const result = messages.find(m => m.purpose === "result")!;
+  expect(result.parts[0]).toEqual({ kind: "text", text: "B-RESULT" });
+  expect(result.parts[1]).toMatchObject({ kind: "artifact_ref", name: "findings", artifact_kind: "json" });
+
+  const detail = await f.service.collaboration(USER, aId);
+  expect(detail.calls).toMatchObject([{ callId: call.callId, direction: "child", counterpartRequestId: call.childRequestId, state: "completed", depth: 1, childKind: "personal", externalRefs: [] }]);
+  expect(detail.messages.map(m => m.purpose)).toEqual(["request", "result"]);
+  expect(detail.artifacts.map(a => [a.name, a.origin]).sort()).toEqual([["evidence", "self"], ["findings", "child"]]);
+  const childDetail = await f.service.collaboration(USER, call.childRequestId!);
+  expect(childDetail.calls).toMatchObject([{ direction: "parent", counterpartRequestId: aId }]);
+  // Evidence is scanned from readable text revisions (the report text is not stored here, so publish one that cites both ids).
+  const store = f.service.artifactStore()!;
+  store.publish({ userId: USER, producerRequestId: aId, kind: "text", name: "cites", mediaType: "text/plain",
+    content: { text: `see revision_id=${evidenceRev} and revision_id=${ghost}` }, now: Date.now() });
+  const withEvidence = await f.service.collaboration(USER, aId);
+  expect(withEvidence.evidence).toEqual([{ revisionId: evidenceRev, available: true, name: "evidence" }, { revisionId: ghost, available: false }]);
+
+  const file = await f.service.artifactDownload(USER, aId, evidenceRev);
+  expect(new TextDecoder().decode(file.bytes)).toBe("EVIDENCE-TEXT");
+  expect(file).toMatchObject({ name: "evidence", mediaType: "text/plain" });
+  // Not readable by the task, or not the owner's task: the same NOT_FOUND.
+  await expect(f.service.artifactDownload(USER, call.childRequestId!, ghost)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.artifactDownload("22222222-2222-4222-8222-222222222222", aId, evidenceRev)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.collaboration("22222222-2222-4222-8222-222222222222", aId)).rejects.toMatchObject({ code: "NOT_FOUND" });
+}, 60_000);

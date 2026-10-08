@@ -9,6 +9,7 @@ import { publishSection, type PublishInput } from "./publish.ts";
 import { loadTrace, tracePanel, traceReasons, traceStepNode, type TraceLoader } from "./trace.ts";
 import type { EventLoader } from "./event-stream.ts";
 import { streamPanel } from "./stream-view.ts";
+import { collaborationPanel, linkedText, type CollaborationOptions } from "./collaboration.ts";
 
 /** Owner commands. Absent (or a revoked / unavailable task): the detail is read-only. */
 export interface TaskActions {
@@ -18,7 +19,7 @@ export interface TaskActions {
   /** Open another page of the Console (the account page). */
   go(hash: string): void;
 }
-export type DetailTab = "result" | "process" | "telemetry";
+export type DetailTab = "result" | "process" | "collab" | "telemetry";
 type Approval = TaskView["approvals"][number];
 
 const approvalStates = { pending: "待确认", approved: "已批准", consumed: "已使用", rejected: "已拒绝" };
@@ -60,7 +61,7 @@ function reasonNodes(trace: TraceInput | undefined, automatic = false): HTMLElem
   return [row, box];
 }
 
-function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput): HTMLElement {
+function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput, onRevision?: (revisionId: string) => void): HTMLElement {
   switch (task.state) {
     case "waiting_for_input": {
       const card = el("section", "action-needed");
@@ -110,7 +111,10 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: 
       }
       const label = el("div", "result-label");
       label.append(el("span", "", "任务结果"), el("span", "", "本轮运行已结束 · " + relativeTime(task.result.completedAt)));
-      card.append(label, el("p", "result-text", task.result.text)); return card;
+      const body = el("p", "result-text");
+      // `revision_id=<uuid>` in the report opens the artifact row in 协作 when that tab exists.
+      if (onRevision) body.append(...linkedText(task.result.text, onRevision)); else body.textContent = task.result.text;
+      card.append(label, body); return card;
     }
     case "failed": case "cancelled": {
       const card = el("div", "result");
@@ -205,8 +209,8 @@ function operationNodes(task: TaskView): HTMLElement[] {
   return [box];
 }
 
-function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput, publish?: PublishInput): HTMLElement[] {
-  const nodes: HTMLElement[] = [stateCard(task, live, actions, trace), ...operationNodes(task)];
+function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput, publish?: PublishInput, onRevision?: (revisionId: string) => void): HTMLElement[] {
+  const nodes: HTMLElement[] = [stateCard(task, live, actions, trace, onRevision), ...operationNodes(task)];
   const publishing = live ? publishSection(task, publish) : null; if (publishing) nodes.push(publishing);
   if (task.revokedAt !== null) nodes.push(note("请求授权已撤销；此记录不能证明执行已取消或完成。", "hint revoked-note"));
   const request = el("details", "request"); request.append(el("summary", "", "查看我发出的原始请求"), el("p", "", task.input)); nodes.push(request);
@@ -273,7 +277,9 @@ function panelOptions(events: EventsInput, showQuestion: boolean, initial?: stri
 export interface TraceInput { load: TraceLoader; alive(): boolean }
 /** Live run events of a still-running task; `onTerminal` fires once when the log reaches its end. Absent: no live panel. */
 export interface EventsInput { load: EventLoader; alive(): boolean; onTerminal(): void; followMs?: number }
-export interface DetailOptions { caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; events?: EventsInput; publish?: PublishInput }
+/** What the 协作 tab needs; absent (or a task without `collaboration`): no tab. */
+export type CollaborationInput = Omit<CollaborationOptions, "live"> & { load(): Promise<unknown> };
+export interface DetailOptions { collaboration?: CollaborationInput; caller: string; agentName: string | undefined; tab: DetailTab; onTab(tab: DetailTab): void; actions: TaskActions; interactive: boolean; trace?: TraceInput; events?: EventsInput; publish?: PublishInput }
 /** The right-hand detail: head, meta, tabs. Both tab bodies are built once, so a reply draft survives a tab switch. */
 export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[] {
   const live = options.interactive && task.revokedAt === null && task.state !== "unavailable";
@@ -285,21 +291,28 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const steps = options.trace ? tracePanel(options.trace.load, { live: liveStates.includes(task.state), alive: options.trace.alive, taskId: task.id }) : null;
   // The waiting_for_input card shows the question next to the reply box; the panel must not say it a second time. A running task's card text area becomes the panel, so the panel seeds the card's copy and the first paint already names the state.
   const stream = options.events && live && liveStates.includes(task.state) ? streamPanel(options.events.load, panelOptions(options.events, task.state !== "waiting_for_input", task.state === "running" ? stateEvents[task.state][0] : undefined)) : null;
-  const resultBase = resultNodes(task, live, options.actions, options.trace, options.publish);
+  const collab = options.collaboration && task.collaboration !== null ? collaborationPanel(options.collaboration.load, { ...options.collaboration, live: liveStates.includes(task.state) }) : null;
+  // A revision token in the report switches to 协作 and reveals the row.
+  let openRevision: ((revisionId: string) => void) | undefined;
+  const resultBase = resultNodes(task, live, options.actions, options.trace, options.publish, collab === null ? undefined : id => openRevision?.(id));
   // A running task's static progress line says less than the live panel, so the panel takes the card's text area; the card shell and the owner actions keep their place. Queued and waiting states keep their copy: it names what the panel cannot.
   if (stream !== null && task.state === "running") resultBase[0]!.replaceChildren(stream.node);
-  const panels: Record<DetailTab, HTMLElement[]> = { result: stream === null || task.state === "running" ? resultBase : [resultBase[0]!, stream.node, ...resultBase.slice(1)], process: processNodes(task, options.caller, options.agentName), telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };
+  const panels: Record<DetailTab, HTMLElement[]> = { result: stream === null || task.state === "running" ? resultBase : [resultBase[0]!, stream.node, ...resultBase.slice(1)], process: processNodes(task, options.caller, options.agentName), collab: collab ? [collab.node] : [], telemetry: steps ? [steps.node] : [note("此任务没有可用的执行轨迹。")] };
   const body = el("div", "task-body"), tabs = el("div", "detail-tabs");
   body.id = "task-tabpanel"; body.setAttribute("role", "tabpanel");
   tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "任务详情视图");
-  const buttons = new Map<DetailTab, HTMLButtonElement>(), order: DetailTab[] = ["result", "process", "telemetry"];
+  const buttons = new Map<DetailTab, HTMLButtonElement>(), order: DetailTab[] = collab ? ["result", "process", "collab", "telemetry"] : ["result", "process", "telemetry"];
   const show = (tab: DetailTab) => {
     body.replaceChildren(...panels[tab]); body.setAttribute("aria-labelledby", "task-tab-" + tab);
     if (tab === "telemetry") steps?.start();
+    if (tab === "collab") collab?.start();
     if (tab === "result") stream?.start();
     for (const [key, item] of buttons) { item.className = key === tab ? "active" : ""; item.setAttribute("aria-selected", String(key === tab)); item.setAttribute("tabindex", key === tab ? "0" : "-1"); }
   };
-  for (const [key, label] of [["result", "任务与结果"], ["process", "执行过程"], ["telemetry", "Telemetry"]] as const) {
+  openRevision = id => { options.onTab("collab"); show("collab"); collab?.reveal(id); buttons.get("collab")?.focus(); };
+  const labels: Record<DetailTab, string> = { result: "任务与结果", process: "执行过程", collab: "协作", telemetry: "Telemetry" };
+  for (const key of order) {
+    const label = labels[key];
     const item = button(label, () => { options.onTab(key); show(key); }, "");
     item.id = "task-tab-" + key; item.setAttribute("role", "tab"); item.setAttribute("aria-controls", body.id);
     item.addEventListener("keydown", (event: KeyboardEvent) => {
@@ -311,7 +324,7 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
     });
     buttons.set(key, item); tabs.append(item);
   }
-  show(options.tab);
+  show(order.includes(options.tab) ? options.tab : "result");
   const marked = task.rehearsal ? [note("演练任务：使用示例数据，不会连接 DWS，也不会执行任何真实操作。", "hint rehearsal-note")] : [];
   const title = el("h2", "", task.title || "（未命名任务）"); title.title = task.title;
   return [top, title, ...marked, meta, tabs, body];

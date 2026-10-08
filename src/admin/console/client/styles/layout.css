@@ -311,6 +311,23 @@
 .operation-created { margin: 4px 0; }
 .operation-json pre { max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-size: 10px; }
 .task-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+/* 协作 tab: call tree, message timeline, artifacts, evidence. Compact like 执行过程. */
+.collab-section { margin-bottom: 16px; }
+.collab-section h4 { margin: 0 0 6px; font-size: 11px; color: var(--muted); }
+.collab-section h5 { margin: 8px 0 4px; font-size: 11px; }
+.collab-calls, .collab-messages, .collab-artifact-list, .collab-evidence-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.collab-call, .collab-artifact { padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; }
+.collab-call-head, .collab-artifact-head, .collab-evidence-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.collab-call-facts, .collab-artifact-facts, .collab-self { color: var(--muted); font-size: 10px; margin-top: 2px; }
+.collab-message { padding: 4px 0 4px 8px; border-left: 2px solid var(--line); font-size: 11px; }
+.collab-text { margin: 2px 0; white-space: pre-wrap; word-break: break-word; }
+.collab-artifact.highlight { outline: 2px solid var(--accent); }
+.chip { display: inline-flex; align-items: center; margin: 2px 4px 2px 0; padding: 1px 8px; border: 1px solid var(--line); border-radius: 10px; font-size: 10px; background: transparent; color: inherit; }
+button.chip { cursor: pointer; }
+.chip.unavailable, .chip.external { color: var(--muted); }
+.rev-link { text-decoration: underline; word-break: break-all; }
+.rev-short { font-size: 10px; }
+.collab-sub { margin-top: 6px; }
 .process-section { margin-bottom: 18px; }
 .process-section > h3 { margin: 0 0 8px; font-size: 11px; color: var(--muted); }
 .process-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 14px; margin: 0; font-size: 11px; line-height: 1.7; }

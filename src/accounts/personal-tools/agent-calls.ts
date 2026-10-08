@@ -11,7 +11,7 @@ import {
   type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus,
 } from "./agent-call-protocol.ts";
 import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
-import { PersonalCollaborationError, type AgentCallRecord, type PersonalCollaborationStore } from "./collaboration-store.ts";
+import { PersonalCollaborationError, type AgentCallRecord, type MessagePart, type PersonalCollaborationStore } from "./collaboration-store.ts";
 
 export interface CallableAgent {
   ownerAccountId: string; agentId: string; revision: number; name: string; summary: string;
@@ -144,7 +144,7 @@ export class AgentCallCoordinator {
         if (Array.from(text).length > CHILD_REPLY_MAX_CHARS) fail("agent_call_invalid_input");
         const now = this.#now();
         this.#guard(() => {
-          this.#o.store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "reply", text: text + this.#outboundLines(revisions, attachments), now });
+          this.#o.store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "reply", text: text + this.#outboundLines(revisions, attachments), parts: this.#outboundParts(parent, args.message, args.data, revisions), now });
           this.#o.store.transition(record.callId, "running", { now });
         });
         try {
@@ -202,7 +202,8 @@ export class AgentCallCoordinator {
     this.#starting += 1;
     try {
       attachments = remote ? this.#attachments(parent, revisions, record.callId) : [];
-      this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message + this.#outboundLines(revisions, attachments), now: this.#now() }));
+      this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message + this.#outboundLines(revisions, attachments),
+        parts: this.#outboundParts(parent, rawMessage, data, revisions), now: this.#now() }));
       if (remote) {
         // Persist where the call goes before anything is sent, so a restarted parent can rebuild its client (a failure here sends nothing).
         store.recordRemoteTarget(record.callId, { cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none" }, this.#now());
@@ -269,6 +270,18 @@ export class AgentCallCoordinator {
   /** The attachments as the collaboration log records them (names and revision ids, never links or contents). */
   #outboundLines(revisions: string[], attachments: RemoteAttachment[]): string {
     return attachments.map((item, i) => `\n附件：${item.name} revision_id=${revisions[i]}（${item.kind === "file" ? "raw" : item.kind}）`).join("");
+  }
+  /** Structured parts of an outbound message: the original text, `data` as data, handed-over revisions as references (the rendered `text` stays the model input). */
+  #outboundParts(parent: AgentCallParent, rawMessage: string, data: Record<string, unknown> | undefined, revisions: string[]): MessagePart[] {
+    const parts: MessagePart[] = [{ kind: "text", text: rawMessage }];
+    if (data !== undefined) parts.push({ kind: "data", data });
+    const artifacts = this.#o.artifacts;
+    for (const id of revisions) {
+      const found = artifacts === undefined ? null : this.#guard(() => artifacts.describe(parent.requestId, id));
+      parts.push(found === null ? { kind: "artifact_ref", revision_id: id }
+        : { kind: "artifact_ref", revision_id: id, artifact_id: found.artifactId, name: found.name, artifact_kind: found.kind });
+    }
+    return parts;
   }
   #artifactLines(parent: AgentCallParent, revisions: string[]): string {
     const artifacts = this.#o.artifacts;
@@ -413,11 +426,18 @@ export class AgentCallCoordinator {
     this.#wake(record.callId);
   }
 
+  /** The result text plus references to the revisions the child returned (only ones with a real revision id; external references live on the call). */
+  #resultParts(record: AgentCallRecord, resultText: string): MessagePart[] {
+    const refs = (this.#statusArtifacts(record).artifacts ?? []).flatMap((found): MessagePart[] => found.revision_id === undefined ? []
+      : [{ kind: "artifact_ref", revision_id: found.revision_id, ...(found.artifact_id === undefined ? {} : { artifact_id: found.artifact_id }), name: found.name, artifact_kind: found.kind }]);
+    return [{ kind: "text", text: resultText }, ...refs];
+  }
+
   #applyFinal(record: AgentCallRecord, final: "completed" | "failed" | "cancelled", resultText: string | null, reason: string | null): void {
     this.#grantResults(record);
     this.#finishCall(record.callId, final, resultText, reason === null ? (final === "completed" ? null : `child_${final}`) : REASON.test(reason) ? reason : `child_${final}`);
     if (resultText !== null && resultText !== "") {
-      try { this.#o.store.appendMessage({ callId: record.callId, userId: record.userId, direction: "from_child", purpose: "result", text: resultText, now: this.#now() }); } catch { /* best effort */ }
+      try { this.#o.store.appendMessage({ callId: record.callId, userId: record.userId, direction: "from_child", purpose: "result", text: resultText, parts: this.#resultParts(record, resultText), now: this.#now() }); } catch { /* best effort */ }
     }
   }
 
