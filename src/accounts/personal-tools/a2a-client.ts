@@ -5,6 +5,7 @@
  * A submission whose outcome is unknown (no task id seen) is NEVER resent: it becomes state "unknown".
  */
 import { createHash, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { Role, TaskState } from "@a2a-js/sdk";
 import type { Artifact, Message, Part, StreamResponse, Task } from "@a2a-js/sdk";
 import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory, RestTransportFactory } from "@a2a-js/sdk/client";
@@ -13,10 +14,15 @@ import { AGENT_CALL_LIMITS, isTerminalCallState, type AgentCallState } from "./a
 import { AGENT_ARTIFACT_LIMITS, type AgentArtifactKind } from "./agent-artifact-protocol.ts";
 import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
+import { checkOutboundUrl, isPrivateAddress, type NetPolicyDecision } from "./net-policy.ts";
 
 export interface A2aTarget { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }
-/** A readable local revision forwarded to a remote peer as an extra message part (text and json only: no file hosting yet). */
-export type A2aAttachment = { kind: "text"; name: string; text: string } | { kind: "json"; name: string; data: Record<string, unknown> };
+/**
+ * A readable local revision forwarded to a remote peer as an extra message part: text and json inline, a file either as
+ * a download link on our public origin (`url`) or, without one, as inline bytes (`file`, bounded by the caller).
+ */
+export type A2aAttachment = { kind: "text"; name: string; text: string } | { kind: "json"; name: string; data: Record<string, unknown> }
+  | { kind: "url"; name: string; mediaType: string; url: string } | { kind: "file"; name: string; mediaType: string; bytes: Uint8Array };
 export interface A2aStartInput { userId: string; callId: string; target: A2aTarget; message: string; deadlineAt: number; attachments?: A2aAttachment[] }
 export interface A2aAdapterOptions {
   store: PersonalCollaborationStore;
@@ -28,6 +34,8 @@ export interface A2aAdapterOptions {
   now?: () => number;
   allowInsecureLoopback?: boolean;
   fetch?: typeof fetch;
+  /** Test seam for the address policy's DNS lookup (defaults to the system resolver). */
+  netResolve?: (hostname: string) => Promise<string[]>;
   /** Polling cadence when no stream is available; tests shorten it. */
   pollMs?: number;
 }
@@ -42,15 +50,24 @@ export const A2A_IMPORT_TIMEOUT_MS = 30_000;
 const PARTS_PER_ARTIFACT_MAX = 16;
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+/** Decisions per scheme+host are reused this long, so one call does not resolve the same name for every request. */
+const POLICY_TTL_MS = 60_000;
 
-/** https only; plain http solely for loopback and only when the deployment opted in; no credentials in the URL. */
+/**
+ * Synchronous pre-check: https only (plain http solely for loopback when the deployment opted in), no credentials, and no
+ * private literal address. Names are resolved and judged by the address policy at fetch time (`#policy`).
+ */
 export function validateCardUrl(raw: string, allowInsecureLoopback: boolean): URL | null {
   if (typeof raw !== "string" || raw === "" || raw.length > A2A_CARD_URL_MAX) return null;
   let url: URL;
   try { url = new URL(raw); } catch { return null; }
   if (url.username !== "" || url.password !== "") return null;
-  if (url.protocol === "https:") return url;
-  return url.protocol === "http:" && allowInsecureLoopback && LOOPBACK.has(url.hostname) ? url : null;
+  const loopback = LOOPBACK.has(url.hostname);
+  if (url.protocol === "http:") return allowInsecureLoopback && loopback ? url : null;
+  if (url.protocol !== "https:") return null;
+  if (loopback) return allowInsecureLoopback ? url : null;
+  const literal = url.hostname.replace(/^\[|\]$/g, "");
+  return isIP(literal) !== 0 && isPrivateAddress(literal) ? null : url;
 }
 
 type Failure = "unreachable" | "card_invalid";
@@ -92,6 +109,10 @@ export class A2aCallAdapter {
   readonly #allowLoopback: boolean;
   readonly #fetch: typeof fetch;
   readonly #pollMs: number;
+  readonly #netResolve: A2aAdapterOptions["netResolve"];
+  readonly #policyCache = new Map<string, { decision: NetPolicyDecision; expires: number }>();
+  /** Per client: set when the address policy refused a request, so a send that never left is reported as unreachable, not unknown. */
+  readonly #refusals = new WeakMap<Client, { refused: boolean }>();
   readonly #artifacts: NonNullable<A2aAdapterOptions["artifacts"]> | null;
   readonly #clients = new Map<string, { client: Client; expires: number }>();
   readonly #entries = new Map<string, Entry>();
@@ -102,11 +123,21 @@ export class A2aCallAdapter {
     this.#store = options.store; this.#token = options.token; this.#onChange = options.onChange ?? (() => undefined);
     this.#now = options.now ?? Date.now;
     this.#allowLoopback = options.allowInsecureLoopback ?? process.env.VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK === "1";
-    this.#fetch = options.fetch ?? fetch; this.#pollMs = options.pollMs ?? 2_000;
+    this.#fetch = options.fetch ?? fetch; this.#pollMs = options.pollMs ?? 2_000; this.#netResolve = options.netResolve;
     this.#artifacts = options.artifacts ?? null;
   }
 
   validateCardUrl(url: string): boolean { return validateCardUrl(url, this.#allowLoopback) !== null; }
+
+  async #policy(url: URL): Promise<NetPolicyDecision> {
+    const key = `${url.protocol}//${url.host}`, now = this.#now();
+    const hit = this.#policyCache.get(key);
+    if (hit !== undefined && hit.expires > now) return hit.decision;
+    const decision = await checkOutboundUrl(url, { allowInsecureLoopback: this.#allowLoopback, ...(this.#netResolve === undefined ? {} : { resolve: this.#netResolve }) });
+    for (const [k, v] of this.#policyCache) if (v.expires <= now) this.#policyCache.delete(k);
+    this.#policyCache.set(key, { decision, expires: now + POLICY_TTL_MS });
+    return decision;
+  }
 
   close(): void {
     this.#life.abort();
@@ -248,6 +279,8 @@ export class A2aCallAdapter {
   async #send(entry: Entry, request: SendRequest, followUp = false): Promise<void> {
     const options = { signal: entry.abort.signal };
     const card = await entry.client.getAgentCard(options).catch(() => null);
+    const refusals = this.#refusals.get(entry.client);
+    if (refusals !== undefined) refusals.refused = false;
     entry.streaming = card?.capabilities?.streaming === true;
     try {
       if (entry.streaming) {
@@ -265,6 +298,8 @@ export class A2aCallAdapter {
       if (entry.taskId !== null) { void this.#recover(entry); return; }
       // Nothing proves the remote did not receive it: never resend.
       this.#release(entry);
+      // The address policy refused the request before anything left: the outcome is known, not unknown.
+      if (this.#refusals.get(entry.client)?.refused === true) { if (followUp) throw error; throw new SetupError("remote_unreachable"); }
       if (followUp) throw error;
       throw new UnknownSubmission();
     }
@@ -475,6 +510,8 @@ export class A2aCallAdapter {
     const url = validateCardUrl(raw, this.#allowLoopback);
     const card = validateCardUrl(entry.target.cardUrl, this.#allowLoopback);
     if (url === null || card === null || url.origin !== card.origin) return { kind: "refused" };
+    // Same address policy as the RPC path: a card on a public name that later resolves privately must not be reachable via an import.
+    if (await this.#policy(url) !== "ok") return { kind: "refused" };
     try {
       const headers = new Headers();
       if (entry.target.auth === "bearer") {
@@ -577,7 +614,8 @@ export class A2aCallAdapter {
     const card = validateCardUrl(target.cardUrl, this.#allowLoopback);
     if (card === null) throw new SetupError("remote_card_invalid");
     const outcome: { failure: Failure | null } = { failure: null };
-    const fetchImpl = this.#guardedFetch(card, target, outcome);
+    const refusal = { refused: false };
+    const fetchImpl = this.#guardedFetch(card, target, outcome, refusal);
     const factory = new ClientFactory(ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
       transports: [new JsonRpcTransportFactory({ fetchImpl }), new RestTransportFactory({ fetchImpl })],
       cardResolver: new DefaultAgentCardResolver({ fetchImpl }),
@@ -586,6 +624,7 @@ export class A2aCallAdapter {
     try { client = await factory.createFromUrl(card.href, ""); }
     catch { throw new SetupError(outcome.failure === "unreachable" ? "remote_unreachable" : "remote_card_invalid"); }
     for (const [k, v] of this.#clients) if (v.expires <= this.#now()) this.#clients.delete(k);
+    this.#refusals.set(client, refusal);
     this.#clients.set(key, { client, expires: this.#now() + CLIENT_TTL_MS });
     return client;
   }
@@ -594,17 +633,21 @@ export class A2aCallAdapter {
    * One fetch for the card and every RPC: applies the URL policy to each request (the card may point elsewhere), sends
    * the bearer token only to the card's own origin, never follows redirects, and bounds the card by size and time.
    */
-  #guardedFetch(card: URL, target: A2aTarget, outcome: { failure: Failure | null }): typeof fetch {
+  #guardedFetch(card: URL, target: A2aTarget, outcome: { failure: Failure | null }, refusal: { refused: boolean }): typeof fetch {
     return Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       const requestUrl = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url);
-      if (validateCardUrl(requestUrl.href, this.#allowLoopback) === null) { outcome.failure = "card_invalid"; throw new Error("a2a_url_refused"); }
+      const isCard = requestUrl.href === card.href && (init?.method ?? "GET").toUpperCase() === "GET";
+      const refuse = (failure: Failure): never => { outcome.failure = failure; refusal.refused = true; throw new Error("a2a_url_refused"); };
+      if (validateCardUrl(requestUrl.href, this.#allowLoopback) === null) refuse(isCard ? "card_invalid" : "unreachable");
+      const decision = await this.#policy(requestUrl);
+      // A name that does not resolve is an unreachable peer; every other refusal means the address itself is not allowed.
+      if (decision !== "ok") refuse(decision === "resolve" || !isCard ? "unreachable" : "card_invalid");
       const headers = new Headers(init?.headers ?? (typeof input === "object" && "headers" in input ? input.headers : undefined));
       if (target.auth === "bearer" && requestUrl.origin === card.origin) {
         const token = this.#token(target.ownerAccountId, target.agentId);
         if (!token) throw new SetupError("remote_auth_missing");
         headers.set("Authorization", `Bearer ${token}`);
       }
-      const isCard = requestUrl.href === card.href && (init?.method ?? "GET").toUpperCase() === "GET";
       const signal = isCard ? (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)]) : AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)) : init?.signal;
       let response: Response;
       try { response = await this.#fetch(requestUrl.href, { ...init, headers, redirect: "error", ...(signal ? { signal } : {}) }); }
@@ -622,7 +665,9 @@ type SendRequest = ReturnType<typeof buildRequest>;
 function buildRequest(text: string, taskId: string, contextId: string, attachments: A2aAttachment[] = []) {
   const extra: Part[] = attachments.map(item => item.kind === "text"
     ? { content: { $case: "text", value: item.text }, metadata: undefined, filename: item.name, mediaType: "text/plain" }
-    : { content: { $case: "data", value: item.data }, metadata: undefined, filename: item.name, mediaType: "application/json" });
+    : item.kind === "json" ? { content: { $case: "data", value: item.data }, metadata: undefined, filename: item.name, mediaType: "application/json" }
+    : item.kind === "url" ? { content: { $case: "url", value: item.url }, metadata: undefined, filename: item.name, mediaType: item.mediaType }
+    : { content: { $case: "raw", value: Buffer.from(item.bytes) }, metadata: undefined, filename: item.name, mediaType: item.mediaType });
   const message: Message = { messageId: randomUUID(), contextId, taskId, role: Role.ROLE_USER,
     parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }, ...extra],
     metadata: undefined, extensions: [], referenceTaskIds: [] };

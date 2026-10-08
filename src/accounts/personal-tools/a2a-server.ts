@@ -21,6 +21,8 @@ import type { PersonalAgentView, PersonalTaskView } from "./http-contract.ts";
 import type { LoggedEvent } from "./run-events/model.ts";
 import { STAGE_TEXT } from "./run-events/model.ts";
 import type { PersonalToolsService } from "./service.ts";
+import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
+import { checkOutboundUrl } from "./net-policy.ts";
 
 export interface A2aClientIdentity { tokenId: string; userId: string; agents: AgentGrantRef[] }
 export interface A2aPublishedAgent { ownerAccountId: string; view: PersonalAgentView }
@@ -39,9 +41,14 @@ export interface A2aInboundServerOptions {
   publishedTtlMs?: number;
   /** Follow-loop poll interval; the run-event log has no push channel. */
   pollMs?: number;
+  /** Plain http to loopback for url file parts (tests, local peers). Default: VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK=1. */
+  allowInsecureLoopback?: boolean;
+  /** Test seam for the url-part DNS check. */
+  resolve?: (hostname: string) => Promise<string[]>;
 }
 
-const MAX_BODY = 1 << 20;
+// Room for one 8 MiB raw file part (base64 + JSON framing); the hosting HTTP server may impose a lower cap of its own.
+const MAX_BODY = Math.ceil(AGENT_ARTIFACT_LIMITS.fileMaxBytes / 3) * 4 + 256 * 1024;
 const AGENT_ID = /^[A-Za-z0-9._-]{1,128}$/u;
 const METHODS = new Set(["SendMessage", "SendStreamingMessage", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask"]);
 const HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } as const;
@@ -57,6 +64,7 @@ const TEXT = {
   textOnly: "仅支持文本与结构化数据（JSON）输入",
   invalidInput: "输入无效或过长",
   notAdmitted: "暂时无法受理任务",
+  attachments: "附件无法导入且没有文字说明",
   failed: "任务执行失败",
   cancelled: "任务已取消",
 } as const;
@@ -78,8 +86,8 @@ const textOf = (message: Message | undefined): string =>
 const INLINE_DATA_MAX_BYTES = 64 * 1024;
 /**
  * The task input a message yields: text parts joined, data parts rendered as fenced JSON (the same rendering agent_call
- * uses for `data`, so a VoxLoom peer forwarding a json revision is understood). Null when a part is neither (raw/url
- * files are not accepted as input in this slice) or a data part is oversized.
+ * uses for `data`, so a VoxLoom peer forwarding a json revision is understood). raw/url file parts are skipped here
+ * (they are imported separately, see Projector.#plan). Null when a part is unknown or a data part is oversized.
  */
 const inputTextOf = (message: Message): string | null => {
   const chunks: string[] = [];
@@ -93,10 +101,54 @@ const inputTextOf = (message: Message): string | null => {
       chunks.push(`结构化数据（JSON）：\n\`\`\`json\n${json}\n\`\`\``);
       continue;
     }
+    if (content?.$case === "raw" || content?.$case === "url") continue;
     return null;
   }
   return chunks.join("\n\n").trim();
 };
+
+const FETCH_TIMEOUT_MS = 30_000;
+const MAX_FILE_PARTS = 8;
+/** A file name that is safe inside one line of model input and as an artifact name. */
+const cleanName = (value: string, fallback: string): string => {
+  const base = value.split(/[\\/]/u).pop() ?? "";
+  const clean = base.replace(/[\p{C}`]/gu, "").trim().slice(0, 128);
+  return clean === "" || clean === "." || clean === ".." ? fallback : clean;
+};
+/** Display form of an https url part: no credentials (refused anyway), query or fragment, which often carry signatures. */
+const refLabel = (raw: string): string => {
+  try { const url = new URL(raw); return url.protocol === "https:" ? `${url.origin}${url.pathname}` : ""; } catch { return ""; }
+};
+/** A file part, resolved to bytes (or null when it cannot be imported) before the task is admitted. */
+interface FilePlan { name: string; ref: string; file: { mediaType: string; bytes: Uint8Array } | null }
+
+/** Downloads a url part under the outbound policy; null on any refusal or failure (callers show a fixed "not imported"). */
+async function fetchLimited(raw: string, partType: string, server: { allowInsecureLoopback: boolean; resolve?: (hostname: string) => Promise<string[]> }): Promise<{ bytes: Uint8Array; mediaType: string } | null> {
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  if (await checkOutboundUrl(url, { allowInsecureLoopback: server.allowInsecureLoopback, ...(server.resolve === undefined ? {} : { resolve: server.resolve }) }) !== "ok") return null;
+  try {
+    // No Authorization or cookies, and no redirects: a 3xx would move the request past the address check above.
+    const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: { Accept: "*/*" } });
+    if (!response.ok || response.body === null) { await response.body?.cancel().catch(() => undefined); return null; }
+    const declared = Number(response.headers.get("content-length") ?? "0");
+    const max = AGENT_ARTIFACT_LIMITS.fileMaxBytes;
+    if (declared > max) { await response.body.cancel().catch(() => undefined); return null; }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) { await reader.cancel().catch(() => undefined); return null; }
+      chunks.push(value);
+    }
+    const header = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+    const mediaType = MEDIA_TYPE.test(header) ? header : MEDIA_TYPE.test(partType) ? partType.toLowerCase() : "application/octet-stream";
+    return { bytes: Buffer.concat(chunks), mediaType };
+  } catch { return null; }
+}
 const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
 const ADOPT_LIMIT = 200;
 const stateName = (state: TaskState): string => TaskState[state] ?? "TASK_STATE_UNSPECIFIED";
@@ -227,6 +279,10 @@ export class A2aInboundServer {
   }
 
   get closed(): boolean { return this.#closed; }
+  get fileFetch(): { allowInsecureLoopback: boolean; resolve?: (hostname: string) => Promise<string[]> } {
+    const { allowInsecureLoopback, resolve } = this.#options;
+    return { allowInsecureLoopback: allowInsecureLoopback ?? process.env.VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK === "1", ...(resolve === undefined ? {} : { resolve }) };
+  }
 
   /** Stops every follow loop (rows keep their watermark, so a later instance resumes them). */
   async close(): Promise<void> {
@@ -337,7 +393,7 @@ export class A2aInboundServer {
       capabilities: { streaming: true, pushNotifications: false, extensions: [], extendedAgentCard: false },
       securitySchemes: { bearer: { scheme: { $case: "httpAuthSecurityScheme", value: { description: "VoxLoom A2A access key", scheme: "bearer", bearerFormat: "vlu" } } } },
       securityRequirements: [{ schemes: { bearer: { list: [] } } }],
-      defaultInputModes: ["text/plain"], defaultOutputModes: ["text/plain"],
+      defaultInputModes: ["text/plain", "application/json", "application/octet-stream"], defaultOutputModes: ["text/plain"],
       skills: [{ id: "default", name: view.name, description, tags: [view.serviceProfile?.specialty ?? ""].filter(tag => tag !== ""),
         examples: [], inputModes: [], outputModes: [], securityRequirements: [] }],
       signatures: [],
@@ -350,7 +406,7 @@ export class A2aInboundServer {
     const agent: AgentGrantRef = { ownerAccountId: published.ownerAccountId, agentId };
     const tasks = new InboundTaskStore(this.#options.store, agent, record => this.#cancelRecord(tasks, record));
     const card = this.#cardOf(agentId, published.view);
-    const handler = new DefaultRequestHandler(card, tasks, new Projector(this, agent, published.view.revision, tasks), this.#buses, undefined, undefined, undefined, undefined, { validateInputModes: true });
+    const handler = new DefaultRequestHandler(card, tasks, new Projector(this, agent, published.view.revision, tasks), this.#buses, undefined, undefined, undefined, undefined, { validateInputModes: false }); // file parts carry any media type; #plan validates the shape itself
     const bundle = { revision: published.view.revision, rpc: new JsonRpcTransportHandler(handler), card, tasks };
     this.#bundles.set(agentId, bundle);
     return bundle;
@@ -465,6 +521,63 @@ class Projector implements AgentExecutor {
     this.server.store.setProjection(taskId, record.projectedReadSeq, true);
   };
 
+  /**
+   * Resolves the message's raw/url file parts to bytes. Anything over the limit, refused by the url policy, failing to
+   * download or with a malformed media type stays a plan with file=null and is shown to the Agent as an external
+   * reference; it never fails the message by itself.
+   */
+  async #plan(message: Message): Promise<FilePlan[]> {
+    const plans: FilePlan[] = [];
+    let n = 0;
+    for (const part of message.parts ?? []) {
+      const content = part.content;
+      if (content?.$case !== "raw" && content?.$case !== "url") continue;
+      n += 1;
+      const name = cleanName(part.filename ?? "", `attachment-${n}`);
+      const hinted = part.mediaType ?? "";
+      if (n > MAX_FILE_PARTS) { plans.push({ name, ref: content.$case === "url" ? refLabel(content.value) : "", file: null }); continue; }
+      if (content.$case === "raw") {
+        const bytes = content.value as Uint8Array;
+        const mediaType = hinted === "" ? "application/octet-stream" : MEDIA_TYPE.test(hinted) ? hinted.toLowerCase() : null;
+        plans.push({ name, ref: "", file: mediaType === null || bytes.byteLength > AGENT_ARTIFACT_LIMITS.fileMaxBytes ? null : { mediaType, bytes } });
+      } else {
+        const got = await fetchLimited(content.value, hinted, this.server.fileFetch);
+        plans.push({ name, ref: refLabel(content.value), file: got });
+      }
+    }
+    return plans;
+  }
+
+  /**
+   * Publishes the importable files as external revisions "produced by the A2A task" (producerRequestId = A2A task id:
+   * the personal request does not exist yet, and the store only needs a string). Returns the input section naming them
+   * and the revision ids to grant to the personal task once it exists. A publish failure demotes that file to a reference.
+   */
+  #publish(plans: FilePlan[], ctx: RequestContext, userId: string): { section: string; revisionIds: string[] } {
+    const artifacts = this.server.service.artifactStore();
+    const lines: string[] = [], revisionIds: string[] = [];
+    for (const plan of plans) {
+      let revisionId: string | null = null;
+      if (plan.file !== null && artifacts !== null) {
+        try {
+          const { bytes, mediaType } = plan.file;
+          revisionId = artifacts.publish({ userId, producerRequestId: ctx.taskId, callId: null, kind: "file", name: plan.name, mediaType,
+            content: { bytes, sha256: createHash("sha256").update(bytes).digest("hex") },
+            external: { remoteTaskId: ctx.taskId, remoteContextId: ctx.contextId, remoteArtifactId: sha(`${plan.name}|${revisionIds.length}`).slice(0, 16), cardUrl: "", ...(plan.ref === "" ? {} : { url: plan.ref }) },
+            now: this.server.now }).revisionId;
+        } catch { revisionId = null; }
+      }
+      if (revisionId === null) lines.push(`外部引用（未导入）：${plan.name}${plan.ref === "" ? "" : ` ${plan.ref}`}`);
+      else { revisionIds.push(revisionId); lines.push(`可读取的产物：${plan.name} revision_id=${revisionId}（用 agent_artifacts.read 读取）`); }
+    }
+    return { section: lines.join("\n"), revisionIds };
+  }
+
+  #grant(userRequestId: string, revisionIds: string[]): void {
+    const artifacts = this.server.service.artifactStore();
+    for (const id of revisionIds) artifacts?.grant(id, userRequestId, "call_input", null, this.server.now);
+  }
+
   async #fresh(ctx: RequestContext, bus: ExecutionEventBus, client: ClientUser): Promise<void> {
     const store = this.server.store;
     const message = ctx.userMessage;
@@ -482,10 +595,15 @@ class Projector implements AgentExecutor {
       throw new Error("a2a_task_not_recorded");
     }
     bus.publish(AgentEvent.task(task));
-    const text = inputTextOf(message);
-    if (text === null || text === "") return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.textOnly);
+    const body = inputTextOf(message);
+    if (body === null) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.textOnly);
+    // Bytes are fetched and checked before admission, so an unusable attachment-only message is refused cleanly.
+    const plans = await this.#plan(message);
+    if (body === "" && !plans.some(plan => plan.file !== null)) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, plans.length === 0 ? TEXT.textOnly : TEXT.attachments);
     const view = this.server.resolve(client.userId, this.agent);
     if (view === null || !view.a2aPublished) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.notAdmitted);
+    const imported = this.#publish(plans, ctx, client.userId);
+    const text = [body, imported.section].filter(chunk => chunk !== "").join("\n\n");
     let admitted: PersonalTaskView;
     try {
       const conversationId = /^[A-Za-z0-9._:-]{1,128}$/u.test(ctx.contextId) ? ctx.contextId : sha(ctx.contextId);
@@ -499,6 +617,7 @@ class Projector implements AgentExecutor {
       return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, code === "INVALID_INPUT" ? TEXT.invalidInput : TEXT.notAdmitted);
     }
     store.setRequestId(task.id, admitted.request.requestId);
+    try { this.#grant(admitted.request.requestId, imported.revisionIds); } catch { /* the task still runs; it just cannot read the attachments */ }
     // A cancel that arrived while the task was being admitted had no request to cancel yet: honour it now.
     if (this.tasks.cancelling.has(task.id)) { await this.server.service.cancelTask(client.userId, admitted.request.requestId).catch(() => undefined); return; }
     await this.#follow({ taskId: task.id, contextId: task.contextId, requestId: admitted.request.requestId, userId: client.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_SUBMITTED });
@@ -527,7 +646,13 @@ class Projector implements AgentExecutor {
     const record = this.server.store.getForToken(client.tokenId, ctx.taskId);
     if (record === null || record.requestId === null) throw new Error("a2a_task_not_recorded");
     const waiting = task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED;
-    const text = inputTextOf(ctx.userMessage) ?? "";
+    let text = inputTextOf(ctx.userMessage) ?? "";
+    if (waiting && (ctx.userMessage.parts ?? []).some(part => part.content?.$case === "raw" || part.content?.$case === "url")) {
+      // Grants are written before the reply so the resumed task can read the new revisions on its first turn.
+      const imported = this.#publish(await this.#plan(ctx.userMessage), ctx, record.userId);
+      try { this.#grant(record.requestId, imported.revisionIds); } catch { /* reply proceeds without the attachment */ }
+      text = [text, imported.section].filter(chunk => chunk !== "").join("\n\n");
+    }
     let accepted = false;
     if (waiting && text !== "") {
       try { await this.server.service.replyChannelTask(record.userId, record.requestId, text); accepted = true; } catch { /* a concurrent reply won, or the task moved on */ }

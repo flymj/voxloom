@@ -6,7 +6,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { llmGateway } from "@aerie/agent-core";
 import { A2aInboundServer, type A2aClientIdentity } from "../src/accounts/personal-tools/a2a-server.ts";
 import type { CallableAgent } from "../src/accounts/personal-tools/agent-calls.ts";
@@ -157,10 +157,10 @@ function handRolledPeer(options: { bearer?: boolean; streaming?: boolean } = {})
 }
 
 // ---------------------------------------------------------------- local scripted caller
-type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "get"; args: Record<string, unknown> | ((toolResults: string[]) => Record<string, unknown>) };
+type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "get" | "art_list"; args: Record<string, unknown> | ((toolResults: string[]) => Record<string, unknown>) };
 const MARK = "AGENT-ALPHA-MARK";
 
-async function outboundFixture(options: { remotes: CallableAgent[]; token?: () => string | null }) {
+async function outboundFixture(options: { remotes: CallableAgent[]; token?: () => string | null; publicOrigin?: string | null }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "a2a-handrolled-out-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
@@ -176,7 +176,7 @@ async function outboundFixture(options: { remotes: CallableAgent[]; token?: () =
       last.results = results;
       const step = script.steps[results.length];
       if (!step) { yield { kind: "model.content.delta", payload: { delta: "A-DONE" } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
-      const wanted = request.tool_schemas.map(schemaName).find(n => flat(n) === `agentcall${step.tool.replace(/_/g, "")}`);
+      const wanted = request.tool_schemas.map(schemaName).find(n => flat(n) === (step.tool === "art_list" ? "agentartifactslist" : `agentcall${step.tool.replace(/_/g, "")}`));
       expect(wanted).toBeDefined();
       yield* toolCall(wanted!, typeof step.args === "function" ? step.args(results) : step.args, `call-alpha-${results.length}`);
     },
@@ -187,7 +187,7 @@ async function outboundFixture(options: { remotes: CallableAgent[]; token?: () =
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: {
       callableAgents: () => [{ ownerAccountId: USER, agentId: created.agentId, revision: created.revision, name: "Alpha", summary: "alpha", maxTaskRuntimeSeconds: 300 }, ...options.remotes],
-      a2a: { token: options.token ?? (() => "secret-token"), allowInsecureLoopback: true },
+      a2a: { token: options.token ?? (() => "secret-token"), allowInsecureLoopback: true, ...(options.publicOrigin === undefined ? {} : { publicOrigin: options.publicOrigin }) },
     },
     execution: {
       paths,
@@ -205,16 +205,21 @@ async function outboundFixture(options: { remotes: CallableAgent[]; token?: () =
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const current = { id: "" };
   const run = async (steps: Step[]) => {
     script.steps = steps;
     const task = await service.createTask(USER, { agent: { ownerAccountId: USER, agentId: created.agentId, revision: created.revision }, input: "go", idempotencyKey: randomUUID() });
     const id = task.request.requestId;
+    current.id = id;
     let view: PersonalTaskView = task;
     for (let i = 0; i < 1200; i += 1) { view = await service.task(USER, id); if (view.status === "completed" || view.status === "failed") break; await Bun.sleep(25); }
     expect(view.status).toBe("completed");
     return { id, calls: side.collaboration().listByParent(USER, id), results: last.results };
   };
-  return { run };
+  // A file revision owned by the running parent task (call from a step's args function: the task exists by then).
+  const publishFile = (name: string, bytes: Uint8Array, mediaType: string): string => service.artifactStore()!.publish({
+    userId: USER, producerRequestId: current.id, kind: "file", name, mediaType, content: { bytes, sha256: createHash("sha256").update(bytes).digest("hex") }, now: Date.now() }).revisionId;
+  return { run, publishFile };
 }
 
 const remoteAgent = (agentId: string, cardUrl: string, auth: "none" | "bearer" = "none"): CallableAgent =>
@@ -234,6 +239,34 @@ test("a1 streaming: working, an artifactUpdate text part, completed; the peer sa
   expect(p.log.versions.every(v => v === "1.0")).toBe(true);
   expect(p.log.auth.length).toBeGreaterThan(1);
   expect(p.log.auth.every(v => v === "Bearer secret-token")).toBe(true);
+}, 60_000);
+
+// One Runtime host per test: each variant below is its own test.
+const wireParts = async (publicOrigin: string | null) => {
+  const bytes = Buffer.from("hello, peer\n");
+  const p = handRolledPeer();
+  const f = await outboundFixture({ remotes: [remoteAgent("raw", p.cardUrl)], publicOrigin });
+  const { calls } = await f.run([
+    { tool: "art_list", args: { limit: 1 } },
+    { tool: "call", args: () => ({ target: to("raw"), message: "please echo", artifacts: [f.publishFile("hello.txt", bytes, "application/x-hello")] }) },
+  ]);
+  expect(calls[0]).toMatchObject({ state: "completed" });
+  return { bytes, parts: ([...p.tasks.values()][0]!.history[0] as { parts: Array<Record<string, unknown>> }).parts };
+};
+
+test("a1b with a public origin a file is a {url, filename, mediaType} part on the raw JSON wire", async () => {
+  const { parts } = await wireParts("https://voxloom.example.test");
+  expect(parts).toHaveLength(2);
+  expect(parts[1]).toMatchObject({ filename: "hello.txt", mediaType: "application/x-hello" });
+  expect(String(parts[1]!.url)).toMatch(/^https:\/\/voxloom\.example\.test\/a2a\/artifacts\/[A-Za-z0-9_-]{43}$/);
+  expect(parts[1]!.raw).toBeUndefined();
+}, 60_000);
+
+test("a1c without one it is a {raw (base64), filename, mediaType} part", async () => {
+  const { parts, bytes } = await wireParts(null);
+  expect(parts[1]).toMatchObject({ filename: "hello.txt", mediaType: "application/x-hello" });
+  expect(Buffer.from(String(parts[1]!.raw), "base64").equals(bytes)).toBe(true);
+  expect(parts[1]!.url).toBeUndefined();
 }, 60_000);
 
 test("a2 SendMessage answered by a direct { message } completes without a remote task id", async () => {
@@ -321,10 +354,13 @@ async function inboundFixture() {
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief. SECRET-INSTRUCTIONS" });
   modelsFile(paths);
   const hold = new Set<string>();
+  /** The latest request text the scripted model saw per marker. */
+  const seenInput: Record<string, string> = {};
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       const text = JSON.stringify(request.messages);
       const marker = /MARK-\d+/u.exec(text)?.[0];
+      if (marker !== undefined) seenInput[marker] = text;
       if (marker === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
       for (let i = 0; i < 400 && hold.has(marker) && (request as { signal?: AbortSignal }).signal?.aborted !== true; i += 1) await Bun.sleep(25);
       const index = request.messages.filter(m => m.role === "tool").length;
@@ -338,6 +374,7 @@ async function inboundFixture() {
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+    agentCalls: { callableAgents: () => [] }, // turns on the collaboration store, hence artifact import
     execution: {
       paths, driver,
       inProcessForTests: { runtime: async () => ({
@@ -350,7 +387,7 @@ async function inboundFixture() {
   });
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
-  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools });
+  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => { hold.clear(); }, () => host!.close());
   const view = (): PersonalAgentView => ({ ownerAccountId: USER, agentId: agent.agentId, revision: agent.revision, name: "Assistant", access: "off",
     serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops" }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: true, maxTaskRuntimeSeconds: 300 });
@@ -381,7 +418,7 @@ async function inboundFixture() {
     for (let i = 0; i < 800; i += 1) { const v = await service.task(USER, id); if (pick(v)) return v; await Bun.sleep(25); }
     throw new Error("timeout");
   };
-  return { service, hold, discover, auth, until, inbound: service.a2aInbound() };
+  return { service, hold, seenInput, discover, auth, until, inbound: service.a2aInbound() };
 }
 
 /** Stream a message and collect results until the stream ends or `stop` matches. */
@@ -471,4 +508,27 @@ test("b4 errors: unknown method -32601, foreign task id -32001, missing bearer 4
   // The owner of the task still sees it.
   const own = await (await rpcPost(rpcUrl, "GetTask", { id }, f.auth())).json() as any;
   expect((own.result.task ?? own.result).status.state).toBe("TASK_STATE_COMPLETED");
+}, 60_000);
+
+test("b5 raw client: a {text} part plus a {raw (base64), mediaType, filename} part is imported and the task completes", async () => {
+  const f = await inboundFixture();
+  const { rpcUrl } = await f.discover();
+  const csv = "host,threads\nweb-1,812\n";
+  const message = { ...wireMessage("MARK-7 look at the attachment"), parts: [{ text: "MARK-7 look at the attachment" },
+    { raw: Buffer.from(csv).toString("base64"), mediaType: "text/csv", filename: "samples.csv" }] };
+  const res = await (await rpcPost(rpcUrl, "SendMessage", { message }, f.auth(), 5)).json() as any;
+  expect(res.error).toBeUndefined();
+  const task = res.result.task ?? res.result;
+  expect(task.status.state).toBe("TASK_STATE_COMPLETED");
+  expect(f.seenInput["MARK-7"]).toContain("可读取的产物：samples.csv revision_id=");
+  const requestId = f.inbound.get(task.id)!.requestId!;
+  const [rev] = f.service.artifactStore()!.list(requestId, { limit: 10 });
+  expect(rev).toMatchObject({ name: "samples.csv", mediaType: "text/csv", sizeBytes: Buffer.byteLength(csv) });
+  expect(Buffer.from(f.service.artifactStore()!.readBytes(requestId, rev!.revisionId).bytes).toString("utf8")).toBe(csv);
+  // a url part to a private address is refused by policy and only listed
+  const refused = { ...wireMessage("MARK-7 b"), parts: [{ text: "MARK-7 b" }, { url: "https://10.0.0.5/secret.csv?token=T", filename: "s.csv" }] };
+  const second = await (await rpcPost(rpcUrl, "SendMessage", { message: refused }, f.auth(), 6)).json() as any;
+  expect((second.result.task ?? second.result).status.state).toBe("TASK_STATE_COMPLETED");
+  expect(f.seenInput["MARK-7"]).toContain("外部引用（未导入）：s.csv https://10.0.0.5/secret.csv");
+  expect(f.seenInput["MARK-7"]).not.toContain("token=T");
 }, 60_000);

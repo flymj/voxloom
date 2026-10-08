@@ -5,6 +5,7 @@
  * result. Durable state lives in the collaboration store; only the wake-up of blocked waits is in memory.
  * Every thrown error is an AgentCallError with a fixed code: no ids or causes ever reach the model.
  */
+import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import {
   AGENT_CALL_LIMITS, AgentCallError, agentCallArgsSchemas, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
   type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus,
@@ -26,8 +27,11 @@ export interface RemoteAgentCalls {
   sendInput(callId: string, message: string, attachments?: RemoteAttachment[]): Promise<void>;
   cancel(callId: string): Promise<void>;
 }
-/** Text/json revisions forwarded to a remote Agent as message parts. */
-export type RemoteAttachment = { kind: "text"; name: string; text: string } | { kind: "json"; name: string; data: Record<string, unknown> };
+/** Revisions forwarded to a remote Agent as message parts: text/json inline, a file as a download link or (no public origin) inline bytes. */
+export type RemoteAttachment = { kind: "text"; name: string; text: string } | { kind: "json"; name: string; data: Record<string, unknown> }
+  | { kind: "url"; name: string; mediaType: string; url: string } | { kind: "file"; name: string; mediaType: string; bytes: Uint8Array };
+/** How long a download link handed to a remote peer stays valid. */
+const OUTBOUND_LINK_TTL_MS = 3_600_000;
 /** Upper bound of the content forwarded to one remote Agent per message (each revision is already <= 64 KiB). */
 const ATTACHMENT_MAX_BYTES = 512 * 1024;
 type AgentKey = { ownerAccountId: string; agentId: string };
@@ -48,6 +52,13 @@ export interface AgentCallArtifacts {
   canRead(requestId: string, revisionId: string): boolean;
   readText(requestId: string, revisionId: string): { record: ArtifactRecord; text: string };
   readJson(requestId: string, revisionId: string): { record: ArtifactRecord; data: Record<string, unknown> };
+  readBytes(requestId: string, revisionId: string): { record: ArtifactRecord; bytes: Uint8Array };
+}
+/** Where files for remote Agents come from: a public origin serves download links; without one the bytes travel inline. */
+export interface AgentCallOutboundFiles {
+  publicOrigin: string | null;
+  /** Issues a one-revision download token bound to this call. */
+  issueLink(revisionId: string, callId: string, now: number): string;
 }
 
 export interface AgentCallCoordinatorOptions {
@@ -58,6 +69,7 @@ export interface AgentCallCoordinatorOptions {
   cancelChild(userId: string, childRequestId: string): Promise<void>;
   remote?: RemoteAgentCalls;
   artifacts?: AgentCallArtifacts;
+  outboundFiles?: AgentCallOutboundFiles;
   now?: () => number;
 }
 export interface AgentCallParent {
@@ -127,12 +139,12 @@ export class AgentCallCoordinator {
         if (record.state !== "input_required" || (remote ? record.remoteTaskId === null : record.childRequestId === null)) fail("agent_call_not_waiting");
         const revisions = this.#handOver(parent, args.artifacts, remote);
         const text = renderInput(args.message, args.data) + (remote ? "" : this.#artifactLines(parent, revisions));
-        const attachments = remote ? this.#attachments(parent, revisions) : [];
+        const attachments = remote ? this.#attachments(parent, revisions, record.callId) : [];
         // A task accepts at most this many characters per answer; refuse before the call changes state.
         if (Array.from(text).length > CHILD_REPLY_MAX_CHARS) fail("agent_call_invalid_input");
         const now = this.#now();
         this.#guard(() => {
-          this.#o.store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "reply", text, now });
+          this.#o.store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "reply", text: text + this.#outboundLines(revisions, attachments), now });
           this.#o.store.transition(record.callId, "running", { now });
         });
         try {
@@ -157,11 +169,12 @@ export class AgentCallCoordinator {
   async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, rawMessage: string, toolCallId: string,
     data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined): Promise<AgentCallRecord> {
     const agent = this.#resolveTarget(parent.userId, targetArg);
-    // Handing over is checked before any state is created. External Agents get text/json revisions as message parts; file
-    // revisions are refused in this slice because VoxLoom does not host outbound files yet.
+    // Handing over is checked before any state is created. External Agents get text/json revisions as message parts and
+    // files as a link or inline bytes; links are issued only once the call exists (they are bound to its id).
     const revisions = this.#handOver(parent, artifactArgs, agent.kind === "a2a");
     const message = renderInput(rawMessage, data) + (agent.kind === "a2a" ? "" : this.#artifactLines(parent, revisions));
-    const attachments = agent.kind === "a2a" ? this.#attachments(parent, revisions) : [];
+    if (agent.kind === "a2a") this.#attachments(parent, revisions, null);
+    let attachments: RemoteAttachment[] = [];
     const target: AgentKey = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
     const remote = agent.kind === "a2a";
     if (remote && (this.#o.remote === undefined || !agent.a2aCardUrl)) fail("agent_call_target_unavailable");
@@ -188,7 +201,8 @@ export class AgentCallCoordinator {
     const deadlineAt = record.deadlineAt;
     this.#starting += 1;
     try {
-      this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message, now: this.#now() }));
+      attachments = remote ? this.#attachments(parent, revisions, record.callId) : [];
+      this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message + this.#outboundLines(revisions, attachments), now: this.#now() }));
       if (remote) {
         // Persist where the call goes before anything is sent, so a restarted parent can rebuild its client (a failure here sends nothing).
         store.recordRemoteTarget(record.callId, { cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none" }, this.#now());
@@ -219,22 +233,42 @@ export class AgentCallCoordinator {
     if (artifacts === undefined) return fail("agent_call_not_permitted");
     for (const id of revisions) {
       if (!this.#guard(() => artifacts.canRead(parent.requestId, id))) fail("agent_call_not_permitted");
-      if (remote && this.#guard(() => artifacts.describe(parent.requestId, id))?.kind === "file") fail("agent_call_not_permitted");
+      // Content imported from another peer is not forwarded onward (the inbound side applies the same rule).
+      if (remote && Object.hasOwn(this.#guard(() => artifacts.describe(parent.requestId, id))?.source ?? {}, "remote")) fail("agent_call_not_permitted");
     }
     return revisions;
   }
-  /** Contents of readable text/json revisions as message parts for a remote Agent. */
-  #attachments(parent: AgentCallParent, revisions: string[]): RemoteAttachment[] {
+  /**
+   * Readable revisions as message parts for a remote Agent. `callId` null only validates (limits, permissions) without
+   * issuing links or reading bytes; the real pass runs once the call exists.
+   */
+  #attachments(parent: AgentCallParent, revisions: string[], callId: string | null): RemoteAttachment[] {
     const artifacts = this.#o.artifacts;
     if (revisions.length === 0 || artifacts === undefined) return [];
-    let total = 0;
+    let total = 0, rawTotal = 0;
     return revisions.map((id): RemoteAttachment => {
       const found = this.#guard(() => artifacts.describe(parent.requestId, id)) ?? fail("agent_call_not_permitted");
+      if (found.kind === "file") {
+        const files = this.#o.outboundFiles;
+        const mediaType = found.mediaType;
+        if (files?.publicOrigin) {
+          const token = callId === null ? "" : this.#guard(() => files.issueLink(id, callId, this.#now()));
+          return { kind: "url", name: found.name, mediaType, url: `${files.publicOrigin}/a2a/artifacts/${token}` };
+        }
+        // Without a public origin the bytes travel inline, bounded per message; larger files are refused, never chunked.
+        rawTotal += found.sizeBytes;
+        if (found.sizeBytes > AGENT_ARTIFACT_LIMITS.fileMaxBytes || rawTotal > AGENT_ARTIFACT_LIMITS.fileMaxBytes) fail("agent_call_artifact_too_large");
+        return { kind: "file", name: found.name, mediaType, bytes: callId === null ? new Uint8Array() : this.#guard(() => artifacts.readBytes(parent.requestId, id)).bytes };
+      }
       total += found.sizeBytes;
       if (total > ATTACHMENT_MAX_BYTES) fail("agent_call_invalid_input");
       return found.kind === "json" ? { kind: "json", name: found.name, data: this.#guard(() => artifacts.readJson(parent.requestId, id)).data }
         : { kind: "text", name: found.name, text: this.#guard(() => artifacts.readText(parent.requestId, id)).text };
     });
+  }
+  /** The attachments as the collaboration log records them (names and revision ids, never links or contents). */
+  #outboundLines(revisions: string[], attachments: RemoteAttachment[]): string {
+    return attachments.map((item, i) => `\n附件：${item.name} revision_id=${revisions[i]}（${item.kind === "file" ? "raw" : item.kind}）`).join("");
   }
   #artifactLines(parent: AgentCallParent, revisions: string[]): string {
     const artifacts = this.#o.artifacts;

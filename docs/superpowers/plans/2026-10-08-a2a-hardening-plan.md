@@ -75,6 +75,19 @@ S0–S4 跑通了三条链路、本地与跨 A2A 的产物交换、PM 四角色�
 
 验收：VoxLoom A 把文件产物交给外部 B（SDK 参考对端与手写对端）并能下载；外部对端带 raw/url 文件调用 VoxLoom，任务能 `agent_artifacts.read` 到；私网 url 被拒；超限明确报错。
 
+已落地（H2 入站）：
+- `A2aInboundServer` 把 SendMessage 的 raw / url 文件 part 作为任务输入：raw ≤ 8 MiB；url 过 `checkOutboundUrl`（https，回环仅在 `allowInsecureLoopback` / `VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK=1`）后抓取，`redirect: "manual"`（3xx 即拒绝）、30 s、Content-Length 与流式大小 ≤ 8 MiB、不带 Authorization。受理前完成取字节，受理后把输入末尾的"可读取的产物：<名> revision_id=…"段落并入输入文本。
+- 产物由"A2A 任务"产出：`producerRequestId` = A2A task id（`ArtifactStore.publish` 对它只要求非空字符串，库内无 `personal_requests` 外键），origin external，`source.remote.task_id` = 该 task id（url 只保留 origin+path，不存 query）；受理后用 `call_input` 授予个人任务；续问（INPUT_REQUIRED 的回复）同样先导入、授权，再 `replyChannelTask`。导入的内容不会回传给对端。
+- 不能导入的 part（超限、策略拒绝、抓取失败、media type 形状非法、超过 8 个、无协作存储）不使整条消息失败，输入里列"外部引用（未导入）：<名> <https url>"；只有文件 part 且全部无法导入、又没有文字时拒绝（固定文本"附件无法导入且没有文字说明"）。
+- Card 的 `defaultInputModes` 增加 `application/json`、`application/octet-stream`，并关闭 SDK 的 input mode 校验（它会按 Card 拒绝任何 `text/csv` 等 part）；A2A 请求体上限提升到容纳一个 8 MiB raw part（base64）。限制：宿主 HTTP 服务器（Console 的 `maxRequestBodySize` 为 128 KiB）仍先于此处截断，大文件在生产里只能走 url part，直到该上限按 A2A 路由放宽；url 校验与抓取之间存在 DNS 重绑定窗口（与出站同）。
+
+已落地（H2 出站）：
+- `net-policy.ts` 的 `checkOutboundUrl` 现在覆盖出站每个请求：`#guardedFetch`（Card、RPC）与 url 导入在抓取前解析 DNS 并判定，按 scheme+host 缓存 60 s；Card 被拒 `remote_card_invalid`（解析失败算 `remote_unreachable`），RPC 被拒 `remote_unreachable`（请求从未发出，不记为 unknown），导入被拒保持 external_reference。`validateCardUrl` 保留为同步预检（含私网字面量）；适配器选项 `netResolve` 供测试。
+- `artifacts` 接受文件版本：服务有显式配置的公网 origin（`agentCalls.a2a.publicOrigin`，Console 只传 `publicOrigin ?? null`，不用回环兜底）时签发 `outbound:<callId>` 绑定的 1 小时链接并发 url part；否则发 raw part。无公网 origin 时按"每条消息所有文件合计 ≤ 8 MiB"，超出拒绝 `agent_call_artifact_too_large`（新固定码，含执行器拒绝文案）。单个文件在库内本来就 ≤ 8 MiB，所以该码实际只在多文件合计超限时出现。来自别的对端的 external 版本（任何 kind）不得再转发，`agent_call_not_permitted`。每个附件在 `agent_messages` 记一行"附件：<名> revision_id=<id>（url|raw|text|json）"，不记链接和内容。
+- 限制：策略判定与实际连接之间有 DNS 重绑定窗口（缓存 60 s）；`::ffff:` 映射地址在 URL 规范化后成十六进制形式，策略按私网处理（公网映射地址被误拒，保守方向）。
+
+H2 的两项决定（评审时确认）：出站无公网 origin 时按消息附件合计 ≤ 8 MiB 判定，接受；Console 全局 `maxRequestBodySize`（128 KiB）不为 A2A 路由放宽，因为它保护全部管理路由，入站 raw 内联因此约 96 KiB 以内，更大的文件走 url part（对端可用自己的下载链接）；若日后需要，应为 `/a2a/` 单独起监听而不是放宽 Console 的上限。
+
 ### H3 提问与回复的一致性（2–3 天）
 
 - L3：所有者在 Console 回复（`replyTask`）或取消一个由 A2A 发起的任务时，入站服务收到通知（服务侧 hook：`onTaskReplied(requestId)` / 已有 `cancelTask` 路径），把 WORKING / CANCELED 投影到 A2A 任务并唤醒订阅者。
