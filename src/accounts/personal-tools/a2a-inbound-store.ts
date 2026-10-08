@@ -91,6 +91,10 @@ export class A2aInboundStore {
       "SELECT * FROM a2a_inbound_tasks WHERE token_id=? AND owner_account_id=? AND agent_id=? AND message_id=?").get(tokenId, ownerAccountId, agentId, messageId);
     return row ? record(row) : null;
   }
+  /** Restart reconciliation input: rows whose terminal was never projected, oldest first. */
+  listUnprojected(limit: number): A2aInboundRecord[] {
+    return this.#db.query<Row, [number]>("SELECT * FROM a2a_inbound_tasks WHERE terminal_projected=0 ORDER BY created_at, task_id LIMIT ?").all(Math.max(1, Math.min(200, limit))).map(record);
+  }
   byRequest(requestId: string): A2aInboundRecord | null {
     const row = this.#db.query<Row, [string]>("SELECT * FROM a2a_inbound_tasks WHERE request_id=?").get(requestId);
     return row ? record(row) : null;

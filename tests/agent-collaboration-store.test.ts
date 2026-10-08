@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGENT_CALL_LIMITS } from "../src/accounts/personal-tools/agent-call-protocol.ts";
 import { PersonalCollaborationError } from "../src/accounts/personal-tools/collaboration-store.ts";
-import { PersonalControlStore, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V9 } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlStore, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V9 } from "../src/accounts/personal-tools/control-store.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
@@ -29,11 +29,11 @@ function fixture() {
 const code = (fn: () => unknown): string | null => { try { fn(); return null; } catch (e) { return e instanceof PersonalCollaborationError ? e.code : "other"; } };
 
 describe("agent collaboration store", () => {
-  test("fresh database is v13", () => {
+  test("fresh database is v14", () => {
     const { control, path } = fixture();
     control.close();
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
     raw.close();
   });
 
@@ -138,7 +138,7 @@ describe("agent collaboration store", () => {
     for (const kept of [live, finishedInLive, recent]) expect(store.get(A, kept.callId)).not.toBeNull();
   });
 
-  test("a v9 database migrates to v13 keeping its data", () => {
+  test("a v9 database migrates to v14 keeping its data", () => {
     const path = root();
     mkdirSync(join(path, "control"), { mode: 0o700 });
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
@@ -151,7 +151,7 @@ describe("agent collaboration store", () => {
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='a2a_inbound_tasks'").get()).toEqual({ name: "a2a_inbound_tasks" });
     const tables = after.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%' ORDER BY name").all().map(r => r.name);
     expect(tables).toEqual(["agent_artifact_grants", "agent_artifacts", "agent_calls", "agent_messages", "agent_waiters"]);
@@ -159,7 +159,7 @@ describe("agent collaboration store", () => {
     after.close();
   });
 
-  test("a v10 database migrates to v13 keeping its collaboration data", () => {
+  test("a v10 database migrates to v14 keeping its collaboration data", () => {
     const path = root();
     mkdirSync(join(path, "control"), { mode: 0o700 });
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
@@ -171,7 +171,7 @@ describe("agent collaboration store", () => {
     expect(control.a2aInbound().get("none")).toBeNull();
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
     after.close();
   });
 
@@ -186,14 +186,56 @@ describe("agent collaboration store", () => {
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='a2a_artifact_links'").get()).toEqual({ name: "a2a_artifact_links" });
     expect(after.query("SELECT name FROM pragma_table_info('a2a_inbound_tasks') WHERE name='projected_revisions_json'").get()).toEqual({ name: "projected_revisions_json" });
     expect(after.query("SELECT name FROM pragma_table_info('agent_calls') WHERE name='external_refs_json'").get()).toEqual({ name: "external_refs_json" });
     after.close();
   });
 
-  test("a v11 database migrates to v13 adding artifact description and grants", () => {
+  test("a v13 database migrates to v14 adding the remote target and reconcile columns, keeping its calls", () => {
+    const path = root();
+    mkdirSync(join(path, "control"), { mode: 0o700 });
+    const raw = new Database(join(path, "control", "personal-tools.sqlite"));
+    raw.exec(SCHEMA_V13); chmodSync(join(path, "control", "personal-tools.sqlite"), 0o600);
+    raw.query(`INSERT INTO agent_calls(call_id,chain_id,user_id,parent_request_id,parent_tool_call_id,child_kind,remote_task_id,remote_context_id,caller_owner_account_id,caller_agent_id,
+      target_owner_account_id,target_agent_id,depth,path_json,state,deadline_at,created_at,updated_at) VALUES('c1','ch',?,'req','tc','a2a','task','ctx',?,'x',?,'y',1,'[]','running',?,?,?)`).run(A, A, A, NOW + 1, NOW, NOW);
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    raw.close();
+    const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+    stores.push(control);
+    expect(control.collaboration().get(A, "c1")).toMatchObject({ remoteTaskId: "task", remoteCardUrl: null, remoteAuth: null, remoteReconciledAt: null, remoteReconcileReason: null });
+    expect(control.collaboration().listOpenRemote().map(r => r.callId)).toEqual(["c1"]);
+    control.close();
+    const after = new Database(join(path, "control", "personal-tools.sqlite"));
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
+    expect(after.query("SELECT name FROM pragma_table_info('agent_calls') WHERE name IN ('remote_card_url','remote_auth','remote_reconciled_at','remote_reconcile_reason') ORDER BY name").all().length).toBe(4);
+    after.close();
+  });
+
+  test("recordRemoteTarget persists the card url and auth once; markRemoteReconciled leaves the state alone", () => {
+    const { store, call } = fixture();
+    const local = call().record;
+    expect(code(() => store.recordRemoteTarget(local.callId, { cardUrl: "https://x.example/card", auth: "none" }, NOW))).toBe("conflict");
+    const remote = call({ parentToolCallId: "tc-2", childKind: "a2a" }).record;
+    expect(code(() => store.recordRemoteTarget(remote.callId, { cardUrl: "", auth: "none" }, NOW))).toBe("invalid_input");
+    expect(code(() => store.recordRemoteTarget(remote.callId, { cardUrl: "https://x.example/card", auth: "basic" as never }, NOW))).toBe("invalid_input");
+    expect(store.recordRemoteTarget(remote.callId, { cardUrl: "https://x.example/card", auth: "bearer" }, NOW)).toMatchObject({ remoteCardUrl: "https://x.example/card", remoteAuth: "bearer" });
+    expect(code(() => store.recordRemoteTarget(remote.callId, { cardUrl: "https://y.example/card", auth: "none" }, NOW))).toBe("conflict");
+    expect(store.listOpenRemote()).toEqual([]); // no remote task id yet
+    store.bindRemote(remote.callId, { taskId: "t", contextId: "c" }, NOW);
+    store.transition(remote.callId, "running", { now: NOW });
+    store.markRemoteReconciled(remote.callId, "reconcile_failed", NOW + 5);
+    expect(store.getById(remote.callId)).toMatchObject({ state: "running", remoteReconciledAt: NOW + 5, remoteReconcileReason: "reconcile_failed", remoteCardUrl: "https://x.example/card" });
+    store.markRemoteReconciled(remote.callId, null, NOW + 9);
+    expect(store.getById(remote.callId)).toMatchObject({ remoteReconciledAt: NOW + 9, remoteReconcileReason: null });
+    expect(store.listOpenRemote().map(r => r.callId)).toEqual([remote.callId]);
+    store.transition(remote.callId, "unknown", { now: NOW, reason: "submission_unknown" });
+    expect(store.listOpenRemote()).toEqual([]);
+    expect(store.getById("nope")).toBeNull();
+  });
+
+  test("a v11 database migrates to v14 adding artifact description and grants", () => {
     const path = root();
     mkdirSync(join(path, "control"), { mode: 0o700 });
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
@@ -206,7 +248,7 @@ describe("agent collaboration store", () => {
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 14 });
     expect(after.query("SELECT description FROM agent_artifacts").get()).toEqual({ description: "" });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='agent_artifact_grants'").get()).toEqual({ name: "agent_artifact_grants" });
     after.close();

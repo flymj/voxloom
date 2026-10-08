@@ -52,6 +52,8 @@ import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { A2aCallAdapter } from "./a2a-client.ts";
+/** Overall bound of the startup reconciliation of remote calls. */
+const RECONCILE_BOUND_MS = 30_000;
 import { AgentCallCoordinator, type CallableAgent } from "./agent-calls.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
@@ -488,6 +490,8 @@ export class PersonalToolsService implements PersonalHttpService {
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
         ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
+      // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
+      if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
       this.#agentCalls = new AgentCallCoordinator({
         store: this.#store.collaboration(), callableAgents: callable, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         startChild: async ({ userId, parent, callId, target, message }) => {
@@ -697,6 +701,11 @@ export class PersonalToolsService implements PersonalHttpService {
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
   /** Stops every in-flight provider process and waits for positive closure. Call before {@link close}. */
   async drain(): Promise<void> { await Promise.all([this.#dws?.drain(), ...[...this.#nativeAccounts.values()].map(account => account.drain())]); }
+  /** Runs one reconciliation of unsettled remote calls now (the constructor already starts one); tests and operators. */
+  async reconcileRemoteCalls(): Promise<{ checked: number; settled: number; resubscribed: number; failed: number }> {
+    return this.#a2a === null ? { checked: 0, settled: 0, resubscribed: 0, failed: 0 } : await this.#a2a.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) });
+  }
+
   close(): void {
     this.#a2a?.close();
     if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
