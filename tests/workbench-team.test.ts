@@ -46,6 +46,7 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     a2aCardUrl: "",
     a2aAuth: "none" as const,
     a2aSkills: [],
+    a2aPublished: false,
     thinkingEffort: null,
     capabilityPacks: ["assistant"] as AgentDefinition["capabilityPacks"],
     codingExecutionMode: "background" as const,

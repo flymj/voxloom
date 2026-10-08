@@ -1,0 +1,362 @@
+// S3-E: inbound A2A endpoint end to end. Real in-process RuntimeHost + PersonalToolsService + control store; the model and the
+// driver are scripted. The server is mounted on Bun.serve and driven by the SDK client over real HTTP/SSE.
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { Role, TaskState } from "@a2a-js/sdk";
+import type { Message, StreamResponse, Task } from "@a2a-js/sdk";
+import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory } from "@a2a-js/sdk/client";
+import type { llmGateway } from "@aerie/agent-core";
+import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import { A2aInboundServer, type A2aClientIdentity } from "../src/accounts/personal-tools/a2a-server.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import type { PersonalAgentView, PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { DEFAULT_AGENT_SERVICE_PROFILE } from "../src/domain.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const USER = "11111111-1111-4111-8111-111111111111";
+const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+type Step = { tool: "personal" | "ask"; args: Record<string, unknown> };
+const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
+const CREATE: Step = { tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: "Review" } } };
+const FINAL = "Final answer for the client.";
+
+const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
+const toolCall = (name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] => {
+  const json = JSON.stringify(args);
+  return [
+    { kind: "model.request.started", payload: { request_id: id } },
+    { kind: "model.tool.request.started", payload: { index: 0, call_id: id, name } },
+    { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: id, delta: json } },
+    { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name, arguments: json } },
+    { kind: "model.stop", payload: { reason: "tool_calls" } },
+  ];
+};
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-a2a-inbound-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief. SECRET-INSTRUCTIONS" });
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const scripts: Record<string, Step[]> = { "MARK-4": [ASK], "MARK-8": [CREATE] };
+  const hold = new Set<string>();
+  const gateway: llmGateway.ModelGateway = {
+    async *astream(request) {
+      const text = JSON.stringify(request.messages);
+      const marker = /MARK-\d+/u.exec(text)?.[0];
+      if (marker === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
+      for (let i = 0; i < 400 && hold.has(marker) && (request as { signal?: AbortSignal }).signal?.aborted !== true; i += 1) await Bun.sleep(25);
+      const index = request.messages.filter(m => m.role === "tool").length;
+      const step = scripts[marker]?.[index];
+      if (step !== undefined) {
+        const names = request.tool_schemas.map(schemaName);
+        const name = step.tool === "ask" ? "ask_user_question" : names.find(n => n.startsWith("personal_tools_execute"));
+        expect(name).toBeDefined();
+        yield* toolCall(name!, step.args, `call-${marker}-${index}`);
+        return;
+      }
+      // The answer arrives in three deltas: a partial body must never reach the wire.
+      for (const part of ["Final answer ", "for the ", "client."]) yield { kind: "model.content.delta", payload: { delta: part } };
+      yield { kind: "model.stop", payload: { reason: "stop" } };
+    },
+  };
+  const driverCalls: unknown[] = [];
+  const driver: PersonalActionDriver = { async *execute(input) { driverCalls.push(input.action); yield { kind: "completed", payload: { ok: true } }; } };
+  let host: RuntimeHost | null = null;
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
+    execution: {
+      paths, driver,
+      inProcessForTests: { runtime: async () => ({
+        run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a),
+        runStatus: (id: string) => host!.runStatus(id),
+        cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
+      }) as never },
+      loadAgent: (_paths, ref) => registry.getAgent(ref.agentId),
+    },
+  });
+  cleanups.push(() => service.close());
+  const inner = service.hostOptions()!;
+  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools });
+  cleanups.push(() => { hold.clear(); }, () => host!.close());
+  const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const claim = side.claimProvider(USER, "dws", "auth");
+  const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
+  side.activateCandidate(claim, attempt, candidate.generation, identity, [{ id: "dws", ready: true, reason: null }]);
+  side.releaseClaim(claim);
+
+  const published = { value: true };
+  const view = (): PersonalAgentView => ({ ownerAccountId: USER, agentId: agent.agentId, revision: agent.revision, name: "Assistant", access: "off",
+    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops" }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: published.value });
+  const grant = [{ ownerAccountId: USER, agentId: agent.agentId }];
+  const tokens: Record<string, A2aClientIdentity> = {
+    "vlu_token-a": { tokenId: "tok-a", userId: USER, agents: grant },
+    "vlu_token-b": { tokenId: "tok-b", userId: USER, agents: grant },
+    "vlu_token-none": { tokenId: "tok-none", userId: USER, agents: [] },
+  };
+  let server: A2aInboundServer | null = null;
+  const http = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, fetch: async request => (await server!.handle(request)) ?? new Response("nope", { status: 404 }) });
+  cleanups.push(() => http.stop(true));
+  const base = `http://127.0.0.1:${http.port}`;
+  server = new A2aInboundServer({
+    origin: base, service, store: service.a2aInbound(), publishedTtlMs: 0, pollMs: 40,
+    authenticate: request => tokens[/^Bearer (\S+)$/u.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""] ?? null,
+    resolveAgent: () => view(),
+    publishedAgent: id => id === agent.agentId && published.value ? { ownerAccountId: USER, view: view() } : null,
+  });
+  service.setRunEventRetain(id => server!.retains(id));
+
+  const rpcUrl = `${base}/a2a/agents/${agent.agentId}`;
+  const clientFor = async (token: string) => {
+    const fetchImpl = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const headers = new Headers(init?.headers); headers.set("Authorization", `Bearer ${token}`);
+      return fetch(input, { ...init, headers });
+    }) as typeof fetch;
+    const factory = new ClientFactory(ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
+      transports: [new JsonRpcTransportFactory({ fetchImpl })], cardResolver: new DefaultAgentCardResolver({ fetchImpl }),
+    }));
+    return factory.createFromUrl(`${rpcUrl}/.well-known/agent-card.json`, ""); // the Card lives under the Agent's own path, so the full URL and no suffix
+  };
+  const message = (text: string, extra: Partial<Message> = {}): Message => ({
+    messageId: randomUUID(), contextId: "", taskId: "", role: Role.ROLE_USER, parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }],
+    metadata: undefined, extensions: [], referenceTaskIds: [], ...extra });
+  const request = (msg: Message) => ({ tenant: "", message: msg, configuration: undefined, metadata: undefined });
+  const until = async (id: string, pick: (view: PersonalTaskView) => boolean): Promise<PersonalTaskView> => {
+    for (let i = 0; i < 800; i += 1) { const v = await service.task(USER, id); if (pick(v)) return v; await Bun.sleep(25); }
+    throw new Error("timeout: " + (await service.task(USER, id)).status);
+  };
+  const inbound = service.a2aInbound();
+  return { service, side, agent, scripts, hold, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens };
+}
+
+const kindOf = (ev: StreamResponse): string => {
+  const p = ev.payload;
+  if (p?.$case === "task") return `task:${TaskState[p.value.status!.state]}`;
+  if (p?.$case === "statusUpdate") return `status:${TaskState[p.value.status!.state]}`;
+  if (p?.$case === "artifactUpdate") return `artifact:${p.value.artifact!.parts.map(part => part.content?.$case === "text" ? part.content.value : "").join("")}`;
+  return p?.$case ?? "?";
+};
+const textOf = (m: Message | undefined): string => (m?.parts ?? []).map(p => p.content?.$case === "text" ? p.content.value : "").join("");
+async function collect(stream: AsyncIterable<StreamResponse>, stopWhen?: (ev: StreamResponse) => Promise<boolean> | boolean): Promise<StreamResponse[]> {
+  const out: StreamResponse[] = [];
+  for await (const ev of stream) { out.push(ev); if (stopWhen !== undefined && await stopWhen(ev)) break; }
+  return out;
+}
+const taskIdOf = (events: StreamResponse[]): string => { const t = events.find(e => e.payload?.$case === "task"); if (t?.payload?.$case !== "task") throw new Error("no task event"); return t.payload.value.id; };
+
+test("1 the Card is public, names the real RPC URL, and carries no instructions, model or paths", async () => {
+  const f = await fixture();
+  const res = await fetch(`${f.rpcUrl}/.well-known/agent-card.json`);
+  expect(res.status).toBe(200);
+  const raw = await res.text();
+  const card = JSON.parse(raw);
+  expect(card.name).toBe("Assistant");
+  expect(card.description).toBe("Helps with tasks");
+  expect(card.supportedInterfaces).toEqual([expect.objectContaining({ url: f.rpcUrl, protocolBinding: "JSONRPC", protocolVersion: "1.0" })]);
+  expect(card.capabilities).toMatchObject({ streaming: true });
+  expect(card.skills[0]).toMatchObject({ id: "default", tags: ["ops"] });
+  expect(JSON.stringify(card.securitySchemes)).toContain("bearer");
+  for (const secret of ["SECRET-INSTRUCTIONS", "fixture:model", "Be brief", USER, tmpdir()]) expect(raw).not.toContain(secret);
+  expect(await f.clientFor("vlu_token-a")).toBeDefined(); // the SDK client resolves the same Card and picks JSON-RPC
+  expect((await fetch(`${f.base}/a2a/nothing`)).status).toBe(404);
+  expect((await fetch(`${f.base}/other`)).status).toBe(404);
+}, 60_000);
+
+test("2 auth: no token 401, key without this Agent 403, wrong content type 415, unpublished 404 card and 403 RPC", async () => {
+  const f = await fixture();
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ListTasks", params: {} });
+  const post = (token: string | null, type = "application/json") => fetch(f.rpcUrl, { method: "POST", body,
+    headers: { "content-type": type, "A2A-Version": "1.0", ...(token === null ? {} : { Authorization: `Bearer ${token}` }) } });
+  const noToken = await post(null);
+  expect(noToken.status).toBe(401);
+  expect(noToken.headers.get("www-authenticate")).toBe("Bearer");
+  expect((await post("vlu_unknown")).status).toBe(401);
+  expect((await post("vlu_token-none")).status).toBe(403);
+  expect((await post("vlu_token-a", "text/plain")).status).toBe(415);
+  expect((await post("vlu_token-a")).status).toBe(200);
+  const unknownMethod = await (await fetch(f.rpcUrl, { method: "POST", headers: { "content-type": "application/json", "A2A-Version": "1.0", Authorization: "Bearer vlu_token-a" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "CreateTaskPushNotificationConfig", params: {} }) })).json() as { error: { code: number } };
+  expect(unknownMethod.error.code).toBe(-32601);
+  f.published.value = false;
+  expect((await fetch(`${f.rpcUrl}/.well-known/agent-card.json`)).status).toBe(404);
+  expect((await post("vlu_token-a")).status).toBe(403);
+}, 60_000);
+
+test("3 streaming: SUBMITTED, WORKING, one committed artifact, COMPLETED; no partial body ever on the wire", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const events = await collect(client.sendMessageStream(f.request(f.message("MARK-3 please answer"))));
+  const kinds = events.map(kindOf);
+  expect(kinds[0]).toBe("task:TASK_STATE_SUBMITTED");
+  expect(kinds).toContain("status:TASK_STATE_WORKING");
+  expect(kinds.at(-1)).toBe("status:TASK_STATE_COMPLETED");
+  const artifacts = kinds.filter(k => k.startsWith("artifact:"));
+  expect(artifacts).toEqual([`artifact:${FINAL}`]);
+  expect(kinds.indexOf(`artifact:${FINAL}`)).toBeLessThan(kinds.indexOf("status:TASK_STATE_COMPLETED"));
+  for (const ev of events) if (ev.payload?.$case === "statusUpdate") expect(textOf(ev.payload.value.status?.message)).not.toContain("Final");
+  const id = taskIdOf(events);
+  const fetched = await client.getTask({ tenant: "", id, historyLength: 50 } as never);
+  expect(TaskState[fetched.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(fetched.artifacts.map(a => textOf({ parts: a.parts } as Message))).toEqual([FINAL]);
+  const row = f.inbound.get(id)!;
+  expect(row.terminalProjected).toBe(true);
+  expect(row.requestId).not.toBeNull();
+  expect((await f.service.task(USER, row.requestId!)).request.source.provider).toBe("a2a");
+}, 60_000);
+
+test("4 input-required: the question is INPUT_REQUIRED, a follow-up on the same task completes it", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const events = await collect(client.sendMessageStream(f.request(f.message("MARK-4 need a project"))));
+  const last = events.at(-1)!;
+  expect(kindOf(last)).toBe("status:TASK_STATE_INPUT_REQUIRED");
+  expect(last.payload?.$case === "statusUpdate" ? textOf(last.payload.value.status?.message) : "").toBe("Which project?");
+  const task = events.find(e => e.payload?.$case === "task")!.payload!.value as Task;
+  const row = f.inbound.get(task.id)!;
+  expect(row.terminalProjected).toBe(false);
+  expect(f.server.retains(row.requestId!)).toBe(true); // parked: its log stays
+  const second = await client.sendMessage(f.request(f.message("Project Orion", { taskId: task.id, contextId: task.contextId })));
+  expect("status" in second ? TaskState[(second as Task).status!.state] : "message").toBe("TASK_STATE_COMPLETED");
+  expect(textOf({ parts: (second as Task).artifacts[0]!.parts } as Message)).toBe(FINAL);
+  expect(f.inbound.get(task.id)!.terminalProjected).toBe(true);
+  expect(f.server.retains(row.requestId!)).toBe(false);
+  // A finished task takes no more input (SDK-level refusal, still the same task).
+  await expect(client.sendMessage(f.request(f.message("again", { taskId: task.id, contextId: task.contextId })))).rejects.toBeDefined();
+}, 60_000);
+
+test("5 cancelTask on a running task: CANCELED on the wire and the personal task is cancelled", async () => {
+  const f = await fixture();
+  f.hold.add("MARK-5");
+  const client = await f.clientFor("vlu_token-a");
+  const events = await collect(client.sendMessageStream(f.request(f.message("MARK-5 slow"))), ev => kindOf(ev) === "status:TASK_STATE_WORKING");
+  const id = taskIdOf(events);
+  const canceled = await client.cancelTask({ tenant: "", id } as never);
+  expect(TaskState[canceled.status!.state]).toBe("TASK_STATE_CANCELED");
+  const row = f.inbound.get(id)!;
+  expect((await f.until(row.requestId!, v => v.status === "cancelled")).status).toBe("cancelled");
+  expect(f.inbound.get(id)!.terminalProjected).toBe(true);
+  // Cancelling a finished task is refused by the protocol layer, not applied twice.
+  expect((await client.cancelTask({ tenant: "", id } as never)).status!.state).toBe(TaskState.TASK_STATE_CANCELED);
+  f.hold.clear();
+}, 60_000);
+
+test("6 isolation: another key sees TaskNotFound for get, cancel and subscribe, and its list is its own", async () => {
+  const f = await fixture();
+  const a = await f.clientFor("vlu_token-a");
+  const b = await f.clientFor("vlu_token-b");
+  const events = await collect(a.sendMessageStream(f.request(f.message("MARK-6 mine"))));
+  const id = taskIdOf(events);
+  const notFound = async (run: () => Promise<unknown>) => {
+    let caught: unknown = null;
+    try { const out = run(); await out; } catch (e) { caught = e; }
+    expect(caught).not.toBeNull();
+    const text = `${(caught as { name?: string }).name} ${(caught as { code?: number }).code} ${(caught as Error).message}`;
+    expect(text).toMatch(/-32001|TaskNotFound/u);
+    expect(text).not.toContain(id.slice(0, 8) + "_"); // no ids beyond what the caller sent
+  };
+  await notFound(() => b.getTask({ tenant: "", id, historyLength: 1 } as never));
+  await notFound(() => b.cancelTask({ tenant: "", id } as never));
+  await notFound(() => collect(b.resubscribeTask({ tenant: "", id } as never)));
+  await notFound(() => b.sendMessage(f.request(f.message("hijack", { taskId: id }))));
+  const listB = await b.listTasks({ tenant: "", contextId: "", status: 0, pageToken: "", statusTimestampAfter: undefined } as never);
+  expect(listB.tasks).toEqual([]);
+  const listA = await a.listTasks({ tenant: "", contextId: "", status: 0, pageToken: "", statusTimestampAfter: undefined } as never);
+  expect(listA.tasks.map(t => t.id)).toEqual([id]);
+  await collect(b.sendMessageStream(f.request(f.message("MARK-6 theirs"))));
+  expect((await a.listTasks({ tenant: "", contextId: "", status: 0, pageToken: "", statusTimestampAfter: undefined } as never)).tasks).toHaveLength(1);
+  expect((await b.listTasks({ tenant: "", contextId: "", status: 0, pageToken: "", statusTimestampAfter: undefined } as never)).tasks).toHaveLength(1);
+}, 60_000);
+
+test("7 replaying the same messageId returns the same task and starts no second personal task", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const msg = f.message("MARK-7 once");
+  const first = await client.sendMessage(f.request(msg)) as Task;
+  expect(TaskState[first.status!.state]).toBe("TASK_STATE_COMPLETED");
+  const before = (await f.service.tasks(USER, 50)).length;
+  const again = await client.sendMessage(f.request({ ...msg })) as Task;
+  expect(again.id).toBe(first.id);
+  expect(TaskState[again.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect((await f.service.tasks(USER, 50)).length).toBe(before);
+  // The same message id from another key is a different submission.
+  const other = await (await f.clientFor("vlu_token-b")).sendMessage(f.request({ ...msg })) as Task;
+  expect(other.id).not.toBe(first.id);
+}, 60_000);
+
+test("8 approval: AUTH_REQUIRED while the owner has not confirmed, COMPLETED after approve", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const seen: string[] = [];
+  let approved = false;
+  let id = "";
+  for await (const ev of client.sendMessageStream(f.request(f.message("MARK-8 write something")))) {
+    seen.push(kindOf(ev));
+    if (ev.payload?.$case === "task") id = ev.payload.value.id;
+    if (!approved && kindOf(ev) === "status:TASK_STATE_AUTH_REQUIRED") {
+      approved = true;
+      expect(ev.payload?.$case === "statusUpdate" ? textOf(ev.payload.value.status?.message) : "").toBe("等待所有者在 Console 中确认");
+      const requestId = f.inbound.get(id)!.requestId!;
+      const waiting = await f.until(requestId, v => v.status === "waiting_for_approval" && v.approvals.length === 1);
+      expect(f.driverCalls).toHaveLength(0);
+      await f.service.decideApproval(USER, requestId, waiting.approvals[0]!.approvalId, waiting.approvals[0]!.revision, "approve");
+    }
+  }
+  expect(approved).toBe(true);
+  expect(seen.at(-1)).toBe("status:TASK_STATE_COMPLETED");
+  expect(seen.indexOf("status:TASK_STATE_AUTH_REQUIRED")).toBeLessThan(seen.indexOf("status:TASK_STATE_COMPLETED"));
+  expect(f.driverCalls).toHaveLength(1);
+}, 60_000);
+
+test("9 SubscribeToTask on a running task: the snapshot first, then the later events", async () => {
+  const f = await fixture();
+  f.hold.add("MARK-9");
+  const client = await f.clientFor("vlu_token-a");
+  const first = await collect(client.sendMessageStream(f.request(f.message("MARK-9 slow"))), ev => kindOf(ev) === "status:TASK_STATE_WORKING");
+  const id = taskIdOf(first); // the first connection is dropped here; the server keeps projecting
+  const sub = client.resubscribeTask({ tenant: "", id } as never);
+  const seen: string[] = [];
+  let released = false;
+  for await (const ev of sub) {
+    seen.push(kindOf(ev));
+    if (!released) { released = true; f.hold.clear(); }
+  }
+  expect(seen[0]).toMatch(/^task:TASK_STATE_(SUBMITTED|WORKING)$/u);
+  expect(seen.at(-1)).toBe("status:TASK_STATE_COMPLETED");
+  expect(seen).toContain(`artifact:${FINAL}`);
+  expect(TaskState[(await client.getTask({ tenant: "", id, historyLength: 1 } as never)).status!.state]).toBe("TASK_STATE_COMPLETED");
+}, 60_000);
+
+test("10 retention: a task is retained until its terminal is projected, and pruning honours it", async () => {
+  const f = await fixture();
+  const created = await f.service.createTask(USER, { agent: { ownerAccountId: USER, agentId: f.agent.agentId, revision: 1 }, input: "MARK-10 local", idempotencyKey: randomUUID() });
+  const requestId = created.request.requestId;
+  await f.until(requestId, v => v.status === "completed");
+  expect(f.service.runEventLog.terminal(requestId)).not.toBeNull();
+  // An inbound row bound to a finished personal task whose terminal has not been projected yet.
+  f.inbound.upsertTask({ taskId: "inbound-1", contextId: "ctx", tokenId: "tok-a", userId: USER, ownerAccountId: USER, agentId: f.agent.agentId,
+    requestId, messageId: "m-10", taskJson: JSON.stringify({ id: "inbound-1", contextId: "ctx", status: { state: "TASK_STATE_WORKING" }, artifacts: [], history: [] }), state: "TASK_STATE_WORKING" });
+  expect(f.server.retains(requestId)).toBe(true);
+  expect(f.inbound.activeRequestIds().has(requestId)).toBe(true);
+  const farFuture = Date.now() + 40 * 86_400_000;
+  f.service.runEventLog.prune(farFuture);
+  expect(f.service.runEventLog.terminal(requestId)).not.toBeNull();
+  f.inbound.setProjection("inbound-1", 99, true);
+  expect(f.server.retains(requestId)).toBe(false);
+  f.service.runEventLog.prune(farFuture);
+  expect(f.service.runEventLog.terminal(requestId)).toBeNull();
+}, 60_000);

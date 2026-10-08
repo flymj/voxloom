@@ -219,6 +219,8 @@ export interface PersonalToolsServiceOptions {
   channelPublisher?: ChannelPublisherPort;
   isUserEnabled: (userId: string) => boolean;
   resolveAgent: (userId: string, agent: PersonalRequestAgent) => PersonalTaskPolicy | null;
+  /** Run-event logs of these tasks are exempt from pruning (see {@link PersonalToolsService.setRunEventRetain} for late binding). */
+  retainRunEvents?: (taskId: string) => boolean;
   /** Host-only resolver for the caller's saved machines; shared Agents never lend their owner's credentials. */
   machines?: (userId: string) => MachineExecutionPort;
   /** Host-only display name of a shared Agent's owner, shown in the Agent's self-context. */
@@ -417,7 +419,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#updateAgent = options.updateAgent;
     this.#invokeAgentSkills = options.invokeAgentSkills;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
-    this.#runEventLog = new RunEventLog(options.platformRoot);
+    this.#runEventLog = new RunEventLog(options.platformRoot, options.retainRunEvents === undefined ? undefined : { retain: options.retainRunEvents });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
     this.#pruneTimer = setInterval(() => { try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ } }, 3_600_000);
     this.#pruneTimer.unref?.();
@@ -784,6 +786,32 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []));
   }
+
+  /**
+   * Admits a task an authenticated A2A client (inbound endpoint) asked for. `userId` is the access key's bound account; the caller
+   * has already checked the key's Agent grant and the Agent's published flag. No session: every A2A task is its own conversation.
+   */
+  async admitA2aTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; idempotencyKey: string }): Promise<PersonalTaskView> {
+    if (input.source.provider !== "a2a") fail("INVALID_INPUT");
+    if (this.#rehearsal) fail("UNAVAILABLE");
+    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, (data) => {
+      const policy = this.#resolveAgent(userId, data.agent);
+      if (policy === null) fail("UNAVAILABLE");
+      return { policy, source: input.source };
+    });
+  }
+
+  /** One page of the user-visible run events of a task of `userId`; a foreign or unknown task is NOT_FOUND. */
+  taskEventsPage(userId: string, taskId: string, after: number, limit: number): ReturnType<RunEventLog["readPage"]> {
+    guarded(() => this.#store.readRequest(userId, taskId));
+    return this.#runEventLog.readPage(taskId, after, limit);
+  }
+
+  /** Inbound A2A task records (same control database). */
+  a2aInbound(): ReturnType<PersonalControlStore["a2aInbound"]> { return this.#store.a2aInbound(); }
+
+  /** Installs the "keep this task's run events" hook (a consumer that projects the log, built after the service). */
+  setRunEventRetain(retain: ((taskId: string) => boolean) | null): void { this.#runEventLog.setRetain(retain); }
 
   /** Live personal tasks that are parked waiting for a work account (operator health). In-memory by nature: a hold is not durable. */
   waitingForAccount(): Array<{ userId: string; requestId: string; providers: string[] }> {

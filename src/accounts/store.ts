@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS account_access_tokens (
   user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
   token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
   audience TEXT NOT NULL,
-  scope TEXT NOT NULL CHECK (scope = 'chat'),
+  scope TEXT NOT NULL CHECK (scope IN ('chat','a2a')),
+  agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
   created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
   expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
   revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
@@ -93,7 +94,9 @@ export interface AccountAccessTokenMetadata {
   tokenId: string;
   accountId: string;
   audience: string;
-  scope: "chat";
+  scope: "chat" | "a2a";
+  /** Agents an a2a key may call; always empty for chat keys. */
+  agents: AgentGrantRef[];
   createdAt: number;
   expiresAt: number;
   revoked: boolean;
@@ -155,10 +158,34 @@ interface AccessTokenRow {
   token_id: string;
   user_id: string;
   audience: string;
-  scope: "chat";
+  scope: "chat" | "a2a";
+  agents_json: string;
   created_at: number;
   expires_at: number;
   revoked: number;
+}
+
+const A2A_KEY_AGENTS_MAX = 32;
+
+function parseAgentRefs(json: string): AgentGrantRef[] {
+  try {
+    const value = JSON.parse(json) as unknown;
+    if (!Array.isArray(value)) return [];
+    return value.filter((item): item is AgentGrantRef => typeof item === "object" && item !== null
+      && typeof (item as AgentGrantRef).ownerAccountId === "string" && typeof (item as AgentGrantRef).agentId === "string")
+      .map(item => ({ ownerAccountId: item.ownerAccountId, agentId: item.agentId }));
+  } catch { return []; }
+}
+
+/** Bounds and normalizes the Agent refs of an a2a key; the caller has already checked the user may use each one. */
+function a2aAgentRefs(refs: AgentGrantRef[] | undefined): AgentGrantRef[] {
+  if (refs === undefined || refs.length < 1 || refs.length > A2A_KEY_AGENTS_MAX) throw new AccountError("INVALID_INPUT");
+  const unique = new Map<string, AgentGrantRef>();
+  for (const ref of refs) {
+    const ownerAccountId = identifier(ref.ownerAccountId), agentId = identifier(ref.agentId);
+    unique.set(`${ownerAccountId}\u0000${agentId}`, { ownerAccountId, agentId });
+  }
+  return [...unique.values()];
 }
 
 const DAY = 86_400_000;
@@ -549,11 +576,15 @@ export class AccountStore {
     userId: string,
     audience: string,
     now = Date.now(),
+    options: { scope?: "chat" | "a2a"; agents?: AgentGrantRef[] } = {},
   ): AccountAccessTokenMetadata & { token: string } {
     return guarded(() => {
       identifier(userId);
       tokenAudience(audience);
       timestamp(now);
+      const scope = options.scope ?? "chat";
+      const agents = scope === "a2a" ? a2aAgentRefs(options.agents) : [];
+      if (scope === "chat" && options.agents !== undefined && options.agents.length > 0) throw new AccountError("INVALID_INPUT");
       const expiresAt = timestamp(now + SESSION_LIFETIME);
       return this.db.transaction(() => {
         const user = this.getUser(userId);
@@ -562,11 +593,11 @@ export class AccountStore {
         const token = `vlu_${randomBytes(32).toString("base64url")}`;
         const tokenId = randomUUID();
         this.db.query(`INSERT INTO account_access_tokens
-          (token_id,user_id,token_digest,audience,scope,created_at,expires_at,revoked)
-          VALUES(?,?,?,?,'chat',?,?,0)`)
-          .run(tokenId, userId, digest(token), audience, now, expiresAt);
+          (token_id,user_id,token_digest,audience,scope,agents_json,created_at,expires_at,revoked)
+          VALUES(?,?,?,?,?,?,?,?,0)`)
+          .run(tokenId, userId, digest(token), audience, scope, JSON.stringify(agents), now, expiresAt);
         return {
-          token, tokenId, accountId: userId, audience, scope: "chat" as const,
+          token, tokenId, accountId: userId, audience, scope, agents,
           createdAt: now, expiresAt, revoked: false,
         };
       }).immediate();
@@ -587,11 +618,26 @@ export class AccountStore {
     });
   }
 
+  /** Resolves an a2a-scoped key; never returns the key. Chat keys are refused here and a2a keys are refused by getAccessToken. */
+  getA2aAccessToken(rawToken: string, audience: string, now = Date.now()): { tokenId: string; userId: string; agents: AgentGrantRef[] } | null {
+    return guarded(() => {
+      timestamp(now);
+      tokenAudience(audience);
+      if (!validAccessToken(rawToken)) return null;
+      const row = this.db.query(`SELECT t.token_id,t.user_id,t.agents_json
+        FROM account_access_tokens t JOIN app_users u ON u.user_id=t.user_id
+        WHERE t.token_digest=? AND t.audience=? AND t.scope='a2a'
+          AND t.expires_at>? AND t.revoked=0 AND u.enabled=1`)
+        .get(digest(rawToken), audience, now) as { token_id: string; user_id: string; agents_json: string } | null;
+      return row === null ? null : { tokenId: row.token_id, userId: row.user_id, agents: parseAgentRefs(row.agents_json) };
+    });
+  }
+
   listAccessTokens(userId: string): AccountAccessTokenMetadata[] {
-    return guarded(() => (this.db.query(`SELECT token_id,user_id,audience,scope,created_at,expires_at,revoked
+    return guarded(() => (this.db.query(`SELECT token_id,user_id,audience,scope,agents_json,created_at,expires_at,revoked
       FROM account_access_tokens WHERE user_id=? ORDER BY created_at,token_id`)
       .all(identifier(userId)) as AccessTokenRow[]).map((row) => ({
-      tokenId: row.token_id, accountId: row.user_id, audience: row.audience, scope: row.scope,
+      tokenId: row.token_id, accountId: row.user_id, audience: row.audience, scope: row.scope, agents: parseAgentRefs(row.agents_json),
       createdAt: row.created_at, expiresAt: row.expires_at, revoked: row.revoked === 1,
     })));
   }

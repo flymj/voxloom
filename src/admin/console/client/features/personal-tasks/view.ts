@@ -6,7 +6,7 @@ import { rehearsalBadge } from "./rehearsal.ts";
 
 export type TaskFilter = "all" | "attention" | "running" | "done";
 export const filterLabels: ReadonlyArray<readonly [TaskFilter, string]> = [["all", "全部"], ["attention", "待我处理"], ["running", "进行中"], ["done", "已完成"]];
-export const sources = { web: "网页", dingtalk: "钉钉", routine: "定时任务" } as const;
+export const sources = { web: "网页", dingtalk: "钉钉", routine: "定时任务", agent: "Agent 调用", a2a: "A2A 调用" } as const;
 
 /** Amber notice above the list: how many tasks wait for the owner. */
 export function attentionNotice(count: number, apply: () => void): HTMLElement {

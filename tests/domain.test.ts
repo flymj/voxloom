@@ -30,6 +30,12 @@ describe("a2a agent kind", () => {
     expect(ok({ a2aCardUrl: "https://a.example.com/c", skills: [{ name: "x", digest: "a".repeat(64) }] })).toBe(false);
     expect(ok({ a2aCardUrl: "https://a.example.com/c", a2aAuth: "basic" })).toBe(false);
   });
+  test("only a local Agent may be published over A2A", () => {
+    expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m", a2aPublished: true }).success).toBe(true);
+    expect(agentCreateSchema.parse({ displayName: "L", modelId: "m" }).a2aPublished).toBe(false);
+    expect(agentCreateSchema.safeParse({ ...base, a2aCardUrl: "https://a.example.com/c", a2aPublished: true }).success).toBe(false);
+    expect(agentCreateSchema.safeParse({ displayName: "Q", modelId: "m", kind: "qca", qcaAgentId: "agent_x", qcaEnvironmentId: "env_x", a2aPublished: true }).success).toBe(false);
+  });
   test("local and qca agents must not carry A2A settings", () => {
     expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m", a2aCardUrl: "https://a.example.com/c" }).success).toBe(false);
     expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m", a2aAuth: "bearer" }).success).toBe(false);

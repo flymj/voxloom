@@ -174,6 +174,8 @@ export const agentCreateObjectSchema = z
     a2aCardUrl: z.string().trim().max(2048).default(""),
     a2aAuth: z.enum(["none", "bearer"]).default("none"),
     a2aSkills: z.array(z.string().trim().min(1).max(200)).max(64).default([]),
+    // Inbound A2A: publish a local Agent behind the A2A server (per-Agent Agent Card).
+    a2aPublished: z.boolean().default(false),
     skills: agentSkillsSchema,
   })
   .strict();
@@ -196,11 +198,15 @@ function validateAgentKindIdentity(
     a2aCardUrl: string;
     a2aAuth: "none" | "bearer";
     a2aSkills: string[];
+    a2aPublished: boolean;
     skills: AgentSkillRef[];
     thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
   },
   ctx: z.RefinementCtx,
 ): void {
+  if (value.a2aPublished && value.kind !== "local") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["a2aPublished"], message: "only a local Agent may be published over A2A" });
+  }
   if (value.kind === "a2a") {
     const issue = (path: string, message: string) =>
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });

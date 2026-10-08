@@ -118,6 +118,7 @@ function agent(overriding: {
     a2aCardUrl: "",
     a2aAuth: "none" as const,
     a2aSkills: [],
+    a2aPublished: false,
     thinkingEffort: null,
     capabilityPacks: overriding.capabilityPacks ?? ["assistant"],
     codingExecutionMode: "background",

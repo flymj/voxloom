@@ -79,7 +79,15 @@ S2 实现中确认的事实：
 - 多账号模式下令牌由所有者的 worker 写进租户凭据库（`users/<owner>/credentials.json`），父进程按所有者读取该文件，单进程部署回退平台凭据库。
 - 服务端没有校验 `qca:remote` / `a2a:remote` 模型哨兵值，只有 Console 客户端校验，沿用现状。
 - 任务视图 zod schema 曾缺 `collaboration` 字段（S1 遗漏，导致任务页 503），本片补齐。
-| S3 | 入站：独立路由、`a2a_clients`、六个方法、RunEventLog 投影、`prune` 保留钩子 | 外部 SDK 客户端驱动本地任务，提问/审批/取消往返 |
+| S3 | 入站：独立路由、a2a 作用域访问 Key、六个方法、RunEventLog 投影、`prune` 保留钩子 | **已完成**。`tests/agent-a2a-inbound.test.ts` 用 SDK 客户端经真实 HTTP/SSE 跑通：公开 Card、401/403/404/415、流式 SUBMITTED→WORKING→artifact→COMPLETED 且无候选正文、input-required 续问、取消、客户端隔离（GetTask/ListTasks/Subscribe/Cancel）、同 messageId 重放、AUTH_REQUIRED 审批后完成、SubscribeToTask 快照+后续事件、保留钩子 |
+
+S3 实现中确认的事实：
+
+- 外部调用方身份 = 用户访问 Key 的新作用域 `a2a`（`account_access_tokens.scope IN ('chat','a2a')`，`agents_json` 绑定可调用的已发布本地 Agent），不另建 `a2a_clients` 表；由 Key 所有者在"我的帐号 → 访问 Key"签发。
+- 发布开关 `AgentDefinition.a2aPublished`（registry v59），只允许 `kind:"local"`；Card 路径 `/a2a/agents/<agentId>/.well-known/agent-card.json` 公开，JSON-RPC 端点 `/a2a/agents/<agentId>` 要求 Bearer。
+- 入站服务端复用 SDK 的 `DefaultRequestHandler + JsonRpcTransportHandler`，VoxLoom 提供按 Key 隔离的 TaskStore（control-store v11 `a2a_inbound_tasks`，含投影水位 `projected_read_seq` / `terminal_projected`）和跟随 RunEventLog 的 AgentExecutor；`RunEventLog.prune` 新增 retain 钩子，终态投影完成前不清理。
+- 客户端断开后服务端继续消费流（SDK 只在有消费者时保存任务状态），每 5 秒发 SSE 注释保活。
+- 已知局限：进程重启后未投影完的入站任务不自动续跟随（只保留日志 31 天）；所有者在 Console 回答了被 A2A 挂起的问题时不会投影到 A2A 任务；续问消息不按 messageId 去重。
 | S4 | 消息内容契约扩展、产物存储与授权、PM hang 场景、非 VoxLoom 对端 | 设计 §10 P2/P5 验收 |
 
 ## 4. S1 文件级规格

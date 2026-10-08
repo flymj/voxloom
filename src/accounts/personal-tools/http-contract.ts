@@ -134,6 +134,8 @@ export interface PersonalAgentView {
   kind: "local" | "a2a";
   a2aCardUrl: string | null;
   a2aAuth: "none" | "bearer";
+  /** Published local Agents are reachable by A2A clients holding an a2a access key. */
+  a2aPublished: boolean;
 }
 
 /**
@@ -245,7 +247,7 @@ const actionId = z.enum(["a1.workitem.get", "a1.ci.run.get", "acode.project.get"
 const pin = z.object({ provider, generation: positive.nullable(), identity: identity.nullable() }).strict();
 const taskRequest = z.object({
   requestId: personalUuidSchema, userId: personalUuidSchema,
-  source: z.object({ provider: z.enum(["web", "dingtalk", "routine", "agent"]), connectionScope: text(512), conversationId: text(), messageId: text() }).strict(),
+  source: z.object({ provider: z.enum(["web", "dingtalk", "routine", "agent", "a2a"]), connectionScope: text(512), conversationId: text(), messageId: text() }).strict(),
   agent,
   policy: z.object({ revision: integer, catalogRevision: positive,
     actionIds: z.array(actionId).min(1).max(6).refine(value => new Set(value).size === value.length) }).strict(),
@@ -313,7 +315,7 @@ export const personalTaskSummarySchema = z.object({ all: integer, attention: int
 export const personalAgentSchema = z.object({
   ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
   access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),
-  kind: z.enum(["local", "a2a"]), a2aCardUrl: z.string().max(2048).nullable(), a2aAuth: z.enum(["none", "bearer"]),
+  kind: z.enum(["local", "a2a"]), a2aCardUrl: z.string().max(2048).nullable(), a2aAuth: z.enum(["none", "bearer"]), a2aPublished: z.boolean(),
 }).strict() satisfies z.ZodType<PersonalAgentView>;
 /** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */
 export const PERSONAL_AGENTS_MAX = 200;

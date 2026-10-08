@@ -69,7 +69,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 58;
+export const REGISTRY_SCHEMA_VERSION = 59;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS agents(
   a2a_card_url TEXT NOT NULL DEFAULT '',
   a2a_auth TEXT NOT NULL DEFAULT 'none',
   a2a_skills_json TEXT NOT NULL DEFAULT '[]',
+  a2a_published INTEGER NOT NULL DEFAULT 0 CHECK(a2a_published IN (0,1)),
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
   skills_json TEXT NOT NULL DEFAULT '[]',
@@ -275,6 +276,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   a2a_card_url TEXT NOT NULL DEFAULT '',
   a2a_auth TEXT NOT NULL DEFAULT 'none',
   a2a_skills_json TEXT NOT NULL DEFAULT '[]',
+  a2a_published INTEGER NOT NULL DEFAULT 0 CHECK(a2a_published IN (0,1)),
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
   skills_json TEXT NOT NULL DEFAULT '[]',
@@ -981,6 +983,7 @@ interface AgentRow {
   a2a_card_url?: string;
   a2a_auth?: string;
   a2a_skills_json?: string;
+  a2a_published?: number;
   disclose_knowledge_sources: number;
   disclose_code_paths: number;
   skills_json: string;
@@ -1352,6 +1355,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     a2aCardUrl: row.a2a_card_url ?? "",
     a2aAuth: row.a2a_auth ?? "none",
     a2aSkills: JSON.parse(row.a2a_skills_json ?? "[]"),
+    a2aPublished: (row.a2a_published ?? 0) === 1,
     discloseKnowledgeSources: row.disclose_knowledge_sources === 1,
     discloseCodePaths: row.disclose_code_paths === 1,
     skills: JSON.parse(row.skills_json),
@@ -2966,6 +2970,36 @@ export class Registry {
           }
           current = 58;
         }
+        if (current === 58) {
+          // Publishing flag for inbound A2A, and A2A-scoped user access tokens.
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "a2a_published", "INTEGER NOT NULL DEFAULT 0 CHECK(a2a_published IN (0,1))");
+          }
+          const tokenColumns = db.query("PRAGMA table_info(account_access_tokens)").all() as Array<{ name: string }>;
+          if (!tokenColumns.some(item => item.name === "agents_json")) {
+            // The scope CHECK widens, so rebuild; a fresh registry already has the final shape.
+            db.exec(`
+              DROP INDEX IF EXISTS account_access_tokens_user;
+              ALTER TABLE account_access_tokens RENAME TO account_access_tokens_v58;
+              CREATE TABLE account_access_tokens (
+                token_id TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+                token_digest TEXT NOT NULL UNIQUE CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
+                audience TEXT NOT NULL,
+                scope TEXT NOT NULL CHECK (scope IN ('chat','a2a')),
+                agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
+                created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
+                expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
+                revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
+              );
+              INSERT INTO account_access_tokens(token_id,user_id,token_digest,audience,scope,created_at,expires_at,revoked)
+                SELECT token_id,user_id,token_digest,audience,scope,created_at,expires_at,revoked FROM account_access_tokens_v58;
+              DROP TABLE account_access_tokens_v58;
+              CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id);
+            `);
+          }
+          current = 59;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3083,7 +3117,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -3104,6 +3138,7 @@ export class Registry {
           parsed.a2aCardUrl,
           parsed.a2aAuth,
           JSON.stringify(parsed.a2aSkills),
+          parsed.a2aPublished ? 1 : 0,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
           JSON.stringify(parsed.skills),
@@ -3174,6 +3209,7 @@ export class Registry {
         a2aCardUrl: patch.a2aCardUrl ?? current.a2aCardUrl,
         a2aAuth: patch.a2aAuth ?? current.a2aAuth,
         a2aSkills: patch.a2aSkills ?? current.a2aSkills,
+        a2aPublished: patch.a2aPublished ?? current.a2aPublished,
         discloseKnowledgeSources:
           patch.discloseKnowledgeSources ?? current.discloseKnowledgeSources,
         discloseCodePaths: patch.discloseCodePaths ?? current.discloseCodePaths,
@@ -3190,7 +3226,7 @@ export class Registry {
         .query(
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
-               knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,
+               knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_published=?,
                disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
@@ -3213,6 +3249,7 @@ export class Registry {
           parsed.a2aCardUrl,
           parsed.a2aAuth,
           JSON.stringify(parsed.a2aSkills),
+          parsed.a2aPublished ? 1 : 0,
           parsed.discloseKnowledgeSources ? 1 : 0,
           parsed.discloseCodePaths ? 1 : 0,
           JSON.stringify(parsed.skills),
@@ -3277,12 +3314,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
+           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
+                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )

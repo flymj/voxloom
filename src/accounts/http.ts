@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { AccountError, type AccountStore, type AccountUser } from "./store.ts";
+import { AccountError, type AccountStore, type AccountUser, type AgentGrantRef } from "./store.ts";
+import type { PersonalAgentView } from "./personal-tools/http-contract.ts";
 import { DingTalkBindingError } from "./dingtalk-bindings.ts";
 
 const COOKIE_NAME = "voxloom_session";
@@ -67,6 +68,11 @@ export async function readAccountJson(request: Request, maximum = 128 * 1024): P
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 }
 
+const tokenIssueBody = z.object({
+  scope: z.enum(["chat", "a2a"]).optional(),
+  agents: z.array(z.object({ ownerAccountId: z.string().min(1).max(128), agentId: z.string().min(1).max(128) }).strict()).max(32).optional(),
+}).strict();
+
 export class AccountHttp {
   readonly #attempts = new Map<string, { count: number; expiresAt: number }>();
   #active = 0;
@@ -74,12 +80,19 @@ export class AccountHttp {
   #windowCount = 0;
   readonly #afterRegister: ((userId: string) => Promise<void> | void) | undefined;
 
+  readonly #resolveAgent: ((userId: string, ref: AgentGrantRef) => PersonalAgentView | null) | undefined;
+
   constructor(
     private readonly store: AccountStore,
     private readonly origin: string,
-    options: { afterRegister?: (userId: string) => Promise<void> | void } = {},
+    options: {
+      afterRegister?: (userId: string) => Promise<void> | void;
+      /** Resolves an Agent the user may use; required to mint a2a-scoped keys. */
+      resolveAgent?: (userId: string, ref: AgentGrantRef) => PersonalAgentView | null;
+    } = {},
   ) {
     this.#afterRegister = options.afterRegister;
+    this.#resolveAgent = options.resolveAgent;
   }
 
   sessionToken(request: Request): string | null {
@@ -120,10 +133,23 @@ export class AccountHttp {
           : accountJson(200, { user });
       }
       if (path === "/api/auth/v1/tokens" && (request.method === "GET" || request.method === "POST")) {
-        if (request.method === "POST") z.object({}).strict().parse(await readAccountJson(request, 8 * 1024));
+        const body = request.method === "POST" ? tokenIssueBody.parse(await readAccountJson(request, 8 * 1024)) : null;
         // Authenticate after streaming the body, so reset/logout cannot race issuance.
         const user = this.#tokenManager(request);
         if (request.method === "GET") return accountJson(200, { tokens: this.store.listAccessTokens(user.userId) });
+        if (body!.scope === "a2a") {
+          const agents = body!.agents ?? [];
+          if (agents.length < 1) throw new AccountHttpError(400, "invalid_agents", "Choose at least one published Agent for an A2A key.");
+          for (const ref of agents) {
+            const agent = this.#resolveAgent?.(user.userId, ref) ?? null;
+            if (agent === null || agent.kind !== "local" || !agent.a2aPublished) {
+              throw new AccountHttpError(400, "invalid_agents", "An A2A key can only call published local Agents you may use.");
+            }
+          }
+          const issued = this.store.issueAccessToken(user.userId, this.origin, Date.now(), { scope: "a2a", agents });
+          return accountJson(201, { token: issued.token, tokenId: issued.tokenId, expiresAt: issued.expiresAt, scope: issued.scope, agents: issued.agents });
+        }
+        if (body!.agents !== undefined && body!.agents.length > 0) throw new AccountHttpError(400, "invalid_agents", "Only an A2A key carries Agents.");
         const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin, Date.now());
         return accountJson(201, { token, tokenId, expiresAt });
       }

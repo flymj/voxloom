@@ -135,12 +135,12 @@ test("each item has exactly the public fields, a revision, and leaks no configur
   expect(text).not.toMatch(/SECRET-INSTRUCTIONS|instructions|modelId|local:model|skills|resources|workspace|path/i);
   const items = JSON.parse(text) as Array<Record<string, unknown>>;
   for (const item of items) {
-    expect(Object.keys(item).sort()).toEqual(["a2aAuth", "a2aCardUrl", "access", "agentId", "kind", "name", "ownerAccountId", "revision", "serviceProfile"]);
+    expect(Object.keys(item).sort()).toEqual(["a2aAuth", "a2aCardUrl", "a2aPublished", "access", "agentId", "kind", "name", "ownerAccountId", "revision", "serviceProfile"]);
     expect(typeof item.revision).toBe("number");
   }
   const mine = items.find(i => i.agentId === f.aliceMine.agentId)!;
   expect(mine).toEqual({ ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId, revision: f.aliceMine.revision,
-    name: "Alice private", access: "off", serviceProfile: profile, kind: "local", a2aCardUrl: null, a2aAuth: "none" });
+    name: "Alice private", access: "off", serviceProfile: profile, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false });
 });
 
 test("a disabled account is refused", async () => {
