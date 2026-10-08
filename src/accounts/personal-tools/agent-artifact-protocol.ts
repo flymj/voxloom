@@ -8,7 +8,7 @@
  */
 import { z } from "zod";
 
-export const AGENT_ARTIFACT_OPERATIONS = ["publish", "list", "describe", "read"] as const;
+export const AGENT_ARTIFACT_OPERATIONS = ["publish", "list", "describe", "read", "handoff"] as const;
 export type AgentArtifactOperation = (typeof AGENT_ARTIFACT_OPERATIONS)[number];
 
 export const AGENT_ARTIFACT_KINDS = ["text", "json", "file"] as const;
@@ -69,6 +69,8 @@ export const agentArtifactArgsSchemas = {
   describe: z.object({ revision_id: uuid }).strict(),
   /** `materialize` writes a file revision into the run workspace and returns its relative path; text/json come back inline. */
   read: z.object({ revision_id: uuid, materialize: z.boolean().optional() }).strict(),
+  /** Hands revisions this task can read to the task that called it (its caller); idempotent. */
+  handoff: z.object({ revision_ids: z.array(uuid).min(1).max(32) }).strict(),
 } as const;
 
 export const agentArtifactInvocationSchema = z.discriminatedUnion("operation", [
@@ -76,6 +78,7 @@ export const agentArtifactInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("list"), args: agentArtifactArgsSchemas.list }).strict(),
   z.object({ operation: z.literal("describe"), args: agentArtifactArgsSchemas.describe }).strict(),
   z.object({ operation: z.literal("read"), args: agentArtifactArgsSchemas.read }).strict(),
+  z.object({ operation: z.literal("handoff"), args: agentArtifactArgsSchemas.handoff }).strict(),
 ]);
 export type AgentArtifactInvocation = z.infer<typeof agentArtifactInvocationSchema>;
 
@@ -110,7 +113,9 @@ export const agentArtifactReadResultSchema = z.object({
   data: z.record(z.string(), z.unknown()).optional(),
   path: workspacePath.optional(),
 }).strict();
-export const agentArtifactResultSchema = z.union([agentArtifactListResultSchema, agentArtifactPublishResultSchema, agentArtifactReadResultSchema]);
+/** The views are what the receiving caller will see (origin "child"). */
+export const agentArtifactHandoffResultSchema = z.object({ handed: z.array(agentArtifactViewSchema).min(1).max(32) }).strict();
+export const agentArtifactResultSchema = z.union([agentArtifactListResultSchema, agentArtifactPublishResultSchema, agentArtifactReadResultSchema, agentArtifactHandoffResultSchema]);
 
 export function agentArtifactResultSchemaFor(operation: AgentArtifactOperation): z.ZodTypeAny {
   switch (operation) {
@@ -118,6 +123,7 @@ export function agentArtifactResultSchemaFor(operation: AgentArtifactOperation):
     case "describe": return agentArtifactDescribeResultSchema;
     case "list": return agentArtifactListResultSchema;
     case "read": return agentArtifactReadResultSchema;
+    case "handoff": return agentArtifactHandoffResultSchema;
   }
 }
 
@@ -153,5 +159,6 @@ export const AGENT_ARTIFACT_INSTRUCTION = [
   "你可以用 agent_artifacts.* 管理证据与交付物：",
   "agent_artifacts.publish 把文本、结构化 JSON 或本任务工作目录里的文件登记为不可变版本（每次发布得到新的 revision_id；修订请用 supersedes_revision_id，派生请用 derived_from_revision_id，并在 source 里写明机器/进程/采集时间等来源）；",
   "agent_artifacts.list 查看本任务可读的产物（自己发布的、调用方交给你的、你调用的 Agent 返回的）；agent_artifacts.describe 看元信息；agent_artifacts.read 读取文本/JSON，或用 materialize 把文件放进工作目录后再处理。",
+  "agent_artifacts.handoff 把你可读的版本（含你调用的 Agent 返回给你的）交给调用你的任务，让它直接读到原始证据，而不是只能看到你重新整理的摘要；",
   "引用证据时务必写具体的 revision_id，不要只写名字；报告正文旁要给出结构化的引用清单。",
 ].join("");

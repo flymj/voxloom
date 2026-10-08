@@ -13,7 +13,7 @@ import {
 } from "./agent-artifact-protocol.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
 
-export type ArtifactGrantSource = "producer" | "call_input" | "call_result" | "manual";
+export type ArtifactGrantSource = "producer" | "call_input" | "call_result" | "manual" | "handoff";
 export type ArtifactState = "pending" | "available" | "expired" | "revoked";
 export interface ArtifactStoreOptions {
   /** Directory holding `<user>/<revision>` files; created private on first use. */
@@ -197,6 +197,35 @@ export class ArtifactStore {
     return this.#db.query("UPDATE agent_artifact_grants SET revoked_at=? WHERE revision_id=? AND revoked_at IS NULL").run(now, revisionId).changes;
   }
 
+  /** Withdraws one grantee's read; used to roll back input grants of a child that never started. */
+  revokeGrant(revisionId: string, granteeRequestId: string, now: number): number {
+    return this.#db.query("UPDATE agent_artifact_grants SET revoked_at=? WHERE revision_id=? AND grantee_request_id=? AND revoked_at IS NULL").run(now, revisionId, granteeRequestId).changes;
+  }
+  /**
+   * Hands revisions `requestId` can read to the task that called it. All-or-nothing: one unreadable revision refuses the whole
+   * batch (as "not found", like any unreadable id). A root task has no caller. Re-handing is a no-op, and a parent that already
+   * reads the revision keeps its original grant. Returns the parent id and the records, for the views the parent will see.
+   */
+  handoff(requestId: string, revisionIds: readonly string[], now: number): { parentRequestId: string; records: ArtifactRecord[] } {
+    const call = this.#collab.findByChild(requestId);
+    if (call === null || call.childKind !== "personal") return fail("agent_artifact_not_permitted");
+    const ids = [...new Set(revisionIds)];
+    if (ids.length === 0 || ids.length > 32) return fail("agent_artifact_invalid_input");
+    return this.#db.transaction(() => {
+      const records = ids.map(id => this.describe(requestId, id) ?? fail("agent_artifact_not_found"));
+      for (const found of records) {
+        if (found.userId !== call.userId) return fail("agent_artifact_not_found");
+        if (!this.canRead(call.parentRequestId, found.revisionId)) this.#grantRow(found.revisionId, call.parentRequestId, "handoff", call.callId, now);
+      }
+      return { parentRequestId: call.parentRequestId, records };
+    }).immediate();
+  }
+  /** Revisions a callee passed up to `granteeRequestId` through one call (source 'handoff'), still available. */
+  listHandedTo(granteeRequestId: string, callId: string): ArtifactRecord[] {
+    return this.#db.query<Row, [string, string]>(`SELECT a.* FROM agent_artifacts a JOIN agent_artifact_grants g ON g.revision_id=a.revision_id
+      WHERE g.grantee_request_id=? AND g.call_id=? AND g.source='handoff' AND g.revoked_at IS NULL AND a.state='available' ORDER BY a.created_at, a.revision_id`).all(granteeRequestId, callId).map(record);
+  }
+
   canRead(requestId: string, revisionId: string): boolean {
     if (!UUID.test(revisionId)) return false;
     return this.#db.query(`SELECT 1 FROM agent_artifacts a JOIN agent_artifact_grants g ON g.revision_id=a.revision_id
@@ -283,12 +312,13 @@ export class ArtifactStore {
   /** Model-visible projection: provenance relative to the viewer, never a storage reference or user id. */
   toView(found: ArtifactRecord, viewerRequestId: string): AgentArtifactView {
     let origin: AgentArtifactView["origin"];
-    const grant = this.#db.query<{ source: ArtifactGrantSource }, [string, string]>(
-      "SELECT source FROM agent_artifact_grants WHERE revision_id=? AND grantee_request_id=? AND revoked_at IS NULL").get(found.revisionId, viewerRequestId);
+    const grant = this.#db.query<{ source: ArtifactGrantSource; call_id: string | null }, [string, string]>(
+      "SELECT source, call_id FROM agent_artifact_grants WHERE revision_id=? AND grantee_request_id=? AND revoked_at IS NULL").get(found.revisionId, viewerRequestId);
     // Imported content is "external" even for the task that received it (that task is only its recipient).
     if (found.source !== null && Object.hasOwn(found.source, "remote")) origin = "external";
     else if (found.producerRequestId === viewerRequestId) origin = "self";
-    else if (grant?.source === "call_result" || (found.callId !== null && this.#callerOf(found.userId, found.callId) === viewerRequestId)) origin = "child";
+    // A handoff names the call it travelled through; it counts as "child" only when the viewer is that call's caller.
+    else if (grant?.source === "call_result" || (grant?.source === "handoff" && grant.call_id !== null && this.#callerOf(found.userId, grant.call_id) === viewerRequestId) || (found.callId !== null && this.#callerOf(found.userId, found.callId) === viewerRequestId)) origin = "child";
     else origin = "parent";
     return {
       artifact_id: found.artifactId, revision_id: found.revisionId, kind: found.kind, name: found.name,

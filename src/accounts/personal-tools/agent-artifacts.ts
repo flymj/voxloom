@@ -1,11 +1,11 @@
 /**
- * Parent-side service of agent_artifacts: executes publish / list / describe / read for one running task against the
+ * Parent-side service of agent_artifacts: executes publish / list / describe / read / handoff for one running task against the
  * ArtifactStore with link-level shapes (a file's bytes travel as `bytes_base64` + `sha256`; the executor owns workspace
  * paths). Permission is "the task's own request id has a read grant"; an unreadable revision is indistinguishable from a
  * missing one. Every thrown error is an AgentArtifactError with a fixed code.
  */
 import {
-  AGENT_ARTIFACT_LIMITS, AgentArtifactError, agentArtifactArgsSchemas, agentArtifactLinkReadResultSchema, agentArtifactListResultSchema,
+  AGENT_ARTIFACT_LIMITS, AgentArtifactError, agentArtifactArgsSchemas, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema,
   agentArtifactPublishResultSchema, type AgentArtifactExecutionPort, type AgentArtifactOperation,
 } from "./agent-artifact-protocol.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
@@ -54,6 +54,13 @@ export class AgentArtifactService {
         if (!parsed.success) return fail("agent_artifact_invalid_input");
         const found = store.describe(task.requestId, parsed.data.revision_id) ?? fail("agent_artifact_not_found");
         return this.#parse(agentArtifactPublishResultSchema, { artifact: store.toView(found, task.requestId) });
+      }
+      case "handoff": {
+        const parsed = agentArtifactArgsSchemas.handoff.safeParse(rawArgs);
+        if (!parsed.success) return fail("agent_artifact_invalid_input");
+        const handed = store.handoff(task.requestId, parsed.data.revision_ids, this.#now());
+        // Views as the receiving caller sees them, so the model learns what its caller will be able to cite.
+        return this.#parse(agentArtifactHandoffResultSchema, { handed: handed.records.map(record => store.toView(record, handed.parentRequestId)) });
       }
       case "read": {
         const parsed = agentArtifactArgsSchemas.read.safeParse(rawArgs);

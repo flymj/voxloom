@@ -76,7 +76,9 @@ export const agentCallArtifactRefSchema = z.object({
   artifact_id: z.string().uuid().optional(), revision_id: z.string().uuid().optional(), kind: z.enum(["text", "json", "file"]),
   name: z.string().min(1).max(200), media_type: z.string().min(3).max(120), size_bytes: z.number().int().min(0),
   /** True for something a remote Agent returned that was NOT saved: there is no revision, so both ids are absent (a placeholder id would invite agent_artifacts.read); `url` is only the remote https address. */
-  external_reference: z.literal(true).optional(), url: z.string().url().max(2_048).optional(),
+  external_reference: z.literal(true).optional(),
+  /** "handoff" = the callee passed it up from elsewhere (its own children or its input); absent = the callee published it. */
+  via: z.enum(["published", "handoff"]).optional(), url: z.string().url().max(2_048).optional(),
 }).strict().superRefine((ref, ctx) => {
   const ids = [ref.artifact_id, ref.revision_id].filter(id => id !== undefined).length;
   if (ref.external_reference === true ? ids !== 0 : ids !== 2) ctx.addIssue({ code: "custom", message: "artifact_id/revision_id are required unless external_reference, and forbidden with it" });

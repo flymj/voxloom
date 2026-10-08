@@ -5,6 +5,7 @@
  * result. Durable state lives in the collaboration store; only the wake-up of blocked waits is in memory.
  * Every thrown error is an AgentCallError with a fixed code: no ids or causes ever reach the model.
  */
+import { randomUUID } from "node:crypto";
 import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import {
   AGENT_CALL_LIMITS, AgentCallError, agentCallArgsSchemas, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
@@ -49,6 +50,8 @@ export interface AgentCallArtifacts {
   describe(requestId: string, revisionId: string): ArtifactRecord | null;
   grant(revisionId: string, granteeRequestId: string, source: ArtifactGrantSource, callId: string | null, now: number): void;
   listByProducer(requestId: string): ArtifactRecord[];
+  revokeGrant(revisionId: string, granteeRequestId: string, now: number): number;
+  listHandedTo(granteeRequestId: string, callId: string): ArtifactRecord[];
   canRead(requestId: string, revisionId: string): boolean;
   readText(requestId: string, revisionId: string): { record: ArtifactRecord; text: string };
   readJson(requestId: string, revisionId: string): { record: ArtifactRecord; data: Record<string, unknown> };
@@ -64,7 +67,8 @@ export interface AgentCallOutboundFiles {
 export interface AgentCallCoordinatorOptions {
   store: PersonalCollaborationStore;
   callableAgents: (userId: string) => CallableAgent[];
-  startChild(input: { userId: string; parent: { requestId: string; agent: AgentKey; deadlineAt: number }; callId: string; target: AgentKey; message: string }): Promise<{ childRequestId: string }>;
+  startChild(input: { userId: string; parent: { requestId: string; agent: AgentKey; deadlineAt: number }; callId: string; target: AgentKey; message: string;
+    /** Pre-assigned id the child task must be admitted under (so input grants exist before it runs). */ requestId: string }): Promise<{ childRequestId: string }>;
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
   cancelChild(userId: string, childRequestId: string): Promise<void>;
   remote?: RemoteAgentCalls;
@@ -200,6 +204,7 @@ export class AgentCallCoordinator {
     if (!created.created) return record;
     const deadlineAt = record.deadlineAt;
     this.#starting += 1;
+    let grantedFor: string | null = null;
     try {
       attachments = remote ? this.#attachments(parent, revisions, record.callId) : [];
       this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message + this.#outboundLines(revisions, attachments),
@@ -214,13 +219,18 @@ export class AgentCallCoordinator {
         } catch { this.#markUnknown(record.callId); }
         return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");
       }
-      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, deadlineAt }, callId: record.callId, target, message });
+      // The child's id is chosen here and the input grants are written BEFORE it is admitted: a child's first model turn can
+      // then never see "not found" for a revision it was handed. bindChild is still the moment the call row learns the id.
+      const childRequestId = randomUUID();
+      grantedFor = childRequestId;
+      this.#grantInput(revisions, childRequestId, record.callId);
+      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, deadlineAt }, callId: record.callId, target, message, requestId: childRequestId });
+      if (child.childRequestId !== childRequestId) throw new Error("child_request_id_mismatch");
       this.#guard(() => { store.bindChild(record.callId, child.childRequestId, this.#now()); store.transition(record.callId, "running", { now: this.#now() }); });
-      // The child request id exists only once it is admitted, so the grant is written right after binding. The input already
-      // names the revisions, and the child's first model turn (a network round trip) comes after this synchronous write.
-      this.#grantInput(revisions, child.childRequestId, record.callId);
       this.#replayEarly(record.callId, child.childRequestId);
     } catch {
+      // The child never started (or is not the task the grants name): withdraw what was granted ahead of it.
+      if (grantedFor !== null) this.#revokeInput(revisions, grantedFor);
       this.#finishCall(record.callId, "failed", null, "child_start_failed");
     } finally { this.#starting -= 1; }
     return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");
@@ -295,6 +305,12 @@ export class AgentCallCoordinator {
     if (revisions.length === 0 || childRequestId === null || this.#o.artifacts === undefined) return;
     const artifacts = this.#o.artifacts, now = this.#now();
     for (const id of revisions) this.#guard(() => artifacts.grant(id, childRequestId, "call_input", callId, now));
+  }
+  #revokeInput(revisions: string[], childRequestId: string): void {
+    const artifacts = this.#o.artifacts;
+    if (revisions.length === 0 || artifacts === undefined) return;
+    const now = this.#now();
+    for (const id of revisions) { try { artifacts.revokeGrant(id, childRequestId, now); } catch { /* the grantee never exists; a leftover grant reads nothing */ } }
   }
   /** Revisions the child published become readable by the caller once the child answers, asks or ends. */
   #grantResults(record: AgentCallRecord): void {
@@ -504,7 +520,7 @@ export class AgentCallCoordinator {
   }
 
   /** Revisions the callee published for this call that the caller can read (granted when the child answered or ended). */
-  #statusArtifacts(record: AgentCallRecord): { artifacts?: Array<{ artifact_id?: string; revision_id?: string; kind: "text" | "json" | "file"; name: string; media_type: string; size_bytes: number; external_reference?: true; url?: string }> } {
+  #statusArtifacts(record: AgentCallRecord): { artifacts?: Array<{ artifact_id?: string; revision_id?: string; kind: "text" | "json" | "file"; name: string; media_type: string; size_bytes: number; external_reference?: true; via?: "handoff"; url?: string }> } {
     const artifacts = this.#o.artifacts;
     if (record.childKind === "a2a") {
       // Imported revisions (producer = this caller, tagged with the call) plus what the peer returned but was not saved.
@@ -519,8 +535,12 @@ export class AgentCallCoordinator {
     }
     if (artifacts === undefined || record.childKind !== "personal" || record.childRequestId === null) return {};
     try {
-      const refs = artifacts.listByProducer(record.childRequestId).filter(found => artifacts.canRead(record.parentRequestId, found.revisionId))
-        .slice(0, 64).map(found => ({ artifact_id: found.artifactId, revision_id: found.revisionId, kind: found.kind, name: found.name, media_type: found.mediaType, size_bytes: found.sizeBytes }));
+      const ref = (found: ArtifactRecord) => ({ artifact_id: found.artifactId, revision_id: found.revisionId, kind: found.kind, name: found.name, media_type: found.mediaType, size_bytes: found.sizeBytes });
+      const own = artifacts.listByProducer(record.childRequestId).filter(found => artifacts.canRead(record.parentRequestId, found.revisionId)).map(ref);
+      // Handed-up revisions come from elsewhere in the chain (the callee's own children or input); published ones are not listed twice.
+      const seen = new Set(own.map(item => item.revision_id));
+      const handed = artifacts.listHandedTo(record.parentRequestId, record.callId).filter(found => !seen.has(found.revisionId)).map(found => ({ ...ref(found), via: "handoff" as const }));
+      const refs = [...own, ...handed].slice(0, 64);
       return refs.length === 0 ? {} : { artifacts: refs };
     } catch { return {}; }
   }

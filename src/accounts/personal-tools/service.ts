@@ -511,7 +511,7 @@ export class PersonalToolsService implements PersonalHttpService {
         store: this.#store.collaboration(), callableAgents: callable, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
           issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
-        startChild: async ({ userId, parent, callId, target, message }) => {
+        startChild: async ({ userId, parent, callId, target, message, requestId }) => {
           const entry = callable(userId).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
           if (entry === undefined) return fail("NOT_FOUND");
           // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
@@ -520,7 +520,7 @@ export class PersonalToolsService implements PersonalHttpService {
               const policy = this.#resolveAgent(userId, data.agent);
               if (policy === null) fail("UNAVAILABLE");
               return { policy, source: { provider: "agent", connectionScope: `agent:${parent.requestId}`, conversationId: parent.requestId, messageId: callId } };
-            }, undefined, undefined, undefined, { deadlineCapAt: parent.deadlineAt });
+            }, undefined, undefined, undefined, { deadlineCapAt: parent.deadlineAt, requestId });
           // Admitted but not started (gate closed, preparation refused): nothing will ever answer the call.
           if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") return fail("UNAVAILABLE");
           return { childRequestId: view.request.requestId };
@@ -982,7 +982,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number; requestId?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -996,7 +996,8 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!parsed.success) fail("INVALID_INPUT");
       const data = parsed.data;
       const { policy, source } = choose(data);
-      const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source });
+      const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source },
+        undefined, options?.requestId === undefined ? undefined : { requestId: options.requestId });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
       if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");

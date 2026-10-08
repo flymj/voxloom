@@ -434,7 +434,7 @@ function coordinatorOver(describe: () => Record<string, unknown>, outboundFiles?
     startChild: async () => { throw new Error("unused"); }, replyChild: async () => undefined, cancelChild: async () => undefined,
     remote: { start: async input => { sent.push(input); }, sendInput: async () => undefined, cancel: async () => undefined },
     ...(outboundFiles === undefined ? {} : { outboundFiles }),
-    artifacts: { canRead: () => true, describe: () => describe() as never, grant: () => undefined, listByProducer: () => [],
+    artifacts: { canRead: () => true, describe: () => describe() as never, grant: () => undefined, revokeGrant: () => 0, listHandedTo: () => [], listByProducer: () => [],
       readText: () => ({ record: {} as never, text: "t" }), readJson: () => ({ record: {} as never, data: {} }), readBytes: () => ({ record: {} as never, bytes: new Uint8Array() }) },
   });
   const parent = { userId: USER, requestId: "req", agent: { ownerAccountId: USER, agentId: "a" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true };
