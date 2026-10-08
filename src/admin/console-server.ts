@@ -840,6 +840,8 @@ export async function startAdminConsole(options: {
         });
         // An inbound task's run events stay on disk until the A2A projection has delivered the terminal.
         service.setRunEventRetain(taskId => a2a.retains(taskId));
+        // Restart: finish or keep following inbound tasks whose terminal was never projected.
+        void a2a.resume().catch(() => undefined);
       }
       const reconcile = () => {
         if (closed) return;
@@ -906,6 +908,7 @@ export async function startAdminConsole(options: {
         await scheduleHost?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
+        await accountContext.a2a?.close(); // stop projecting before the service goes away: a failing poll would mark the task failed
         await personalService?.drain().catch(() => {});
         personalService?.close();
         machineDirectory?.close();
@@ -925,6 +928,7 @@ export async function startAdminConsole(options: {
     await scheduleHost?.stop();
     executorLink?.stop();
     stopDedicatedLinks();
+    await accountContext.a2a?.close();
     await personalService?.drain().catch(() => {});
     personalService?.close();
     machineDirectory?.close();

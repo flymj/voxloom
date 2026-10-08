@@ -11,6 +11,7 @@ import { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, JsonRpcTransportH
 import type { AgentExecutor, ExecutionEventBus, RequestContext } from "@a2a-js/sdk/server";
 import type { llmGateway } from "@aerie/agent-core";
 import { AGENT_ARTIFACT_LIMITS } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
+import type { AgentCallState } from "../src/accounts/personal-tools/agent-call-protocol.ts";
 import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
 import { A2aCallAdapter, POLL_MAX_CONSECUTIVE_FAILURES, validateCardUrl } from "../src/accounts/personal-tools/a2a-client.ts";
 import type { CallableAgent } from "../src/accounts/personal-tools/agent-calls.ts";
@@ -51,6 +52,14 @@ class PeerExecutor implements AgentExecutor {
     if (text.startsWith("hang")) {
       await new Promise<void>(resolve => { this.hanging.set(ctx.taskId, resolve); });
       bus.publish(status(TaskState.TASK_STATE_CANCELED));
+      return;
+    }
+    if (text.startsWith("later")) {
+      // Works until the test releases it (or the caller cancels it), then answers like the echo scenario.
+      await new Promise<void>(resolve => { this.hanging.set(ctx.taskId, resolve); });
+      if (this.cancelled.includes(ctx.taskId)) { bus.publish(status(TaskState.TASK_STATE_CANCELED)); return; }
+      bus.publish(AgentEvent.artifactUpdate({ taskId: ctx.taskId, contextId: ctx.contextId, artifact: { artifactId: "a1", name: "echo", description: "", parts: [{ content: { $case: "text", value: `echo:${text}` }, metadata: undefined, filename: "", mediaType: "" }], metadata: undefined, extensions: [] }, append: false, lastChunk: true, metadata: undefined } as never));
+      bus.publish(status(TaskState.TASK_STATE_COMPLETED));
       return;
     }
     if (text.startsWith("arts")) {
@@ -120,7 +129,7 @@ function peer(options: { bearer?: boolean; streaming?: boolean; failGetTaskAfter
   });
   port = server.port!;
   cleanups.push(() => { for (const resolve of executor.hanging.values()) resolve(); server.stop(true); });
-  return { executor, port, cardUrl: `http://127.0.0.1:${port}/.well-known/agent-card.json`, seenAuth, fileHits, getTaskCalls };
+  return { options, executor, port, cardUrl: `http://127.0.0.1:${port}/.well-known/agent-card.json`, seenAuth, fileHits, getTaskCalls };
 }
 
 // ---------------------------------------------------------------- in-process service fixture (as agent-call-local.test.ts)
@@ -422,3 +431,164 @@ test("12 a file revision cannot be handed to an external Agent in this slice (ag
   const invoke = (c: AgentCallCoordinator) => c.port(parent).invoke("submit", { target: { agent_id: "r", owner_account_id: USER }, message: "m", artifacts: [revision] }, { toolCallId: "t1", signal: new AbortController().signal, deadlineAt: null });
   await expect(invoke(make("file"))).rejects.toMatchObject({ code: "agent_call_not_permitted" });
 });
+
+// ---------------------------------------------------------------- H1 restart resilience (outbound)
+// A restart is simulated without killing the process: the first adapter forgets a call (dropEntry) or a fresh adapter is built over the same store.
+async function restartRig() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-a2a-restart-")));
+  const control = PersonalControlStore.open(root, { isUserEnabled: () => true });
+  const store = control.collaboration();
+  cleanups.push(() => { control.close(); rmSync(root, { recursive: true, force: true }); });
+  const woken: string[] = [];
+  const adapters: A2aCallAdapter[] = [];
+  const adapter = (over: { now?: () => number } = {}) => {
+    const created = new A2aCallAdapter({ store, token: () => "secret-token", allowInsecureLoopback: true, pollMs: 30, onChange: id => woken.push(id), ...over });
+    adapters.push(created); cleanups.push(() => created.close());
+    return created;
+  };
+  const call = (cardUrl: string, deadlineAt = Date.now() + 120_000) => {
+    const { record } = store.createCall({ userId: USER, parentRequestId: randomUUID(), parentToolCallId: "t1", callerOwnerAccountId: USER, callerAgentId: "caller",
+      target: { ownerAccountId: USER, agentId: "remote" }, chainId: randomUUID(), depth: 1, path: [], deadlineAt, now: Date.now(), childKind: "a2a" });
+    store.recordRemoteTarget(record.callId, { cardUrl, auth: "none" }, Date.now());
+    return { callId: record.callId, start: (first: ReturnType<typeof adapter>, message: string) =>
+      first.start({ userId: USER, callId: record.callId, target: { ownerAccountId: USER, agentId: "remote", cardUrl, auth: "none" }, message, deadlineAt }) };
+  };
+  const get = (callId: string) => store.get(USER, callId)!;
+  const until = async (callId: string, state: AgentCallState) => { for (let i = 0; i < 200 && get(callId).state !== state; i += 1) await Bun.sleep(25); expect(get(callId).state).toBe(state); };
+  return { store, adapter, call, get, until, woken };
+}
+
+test("13 sendInput after the in-memory state is gone is rebuilt from the row and reaches the remote task", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const first = r.adapter();
+  const c = r.call(p.cardUrl);
+  await c.start(first, "ask something");
+  await r.until(c.callId, "input_required");
+  expect(r.get(c.callId)).toMatchObject({ remoteCardUrl: p.cardUrl, remoteAuth: "none" });
+  first.dropEntry(c.callId);
+  await r.adapter().sendInput(c.callId, "host-7");
+  await r.until(c.callId, "completed");
+  expect(r.get(c.callId).resultText).toBe("echo:host-7");
+  expect(p.executor.received).toEqual(["ask something", "host-7"]);
+}, 60_000);
+
+test("14 cancel after the in-memory state is gone reaches the remote task", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const first = r.adapter();
+  const c = r.call(p.cardUrl);
+  await c.start(first, "hang");
+  first.dropEntry(c.callId);
+  await r.adapter().cancel(c.callId);
+  expect(r.get(c.callId)).toMatchObject({ state: "cancelled", reason: "caller_cancelled" });
+  expect(p.executor.cancelled).toEqual([r.get(c.callId).remoteTaskId!]);
+}, 60_000);
+
+test("14b sendInput / cancel on a call without a remote task: a2a_no_task, local cancel", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const c = r.call(p.cardUrl);
+  const adapter = r.adapter();
+  await expect(adapter.sendInput(c.callId, "x")).rejects.toThrow("a2a_no_task");
+  await adapter.cancel(c.callId);
+  expect(r.get(c.callId)).toMatchObject({ state: "cancelled", reason: "caller_cancelled" });
+  expect(p.executor.received).toEqual([]);
+}, 60_000);
+
+test("15 reconcile: a task that finished while nobody was subscribed is applied with its artifact text, and waiters wake", async () => {
+  // Non-streaming submit: the reference server keeps running the task after the first client is gone (a streamed request ties it to the connection).
+  const p = peer({ streaming: false });
+  const r = await restartRig();
+  const first = r.adapter();
+  const c = r.call(p.cardUrl);
+  await c.start(first, "later");
+  const taskId = r.get(c.callId).remoteTaskId!;
+  first.dropEntry(c.callId);
+  p.executor.hanging.get(taskId)!();
+  await Bun.sleep(100);
+  r.woken.length = 0;
+  const outcome = await r.adapter().reconcile();
+  expect(outcome).toEqual({ checked: 1, settled: 1, resubscribed: 0, failed: 0 });
+  expect(r.get(c.callId)).toMatchObject({ state: "completed", resultText: "echo:later", remoteReconcileReason: null });
+  expect(r.get(c.callId).remoteReconciledAt).not.toBeNull();
+  expect(r.woken).toContain(c.callId);
+  expect((await r.adapter().reconcile()).checked).toBe(0);
+}, 60_000);
+
+test("16 reconcile: a task still working is resubscribed and its later completion is applied", async () => {
+  const p = peer({ streaming: false });
+  const r = await restartRig();
+  const first = r.adapter();
+  const c = r.call(p.cardUrl);
+  await c.start(first, "later");
+  const taskId = r.get(c.callId).remoteTaskId!;
+  first.dropEntry(c.callId);
+  p.options.streaming = true; // the restarted parent finds a streaming peer: SubscribeToTask is used
+  const outcome = await r.adapter().reconcile();
+  expect(outcome).toEqual({ checked: 1, settled: 0, resubscribed: 1, failed: 0 });
+  expect(r.get(c.callId)).toMatchObject({ state: "running", remoteReconcileReason: null });
+  p.executor.hanging.get(taskId)!();
+  await r.until(c.callId, "completed");
+  expect(r.get(c.callId).resultText).toBe("echo:later");
+}, 60_000);
+
+test("17 reconcile: an input_required task is applied as such", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const first = r.adapter();
+  const c = r.call(p.cardUrl);
+  await c.start(first, "ask something");
+  await r.until(c.callId, "input_required");
+  r.store.transition(c.callId, "running", { now: Date.now() }); // as if the parent had answered and crashed before the remote reacted
+  first.dropEntry(c.callId);
+  expect(await r.adapter().reconcile()).toEqual({ checked: 1, settled: 1, resubscribed: 0, failed: 0 });
+  expect(r.get(c.callId)).toMatchObject({ state: "input_required", question: "which host?" });
+}, 60_000);
+
+test("18 reconcile: an unreachable remote leaves the state unchanged and notes reconcile_failed", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const first = r.adapter();
+  const c = r.call(p.cardUrl);
+  await c.start(first, "later");
+  first.dropEntry(c.callId);
+  // A second running call whose card URL points at a closed port.
+  const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("x") });
+  const dead = `http://127.0.0.1:${closed.port}/.well-known/agent-card.json`;
+  closed.stop(true);
+  const other = r.call(dead);
+  r.store.bindRemote(other.callId, { taskId: "t-gone", contextId: "c-gone" }, Date.now());
+  r.store.transition(other.callId, "running", { now: Date.now() });
+  const outcome = await r.adapter().reconcile();
+  expect(outcome).toMatchObject({ checked: 2, failed: 1, resubscribed: 1 });
+  expect(r.get(other.callId)).toMatchObject({ state: "running", remoteReconcileReason: "reconcile_failed" });
+  expect(r.get(other.callId).remoteReconciledAt).not.toBeNull();
+}, 60_000);
+
+test("19 reconcile: an expired deadline fails with remote_timeout, unless the remote already has a final state", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const first = r.adapter();
+  const stuck = r.call(p.cardUrl), done = r.call(p.cardUrl);
+  await stuck.start(first, "later");
+  await done.start(first, "later");
+  const doneTask = r.get(done.callId).remoteTaskId!;
+  first.dropEntry(stuck.callId); first.dropEntry(done.callId);
+  p.executor.hanging.get(doneTask)!();
+  await Bun.sleep(100);
+  const outcome = await r.adapter({ now: () => Date.now() + 3_600_000 }).reconcile();
+  expect(outcome.checked).toBe(2);
+  expect(r.get(stuck.callId)).toMatchObject({ state: "failed", reason: "remote_timeout" });
+  expect(r.get(done.callId)).toMatchObject({ state: "completed", resultText: "echo:later" });
+}, 60_000);
+
+test("20 reconcile skips a call of unknown outcome and never resends", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const c = r.call(p.cardUrl);
+  r.store.transition(c.callId, "unknown", { now: Date.now(), reason: "submission_unknown" });
+  expect(await r.adapter().reconcile()).toEqual({ checked: 0, settled: 0, resubscribed: 0, failed: 0 });
+  expect(r.get(c.callId).state).toBe("unknown");
+  expect(p.executor.received).toEqual([]);
+}, 60_000);

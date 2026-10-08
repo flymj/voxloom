@@ -13,8 +13,8 @@
 import { createHash } from "node:crypto";
 import { Role, Task, TaskState } from "@a2a-js/sdk";
 import type { AgentCard, Message, Part } from "@a2a-js/sdk";
-import { AgentEvent, DefaultRequestHandler, JsonRpcTransportHandler, defaultServerCallContextBuilder, validateVersion } from "@a2a-js/sdk/server";
-import type { AgentExecutor, ExecutionEventBus, RequestContext, ServerCallContext, TaskStore, User } from "@a2a-js/sdk/server";
+import { AgentEvent, DefaultExecutionEventBusManager, DefaultRequestHandler, JsonRpcTransportHandler, ResultManager, ServerCallContext, defaultServerCallContextBuilder, validateVersion } from "@a2a-js/sdk/server";
+import type { AgentExecutionEvent, AgentExecutor, ExecutionEventBus, ExecutionEventBusManager, RequestContext, TaskStore, User } from "@a2a-js/sdk/server";
 import type { AgentGrantRef } from "../store.ts";
 import type { A2aInboundRecord, A2aInboundStore } from "./a2a-inbound-store.ts";
 import type { PersonalAgentView, PersonalTaskView } from "./http-contract.ts";
@@ -98,6 +98,7 @@ const inputTextOf = (message: Message): string | null => {
   return chunks.join("\n\n").trim();
 };
 const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
+const ADOPT_LIMIT = 200;
 const stateName = (state: TaskState): string => TaskState[state] ?? "TASK_STATE_UNSPECIFIED";
 const stateOf = (record: A2aInboundRecord): TaskState => (TaskState as unknown as Record<string, TaskState>)[record.state] ?? TaskState.TASK_STATE_UNSPECIFIED;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -173,7 +174,38 @@ class InboundTaskStore implements TaskStore {
   }
 }
 
-interface FollowContext { taskId: string; contextId: string; requestId: string; userId: string; bus: ExecutionEventBus; lastState: TaskState }
+/**
+ * Where a projection goes. A live request projects onto its SDK bus (the SDK's ResultManager persists the snapshot while
+ * that request is consumed); a resumed task has no request behind it, so its sink persists the snapshot itself.
+ */
+interface Sink { publish(event: AgentExecutionEvent): void; onFinished(listener: () => void): () => void; flush(): Promise<void> }
+const busSink = (bus: ExecutionEventBus): Sink => ({
+  publish: event => bus.publish(event),
+  onFinished: listener => { bus.on("finished", listener); return () => { bus.off("finished", listener); }; },
+  flush: async () => undefined,
+});
+/**
+ * After a restart: events update the stored Task through the same ResultManager the SDK uses (terminal guard and history
+ * cap live in the TaskStore) and are also offered to the SDK bus of that task, which exists once the follower created it,
+ * so a later SubscribeToTask attaches and sees the rest. Nothing here finishes the loop from outside.
+ */
+class SnapshotSink implements Sink {
+  #chain: Promise<void> = Promise.resolve();
+  constructor(private readonly results: ResultManager, private readonly bus: () => ExecutionEventBus) {}
+  publish(event: AgentExecutionEvent): void {
+    this.#chain = this.#chain.then(() => this.results.processEvent(event)).catch(() => undefined);
+    this.bus().publish(event);
+  }
+  onFinished(): () => void { return () => undefined; }
+  flush(): Promise<void> { return this.#chain; }
+}
+interface FollowContext {
+  taskId: string; contextId: string; requestId: string; userId: string; sink: Sink; lastState: TaskState;
+  /** Artifact keys already on the wire before this loop started (resume); defaults to none. */
+  committed?: Set<string>;
+  /** A resumed loop: a request that is "unknown" to the service after a restart will not come back, so it ends the task. */
+  adopted?: boolean;
+}
 interface Follower { done: Promise<void>; kick: () => void }
 type Outcome = "terminal" | "parked" | null;
 
@@ -183,10 +215,62 @@ export class A2aInboundServer {
   readonly #published = new Map<string, { at: number; value: A2aPublishedAgent | null }>();
   readonly #bundles = new Map<string, { revision: number; rpc: JsonRpcTransportHandler; card: AgentCard; tasks: InboundTaskStore }>();
   readonly #followers = new Map<string, Follower>();
+  /** One manager for all bundles: a resumed follower and a later SubscribeToTask must meet on the same bus whatever Card revision is current. */
+  readonly #buses: ExecutionEventBusManager = new DefaultExecutionEventBusManager();
+  /** Rows created after this instant belong to this process (their own request is projecting them); older ones are from a previous process. */
+  readonly #bornAt = Date.now();
+  #closed = false;
 
   constructor(options: A2aInboundServerOptions) {
     this.#options = options;
     this.#now = options.now ?? Date.now;
+  }
+
+  get closed(): boolean { return this.#closed; }
+
+  /** Stops every follow loop (rows keep their watermark, so a later instance resumes them). */
+  async close(): Promise<void> {
+    this.#closed = true;
+    const followers = [...this.#followers.values()];
+    for (const follower of followers) follower.kick();
+    await Promise.all(followers.map(follower => follower.done.catch(() => undefined)));
+  }
+
+  /**
+   * Restart reconciliation. For every inbound task whose terminal was never projected (the previous process died or
+   * stopped following): a finished personal task is projected to its end now, a live one gets a background follower that
+   * keeps the stored Task current and publishes to the task's SDK bus for re-subscribers. Model execution is not recovered.
+   * Oldest rows first, at most ADOPT_LIMIT per call; a row that fails is skipped and retried by the next call.
+   */
+  async resume(options: { signal?: AbortSignal } = {}): Promise<{ scanned: number; projected: number; resumed: number; skipped: number }> {
+    const store = this.#options.store, out = { scanned: 0, projected: 0, resumed: 0, skipped: 0 };
+    const finishing: Array<Promise<void>> = [];
+    for (const record of store.listUnprojected(ADOPT_LIMIT)) {
+      if (options.signal?.aborted === true || this.#closed) break;
+      out.scanned += 1;
+      try {
+        if (record.createdAt > this.#bornAt || this.#followers.has(record.taskId)) continue;
+        const state = stateOf(record);
+        if (state === TaskState.TASK_STATE_INPUT_REQUIRED || TERMINAL.has(state)) continue; // parked waits for its client; a terminal row only lacks the mark
+        const tasks = new InboundTaskStore(store, { ownerAccountId: record.ownerAccountId, agentId: record.agentId }, () => undefined);
+        const projector = new Projector(this, { ownerAccountId: record.ownerAccountId, agentId: record.agentId }, 0, tasks);
+        if (record.requestId === null) {
+          // Admission never recorded a personal task: nothing will ever answer, so say so once.
+          const task = taskOf(record);
+          task.status = { state: TaskState.TASK_STATE_REJECTED, message: agentMessage(task.id, task.contextId, [textPart(TEXT.notAdmitted)]), timestamp: new Date().toISOString() };
+          store.upsertTask({ ...record, taskJson: JSON.stringify(Task.toJSON(task)), state: stateName(TaskState.TASK_STATE_REJECTED) });
+          store.setProjection(record.taskId, 0, true);
+          out.skipped += 1;
+          continue;
+        }
+        const view = await this.#options.service.task(record.userId, record.requestId);
+        const ended = view.status === "completed" || view.status === "failed" || view.status === "cancelled" || view.status === "unavailable" || view.status === "unknown";
+        const done = projector.adopt(record, this.#buses);
+        if (ended) { finishing.push(done); out.projected += 1; } else out.resumed += 1;
+      } catch { out.skipped += 1; /* no detail: nothing here may carry a token or an id */ }
+    }
+    await Promise.all(finishing);
+    return out;
   }
 
   /** True while an inbound task still has run events to project; the run-event log keeps those. */
@@ -266,7 +350,7 @@ export class A2aInboundServer {
     const agent: AgentGrantRef = { ownerAccountId: published.ownerAccountId, agentId };
     const tasks = new InboundTaskStore(this.#options.store, agent, record => this.#cancelRecord(tasks, record));
     const card = this.#cardOf(agentId, published.view);
-    const handler = new DefaultRequestHandler(card, tasks, new Projector(this, agent, published.view.revision, tasks), undefined, undefined, undefined, undefined, undefined, { validateInputModes: true });
+    const handler = new DefaultRequestHandler(card, tasks, new Projector(this, agent, published.view.revision, tasks), this.#buses, undefined, undefined, undefined, undefined, { validateInputModes: true });
     const bundle = { revision: published.view.revision, rpc: new JsonRpcTransportHandler(handler), card, tasks };
     this.#bundles.set(agentId, bundle);
     return bundle;
@@ -417,7 +501,7 @@ class Projector implements AgentExecutor {
     store.setRequestId(task.id, admitted.request.requestId);
     // A cancel that arrived while the task was being admitted had no request to cancel yet: honour it now.
     if (this.tasks.cancelling.has(task.id)) { await this.server.service.cancelTask(client.userId, admitted.request.requestId).catch(() => undefined); return; }
-    await this.#follow({ taskId: task.id, contextId: task.contextId, requestId: admitted.request.requestId, userId: client.userId, bus, lastState: TaskState.TASK_STATE_SUBMITTED });
+    await this.#follow({ taskId: task.id, contextId: task.contextId, requestId: admitted.request.requestId, userId: client.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_SUBMITTED });
   }
 
   /** A retried submit: the original task is the answer; the retry never starts a second personal task. */
@@ -450,7 +534,7 @@ class Projector implements AgentExecutor {
     }
     if (accepted) {
       this.#status(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING);
-      await this.#follow({ taskId: ctx.taskId, contextId: ctx.contextId, requestId: record.requestId, userId: record.userId, bus, lastState: TaskState.TASK_STATE_WORKING });
+      await this.#follow({ taskId: ctx.taskId, contextId: ctx.contextId, requestId: record.requestId, userId: record.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_WORKING });
       return;
     }
     // No state change. Returning while another request still projects on this bus would close it under that request, so wait it out.
@@ -460,7 +544,26 @@ class Projector implements AgentExecutor {
     await this.server.follower(ctx.taskId)?.done;
   }
 
-  #status(bus: ExecutionEventBus, taskId: string, contextId: string, state: TaskState, message?: Message): void {
+  /** Restart: follows a stored inbound task without any SDK request behind it. Resolves when the loop ends. */
+  adopt(record: A2aInboundRecord, buses: ExecutionEventBusManager): Promise<void> {
+    if (record.requestId === null) return Promise.resolve();
+    const context = new ServerCallContext({ user: new ClientUser(record.tokenId, record.userId, []) });
+    const bus = () => buses.createOrGetByTaskId(record.taskId, context);
+    bus(); // exists from now on, so SubscribeToTask attaches to it (the SDK only attaches to a bus that already exists)
+    // What the stored Task already carries must not be announced twice when the final answer is projected.
+    const committed = new Set<string>();
+    for (const artifact of taskOf(record).artifacts ?? []) {
+      const part = artifact.parts?.[0]?.content;
+      if (artifact.name !== "result" || part?.$case !== "text") continue;
+      committed.add(`${artifact.artifactId}\u0000`); committed.add(`\u0001${sha(part.value)}`);
+    }
+    const sink = new SnapshotSink(new ResultManager(this.tasks, context), bus);
+    return this.#follow({ taskId: record.taskId, contextId: record.contextId, requestId: record.requestId, userId: record.userId, sink,
+      lastState: stateOf(record), committed, adopted: true })
+      .finally(() => { buses.getByTaskId(record.taskId, context)?.finished(); buses.cleanupByTaskId(record.taskId, context); });
+  }
+
+  #status(bus: Pick<Sink, "publish">, taskId: string, contextId: string, state: TaskState, message?: Message): void {
     bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: { state, message, timestamp: new Date().toISOString() }, metadata: undefined }));
   }
 
@@ -482,13 +585,13 @@ class Projector implements AgentExecutor {
     const store = this.server.store;
     let stopped = false;
     const onFinished = () => { stopped = true; signal.wake(); };
-    c.bus.on("finished", onFinished);
+    const off = c.sink.onFinished(onFinished);
     let after = store.get(c.taskId)?.projectedReadSeq ?? 0;
     let failures = 0;
     let grace = 0;
-    const committed = new Set<string>();
+    const committed = c.committed ?? new Set<string>();
     try {
-      while (!stopped) {
+      while (!stopped && !this.server.closed) {
         let wait = this.server.pollMs;
         try {
           let more = true;
@@ -499,7 +602,7 @@ class Projector implements AgentExecutor {
               if (logged.event.kind === "question" || logged.event.kind === "terminal") this.#revisions(c);
               const outcome = this.#project(c, logged, committed);
               after = logged.readSeq;
-              if (outcome !== null) { store.setProjection(c.taskId, after, outcome === "terminal"); return; }
+              if (outcome !== null) { await c.sink.flush(); store.setProjection(c.taskId, after, outcome === "terminal"); return; }
               store.setProjection(c.taskId, after, false);
             }
             more = page.next !== null;
@@ -508,12 +611,13 @@ class Projector implements AgentExecutor {
           const view = await this.server.service.task(c.userId, c.requestId);
           failures = 0;
           const outcome = this.#fromView(c, view, committed, grace);
-          if (outcome === "terminal") { store.setProjection(c.taskId, after, true); return; }
+          if (outcome === "terminal") { await c.sink.flush(); store.setProjection(c.taskId, after, true); return; }
           if (outcome === "grace") { grace += 1; wait = 100; }
         } catch {
           failures += 1;
           if (failures >= 5) {
-            this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.failed), dataPart({ reason: "task_unavailable" })]));
+            this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.failed), dataPart({ reason: "task_unavailable" })]));
+            await c.sink.flush();
             store.setProjection(c.taskId, after, true);
             return;
           }
@@ -523,7 +627,7 @@ class Projector implements AgentExecutor {
           signal.wake = () => { clearTimeout(timer); resolve(); };
         });
       }
-    } finally { c.bus.off("finished", onFinished); }
+    } finally { off(); }
   }
 
   /** One logged event onto the wire. Candidate bodies (start/delta/reset) are deliberately dropped. */
@@ -536,14 +640,14 @@ class Projector implements AgentExecutor {
         return null;
       case "stage":
         c.lastState = TaskState.TASK_STATE_WORKING;
-        this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_WORKING, agentMessage(c.taskId, c.contextId, [textPart(STAGE_TEXT[event.code]), dataPart({ stage: event.code })]));
+        this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_WORKING, agentMessage(c.taskId, c.contextId, [textPart(STAGE_TEXT[event.code]), dataPart({ stage: event.code })]));
         return null;
       case "body.commit":
         this.#artifact(c, event.outputId, event.text, committed);
         return null;
       case "question":
         c.lastState = TaskState.TASK_STATE_INPUT_REQUIRED;
-        this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_INPUT_REQUIRED, agentMessage(c.taskId, c.contextId, [textPart(event.text)]));
+        this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_INPUT_REQUIRED, agentMessage(c.taskId, c.contextId, [textPart(event.text)]));
         return "parked";
       case "terminal":
         this.#finish(c, event.code, event.reasonCode, committed);
@@ -563,11 +667,15 @@ class Projector implements AgentExecutor {
       case "running":
         if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED) this.#state(c, TaskState.TASK_STATE_WORKING);
         return null;
+      case "unknown":
+        if (c.adopted !== true) return null;
+        // falls through
       case "completed": case "failed": case "cancelled": case "unavailable":
         // The terminal log event normally lands with (or just before) the status; give it a moment before inferring.
         if (grace < 5) return "grace";
         this.#revisions(c);
-        this.#finish(c, view.status === "unavailable" ? "failed" : view.status, view.status === "unavailable" ? "unavailable" : undefined, committed, view.result?.text);
+        const lost = view.status === "unavailable" || view.status === "unknown";
+        this.#finish(c, lost ? "failed" : view.status, lost ? view.status : undefined, committed, view.result?.text);
         return "terminal";
       default:
         return null;
@@ -578,7 +686,7 @@ class Projector implements AgentExecutor {
     if (c.lastState === state) return;
     // SUBMITTED never follows WORKING; INPUT_REQUIRED is reported only by the question event.
     c.lastState = state;
-    this.#status(c.bus, c.taskId, c.contextId, state, text === undefined ? undefined : agentMessage(c.taskId, c.contextId, [textPart(text)]));
+    this.#status(c.sink, c.taskId, c.contextId, state, text === undefined ? undefined : agentMessage(c.taskId, c.contextId, [textPart(text)]));
   }
 
   #artifact(c: FollowContext, outputId: string, text: string, committed: Set<string>): void {
@@ -586,7 +694,7 @@ class Projector implements AgentExecutor {
     const key = `${outputId}\u0000`, textKey = `\u0001${sha(text)}`;
     if (committed.has(key) || committed.has(textKey) || text.trim() === "") return;
     committed.add(key); committed.add(textKey);
-    c.bus.publish(AgentEvent.artifactUpdate({
+    c.sink.publish(AgentEvent.artifactUpdate({
       taskId: c.taskId, contextId: c.contextId, append: false, lastChunk: true, metadata: undefined,
       artifact: { artifactId: outputId, name: "result", description: "", parts: [textPart(text)], metadata: undefined, extensions: [] },
     }));
@@ -622,7 +730,7 @@ class Projector implements AgentExecutor {
             ? { content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: found.mediaType }
             : { content: { $case: "data", value: JSON.parse(text) as Record<string, unknown> }, metadata: undefined, filename: "", mediaType: "application/json" };
         }
-        c.bus.publish(AgentEvent.artifactUpdate({
+        c.sink.publish(AgentEvent.artifactUpdate({
           taskId: c.taskId, contextId: c.contextId, append: false, lastChunk: true, metadata: undefined,
           artifact: { artifactId: found.revisionId, name: found.name, description: found.description, parts: [part], extensions: [],
             metadata: { voxloom: { artifact_id: found.artifactId, revision_id: found.revisionId, sha256: found.sha256, size_bytes: found.sizeBytes, kind: found.kind,
@@ -643,12 +751,12 @@ class Projector implements AgentExecutor {
         const body = log.finalBody(c.requestId) ?? fallbackText ?? null;
         if (body !== null) this.#artifact(c, "result", body, committed);
       }
-      this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_COMPLETED);
+      this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_COMPLETED);
       return;
     }
-    if (code === "cancelled") return this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_CANCELED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.cancelled)]));
-    if (code === "not_started") return this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_REJECTED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.notAdmitted), dataPart({ reason: reasonCode(reason, "not_started") })]));
+    if (code === "cancelled") return this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_CANCELED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.cancelled)]));
+    if (code === "not_started") return this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_REJECTED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.notAdmitted), dataPart({ reason: reasonCode(reason, "not_started") })]));
     // failed / stream_lost / partial: what was committed stays available as an artifact.
-    this.#status(c.bus, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.failed), dataPart({ reason: reasonCode(reason, code) })]));
+    this.#status(c.sink, c.taskId, c.contextId, TaskState.TASK_STATE_FAILED, agentMessage(c.taskId, c.contextId, [textPart(TEXT.failed), dataPart({ reason: reasonCode(reason, code) })]));
   }
 }

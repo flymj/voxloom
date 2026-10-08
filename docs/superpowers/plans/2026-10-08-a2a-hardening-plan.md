@@ -56,7 +56,16 @@ S0–S4 跑通了三条链路、本地与跨 A2A 的产物交换、PM 四角色�
 - L2：入站服务启动时扫描 `terminal_projected = 0` 的行：request 已终态 → 直接投影终态并写 task_json；request 仍活跃 → 重新启动跟随循环（无总线时只更新 task_json，供 GetTask / SubscribeToTask 读取）。
 - 与现有"执行恢复不在范围"的边界保持一致：只恢复投影与远端对账，不恢复模型执行栈。
 
+已落地（H1 出站）：control-store v14 为 `agent_calls` 增加 `remote_card_url` / `remote_auth` / `remote_reconciled_at` / `remote_reconcile_reason`，创建 a2a 调用时先 `recordRemoteTarget` 再发送。
+`A2aCallAdapter` 在没有内存项时从行重建（同一 URL 策略与令牌查找）：`sendInput` / `cancel` 走重建路径，无远端任务 id 时 `a2a_no_task`（cancel 则本地 `caller_cancelled`）。
+`reconcile()` 启动时对非终态且有远端任务 id 的行做一次 GetTask：终态与 input/auth_required 直接落库并唤醒，WORKING 重新 SubscribeToTask（流断开回落到轮询），网络失败保持状态并记 `reconcile_failed`，过期且远端未终态的记 `remote_timeout`；`unknown` 行跳过、从不重发。服务构造后 fire-and-forget（30 s 上限），`close()` 中止。
+参考服务器的限制：流式请求的客户端断开后该服务器不再消费事件，所以"离线期间完成"的用例用非流式提交；真实对端行为未验证。
+
 验收：出站调用中重启父进程，重启后 `send_input` 能到达远端、`cancel` 能确认；入站任务重启后外部对端 `GetTask` 看到终态；对账失败不改状态。
+
+已落地（H1 入站）：
+- `A2aInboundServer.resume()`（控制台启动时后台调用，每次最多 200 行、最旧优先）：对 `terminal_projected = 0` 的行，个人任务已终态则从 `projected_read_seq` 起投影到终态并写 task_json；仍活跃则起后台跟随循环（快照 sink 经 `ResultManager` 写 task_json，同时发布到该任务的 SDK 总线）；无 `request_id` 的行置 REJECTED；INPUT_REQUIRED 行不动。只处理本实例创建之前的行，`close()` 停止所有跟随循环（控制台停机时先于 service 关闭）。
+- SDK 的 `SubscribeToTask` 只挂接已存在的总线（`getByTaskId`，不创建），且对终态任务直接报 UnsupportedOperation；因此恢复的跟随者在启动时用共享的 `ExecutionEventBusManager` 预建总线，订阅方才能先拿到快照再收到后续事件。事件总线管理器改为服务级共享（不再按 Card 版本分裂）。
 
 ### H2 文件与外部引用的跨平台交换（3–4 天）
 

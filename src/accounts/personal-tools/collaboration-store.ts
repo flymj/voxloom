@@ -70,6 +70,14 @@ CREATE TABLE agent_artifact_grants (
 CREATE INDEX agent_artifact_grants_grantee ON agent_artifact_grants(grantee_request_id);
 `;
 
+/** v14 (additive): where a remote call went and whether startup reconciliation looked at it, so a restarted parent can rebuild its client. */
+export const A2A_OUTBOUND_V14_SCHEMA = `
+ALTER TABLE agent_calls ADD COLUMN remote_card_url TEXT;
+ALTER TABLE agent_calls ADD COLUMN remote_auth TEXT CHECK(remote_auth IS NULL OR remote_auth IN ('none','bearer'));
+ALTER TABLE agent_calls ADD COLUMN remote_reconciled_at INTEGER;
+ALTER TABLE agent_calls ADD COLUMN remote_reconcile_reason TEXT;
+`;
+
 export type PersonalCollaborationErrorCode = "invalid_input" | "not_found" | "conflict" | "terminal";
 export class PersonalCollaborationError extends Error {
   constructor(readonly code: PersonalCollaborationErrorCode) { super(code); this.name = "PersonalCollaborationError"; }
@@ -84,6 +92,10 @@ export interface AgentCallRecord {
   deadlineAt: number; createdAt: number; updatedAt: number;
   /** Remote artifacts this call saw but did not import (v13); never backed by a store revision. */
   externalRefs: ExternalArtifactRef[];
+  /** Where the remote Agent card lives and how to authenticate (v14); null before the target was recorded. */
+  remoteCardUrl: string | null; remoteAuth: "none" | "bearer" | null;
+  /** Last startup reconciliation (v14): when it ran and, when it could not reach the remote, why. */
+  remoteReconciledAt: number | null; remoteReconcileReason: string | null;
 }
 export interface ExternalArtifactRef { id: string; name: string; mediaType: string; sizeBytes: number; url?: string }
 export const EXTERNAL_REFS_MAX = 64;
@@ -105,6 +117,7 @@ interface CallRow {
   caller_owner_account_id: string; caller_agent_id: string; target_owner_account_id: string; target_agent_id: string;
   depth: number; path_json: string; state: AgentCallState; reason: string | null; result_text: string | null; question: string | null;
   deadline_at: number; created_at: number; updated_at: number; external_refs_json?: string;
+  remote_card_url?: string | null; remote_auth?: "none" | "bearer" | null; remote_reconciled_at?: number | null; remote_reconcile_reason?: string | null;
 }
 interface MessageRow {
   message_id: string; call_id: string; user_id: string; protocol_message_id: string | null; direction: AgentMessageDirection;
@@ -121,6 +134,8 @@ const callRecord = (r: CallRow): AgentCallRecord => ({
   targetAgentId: r.target_agent_id, depth: r.depth, path: JSON.parse(r.path_json) as string[], state: r.state, reason: r.reason,
   resultText: r.result_text, question: r.question, deadlineAt: r.deadline_at, createdAt: r.created_at, updatedAt: r.updated_at,
   externalRefs: parseRefs(r.external_refs_json),
+  remoteCardUrl: r.remote_card_url ?? null, remoteAuth: r.remote_auth ?? null,
+  remoteReconciledAt: r.remote_reconciled_at ?? null, remoteReconcileReason: r.remote_reconcile_reason ?? null,
 });
 function parseRefs(raw: string | undefined): ExternalArtifactRef[] {
   try { const parsed: unknown = JSON.parse(raw ?? "[]"); return Array.isArray(parsed) ? parsed as ExternalArtifactRef[] : []; } catch { return []; }
@@ -206,6 +221,33 @@ export class PersonalCollaborationStore {
       this.#db.query("UPDATE agent_calls SET child_kind='a2a',remote_task_id=?,remote_context_id=?,updated_at=? WHERE call_id=?").run(taskId, contextId, at, row.call_id);
       return callRecord(this.#byId(row.call_id)!);
     }).immediate();
+  }
+
+  /** Written at creation of an a2a call, before anything is sent, so a restarted parent knows where the call went. Only once. */
+  recordRemoteTarget(callId: string, target: { cardUrl: string; auth: "none" | "bearer" }, now: number): AgentCallRecord {
+    const cardUrl = text(target?.cardUrl, 2_048), at = int(now);
+    if (target.auth !== "none" && target.auth !== "bearer") return fail("invalid_input");
+    return this.#db.transaction(() => {
+      const row = this.#required(callId);
+      if (row.child_kind !== "a2a" || row.remote_card_url != null) return fail("conflict");
+      this.#db.query("UPDATE agent_calls SET remote_card_url=?,remote_auth=?,updated_at=? WHERE call_id=?").run(cardUrl, target.auth, at, row.call_id);
+      return callRecord(this.#byId(row.call_id)!);
+    }).immediate();
+  }
+  /** Marks that startup reconciliation looked at the call; `reason` is set only when the remote could not be reached. Does not touch the call state. */
+  markRemoteReconciled(callId: string, reason: string | null, now: number): void {
+    const why = reason === null ? null : text(reason, 64), at = int(now);
+    this.#db.query("UPDATE agent_calls SET remote_reconciled_at=?,remote_reconcile_reason=? WHERE call_id=?").run(at, why, text(callId));
+  }
+  /** Internal lookup without user scoping (adapter rebuild and reconciliation); never expose its result to a caller of another user. */
+  getById(callId: string): AgentCallRecord | null {
+    const row = this.#byId(text(callId));
+    return row === null ? null : callRecord(row);
+  }
+  /** Calls of a remote Agent that were not settled before the previous process ended and have a remote task to ask about. */
+  listOpenRemote(): AgentCallRecord[] {
+    return this.#db.query<CallRow, []>(`SELECT * FROM agent_calls WHERE child_kind='a2a' AND remote_task_id IS NOT NULL
+      AND state IN ('submitted','running','input_required','auth_required') ORDER BY created_at,call_id`).all().map(callRecord);
   }
 
   /** Records a remote artifact that was not imported; one entry per id, newest kept, bounded. */

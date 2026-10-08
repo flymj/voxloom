@@ -119,17 +119,26 @@ async function fixture() {
     "vlu_token-none": { tokenId: "tok-none", userId: USER, agents: [] },
   };
   let server: A2aInboundServer | null = null;
-  const http = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, fetch: async request => (await server!.handle(request)) ?? new Response("nope", { status: 404 }) });
-  cleanups.push(() => http.stop(true));
-  const base = `http://127.0.0.1:${http.port}`;
-  server = new A2aInboundServer({
+  const makeServer = (base: string) => new A2aInboundServer({
     origin: base, service, store: service.a2aInbound(), publishedTtlMs: 0, pollMs: 40,
     authenticate: request => tokens[/^Bearer (\S+)$/u.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""] ?? null,
     resolveAgent: () => view(),
     publishedAgent: id => id === agent.agentId && published.value ? { ownerAccountId: USER, view: view() } : null,
   });
+  const http = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, fetch: async request => (await server!.handle(request)) ?? new Response("nope", { status: 404 }) });
+  cleanups.push(() => http.stop(true));
+  const base = `http://127.0.0.1:${http.port}`;
+  server = makeServer(base);
   service.setRunEventRetain(id => server!.retains(id));
 
+  cleanups.push(() => server!.close());
+  /** A parent-process restart without killing this one: the old server stops following, a new instance (empty memory) serves the same URL. */
+  const restart = async (): Promise<A2aInboundServer> => {
+    await server!.close();
+    server = makeServer(base);
+    service.setRunEventRetain(id => server!.retains(id));
+    return server;
+  };
   const rpcUrl = `${base}/a2a/agents/${agent.agentId}`;
   const clientFor = async (token: string) => {
     const fetchImpl = ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -150,7 +159,7 @@ async function fixture() {
     throw new Error("timeout: " + (await service.task(USER, id)).status);
   };
   const inbound = service.a2aInbound();
-  return { service, side, agent, scripts, hold, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens };
+  return { service, side, agent, scripts, hold, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens, restart };
 }
 
 const kindOf = (ev: StreamResponse): string => {
@@ -433,4 +442,81 @@ test("13 a revision is announced once: a later poll or a follow-up does not repe
   expect(f.inbound.projectedRevisions(id).size).toBe(2);
   const task = await client.getTask({ tenant: "", id, historyLength: 0, metadata: undefined } as never);
   expect(task.artifacts.filter(a => a.name === "evidence.bin")).toHaveLength(1);
+}, 60_000);
+
+// ---- H1: restart resilience (inbound) ----
+const started = async (f: Awaited<ReturnType<typeof fixture>>, marker: string) => {
+  f.hold.add(marker);
+  const client = await f.clientFor("vlu_token-a");
+  const first = await collect(client.sendMessageStream(f.request(f.message(`${marker} slow`))), ev => kindOf(ev) === "status:TASK_STATE_WORKING");
+  const id = taskIdOf(first); // the first connection is dropped here
+  const row = f.inbound.get(id)!;
+  expect(row.requestId).not.toBeNull();
+  return { client, id, requestId: row.requestId! };
+};
+const stateOfTask = async (client: Awaited<ReturnType<Awaited<ReturnType<typeof fixture>>["clientFor"]>>, id: string) =>
+  TaskState[(await client.getTask({ tenant: "", id, historyLength: 10 } as never)).status!.state];
+
+test("14 restart: a task that finished while the server was down is projected to COMPLETED with its answer, and is no longer retained", async () => {
+  const f = await fixture();
+  const { client, id, requestId } = await started(f, "MARK-14");
+  await f.restart(); // the old server stops following; the personal task keeps running
+  f.hold.clear();
+  await f.until(requestId, v => v.status === "completed");
+  expect(f.inbound.get(id)!.terminalProjected).toBe(false);
+  const second = await f.restart();
+  expect(second.retains(requestId)).toBe(true);
+  expect(await second.resume()).toEqual({ scanned: 1, projected: 1, resumed: 0, skipped: 0 });
+  const task = await client.getTask({ tenant: "", id, historyLength: 10 } as never);
+  expect(TaskState[task.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(task.artifacts.flatMap(a => a.parts.map(p => p.content?.$case === "text" ? p.content.value : ""))).toContain(FINAL);
+  expect(f.inbound.get(id)!.terminalProjected).toBe(true);
+  expect(second.retains(requestId)).toBe(false);
+  // e: nothing is left to do, a second pass is a no-op
+  expect(await second.resume()).toEqual({ scanned: 0, projected: 0, resumed: 0, skipped: 0 });
+  expect((await client.getTask({ tenant: "", id, historyLength: 10 } as never)).artifacts).toHaveLength(task.artifacts.length);
+}, 60_000);
+
+test("15 restart: a task still running is followed by the new instance, which finishes the projection", async () => {
+  const f = await fixture();
+  const { client, id } = await started(f, "MARK-15");
+  const second = await f.restart();
+  expect(await second.resume()).toEqual({ scanned: 1, projected: 0, resumed: 1, skipped: 0 });
+  expect(await second.resume()).toMatchObject({ resumed: 0, projected: 0 }); // already followed: not started twice
+  expect(await stateOfTask(client, id)).not.toBe("TASK_STATE_COMPLETED");
+  f.hold.clear();
+  for (let i = 0; i < 200 && f.inbound.get(id)!.terminalProjected === false; i += 1) await Bun.sleep(50);
+  expect(await stateOfTask(client, id)).toBe("TASK_STATE_COMPLETED");
+  expect(f.inbound.get(id)!.terminalProjected).toBe(true);
+}, 60_000);
+
+test("16 restart: SubscribeToTask on a resumed running task gets the stored snapshot, then the later events", async () => {
+  const f = await fixture();
+  const { client, id } = await started(f, "MARK-16");
+  const second = await f.restart();
+  await second.resume();
+  const seen: string[] = [];
+  let released = false;
+  for await (const ev of client.resubscribeTask({ tenant: "", id } as never)) {
+    seen.push(kindOf(ev));
+    if (!released) { released = true; f.hold.clear(); }
+  }
+  expect(seen[0]).toMatch(/^task:TASK_STATE_(SUBMITTED|WORKING)$/u);
+  expect(seen).toContain(`artifact:${FINAL}`);
+  expect(seen.at(-1)).toBe("status:TASK_STATE_COMPLETED");
+  expect(await stateOfTask(client, id)).toBe("TASK_STATE_COMPLETED");
+}, 60_000);
+
+test("17 restart: a row whose admission never recorded a personal task becomes REJECTED; a parked question is left alone", async () => {
+  const f = await fixture();
+  const base = { contextId: "ctx", tokenId: "tok-a", userId: USER, ownerAccountId: USER, agentId: f.agent.agentId };
+  const json = (id: string, state: string) => JSON.stringify({ id, contextId: "ctx", status: { state }, artifacts: [], history: [] });
+  f.inbound.upsertTask({ ...base, taskId: "orphan-1", requestId: null, messageId: "m-17a", taskJson: json("orphan-1", "TASK_STATE_SUBMITTED"), state: "TASK_STATE_SUBMITTED" });
+  f.inbound.upsertTask({ ...base, taskId: "parked-1", requestId: null, messageId: "m-17b", taskJson: json("parked-1", "TASK_STATE_INPUT_REQUIRED"), state: "TASK_STATE_INPUT_REQUIRED" });
+  const second = await f.restart();
+  expect(await second.resume()).toEqual({ scanned: 2, projected: 0, resumed: 0, skipped: 1 });
+  const client = await f.clientFor("vlu_token-a");
+  expect(await stateOfTask(client, "orphan-1")).toBe("TASK_STATE_REJECTED");
+  expect(f.inbound.get("orphan-1")!.terminalProjected).toBe(true);
+  expect(f.inbound.get("parked-1")).toMatchObject({ state: "TASK_STATE_INPUT_REQUIRED", terminalProjected: false });
 }, 60_000);

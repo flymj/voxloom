@@ -190,6 +190,8 @@ export class AgentCallCoordinator {
     try {
       this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message, now: this.#now() }));
       if (remote) {
+        // Persist where the call goes before anything is sent, so a restarted parent can rebuild its client (a failure here sends nothing).
+        store.recordRemoteTarget(record.callId, { cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none" }, this.#now());
         // The remote task id arrives with its first event; the adapter records every transition itself (and never resends).
         try {
           await this.#o.remote!.start({ userId: parent.userId, callId: record.callId, message, deadlineAt, ...(attachments.length === 0 ? {} : { attachments }),

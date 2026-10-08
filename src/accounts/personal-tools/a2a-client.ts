@@ -76,6 +76,7 @@ interface Entry {
 const textOf = (parts: readonly Part[] | undefined): string =>
   (parts ?? []).map(part => part.content?.$case === "text" ? String(part.content.value ?? "") : "").filter(value => value !== "").join("\n");
 const cap = (value: string, max: number): string => value.length > max ? value.slice(0, max) : value;
+const RECONCILE_CONCURRENCY = 8;
 /** Consecutive failed GetTask polls after which the remote counts as unreachable (a success resets the count). */
 export const POLL_MAX_CONSECUTIVE_FAILURES = 5;
 const isTextOnly = (groups: readonly Part[][]): boolean => groups.every(group => group.every(part => part.content === undefined || part.content.$case === "text"));
@@ -94,6 +95,8 @@ export class A2aCallAdapter {
   readonly #artifacts: NonNullable<A2aAdapterOptions["artifacts"]> | null;
   readonly #clients = new Map<string, { client: Client; expires: number }>();
   readonly #entries = new Map<string, Entry>();
+  /** Aborted by close(): a running reconcile stops without touching the (closing) store. */
+  readonly #life = new AbortController();
 
   constructor(options: A2aAdapterOptions) {
     this.#store = options.store; this.#token = options.token; this.#onChange = options.onChange ?? (() => undefined);
@@ -106,6 +109,7 @@ export class A2aCallAdapter {
   validateCardUrl(url: string): boolean { return validateCardUrl(url, this.#allowLoopback) !== null; }
 
   close(): void {
+    this.#life.abort();
     for (const entry of this.#entries.values()) this.#release(entry);
     this.#entries.clear(); this.#clients.clear();
   }
@@ -126,17 +130,32 @@ export class A2aCallAdapter {
     }
   }
 
-  async sendInput(callId: string, message: string, attachments?: A2aAttachment[]): Promise<void> {
+  /** Tests only: forgets the in-memory state of one call exactly as a process restart would (the store row is untouched). */
+  dropEntry(callId: string): void {
     const entry = this.#entries.get(callId);
-    if (entry === undefined || entry.done || entry.taskId === null || entry.contextId === null) throw new Error("a2a_no_task");
+    if (entry !== undefined) this.#release(entry);
+  }
+
+  async sendInput(callId: string, message: string, attachments?: A2aAttachment[]): Promise<void> {
+    // After a restart there is no entry: rebuild it from the persisted row (throws a2a_no_task when nothing remote exists).
+    const entry = this.#entries.get(callId) ?? await this.#rebuild(callId);
+    if (entry.done || entry.taskId === null || entry.contextId === null) throw new Error("a2a_no_task");
     entry.staleGuard = true;
     entry.abort = new AbortController();
     await this.#send(entry, buildRequest(message, entry.taskId, entry.contextId, attachments), true);
   }
 
   async cancel(callId: string): Promise<void> {
-    const entry = this.#entries.get(callId);
-    if (entry === undefined || entry.done || entry.taskId === null) return;
+    let entry = this.#entries.get(callId);
+    if (entry === undefined) {
+      const record = this.#store.getById(callId);
+      if (record === null || record.childKind !== "a2a" || isTerminalCallState(record.state)) return;
+      // Nothing remote exists (never got a task id): the caller's cancel is complete locally.
+      if (record.remoteTaskId === null) return this.#move(callId, "cancelled", { reason: "caller_cancelled" });
+      try { entry = await this.#rebuild(callId); }
+      catch { return this.#keepWithReason(record, "cancel_unconfirmed"); }
+    }
+    if (entry.done || entry.taskId === null) return;
     entry.cancelRequested = true;
     try {
       const task = await entry.client.cancelTask({ tenant: "", id: entry.taskId, metadata: undefined });
@@ -146,6 +165,81 @@ export class A2aCallAdapter {
       entry.cancelRequested = false;
       this.#keepWithReason(entry, isNotCancelable(error) ? "cancel_refused" : "cancel_unconfirmed");
     }
+  }
+
+  // ------------------------------------------------------------------ restart resilience
+
+  /**
+   * Rebuilds the in-memory entry of a call from its persisted row: same URL policy and token lookup as a fresh call.
+   * `armTimer: false` leaves the deadline to the caller (reconcile looks at the remote once before failing an expired call).
+   */
+  async #rebuild(callId: string, armTimer = true): Promise<Entry> {
+    const live = this.#entries.get(callId);
+    if (live !== undefined && !live.done) return live;
+    const record = this.#store.getById(callId);
+    if (record === null || record.childKind !== "a2a" || isTerminalCallState(record.state) || record.remoteTaskId === null || record.remoteContextId === null
+      || record.remoteCardUrl === null || record.remoteAuth === null) throw new Error("a2a_no_task");
+    const target: A2aTarget = { ownerAccountId: record.targetOwnerAccountId, agentId: record.targetAgentId, cardUrl: record.remoteCardUrl, auth: record.remoteAuth };
+    if (target.auth === "bearer" && !this.#token(target.ownerAccountId, target.agentId)) throw new SetupError("remote_auth_missing");
+    const client = await this.#client(target).catch((error: unknown) => { throw new SetupError(error instanceof SetupError ? error.reason : "remote_card_invalid"); });
+    const raced = this.#entries.get(callId);
+    if (raced !== undefined && !raced.done) return raced;
+    const entry = this.#track({ callId, userId: record.userId, target, deadlineAt: record.deadlineAt }, client, armTimer);
+    entry.taskId = record.remoteTaskId; entry.contextId = record.remoteContextId;
+    return entry;
+  }
+
+  /**
+   * Startup reconciliation: for every unsettled remote call without in-memory state, ask the remote once (GetTask) and
+   * follow it from there. A network failure leaves the state untouched and is only noted; a call past its deadline is
+   * failed (remote_timeout) unless the remote already reports a final state. Submissions of unknown outcome have no task id and are never resent.
+   */
+  async reconcile(options: { signal?: AbortSignal } = {}): Promise<{ checked: number; settled: number; resubscribed: number; failed: number }> {
+    const signal = options.signal === undefined ? this.#life.signal : AbortSignal.any([options.signal, this.#life.signal]);
+    const result = { checked: 0, settled: 0, resubscribed: 0, failed: 0 };
+    const rows = this.#store.listOpenRemote().filter(record => !this.#entries.has(record.callId));
+    for (let i = 0; i < rows.length && !signal.aborted; i += RECONCILE_CONCURRENCY) {
+      await Promise.all(rows.slice(i, i + RECONCILE_CONCURRENCY).map(async record => {
+        if (signal.aborted) return;
+        result.checked += 1;
+        const outcome = await this.#reconcileOne(record.callId, signal);
+        result[outcome] += 1;
+      }));
+    }
+    return result;
+  }
+
+  async #reconcileOne(callId: string, signal: AbortSignal): Promise<"settled" | "resubscribed" | "failed"> {
+    const note = (reason: string | null): void => { if (!signal.aborted) { try { this.#store.markRemoteReconciled(callId, reason, this.#now()); } catch { /* best effort */ } } };
+    const expired = (): boolean => (this.#store.getById(callId)?.deadlineAt ?? Infinity) <= this.#now();
+    let entry: Entry;
+    try { entry = await this.#rebuild(callId, false); }
+    catch {
+      if (signal.aborted) return "failed";
+      if (expired()) this.#move(callId, "failed", { reason: "remote_timeout" }); else note("reconcile_failed");
+      return "failed";
+    }
+    let task: Task;
+    try { task = await entry.client.getTask({ tenant: "", id: entry.taskId!, historyLength: 0 }, { signal: AbortSignal.any([signal, AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)]) }); }
+    catch {
+      // The remote could not be asked: no cancelTask, the remote may be perfectly fine. Only a passed deadline settles the call.
+      this.#release(entry);
+      if (signal.aborted) return "failed";
+      if (expired()) this.#move(callId, "failed", { reason: "remote_timeout" }); else note("reconcile_failed");
+      return "failed";
+    }
+    entry.staleGuard = false;
+    this.#applyTask(entry, task);
+    await entry.chain;
+    const state = this.#state(entry);
+    if (state === null || isTerminalCallState(state)) { this.#release(entry); note(null); return "settled"; }
+    if (expired()) { await this.#expire(entry); note(null); return "settled"; }
+    entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, entry.deadlineAt - this.#now()));
+    if (state === "input_required" || state === "auth_required") { note(null); return "settled"; }
+    // Same follow-up as a live stream: a lost stream falls back to polling inside #drain.
+    void this.#drain(entry, entry.client.resubscribeTask({ tenant: "", id: entry.taskId! }, { signal: entry.abort.signal })[Symbol.asyncIterator]());
+    note(null);
+    return "resubscribed";
   }
 
   // ------------------------------------------------------------------ sending / consuming
@@ -436,7 +530,7 @@ export class A2aCallAdapter {
   }
 
   /** Keeps the current state and only notes why a cancel did not take effect. */
-  #keepWithReason(entry: Entry, reason: "cancel_refused" | "cancel_unconfirmed"): void {
+  #keepWithReason(entry: { callId: string; userId: string }, reason: "cancel_refused" | "cancel_unconfirmed"): void {
     try {
       const record = this.#store.get(entry.userId, entry.callId);
       if (record === null || isTerminalCallState(record.state)) return;
@@ -459,10 +553,10 @@ export class A2aCallAdapter {
 
   // ------------------------------------------------------------------ setup
 
-  #track(input: A2aStartInput, client: Client): Entry {
+  #track(input: Pick<A2aStartInput, "callId" | "userId" | "target" | "deadlineAt">, client: Client, armTimer = true): Entry {
     const entry: Entry = { callId: input.callId, userId: input.userId, target: input.target, client, deadlineAt: input.deadlineAt, taskId: null, contextId: null,
       artifacts: new Map(), pending: new Map(), queued: new Set(), deferred: new Map(), chain: Promise.resolve(), importing: 0, abort: new AbortController(), timer: undefined, cancelRequested: false, timedOut: false, done: false, staleGuard: false, streaming: false };
-    entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, input.deadlineAt - this.#now()));
+    if (armTimer) entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, input.deadlineAt - this.#now()));
     this.#entries.set(input.callId, entry);
     return entry;
   }
