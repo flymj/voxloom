@@ -143,7 +143,7 @@ describe("registry", () => {
     const upgraded = Registry.open(path);
     registries.push(upgraded);
     expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
-    expect(REGISTRY_SCHEMA_VERSION).toBe(59);
+    expect(REGISTRY_SCHEMA_VERSION).toBe(60);
     expect(upgraded.getAgent(created.agentId)).toMatchObject({ a2aCardUrl: "", a2aAuth: "none", a2aSkills: [] });
     expect(upgraded.getAgentRevision(created.agentId, 1)).toMatchObject({ a2aCardUrl: "", a2aAuth: "none" });
   });
@@ -176,7 +176,7 @@ describe("registry", () => {
     legacy.close();
     const upgraded = Registry.open(path);
     registries.push(upgraded);
-    expect(upgraded.schemaVersion()).toBe(59);
+    expect(upgraded.schemaVersion()).toBe(60);
     expect(upgraded.getAgent(created.agentId)?.a2aPublished).toBe(false);
     expect(upgraded.getAgentRevision(created.agentId, 1)?.a2aPublished).toBe(false);
     const keys = upgraded.accounts().listAccessTokens("u1");

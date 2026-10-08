@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 
 import type { VoxLoomPaths } from "./paths.ts";
+import { assertSkillRoots } from "./skill-roots.ts";
 
 export const DEFAULT_KNOWLOOM_MCP_URL = "http://127.0.0.1:8100/mcp/";
 export const DEFAULT_CODING_BRIEF_TIMEOUT_MS = 30_000;
@@ -69,6 +70,18 @@ const knowledgeSourceSchema = z
   })
   .strict();
 
+export const MAX_SKILL_ROOTS = 16;
+
+const skillRootSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/u),
+    label: z.string().trim().min(1).max(60),
+    path: z.string().min(1).max(1_024),
+  })
+  .strict();
+
+export type SkillRootSetting = z.output<typeof skillRootSchema>;
+
 export type KnowledgeSourceSetting = z.output<typeof knowledgeSourceSchema>;
 
 const settingsSchema = z
@@ -107,6 +120,16 @@ const settingsSchema = z
         (items) => new Set(items.map((item) => item.sourceId)).size === items.length,
         "knowledge source ids must be unique",
       ),
+    /**
+     * Extra Skill source roots offered to every Agent's Skill picker (as `cfg-<id>`). Paths are validated on write
+     * (see skill-roots.ts) and re-validated by the catalog on every use.
+     */
+    skillRoots: z
+      .array(skillRootSchema)
+      .max(MAX_SKILL_ROOTS)
+      .default([])
+      .refine((items) => new Set(items.map((item) => item.id)).size === items.length, "skill root ids must be unique")
+      .refine((items) => new Set(items.map((item) => item.path)).size === items.length, "skill root paths must be unique"),
     /**
      * Admission policy of channel (DingTalk) private tasks: the account user ids allowed to start tasks from a chat.
      * Empty means channel tasks are closed. Lowercase UUIDs.
@@ -177,6 +200,7 @@ export function writeSettings(
     channelTaskUsers?: string[] | undefined;
     localExecution?: "allowed" | "disabled" | undefined;
     channelTaskAccess?: "allowlist" | "bound_users" | undefined;
+    skillRoots?: SkillRootSetting[] | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -210,6 +234,12 @@ export function writeSettings(
   }
   if (patch.channelTaskAccess !== undefined) {
     next.channelTaskAccess = patch.channelTaskAccess;
+  }
+  if (patch.skillRoots !== undefined) {
+    // Replaces the whole list. Throws SkillRootError (code + row index) before anything is written.
+    const roots = z.array(skillRootSchema).max(MAX_SKILL_ROOTS).parse(patch.skillRoots);
+    assertSkillRoots(paths.root, roots);
+    next.skillRoots = roots;
   }
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);

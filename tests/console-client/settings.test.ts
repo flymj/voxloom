@@ -394,3 +394,41 @@ describe("正式设置页", () => {
     const h = await harness((p) => p === "/models" && ++reads > 1 ? gate.promise : undefined); await h.page.refresh(); await click(h, "编辑供应商 private"); h.input("provider-apiKey", "new-key"); await click(h, "保存"); expect(h.page.isBusy()).toBe(true); await click(h, "添加供应商"); expect(h.byId("provider-providerId").value).toBe("private"); h.dispose(); gate.resolve(catalog()); await flush(); expect(h.page.node.textContent).not.toContain("new-key");
   });
 });
+
+describe("Skill 根目录设置", () => {
+  const withRoots = (roots: any[], rootStatus: any[] = roots.map(r => ({ id: r.id, ok: true }))) => (p: string) => p === "/settings"
+    ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, skillRoots: roots, skillRootStatus: rootStatus }
+    : undefined;
+  const patches = (h: any) => h.calls.filter((c: any) => c.options?.method === "PATCH").map((c: any) => c.options.body);
+  test("lists configured roots with status and explains the picker link", async () => {
+    const h = await harness(withRoots([{ id: "team", label: "团队", path: "/srv/skills" }, { id: "old", label: "旧", path: "/gone" }], [{ id: "team", ok: true }, { id: "old", ok: false, error: "skill_root_missing" }]));
+    await h.page.refresh(); await click(h, "运行设置");
+    const text = h.page.node.textContent;
+    expect(text).toContain("Skill 根目录"); expect(text).toContain("授权来源"); expect(text).toContain("cfg-team"); expect(text).toContain("/srv/skills"); expect(text).toContain("目录不存在。"); h.dispose();
+  });
+  test("adds a root deriving the id from the label, and removes a root with the remaining list", async () => {
+    const h = await harness(withRoots([{ id: "team", label: "团队", path: "/srv/skills" }]));
+    await h.page.refresh(); await click(h, "运行设置");
+    h.input("skillroot-label", "Shared Team Skills"); h.input("skillroot-path", "/srv/more"); await click(h, "添加根目录");
+    expect(patches(h)).toEqual([{ skillRoots: [{ id: "team", label: "团队", path: "/srv/skills" }, { id: "shared-team-skills", label: "Shared Team Skills", path: "/srv/more" }] }]);
+    await click(h, "删除根目录 team");
+    expect(patches(h)[1]).toEqual({ skillRoots: [] }); h.dispose();
+  });
+  test("a rejected add shows the server error inline and keeps the draft; a stale listed row gets its own error", async () => {
+    let reject: { index: number; message: string } | undefined;
+    const base = withRoots([{ id: "team", label: "团队", path: "/srv/skills" }]);
+    const h = await harness((p, o) => {
+      if (p === "/settings" && o?.method === "PATCH" && reject) throw Object.assign(new Error(reject.message), { status: 400, index: reject.index });
+      return base(p);
+    });
+    await h.page.refresh(); await click(h, "运行设置");
+    reject = { index: 1, message: "不能使用 VoxLoom 私有数据目录或其子目录。" };
+    h.input("skillroot-label", "私有"); h.input("skillroot-path", "/data/x"); await click(h, "添加根目录");
+    expect(h.page.node.textContent).toContain("不能使用 VoxLoom 私有数据目录"); expect(h.byId("skillroot-path").value).toBe("/data/x");
+    expect(h.page.node.textContent).not.toContain("操作结果未确认");
+    reject = { index: 0, message: "路径含符号链接，不允许使用。" };
+    h.input("skillroot-label", "另一个"); h.input("skillroot-path", "/srv/new"); await click(h, "添加根目录");
+    expect(h.page.node.textContent).toContain("路径含符号链接"); h.dispose();
+  });
+});
+

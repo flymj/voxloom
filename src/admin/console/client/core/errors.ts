@@ -6,7 +6,7 @@ export interface ApiMutationDetails {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string, readonly details?: ApiMutationDetails) {
+  constructor(readonly status: number, readonly code: string, message: string, readonly details?: ApiMutationDetails, readonly index?: number) {
     super(message);
     this.name = "ApiError";
   }
@@ -32,6 +32,12 @@ const messages = Object.freeze({
   BINDING_NOT_FOUND: "该钉钉绑定已不存在，请重新读取绑定状态。",
   BINDING_CONFLICT: "该钉钉身份已关联其他账号，请先在原账号中解绑。",
   ISSUE_RATE_LIMITED: "生成绑定码过于频繁，请间隔至少 30 秒再试。",
+  skill_root_invalid_path: "路径必须是规范的绝对路径。",
+  skill_root_missing: "目录不存在。",
+  skill_root_not_directory: "该路径不是目录。",
+  skill_root_symlink: "路径含符号链接，不允许使用。",
+  skill_root_private: "不能使用 VoxLoom 私有数据目录或其子目录。",
+  skill_root_duplicate: "ID 或路径与其他根目录重复。",
   BINDING_OPERATION_FAILED: "绑定操作结果未确认，请重新读取绑定状态，不要直接重发。",
 });
 
@@ -81,13 +87,15 @@ export function responseError(status: number, payload: unknown): ApiError {
   const skillError = skillMutationError(status, payload);
   if (skillError !== null) return skillError;
   const raw = payload !== null && typeof payload === "object" ? (payload as { code?: unknown }).code : undefined;
+  const rawIndex = payload !== null && typeof payload === "object" ? (payload as { index?: unknown }).index : undefined;
+  const index = typeof rawIndex === "number" && Number.isSafeInteger(rawIndex) && rawIndex >= 0 ? rawIndex : undefined;
   // An allowlisted server code wins over the 401 default: the auth endpoints
   // report wrong passwords and bad invitations at status 401, and telling the
   // user their login expired when the password was wrong misdirects them.
   const allowlisted = typeof raw === "string" && Object.hasOwn(messages, raw) ? raw : undefined;
   const code = allowlisted ?? (status === 401 ? "unauthorized" : raw);
   if (typeof code === "string" && Object.hasOwn(messages, code)) {
-    return new ApiError(status, code, messages[code as keyof typeof messages]);
+    return new ApiError(status, code, messages[code as keyof typeof messages], undefined, index);
   }
   return new ApiError(status, "request_failed", "操作未完成，请稍后重试。");
 }

@@ -110,9 +110,9 @@ test("roots and browsing are read-only, show missing own/projects roots, and omi
   const before = tree(f.paths.root);
   const roots = await get(host, api(f, "skill-sources"));
   expect(roots.body).toEqual({ roots: [
-    { id: "agent-sources", label: "Agent Skill sources", status: "missing" },
-    { id: "projects", label: "Projects", status: "missing" },
-    { id: "home", label: "Home", status: "empty" },
+    { id: "agent-sources", label: "Agent Skill sources", status: "missing", source: "builtin" },
+    { id: "projects", label: "Projects", status: "missing", source: "builtin" },
+    { id: "home", label: "Home", status: "empty", source: "builtin" },
   ] });
   expect((await get(host, api(f, "skill-sources/browse?rootId=agent-sources&path="))).body).toMatchObject({ status: "missing", complete: false, directories: [] });
   expect(tree(f.paths.root)).toBe(before);

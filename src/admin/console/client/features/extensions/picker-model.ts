@@ -2,7 +2,7 @@ import { parseRef, type Skill, type SkillRef } from "./model.ts";
 
 // Wire DTOs intentionally contain no absolute server filesystem paths.
 export type SkillCatalogStatus = "ready" | "empty" | "missing" | "unreadable";
-export interface SkillCatalogRoot { id: string; label: string; status: SkillCatalogStatus }
+export interface SkillCatalogRoot { id: string; label: string; status: SkillCatalogStatus; configured?: boolean }
 export interface SkillCatalogRootsResult { roots: SkillCatalogRoot[] }
 export interface SkillCatalogPluginRef { id: string; label: string; relativePath: string }
 export interface SkillCatalogPlugin extends SkillCatalogPluginRef { rootId: string; complete: boolean; entryIds: string[] }
@@ -39,7 +39,7 @@ function pluginRef(v: unknown): SkillCatalogPluginRef { const r = record(v); ret
 function source(v: unknown): SkillCatalogSource { const r = record(v); return { id: text(r.id), rootId: text(r.rootId), relativePath: path(r.relativePath), ...(r.plugin === undefined ? {} : { plugin: pluginRef(r.plugin) }) }; }
 function result(v: unknown): SkillCatalogResult { const r = record(v); return { rootId: text(r.rootId), relativePath: path(r.relativePath), status: status(r.status), complete: bool(r.complete), ...(r.reason === undefined ? {} : { reason: text(r.reason) }) }; }
 function entry(v: unknown): SkillCatalogEntry { const r = record(v), s = source(v); if (r.status === "valid") return { ...s, ...parseRef(r), status: "valid", description: text(r.description) }; if (r.status === "invalid") return { ...s, status: "invalid", reason: text(r.reason) }; throw new Error("Invalid entry"); }
-export function parseRoots(v: unknown): SkillCatalogRoot[] { return list(record(v).roots, v => { const r = record(v); return { id: text(r.id), label: text(r.label), status: status(r.status) }; }); }
+export function parseRoots(v: unknown): SkillCatalogRoot[] { return list(record(v).roots, v => { const r = record(v); return { id: text(r.id), label: text(r.label), status: status(r.status), ...(r.source === "configured" ? { configured: true } : {}) }; }); }
 export function parseBrowse(v: unknown): SkillCatalogBrowseResult { return { ...result(v), directories: list(record(v).directories, v => { const r = record(v); return { name: text(r.name), relativePath: path(r.relativePath) }; }) }; }
 export function parseScan(v: unknown): SkillCatalogScanResult {
   const r = record(v), count = r.discoveredCount;

@@ -13,7 +13,7 @@ import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
-import { buildPersonalAgentRun, resolveDispatchModel, type PersonalAgentLoader, type ResultDeliveryHint } from "./agent-run.ts";
+import { buildPersonalAgentRun, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
@@ -240,7 +240,11 @@ export interface PersonalToolsServiceOptions {
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
-  agentCalls?: { callableAgents: (userId: string) => Array<CallableAgent>;
+  agentCalls?: { callableAgents: (userId: string, parent: { ownerAccountId: string; agentId: string }) => Array<CallableAgent>;
+    /** Team limits of a coordinator (only ever tighten the global defaults); absent: global limits. */
+    limitsFor?: (parent: { ownerAccountId: string; agentId: string }) => { maxChildrenPerTask: number | null; maxDepth: number | null } | null;
+    /** The team context injected into this Agent's instructions (coordinator or member); absent/null: none. Host-side, the model cannot alter it. */
+    teamFor?: (parent: { ownerAccountId: string; agentId: string }) => PersonalTeamContext | null;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
     a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean; /** Polling cadence override (tests). */ pollMs?: number;
       /** Explicitly configured public origin of this deployment; files for remote Agents go out as download links on it, else inline (<= 8 MiB). */
@@ -425,6 +429,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #traces: PersonalTraceStore | null;
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
+  readonly #teamFor: ((parent: { ownerAccountId: string; agentId: string }) => PersonalTeamContext | null) | null;
   readonly #a2a: A2aCallAdapter | null = null;
   readonly #artifacts: ArtifactStore | null = null;
   readonly #artifactService: AgentArtifactService | null = null;
@@ -440,6 +445,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
     this.#traces = traces;
     this.#isUserEnabled = options.isUserEnabled;
+    this.#teamFor = options.agentCalls?.teamFor ?? null;
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
     this.#updateAgent = options.updateAgent;
@@ -508,11 +514,11 @@ export class PersonalToolsService implements PersonalHttpService {
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
       if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
       this.#agentCalls = new AgentCallCoordinator({
-        store: this.#store.collaboration(), callableAgents: callable, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
+        store: this.#store.collaboration(), callableAgents: callable, ...(options.agentCalls.limitsFor === undefined ? {} : { limitsFor: options.agentCalls.limitsFor }), ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
           issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
         startChild: async ({ userId, parent, callId, target, message, requestId }) => {
-          const entry = callable(userId).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
+          const entry = callable(userId, parent.agent).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
           if (entry === undefined) return fail("NOT_FOUND");
           // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
           const view = await this.#admitAndStart(userId, { agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision }, input: message, idempotencyKey: callId },
@@ -1051,13 +1057,17 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#byClient.set(tracked.clientRequestId, tracked);
     let input: GenericRunInput;
     try {
+      // A failing team lookup must never block the run: the Agent then simply runs without the team section.
+      let teamContext: PersonalTeamContext | null = null;
+      try { teamContext = this.#teamFor?.({ ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }) ?? null; } catch { teamContext = null; }
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
         agent: request.agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
         self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal, implementedOperations: this.#implementedSelfOperations() },
-        ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
+        ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
+        ...(teamContext === null ? {} : { team: teamContext }) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds;
       if (tracked.deadlineCapAt !== null) {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
