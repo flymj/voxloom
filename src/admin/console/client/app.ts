@@ -24,6 +24,7 @@ import { createOpsPage } from "./features/ops/index.ts";
 import { createExecutionTargetsPage } from "./features/execution-targets/index.ts";
 import { createSettingsPage } from "./features/settings/index.ts";
 import { createAccountsPage } from "./features/accounts/index.ts";
+import { createTeamsPage } from "./features/teams/index.ts";
 import { createGroupsPage } from "./features/groups/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createAccessPage } from "./features/access/index.ts";
@@ -56,6 +57,7 @@ const features = {
   targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
   workAccounts: { label: "工作帐号", create: createPersonalResourcesPage, operatorOnly: false },
+  teams: { label: "协作团队", create: createTeamsPage, operatorOnly: false },
   account: { label: "我的账号", create: createPersonalAccountPage, operatorOnly: false },
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
   groups: { label: "用户组", create: createGroupsPage, operatorOnly: true },
@@ -638,6 +640,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       case "not-found": return "未找到页面";
       case "feature": {
         if (value.root === "account") return "我的账号";
+        if (value.root === "teams") return "创建与配置 Agent / 协作团队";
         if (value.key === "personalTasks") return "我的任务";
         if (value.root === "platform") return "无权访问";
         if (value.root === "personal") return "个人资源 / " + features[value.key].label;
@@ -651,7 +654,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   function configNavigation(active: string): HTMLElement {
     const epoch = generation, switcher = el("nav", "table-toolbar config-switch");
     switcher.setAttribute("aria-label", "创建与配置");
-    for (const [key, label] of [["agents", "Agents"] as const, ...workspaceRoutes.resources.views.map(child => ["resources/" + child.view, child.label] as const)]) {
+    for (const [key, label] of [["agents", "Agents"] as const, ["teams", "协作团队"] as const, ...workspaceRoutes.resources.views.map(child => ["resources/" + child.view, child.label] as const)]) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); }, key === active ? "button primary" : "button");
       control.setAttribute("aria-current", key === active ? "page" : "false"); switcher.append(control);
     }
@@ -728,10 +731,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       // Participants never get the Task sub-view switcher: those pages are reachable only by
       // deep link, inside the configuration area. Resource views use the flat config navigation.
       const operatorRoot = value.root in operatorRoutes;
-      const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (audience === "participant" && (value.root === "tasks" || value.root === "resources"))
+      const subnav = value.root === "account" || value.root === "teams" || value.root === "home" || value.root === "agents" || (audience === "participant" && (value.root === "tasks" || value.root === "resources"))
         || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length === 1);
       workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root as never, (value as { view: string }).view, hash => { if (live()) void navigate(hash); });
-      const config = audience === "participant" && (value.root === "resources" || value.root === "agents") ? [configNavigation(value.root === "agents" ? "agents" : "resources/" + (value as { view: string }).view)] : [];
+      const config = audience === "participant" && (value.root === "resources" || value.root === "agents" || value.root === "teams") ? [configNavigation(value.root === "agents" ? "agents" : value.root === "teams" ? "teams" : "resources/" + (value as { view: string }).view)] : [];
       pageHost.replaceChildren(...config, ...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
       void page.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
     } catch {
@@ -769,7 +772,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       control.className = key === "config" ? "rail-link" + (active ? " active" : "") : (key === "account" && !participant ? "button " : "") + (active ? "active" : "");
       control.setAttribute("aria-current", active ? "page" : "false");
     }
-    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" ? groupOf(value.root) : null;
+    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" && value.root !== "teams" ? groupOf(value.root) : null;
     if (participant) {
       if (breadcrumbPage) breadcrumbPage.textContent = participantPageName(value);
     } else {
