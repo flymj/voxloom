@@ -4,6 +4,7 @@ import { createNativeAccountRuntime } from "./native-account-runtime.ts";
 import { NativeAccountLifecycle } from "./native-account-auth.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   preparePersonalActionPolicy,
   type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalExecutionPort,
@@ -52,6 +53,10 @@ import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { A2aCallAdapter } from "./a2a-client.ts";
 import { AgentCallCoordinator, type CallableAgent } from "./agent-calls.ts";
+import { AgentArtifactService } from "./agent-artifacts.ts";
+import type { ArtifactStore } from "./artifact-store.ts";
+import { AGENT_ARTIFACT_INSTRUCTION } from "./agent-artifact-protocol.ts";
+import { agentArtifactBindingForDispatch, createAgentArtifactCapabilityProvider, type AgentArtifactCapabilityRun } from "../../executor/agent-artifacts-capability.ts";
 import { AGENT_CALL_INSTRUCTION } from "./agent-call-protocol.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "../../executor/agent-call-capability.ts";
 import type { inProcess } from "@aerie/agent-core";
@@ -235,6 +240,8 @@ export interface PersonalToolsServiceOptions {
   agentCalls?: { callableAgents: (userId: string) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
     a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean } };
+  /** Collaboration artifacts (agent_artifacts). On by default whenever agentCalls is on; bytes live under `<platformRoot>/artifacts`. */
+  agentArtifacts?: { platformRoot?: string };
   /**
    * DWS account lifecycle. `create` receives the service's own store (the provider runtime must share it) and always
    * returns a runtime, ready or not: an unconfigured binary shows as not ready with a reason. Absent: DWS stays unavailable.
@@ -402,6 +409,8 @@ export class PersonalToolsService implements PersonalHttpService {
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
   readonly #a2a: A2aCallAdapter | null = null;
+  readonly #artifacts: ArtifactStore | null = null;
+  readonly #artifactService: AgentArtifactService | null = null;
   /** Host locations that never appear in a trace step. */
   readonly #traceMasks: TraceMasks;
   constructor(options: PersonalToolsServiceOptions) {
@@ -421,7 +430,10 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: options.isUserEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#runEventLog = new RunEventLog(options.platformRoot, options.retainRunEvents === undefined ? undefined : { retain: options.retainRunEvents });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
-    this.#pruneTimer = setInterval(() => { try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ } }, 3_600_000);
+    this.#pruneTimer = setInterval(() => {
+      try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
+      try { this.#artifacts?.expire(Date.now()); } catch { /* retention is best effort */ }
+    }, 3_600_000);
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
@@ -470,8 +482,14 @@ export class PersonalToolsService implements PersonalHttpService {
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token,
         ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
+      {
+        const root = join(options.agentArtifacts?.platformRoot ?? options.platformRoot, "artifacts");
+        // Live = the task is still tracked and not final; anything else (finished, forgotten after a restart) may be retired by retention.
+        this.#artifacts = this.#store.artifacts({ root, isRequestLive: id => { const t = this.#tracked.get(id); return t !== undefined && t.final === null && !t.retired; } });
+        this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
+      }
       this.#agentCalls = new AgentCallCoordinator({
-        store: this.#store.collaboration(), callableAgents: callable, ...(adapter === undefined ? {} : { remote: adapter }),
+        store: this.#store.collaboration(), callableAgents: callable, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         startChild: async ({ userId, parent, callId, target, message }) => {
           const entry = callable(userId).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
           if (entry === undefined) return fail("NOT_FOUND");
@@ -501,7 +519,24 @@ export class PersonalToolsService implements PersonalHttpService {
             return this.#agentCallPort(tracked).invoke(operation, args, context);
           },
         });
-        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider] };
+        const artifactProvider = createAgentArtifactCapabilityProvider({
+          runForClientRequestId: id => this.#artifactRun(this.#byClient.get(id)),
+          // In-process runs have no executor-owned workspace; the run input carries the allocation root the test seeded, and
+          // the Runtime resolves the model's relative paths against its `runtime-root` inside it (a write session's
+          // repository root is used as is).
+          workspaceDirFor: runRef => {
+            const input = this.#tracked.get(runRef)?.input;
+            if (input === undefined || input === null) return null;
+            if (typeof input.repositoryRoot === "string" && input.repositoryRoot !== "") return input.repositoryRoot;
+            return typeof input.workspaceRoot === "string" && input.workspaceRoot !== "" ? join(input.workspaceRoot, "runtime-root") : null;
+          },
+          invoke: (runRef, operation, args, context) => {
+            const tracked = this.#tracked.get(runRef);
+            if (tracked === undefined) throw new PersonalControlError("NOT_FOUND");
+            return this.#artifactPort(tracked).invoke(operation, args, context);
+          },
+        });
+        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider, artifactProvider] };
       }
     }
   }
@@ -1191,6 +1226,7 @@ export class PersonalToolsService implements PersonalHttpService {
         } } satisfies SelfExecutionPort,
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
         ...(this.#agentCalls === null ? {} : { agents: this.#agentCallPort(tracked, request) }),
+        ...(this.#artifactService === null ? {} : { artifacts: this.#artifactPort(tracked) }),
         // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
         skills: { invoke: async (operation, args, context) => {
           const receipt = operation === "install" || operation === "enable";
@@ -1571,6 +1607,11 @@ export class PersonalToolsService implements PersonalHttpService {
       parent: parent !== null && parent.userId === userId ? { callId: parent.callId, parentRequestId: parent.parentRequestId, callerAgentId: parent.callerAgentId } : null,
       children: store.listByParent(userId, taskId).map(call => ({ callId: call.callId, childRequestId: call.childRequestId, targetAgentId: call.targetAgentId,
         targetOwnerAccountId: call.targetOwnerAccountId, state: call.state, depth: call.depth })),
+      // The readable set of this task, as the model sees it (metadata only: no storage reference).
+      artifacts: this.#artifacts === null ? [] : this.#artifacts.list(taskId, { limit: 200 }).filter(record => record.userId === userId).map(record => ({
+        artifactId: record.artifactId, revisionId: record.revisionId, kind: record.kind, name: record.name, mediaType: record.mediaType,
+        sizeBytes: record.sizeBytes, state: record.state === "available" ? "available" as const : "expired" as const, origin: this.#artifacts!.toView(record, taskId).origin,
+      })),
     };
   }
   async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all"): Promise<PersonalTaskView[]> {
@@ -1744,10 +1785,32 @@ export class PersonalToolsService implements PersonalHttpService {
   #agentCallBinding(tracked: Tracked, input: GenericRunInput) {
     return agentCallBindingForDispatch({ enabled: true, personal: {}, clientRequestId: tracked.clientRequestId, instructionRevision: input.instructionRevision });
   }
+  #artifactPort(tracked: Tracked) {
+    return this.#artifactService!.port({ userId: tracked.userId, requestId: tracked.requestId,
+      isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked) });
+  }
+  #artifactBinding(tracked: Tracked, input: GenericRunInput) {
+    return agentArtifactBindingForDispatch({ enabled: this.#artifactService !== null, personal: {}, clientRequestId: tracked.clientRequestId, instructionRevision: input.instructionRevision });
+  }
   #withAgentCalls(tracked: Tracked, input: GenericRunInput): GenericRunInput {
-    const binding = this.#agentCallBinding(tracked, input);
-    if (binding === null) return input;
-    return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION] };
+    const calls = this.#agentCallBinding(tracked, input), artifacts = this.#artifactBinding(tracked, input);
+    if (calls === null) return input;
+    // One binding per run: same subject, grants concatenated.
+    const binding = artifacts === null ? calls : { ...calls, grants: [...calls.grants, ...artifacts.grants] };
+    return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION, ...(artifacts === null ? [] : [AGENT_ARTIFACT_INSTRUCTION])] };
+  }
+  readonly #artifactRuns = new WeakMap<Tracked, AgentArtifactCapabilityRun>();
+  #artifactRun(tracked: Tracked | undefined): AgentArtifactCapabilityRun | undefined {
+    if (tracked === undefined || tracked.input === null || this.#artifactService === null) return undefined;
+    let run = this.#artifactRuns.get(tracked);
+    if (run === undefined) {
+      const binding = this.#artifactBinding(tracked, tracked.input);
+      const self = this;
+      run = { runRef: tracked.requestId, personal: {}, artifactsEnabled: true, artifactsBinding: binding,
+        get deadlineAt() { return tracked.deadlineAt; }, get final() { return tracked.final !== null; }, get cancelled() { return self.#revoked(tracked); } };
+      this.#artifactRuns.set(tracked, run);
+    }
+    return run;
   }
   /** One stable object per task (the capability compares runs by identity); the live fields are read through getters. */
   readonly #agentCallRuns = new WeakMap<Tracked, AgentCallCapabilityRun>();

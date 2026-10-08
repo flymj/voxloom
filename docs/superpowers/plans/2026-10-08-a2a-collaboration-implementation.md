@@ -88,7 +88,18 @@ S3 实现中确认的事实：
 - 入站服务端复用 SDK 的 `DefaultRequestHandler + JsonRpcTransportHandler`，VoxLoom 提供按 Key 隔离的 TaskStore（control-store v11 `a2a_inbound_tasks`，含投影水位 `projected_read_seq` / `terminal_projected`）和跟随 RunEventLog 的 AgentExecutor；`RunEventLog.prune` 新增 retain 钩子，终态投影完成前不清理。
 - 客户端断开后服务端继续消费流（SDK 只在有消费者时保存任务状态），每 5 秒发 SSE 注释保活。
 - 已知局限：进程重启后未投影完的入站任务不自动续跟随（只保留日志 31 天）；所有者在 Console 回答了被 A2A 挂起的问题时不会投影到 A2A 任务；续问消息不按 messageId 去重。
-| S4 | 消息内容契约扩展、产物存储与授权、PM hang 场景、非 VoxLoom 对端 | 设计 §10 P2/P5 验收 |
+| S4-A | 本地产物：受管存储、不可变版本与授权、`agent_artifacts.*` 宿主能力、调用消息带 `data` 与产物引用 | **已完成**。`tests/artifact-store.test.ts`、`tests/agent-artifacts-local.test.ts`、`tests/agent-artifact-capability.test.ts` 覆盖发布/列举/描述/读取、哈希与大小校验、每任务与每链配额、supersedes/derived、按版本按任务授权、父子交接、过期清理 |
+| S4-B | A2A 产物交换：入站把文件产物作为短时下载链接交付，出站导入远端 raw/url 产物 | 待做 |
+| S4-C | PM 驱动 hang 诊断四角色验收场景；手写（非 SDK）A2A 对端双向互操作 | 待做 |
+
+S4-A 实现中确认的事实：
+
+- control-store v12：`agent_artifacts` 加 `description`，新增 `agent_artifact_grants`（revision × 任务，permission read，来源 producer / call_input / call_result / manual）。
+- 文件内容在 `<platformRoot>/artifacts/<userId>/<revisionId>`，暂存写入 + fsync + 原子改名，哈希与大小在落盘前校验；文件在 link 上以 base64 内联传输，上限 8 MiB（一帧 32 MiB 内）；文本/JSON 内联上限 64 KiB；每任务 64 个版本；每链 256 MiB。
+- 模型相对路径以 Runtime 根目录解析：只读运行是 `workspaces/<kind>/<leaf>/runtime-root`，写运行是该目录本身；执行器与 in-process 路径都按此解析产物文件。
+- `supersedes_revision_id` 只能指向自己产出的版本；引用别人证据用 `derived_from_revision_id`（需可读）。
+- 子任务对交接产物的读授权在 `bindChild` 之后写入（子任务 requestId 此时才存在），早于子任务首轮模型调用；完全无竞态需要 `startChild` 接受预分配的 requestId，留作后续。
+- `artifacts` 参数暂不允许用于 A2A 目标（本地产物不外发，S4-B 处理）；`data` 对两类目标都渲染进输入。
 
 ## 4. S1 文件级规格
 

@@ -1,3 +1,4 @@
+import { AgentArtifactError } from "../src/accounts/personal-tools/agent-artifact-protocol.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { AgentCallError } from "../src/accounts/personal-tools/agent-call-protocol.ts";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -222,6 +223,74 @@ describe("agent_call bridge", () => {
       await expect(executor.channel.call("agents.invoke", { runRef: ref, toolCallId: "tc", operation: "get", args: { call_id: CALL } })).rejects.toThrow();
     }
     await expect(server.dispatchRun({ ...dispatchArgs(null), agents: port })).rejects.toMatchObject({ code: "executor_call_failed" });
+  });
+});
+
+describe("agent_artifacts bridge", () => {
+  const REV = "33333333-3333-4333-8333-333333333333";
+  const view = { artifact_id: REV, revision_id: REV, kind: "text", name: "n", media_type: "text/plain", size_bytes: 2, sha256: "a".repeat(64), origin: "self", state: "available", created_at: 1 };
+  const publishText = { kind: "text", name: "n", media_type: "text/plain", text: "hi" };
+  test("a bound run invokes its own port; stray runs and keys are refused", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const seen: unknown[] = [];
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), artifacts: {
+      async invoke(operation, args, context) { seen.push({ operation, args, toolCallId: context.toolCallId }); return { artifact: view }; },
+    } });
+    expect(executor.dispatches[0]!.artifacts).toBe(true);
+    const invoke = (ref = runRef, extra = {}) => executor.channel.call("artifacts.invoke", { runRef: ref, toolCallId: "tc-1", operation: "publish", args: publishText, ...extra });
+    await expect(invoke()).rejects.toThrow("agent_artifact_unavailable");
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(await invoke()).toEqual({ artifact: view });
+    expect(seen).toEqual([{ operation: "publish", args: publishText, toolCallId: "tc-1" }]);
+    await expect(invoke(runRef, { userId: "x" })).rejects.toThrow();
+    await expect(invoke(runRef, { operation: "bogus" })).rejects.toThrow();
+    await expect(invoke("unknown")).rejects.toThrow("agent_artifact_unavailable");
+    server.releaseRun(runRef);
+    await expect(invoke()).rejects.toThrow("agent_artifact_unavailable");
+    expect(seen).toHaveLength(1);
+  });
+  test("an oversized file payload is refused before the port; file bytes round trip on read", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const seen: unknown[] = [];
+    const fileView = { ...view, kind: "file", media_type: "application/octet-stream" };
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), artifacts: {
+      async invoke(operation, args) { seen.push({ operation, args }); return operation === "read" ? { artifact: fileView, bytes_base64: "aGk=" } : { artifact: fileView }; },
+    } });
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const file = { kind: "file", name: "f", media_type: "application/octet-stream", path: "out/f.bin", sha256: "b".repeat(64) };
+    await expect(executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc", operation: "publish", args: { ...file, bytes_base64: "A".repeat(Math.ceil(8 * 1024 * 1024 / 3) * 4 + 16) } })).rejects.toThrow("agent_artifact_invalid_input");
+    expect(seen).toHaveLength(0);
+    await executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc", operation: "publish", args: { ...file, bytes_base64: "aGk=" } });
+    expect(await executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc", operation: "read", args: { revision_id: REV } })).toEqual({ artifact: fileView, bytes_base64: "aGk=" });
+    expect(seen).toHaveLength(2);
+  });
+  test("port errors keep fixed codes, bad results and ungranted or expired runs are refused", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    let mode: "quota" | "leak" | "bad" = "quota";
+    const port = { async invoke() {
+      if (mode === "quota") throw new AgentArtifactError("agent_artifact_quota_exceeded");
+      if (mode === "leak") throw new Error("/private/secret");
+      return { artifact: view, path: "/private" };
+    } };
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), artifacts: port });
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const call = (ref = runRef) => executor.channel.call("artifacts.invoke", { runRef: ref, toolCallId: "tc", operation: "describe", args: { revision_id: REV } });
+    await expect(call()).rejects.toThrow("agent_artifact_quota_exceeded");
+    mode = "leak";
+    await expect(call()).rejects.toThrow("agent_artifact_failed");
+    mode = "bad";
+    await expect(call()).rejects.toThrow();
+    const plain = await server.dispatchRun(dispatchArgs());
+    const expired = await server.dispatchRun({ ...dispatchArgs(), personal: { ...dispatchArgs().personal!, deadlineAt: Date.now() - 1 }, artifacts: port });
+    expect(executor.dispatches[1]!.artifacts).toBeUndefined();
+    for (const ref of [plain.runRef, expired.runRef]) {
+      await executor.channel.call("personal.bindRun", { runRef: ref, ...IDS }).catch(() => null);
+      await expect(call(ref)).rejects.toThrow();
+    }
+    await expect(server.dispatchRun({ ...dispatchArgs(null), artifacts: port })).rejects.toMatchObject({ code: "executor_call_failed" });
   });
 });
 

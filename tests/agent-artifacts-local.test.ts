@@ -1,0 +1,279 @@
+// S4-F: agent_artifacts end to end (parent side) on the agent_call fixture. Real in-process RuntimeHost + PersonalToolsService + real control store; only the model is scripted.
+// The fake model picks the agent_call.* tool from request.tool_schemas, one scripted step per tool result seen so far.
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { llmGateway } from "@aerie/agent-core";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { randomUUID } from "node:crypto";
+
+const USER = "11111111-1111-4111-8111-111111111111";
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+type Args = Record<string, unknown> | ((toolResults: string[]) => Record<string, unknown>);
+type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "list" | "ask" | "art.publish" | "art.list" | "art.describe" | "art.read"; args: Args; id?: string };
+const NAMES = ["ALPHA", "BETA", "GAMMA", "DELTA"] as const;
+type Name = (typeof NAMES)[number];
+const marker = (name: Name) => `AGENT-${name}-MARK`;
+
+const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
+const flat = (name: string) => name.replace(/[._-]/g, "");
+const toolCall = (name: string, args: Record<string, unknown>, id: string): llmGateway.ModelStreamEvent[] => {
+  const json = JSON.stringify(args);
+  return [
+    { kind: "model.request.started", payload: { request_id: id } },
+    { kind: "model.tool.request.started", payload: { index: 0, call_id: id, name } },
+    { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: id, delta: json } },
+    { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name, arguments: json } },
+    { kind: "model.stop", payload: { reason: "tool_calls" } },
+  ];
+};
+const callIdOf = (results: string[]): string => {
+  const found = /"call_id"\s*:\s*"([0-9a-f-]{36})"/.exec(results.at(-1) ?? "");
+  if (!found) throw new Error("no call_id in the last tool result");
+  return found[1]!;
+};
+
+async function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-local-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
+  const agents = {} as Record<Name, { agentId: string; revision: number }>;
+  for (const name of NAMES) {
+    const created = registry.createAgent({ displayName: name[0] + name.slice(1).toLowerCase(), modelId: "fixture:model", instructions: `Be brief. ${marker(name)}` });
+    agents[name] = { agentId: created.agentId, revision: created.revision };
+  }
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const scripts: Partial<Record<Name, Step[]>> = {};
+  const finals: Partial<Record<Name, string>> = {};
+  /** Per agent: model latency in ms, or "block" until released/aborted. */
+  const hold: Partial<Record<Name, number | "block">> = {};
+  const released = new Set<Name>();
+  const requests = new Map<Name, llmGateway.ModelRequest[]>();
+  const callable = { excluded: new Set<Name>() };
+  const gateway: llmGateway.ModelGateway = {
+    async *astream(request) {
+      const text = JSON.stringify(request.messages);
+      const name = NAMES.find(n => text.includes(marker(n)));
+      if (name === undefined) {
+        yield { kind: "model.content.delta", payload: { delta: "Done." } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      requests.set(name, [...(requests.get(name) ?? []), request]);
+      const wait = hold[name];
+      if (wait === "block") { for (let i = 0; i < 400 && !released.has(name) && (request as { signal?: AbortSignal }).signal?.aborted !== true; i += 1) await Bun.sleep(25); }
+      else if (typeof wait === "number") await Bun.sleep(wait);
+      const results = request.messages.filter(m => m.role === "tool").map(m => String(m.content));
+      const step = scripts[name]?.[results.length];
+      if (!step) {
+        yield { kind: "model.content.delta", payload: { delta: finals[name] ?? "Done." } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      const names = request.tool_schemas.map(schemaName);
+      const wanted = step.tool === "ask" ? "ask_user_question" : step.tool.startsWith("art.") ? names.find(n => flat(n) === `agentartifacts${step.tool.slice(4)}`)
+        : names.find(n => flat(n) === `agentcall${step.tool.replace(/_/g, "")}`);
+      expect(wanted).toBeDefined();
+      const args = typeof step.args === "function" ? step.args(results) : step.args;
+      yield* toolCall(wanted!, args, step.id ?? `call-${name}-${results.length}`);
+    },
+  };
+  let host: RuntimeHost | null = null;
+  const service = new PersonalToolsService({
+    platformRoot: root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+    agentCalls: { callableAgents: () => NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
+      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent` })) },
+    execution: {
+      paths,
+      inProcessForTests: { runtime: async () => ({
+        run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a),
+        runStatus: (id: string) => host!.runStatus(id),
+        cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
+      }) as never },
+      loadAgent: (_paths, ref) => registry.getAgent(ref.agentId),
+    },
+  });
+  cleanups.push(() => service.close());
+  const inner = service.hostOptions()!;
+  expect(inner.hostCapabilities).toHaveLength(2);
+  host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
+    generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
+  cleanups.push(() => { for (const n of NAMES) released.add(n); }, () => host!.close());
+  const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const start = (name: Name) => service.createTask(USER, { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision },
+    input: `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID() });
+  const until = async (id: string, pick: (view: PersonalTaskView) => boolean): Promise<PersonalTaskView> => {
+    for (let i = 0; i < 1200; i += 1) { const view = await service.task(USER, id); if (pick(view)) return view; await Bun.sleep(25); }
+    throw new Error("timeout: " + (await service.task(USER, id)).status);
+  };
+  const untilCall = async (parentId: string, pick: (state: string) => boolean) => {
+    for (let i = 0; i < 1200; i += 1) {
+      const calls = side.collaboration().listByParent(USER, parentId);
+      if (calls.length > 0 && pick(calls[0]!.state)) return calls;
+      await Bun.sleep(25);
+    }
+    throw new Error("call timeout");
+  };
+  const results = (name: Name): string[] => (requests.get(name) ?? []).at(-1)?.messages.filter(m => m.role === "tool").map(m => String(m.content)) ?? [];
+  const calls = (parentId: string) => side.collaboration().listByParent(USER, parentId);
+  return { service, side, agents, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
+}
+
+const target = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
+const REQ = "Please answer with your result.";
+
+const compact = (value: string) => value.replace(/"\s*:\s*/g, '":').replace(/,\s+"/g, ',"');
+const NOT_FOUND = /agent_artifact_not_found|找不到该产物版本/;
+/** The i-th revision_id mentioned in a tool result (the artifact of a publish, the first listed one, ...). */
+const revisionIn = (result: string | undefined, nth = 0): string => {
+  const all = [...(result ?? "").matchAll(/"revision_id"\s*:\s*"([0-9a-f-]{36})"/g)].map(m => m[1]!);
+  if (all[nth] === undefined) throw new Error("no revision_id in tool result");
+  return all[nth]!;
+};
+
+test("a: a task publishes json and text, lists, describes and reads them", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "art.publish", args: { kind: "json", name: "measurements", data: { cpu: 7 }, source: { machine: "m1" } } },
+    { tool: "art.publish", args: { kind: "text", name: "report", text: "ALPHA-REPORT-BODY" } },
+    { tool: "art.list", args: {} },
+    { tool: "art.describe", args: results => ({ revision_id: revisionIn(results[0]) }) },
+    { tool: "art.read", args: results => ({ revision_id: revisionIn(results[0]) }) },
+    { tool: "art.read", args: results => ({ revision_id: revisionIn(results[1]) }) },
+  ];
+  f.finals.ALPHA = "A-DONE";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  const r = f.results("ALPHA").map(compact);
+  expect(r).toHaveLength(6);
+  expect(r[0]).toContain('"origin":"self"');
+  expect(r[2]).toContain("measurements");
+  expect(r[2]).toContain("report");
+  expect(r[3]).toContain('"kind":"json"');
+  expect(r[4]).toContain('"cpu":7');
+  expect(r[5]).toContain("ALPHA-REPORT-BODY");
+  expect(r.join("")).not.toContain(USER); // no user id, no storage path in anything the model saw
+  expect(r.join("")).not.toContain("artifacts/");
+}, 60_000);
+
+test("b+e: A hands a revision to B, B can read it (origin parent), a third task cannot; the task view lists it", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "art.publish", args: { kind: "text", name: "evidence", text: "EVIDENCE-TEXT" } },
+    { tool: "call", args: results => ({ target: target(f, "BETA"), message: REQ, artifacts: [revisionIn(results[0])] }) },
+  ];
+  f.scripts.BETA = [
+    { tool: "art.list", args: {} },
+    { tool: "art.read", args: results => ({ revision_id: revisionIn(results[0]) }) },
+  ];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-DONE";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  const rev = revisionIn(f.results("ALPHA")[0]);
+  const beta = f.results("BETA").map(compact);
+  expect(beta[0]).toContain(rev);
+  expect(beta[0]).toContain('"origin":"parent"');
+  expect(beta[1]).toContain("EVIDENCE-TEXT");
+  // B's input named the revision.
+  expect(JSON.stringify(f.requests.get("BETA")![0]!.messages)).toContain(`revision_id=${rev}`);
+  // A third, unrelated task has no grant: indistinguishable from a missing revision.
+  f.scripts.GAMMA = [{ tool: "art.describe", args: { revision_id: rev } }, { tool: "art.read", args: { revision_id: rev } }];
+  const g = await f.start("GAMMA");
+  await f.until(g.request.requestId, v => v.status === "completed");
+  for (const out of f.results("GAMMA")) expect(out).toMatch(NOT_FOUND);
+  // e: the task view lists the readable set with provenance, and B's view shows it as handed in.
+  const aView = await f.service.task(USER, aId);
+  expect(aView.collaboration?.artifacts).toEqual([{ artifactId: expect.any(String), revisionId: rev, kind: "text", name: "evidence", mediaType: "text/plain", sizeBytes: 13, state: "available", origin: "self" }]);
+  const bId = f.calls(aId)[0]!.childRequestId!;
+  const bView = await f.service.task(USER, bId);
+  expect(bView.collaboration?.artifacts?.map(a => [a.revisionId, a.origin])).toEqual([[rev, "parent"]]);
+  const gView = await f.service.task(USER, g.request.requestId);
+  expect(gView.collaboration?.artifacts).toEqual([]);
+}, 60_000);
+
+test("a call refuses a revision the caller cannot read", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "art.publish", args: { kind: "text", name: "mine", text: "x" } }];
+  const one = await f.start("ALPHA");
+  await f.until(one.request.requestId, v => v.status === "completed");
+  const rev = revisionIn(f.results("ALPHA")[0]);
+  f.scripts.GAMMA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ, artifacts: [rev] } }];
+  const g = await f.start("GAMMA");
+  await f.until(g.request.requestId, v => v.status === "completed");
+  expect(f.results("GAMMA").join("")).toMatch(/agent_call_not_permitted|没有权限调用/);
+  expect(f.calls(g.request.requestId)).toEqual([]);
+  expect(f.requests.get("BETA")).toBeUndefined();
+}, 60_000);
+
+test("c: B publishes a report, A's call status lists it and A reads it (origin child)", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "call", args: { target: target(f, "BETA"), message: REQ } },
+    { tool: "art.read", args: results => ({ revision_id: revisionIn(results[0]) }) },
+    { tool: "art.list", args: {} },
+  ];
+  f.scripts.BETA = [{ tool: "art.publish", args: { kind: "json", name: "findings", data: { ok: true } } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  const r = f.results("ALPHA").map(compact);
+  expect(r[0]).toContain('"artifacts"');
+  expect(r[0]).toContain("findings");
+  expect(r[1]).toContain('"ok":true');
+  expect(r[1]).toContain('"origin":"child"');
+  expect(r[2]).toContain('"origin":"child"');
+  const aView = await f.service.task(USER, aId);
+  expect(aView.collaboration?.artifacts?.map(a => [a.name, a.origin])).toEqual([["findings", "child"]]);
+}, 60_000);
+
+test("d: B supersedes its own revision: same artifact id, new revision id, both readable", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.scripts.BETA = [
+    { tool: "art.publish", args: { kind: "text", name: "plan", text: "v1" } },
+    { tool: "art.publish", args: results => ({ kind: "text", name: "plan", text: "v2", supersedes_revision_id: revisionIn(results[0]) }) },
+    { tool: "art.read", args: results => ({ revision_id: revisionIn(results[0]) }) },
+    { tool: "art.read", args: results => ({ revision_id: revisionIn(results[1]) }) },
+  ];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  const b = f.results("BETA").map(compact);
+  const artifactId = (out: string) => /"artifact_id"\s*:\s*"([0-9a-f-]{36})"/.exec(out)![1];
+  expect(artifactId(b[1]!)).toBe(artifactId(b[0]!));
+  expect(revisionIn(b[1])).not.toBe(revisionIn(b[0]));
+  expect(b[2]).toContain("v1");
+  expect(b[3]).toContain("v2");
+  // The caller sees both revisions as the child's results.
+  const aView = await f.service.task(USER, aId);
+  expect(aView.collaboration?.artifacts).toHaveLength(2);
+}, 60_000);
+
+test("f: structured data renders into the callee's input as a JSON block", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ, data: { ticket: "T-42", nested: { n: 1 } } } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  const seen = JSON.stringify(f.requests.get("BETA")![0]!.messages);
+  expect(seen).toContain("结构化数据（JSON）");
+  expect(seen).toContain("```json");
+  expect(seen).toContain('\\"ticket\\": \\"T-42\\"');
+}, 60_000);

@@ -55,15 +55,26 @@ const message = z.string().min(1).max(AGENT_CALL_LIMITS.messageMaxChars).refine(
 const waitSeconds = z.number().int().min(0).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional();
 export const agentCallTargetSchema = z.object({ agent_id: agentId, owner_account_id: accountId.optional() }).strict();
 
+/** Structured payload that travels with a message (bounded JSON); the host renders it into the child's input verbatim. */
+const data = z.record(z.string(), z.unknown()).refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= 64 * 1024, "agent_call_invalid_input").optional();
+/** Artifact revisions handed to the callee (read grants) or returned with an answer; the caller must be able to read them. */
+const artifactRefs = z.array(z.string().uuid()).max(32).optional();
+
 export const agentCallArgsSchemas = {
   list: z.object({}).strict(),
-  call: z.object({ target: agentCallTargetSchema, message, wait_seconds: waitSeconds }).strict(),
-  submit: z.object({ target: agentCallTargetSchema, message }).strict(),
+  call: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs, wait_seconds: waitSeconds }).strict(),
+  submit: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs }).strict(),
   wait: z.object({ call_id: callId, wait_seconds: waitSeconds }).strict(),
   get: z.object({ call_id: callId }).strict(),
-  send_input: z.object({ call_id: callId, message, wait_seconds: waitSeconds }).strict(),
+  send_input: z.object({ call_id: callId, message, data, artifacts: artifactRefs, wait_seconds: waitSeconds }).strict(),
   cancel: z.object({ call_id: callId }).strict(),
 } as const;
+
+/** What the caller learns about an artifact its callee published or returned: metadata only, read through agent_artifacts. */
+export const agentCallArtifactRefSchema = z.object({
+  artifact_id: z.string().uuid(), revision_id: z.string().uuid(), kind: z.enum(["text", "json", "file"]),
+  name: z.string().min(1).max(200), media_type: z.string().min(3).max(120), size_bytes: z.number().int().min(0),
+}).strict();
 
 export const agentCallInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("list"), args: agentCallArgsSchemas.list }).strict(),
@@ -96,6 +107,8 @@ export const agentCallStatusSchema = z.object({
   /** True when a blocking wait returned before the call settled; call wait/get again. */
   still_waiting: z.boolean().optional(),
   depth: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxDepth),
+  /** Artifact revisions the callee published for this call; the caller can read them with agent_artifacts.read. */
+  artifacts: z.array(agentCallArtifactRefSchema).max(64).optional(),
 }).strict();
 export type AgentCallStatus = z.infer<typeof agentCallStatusSchema>;
 

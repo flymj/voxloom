@@ -9,6 +9,7 @@ import {
   AGENT_CALL_LIMITS, AgentCallError, agentCallArgsSchemas, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
   type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus,
 } from "./agent-call-protocol.ts";
+import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
 import { PersonalCollaborationError, type AgentCallRecord, type PersonalCollaborationStore } from "./collaboration-store.ts";
 
 export interface CallableAgent {
@@ -32,6 +33,14 @@ const CANCEL_CONFIRM_MS = 2_000;
 const EARLY_EVENTS_MAX = 64;
 const CHILD_REPLY_MAX_CHARS = 4_000;
 
+/** The artifact store as the coordinator needs it: read permission, names for the child's input, grants, and what a child published. */
+export interface AgentCallArtifacts {
+  describe(requestId: string, revisionId: string): ArtifactRecord | null;
+  grant(revisionId: string, granteeRequestId: string, source: ArtifactGrantSource, callId: string | null, now: number): void;
+  listByProducer(requestId: string): ArtifactRecord[];
+  canRead(requestId: string, revisionId: string): boolean;
+}
+
 export interface AgentCallCoordinatorOptions {
   store: PersonalCollaborationStore;
   callableAgents: (userId: string) => CallableAgent[];
@@ -39,6 +48,7 @@ export interface AgentCallCoordinatorOptions {
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
   cancelChild(userId: string, childRequestId: string): Promise<void>;
   remote?: RemoteAgentCalls;
+  artifacts?: AgentCallArtifacts;
   now?: () => number;
 }
 export interface AgentCallParent {
@@ -46,6 +56,11 @@ export interface AgentCallParent {
   deadlineAt: () => number; runRound: () => number; isLive: () => boolean;
 }
 type EarlyEvent = { kind: "question"; question: string } | { kind: "final"; final: "completed" | "failed" | "cancelled"; resultText: string | null; reason: string | null };
+
+/** The child's input is plain text: structured data is rendered as one fenced JSON block after the message. */
+function renderInput(message: string, data: Record<string, unknown> | undefined): string {
+  return data === undefined ? message : `${message}\n\n结构化数据（JSON）：\n\`\`\`json\n${JSON.stringify(data, null, 2)}\n\`\`\``;
+}
 
 const fail = (code: AgentCallErrorCode): never => { throw new AgentCallError(code); };
 // "unknown" is settled too: the outcome of that submission will not change by waiting, and it is never resent.
@@ -90,7 +105,7 @@ export class AgentCallCoordinator {
       }
       case "call": case "submit": {
         if (!parent.isLive()) fail("agent_call_unavailable");
-        const record = await this.#create(parent, args.target, args.message, context.toolCallId);
+        const record = await this.#create(parent, args.target, args.message, context.toolCallId, args.data, args.artifacts);
         if (operation === "submit" || isTerminalCallState(record.state)) return this.#status(record);
         return await this.#wait(parent, record, args.wait_seconds, context.signal);
       }
@@ -101,16 +116,20 @@ export class AgentCallCoordinator {
         const record = this.#own(parent, args.call_id);
         const remote = record.childKind === "a2a";
         if (record.state !== "input_required" || (remote ? record.remoteTaskId === null : record.childRequestId === null)) fail("agent_call_not_waiting");
+        const revisions = this.#handOver(parent, args.artifacts, remote);
+        const text = renderInput(args.message, args.data) + this.#artifactLines(parent, revisions);
         // A task accepts at most this many characters per answer; refuse before the call changes state.
-        if (Array.from(args.message as string).length > CHILD_REPLY_MAX_CHARS) fail("agent_call_invalid_input");
+        if (Array.from(text).length > CHILD_REPLY_MAX_CHARS) fail("agent_call_invalid_input");
         const now = this.#now();
         this.#guard(() => {
-          this.#o.store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "reply", text: args.message, now });
+          this.#o.store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "reply", text, now });
           this.#o.store.transition(record.callId, "running", { now });
         });
         try {
-          if (remote) await (this.#o.remote ?? fail("agent_call_target_unavailable")).sendInput(record.callId, args.message);
-          else await this.#o.replyChild(parent.userId, record.childRequestId!, args.message);
+          // The child is already bound, so its grants exist before the answer is delivered.
+          this.#grantInput(revisions, record.childRequestId, record.callId);
+          if (remote) await (this.#o.remote ?? fail("agent_call_target_unavailable")).sendInput(record.callId, text);
+          else await this.#o.replyChild(parent.userId, record.childRequestId!, text);
         }
         catch {
           // The child cannot take the answer (it ended or was revoked meanwhile): the call is over rather than silently stuck.
@@ -125,8 +144,12 @@ export class AgentCallCoordinator {
 
   // ------------------------------------------------------------------ call / dedup / limits
 
-  async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, message: string, toolCallId: string): Promise<AgentCallRecord> {
+  async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, rawMessage: string, toolCallId: string,
+    data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined): Promise<AgentCallRecord> {
     const agent = this.#resolveTarget(parent.userId, targetArg);
+    // Handing over is checked before any state is created; local artifacts are not forwarded to external Agents in this slice.
+    const revisions = this.#handOver(parent, artifactArgs, agent.kind === "a2a");
+    const message = renderInput(rawMessage, data) + this.#artifactLines(parent, revisions);
     const target: AgentKey = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
     const remote = agent.kind === "a2a";
     if (remote && (this.#o.remote === undefined || !agent.a2aCardUrl)) fail("agent_call_target_unavailable");
@@ -164,11 +187,48 @@ export class AgentCallCoordinator {
       }
       const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, deadlineAt }, callId: record.callId, target, message });
       this.#guard(() => { store.bindChild(record.callId, child.childRequestId, this.#now()); store.transition(record.callId, "running", { now: this.#now() }); });
+      // The child request id exists only once it is admitted, so the grant is written right after binding. The input already
+      // names the revisions, and the child's first model turn (a network round trip) comes after this synchronous write.
+      this.#grantInput(revisions, child.childRequestId, record.callId);
       this.#replayEarly(record.callId, child.childRequestId);
     } catch {
       this.#finishCall(record.callId, "failed", null, "child_start_failed");
     } finally { this.#starting -= 1; }
     return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");
+  }
+
+  /** Distinct revisions the parent may read; anything else is refused before the call is created. */
+  #handOver(parent: AgentCallParent, requested: string[] | undefined, remote: boolean): string[] {
+    const revisions = [...new Set(requested ?? [])];
+    if (revisions.length === 0) return revisions;
+    const artifacts = this.#o.artifacts;
+    if (remote || artifacts === undefined) return fail("agent_call_not_permitted");
+    for (const id of revisions) if (!this.#guard(() => artifacts.canRead(parent.requestId, id))) fail("agent_call_not_permitted");
+    return revisions;
+  }
+  #artifactLines(parent: AgentCallParent, revisions: string[]): string {
+    const artifacts = this.#o.artifacts;
+    if (artifacts === undefined) return "";
+    return revisions.map(id => {
+      const found = this.#guard(() => artifacts.describe(parent.requestId, id));
+      return found === null ? "" : `\n可读取的产物：${found.name} revision_id=${id}（用 agent_artifacts.read 读取）`;
+    }).join("");
+  }
+  #grantInput(revisions: string[], childRequestId: string | null, callId: string): void {
+    if (revisions.length === 0 || childRequestId === null || this.#o.artifacts === undefined) return;
+    const artifacts = this.#o.artifacts, now = this.#now();
+    for (const id of revisions) this.#guard(() => artifacts.grant(id, childRequestId, "call_input", callId, now));
+  }
+  /** Revisions the child published become readable by the caller once the child answers, asks or ends. */
+  #grantResults(record: AgentCallRecord): void {
+    const artifacts = this.#o.artifacts;
+    if (artifacts === undefined || record.childKind !== "personal" || record.childRequestId === null) return;
+    try {
+      const now = this.#now();
+      for (const found of artifacts.listByProducer(record.childRequestId)) {
+        if (!artifacts.canRead(record.parentRequestId, found.revisionId)) artifacts.grant(found.revisionId, record.parentRequestId, "call_result", record.callId, now);
+      }
+    } catch { /* the call result stays as recorded; artifacts are then simply not listed */ }
   }
 
   #callInput(parent: AgentCallParent, target: AgentKey, chainId: string, depth: number, path: string[], deadlineAt: number, toolCallId: string, remote = false) {
@@ -280,6 +340,7 @@ export class AgentCallCoordinator {
   // ------------------------------------------------------------------ helpers
 
   #applyQuestion(record: AgentCallRecord, question: string): void {
+    this.#grantResults(record);
     try {
       const text = question.trim() === "" ? "对方需要补充信息。" : question;
       this.#o.store.transition(record.callId, "input_required", { question: text, now: this.#now() });
@@ -289,6 +350,7 @@ export class AgentCallCoordinator {
   }
 
   #applyFinal(record: AgentCallRecord, final: "completed" | "failed" | "cancelled", resultText: string | null, reason: string | null): void {
+    this.#grantResults(record);
     this.#finishCall(record.callId, final, resultText, reason === null ? (final === "completed" ? null : `child_${final}`) : REASON.test(reason) ? reason : `child_${final}`);
     if (resultText !== null && resultText !== "") {
       try { this.#o.store.appendMessage({ callId: record.callId, userId: record.userId, direction: "from_child", purpose: "result", text: resultText, now: this.#now() }); } catch { /* best effort */ }
@@ -352,9 +414,20 @@ export class AgentCallCoordinator {
       ...(record.resultText !== null ? { result_text: record.resultText } : {}),
       ...(record.state === "input_required" && record.question !== null ? { question: record.question } : {}),
       ...(record.reason !== null ? { reason: record.reason } : {}),
-      ...(stillWaiting ? { still_waiting: true } : {}), depth: record.depth,
+      ...(stillWaiting ? { still_waiting: true } : {}), depth: record.depth, ...this.#statusArtifacts(record),
     });
     return parsed.success ? parsed.data : fail("agent_call_failed");
+  }
+
+  /** Revisions the callee published for this call that the caller can read (granted when the child answered or ended). */
+  #statusArtifacts(record: AgentCallRecord): { artifacts?: Array<{ artifact_id: string; revision_id: string; kind: "text" | "json" | "file"; name: string; media_type: string; size_bytes: number }> } {
+    const artifacts = this.#o.artifacts;
+    if (artifacts === undefined || record.childKind !== "personal" || record.childRequestId === null) return {};
+    try {
+      const refs = artifacts.listByProducer(record.childRequestId).filter(found => artifacts.canRead(record.parentRequestId, found.revisionId))
+        .slice(0, 64).map(found => ({ artifact_id: found.artifactId, revision_id: found.revisionId, kind: found.kind, name: found.name, media_type: found.mediaType, size_bytes: found.sizeBytes }));
+      return refs.length === 0 ? {} : { artifacts: refs };
+    } catch { return {}; }
   }
 
   /** Store failures are internal: callers only ever see agent_call_failed. */

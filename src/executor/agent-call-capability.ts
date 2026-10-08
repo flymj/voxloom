@@ -59,6 +59,9 @@ const target = {
 const message = { type: "string", minLength: 1, maxLength: AGENT_CALL_LIMITS.messageMaxChars } as const;
 const waitSeconds = { type: "integer", minimum: 0, maximum: AGENT_CALL_LIMITS.maxWaitSeconds } as const;
 const callId = { type: "string", pattern: UUID_PATTERN } as const;
+// Structured hand-off and artifact revisions (from agent_artifacts) the callee may read; the parent enforces bounds and access.
+const data = { type: "object" } as const;
+const artifacts = { type: "array", maxItems: 32, items: { type: "string", pattern: UUID_PATTERN } } as const;
 
 export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOptions): inProcess.HostCapabilityProvider {
   return {
@@ -70,11 +73,11 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
       },
       call: {
         description: "把一项明确的子任务交给另一个 Agent 并等待结果。target 来自 list；message 要写清范围和完成标准；wait_seconds 为最长等待秒数（默认 120，最大 600）。返回 call_id 与 state：completed 时 result_text 是对方的答复；still_waiting 为 true 表示尚未完成，请用 wait 继续等；input_required 时 question 是对方的问题，用 send_input 回答。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, wait_seconds: waitSeconds } },
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, wait_seconds: waitSeconds } },
       },
       submit: {
         description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message } },
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts } },
       },
       wait: {
         description: "继续等待一次之前的调用，最多 wait_seconds 秒（默认 120，最大 600）。返回当前 state；仍未完成时 still_waiting 为 true。",
@@ -86,7 +89,7 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
       },
       send_input: {
         description: "当某次调用处于 input_required 时，回答对方的问题并继续该调用；message 是你的回答，wait_seconds 为最长等待秒数。",
-        parameters: { type: "object", additionalProperties: false, required: ["call_id", "message"], properties: { call_id: callId, message, wait_seconds: waitSeconds } },
+        parameters: { type: "object", additionalProperties: false, required: ["call_id", "message"], properties: { call_id: callId, message, data, artifacts, wait_seconds: waitSeconds } },
       },
       cancel: {
         description: "取消一次尚未结束的调用。已结束的调用不受影响，返回其最终状态。",

@@ -109,7 +109,7 @@ async function fixture() {
   });
   cleanups.push(() => service.close());
   const inner = service.hostOptions()!;
-  expect(inner.hostCapabilities).toHaveLength(1);
+  expect(inner.hostCapabilities).toHaveLength(2);
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution,
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => { for (const n of NAMES) released.add(n); }, () => host!.close());

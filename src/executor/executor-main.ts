@@ -51,6 +51,8 @@ import { RunTracer } from "./run-tracer.ts";
 import { RunEventSender, type RunEventDeliveryLoss } from "./run-event-sender.ts";
 import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
 import { createHostSkillForwardingPort, hostSkillBindingForDispatch } from "./skills-forward.ts";
+import { agentArtifactBindingForDispatch, createAgentArtifactCapabilityProvider, type AgentArtifactCapabilityRun } from "./agent-artifacts-capability.ts";
+import { AGENT_ARTIFACT_INSTRUCTION } from "../accounts/personal-tools/agent-artifact-protocol.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "./agent-call-capability.ts";
 import { AGENT_CALL_INSTRUCTION } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_INSTRUCTION, type SelfCapabilityRun } from "./self-capability.ts";
@@ -172,7 +174,9 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
-interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
+interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
+  /** The run's workspace directory once computed (the only place agent_artifacts reads or writes files); null before. */
+  workspaceDir: string | null;
   /** The parent gave this personal run a forwarded host_skills.* port. */
   skillsEnabled: boolean;
   runRef: string;
@@ -303,6 +307,17 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
+    const agentArtifactProvider = createAgentArtifactCapabilityProvider({
+      runForClientRequestId: id => byClient.get(id),
+      workspaceDirFor: runRef => runs.get(runRef)?.workspaceDir ?? null,
+      invoke: async (runRef, operation, args, context) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        return await channel.call(PARENT_METHODS.artifactsInvoke, { runRef, toolCallId: context.toolCallId, operation, args }, {
+          result: linkSchemas.artifactsResult, signal: context.signal, deadlineAt: context.deadlineAt,
+        }) as Record<string, unknown>;
+      },
+    });
+
     const skillsPort = createHostSkillForwardingPort({
       runForRuntimeRunId: runId => [...runs.values()].find(record => !record.final && record.runtimeRunId === runId),
       invoke: async (runRef, context, operation, args, deadlineAt) => {
@@ -383,15 +398,19 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         enabled: record.agentsEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
         instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
       });
+      record.artifactsBinding ??= agentArtifactBindingForDispatch({
+        enabled: record.artifactsEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
+        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+      });
       // The skill-management identity is the run's own Agent; set here after the raw input was stripped, never accepted from it.
       const skillBinding = hostSkillBindingForDispatch({ enabled: record.skillsEnabled, personal: record.personal, agentId: input.agentId, instructionRevision: input.instructionRevision });
       if (skillBinding !== null) input.hostSkillBinding = skillBinding;
       // Both providers share one subject, so their grants merge into the single binding the Runtime accepts.
-      const bindings = [record.machineBinding, record.selfBinding, record.agentsBinding].filter(binding => binding !== null);
+      const bindings = [record.machineBinding, record.selfBinding, record.agentsBinding, record.artifactsBinding].filter(binding => binding !== null);
       if (bindings.length > 0) {
         input.hostCapabilityBinding = { ...bindings[0]!, grants: bindings.flatMap(binding => binding.grants) };
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
-        input.instructions = [...input.instructions, ...(record.machineBinding === null ? [] : [MACHINE_INSTRUCTION]), ...(record.selfBinding === null ? [] : [SELF_INSTRUCTION]), ...(record.agentsBinding === null ? [] : [AGENT_CALL_INSTRUCTION])];
+        input.instructions = [...input.instructions, ...(record.machineBinding === null ? [] : [MACHINE_INSTRUCTION]), ...(record.selfBinding === null ? [] : [SELF_INSTRUCTION]), ...(record.agentsBinding === null ? [] : [AGENT_CALL_INSTRUCTION]), ...(record.artifactsBinding === null ? [] : [AGENT_ARTIFACT_INSTRUCTION])];
       }
       // The parent gates this on real bridge availability; without it the native CLIs are simply not advertised.
       if (record.nativeCliGuidance !== null) {
@@ -413,6 +432,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       // Runtime session cannot use an assistant allocation root, so the executor-owned per-run directory becomes the
       // repository root instead; the parent never names it.
       const wantsWrite = record.personal !== null && JSON.stringify(raw.requestedCapabilities) === JSON.stringify(["read", "write"]);
+      // The model's relative paths resolve against the Runtime's root: `<dir>/runtime-root` for an allocation (read-only)
+      // session, the directory itself when it is the repository root of a write session. agent_artifacts uses the same root.
+      record.workspaceDir = wantsWrite ? realpathSync(dir) : join(dir, "runtime-root");
       if (!wantsWrite) return { ...base, requestedCapabilities: ["read"], workspaceRoot: dir } as unknown as GenericRunInput;
       return { ...base, requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(dir) } as unknown as GenericRunInput;
     };
@@ -560,7 +582,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             privateModel: p.privateModel ?? null, sessionKey, knowledge, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
-            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, skillsEnabled: p.skills === true && p.personal !== null,
+            selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, skillsEnabled: p.skills === true && p.personal !== null,
           };
           runs.set(p.runRef, record);
           try {
@@ -649,7 +671,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider, selfProvider, agentCallProvider], hostSkillManagement: skillsPort,
+        hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider], hostSkillManagement: skillsPort,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);
