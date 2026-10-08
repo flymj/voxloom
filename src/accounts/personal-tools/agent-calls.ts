@@ -19,10 +19,15 @@ export interface CallableAgent {
 }
 /** Outbound side for remote (A2A) Agents. Implementations record every state change in the store and call back through `wake`. */
 export interface RemoteAgentCalls {
-  start(input: { userId: string; callId: string; target: { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }; message: string; deadlineAt: number }): Promise<void>;
-  sendInput(callId: string, message: string): Promise<void>;
+  start(input: { userId: string; callId: string; target: { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }; message: string; deadlineAt: number;
+    attachments?: RemoteAttachment[] }): Promise<void>;
+  sendInput(callId: string, message: string, attachments?: RemoteAttachment[]): Promise<void>;
   cancel(callId: string): Promise<void>;
 }
+/** Text/json revisions forwarded to a remote Agent as message parts. */
+export type RemoteAttachment = { kind: "text"; name: string; text: string } | { kind: "json"; name: string; data: Record<string, unknown> };
+/** Upper bound of the content forwarded to one remote Agent per message (each revision is already <= 64 KiB). */
+const ATTACHMENT_MAX_BYTES = 512 * 1024;
 type AgentKey = { ownerAccountId: string; agentId: string };
 const keyOf = (agent: AgentKey): string => `${agent.ownerAccountId}/${agent.agentId}`;
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
@@ -39,6 +44,8 @@ export interface AgentCallArtifacts {
   grant(revisionId: string, granteeRequestId: string, source: ArtifactGrantSource, callId: string | null, now: number): void;
   listByProducer(requestId: string): ArtifactRecord[];
   canRead(requestId: string, revisionId: string): boolean;
+  readText(requestId: string, revisionId: string): { record: ArtifactRecord; text: string };
+  readJson(requestId: string, revisionId: string): { record: ArtifactRecord; data: Record<string, unknown> };
 }
 
 export interface AgentCallCoordinatorOptions {
@@ -117,7 +124,8 @@ export class AgentCallCoordinator {
         const remote = record.childKind === "a2a";
         if (record.state !== "input_required" || (remote ? record.remoteTaskId === null : record.childRequestId === null)) fail("agent_call_not_waiting");
         const revisions = this.#handOver(parent, args.artifacts, remote);
-        const text = renderInput(args.message, args.data) + this.#artifactLines(parent, revisions);
+        const text = renderInput(args.message, args.data) + (remote ? "" : this.#artifactLines(parent, revisions));
+        const attachments = remote ? this.#attachments(parent, revisions) : [];
         // A task accepts at most this many characters per answer; refuse before the call changes state.
         if (Array.from(text).length > CHILD_REPLY_MAX_CHARS) fail("agent_call_invalid_input");
         const now = this.#now();
@@ -128,7 +136,7 @@ export class AgentCallCoordinator {
         try {
           // The child is already bound, so its grants exist before the answer is delivered.
           this.#grantInput(revisions, record.childRequestId, record.callId);
-          if (remote) await (this.#o.remote ?? fail("agent_call_target_unavailable")).sendInput(record.callId, text);
+          if (remote) await (this.#o.remote ?? fail("agent_call_target_unavailable")).sendInput(record.callId, text, attachments);
           else await this.#o.replyChild(parent.userId, record.childRequestId!, text);
         }
         catch {
@@ -147,9 +155,11 @@ export class AgentCallCoordinator {
   async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, rawMessage: string, toolCallId: string,
     data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined): Promise<AgentCallRecord> {
     const agent = this.#resolveTarget(parent.userId, targetArg);
-    // Handing over is checked before any state is created; local artifacts are not forwarded to external Agents in this slice.
+    // Handing over is checked before any state is created. External Agents get text/json revisions as message parts; file
+    // revisions are refused in this slice because VoxLoom does not host outbound files yet.
     const revisions = this.#handOver(parent, artifactArgs, agent.kind === "a2a");
-    const message = renderInput(rawMessage, data) + this.#artifactLines(parent, revisions);
+    const message = renderInput(rawMessage, data) + (agent.kind === "a2a" ? "" : this.#artifactLines(parent, revisions));
+    const attachments = agent.kind === "a2a" ? this.#attachments(parent, revisions) : [];
     const target: AgentKey = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
     const remote = agent.kind === "a2a";
     if (remote && (this.#o.remote === undefined || !agent.a2aCardUrl)) fail("agent_call_target_unavailable");
@@ -180,7 +190,7 @@ export class AgentCallCoordinator {
       if (remote) {
         // The remote task id arrives with its first event; the adapter records every transition itself (and never resends).
         try {
-          await this.#o.remote!.start({ userId: parent.userId, callId: record.callId, message, deadlineAt,
+          await this.#o.remote!.start({ userId: parent.userId, callId: record.callId, message, deadlineAt, ...(attachments.length === 0 ? {} : { attachments }),
             target: { ...target, cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none" } });
         } catch { this.#markUnknown(record.callId); }
         return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");
@@ -202,9 +212,25 @@ export class AgentCallCoordinator {
     const revisions = [...new Set(requested ?? [])];
     if (revisions.length === 0) return revisions;
     const artifacts = this.#o.artifacts;
-    if (remote || artifacts === undefined) return fail("agent_call_not_permitted");
-    for (const id of revisions) if (!this.#guard(() => artifacts.canRead(parent.requestId, id))) fail("agent_call_not_permitted");
+    if (artifacts === undefined) return fail("agent_call_not_permitted");
+    for (const id of revisions) {
+      if (!this.#guard(() => artifacts.canRead(parent.requestId, id))) fail("agent_call_not_permitted");
+      if (remote && this.#guard(() => artifacts.describe(parent.requestId, id))?.kind === "file") fail("agent_call_not_permitted");
+    }
     return revisions;
+  }
+  /** Contents of readable text/json revisions as message parts for a remote Agent. */
+  #attachments(parent: AgentCallParent, revisions: string[]): RemoteAttachment[] {
+    const artifacts = this.#o.artifacts;
+    if (revisions.length === 0 || artifacts === undefined) return [];
+    let total = 0;
+    return revisions.map((id): RemoteAttachment => {
+      const found = this.#guard(() => artifacts.describe(parent.requestId, id)) ?? fail("agent_call_not_permitted");
+      total += found.sizeBytes;
+      if (total > ATTACHMENT_MAX_BYTES) fail("agent_call_invalid_input");
+      return found.kind === "json" ? { kind: "json", name: found.name, data: this.#guard(() => artifacts.readJson(parent.requestId, id)).data }
+        : { kind: "text", name: found.name, text: this.#guard(() => artifacts.readText(parent.requestId, id)).text };
+    });
   }
   #artifactLines(parent: AgentCallParent, revisions: string[]): string {
     const artifacts = this.#o.artifacts;
@@ -420,8 +446,19 @@ export class AgentCallCoordinator {
   }
 
   /** Revisions the callee published for this call that the caller can read (granted when the child answered or ended). */
-  #statusArtifacts(record: AgentCallRecord): { artifacts?: Array<{ artifact_id: string; revision_id: string; kind: "text" | "json" | "file"; name: string; media_type: string; size_bytes: number }> } {
+  #statusArtifacts(record: AgentCallRecord): { artifacts?: Array<{ artifact_id: string; revision_id: string; kind: "text" | "json" | "file"; name: string; media_type: string; size_bytes: number; external_reference?: true; url?: string }> } {
     const artifacts = this.#o.artifacts;
+    if (record.childKind === "a2a") {
+      // Imported revisions (producer = this caller, tagged with the call) plus what the peer returned but was not saved.
+      try {
+        const imported = (artifacts?.listByProducer(record.parentRequestId) ?? []).filter(found => found.callId === record.callId && found.source !== null && Object.hasOwn(found.source, "remote"))
+          .map(found => ({ artifact_id: found.artifactId, revision_id: found.revisionId, kind: found.kind, name: found.name, media_type: found.mediaType, size_bytes: found.sizeBytes }));
+        const references = record.externalRefs.map(ref => ({ artifact_id: ref.id, revision_id: ref.id, kind: "file" as const, name: ref.name, media_type: ref.mediaType,
+          size_bytes: ref.sizeBytes, external_reference: true as const, ...(ref.url === undefined ? {} : { url: ref.url }) }));
+        const all = [...imported, ...references].slice(0, 64);
+        return all.length === 0 ? {} : { artifacts: all };
+      } catch { return {}; }
+    }
     if (artifacts === undefined || record.childKind !== "personal" || record.childRequestId === null) return {};
     try {
       const refs = artifacts.listByProducer(record.childRequestId).filter(found => artifacts.canRead(record.parentRequestId, found.revisionId))

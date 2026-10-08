@@ -4,18 +4,24 @@
  * here throws to the coordinator and no token, card URL or remote error text is ever logged or stored.
  * A submission whose outcome is unknown (no task id seen) is NEVER resent: it becomes state "unknown".
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Role, TaskState } from "@a2a-js/sdk";
-import type { Message, Part, StreamResponse, Task } from "@a2a-js/sdk";
+import type { Artifact, Message, Part, StreamResponse, Task } from "@a2a-js/sdk";
 import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory, RestTransportFactory } from "@a2a-js/sdk/client";
 import type { Client } from "@a2a-js/sdk/client";
 import { AGENT_CALL_LIMITS, isTerminalCallState, type AgentCallState } from "./agent-call-protocol.ts";
+import { AGENT_ARTIFACT_LIMITS, type AgentArtifactKind } from "./agent-artifact-protocol.ts";
+import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
 
 export interface A2aTarget { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }
-export interface A2aStartInput { userId: string; callId: string; target: A2aTarget; message: string; deadlineAt: number }
+/** A readable local revision forwarded to a remote peer as an extra message part (text and json only: no file hosting yet). */
+export type A2aAttachment = { kind: "text"; name: string; text: string } | { kind: "json"; name: string; data: Record<string, unknown> };
+export interface A2aStartInput { userId: string; callId: string; target: A2aTarget; message: string; deadlineAt: number; attachments?: A2aAttachment[] }
 export interface A2aAdapterOptions {
   store: PersonalCollaborationStore;
+  /** Where content a remote peer returned is saved; without it nothing is imported and every artifact stays a reference. */
+  artifacts?: { publish(input: ArtifactPublishInput): ArtifactRecord } | null;
   token: (ownerAccountId: string, agentId: string) => string | null;
   /** Wakes the coordinator's waiters after every state change. */
   onChange?: (callId: string) => void;
@@ -31,6 +37,10 @@ export const A2A_CARD_MAX_BYTES = 256 * 1024;
 export const A2A_CARD_TIMEOUT_MS = 15_000;
 const CLIENT_TTL_MS = 10 * 60_000;
 const QUESTION_MAX = 6_000;
+/** One remote download: the whole import path is bounded by this. */
+export const A2A_IMPORT_TIMEOUT_MS = 30_000;
+const PARTS_PER_ARTIFACT_MAX = 16;
+const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /** https only; plain http solely for loopback and only when the deployment opted in; no credentials in the URL. */
@@ -49,6 +59,9 @@ interface Entry {
   callId: string; userId: string; target: A2aTarget; client: Client; deadlineAt: number;
   taskId: string | null; contextId: string | null;
   artifacts: Map<string, string[]>;
+  /** Remote artifacts being assembled (parts per event) and the ones already queued for import; imports run one after another. */
+  pending: Map<string, { name: string; description: string; groups: Part[][] }>;
+  queued: Set<string>; chain: Promise<void>; importing: number;
   abort: AbortController; timer: ReturnType<typeof setTimeout> | undefined;
   /** Set by cancel(): a remote CANCELED then counts as the caller's own cancellation. */
   cancelRequested: boolean; timedOut: boolean; done: boolean;
@@ -70,6 +83,7 @@ export class A2aCallAdapter {
   readonly #allowLoopback: boolean;
   readonly #fetch: typeof fetch;
   readonly #pollMs: number;
+  readonly #artifacts: NonNullable<A2aAdapterOptions["artifacts"]> | null;
   readonly #clients = new Map<string, { client: Client; expires: number }>();
   readonly #entries = new Map<string, Entry>();
 
@@ -78,6 +92,7 @@ export class A2aCallAdapter {
     this.#now = options.now ?? Date.now;
     this.#allowLoopback = options.allowInsecureLoopback ?? process.env.VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK === "1";
     this.#fetch = options.fetch ?? fetch; this.#pollMs = options.pollMs ?? 2_000;
+    this.#artifacts = options.artifacts ?? null;
   }
 
   validateCardUrl(url: string): boolean { return validateCardUrl(url, this.#allowLoopback) !== null; }
@@ -96,19 +111,19 @@ export class A2aCallAdapter {
       if (target.auth === "bearer" && !this.#token(target.ownerAccountId, target.agentId)) return this.#fail(input, "remote_auth_missing");
       const client = await this.#client(target).catch((error: unknown) => { throw new SetupError(error instanceof SetupError ? error.reason : "remote_card_invalid"); });
       const entry = this.#track(input, client);
-      await this.#send(entry, buildRequest(input.message, "", ""));
+      await this.#send(entry, buildRequest(input.message, "", "", input.attachments));
     } catch (error) {
       if (error instanceof SetupError) this.#fail(input, error.reason);
       else this.#move(input.callId, "unknown", { reason: "submission_unknown" });
     }
   }
 
-  async sendInput(callId: string, message: string): Promise<void> {
+  async sendInput(callId: string, message: string, attachments?: A2aAttachment[]): Promise<void> {
     const entry = this.#entries.get(callId);
     if (entry === undefined || entry.done || entry.taskId === null || entry.contextId === null) throw new Error("a2a_no_task");
     entry.staleGuard = true;
     entry.abort = new AbortController();
-    await this.#send(entry, buildRequest(message, entry.taskId, entry.contextId), true);
+    await this.#send(entry, buildRequest(message, entry.taskId, entry.contextId, attachments), true);
   }
 
   async cancel(callId: string): Promise<void> {
@@ -117,7 +132,7 @@ export class A2aCallAdapter {
     entry.cancelRequested = true;
     try {
       const task = await entry.client.cancelTask({ tenant: "", id: entry.taskId, metadata: undefined });
-      if (task.status?.state === TaskState.TASK_STATE_CANCELED) this.#finish(entry, "cancelled", null, "caller_cancelled");
+      if (task.status?.state === TaskState.TASK_STATE_CANCELED) this.#finishNow(entry, "cancelled", null, "caller_cancelled");
       else this.#applyTask(entry, task);
     } catch (error) {
       entry.cancelRequested = false;
@@ -212,6 +227,7 @@ export class A2aCallAdapter {
         const chunk = textOf(artifact.parts);
         const current = entry.artifacts.get(artifact.artifactId);
         if (payload.value.append && current !== undefined) current.push(chunk); else entry.artifacts.set(artifact.artifactId, [chunk]);
+        this.#collect(entry, artifact, payload.value.append, payload.value.lastChunk);
         return;
       }
     }
@@ -221,6 +237,10 @@ export class A2aCallAdapter {
     this.#bind(entry, task.id, task.contextId);
     if (task.artifacts.length > 0) { entry.artifacts.clear(); for (const artifact of task.artifacts) entry.artifacts.set(artifact.artifactId, [textOf(artifact.parts)]); }
     const status = task.status;
+    // A snapshot taken mid-stream may hold a half-assembled artifact: import from it only once the task has settled.
+    if (status !== undefined && status.state !== TaskState.TASK_STATE_SUBMITTED && status.state !== TaskState.TASK_STATE_WORKING) {
+      for (const artifact of task.artifacts) { if (!entry.queued.has(artifact.artifactId)) { this.#collect(entry, artifact, false, true); } }
+    }
     if (status === undefined) return;
     const interrupted = status.state === TaskState.TASK_STATE_INPUT_REQUIRED || status.state === TaskState.TASK_STATE_AUTH_REQUIRED;
     if (entry.staleGuard && interrupted) return;
@@ -260,6 +280,108 @@ export class A2aCallAdapter {
     }
   }
 
+  // ------------------------------------------------------------------ artifact import
+
+  /** Accumulates one artifactUpdate; the artifact is imported once its last chunk arrives (or the task settles). */
+  #collect(entry: Entry, artifact: Artifact, append: boolean, lastChunk: boolean): void {
+    if (entry.queued.has(artifact.artifactId)) return;
+    const current = entry.pending.get(artifact.artifactId);
+    if (append && current !== undefined) current.groups.push([...artifact.parts]);
+    else entry.pending.set(artifact.artifactId, { name: artifact.name, description: artifact.description, groups: [[...artifact.parts]] });
+    if (lastChunk) this.#enqueue(entry, artifact.artifactId);
+  }
+
+  #enqueue(entry: Entry, artifactId: string): void {
+    const pending = entry.pending.get(artifactId);
+    if (pending === undefined || entry.queued.has(artifactId)) return;
+    entry.pending.delete(artifactId); entry.queued.add(artifactId);
+    entry.importing += 1;
+    entry.chain = entry.chain.then(() => this.#import(entry, artifactId, pending)).catch(() => undefined).finally(() => { entry.importing -= 1; });
+  }
+
+  /**
+   * Saves what a peer returned as local revisions (origin external). Anything that cannot be saved (too big, refused by the
+   * URL policy, failed download, quota) is kept as a reference on the call and never becomes a revision.
+   */
+  async #import(entry: Entry, artifactId: string, pending: { name: string; description: string; groups: Part[][] }): Promise<void> {
+    const call = this.#store.get(entry.userId, entry.callId);
+    if (call === null || entry.taskId === null || entry.done) return;
+    const base = safeName(pending.name, "artifact");
+    const description = cap(pending.description, AGENT_ARTIFACT_LIMITS.descriptionMaxChars);
+    const text = pending.groups.map(group => textOf(group)).join("");
+    const rest = pending.groups.flat().filter(part => part.content !== undefined && part.content.$case !== "text").slice(0, PARTS_PER_ARTIFACT_MAX);
+    const cardUrl = cardIdentity(entry.target.cardUrl);
+    const save = (kind: AgentArtifactKind, name: string, mediaType: string, content: ArtifactPublishInput["content"], url: string | undefined, index: number, size: number): void => {
+      try {
+        this.#artifacts!.publish({ userId: entry.userId, producerRequestId: call.parentRequestId, callId: call.callId, kind, name, description, mediaType, content, now: this.#now(),
+          external: { remoteTaskId: entry.taskId!, remoteArtifactId: artifactId, remoteContextId: entry.contextId ?? entry.taskId!, cardUrl, ...(url === undefined ? {} : { url }) } });
+      } catch { this.#reference(entry, artifactId, index, name, mediaType, size, url); }
+    };
+    if (this.#artifacts === null) {
+      // Nothing can be saved: still tell the caller the peer returned something.
+      if (text.trim() !== "" || rest.length > 0) this.#reference(entry, artifactId, 0, base, "application/octet-stream", Buffer.byteLength(text), undefined);
+      return;
+    }
+    if (text.trim() !== "") save("text", base, "text/plain", { text }, undefined, 0, Buffer.byteLength(text));
+    let index = 1;
+    for (const part of rest) {
+      const at = index++;
+      const mediaType = validMedia(part.mediaType);
+      const name = safeName(part.filename, base);
+      const content = part.content!;
+      if (content.$case === "data") {
+        const value: unknown = content.value;
+        const data = typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : { value };
+        save("json", name, "application/json", { data }, undefined, at, Buffer.byteLength(JSON.stringify(data) ?? ""));
+      } else if (content.$case === "raw") {
+        const bytes = new Uint8Array(content.value);
+        if (bytes.byteLength > AGENT_ARTIFACT_LIMITS.fileMaxBytes) this.#reference(entry, artifactId, at, name, mediaType ?? "application/octet-stream", bytes.byteLength, undefined);
+        else save("file", name, mediaType ?? "application/octet-stream", { bytes, sha256: sha256Hex(bytes) }, undefined, at, bytes.byteLength);
+      } else if (content.$case === "url") {
+        const shown = referenceUrl(content.value);
+        // Provenance may name an opted-in loopback origin too; the caller-facing reference never does.
+        const origin = validateCardUrl(content.value, this.#allowLoopback);
+        const recorded = origin === null ? undefined : (origin.hash = "", origin.href);
+        const fetched = await this.#fetchUrl(entry, content.value);
+        if (fetched.kind === "ok") save("file", name, mediaType ?? validMedia(fetched.mediaType) ?? "application/octet-stream", { bytes: fetched.bytes, sha256: sha256Hex(fetched.bytes) }, recorded, at, fetched.bytes.byteLength);
+        else this.#reference(entry, artifactId, at, name, mediaType ?? "application/octet-stream", fetched.kind === "too_large" ? fetched.size : 0, shown);
+      }
+    }
+    // No wake-up here: waiters wake on state changes only (a wake without one ends a blocking wait early).
+  }
+
+  /**
+   * Downloads a url part under the same policy as the card: https (or opted-in http loopback), no credentials in the URL,
+   * the card's own origin only, no redirects, bounded by size and time. The bearer goes along only because the origin is the target's.
+   */
+  async #fetchUrl(entry: Entry, raw: string): Promise<{ kind: "ok"; bytes: Uint8Array; mediaType: string } | { kind: "too_large"; size: number } | { kind: "refused" | "failed" }> {
+    const url = validateCardUrl(raw, this.#allowLoopback);
+    const card = validateCardUrl(entry.target.cardUrl, this.#allowLoopback);
+    if (url === null || card === null || url.origin !== card.origin) return { kind: "refused" };
+    try {
+      const headers = new Headers();
+      if (entry.target.auth === "bearer") {
+        const token = this.#token(entry.target.ownerAccountId, entry.target.agentId);
+        if (!token) return { kind: "refused" };
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      const response = await this.#fetch(url.href, { headers, redirect: "error", signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(A2A_IMPORT_TIMEOUT_MS)]) });
+      if (!response.ok) return { kind: "failed" };
+      const declared = Number(response.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > AGENT_ARTIFACT_LIMITS.fileMaxBytes) { await response.body?.cancel().catch(() => undefined); return { kind: "too_large", size: declared }; }
+      const bytes = await readCapped(response, AGENT_ARTIFACT_LIMITS.fileMaxBytes);
+      if (bytes === null) return { kind: "too_large", size: 0 };
+      return { kind: "ok", bytes, mediaType: (response.headers.get("content-type") ?? "").split(";")[0]!.trim() };
+    } catch { return { kind: "failed" }; }
+  }
+
+  /** An artifact the caller can see exists but that was not saved. The id is synthetic: there is no revision behind it. */
+  #reference(entry: Entry, artifactId: string, index: number, name: string, mediaType: string, size: number, url: string | undefined): void {
+    try {
+      this.#store.addExternalRef(entry.callId, { id: uuidFrom(`${entry.callId}|${artifactId}|${index}`), name, mediaType, sizeBytes: Math.max(0, Math.trunc(size)), ...(url === undefined ? {} : { url }) });
+    } catch { /* best effort */ }
+  }
+
   // ------------------------------------------------------------------ store writes
 
   #move(callId: string, state: AgentCallState, patch: { reason?: string; resultText?: string; question?: string }): void {
@@ -267,7 +389,15 @@ export class A2aCallAdapter {
     try { this.#onChange(callId); } catch { /* a waiter bug must not break the stream */ }
   }
 
+  /** Settles the call after the artifacts the peer already sent have been saved, so the caller sees them with the result. */
   #finish(entry: Entry, state: "completed" | "failed" | "cancelled", resultText: string | null, reason: string | null): void {
+    if (entry.done) return;
+    for (const id of [...entry.pending.keys()]) this.#enqueue(entry, id);
+    if (entry.importing === 0) return this.#finishNow(entry, state, resultText, reason);
+    void entry.chain.then(() => this.#finishNow(entry, state, resultText, reason));
+  }
+
+  #finishNow(entry: Entry, state: "completed" | "failed" | "cancelled", resultText: string | null, reason: string | null): void {
     if (entry.done) return;
     const text = resultText === null || resultText === "" ? undefined : cap(resultText, AGENT_CALL_LIMITS.resultMaxChars);
     const current = this.#state(entry);
@@ -307,7 +437,7 @@ export class A2aCallAdapter {
 
   #track(input: A2aStartInput, client: Client): Entry {
     const entry: Entry = { callId: input.callId, userId: input.userId, target: input.target, client, deadlineAt: input.deadlineAt, taskId: null, contextId: null,
-      artifacts: new Map(), abort: new AbortController(), timer: undefined, cancelRequested: false, timedOut: false, done: false, staleGuard: false, streaming: false };
+      artifacts: new Map(), pending: new Map(), queued: new Set(), chain: Promise.resolve(), importing: 0, abort: new AbortController(), timer: undefined, cancelRequested: false, timedOut: false, done: false, staleGuard: false, streaming: false };
     entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, input.deadlineAt - this.#now()));
     this.#entries.set(input.callId, entry);
     return entry;
@@ -318,7 +448,7 @@ export class A2aCallAdapter {
     if (entry.done) return;
     entry.timedOut = true;
     const taskId = entry.taskId;
-    this.#finish(entry, "failed", null, "remote_timeout");
+    this.#finishNow(entry, "failed", null, "remote_timeout");
     if (taskId !== null) { try { await entry.client.cancelTask({ tenant: "", id: taskId, metadata: undefined }, { signal: AbortSignal.timeout(A2A_CARD_TIMEOUT_MS) }); } catch { /* best effort */ } }
   }
 
@@ -371,11 +501,43 @@ export class A2aCallAdapter {
 }
 
 type SendRequest = ReturnType<typeof buildRequest>;
-function buildRequest(text: string, taskId: string, contextId: string) {
-  const message: Message = { messageId: randomUUID(), contextId, taskId, role: Role.ROLE_USER, parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }],
+function buildRequest(text: string, taskId: string, contextId: string, attachments: A2aAttachment[] = []) {
+  const extra: Part[] = attachments.map(item => item.kind === "text"
+    ? { content: { $case: "text", value: item.text }, metadata: undefined, filename: item.name, mediaType: "text/plain" }
+    : { content: { $case: "data", value: item.data }, metadata: undefined, filename: item.name, mediaType: "application/json" });
+  const message: Message = { messageId: randomUUID(), contextId, taskId, role: Role.ROLE_USER,
+    parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }, ...extra],
     metadata: undefined, extensions: [], referenceTaskIds: [] };
   return { tenant: "", message, configuration: undefined, metadata: undefined };
 }
+
+const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+/** A uuid-shaped, deterministic id (same call, artifact and part always give the same one). */
+const uuidFrom = (seed: string): string => {
+  const h = createHash("sha256").update(seed).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+};
+const validMedia = (value: string | undefined): string | null => {
+  const base = (value ?? "").split(";")[0]!.trim().toLowerCase();
+  return base.length >= 3 && base.length <= 120 && MEDIA_TYPE.test(base) ? base : null;
+};
+/** Artifact names obey the local naming rule (no separators or control characters). */
+const safeName = (value: string | undefined, fallback: string): string => {
+  const cleaned = (value ?? "").replace(/[\/\\\u0000-\u001f\u007f-\u009f]/gu, "_").trim();
+  const name = cleaned.isWellFormed() ? cleaned.slice(0, AGENT_ARTIFACT_LIMITS.nameMaxChars) : "";
+  return name === "" ? fallback : name;
+};
+/** The card address without credentials, query or fragment: provenance, not a way back in. */
+const cardIdentity = (raw: string): string => { try { const u = new URL(raw); return `${u.origin}${u.pathname}`; } catch { return ""; } };
+/** A url worth showing to the caller: https, no credentials, bounded; the fragment is dropped. */
+const referenceUrl = (raw: string): string | undefined => {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:" || u.username !== "" || u.password !== "" || raw.length > A2A_CARD_URL_MAX) return undefined;
+    u.hash = "";
+    return u.href;
+  } catch { return undefined; }
+};
 
 class SetupError extends Error { constructor(readonly reason: Reason) { super(reason); } }
 class UnknownSubmission extends Error { constructor() { super("submission_unknown"); } }
