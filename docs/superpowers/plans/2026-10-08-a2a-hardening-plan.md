@@ -158,4 +158,4 @@ H2 的两项决定（评审时确认）：出站无公网 origin 时按消息附
 
 ## 5. 完成状态（2026-10-08）
 
-H0–H6 均已落地并推送到 origin/main（H0 841f73e、H1 0ee16aa、H2 d64fd19、H3 59386e6、H4 00a00f5、H5 cb58ff1、H6 a11d1b8）。各片的"已落地"说明记录了实际做法与剩余窗口。H6 的真实模型四角色评估只写了方案、未执行；`smoke:compiled` 需要在干净提交上重跑。
+H0–H6 均已落地并推送到 origin/main（H0 841f73e、H1 0ee16aa、H2 d64fd19、H3 59386e6、H4 00a00f5、H5 cb58ff1、H6 a11d1b8）。各片的"已落地"说明记录了实际做法与剩余窗口。H6 的真实模型四角色评估只写了方案、未执行。`bun run verify` 在干净提交 8b059f7 上：compile 与 `smoke:compiled` 通过；typecheck 只剩 agent-core 的两条环境 TS2307；全量 `bun test` 的失败经逐文件与基线 4af7727 对照后，全部归为级联或既有环境失败，本轮引入的版本断言与目录字段回归已在后续提交修复（详见 docs/verification/2026-10-08-a2a-real-executor-receipt.md 补充节）。

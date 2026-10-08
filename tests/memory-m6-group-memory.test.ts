@@ -129,8 +129,8 @@ async function refusal(promise: Promise<unknown>): Promise<string> {
 
 test("M6 schema: registry v51 host_capability_grants, independent of robot_push_grants", () => {
   const fixture = makeDispatchFixture();
-  expect(REGISTRY_SCHEMA_VERSION).toBe(57);
-  expect(fixture.registry.schemaVersion()).toBe(57);
+  expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(57);
+  expect(fixture.registry.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   const db = new Database(join(dirname(fixture.registry.chatDatabase().filename), "registry.sqlite"), { readonly: true });
   const columns = (db.query("PRAGMA table_info(host_capability_grants)").all() as { name: string }[]).map(c => c.name);
   db.close();

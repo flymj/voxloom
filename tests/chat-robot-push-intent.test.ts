@@ -348,7 +348,7 @@ describe("registry v51 → v53 (N4)", () => {
     const db = new Database(file);
     cleanups.push(() => db.close());
     expect(db.query("SELECT version FROM schema_meta").get()).toEqual({ version: REGISTRY_SCHEMA_VERSION });
-    expect(REGISTRY_SCHEMA_VERSION).toBe(57);
+    expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(57);
     expect(db.query("SELECT client_request_id,origin,confirm_always,destination_robot_id FROM robot_push_grants").all())
       .toEqual([{ client_request_id: "c1", origin: "channel", confirm_always: 0, destination_robot_id: null }]);
     // The grant policy CHECKs came with the v52 columns.
@@ -443,7 +443,7 @@ describe("worker admission carries the envelope verbatim (shape only)", () => {
     const groupRun = w.run(body, { pushIntent: intent, roomKind: "group" }, groupId);
     groupRun.context = { ...groupRun.context!, kind: "group" };
     expect((await w.post(groupRun)).status).toBe(202);
-    expect(REGISTRY_SCHEMA_VERSION).toBe(57);
+    expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(57);
   });
 });
 

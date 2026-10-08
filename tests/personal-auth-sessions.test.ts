@@ -45,7 +45,7 @@ describe("auth session fence schema", () => {
     const { path, store } = fixture(); store.accounts(A);
     const db = new Database(dbFile(path));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
       const columns = (db.query("PRAGMA table_info(personal_auth_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
       expect(columns).toEqual(expect.arrayContaining(["session_id", "user_id", "provider", "attempt_id", "generation", "ticket", "status", "deadline", "revision"]));
       expect(columns.filter((c) => /url|challenge|output|stderr|stdout|token|secret/.test(c))).toEqual([]);
@@ -57,12 +57,12 @@ describe("auth session fence schema", () => {
     const generation = connect(store);
     store.close(); stores.pop();
     const db = new Database(dbFile(path));
-    db.exec("ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; PRAGMA user_version=5;");
+    db.exec("DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; PRAGMA user_version=5;");
     db.close();
     const reopened = open(path);
     const check = new Database(dbFile(path));
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_auth_sessions'").all()).toHaveLength(1);
       expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { check.close(); }

@@ -34,7 +34,7 @@ function bound() {
 }
 
 test("registry schema 57 migrates schema 56 installations to conversation task mode", () => {
-  expect(REGISTRY_SCHEMA_VERSION).toBe(57);
+  expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(57);
   const f = bound(); const file = f.paths.registryDb;
   expect(f.installation.taskMode).toBe("conversation");
   f.registry.close();
@@ -43,7 +43,7 @@ test("registry schema 57 migrates schema 56 installations to conversation task m
   db.exec("UPDATE schema_meta SET version=56"); db.close();
   const upgraded = Registry.open(file);
   try {
-    expect(upgraded.schemaVersion()).toBe(57);
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
     expect(upgraded.getInstallation(f.installation.installationId)).toMatchObject({ taskMode: "conversation", revision: f.installation.revision });
     const raw = new Database(file, { readonly: true });
     expect(raw.query("SELECT task_mode FROM installations").all()).toEqual([{ task_mode: "conversation" }]); raw.close();

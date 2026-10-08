@@ -144,7 +144,9 @@ test("grants API: PUT validates every ref against the catalog, GET /groups/:id l
   const ok = await f.call("PUT", `/groups/${group.groupId}/agents`, { agents: [{ ownerAccountId: f.owner, agentId: f.agent.agentId }] });
   expect(ok.status).toBe(200);
   expect(ok.body.agents).toEqual([{ ownerAccountId: f.owner, ownerDisplayName: "owner", agentId: f.agent.agentId, name: "Owner helper",
-    serviceProfile: expect.any(Object), enabled: true, revision: f.agent.revision, pzoneAccess: "off" }]);
+    serviceProfile: expect.any(Object), enabled: true, revision: f.agent.revision, pzoneAccess: "off",
+    // Catalog rows carry the Agent kind, A2A target/publish fields and the runtime hint since the A2A work; still no instructions, model or paths.
+    kind: "local", a2aCardUrl: "", a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: 300 }]);
   expect(JSON.stringify(ok.body)).not.toMatch(/SECRET|secret-model/);
   for (const bad of [[{ ownerAccountId: f.owner, agentId: "ghost" }], [{ ownerAccountId: "ghost-owner", agentId: f.agent.agentId }], [{ ownerAccountId: f.owner }]]) {
     expect((await f.call("PUT", `/groups/${group.groupId}/agents`, { agents: bad })).status).toBe(400);
