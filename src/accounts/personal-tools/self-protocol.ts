@@ -73,7 +73,7 @@ export const selfDescribeResultSchema = z.object({
   model: z.object({ model_id: short, thinking_effort: short.nullable() }).strict(),
   skills: z.object({ enabled: z.array(short).max(256), default_provider: z.boolean() }).strict(),
   resources: z.object({ knowledge_bases: z.number().int().min(0), knowledge_attached: z.boolean(), machines_available: z.boolean() }).strict(),
-  source: z.object({ provider: z.enum(["web", "dingtalk", "routine"]) }).strict(),
+  source: z.object({ provider: z.enum(["web", "dingtalk", "routine", "agent"]) }).strict(),
   available_operations: z.array(short).max(64),
   unavailable: z.array(z.object({ op: short, code: z.enum(SELF_ERROR_CODES) }).strict()).max(64),
 }).strict().refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= SELF_RESULT_MAX_BYTES, "self_result_too_large");

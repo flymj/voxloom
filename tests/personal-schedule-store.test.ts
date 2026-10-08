@@ -142,8 +142,8 @@ describe("schedule store", () => {
     control.schedules().create(base());
     control.close();
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
-    raw.exec("DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; PRAGMA user_version=8");
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+    raw.exec("DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; PRAGMA user_version=8");
     raw.close();
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true });
     stores.push(reopened);

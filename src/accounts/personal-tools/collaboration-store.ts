@@ -1,0 +1,300 @@
+/**
+ * Durable agent-to-agent collaboration state (control-store schema v10): calls, their messages, parent waiters and
+ * artifact revisions. User-facing reads are scoped by user id; a call of another user is indistinguishable from a
+ * missing one. Limits (depth, fan-out, chain size) are policy of the coordinator; this store only persists and
+ * guards the state machine (no leaving a terminal state) and the idempotency key.
+ */
+import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { AGENT_CALL_LIMITS, AGENT_CALL_STATES, isTerminalCallState, type AgentCallState } from "./agent-call-protocol.ts";
+
+const STATES_SQL = AGENT_CALL_STATES.map(state => `'${state}'`).join(",");
+const TERMINAL_SQL = "'completed','failed','cancelled'";
+export const AGENT_QUESTION_MAX = 6_000;
+
+export const PERSONAL_COLLABORATION_SCHEMA = `
+CREATE TABLE agent_calls (
+  call_id TEXT PRIMARY KEY NOT NULL, chain_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  parent_request_id TEXT NOT NULL, parent_tool_call_id TEXT NOT NULL,
+  child_kind TEXT NOT NULL CHECK(child_kind IN ('personal','a2a')), child_request_id TEXT,
+  remote_task_id TEXT, remote_context_id TEXT,
+  caller_owner_account_id TEXT NOT NULL, caller_agent_id TEXT NOT NULL,
+  target_owner_account_id TEXT NOT NULL, target_agent_id TEXT NOT NULL,
+  depth INTEGER NOT NULL CHECK(depth BETWEEN 1 AND 16),
+  path_json TEXT NOT NULL CHECK(json_valid(path_json) AND json_type(path_json)='array'),
+  state TEXT NOT NULL CHECK(state IN (${STATES_SQL})),
+  reason TEXT, result_text TEXT, question TEXT,
+  deadline_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE(parent_request_id, parent_tool_call_id)
+);
+CREATE INDEX agent_calls_parent ON agent_calls(user_id,parent_request_id);
+CREATE INDEX agent_calls_child ON agent_calls(child_request_id);
+CREATE INDEX agent_calls_chain ON agent_calls(chain_id);
+CREATE TABLE agent_messages (
+  message_id TEXT PRIMARY KEY NOT NULL, call_id TEXT NOT NULL REFERENCES agent_calls(call_id), user_id TEXT NOT NULL,
+  protocol_message_id TEXT, direction TEXT NOT NULL CHECK(direction IN ('to_child','from_child')),
+  purpose TEXT NOT NULL CHECK(purpose IN ('request','question','reply','result','rework','cancel')),
+  reply_to_message_id TEXT, text TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq >= 1), created_at INTEGER NOT NULL,
+  UNIQUE(call_id, seq)
+);
+CREATE TABLE agent_waiters (
+  waiter_id TEXT PRIMARY KEY NOT NULL, call_id TEXT NOT NULL REFERENCES agent_calls(call_id),
+  parent_request_id TEXT NOT NULL, parent_run_round INTEGER NOT NULL, tool_call_id TEXT NOT NULL, deadline_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','consumed','expired','invalidated')),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX agent_waiters_call ON agent_waiters(call_id,state);
+CREATE INDEX agent_waiters_parent ON agent_waiters(parent_request_id,state);
+-- Artifact revisions: S1 only creates the table; the artifact API arrives with the artifact slice.
+CREATE TABLE agent_artifacts (
+  artifact_id TEXT NOT NULL, revision_id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, producer_request_id TEXT NOT NULL,
+  call_id TEXT REFERENCES agent_calls(call_id), kind TEXT NOT NULL, name TEXT NOT NULL, media_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0), sha256 TEXT NOT NULL, storage_ref TEXT NOT NULL,
+  source_json TEXT CHECK(source_json IS NULL OR json_valid(source_json)),
+  supersedes_revision_id TEXT, derived_from_revision_id TEXT,
+  state TEXT NOT NULL CHECK(state IN ('pending','available','expired','revoked')),
+  retention_until INTEGER, created_at INTEGER NOT NULL
+);
+CREATE INDEX agent_artifacts_artifact ON agent_artifacts(artifact_id);
+CREATE INDEX agent_artifacts_user ON agent_artifacts(user_id,producer_request_id);
+`;
+
+export type PersonalCollaborationErrorCode = "invalid_input" | "not_found" | "conflict" | "terminal";
+export class PersonalCollaborationError extends Error {
+  constructor(readonly code: PersonalCollaborationErrorCode) { super(code); this.name = "PersonalCollaborationError"; }
+}
+const fail = (code: PersonalCollaborationErrorCode): never => { throw new PersonalCollaborationError(code); };
+
+export interface AgentCallRecord {
+  callId: string; chainId: string; userId: string; parentRequestId: string; parentToolCallId: string;
+  childKind: "personal" | "a2a"; childRequestId: string | null; remoteTaskId: string | null; remoteContextId: string | null;
+  callerOwnerAccountId: string; callerAgentId: string; targetOwnerAccountId: string; targetAgentId: string;
+  depth: number; path: string[]; state: AgentCallState; reason: string | null; resultText: string | null; question: string | null;
+  deadlineAt: number; createdAt: number; updatedAt: number;
+}
+export type AgentMessageDirection = "to_child" | "from_child";
+export type AgentMessagePurpose = "request" | "question" | "reply" | "result" | "rework" | "cancel";
+export interface AgentMessageRecord {
+  messageId: string; callId: string; userId: string; protocolMessageId: string | null; direction: AgentMessageDirection;
+  purpose: AgentMessagePurpose; replyToMessageId: string | null; text: string; seq: number; createdAt: number;
+}
+export type AgentWaiterState = "pending" | "consumed" | "expired" | "invalidated";
+export interface AgentWaiterRecord {
+  waiterId: string; callId: string; parentRequestId: string; parentRunRound: number; toolCallId: string; deadlineAt: number;
+  state: AgentWaiterState; createdAt: number; updatedAt: number;
+}
+
+interface CallRow {
+  call_id: string; chain_id: string; user_id: string; parent_request_id: string; parent_tool_call_id: string; child_kind: "personal" | "a2a";
+  child_request_id: string | null; remote_task_id: string | null; remote_context_id: string | null;
+  caller_owner_account_id: string; caller_agent_id: string; target_owner_account_id: string; target_agent_id: string;
+  depth: number; path_json: string; state: AgentCallState; reason: string | null; result_text: string | null; question: string | null;
+  deadline_at: number; created_at: number; updated_at: number;
+}
+interface MessageRow {
+  message_id: string; call_id: string; user_id: string; protocol_message_id: string | null; direction: AgentMessageDirection;
+  purpose: AgentMessagePurpose; reply_to_message_id: string | null; text: string; seq: number; created_at: number;
+}
+interface WaiterRow {
+  waiter_id: string; call_id: string; parent_request_id: string; parent_run_round: number; tool_call_id: string; deadline_at: number;
+  state: AgentWaiterState; created_at: number; updated_at: number;
+}
+const callRecord = (r: CallRow): AgentCallRecord => ({
+  callId: r.call_id, chainId: r.chain_id, userId: r.user_id, parentRequestId: r.parent_request_id, parentToolCallId: r.parent_tool_call_id,
+  childKind: r.child_kind, childRequestId: r.child_request_id, remoteTaskId: r.remote_task_id, remoteContextId: r.remote_context_id,
+  callerOwnerAccountId: r.caller_owner_account_id, callerAgentId: r.caller_agent_id, targetOwnerAccountId: r.target_owner_account_id,
+  targetAgentId: r.target_agent_id, depth: r.depth, path: JSON.parse(r.path_json) as string[], state: r.state, reason: r.reason,
+  resultText: r.result_text, question: r.question, deadlineAt: r.deadline_at, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const messageRecord = (r: MessageRow): AgentMessageRecord => ({
+  messageId: r.message_id, callId: r.call_id, userId: r.user_id, protocolMessageId: r.protocol_message_id, direction: r.direction,
+  purpose: r.purpose, replyToMessageId: r.reply_to_message_id, text: r.text, seq: r.seq, createdAt: r.created_at,
+});
+const waiterRecord = (r: WaiterRow): AgentWaiterRecord => ({
+  waiterId: r.waiter_id, callId: r.call_id, parentRequestId: r.parent_request_id, parentRunRound: r.parent_run_round, toolCallId: r.tool_call_id,
+  deadlineAt: r.deadline_at, state: r.state, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+
+const text = (value: unknown, max = 512): string => {
+  if (typeof value !== "string" || value === "" || value.length > max || !value.isWellFormed()) return fail("invalid_input");
+  return value;
+};
+const int = (value: unknown, min = 0): number => {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) return fail("invalid_input");
+  return value;
+};
+const body = (value: unknown, max: number): string => {
+  if (typeof value !== "string" || !value.isWellFormed()) return fail("invalid_input");
+  return value.length > max ? value.slice(0, max) : value;
+};
+const MESSAGE_PURPOSES: readonly string[] = ["request", "question", "reply", "result", "rework", "cancel"];
+
+export class PersonalCollaborationStore {
+  readonly #db: Database;
+  constructor(db: Database) { this.#db = db; }
+
+  #byId(callId: string): CallRow | null {
+    return this.#db.query<CallRow, [string]>("SELECT * FROM agent_calls WHERE call_id=?").get(callId);
+  }
+  #required(callId: string): CallRow { return this.#byId(text(callId)) ?? fail("not_found"); }
+
+  createCall(input: {
+    userId: string; parentRequestId: string; parentToolCallId: string; callerOwnerAccountId: string; callerAgentId: string;
+    target: { ownerAccountId: string; agentId: string }; chainId: string; depth: number; path: string[]; deadlineAt: number; now: number;
+  }): { record: AgentCallRecord; created: boolean } {
+    const userId = text(input.userId), parentRequestId = text(input.parentRequestId), parentToolCallId = text(input.parentToolCallId);
+    const callerOwner = text(input.callerOwnerAccountId), callerAgent = text(input.callerAgentId);
+    const targetOwner = text(input.target?.ownerAccountId), targetAgent = text(input.target?.agentId), chainId = text(input.chainId);
+    const depth = int(input.depth, 1), deadlineAt = int(input.deadlineAt), now = int(input.now);
+    if (depth > 16 || !Array.isArray(input.path) || input.path.length > 17) return fail("invalid_input");
+    const path = input.path.map(entry => text(entry, 400));
+    return this.#db.transaction(() => {
+      const existing = this.#db.query<CallRow, [string, string, string]>(
+        "SELECT * FROM agent_calls WHERE user_id=? AND parent_request_id=? AND parent_tool_call_id=?").get(userId, parentRequestId, parentToolCallId);
+      if (existing !== null) {
+        if (existing.target_owner_account_id !== targetOwner || existing.target_agent_id !== targetAgent) return fail("conflict");
+        return { record: callRecord(existing), created: false };
+      }
+      // The unique key spans users' request ids; a hit under another user must not leak, so it is a plain conflict.
+      if (this.#db.query("SELECT 1 FROM agent_calls WHERE parent_request_id=? AND parent_tool_call_id=?").get(parentRequestId, parentToolCallId)) return fail("conflict");
+      const callId = randomUUID();
+      this.#db.query(`INSERT INTO agent_calls(call_id,chain_id,user_id,parent_request_id,parent_tool_call_id,child_kind,child_request_id,remote_task_id,remote_context_id,
+        caller_owner_account_id,caller_agent_id,target_owner_account_id,target_agent_id,depth,path_json,state,reason,result_text,question,deadline_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,'personal',NULL,NULL,NULL,?,?,?,?,?,?,'submitted',NULL,NULL,NULL,?,?,?)`)
+        .run(callId, chainId, userId, parentRequestId, parentToolCallId, callerOwner, callerAgent, targetOwner, targetAgent, depth, JSON.stringify(path), deadlineAt, now, now);
+      return { record: callRecord(this.#byId(callId)!), created: true };
+    }).immediate();
+  }
+
+  /** The child request is bound exactly once; a retry with the same id is also a conflict so dispatch races are visible. */
+  bindChild(callId: string, childRequestId: string, now: number): AgentCallRecord {
+    const child = text(childRequestId), at = int(now);
+    return this.#db.transaction(() => {
+      const row = this.#required(callId);
+      if (row.child_request_id !== null) return fail("conflict");
+      this.#db.query("UPDATE agent_calls SET child_request_id=?,updated_at=? WHERE call_id=?").run(child, at, row.call_id);
+      return callRecord(this.#byId(row.call_id)!);
+    }).immediate();
+  }
+  bindRemote(callId: string, remote: { taskId: string; contextId: string }, now: number): AgentCallRecord {
+    const taskId = text(remote?.taskId), contextId = text(remote?.contextId), at = int(now);
+    return this.#db.transaction(() => {
+      const row = this.#required(callId);
+      if (row.remote_task_id !== null) return fail("conflict");
+      this.#db.query("UPDATE agent_calls SET child_kind='a2a',remote_task_id=?,remote_context_id=?,updated_at=? WHERE call_id=?").run(taskId, contextId, at, row.call_id);
+      return callRecord(this.#byId(row.call_id)!);
+    }).immediate();
+  }
+
+  transition(callId: string, state: AgentCallState, patch: { reason?: string; resultText?: string; question?: string; now: number }): AgentCallRecord {
+    if (!(AGENT_CALL_STATES as readonly string[]).includes(state)) return fail("invalid_input");
+    const now = int(patch?.now);
+    const reason = patch.reason === undefined ? null : text(patch.reason, 400);
+    const resultText = patch.resultText === undefined ? null : body(patch.resultText, AGENT_CALL_LIMITS.resultMaxChars);
+    const question = state === "input_required" && patch.question !== undefined ? body(patch.question, AGENT_QUESTION_MAX) : null;
+    return this.#db.transaction(() => {
+      const row = this.#required(callId);
+      if (isTerminalCallState(row.state)) return fail("terminal");
+      // A question lives only while input is required; result text and reason keep the last committed value unless replaced.
+      this.#db.query("UPDATE agent_calls SET state=?,reason=?,result_text=COALESCE(?,result_text),question=?,updated_at=? WHERE call_id=?")
+        .run(state, reason, resultText, question, now, row.call_id);
+      return callRecord(this.#byId(row.call_id)!);
+    }).immediate();
+  }
+
+  get(userId: string, callId: string): AgentCallRecord | null {
+    const row = this.#db.query<CallRow, [string, string]>("SELECT * FROM agent_calls WHERE call_id=? AND user_id=?").get(callId, userId);
+    return row === null ? null : callRecord(row);
+  }
+  listByParent(userId: string, parentRequestId: string): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string, string]>("SELECT * FROM agent_calls WHERE user_id=? AND parent_request_id=? ORDER BY created_at,call_id")
+      .all(userId, parentRequestId).map(callRecord);
+  }
+  findByChild(childRequestId: string): AgentCallRecord | null {
+    const row = this.#db.query<CallRow, [string]>("SELECT * FROM agent_calls WHERE child_request_id=?").get(childRequestId);
+    return row === null ? null : callRecord(row);
+  }
+  /** Calls in the chain plus the root task, which has no call row. */
+  chainSize(chainId: string): number {
+    return this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM agent_calls WHERE chain_id=?").get(chainId)!.n + 1;
+  }
+  childCount(parentRequestId: string): number {
+    return this.#db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM agent_calls WHERE parent_request_id=?").get(parentRequestId)!.n;
+  }
+  activeChildren(parentRequestId: string): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string]>(`SELECT * FROM agent_calls WHERE parent_request_id=? AND state NOT IN (${TERMINAL_SQL}) ORDER BY created_at,call_id`)
+      .all(parentRequestId).map(callRecord);
+  }
+
+  appendMessage(input: {
+    callId: string; userId: string; direction: AgentMessageDirection; purpose: AgentMessagePurpose; text: string;
+    protocolMessageId?: string; replyToMessageId?: string; now: number;
+  }): AgentMessageRecord {
+    if (input.direction !== "to_child" && input.direction !== "from_child") return fail("invalid_input");
+    if (!MESSAGE_PURPOSES.includes(input.purpose)) return fail("invalid_input");
+    const userId = text(input.userId), now = int(input.now);
+    const content = body(input.text, AGENT_CALL_LIMITS.resultMaxChars);
+    if (content === "") return fail("invalid_input");
+    const protocolId = input.protocolMessageId === undefined ? null : text(input.protocolMessageId);
+    const replyTo = input.replyToMessageId === undefined ? null : text(input.replyToMessageId);
+    return this.#db.transaction(() => {
+      const call = this.#required(input.callId);
+      if (call.user_id !== userId) return fail("not_found");
+      const seq = this.#db.query<{ n: number }, [string]>("SELECT COALESCE(MAX(seq),0)+1 AS n FROM agent_messages WHERE call_id=?").get(call.call_id)!.n;
+      const messageId = randomUUID();
+      this.#db.query(`INSERT INTO agent_messages(message_id,call_id,user_id,protocol_message_id,direction,purpose,reply_to_message_id,text,seq,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(messageId, call.call_id, userId, protocolId, input.direction, input.purpose, replyTo, content, seq, now);
+      return messageRecord(this.#db.query<MessageRow, [string]>("SELECT * FROM agent_messages WHERE message_id=?").get(messageId)!);
+    }).immediate();
+  }
+  listMessages(userId: string, callId: string, limit: number): AgentMessageRecord[] {
+    const n = Math.min(Math.max(int(limit, 1), 1), 500);
+    return this.#db.query<MessageRow, [string, string, number]>("SELECT * FROM agent_messages WHERE call_id=? AND user_id=? ORDER BY seq LIMIT ?")
+      .all(callId, userId, n).map(messageRecord);
+  }
+
+  createWaiter(input: { callId: string; parentRequestId: string; parentRunRound: number; toolCallId: string; deadlineAt: number; now: number }): AgentWaiterRecord {
+    const parent = text(input.parentRequestId), round = int(input.parentRunRound), tool = text(input.toolCallId), deadline = int(input.deadlineAt), now = int(input.now);
+    return this.#db.transaction(() => {
+      const call = this.#required(input.callId);
+      const waiterId = randomUUID();
+      this.#db.query(`INSERT INTO agent_waiters(waiter_id,call_id,parent_request_id,parent_run_round,tool_call_id,deadline_at,state,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,'pending',?,?)`).run(waiterId, call.call_id, parent, round, tool, deadline, now, now);
+      return waiterRecord(this.#db.query<WaiterRow, [string]>("SELECT * FROM agent_waiters WHERE waiter_id=?").get(waiterId)!);
+    }).immediate();
+  }
+  /** True when this caller won the pending waiter; false if it was already consumed, expired or invalidated. */
+  consumeWaiter(waiterId: string, now: number): boolean {
+    return this.#db.query("UPDATE agent_waiters SET state='consumed',updated_at=? WHERE waiter_id=? AND state='pending'").run(int(now), text(waiterId)).changes === 1;
+  }
+  /** Marks pending waiters past their deadline; returns how many. */
+  expireWaiters(now: number): number {
+    return this.#db.query("UPDATE agent_waiters SET state='expired',updated_at=?1 WHERE state='pending' AND deadline_at<=?1").run(int(now)).changes;
+  }
+  /** The parent run ended or restarted: its waiters can never be resumed. */
+  invalidateWaiters(parentRequestId: string, now: number): number {
+    return this.#db.query("UPDATE agent_waiters SET state='invalidated',updated_at=? WHERE parent_request_id=? AND state='pending'").run(int(now), text(parentRequestId)).changes;
+  }
+  pendingWaiters(callId: string): AgentWaiterRecord[] {
+    return this.#db.query<WaiterRow, [string]>("SELECT * FROM agent_waiters WHERE call_id=? AND state='pending' ORDER BY created_at,waiter_id").all(callId).map(waiterRecord);
+  }
+
+  /**
+   * Deletes finished calls (with messages and waiters) idle for longer than the retention. A chain that still has any
+   * non-terminal call is kept whole, since its live members may still need the finished ones' answers. Returns the number removed.
+   */
+  prune(now: number, retentionMs: number): number {
+    const cutoff = int(now) - int(retentionMs);
+    return this.#db.transaction(() => {
+      const ids = this.#db.query<{ call_id: string }, [number]>(`SELECT call_id FROM agent_calls WHERE state IN (${TERMINAL_SQL}) AND updated_at<?
+        AND chain_id NOT IN (SELECT chain_id FROM agent_calls WHERE state NOT IN (${TERMINAL_SQL}))`).all(cutoff).map(row => row.call_id);
+      for (const id of ids) {
+        this.#db.query("DELETE FROM agent_messages WHERE call_id=?").run(id);
+        this.#db.query("DELETE FROM agent_waiters WHERE call_id=?").run(id);
+        this.#db.query("UPDATE agent_artifacts SET call_id=NULL WHERE call_id=?").run(id);
+        this.#db.query("DELETE FROM agent_calls WHERE call_id=?").run(id);
+      }
+      return ids.length;
+    }).immediate();
+  }
+}
