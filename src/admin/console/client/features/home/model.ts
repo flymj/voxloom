@@ -14,7 +14,8 @@ export const agentKey = (ref: { ownerAccountId: string; agentId: string }): stri
 export function homeAgents(value: unknown): HomeAgent[] {
   if (!Array.isArray(value) || value.length > 200) throw new Error("Invalid agents");
   const seen = new Set<string>();
-  return value.map(item => {
+  // External A2A Agents are callable through agent_call only; never a task Agent.
+  return value.filter(item => !(typeof item === "object" && item !== null && (item as { kind?: unknown }).kind === "a2a")).map(item => {
     const row = record(item), ownerAccountId = uuid(row.ownerAccountId), agentId = text(row.agentId, 256), key = agentKey({ ownerAccountId, agentId });
     if (seen.has(key)) throw new Error("Invalid agents"); seen.add(key);
     let profile: HomeProfile | null = null;

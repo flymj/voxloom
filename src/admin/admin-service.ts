@@ -185,6 +185,8 @@ export interface AdminServiceOptions {
   // Optional faces wired by hosts that can reach them; CLI commands that never
   // touch them may omit them.
   paths?: VoxLoomPaths;
+  /** Owner account of this registry (A2A token refs); absent for the platform console. */
+  ownerAccountId?: string;
   skillCatalogAccountWorker?: boolean;
   runtimeConfig?: RuntimeConfigDispatch;
   knowloomBridgeFactory?: KnowLoomBridgeFactory;
@@ -229,6 +231,7 @@ export class AdminService {
   readonly #workspaces: WorkspaceManager;
   readonly #credentials: CredentialStore;
   readonly #paths: VoxLoomPaths | null;
+  readonly #ownerAccountId: string;
   readonly #skillCatalogAccountWorker: boolean;
   readonly #runtimeConfig: RuntimeConfigDispatch | null;
   readonly #qcaReadiness: (() => Promise<QcaReadinessReport>) | null;
@@ -247,6 +250,7 @@ export class AdminService {
     this.#workspaces = options.workspaces;
     this.#credentials = options.credentials;
     this.#paths = options.paths ?? null;
+    this.#ownerAccountId = options.ownerAccountId ?? "platform";
     this.#skillCatalogAccountWorker = options.skillCatalogAccountWorker === true;
     this.#runtimeConfig = options.runtimeConfig ?? null;
     this.#qcaReadiness = options.qcaReadiness ?? null;
@@ -362,6 +366,41 @@ export class AdminService {
     return this.#registry.listAgents();
   }
 
+  #a2aTokenRef(agentId: string): string {
+    return `${this.#ownerAccountId}/${agentId}`;
+  }
+
+  /** Agent plus whether a write-only A2A bearer token is stored; the token itself never leaves the store. */
+  agentView(agent: AgentDefinition): AgentDefinition & { a2aTokenConfigured: boolean } {
+    let configured = false;
+    if (agent.kind === "a2a") {
+      try { configured = this.#credentials.getA2aToken(this.#a2aTokenRef(agent.agentId)) !== null; } catch { /* unreadable store */ }
+    }
+    return { ...agent, a2aTokenConfigured: configured };
+  }
+
+  listAgentViews(): Array<AgentDefinition & { a2aTokenConfigured: boolean }> {
+    return this.listAgents().map((agent) => this.agentView(agent));
+  }
+
+  #a2aAgent(agentId: string): AgentDefinition {
+    const agent = this.#registry.getAgent(agentId);
+    if (agent === null || agent.kind !== "a2a") return notFound("A2A Agent");
+    return agent;
+  }
+
+  putA2aToken(agentId: string, token: string): { a2aTokenConfigured: true } {
+    this.#a2aAgent(agentId);
+    this.#credentials.putA2aToken(this.#a2aTokenRef(agentId), token);
+    return { a2aTokenConfigured: true };
+  }
+
+  deleteA2aToken(agentId: string): { a2aTokenConfigured: false } {
+    this.#a2aAgent(agentId);
+    this.#credentials.deleteA2aToken(this.#a2aTokenRef(agentId));
+    return { a2aTokenConfigured: false };
+  }
+
   agent(agentId: string): AgentDefinition {
     return this.#registry.getAgent(agentId) ?? notFound("Agent");
   }
@@ -447,7 +486,7 @@ export class AdminService {
 
   installAgentSkill(agentId: string, source: string, options: { name?: string | undefined; force?: boolean | undefined } = {}) {
     const agent = this.agent(agentId);
-    if (agent.kind === "qca") throw new Error("Remote Agents do not support local skill installation");
+    if (agent.kind !== "local") throw new Error("Remote Agents do not support local skill installation");
     const paths = this.#requirePaths();
     const authorizedSource = assertAccountResourcePath(paths, source);
     return new AgentSkillStore(paths.root).install(agentId, authorizedSource, options);

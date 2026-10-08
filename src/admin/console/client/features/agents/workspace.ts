@@ -130,7 +130,7 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
   function renderAgent() {
     const viewer = local.session.operator ? "平台操作者" : local.session.user?.displayName || local.session.user?.username || "当前用户";
     title.textContent = agent?.displayName ?? "Agent 工作区";
-    summary.textContent = agent ? `${agent.agentId} · v${agent.revision} · ${agent.enabled ? "已启用" : "已停用"} · ${agent.kind === "local" ? "本地 Agent" : "QCA Agent"} · 当前查看者：${viewer}` : `当前查看者：${viewer}`;
+    summary.textContent = agent ? `${agent.agentId} · v${agent.revision} · ${agent.enabled ? "已启用" : "已停用"} · ${agent.kind === "local" ? "本地 Agent" : agent.kind === "a2a" ? "外部 A2A Agent" : "QCA Agent"} · 当前查看者：${viewer}` : `当前查看者：${viewer}`;
     fullConfig.disabled = !agent;
     publicProfile.replaceChildren(...(agent ? [serviceProfileSummary(agent.serviceProfile)] : []));
     capabilityDetails.replaceChildren();
@@ -155,7 +155,7 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
     setOptions(conversationSelect, [["", "请选择已发现会话"], ...candidates.map(row => [row.conversationId, row.displayName + " · " + row.conversationId] as [string, string])], selectedConversation);
     const channel = selectedChannel();
     connectionHealth.textContent = channel ? health(channel) : selectedConnection ? "所选连接不可用，请重新检查当前身份的连接。" : compact ? "选择入站连接，再选择已发现会话。" : "选择或添加钉钉入站连接后，再选择会话。";
-    if (agent && !availableAgent()) connectionHealth.append(note(agent.kind === "qca" ? "QCA Agent 不能接待会话。" : !agent.enabled ? "请先在完整配置中确认 Agent 启用状态。" : "Agent 配置已变化，请重新读取 Agent 后再配置。"));
+    if (agent && !availableAgent()) connectionHealth.append(note(agent.kind === "qca" ? "QCA Agent 不能接待会话。" : agent.kind === "a2a" ? "外部 A2A Agent 不能接待会话。" : !agent.enabled ? "请先在完整配置中确认 Agent 启用状态。" : "Agent 配置已变化，请重新读取 Agent 后再配置。"));
     addConnection.disabled = !availableAgent() || !!binding?.isBusy();
     editConnection.disabled = !availableAgent() || !channel || !locationsReady || !!binding?.isBusy();
     conversationSelect.disabled = !locationsReady || !availableAgent() || !channel || !!binding?.isBusy();

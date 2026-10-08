@@ -50,6 +50,7 @@ import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
+import { A2aCallAdapter } from "./a2a-client.ts";
 import { AgentCallCoordinator, type CallableAgent } from "./agent-calls.ts";
 import { AGENT_CALL_INSTRUCTION } from "./agent-call-protocol.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "../../executor/agent-call-capability.ts";
@@ -229,7 +230,9 @@ export interface PersonalToolsServiceOptions {
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
-  agentCalls?: { callableAgents: (userId: string) => Array<CallableAgent> };
+  agentCalls?: { callableAgents: (userId: string) => Array<CallableAgent>;
+    /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
+    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean } };
   /**
    * DWS account lifecycle. `create` receives the service's own store (the provider runtime must share it) and always
    * returns a runtime, ready or not: an unconfigured binary shows as not ready with a reason. Absent: DWS stays unavailable.
@@ -396,6 +399,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #traces: PersonalTraceStore | null;
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
+  readonly #a2a: A2aCallAdapter | null = null;
   /** Host locations that never appear in a trace step. */
   readonly #traceMasks: TraceMasks;
   constructor(options: PersonalToolsServiceOptions) {
@@ -460,8 +464,12 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     if (options.agentCalls !== undefined && this.#execution !== null && !this.#rehearsal) {
       const callable = options.agentCalls.callableAgents;
+      const a2a = options.agentCalls.a2a;
+      const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token,
+        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), onChange: callId => this.#agentCalls?.wake(callId) });
+      this.#a2a = adapter ?? null;
       this.#agentCalls = new AgentCallCoordinator({
-        store: this.#store.collaboration(), callableAgents: callable,
+        store: this.#store.collaboration(), callableAgents: callable, ...(adapter === undefined ? {} : { remote: adapter }),
         startChild: async ({ userId, parent, callId, target, message }) => {
           const entry = callable(userId).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
           if (entry === undefined) return fail("NOT_FOUND");
@@ -653,6 +661,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Stops every in-flight provider process and waits for positive closure. Call before {@link close}. */
   async drain(): Promise<void> { await Promise.all([this.#dws?.drain(), ...[...this.#nativeAccounts.values()].map(account => account.drain())]); }
   close(): void {
+    this.#a2a?.close();
     if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     this.#store.close();
   }

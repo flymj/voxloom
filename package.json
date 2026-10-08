@@ -29,6 +29,7 @@
     "verify": "bun test && bun run typecheck && bun run compile && bun run smoke:compiled"
   },
   "dependencies": {
+    "@a2a-js/sdk": "1.3.0",
     "@aerie/agent-core": "file:../flyclaw-runtime/agent-core",
     "@larksuiteoapi/node-sdk": "^1.73.0",
     "dingtalk-stream": "2.1.7-beta.1",

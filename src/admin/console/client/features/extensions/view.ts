@@ -30,7 +30,7 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
   function clearPicker() { picker?.dispose(); picker = null; clear(pickerHost); actions.hidden = true; expectedRevision = null; }
   function renderSelector() {
     clear(selectorHost); const stamp = listEpoch;
-    const control = select("extensions-agent", [["", "请选择 Agent"], ...agents.map(a => [a.agentId, a.displayName + (a.kind === "qca" ? " · QCA" : " · 本地")] as [string, string])], selected);
+    const control = select("extensions-agent", [["", "请选择 Agent"], ...agents.map(a => [a.agentId, a.displayName + (a.kind === "qca" ? " · QCA" : a.kind === "a2a" ? " · A2A" : " · 本地")] as [string, string])], selected);
     control.addEventListener("change", () => { if (current() && control.isConnected && stamp === listEpoch) void selectAgent(control.value, control); }); selectorHost.append(field("当前 Agent", control)); updateControls();
   }
   async function leaveDraft(): Promise<boolean> {
@@ -61,7 +61,7 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
   async function loadSelection() {
     const id = selected, token = ++epoch, read = ++dataEpoch; clearPicker(); clear(content); clear(conflictHost); agent = null; catalog = null; rendered++; updateControls();
     if (!id) { message.textContent = "请选择一个本地 Agent。"; return; }
-    if (agents.find(a => a.agentId === id)?.kind === "qca") { message.textContent = "QCA Agent 不支持本地 Skill 安装、移除或选择。"; return; }
+    if (agents.find(a => a.agentId === id)?.kind !== "local") { message.textContent = "远端 Agent 不支持本地 Skill 安装、移除或选择。"; return; }
     message.textContent = "正在读取当前 Agent 的 Skills…";
     try {
       const value = await fresh(id, token, read); if (!readCurrent(token, id, read)) return;

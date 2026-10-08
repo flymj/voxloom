@@ -130,6 +130,10 @@ export interface PersonalAgentView {
   name: string;
   access: "off" | "registered" | "public";
   serviceProfile: AgentServiceProfile | null;
+  /** "a2a" Agents are callable through agent_call only; never a task or conversation front. */
+  kind: "local" | "a2a";
+  a2aCardUrl: string | null;
+  a2aAuth: "none" | "bearer";
 }
 
 /**
@@ -286,6 +290,13 @@ export const personalTaskSchema = z.object({
   title: text(TITLE_MAX * 2),
   operations: z.array(operation).max(OPERATIONS_PER_TASK_MAX).optional(),
   rehearsal: z.literal(true).optional(),
+  collaboration: z.object({
+    parent: z.object({ callId: personalUuidSchema, parentRequestId: personalUuidSchema, callerAgentId: text(200) }).strict().nullable(),
+    children: z.array(z.object({
+      callId: personalUuidSchema, childRequestId: personalUuidSchema.nullable(), targetAgentId: text(200), targetOwnerAccountId: text(64),
+      state: z.enum(["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"]), depth: integer,
+    }).strict()).max(64),
+  }).strict().optional(),
 }).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
   && (value.question === null || value.status === "waiting_for_input")
   && (value.result === null || value.status === "completed")
@@ -302,6 +313,7 @@ export const personalTaskSummarySchema = z.object({ all: integer, attention: int
 export const personalAgentSchema = z.object({
   ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
   access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),
+  kind: z.enum(["local", "a2a"]), a2aCardUrl: z.string().max(2048).nullable(), a2aAuth: z.enum(["none", "bearer"]),
 }).strict() satisfies z.ZodType<PersonalAgentView>;
 /** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */
 export const PERSONAL_AGENTS_MAX = 200;

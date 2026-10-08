@@ -551,6 +551,7 @@ export async function startAdminConsole(options: {
     workspaces,
     credentials,
     paths: options.paths,
+    ...(options.accountWorker === true && process.env.VOXLOOM_ACCOUNT_ID ? { ownerAccountId: process.env.VOXLOOM_ACCOUNT_ID } : {}),
     skillCatalogAccountWorker: options.accountWorker === true,
     runtimeConfig,
     opsRunLogs: opsRunLogs,
@@ -689,7 +690,18 @@ export async function startAdminConsole(options: {
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         // agent_call may only reach the Agents the initiator can already use.
         agentCalls: { callableAgents: userId => resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
-          name: view.name.slice(0, 400), summary: (view.serviceProfile?.tagline || view.serviceProfile?.specialty || view.serviceProfile?.intro || view.name).slice(0, 400) })) },
+          name: view.name.slice(0, 400), summary: (view.serviceProfile?.tagline || view.serviceProfile?.specialty || view.serviceProfile?.intro || view.name).slice(0, 400),
+          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth })),
+          // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
+          // falls back to the platform store for a single-process deployment.
+          a2a: { token: (owner, agentId) => {
+            const ref = `${owner}/${agentId}`;
+            if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(owner)) {
+              const tenantFile = join(options.paths.root, "users", owner, "credentials.json");
+              if (existsSync(tenantFile)) { try { return CredentialStore.open(tenantFile).getA2aToken(ref); } catch { return null; } }
+            }
+            return credentials.getA2aToken(ref);
+          } } },
         // The native CLI bridge shares one host UID: pin it to the sole enabled account, refuse every other shape.
         nativeCliOwner: () => {
           const enabled = registry.accounts().listUsers().filter(user => user.enabled);
@@ -700,6 +712,7 @@ export async function startAdminConsole(options: {
           const assertCurrent = () => {
             const current = resolver.get(userId, ref);
             if (current === null) throw new PersonalControlError("NOT_FOUND");
+            if (current.kind !== "local") throw new PersonalControlError("NOT_FOUND"); // external A2A Agents are agent_call targets only
             if (current.revision !== selected.revision) throw new PersonalControlError("CONFLICT");
           };
           assertCurrent();
@@ -1293,12 +1306,12 @@ async function routeRequest(
     return jsonResponse(200, admin.overview());
   }
   if (request.method === "GET" && path === "/api/admin/v1/agents") {
-    return jsonResponse(200, admin.listAgents());
+    return jsonResponse(200, admin.listAgentViews());
   }
   if (request.method === "POST" && path === "/api/admin/v1/agents") {
-    return jsonResponse(201, admin.createAgent(agentCreateSchema.parse(
+    return jsonResponse(201, admin.agentView(admin.createAgent(agentCreateSchema.parse(
       await requestBody(request),
-    )));
+    ))));
   }
   const agentSkillSources = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skill-sources(?:\/(browse|scan))?$/u);
   if (agentSkillSources !== null && request.method === "GET") {
@@ -1349,6 +1362,14 @@ async function routeRequest(
     });
     return jsonResponse(result.status, result.body);
   }
+  const agentA2aToken = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/a2a-token$/u);
+  if (agentA2aToken !== null && request.method === "PUT") {
+    const body = z.object({ token: z.string().min(1).max(8192) }).strict().parse(await requestBody(request));
+    return jsonResponse(200, admin.putA2aToken(decodeURIComponent(agentA2aToken[1]!), body.token));
+  }
+  if (agentA2aToken !== null && request.method === "DELETE") {
+    return jsonResponse(200, admin.deleteA2aToken(decodeURIComponent(agentA2aToken[1]!)));
+  }
   const agentMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)$/u);
   if (agentMatch !== null && request.method === "PATCH") {
     const body = agentPatchSchema.parse(await requestBody(request));
@@ -1356,11 +1377,11 @@ async function routeRequest(
     const patch = Object.fromEntries(
       Object.entries(rawPatch).filter(([, value]) => value !== undefined),
     ) as Partial<AgentCreateInput>;
-    return jsonResponse(200, admin.updateAgent(
+    return jsonResponse(200, admin.agentView(admin.updateAgent(
       decodeURIComponent(agentMatch[1]!),
       expectedRevision,
       patch,
-    ));
+    )));
   }
   const agentAction = path.match(
     /^\/api\/admin\/v1\/agents\/([^/]+)\/(enable|disable)$/u,

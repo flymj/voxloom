@@ -69,7 +69,16 @@ S1 实现中确认的事实：
 - 子任务结束或提问可能早于 `bindChild` 落库（子任务在入场同步阶段就失败），协调器用有界缓冲在绑定后重放，避免调用卡在 running。
 - `send_input` 受 `replyTask` 的 4000 字上限约束；父任务结束时对仍活跃子任务尽力取消；取消给子任务 2 秒确认窗口，超时按 cancelled 记账。
 - 演练模式（rehearsal）不接 agent_call。
-| S2 | `kind:"a2a"` 定义与校验、CallTarget 适配器、SDK 客户端、Card 拉取限制、未知提交 | 对 S0 参考服务端跑通 S1 同套验收 |
+| S2 | `kind:"a2a"` 定义与校验、CallTarget 适配器、SDK 客户端、Card 拉取限制、未知提交 | **已完成**。`tests/agent-call-a2a.test.ts` 对测试内的 SDK 参考服务端跑通：完成、input-required 续问、取消、直接 Message、bearer 有/无令牌、不可达 Card、非回环 http 拒绝、无流式能力时轮询。registry v58，Console 支持外部 A2A Agent 的 Card URL、认证方式与写入式令牌 |
+
+S2 实现中确认的事实：
+
+- `@a2a-js/sdk@1.3.0` 已加入依赖（只带入 `jose`）；`bun install --frozen-lockfile` 通过。
+- 出站只把 bearer 发给 Card 同源的请求，拒绝重定向，Card 与 RPC 端点都受 URL 策略约束（https，或开启 `VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK=1` 时的回环 http）。尚未做私网/链路本地地址的 SSRF 过滤。
+- 适配器的会话状态（client、远端 taskId）只在内存：父进程重启后对在途 a2a 调用的 `send_input` 记为 `child_reply_failed`，`cancel` 无效。把 Card URL 持久化到调用行是后续改进。
+- 多账号模式下令牌由所有者的 worker 写进租户凭据库（`users/<owner>/credentials.json`），父进程按所有者读取该文件，单进程部署回退平台凭据库。
+- 服务端没有校验 `qca:remote` / `a2a:remote` 模型哨兵值，只有 Console 客户端校验，沿用现状。
+- 任务视图 zod schema 曾缺 `collaboration` 字段（S1 遗漏，导致任务页 503），本片补齐。
 | S3 | 入站：独立路由、`a2a_clients`、六个方法、RunEventLog 投影、`prune` 保留钩子 | 外部 SDK 客户端驱动本地任务，提问/审批/取消往返 |
 | S4 | 消息内容契约扩展、产物存储与授权、PM hang 场景、非 VoxLoom 对端 | 设计 §10 P2/P5 验收 |
 
