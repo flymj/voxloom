@@ -18,7 +18,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { DEFAULT_AGENT_SERVICE_PROFILE } from "../src/domain.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
-import { agentMessage, isTerminalStatusUpdate, rpcError, rpcPost, rpcResult, sseFrame, streamResults, textOfParts, wireMessage } from "./helpers/a2a-wire.ts";
+import { agentMessage, isTerminalStatusUpdate, rpcError, rpcPost, rpcResult, sseEvents, sseFrame, streamResults, textOfParts, wireMessage } from "./helpers/a2a-wire.ts";
 
 const USER = "11111111-1111-4111-8111-111111111111";
 const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
@@ -531,4 +531,74 @@ test("b5 raw client: a {text} part plus a {raw (base64), mediaType, filename} pa
   expect((second.result.task ?? second.result).status.state).toBe("TASK_STATE_COMPLETED");
   expect(f.seenInput["MARK-7"]).toContain("外部引用（未导入）：s.csv https://10.0.0.5/secret.csv");
   expect(f.seenInput["MARK-7"]).not.toContain("token=T");
+}, 60_000);
+
+test("b6 SubscribeToTask on the raw wire: the snapshot first, then the later events; a finished task is UnsupportedOperation", async () => {
+  const f = await inboundFixture();
+  const { rpcUrl } = await f.discover();
+  f.hold.add("MARK-7");
+  const started = await streamUntil(await rpcPost(rpcUrl, "SendStreamingMessage", { message: wireMessage("MARK-7 slow") }, f.auth()), r => r.statusUpdate?.status.state === "TASK_STATE_WORKING");
+  const id = started[0]!.task.id as string;
+  const res = await rpcPost(rpcUrl, "SubscribeToTask", { id }, f.auth(), 11);
+  expect(res.headers.get("content-type")).toContain("text/event-stream");
+  const frames: Array<Record<string, any>> = [];
+  let released = false;
+  for await (const frame of sseEvents(res)) {
+    const envelope = frame as { jsonrpc: string; id: number; result: Record<string, any> };
+    expect(envelope).toMatchObject({ jsonrpc: "2.0", id: 11 });
+    frames.push(envelope.result);
+    if (!released) { released = true; f.hold.clear(); }
+  }
+  expect(frames[0]!.task.id).toBe(id);
+  expect(["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"]).toContain(frames[0]!.task.status.state);
+  expect(frames.slice(1).every(r => r.statusUpdate !== undefined || r.artifactUpdate !== undefined)).toBe(true);
+  expect(frames.at(-1)!.statusUpdate.status.state).toBe("TASK_STATE_COMPLETED");
+  expect(frames.filter(r => r.artifactUpdate).map(r => textOfParts(r.artifactUpdate.artifact))).toEqual([FINAL]);
+  for (const r of frames) noKind(r);
+  // The task is finished now: the SDK refuses to subscribe (-32004), as an error frame on the stream.
+  const late = [] as unknown[];
+  for await (const frame of sseEvents(await rpcPost(rpcUrl, "SubscribeToTask", { id }, f.auth(), 12))) late.push(frame);
+  expect(late).toHaveLength(1);
+  expect((late[0] as { id: number; error: { code: number } })).toMatchObject({ id: 12, error: { code: -32004 } });
+  // Another key cannot subscribe to it at all.
+  const foreign = [] as unknown[];
+  for await (const frame of sseEvents(await rpcPost(rpcUrl, "SubscribeToTask", { id }, f.auth("vlu_token-b"), 13))) foreign.push(frame);
+  expect((foreign[0] as { error: { code: number } }).error.code).toBe(-32001);
+}, 60_000);
+
+test("b7 ListTasks on the raw wire: paging, filters and per-key isolation", async () => {
+  const f = await inboundFixture();
+  const { rpcUrl } = await f.discover();
+  const submit = async (token: string, text: string, contextId?: string) =>
+    (await streamUntil(await rpcPost(rpcUrl, "SendStreamingMessage", { message: wireMessage(text, contextId ? { contextId } : {}) }, f.auth(token))))[0]!.task as { id: string; contextId: string };
+  const mine = [await submit("vlu_token-a", "MARK-8 one"), await submit("vlu_token-a", "MARK-8 two", "ctx-shared"), await submit("vlu_token-a", "MARK-8 three")];
+  const theirs = [await submit("vlu_token-b", "MARK-8 other")];
+  const list = async (token: string, params: Record<string, unknown>) => ((await (await rpcPost(rpcUrl, "ListTasks", params, f.auth(token), 21)).json()) as any);
+  const page1 = await list("vlu_token-a", { pageSize: 2 });
+  expect(page1).toMatchObject({ jsonrpc: "2.0", id: 21 });
+  expect(Object.keys(page1.result).sort()).toEqual(expect.arrayContaining(["nextPageToken", "pageSize", "tasks", "totalSize"]));
+  expect(page1.result.tasks).toHaveLength(2);
+  expect(page1.result.pageSize).toBe(2);
+  expect(page1.result.totalSize).toBe(3);
+  expect(page1.result.nextPageToken).not.toBe("");
+  const page2 = await list("vlu_token-a", { pageSize: 2, pageToken: page1.result.nextPageToken });
+  expect(page2.result.tasks).toHaveLength(1);
+  expect(page2.result.nextPageToken ?? "").toBe("");
+  const listed = [...page1.result.tasks, ...page2.result.tasks].map((t: { id: string }) => t.id).sort();
+  expect(listed).toEqual(mine.map(t => t.id).sort());
+  for (const t of [...page1.result.tasks, ...page2.result.tasks]) { noKind(t); expect(t.artifacts ?? []).toEqual([]); } // artifacts are left out unless asked for
+  // Filters.
+  const byContext = await list("vlu_token-a", { contextId: "ctx-shared" });
+  expect(byContext.result.tasks.map((t: { id: string }) => t.id)).toEqual([mine[1]!.id]);
+  const done = await list("vlu_token-a", { status: "TASK_STATE_COMPLETED" });
+  expect(done.result.tasks).toHaveLength(3);
+  expect((await list("vlu_token-a", { status: "TASK_STATE_WORKING" })).result.tasks).toHaveLength(0);
+  const withArtifacts = await list("vlu_token-a", { includeArtifacts: true, pageSize: 1 });
+  expect(withArtifacts.result.tasks[0].artifacts.map(textOfParts)).toEqual([FINAL]);
+  // The other key sees only its own task, and none of ours.
+  const other = await list("vlu_token-b", {});
+  expect(other.result.tasks.map((t: { id: string }) => t.id)).toEqual([theirs[0]!.id]);
+  expect(other.result.totalSize).toBe(1);
+  // Bad parameters are -32602-class errors, not an empty list.
+  expect((await list("vlu_token-a", { pageSize: 0 })).error.code).toBeLessThan(0);
 }, 60_000);
