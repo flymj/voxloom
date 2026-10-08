@@ -62,6 +62,9 @@ export interface PersonalTaskView {
 export interface PersonalCollaborationView {
   parent: { callId: string; parentRequestId: string; callerAgentId: string } | null;
   children: Array<{ callId: string; childRequestId: string | null; targetAgentId: string; targetOwnerAccountId: string; state: string; depth: number }>;
+  /** Artifact revisions this task may read (own, handed in, returned by its children); metadata only. Optional for older producers. */
+  artifacts?: Array<{ artifactId: string; revisionId: string; kind: "text" | "json" | "file"; name: string; mediaType: string; sizeBytes: number;
+    state: "available" | "expired"; origin: "self" | "child" | "parent" | "external" }> | undefined;
 }
 export type PersonalOperationJson = null | boolean | number | string | PersonalOperationJson[] | { [key: string]: PersonalOperationJson };
 export interface PersonalOperationView {
@@ -298,6 +301,10 @@ export const personalTaskSchema = z.object({
       callId: personalUuidSchema, childRequestId: personalUuidSchema.nullable(), targetAgentId: text(200), targetOwnerAccountId: text(64),
       state: z.enum(["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"]), depth: integer,
     }).strict()).max(64),
+    artifacts: z.array(z.object({
+      artifactId: personalUuidSchema, revisionId: personalUuidSchema, kind: z.enum(["text", "json", "file"]), name: text(200), mediaType: text(120),
+      sizeBytes: integer, state: z.enum(["available", "expired"]), origin: z.enum(["self", "child", "parent", "external"]),
+    }).strict()).max(200).optional(),
   }).strict().optional(),
 }).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
   && (value.question === null || value.status === "waiting_for_input")

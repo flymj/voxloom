@@ -59,6 +59,17 @@ CREATE INDEX agent_artifacts_artifact ON agent_artifacts(artifact_id);
 CREATE INDEX agent_artifacts_user ON agent_artifacts(user_id,producer_request_id);
 `;
 
+/** v12 (additive): artifact description and per-revision read grants (design §6). */
+export const PERSONAL_ARTIFACT_V12_SCHEMA = `
+ALTER TABLE agent_artifacts ADD COLUMN description TEXT NOT NULL DEFAULT '';
+CREATE TABLE agent_artifact_grants (
+  revision_id TEXT NOT NULL REFERENCES agent_artifacts(revision_id), grantee_request_id TEXT NOT NULL,
+  permission TEXT NOT NULL CHECK(permission='read'), source TEXT NOT NULL CHECK(source IN ('producer','call_input','call_result','manual')),
+  call_id TEXT, granted_at INTEGER NOT NULL, revoked_at INTEGER, PRIMARY KEY(revision_id, grantee_request_id)
+);
+CREATE INDEX agent_artifact_grants_grantee ON agent_artifact_grants(grantee_request_id);
+`;
+
 export type PersonalCollaborationErrorCode = "invalid_input" | "not_found" | "conflict" | "terminal";
 export class PersonalCollaborationError extends Error {
   constructor(readonly code: PersonalCollaborationErrorCode) { super(code); this.name = "PersonalCollaborationError"; }

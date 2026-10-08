@@ -90,3 +90,21 @@ test("results are validated and every host failure maps to a fixed model-safe er
     }
   }
 });
+
+test("data and artifacts are forwarded; a malformed artifact reference is invalid input", async () => {
+  const record = run();
+  const seen: unknown[] = [];
+  const provider = createAgentCallCapabilityProvider({ runForClientRequestId: () => record, async invoke(_r, _o, args) { seen.push(args); return status; } });
+  for (const op of ["call", "submit", "send_input"] as const) {
+    const parameters = provider.operations[op]!.parameters as { properties: Record<string, unknown> };
+    expect(parameters.properties.data).toEqual({ type: "object" });
+    expect(parameters.properties.artifacts).toMatchObject({ type: "array", maxItems: 32 });
+  }
+  const extra = { data: { k: 1 }, artifacts: [CALL] };
+  await provider.invoke(context(), "call", { ...callArgs, ...extra });
+  expect(seen).toEqual([{ ...callArgs, ...extra }]);
+  for (const artifacts of [["nope"], Array(33).fill(CALL), [1]]) {
+    await expect(provider.invoke(context(), "submit", { ...callArgs, artifacts })).rejects.toMatchObject({ code: "agent_call_invalid_input" });
+  }
+  expect(seen).toHaveLength(1);
+});
