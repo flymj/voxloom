@@ -695,7 +695,7 @@ export async function startAdminConsole(options: {
           kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })),
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.
-          a2a: { token: (owner, agentId) => {
+          a2a: { publicOrigin: publicOrigin ?? null, token: (owner, agentId) => {
             const ref = `${owner}/${agentId}`;
             if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(owner)) {
               const tenantFile = join(options.paths.root, "users", owner, "credentials.json");

@@ -17,6 +17,7 @@ const messages: Record<AgentCallErrorCode, string> = {
   agent_call_cancelled: "对其他 Agent 的调用已取消。",
   agent_call_timed_out: "对其他 Agent 的调用超时。",
   agent_call_failed: "对其他 Agent 的调用失败。",
+  agent_call_artifact_too_large: "文件太大，无法发送给外部 Agent（未配置公网地址时最大 8 MiB）。",
 };
 export function agentCallRefusalMessage(code: AgentCallErrorCode): string { return messages[code]; }
 function refusal(code: AgentCallErrorCode): inProcess.HostCapabilityError {

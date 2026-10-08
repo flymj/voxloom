@@ -241,7 +241,9 @@ export interface PersonalToolsServiceOptions {
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
   agentCalls?: { callableAgents: (userId: string) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
-    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean; /** Polling cadence override (tests). */ pollMs?: number } };
+    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean; /** Polling cadence override (tests). */ pollMs?: number;
+      /** Explicitly configured public origin of this deployment; files for remote Agents go out as download links on it, else inline (<= 8 MiB). */
+      publicOrigin?: string | null; /** DNS lookup override for the address policy (tests). */ netResolve?: (hostname: string) => Promise<string[]> } };
   /** Collaboration artifacts (agent_artifacts). On by default whenever agentCalls is on; bytes live under `<platformRoot>/artifacts`. */
   agentArtifacts?: { platformRoot?: string };
   /**
@@ -488,12 +490,14 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
-        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), onChange: callId => this.#agentCalls?.wake(callId) });
+        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), ...(a2a.netResolve === undefined ? {} : { netResolve: a2a.netResolve }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
       if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
       this.#agentCalls = new AgentCallCoordinator({
         store: this.#store.collaboration(), callableAgents: callable, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
+        ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
+          issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
         startChild: async ({ userId, parent, callId, target, message }) => {
           const entry = callable(userId).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
           if (entry === undefined) return fail("NOT_FOUND");
@@ -856,6 +860,8 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Revisions a task published (the inbound A2A projection announces them); empty without the artifact store. */
   artifactsFor(requestId: string): ReturnType<ArtifactStore["listByProducer"]> { return this.#artifacts === null ? [] : this.#artifacts.listByProducer(requestId); }
+  /** The managed artifact store (null when collaboration is off); host-only, never reachable from a run. */
+  artifactStore(): ArtifactStore | null { return this.#artifacts; }
   /** Bytes of an available revision for a capability link; null when it is gone. */
   artifactForLink(revisionId: string): ReturnType<ArtifactStore["readForLink"]> | null {
     try { return this.#artifacts?.readForLink(revisionId) ?? null; } catch { return null; }

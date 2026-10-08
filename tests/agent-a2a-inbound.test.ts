@@ -1,7 +1,7 @@
 // S3-E: inbound A2A endpoint end to end. Real in-process RuntimeHost + PersonalToolsService + control store; the model and the
 // driver are scripted. The server is mounted on Bun.serve and driven by the SDK client over real HTTP/SSE.
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -24,7 +24,9 @@ const identity = { subjectId: "person", organizationId: "org", displayName: "Ali
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-type Step = { tool: "personal" | "ask" | "publish"; args: Record<string, unknown> };
+type Step = { tool: "personal" | "ask" | "publish" | "list" | "read"; args: Record<string, unknown> | ((input: string) => Record<string, unknown>) };
+/** The n-th (default last) revision_id the task input names ("可读取的产物：<name> revision_id=<id>"). */
+const lastRevision = (input: string): Record<string, unknown> => ({ revision_id: [...input.matchAll(/revision_id=([0-9a-f-]{36})/g)].at(-1)![1], materialize: true });
 const ASK: Step = { tool: "ask", args: { prompt: "Which project?" } };
 const CREATE: Step = { tool: "personal", args: { actionId: "dws.todo.self.create", arguments: { title: "Review" } } };
 const FINAL = "Final answer for the client.";
@@ -54,11 +56,14 @@ async function fixture() {
     schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
     catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
   }));
-  const scripts: Record<string, Step[]> = { "MARK-4": [ASK], "MARK-8": [CREATE], "MARK-9": [
+  const scripts: Record<string, Step[]> = { "MARK-4": [ASK], "MARK-8": [CREATE], "MARK-22": [], "MARK-20": [{ tool: "list", args: {} }, { tool: "read", args: lastRevision }], "MARK-21": [ASK, { tool: "read", args: lastRevision }], "MARK-9": [
     { tool: "publish", args: { kind: "json", name: "findings", description: "structured findings", data: { open: 2, hosts: ["a", "b"] }, source: { machine: "m1" } } },
     { tool: "publish", args: { kind: "file", name: "evidence.bin", media_type: "application/x-voxloom-test", path: "out/evidence.bin" } },
   ] };
   const hold = new Set<string>();
+  /** What the scripted model saw: the latest request text and tool results per marker, and the bytes of every materialized file. */
+  const seen = { input: {} as Record<string, string>, results: [] as string[], files: [] as string[] };
+  const flags = { loopback: false };
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       // The run workspace is allocated by the service; seed the file a "publish" step reads (as personal-task-flow does).
@@ -68,13 +73,22 @@ async function fixture() {
       const marker = /MARK-\d+/u.exec(text)?.[0];
       if (marker === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
       for (let i = 0; i < 400 && hold.has(marker) && (request as { signal?: AbortSignal }).signal?.aborted !== true; i += 1) await Bun.sleep(25);
-      const index = request.messages.filter(m => m.role === "tool").length;
+      seen.input[marker] = text;
+      const toolResults = request.messages.filter(m => m.role === "tool").map(m => typeof m.content === "string" ? m.content : JSON.stringify(m.content));
+      seen.results.splice(0, seen.results.length, ...toolResults);
+      const index = toolResults.length;
+      for (const result of toolResults) {
+        const rel = /"path"\s*:\s*"([^"]+)"/u.exec(result)?.[1];
+        if (rel === undefined) continue;
+        const base = join(paths.resourceWorkspacesDir, "personal");
+        try { for (const dir of readdirSync(base)) { try { seen.files.push(readFileSync(join(base, dir, "runtime-root", rel), "utf8")); } catch { /* other task's workspace */ } } } catch { /* none */ }
+      }
       const step = scripts[marker]?.[index];
       if (step !== undefined) {
         const names = request.tool_schemas.map(schemaName);
-        const name = step.tool === "ask" ? "ask_user_question" : step.tool === "publish" ? names.find(n => flat(n) === "agentartifactspublish") : names.find(n => n.startsWith("personal_tools_execute"));
+        const name = step.tool === "ask" ? "ask_user_question" : step.tool === "publish" || step.tool === "list" || step.tool === "read" ? names.find(n => flat(n) === `agentartifacts${step.tool}`) : names.find(n => n.startsWith("personal_tools_execute"));
         expect(name).toBeDefined();
-        yield* toolCall(name!, step.args, `call-${marker}-${index}`);
+        yield* toolCall(name!, typeof step.args === "function" ? step.args(text) : step.args, `call-${marker}-${index}`);
         return;
       }
       // The answer arrives in three deltas: a partial body must never reach the wire.
@@ -121,6 +135,7 @@ async function fixture() {
   let server: A2aInboundServer | null = null;
   const makeServer = (base: string) => new A2aInboundServer({
     origin: base, service, store: service.a2aInbound(), publishedTtlMs: 0, pollMs: 40,
+    get allowInsecureLoopback() { return flags.loopback; },
     authenticate: request => tokens[/^Bearer (\S+)$/u.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""] ?? null,
     resolveAgent: () => view(),
     publishedAgent: id => id === agent.agentId && published.value ? { ownerAccountId: USER, view: view() } : null,
@@ -159,7 +174,7 @@ async function fixture() {
     throw new Error("timeout: " + (await service.task(USER, id)).status);
   };
   const inbound = service.a2aInbound();
-  return { service, side, agent, scripts, hold, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens, restart };
+  return { service, side, agent, scripts, hold, seen, flags, driverCalls, published, base, rpcUrl, clientFor, message, request, until, inbound, server: server!, tokens, restart };
 }
 
 const kindOf = (ev: StreamResponse): string => {
@@ -519,4 +534,107 @@ test("17 restart: a row whose admission never recorded a personal task becomes R
   expect(await stateOfTask(client, "orphan-1")).toBe("TASK_STATE_REJECTED");
   expect(f.inbound.get("orphan-1")!.terminalProjected).toBe(true);
   expect(f.inbound.get("parked-1")).toMatchObject({ state: "TASK_STATE_INPUT_REQUIRED", terminalProjected: false });
+}, 60_000);
+
+// ---------------------------------------------------------------- H2 inbound files
+
+const filePart = (content: { $case: "raw"; value: Buffer } | { $case: "url"; value: string }, filename: string, mediaType: string): Message["parts"][number] =>
+  ({ content, metadata: undefined, filename, mediaType });
+const withParts = (f: Awaited<ReturnType<typeof fixture>>, text: string, ...files: Message["parts"]): Message => {
+  const base = f.message(text);
+  return { ...base, parts: [...(text === "" ? [] : base.parts), ...files] };
+};
+const CSV = "host,threads\nweb-1,812\nweb-2,40\n";
+function fileServer() {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
+    const path = new URL(request.url).pathname;
+    seenAuth.push(request.headers.get("authorization"));
+    if (path === "/ok.csv") return new Response(CSV, { headers: { "Content-Type": "text/csv; charset=utf-8" } });
+    if (path === "/redirect") return new Response(null, { status: 302, headers: { Location: "/ok.csv" } });
+    return new Response("no", { status: 404 });
+  } });
+  cleanups.push(() => server.stop(true));
+  return { base: `http://127.0.0.1:${server.port}` };
+}
+const seenAuth: Array<string | null> = [];
+const revisionsOf = (f: Awaited<ReturnType<typeof fixture>>, requestId: string) => f.service.artifactStore()!.list(requestId, { limit: 50 });
+
+test("18 a raw file part is imported: the Agent lists and reads it; the revision is external and produced by the A2A task", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const done = await client.sendMessage(f.request(withParts(f, "MARK-20 analyse the samples",
+    filePart({ $case: "raw", value: Buffer.from(CSV) }, "../samples.csv", "text/csv"))));
+  const task = done as Task;
+  expect(TaskState[task.status!.state]).toBe("TASK_STATE_COMPLETED");
+  const row = f.inbound.get(task.id)!;
+  expect(f.seen.input["MARK-20"]).toContain("可读取的产物：samples.csv revision_id=");
+  expect(f.seen.results.join("\n")).toContain("samples.csv"); // agent_artifacts.list saw it
+  expect(f.seen.files).toContain(CSV); // agent_artifacts.read(materialize) delivered the bytes
+  const [rev] = revisionsOf(f, row.requestId!);
+  expect(rev).toMatchObject({ name: "samples.csv", mediaType: "text/csv", kind: "file", producerRequestId: task.id, callId: null });
+  expect(rev!.source).toMatchObject({ remote: { task_id: task.id } });
+  expect(f.service.artifactStore()!.toView(rev!, row.requestId!).origin).toBe("external");
+  // the imported file is the client's input, not the task's output: it is not announced back
+  expect((task.artifacts ?? []).map(a => a.name)).toEqual(["result"]);
+}, 60_000);
+
+test("19 a url file part under the loopback opt-in is fetched without credentials; without it the part is an external reference and the task still runs", async () => {
+  const f = await fixture();
+  const files = fileServer();
+  const client = await f.clientFor("vlu_token-a");
+  f.flags.loopback = true;
+  const ok = await client.sendMessage(f.request(withParts(f, "MARK-20 use the url", filePart({ $case: "url", value: `${files.base}/ok.csv?sig=SECRET` }, "", ""))));
+  expect(TaskState[(ok as Task).status!.state]).toBe("TASK_STATE_COMPLETED");
+  const [rev] = revisionsOf(f, f.inbound.get((ok as Task).id)!.requestId!);
+  expect(rev).toMatchObject({ name: "attachment-1", mediaType: "text/csv" });
+  expect(f.seen.files).toContain(CSV);
+  expect(seenAuth.every(value => value === null)).toBe(true);
+  expect(JSON.stringify(rev!.source)).not.toContain("SECRET"); // the query string is never kept
+
+  f.flags.loopback = false;
+  const before = seenAuth.length;
+  const refused = await client.sendMessage(f.request(withParts(f, "MARK-22 same url", filePart({ $case: "url", value: `${files.base}/ok.csv` }, "x.csv", "text/csv"))));
+  expect(TaskState[(refused as Task).status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(seenAuth.length).toBe(before); // not even requested
+  expect(revisionsOf(f, f.inbound.get((refused as Task).id)!.requestId!)).toEqual([]);
+  expect(f.seen.input["MARK-22"]).toContain("外部引用（未导入）：x.csv");
+}, 60_000);
+
+test("20 a redirecting url is not followed", async () => {
+  const f = await fixture();
+  const files = fileServer();
+  f.flags.loopback = true;
+  const client = await f.clientFor("vlu_token-a");
+  const task = await client.sendMessage(f.request(withParts(f, "MARK-22 redirect", filePart({ $case: "url", value: `${files.base}/redirect` }, "r.csv", "text/csv")))) as Task;
+  expect(TaskState[task.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(revisionsOf(f, f.inbound.get(task.id)!.requestId!)).toEqual([]);
+  expect(f.seen.input["MARK-22"]).toContain("外部引用（未导入）：r.csv");
+}, 60_000);
+
+test("21 an oversize raw part is only a reference next to text; alone it rejects the message", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const big = Buffer.alloc(8 * 1024 * 1024 + 1);
+  const withText = await client.sendMessage(f.request(withParts(f, "MARK-22 big file", filePart({ $case: "raw", value: big }, "big.bin", "application/octet-stream")))) as Task;
+  expect(TaskState[withText.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(revisionsOf(f, f.inbound.get(withText.id)!.requestId!)).toEqual([]);
+  expect(f.seen.input["MARK-22"]).toContain("外部引用（未导入）：big.bin");
+  const alone = await client.sendMessage(f.request(withParts(f, "", filePart({ $case: "raw", value: big }, "big.bin", "application/octet-stream")))) as Task;
+  expect(TaskState[alone.status!.state]).toBe("TASK_STATE_REJECTED");
+  expect(textOf(alone.status!.message)).toBe("附件无法导入且没有文字说明");
+  expect(f.inbound.get(alone.id)!.requestId).toBeNull();
+}, 60_000);
+
+test("22 a reply with a raw part on an INPUT_REQUIRED task: the resumed task can read the new revision", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const first = await collect(client.sendMessageStream(f.request(f.message("MARK-21 need data"))));
+  expect(kindOf(first.at(-1)!)).toBe("status:TASK_STATE_INPUT_REQUIRED");
+  const task = first.find(e => e.payload?.$case === "task")!.payload!.value as Task;
+  const second = await client.sendMessage(f.request({ ...withParts(f, "here it is", filePart({ $case: "raw", value: Buffer.from(CSV) }, "answer.csv", "text/csv")), taskId: task.id, contextId: task.contextId })) as Task;
+  expect(TaskState[second.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(f.seen.files).toContain(CSV);
+  const row = f.inbound.get(task.id)!;
+  const [rev] = revisionsOf(f, row.requestId!);
+  expect(rev).toMatchObject({ name: "answer.csv", producerRequestId: task.id });
 }, 60_000);

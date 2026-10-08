@@ -27,6 +27,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 // ---------------------------------------------------------------- reference A2A peer
+const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const textOf = (m: Message | undefined): string => (m?.parts ?? []).map(p => p.content?.$case === "text" ? p.content.value : "").join("");
 const reply = (ctx: RequestContext, text: string): Message => ({ messageId: randomUUID(), contextId: ctx.contextId, taskId: ctx.taskId, role: Role.ROLE_AGENT,
   parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }], metadata: undefined, extensions: [], referenceTaskIds: [] });
@@ -154,7 +155,7 @@ const callIdOf = (results: string[]): string => {
   return found[1]!;
 };
 
-async function fixture(options: { remotes: CallableAgent[]; token?: () => string | null; pollMs?: number }) {
+async function fixture(options: { remotes: CallableAgent[]; token?: () => string | null; pollMs?: number; publicOrigin?: string | null; netResolve?: (hostname: string) => Promise<string[]> }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-a2a-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
@@ -185,7 +186,8 @@ async function fixture(options: { remotes: CallableAgent[]; token?: () => string
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: {
       callableAgents: () => [{ ownerAccountId: USER, agentId: created.agentId, revision: created.revision, name: "Alpha", summary: "alpha", maxTaskRuntimeSeconds: 300 }, ...options.remotes],
-      a2a: { token: options.token ?? (() => "secret-token"), allowInsecureLoopback: true, ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }) },
+      a2a: { token: options.token ?? (() => "secret-token"), allowInsecureLoopback: true, ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
+        ...(options.publicOrigin === undefined ? {} : { publicOrigin: options.publicOrigin }), ...(options.netResolve === undefined ? {} : { netResolve: options.netResolve }) },
     },
     execution: {
       paths,
@@ -203,16 +205,22 @@ async function fixture(options: { remotes: CallableAgent[]; token?: () => string
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  const current = { id: "" };
   const run = async (steps: Step[]) => {
     script.steps = steps;
     const task = await service.createTask(USER, { agent: { ownerAccountId: USER, agentId: created.agentId, revision: created.revision }, input: "go", idempotencyKey: randomUUID() });
     const id = task.request.requestId;
+    current.id = id;
     let view: PersonalTaskView = task;
     for (let i = 0; i < 1200; i += 1) { view = await service.task(USER, id); if (view.status === "completed" || view.status === "failed") break; await Bun.sleep(25); }
     expect(view.status).toBe("completed");
     return { id, calls: side.collaboration().listByParent(USER, id), results: lastResults.value };
   };
-  return { run, refsOf: (callId: string) => side.collaboration().get(USER, callId)?.externalRefs ?? [] };
+  // A file revision owned by the running parent task (call it from a step's args function: the task exists by then).
+  const publishFile = (name: string, bytes: Uint8Array, mediaType: string): string => service.artifactStore()!.publish({
+    userId: USER, producerRequestId: current.id, kind: "file", name, mediaType, content: { bytes, sha256: sha256(bytes) }, now: Date.now() }).revisionId;
+  return { run, service, publishFile, refsOf: (callId: string) => side.collaboration().get(USER, callId)?.externalRefs ?? [],
+    messagesOf: (callId: string) => side.collaboration().listMessages(USER, callId, 50) };
 }
 
 const remoteAgent = (agentId: string, cardUrl: string, auth: "none" | "bearer" = "none"): CallableAgent =>
@@ -418,19 +426,139 @@ test("11 the artifacts argument forwards a readable json revision to the remote 
   expect(parts[2]).toMatchObject({ content: { $case: "text", value: "remember this" }, filename: "notes" });
 }, 60_000);
 
-test("12 a file revision cannot be handed to an external Agent in this slice (agent_call_not_permitted); unreadable ones neither", async () => {
-  const revision = "33333333-3333-4333-8333-333333333333";
-  const make = (kind: "file" | "text") => new AgentCallCoordinator({
+// Coordinator over fakes: refusals that happen before any state exists, without real files.
+function coordinatorOver(describe: () => Record<string, unknown>, outboundFiles?: { publicOrigin: string | null; issueLink: () => string }) {
+  const sent: Array<{ attachments?: unknown[] }> = [];
+  const coordinator = new AgentCallCoordinator({
     store: null as never, callableAgents: () => [{ ownerAccountId: USER, agentId: "r", revision: 1, name: "r", summary: "", maxTaskRuntimeSeconds: 300, kind: "a2a", a2aCardUrl: "http://127.0.0.1:1/c" }],
     startChild: async () => { throw new Error("unused"); }, replyChild: async () => undefined, cancelChild: async () => undefined,
-    remote: { start: async () => undefined, sendInput: async () => undefined, cancel: async () => undefined },
-    artifacts: { canRead: () => true, describe: () => ({ kind, name: "n", sizeBytes: 1 }) as never, grant: () => undefined, listByProducer: () => [],
-      readText: () => ({ record: {} as never, text: "t" }), readJson: () => ({ record: {} as never, data: {} }) },
+    remote: { start: async input => { sent.push(input); }, sendInput: async () => undefined, cancel: async () => undefined },
+    ...(outboundFiles === undefined ? {} : { outboundFiles }),
+    artifacts: { canRead: () => true, describe: () => describe() as never, grant: () => undefined, listByProducer: () => [],
+      readText: () => ({ record: {} as never, text: "t" }), readJson: () => ({ record: {} as never, data: {} }), readBytes: () => ({ record: {} as never, bytes: new Uint8Array() }) },
   });
   const parent = { userId: USER, requestId: "req", agent: { ownerAccountId: USER, agentId: "a" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true };
-  const invoke = (c: AgentCallCoordinator) => c.port(parent).invoke("submit", { target: { agent_id: "r", owner_account_id: USER }, message: "m", artifacts: [revision] }, { toolCallId: "t1", signal: new AbortController().signal, deadlineAt: null });
-  await expect(invoke(make("file"))).rejects.toMatchObject({ code: "agent_call_not_permitted" });
+  const invoke = (revisions: string[]) => coordinator.port(parent).invoke("submit", { target: { agent_id: "r", owner_account_id: USER }, message: "m", artifacts: revisions },
+    { toolCallId: "t1", signal: new AbortController().signal, deadlineAt: null });
+  return { invoke, sent };
+}
+const REV_A = "33333333-3333-4333-8333-333333333333", REV_B = "44444444-4444-4444-8444-444444444444";
+
+test("12 a revision imported from another peer is never forwarded outbound (agent_call_not_permitted), whatever its kind", async () => {
+  for (const kind of ["file", "text", "json"]) {
+    const c = coordinatorOver(() => ({ kind, name: "n", mediaType: "application/octet-stream", sizeBytes: 1, source: { remote: { cardUrl: "https://x.example.test/c" } } }));
+    await expect(c.invoke([REV_A])).rejects.toMatchObject({ code: "agent_call_not_permitted" });
+    expect(c.sent).toHaveLength(0);
+  }
 });
+
+test("12c without a public origin files go inline, bounded to 8 MiB per message: more is agent_call_artifact_too_large and nothing is created", async () => {
+  const big = coordinatorOver(() => ({ kind: "file", name: "n", mediaType: "application/octet-stream", sizeBytes: AGENT_ARTIFACT_LIMITS.fileMaxBytes + 1 }));
+  await expect(big.invoke([REV_A])).rejects.toMatchObject({ code: "agent_call_artifact_too_large" });
+  // Two files that fit alone but not together.
+  const two = coordinatorOver(() => ({ kind: "file", name: "n", mediaType: "application/octet-stream", sizeBytes: 5 * 1024 * 1024 }));
+  await expect(two.invoke([REV_A, REV_B])).rejects.toMatchObject({ code: "agent_call_artifact_too_large" });
+  expect(two.sent).toHaveLength(0);
+});
+
+test("12a with a public origin a file revision goes out as a url part bound to a one-revision download link", async () => {
+  const p = peer({ streaming: false });
+  const ORIGIN = "https://voxloom.example.test";
+  const f = await fixture({ remotes: [remoteAgent("remote-echo", p.cardUrl)], publicOrigin: ORIGIN });
+  const bytes = Buffer.from("name,qty\nwidget,3\n");
+  let revisionId = "";
+  const { calls } = await f.run([
+    { tool: "art_list", args: { limit: 1 } },
+    { tool: "call", args: () => { revisionId = f.publishFile("report.csv", bytes, "text/csv"); return { target: to("remote-echo"), message: MSG, artifacts: [revisionId] }; } },
+  ]);
+  expect(calls[0]).toMatchObject({ state: "completed" });
+  const parts = p.executor.receivedParts[0]!;
+  expect(parts).toHaveLength(2);
+  const part = parts[1]!;
+  expect(part).toMatchObject({ filename: "report.csv", mediaType: "text/csv" });
+  expect(part.content?.$case).toBe("url");
+  const url = part.content?.$case === "url" ? part.content.value : "";
+  const match = new RegExp(`^${ORIGIN.replace(/\./g, "\\.")}/a2a/artifacts/([A-Za-z0-9_-]{43})$`).exec(url);
+  expect(match).not.toBeNull();
+  const link = f.service.a2aArtifactLinks().resolve(match![1]!, Date.now());
+  expect(link).toEqual({ revisionId, clientTokenId: `outbound:${calls[0]!.callId}` });
+  // The log names the attachment (never the link or the bytes).
+  const log = f.messagesOf(calls[0]!.callId).map(m => m.text).join("\n");
+  expect(log).toContain(`附件：report.csv revision_id=${revisionId}（url）`);
+  expect(log).not.toContain("/a2a/artifacts/");
+}, 60_000);
+
+test("12b without a public origin a file revision goes out as a raw part with the exact bytes, media type and file name", async () => {
+  const p = peer({ streaming: false });
+  const f = await fixture({ remotes: [remoteAgent("remote-echo", p.cardUrl)], publicOrigin: null });
+  const bytes = Buffer.alloc(300 * 1024); for (let i = 0; i < bytes.length; i += 1) bytes[i] = (i * 31 + 7) & 255;
+  let revisionId = "";
+  const { calls } = await f.run([
+    { tool: "art_list", args: { limit: 1 } },
+    { tool: "call", args: () => { revisionId = f.publishFile("blob.bin", bytes, "application/x-blob"); return { target: to("remote-echo"), message: MSG, artifacts: [revisionId] }; } },
+  ]);
+  expect(calls[0]).toMatchObject({ state: "completed" });
+  const part = p.executor.receivedParts[0]![1]!;
+  expect(part).toMatchObject({ filename: "blob.bin", mediaType: "application/x-blob" });
+  expect(part.content?.$case).toBe("raw");
+  const got = part.content?.$case === "raw" ? new Uint8Array(part.content.value) : new Uint8Array();
+  expect(sha256(got)).toBe(sha256(bytes));
+  expect(got.byteLength).toBe(bytes.byteLength);
+  expect(f.messagesOf(calls[0]!.callId).map(m => m.text).join("\n")).toContain(`附件：blob.bin revision_id=${revisionId}（raw）`);
+}, 60_000);
+
+// ---------------------------------------------------------------- H2 address policy (outbound)
+test("17 a card on a name that resolves to a private address is refused as remote_card_invalid and nothing else is fetched", async () => {
+  const seen: string[] = [];
+  const f = await fixture({ remotes: [remoteAgent("remote-echo", "https://peer.example.test/.well-known/agent-card.json")],
+    netResolve: async host => { seen.push(host); return ["10.0.0.5"]; } });
+  const { calls } = await f.run([{ tool: "call", args: { target: to("remote-echo"), message: MSG } }]);
+  expect(calls[0]).toMatchObject({ state: "failed", reason: "remote_card_invalid", remoteTaskId: null });
+  expect(seen).toContain("peer.example.test");
+}, 60_000);
+
+test("17b a card whose JSON-RPC endpoint resolves privately fails remote_unreachable: the request is never sent, so it is not 'unknown'", async () => {
+  const p = peer({ streaming: false });
+  const r = await restartRig();
+  const rewrite: typeof fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = String(typeof input === "string" || input instanceof URL ? input : input.url);
+    const response = await fetch(url.replace("https://peer.example.test", `http://127.0.0.1:${p.port}`), init);
+    if (!url.endsWith("agent-card.json")) return response;
+    const card = await response.json() as { supportedInterfaces: Array<{ url: string }> };
+    for (const entry of card.supportedInterfaces) entry.url = "https://rpc.example.test/a2a";
+    return Response.json(card);
+  }, { preconnect: () => undefined }) as typeof fetch;
+  const resolved: string[] = [];
+  const adapter = r.adapter({ fetch: rewrite, netResolve: async host => { resolved.push(host); return host === "peer.example.test" ? ["93.184.216.34"] : ["192.168.1.10"]; } });
+  const c = r.call("https://peer.example.test/.well-known/agent-card.json");
+  await c.start(adapter, "echo me");
+  expect(r.get(c.callId)).toMatchObject({ state: "failed", reason: "remote_unreachable", remoteTaskId: null });
+  expect(resolved).toContain("rpc.example.test");
+  expect(p.executor.received).toEqual([]);
+}, 60_000);
+
+test("17c a url artifact part is not downloaded once its host no longer passes the policy; it stays an external reference", async () => {
+  const p = peer({ streaming: false });
+  p.executor.urls = { same: "https://peer.example.test/files/x", httpsOther: "https://10.0.0.5/files/y", httpOther: "http://169.254.169.254/files/z" };
+  const r = await restartRig();
+  const rewrite: typeof fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+    fetch(String(typeof input === "string" || input instanceof URL ? input : input.url).replace("https://peer.example.test", `http://127.0.0.1:${p.port}`), init), { preconnect: () => undefined }) as typeof fetch;
+  const sink = { publish: () => ({ revisionId: randomUUID() }) as never };
+  // Every policy lookup is a fresh one (the clock jumps past the cache TTL); the name is public for the card and private afterwards.
+  let clock = Date.now(), lookups = 0;
+  const adapter = r.adapter({ artifacts: sink, fetch: rewrite, now: () => (clock += 61_000), netResolve: async () => (++lookups === 1 ? ["93.184.216.34"] : ["10.9.9.9"]) });
+  const c = r.call("https://peer.example.test/.well-known/agent-card.json", Date.now() + 2e9);
+  await c.start(adapter, "arts please");
+  await r.until(c.callId, "completed");
+  expect(p.fileHits).toEqual([]);
+  expect(r.get(c.callId).externalRefs.map(ref => ref.name)).toContain("same.bin");
+  // Control: with a public answer the very same part is fetched, so the refusal above is the policy and nothing else.
+  const open = r.adapter({ artifacts: sink, fetch: rewrite, netResolve: async () => ["93.184.216.34"] });
+  const d = r.call("https://peer.example.test/.well-known/agent-card.json");
+  await d.start(open, "arts please");
+  await r.until(d.callId, "completed");
+  expect(p.fileHits.map(hit => hit.path)).toEqual(["/files/x"]);
+}, 60_000);
 
 // ---------------------------------------------------------------- H1 restart resilience (outbound)
 // A restart is simulated without killing the process: the first adapter forgets a call (dropEntry) or a fresh adapter is built over the same store.
@@ -441,7 +569,7 @@ async function restartRig() {
   cleanups.push(() => { control.close(); rmSync(root, { recursive: true, force: true }); });
   const woken: string[] = [];
   const adapters: A2aCallAdapter[] = [];
-  const adapter = (over: { now?: () => number } = {}) => {
+  const adapter = (over: Partial<ConstructorParameters<typeof A2aCallAdapter>[0]> = {}) => {
     const created = new A2aCallAdapter({ store, token: () => "secret-token", allowInsecureLoopback: true, pollMs: 30, onChange: id => woken.push(id), ...over });
     adapters.push(created); cleanups.push(() => created.close());
     return created;
