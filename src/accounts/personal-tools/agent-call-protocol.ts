@@ -72,11 +72,14 @@ export const agentCallArgsSchemas = {
 
 /** What the caller learns about an artifact its callee published or returned: metadata only, read through agent_artifacts. */
 export const agentCallArtifactRefSchema = z.object({
-  artifact_id: z.string().uuid(), revision_id: z.string().uuid(), kind: z.enum(["text", "json", "file"]),
+  artifact_id: z.string().uuid().optional(), revision_id: z.string().uuid().optional(), kind: z.enum(["text", "json", "file"]),
   name: z.string().min(1).max(200), media_type: z.string().min(3).max(120), size_bytes: z.number().int().min(0),
-  /** True for something a remote Agent returned that was NOT saved: there is no revision behind the ids, so it cannot be read; `url` is only the remote https address. */
+  /** True for something a remote Agent returned that was NOT saved: there is no revision, so both ids are absent (a placeholder id would invite agent_artifacts.read); `url` is only the remote https address. */
   external_reference: z.literal(true).optional(), url: z.string().url().max(2_048).optional(),
-}).strict();
+}).strict().superRefine((ref, ctx) => {
+  const ids = [ref.artifact_id, ref.revision_id].filter(id => id !== undefined).length;
+  if (ref.external_reference === true ? ids !== 0 : ids !== 2) ctx.addIssue({ code: "custom", message: "artifact_id/revision_id are required unless external_reference, and forbidden with it" });
+});
 
 export const agentCallInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("list"), args: agentCallArgsSchemas.list }).strict(),
@@ -92,6 +95,8 @@ export type AgentCallInvocation = z.infer<typeof agentCallInvocationSchema>;
 const short = z.string().max(400);
 export const agentCallTargetViewSchema = z.object({
   agent_id: agentId, owner_account_id: accountId, name: short, summary: short,
+  /** How long one run of the target may take at most; the caller sizes wait_seconds from it. */
+  max_task_runtime_seconds: z.number().int().min(1),
 }).strict();
 export const agentCallListResultSchema = z.object({ targets: z.array(agentCallTargetViewSchema).max(256) }).strict();
 
@@ -133,5 +138,6 @@ export const AGENT_CALL_INSTRUCTION = [
   "agent_call.list 列出你当前可调用的 Agent；agent_call.call 把一项明确的任务交给某个 Agent 并等待结果（可设 wait_seconds）；",
   "返回 still_waiting 时用 agent_call.wait 继续等；返回 input_required 时先根据已有信息用 agent_call.send_input 回答它的问题，答不了再向用户提问；",
   "agent_call.submit 只提交不等待，之后用 agent_call.get / wait 取结果；agent_call.cancel 取消。",
+  "目标的 max_task_runtime_seconds 是它单次运行的时长上限；等待时据此设置 wait_seconds，必要时多次 wait。",
   "每次调用都由系统按你的身份和权限独立检查，调用深度、次数和总预算有限，预算不足时会明确告知；请把子任务写清楚范围、截止要求和完成标准，不要把同一件事重复提交。",
 ].join("");

@@ -719,7 +719,7 @@ test("summary is strict and the agents port is mandatory output-validated", asyn
   expect((await response(f.http, request(f.alice, tasks + "/summary"))).status).toBe(503);
   f.recorder.reply = call => call.method === "taskSummary" ? { all: 1, attention: 1, running: 0 } : undefined;
   expect((await response(f.http, request(f.alice, tasks + "/summary"))).status).toBe(503);
-  const agent = { ownerAccountId: otherId, agentId: "a", revision: 1, name: "A", access: "public", serviceProfile: null, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false };
+  const agent = { ownerAccountId: otherId, agentId: "a", revision: 1, name: "A", access: "public", serviceProfile: null, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: 300 };
   const make = (items: unknown) => new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents: () => items as never });
   expect((await response(make([agent]), request(f.alice, root + "agents"))).status).toBe(200);
   for (const bad of [[{ ...agent, instructions: "x" }], [{ ...agent, modelId: "m" }], [{ ...agent, access: "secret" }], [{ ...agent, revision: -1 }],
@@ -732,7 +732,7 @@ test("summary is strict and the agents port is mandatory output-validated", asyn
 
 test("an oversized agent directory is truncated to 200, own Agents first, in directory order", async () => {
   const f = await fixture();
-  const row = (owner: string, index: number) => ({ ownerAccountId: owner, agentId: "a" + index, revision: 1, name: "A" + index, access: "public", serviceProfile: null, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false });
+  const row = (owner: string, index: number) => ({ ownerAccountId: owner, agentId: "a" + index, revision: 1, name: "A" + index, access: "public", serviceProfile: null, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: 300 });
   const items = [...Array.from({ length: 250 }, (_, index) => row(otherId, index)), row(f.alice.user.userId, 900), row(f.alice.user.userId, 901)];
   const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents: () => items as never });
   const answer = await response(http, request(f.alice, root + "agents"));
@@ -878,7 +878,7 @@ async function scheduleFixture() {
   const store = control.schedules();
   const ownerAccountId = f.bob.user.userId;
   const agents = (userId: string) => userId === f.alice.user.userId
-    ? [{ ownerAccountId, agentId: "assistant", revision: 1, name: "Helper", access: "off" as const, serviceProfile: null, kind: "local" as const, a2aCardUrl: null, a2aAuth: "none" as const, a2aPublished: false }] : [];
+    ? [{ ownerAccountId, agentId: "assistant", revision: 1, name: "Helper", access: "off" as const, serviceProfile: null, kind: "local" as const, a2aCardUrl: null, a2aAuth: "none" as const, a2aPublished: false, maxTaskRuntimeSeconds: 300 }] : [];
   const http = new PersonalHttp({ origin, auth: f.accountHttp, service: f.service, agents, schedules: createSchedulesPort(store) });
   const created = store.create({ userId: f.alice.user.userId, ownerAccountId, agentId: "assistant", message: "m".repeat(300), schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" },
     destination: { kind: "task_page" }, createdFromRequestId: "req-1", now: Date.now() });

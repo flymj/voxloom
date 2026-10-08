@@ -692,7 +692,7 @@ export async function startAdminConsole(options: {
         // agent_call may only reach the Agents the initiator can already use.
         agentCalls: { callableAgents: userId => resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
           name: view.name.slice(0, 400), summary: (view.serviceProfile?.tagline || view.serviceProfile?.specialty || view.serviceProfile?.intro || view.name).slice(0, 400),
-          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth })),
+          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })),
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.
           a2a: { token: (owner, agentId) => {
@@ -833,7 +833,7 @@ export async function startAdminConsole(options: {
             for (const row of catalog?.rows() ?? []) {
               if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || !row.a2aPublished) continue;
               return { ownerAccountId: row.ownerAccountId, view: { ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name,
-                access: row.pzoneAccess, serviceProfile: row.serviceProfile, kind: row.kind, a2aCardUrl: row.a2aCardUrl === "" ? null : row.a2aCardUrl, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished } };
+                access: row.pzoneAccess, serviceProfile: row.serviceProfile, kind: row.kind, a2aCardUrl: row.a2aCardUrl === "" ? null : row.a2aCardUrl, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished, maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds } };
             }
             return null;
           },

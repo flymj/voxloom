@@ -186,7 +186,7 @@ async function outboundFixture(options: { remotes: CallableAgent[]; token?: () =
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: {
-      callableAgents: () => [{ ownerAccountId: USER, agentId: created.agentId, revision: created.revision, name: "Alpha", summary: "alpha" }, ...options.remotes],
+      callableAgents: () => [{ ownerAccountId: USER, agentId: created.agentId, revision: created.revision, name: "Alpha", summary: "alpha", maxTaskRuntimeSeconds: 300 }, ...options.remotes],
       a2a: { token: options.token ?? (() => "secret-token"), allowInsecureLoopback: true },
     },
     execution: {
@@ -218,7 +218,7 @@ async function outboundFixture(options: { remotes: CallableAgent[]; token?: () =
 }
 
 const remoteAgent = (agentId: string, cardUrl: string, auth: "none" | "bearer" = "none"): CallableAgent =>
-  ({ ownerAccountId: USER, agentId, revision: 1, name: agentId, summary: "remote", kind: "a2a", a2aCardUrl: cardUrl, a2aAuth: auth });
+  ({ ownerAccountId: USER, agentId, revision: 1, name: agentId, summary: "remote", maxTaskRuntimeSeconds: 300, kind: "a2a", a2aCardUrl: cardUrl, a2aAuth: auth });
 const to = (agentId: string) => ({ agent_id: agentId, owner_account_id: USER });
 
 test("a1 streaming: working, an artifactUpdate text part, completed; the peer saw A2A-Version 1.0 and the bearer", async () => {
@@ -353,7 +353,7 @@ async function inboundFixture() {
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools });
   cleanups.push(() => { hold.clear(); }, () => host!.close());
   const view = (): PersonalAgentView => ({ ownerAccountId: USER, agentId: agent.agentId, revision: agent.revision, name: "Assistant", access: "off",
-    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops" }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: true });
+    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops" }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: true, maxTaskRuntimeSeconds: 300 });
   const grant = [{ ownerAccountId: USER, agentId: agent.agentId }];
   const tokens: Record<string, A2aClientIdentity> = {
     "vlu_token-a": { tokenId: "tok-a", userId: USER, agents: grant },

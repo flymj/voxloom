@@ -96,7 +96,7 @@ async function fixture() {
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: { callableAgents: () => NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
-      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent` })) },
+      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })) },
     execution: {
       paths,
       inProcessForTests: { runtime: async () => ({
@@ -169,7 +169,7 @@ test("2 replaying the same tool call id starts one child; a different id with th
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-dedup-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
-  const B = { ownerAccountId: USER, agentId: "agent-b", revision: 1, name: "B", summary: "B agent" };
+  const B = { ownerAccountId: USER, agentId: "agent-b", revision: 1, name: "B", summary: "B agent", maxTaskRuntimeSeconds: 300 };
   const started: string[] = [];
   const coordinator = new AgentCallCoordinator({
     store: control.collaboration(), callableAgents: () => [B],
@@ -310,4 +310,6 @@ test("list shows the callable agents except the caller", async () => {
   const listed = f.results("ALPHA").join("");
   for (const other of ["BETA", "GAMMA", "DELTA"] as const) expect(listed).toContain(f.agents[other].agentId);
   expect(listed).not.toContain(f.agents.ALPHA.agentId);
+  // each target states its single-run limit so the caller can size wait_seconds
+  expect(listed).toContain("\"max_task_runtime_seconds\": 300");
 }, 60_000);

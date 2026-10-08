@@ -61,7 +61,10 @@ interface Entry {
   artifacts: Map<string, string[]>;
   /** Remote artifacts being assembled (parts per event) and the ones already queued for import; imports run one after another. */
   pending: Map<string, { name: string; description: string; groups: Part[][] }>;
-  queued: Set<string>; chain: Promise<void>; importing: number;
+  queued: Set<string>;
+  /** Text-only remote artifacts held back until the task is terminal, when the one that merely repeats the answer is dropped. */
+  deferred: Map<string, { name: string; description: string; groups: Part[][] }>;
+  chain: Promise<void>; importing: number;
   abort: AbortController; timer: ReturnType<typeof setTimeout> | undefined;
   /** Set by cancel(): a remote CANCELED then counts as the caller's own cancellation. */
   cancelRequested: boolean; timedOut: boolean; done: boolean;
@@ -73,6 +76,11 @@ interface Entry {
 const textOf = (parts: readonly Part[] | undefined): string =>
   (parts ?? []).map(part => part.content?.$case === "text" ? String(part.content.value ?? "") : "").filter(value => value !== "").join("\n");
 const cap = (value: string, max: number): string => value.length > max ? value.slice(0, max) : value;
+/** Consecutive failed GetTask polls after which the remote counts as unreachable (a success resets the count). */
+export const POLL_MAX_CONSECUTIVE_FAILURES = 5;
+const isTextOnly = (groups: readonly Part[][]): boolean => groups.every(group => group.every(part => part.content === undefined || part.content.$case === "text"));
+/** A VoxLoom peer names the artifact carrying its final answer `result`. */
+const ANSWER_ARTIFACT_NAME = "result";
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
 export class A2aCallAdapter {
@@ -182,19 +190,24 @@ export class A2aCallAdapter {
     await this.#recover(entry);
   }
 
-  /** Stream lost after the task id is known: poll until a final/interrupted state, the deadline or a caller cancel. */
+  /** Stream lost after the task id is known: poll until a final/interrupted state, the deadline, a caller cancel or too many failed polls. */
   async #recover(entry: Entry): Promise<void> { if (!entry.done && !entry.abort.signal.aborted) await this.#poll(entry); }
 
   async #poll(entry: Entry): Promise<void> {
+    let failures = 0;
     while (!entry.done && entry.taskId !== null) {
       await sleep(this.#pollMs);
       if (entry.done || entry.timedOut) return;
       try {
         const task = await entry.client.getTask({ tenant: "", id: entry.taskId, historyLength: 0 }, { signal: AbortSignal.timeout(A2A_CARD_TIMEOUT_MS) });
+        failures = 0;
         entry.staleGuard = false;
         this.#applyTask(entry, task);
         if (this.#interrupted(entry)) return;
-      } catch { /* transient: keep polling until the deadline */ }
+      } catch {
+        // Transient errors are retried, but not silently until the deadline. No cancelTask: the remote may be perfectly fine.
+        if (++failures >= POLL_MAX_CONSECUTIVE_FAILURES) { this.#finish(entry, "failed", null, "remote_unreachable"); return; }
+      }
     }
   }
 
@@ -291,10 +304,20 @@ export class A2aCallAdapter {
     if (lastChunk) this.#enqueue(entry, artifact.artifactId);
   }
 
-  #enqueue(entry: Entry, artifactId: string): void {
-    const pending = entry.pending.get(artifactId);
-    if (pending === undefined || entry.queued.has(artifactId)) return;
+  /** The answer is already the call's result_text: a text artifact equal to it, or named `result` while an answer exists, would only duplicate it. */
+  #isAnswer(pending: { name: string; groups: Part[][] }, answer: string | null | undefined): boolean {
+    if (answer === null || answer === undefined || answer === "") return false;
+    return pending.name === ANSWER_ARTIFACT_NAME || pending.groups.map(group => textOf(group)).join("") === answer;
+  }
+
+  #enqueue(entry: Entry, artifactId: string, terminal = false, answer?: string | null): void {
+    const pending = terminal ? entry.deferred.get(artifactId) ?? entry.pending.get(artifactId) : entry.pending.get(artifactId);
+    if (pending === undefined || (!terminal && entry.queued.has(artifactId))) return;
+    entry.deferred.delete(artifactId);
     entry.pending.delete(artifactId); entry.queued.add(artifactId);
+    // Text-only content waits for the terminal state (see #finish); data / raw / url parts keep importing as they arrive.
+    if (!terminal && isTextOnly(pending.groups)) { entry.deferred.set(artifactId, pending); return; }
+    if (terminal && isTextOnly(pending.groups) && this.#isAnswer(pending, answer)) return;
     entry.importing += 1;
     entry.chain = entry.chain.then(() => this.#import(entry, artifactId, pending)).catch(() => undefined).finally(() => { entry.importing -= 1; });
   }
@@ -375,7 +398,7 @@ export class A2aCallAdapter {
     } catch { return { kind: "failed" }; }
   }
 
-  /** An artifact the caller can see exists but that was not saved. The id is synthetic: there is no revision behind it. */
+  /** An artifact the caller can see exists but that was not saved. The store key is a deterministic dedupe key only; it never reaches the caller. */
   #reference(entry: Entry, artifactId: string, index: number, name: string, mediaType: string, size: number, url: string | undefined): void {
     try {
       this.#store.addExternalRef(entry.callId, { id: uuidFrom(`${entry.callId}|${artifactId}|${index}`), name, mediaType, sizeBytes: Math.max(0, Math.trunc(size)), ...(url === undefined ? {} : { url }) });
@@ -392,7 +415,8 @@ export class A2aCallAdapter {
   /** Settles the call after the artifacts the peer already sent have been saved, so the caller sees them with the result. */
   #finish(entry: Entry, state: "completed" | "failed" | "cancelled", resultText: string | null, reason: string | null): void {
     if (entry.done) return;
-    for (const id of [...entry.pending.keys()]) this.#enqueue(entry, id);
+    // Failed / cancelled runs still import the buffered non-answer text: partial evidence is useful.
+    for (const id of [...entry.deferred.keys(), ...entry.pending.keys()]) this.#enqueue(entry, id, true, resultText);
     if (entry.importing === 0) return this.#finishNow(entry, state, resultText, reason);
     void entry.chain.then(() => this.#finishNow(entry, state, resultText, reason));
   }
@@ -437,7 +461,7 @@ export class A2aCallAdapter {
 
   #track(input: A2aStartInput, client: Client): Entry {
     const entry: Entry = { callId: input.callId, userId: input.userId, target: input.target, client, deadlineAt: input.deadlineAt, taskId: null, contextId: null,
-      artifacts: new Map(), pending: new Map(), queued: new Set(), chain: Promise.resolve(), importing: 0, abort: new AbortController(), timer: undefined, cancelRequested: false, timedOut: false, done: false, staleGuard: false, streaming: false };
+      artifacts: new Map(), pending: new Map(), queued: new Set(), deferred: new Map(), chain: Promise.resolve(), importing: 0, abort: new AbortController(), timer: undefined, cancelRequested: false, timedOut: false, done: false, staleGuard: false, streaming: false };
     entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, input.deadlineAt - this.#now()));
     this.#entries.set(input.callId, entry);
     return entry;

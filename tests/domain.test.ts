@@ -30,6 +30,13 @@ describe("a2a agent kind", () => {
     expect(ok({ a2aCardUrl: "https://a.example.com/c", skills: [{ name: "x", digest: "a".repeat(64) }] })).toBe(false);
     expect(ok({ a2aCardUrl: "https://a.example.com/c", a2aAuth: "basic" })).toBe(false);
   });
+  test("an a2a Agent must carry the a2a:remote model sentinel", () => {
+    const card = { a2aCardUrl: "https://a.example.com/card.json" };
+    expect(agentCreateSchema.safeParse({ ...base, ...card, modelId: "fixture:model" }).success).toBe(false);
+    expect(agentCreateSchema.safeParse({ ...base, ...card, modelId: "qca:remote" }).success).toBe(false);
+    const issue = agentCreateSchema.safeParse({ ...base, ...card, modelId: "x" });
+    expect(!issue.success && issue.error.issues.some(item => item.path[0] === "modelId")).toBe(true);
+  });
   test("only a local Agent may be published over A2A", () => {
     expect(agentCreateSchema.safeParse({ displayName: "L", modelId: "m", a2aPublished: true }).success).toBe(true);
     expect(agentCreateSchema.parse({ displayName: "L", modelId: "m" }).a2aPublished).toBe(false);

@@ -111,7 +111,7 @@ async function fixture() {
 
   const published = { value: true };
   const view = (): PersonalAgentView => ({ ownerAccountId: USER, agentId: agent.agentId, revision: agent.revision, name: "Assistant", access: "off",
-    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops" }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: published.value });
+    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops" }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: published.value, maxTaskRuntimeSeconds: 300 });
   const grant = [{ ownerAccountId: USER, agentId: agent.agentId }];
   const tokens: Record<string, A2aClientIdentity> = {
     "vlu_token-a": { tokenId: "tok-a", userId: USER, agents: grant },

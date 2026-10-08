@@ -129,7 +129,7 @@ async function fixture(options: { scripts: Partial<Record<Name, Script>>; finals
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
-    agentCalls: { callableAgents: () => NAMES.map(n => ({ ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: DISPLAY[n], summary: SUMMARY[n] })) },
+    agentCalls: { callableAgents: () => NAMES.map(n => ({ ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: DISPLAY[n], summary: SUMMARY[n], maxTaskRuntimeSeconds: 300 })) },
     execution: {
       paths,
       inProcessForTests: { runtime: async () => ({

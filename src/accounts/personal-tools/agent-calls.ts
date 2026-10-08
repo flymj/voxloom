@@ -14,6 +14,8 @@ import { PersonalCollaborationError, type AgentCallRecord, type PersonalCollabor
 
 export interface CallableAgent {
   ownerAccountId: string; agentId: string; revision: number; name: string; summary: string;
+  /** Target's single-run time limit (definition value or the 300 s default). */
+  maxTaskRuntimeSeconds: number;
   /** Absent means "local" (a personal Agent run as a child task). */
   kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer";
 }
@@ -106,7 +108,7 @@ export class AgentCallCoordinator {
       case "list": {
         const self = keyOf(parent.agent);
         const targets = this.#o.callableAgents(parent.userId).filter(agent => keyOf(agent) !== self)
-          .map(agent => ({ agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), summary: agent.summary.slice(0, 400) }));
+          .map(agent => ({ agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), summary: agent.summary.slice(0, 400), max_task_runtime_seconds: agent.maxTaskRuntimeSeconds }));
         const result = agentCallListResultSchema.safeParse({ targets });
         return result.success ? result.data : fail("agent_call_failed");
       }
@@ -446,14 +448,14 @@ export class AgentCallCoordinator {
   }
 
   /** Revisions the callee published for this call that the caller can read (granted when the child answered or ended). */
-  #statusArtifacts(record: AgentCallRecord): { artifacts?: Array<{ artifact_id: string; revision_id: string; kind: "text" | "json" | "file"; name: string; media_type: string; size_bytes: number; external_reference?: true; url?: string }> } {
+  #statusArtifacts(record: AgentCallRecord): { artifacts?: Array<{ artifact_id?: string; revision_id?: string; kind: "text" | "json" | "file"; name: string; media_type: string; size_bytes: number; external_reference?: true; url?: string }> } {
     const artifacts = this.#o.artifacts;
     if (record.childKind === "a2a") {
       // Imported revisions (producer = this caller, tagged with the call) plus what the peer returned but was not saved.
       try {
         const imported = (artifacts?.listByProducer(record.parentRequestId) ?? []).filter(found => found.callId === record.callId && found.source !== null && Object.hasOwn(found.source, "remote"))
           .map(found => ({ artifact_id: found.artifactId, revision_id: found.revisionId, kind: found.kind, name: found.name, media_type: found.mediaType, size_bytes: found.sizeBytes }));
-        const references = record.externalRefs.map(ref => ({ artifact_id: ref.id, revision_id: ref.id, kind: "file" as const, name: ref.name, media_type: ref.mediaType,
+        const references = record.externalRefs.map(ref => ({ kind: "file" as const, name: ref.name, media_type: ref.mediaType,
           size_bytes: ref.sizeBytes, external_reference: true as const, ...(ref.url === undefined ? {} : { url: ref.url }) }));
         const all = [...imported, ...references].slice(0, 64);
         return all.length === 0 ? {} : { artifacts: all };

@@ -239,7 +239,7 @@ export interface PersonalToolsServiceOptions {
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
   agentCalls?: { callableAgents: (userId: string) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
-    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean } };
+    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean; /** Polling cadence override (tests). */ pollMs?: number } };
   /** Collaboration artifacts (agent_artifacts). On by default whenever agentCalls is on; bytes live under `<platformRoot>/artifacts`. */
   agentArtifacts?: { platformRoot?: string };
   /**
@@ -486,7 +486,7 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
-        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), onChange: callId => this.#agentCalls?.wake(callId) });
+        ...(a2a.allowInsecureLoopback === undefined ? {} : { allowInsecureLoopback: a2a.allowInsecureLoopback }), ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
       this.#agentCalls = new AgentCallCoordinator({
         store: this.#store.collaboration(), callableAgents: callable, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),

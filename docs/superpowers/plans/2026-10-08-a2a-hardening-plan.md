@@ -44,6 +44,12 @@ S0–S4 跑通了三条链路、本地与跨 A2A 的产物交换、PM 四角色�
 
 验收：外部引用无占位 id；对端 `result` 产物不重复入库；轮询失败 5 次后状态为 failed/remote_unreachable；API 创建 a2a Agent 带错误 modelId 返回 400。
 
+已落地（H0）：
+- L7：外部引用在状态里不再带 id（schema 要求 external_reference 时两个 id 都缺省，否则都必填）；纯文本远端产物延迟到终态再导入，与 `result_text` 相同或名为 `result`（且存在答案）的不建版本，失败/取消时其余文本仍导入。
+- L5：GetTask 轮询连续失败 5 次（`POLL_MAX_CONSECUTIVE_FAILURES`）记 `failed/remote_unreachable` 并停止，成功即清零；不发 cancelTask（对端可能正常）。
+- L16：领域层强制 `kind:"a2a"` 的 `modelId === "a2a:remote"`；qca 因大量既有数据与夹具使用其他 modelId，仅在 `AdminService.createAgent` 对新建 qca 以及 update 转换为 qca 时强制 `qca:remote`（ZodError，即 400）。
+- L14：`agent_call.list` 的目标带 `max_task_runtime_seconds`（定义值或默认 300），`AGENT_CALL_INSTRUCTION` 提示据此设置 `wait_seconds`；`CatalogRow` / `PersonalAgentView` / `CallableAgent` 同步增加 `maxTaskRuntimeSeconds`。
+
 ### H1 重启韧性（3–4 天）
 
 - L1：`agent_calls` 持久化 `remote_card_url`、`remote_auth`、`remote_context_id`（已有 `remote_task_id`）；适配器按需从行重建 client；`send_input` / `cancel` 在没有内存项时走重建路径。父进程启动时对非终态 a2a 调用做一次 `GetTask` 对账：终态则落库并唤醒，非终态则重新 `SubscribeToTask`，网络失败保持原状态并记 `reconcile_failed`。
