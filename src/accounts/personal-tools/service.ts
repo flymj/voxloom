@@ -50,6 +50,10 @@ import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
+import { AgentCallCoordinator, type CallableAgent } from "./agent-calls.ts";
+import { AGENT_CALL_INSTRUCTION } from "./agent-call-protocol.ts";
+import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "../../executor/agent-call-capability.ts";
+import type { inProcess } from "@aerie/agent-core";
 import type { PersonalKnowledgeLease } from "../../knowledge/personal-knowledge.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
@@ -132,6 +136,8 @@ export interface PersonalExecutorCallbacks {
 export interface PersonalHostOptions {
   personalExecution: PersonalExecutionPort;
   generalPersonalTools: (run: GeneralPersonalToolsRunRef, signal: AbortSignal) => Promise<GeneralPersonalToolsRequest | null>;
+  /** Present when agent_call is wired: the host capability providers the in-process RuntimeHost must expose. */
+  hostCapabilities?: inProcess.HostCapabilityProvider[];
 }
 type Final = "completed" | "failed" | "cancelled";
 /** One finished-or-parked Runtime execution, whichever path ran it. */
@@ -188,6 +194,8 @@ interface Tracked {
   latestRevision: number | null;
   /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
   projector: RunTraceProjector;
+  /** Child of an agent_call: the chain's absolute deadline; no resume may extend the run past it. */
+  deadlineCapAt: number | null;
   /** Execution round counter: every dispatch and every reply resume increments it; the event source identity carries it. */
   runRound: number;
   /** Producer of the current round; null before the first execution opens a round. */
@@ -220,6 +228,8 @@ export interface PersonalToolsServiceOptions {
   invokeAgentSkills?: InvokeAgentSkills;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
+  /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
+  agentCalls?: { callableAgents: (userId: string) => Array<CallableAgent> };
   /**
    * DWS account lifecycle. `create` receives the service's own store (the provider runtime must share it) and always
    * returns a runtime, ready or not: an unconfigured binary shows as not ready with a reason. Absent: DWS stays unavailable.
@@ -385,6 +395,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #rehearsal: boolean;
   readonly #traces: PersonalTraceStore | null;
   #channelPublisher: ChannelPublisherPort | null = null;
+  readonly #agentCalls: AgentCallCoordinator | null = null;
   /** Host locations that never appear in a trace step. */
   readonly #traceMasks: TraceMasks;
   constructor(options: PersonalToolsServiceOptions) {
@@ -446,6 +457,42 @@ export class PersonalToolsService implements PersonalHttpService {
       const port = this.#tracedPort(parent.port);
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = port;
       if (this.#inProcess !== null) this.#hostOptions = { personalExecution: port, generalPersonalTools: (run) => this.#hook(run) };
+    }
+    if (options.agentCalls !== undefined && this.#execution !== null && !this.#rehearsal) {
+      const callable = options.agentCalls.callableAgents;
+      this.#agentCalls = new AgentCallCoordinator({
+        store: this.#store.collaboration(), callableAgents: callable,
+        startChild: async ({ userId, parent, callId, target, message }) => {
+          const entry = callable(userId).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
+          if (entry === undefined) return fail("NOT_FOUND");
+          // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
+          const view = await this.#admitAndStart(userId, { agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision }, input: message, idempotencyKey: callId },
+            data => {
+              const policy = this.#resolveAgent(userId, data.agent);
+              if (policy === null) fail("UNAVAILABLE");
+              return { policy, source: { provider: "agent", connectionScope: `agent:${parent.requestId}`, conversationId: parent.requestId, messageId: callId } };
+            }, undefined, undefined, undefined, { deadlineCapAt: parent.deadlineAt });
+          // Admitted but not started (gate closed, preparation refused): nothing will ever answer the call.
+          if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") return fail("UNAVAILABLE");
+          return { childRequestId: view.request.requestId };
+        },
+        replyChild: async (userId, childRequestId, message) => {
+          const revision = guarded(() => this.#store.readRequest(userId, childRequestId)).revision;
+          await this.replyTask(userId, childRequestId, revision, message);
+        },
+        cancelChild: (userId, childRequestId) => this.cancelTask(userId, childRequestId),
+      });
+      if (this.#inProcess !== null && this.#hostOptions !== null) {
+        const provider = createAgentCallCapabilityProvider({
+          runForClientRequestId: id => this.#agentCallRun(this.#byClient.get(id)),
+          invoke: (runRef, operation, args, context) => {
+            const tracked = this.#tracked.get(runRef);
+            if (tracked === undefined) throw new PersonalControlError("NOT_FOUND");
+            return this.#agentCallPort(tracked).invoke(operation, args, context);
+          },
+        });
+        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider] };
+      }
     }
   }
   // ------------------------------------------------------------------ step trace (debugging; see src/trace)
@@ -826,7 +873,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[]): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -842,7 +889,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
@@ -855,7 +902,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return view;
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[]): void {
+  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -887,6 +934,7 @@ export class PersonalToolsService implements PersonalHttpService {
       input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, projector: new RunTraceProjector(this.#traceMasks),
+      deadlineCapAt: options?.deadlineCapAt ?? null,
       runRound: 0, producer: null, sink: null,
     };
     this.#tracked.set(tracked.requestId, tracked);
@@ -900,7 +948,12 @@ export class PersonalToolsService implements PersonalHttpService {
         executorVerified: this.#inProcess === null && gateOpen && verified,
         self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal, implementedOperations: this.#implementedSelfOperations() },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}) });
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds; tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self ?? null;
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      if (tracked.deadlineCapAt !== null) {
+        // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
+        tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
+        input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
+      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self ?? null;
       this.#note(ids, "run.prepared", "运行输入已准备", {
         model: input.modelId, capabilities: input.requestedCapabilities, max_wall_seconds: built.maxWallSeconds,
         images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: input.webAccessEnabled === true,
@@ -944,6 +997,8 @@ export class PersonalToolsService implements PersonalHttpService {
         } catch { this.#lostEvents(tracked); }
         tracked.waitingForInput = true; tracked.question = question; parked = true;
         this.#note(tracked, "task.waiting_for_input", "等待你的回复", undefined, "warn");
+        // A child's question goes to the calling Agent (ignored for tasks that are not agent_call children).
+        this.#agentCalls?.onChildQuestion(tracked.requestId, question ?? "");
         return;
       }
       if (result.waitingStatus !== null || status.startsWith("waiting_")) {
@@ -976,6 +1031,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async #runInProcess(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     const runtime = await this.#inProcess!.runtime();
     if (this.#revoked(tracked)) return null;
+    if (this.#agentCalls !== null) input = this.#withAgentCalls(tracked, input);
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
@@ -1096,6 +1152,8 @@ export class PersonalToolsService implements PersonalHttpService {
             operations: selfOperationStatuses({ owned, sourceProvider, implemented: this.#implementedSelfOperations() }),
           });
         } } satisfies SelfExecutionPort,
+        // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
+        ...(this.#agentCalls === null ? {} : { agents: this.#agentCallPort(tracked, request) }),
         // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
         skills: { invoke: async (operation, args, context) => {
           const receipt = operation === "install" || operation === "enable";
@@ -1313,6 +1371,9 @@ export class PersonalToolsService implements PersonalHttpService {
       await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;
+    // Collaboration is best effort here: it must never keep the task from retiring.
+    try { this.#agentCalls?.onChildFinal(tracked.requestId, final, tracked.result?.text ?? null, reason); } catch { /* the call stays as recorded */ }
+    void this.#agentCalls?.onParentFinished(tracked.userId, tracked.requestId).catch(() => undefined);
     this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
       { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
       final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");
@@ -1462,7 +1523,18 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
       attention: taskAttention(status), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
-      ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}) };
+      ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}),
+      ...(this.#agentCalls === null ? {} : { collaboration: this.#collaborationView(userId, taskId) }) };
+  }
+  /** Calls this task made and the call that made it, from the durable collaboration store. */
+  #collaborationView(userId: string, taskId: string): NonNullable<PersonalTaskView["collaboration"]> {
+    const store = this.#store.collaboration();
+    const parent = store.findByChild(taskId);
+    return {
+      parent: parent !== null && parent.userId === userId ? { callId: parent.callId, parentRequestId: parent.parentRequestId, callerAgentId: parent.callerAgentId } : null,
+      children: store.listByParent(userId, taskId).map(call => ({ callId: call.callId, childRequestId: call.childRequestId, targetAgentId: call.targetAgentId,
+        targetOwnerAccountId: call.targetOwnerAccountId, state: call.state, depth: call.depth })),
+    };
   }
   async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all"): Promise<PersonalTaskView[]> {
     // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
@@ -1581,6 +1653,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(tracked, "task.reply", `收到你的回复（第 ${tracked.replies} 次）`, { text: answer });
       tracked.waitingForInput = false; tracked.question = null; // Synchronously: a second reply sees a running task and conflicts.
       tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
+      if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt, tracked.deadlineCapAt);
       const { attachments: _initialImages, ...base } = tracked.input;
       void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
@@ -1617,5 +1690,41 @@ export class PersonalToolsService implements PersonalHttpService {
       // A parked run has no awaiting #execute to end the task: finish it here.
       if (tracked.waitingForInput && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
     }
+    // Children this task called are cancelled with it (best effort; the coordinator swallows their failures).
+    await this.#agentCalls?.cancelChildrenOf(userId, taskId);
   }
+
+  /** The port one tracked parent hands to the executor (or the in-process capability) for agent_call. */
+  #agentCallPort(tracked: Tracked, request?: PersonalTaskRequest) {
+    const agent = request?.agent ?? this.#store.readRequest(tracked.userId, tracked.requestId).agent;
+    return this.#agentCalls!.port({
+      userId: tracked.userId, requestId: tracked.requestId, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId },
+      deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
+      isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
+    });
+  }
+  /** The binding the in-process (test) path injects; the executor builds its own from the same function. */
+  #agentCallBinding(tracked: Tracked, input: GenericRunInput) {
+    return agentCallBindingForDispatch({ enabled: true, personal: {}, clientRequestId: tracked.clientRequestId, instructionRevision: input.instructionRevision });
+  }
+  #withAgentCalls(tracked: Tracked, input: GenericRunInput): GenericRunInput {
+    const binding = this.#agentCallBinding(tracked, input);
+    if (binding === null) return input;
+    return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION] };
+  }
+  /** One stable object per task (the capability compares runs by identity); the live fields are read through getters. */
+  readonly #agentCallRuns = new WeakMap<Tracked, AgentCallCapabilityRun>();
+  #agentCallRun(tracked: Tracked | undefined): AgentCallCapabilityRun | undefined {
+    if (tracked === undefined || tracked.input === null) return undefined;
+    let run = this.#agentCallRuns.get(tracked);
+    if (run === undefined) {
+      const binding = this.#agentCallBinding(tracked, tracked.input);
+      run = { runRef: tracked.requestId, personal: {}, agentsEnabled: true, agentsBinding: binding,
+        get deadlineAt() { return tracked.deadlineAt; }, get final() { return tracked.final !== null; }, get cancelled() { return self.#revoked(tracked); } };
+      const self = this;
+      this.#agentCallRuns.set(tracked, run);
+    }
+    return run;
+  }
+
 }

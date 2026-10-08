@@ -59,8 +59,16 @@ code-baseline: 4af7727
 
 | 片 | 内容 | 完成标准 |
 |---|---|---|
-| S0 | 复审、SDK/Bun 探测、本计划、协议契约 `agent-call-protocol.ts` | 本文档提交 |
-| S1 | 本地调本地：`PersonalCollaborationStore`（v10）、`agent_call` 宿主能力、link `agents.invoke`、父进程协调器、子任务 provider `agent`、等待/唤醒、取消级联、任务视图 `collaboration` 字段 | A 调 B 后继续并完成；同一 toolCallId 重试不建第二个子任务；深度/子数/环路被拒；子提问 → 父 `send_input`；父取消级联；in-process 测试全部通过，`bun run typecheck` 通过 |
+| S0 | 复审、SDK/Bun 探测、本计划、协议契约 `agent-call-protocol.ts` | 本文档提交（b5b71b4） |
+| S1 | 本地调本地：`PersonalCollaborationStore`（v10）、`agent_call` 宿主能力、link `agents.invoke`、父进程协调器、子任务 provider `agent`、等待/唤醒、取消级联、任务视图 `collaboration` 字段 | **已完成**（ddd3a58 基础层 + 后续协调器提交）。`tests/agent-call-local.test.ts` 覆盖 §4.3 的 10 条；执行器链路由 `tests/executor-link-server.test.ts` 的 agents.invoke 往返与类型检查覆盖，真实执行器子进程的端到端在本环境不可跑（provider skills bundle 缺失，见测试基线） |
+
+S1 实现中确认的事实：
+
+- agent-core 的 host capability JSON schema 校验器不支持 `format: "uuid"`，注册时报 `unknown format`；参数 schema 改用显式正则。
+- Runtime 会把模型的 tool call id 重写为 `native:<run>:<round>:<idx>:<id>`，脚本化模型无法在两轮里重复同一 id，所以入口去重（同 toolCallId 不建第二个子任务）在 port 层用真实存储验证，其余 9 条经真实 in-process RuntimeHost 验证。
+- 子任务结束或提问可能早于 `bindChild` 落库（子任务在入场同步阶段就失败），协调器用有界缓冲在绑定后重放，避免调用卡在 running。
+- `send_input` 受 `replyTask` 的 4000 字上限约束；父任务结束时对仍活跃子任务尽力取消；取消给子任务 2 秒确认窗口，超时按 cancelled 记账。
+- 演练模式（rehearsal）不接 agent_call。
 | S2 | `kind:"a2a"` 定义与校验、CallTarget 适配器、SDK 客户端、Card 拉取限制、未知提交 | 对 S0 参考服务端跑通 S1 同套验收 |
 | S3 | 入站：独立路由、`a2a_clients`、六个方法、RunEventLog 投影、`prune` 保留钩子 | 外部 SDK 客户端驱动本地任务，提问/审批/取消往返 |
 | S4 | 消息内容契约扩展、产物存储与授权、PM hang 场景、非 VoxLoom 对端 | 设计 §10 P2/P5 验收 |
