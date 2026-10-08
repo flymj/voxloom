@@ -1,5 +1,5 @@
 ---
-status: draft-for-review
+status: implemented-H0-H6 (real-model evaluation pending, see docs/verification/2026-10-08-a2a-four-role-evaluation-protocol.md)
 date: 2026-10-08
 code-baseline: eaf245b
 previous: 2026-10-08-a2a-collaboration-implementation.md（S0–S4 已完成）
@@ -155,3 +155,7 @@ H2 的两项决定（评审时确认）：出站无公网 origin 时按消息附
 ## 4. 非目标
 
 不做 push notification webhook、gRPC/REST 绑定、Card 签名；不统一三套任务存储；不迁移 QCA / Workbench / Room；不做跨部署无限期归档；不实现任意运行栈恢复。
+
+## 5. 完成状态（2026-10-08）
+
+H0–H6 均已落地并推送到 origin/main（H0 841f73e、H1 0ee16aa、H2 d64fd19、H3 59386e6、H4 00a00f5、H5 cb58ff1、H6 a11d1b8）。各片的"已落地"说明记录了实际做法与剩余窗口。H6 的真实模型四角色评估只写了方案、未执行；`smoke:compiled` 需要在干净提交上重跑。
