@@ -1,6 +1,6 @@
 import type { AgentCatalog, CatalogRow } from "../agent-catalog.ts";
 import type { AccountStore, AgentGrantRef } from "../store.ts";
-import type { PersonalAgentView } from "./http-contract.ts";
+import type { PersonalAgentGrants, PersonalAgentView } from "./http-contract.ts";
 
 const view = (row: CatalogRow): PersonalAgentView => ({
   ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name, access: row.pzoneAccess, serviceProfile: { ...row.serviceProfile },
@@ -17,7 +17,7 @@ const view = (row: CatalogRow): PersonalAgentView => ({
 export class PersonalAgentResolver {
   constructor(
     private readonly catalog: Pick<AgentCatalog, "rowsOf">,
-    private readonly accounts: Pick<AccountStore, "getUser" | "agentsGrantedTo" | "groupsGrantedAgent">,
+    private readonly accounts: Pick<AccountStore, "getUser" | "agentsGrantedTo" | "groupsGrantedAgent" | "groupsOf">,
   ) {}
 
   list(userId: string): PersonalAgentView[] {
@@ -44,5 +44,26 @@ export class PersonalAgentResolver {
   grantsOfOwnAgent(userId: string, agentId: string): Array<{ groupId: string; name: string }> | null {
     if (this.accounts.getUser(userId)?.enabled !== true || !this.catalog.rowsOf(userId).some(row => row.agentId === agentId)) return null;
     return this.accounts.groupsGrantedAgent({ ownerAccountId: userId, agentId });
+  }
+
+  /**
+   * Grant facts for the team editor's check, safe for any signed-in participant. `groups` is only the caller's own groups. For an Agent
+   * the caller owns, `groupIds` lists every group it is granted to (the owner may already read that); for any other Agent it is the
+   * intersection with the caller's groups, so membership of groups the caller is not in never leaks.
+   */
+  grantsFor(userId: string, refs: readonly AgentGrantRef[]): PersonalAgentGrants {
+    const mine = this.accounts.groupsOf(userId);
+    const usable = this.list(userId);
+    const mineIds = new Set(mine.map(group => group.groupId));
+    const grants = refs.map(ref => {
+      const ownedByCaller = ref.ownerAccountId === userId;
+      const granted = this.accounts.groupsGrantedAgent(ref).map(group => group.groupId);
+      return {
+        ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, ownedByCaller,
+        visible: usable.some(item => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId),
+        groupIds: ownedByCaller ? granted : granted.filter(id => mineIds.has(id)),
+      };
+    });
+    return { groups: mine, grants };
   }
 }

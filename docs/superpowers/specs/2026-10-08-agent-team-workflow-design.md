@@ -72,3 +72,8 @@ relates-to: 2026-10-08-a2a-collaboration-design.md, ../plans/2026-10-08-a2a-hard
 - Console 新增 `#teams`（导航“协作团队”，位于 Agents 之后）：`features/teams/{model,view,index}.ts`，列表（含 localStorage 记录的上次试运行）、编辑器各分区、成员技能抽屉（复用 `createSkillPicker` 与 `/agents/:id/skills/apply`，同名覆盖需确认）、批量分配（以第一个本帐号成员浏览目录，逐成员追加到其现有技能，失败逐条显示）、注入预览、试运行（`POST /api/auth/v1/personal-tasks` 后跳转 `#tasks/<id>`）。Agent 编辑页“权限与限制”增加只读“所属团队”。
 - 与设计的偏差：团队只在参与者帐号的 worker 内可用（操作者会话不请求）；外部成员候选取自 `/api/auth/v1/agents` 中非本帐号的授权 Agent（`/agent-catalog`、`/groups` 对帐号会话返回 `operator_required`）；“授权检查”依赖 `/groups`，非操作者会话只显示无权读取的说明，不改服务端。
 - 未新增服务端接口；测试见 `tests/console-client/teams.test.ts`。
+
+## 已落地（授权检查端点）
+
+- 新增参与者可读的 `GET /api/auth/v1/agent-grants?agents=<owner>/<agent>,...`（≤32 项，格式错误 400）：返回调用者所在用户组 `groups` 与每个 Agent 的 `visible / ownedByCaller / groupIds`；自己名下的 Agent 给出全部授权组，其他 Agent 只给与调用者所在组的交集，不泄露调用者不在的组。实现于 `PersonalAgentResolver.grantsFor` 与 `PersonalHttp` 的 `agentGrantsQuery`。
+- Console“授权检查”改用该端点（不再依赖操作者的 `/groups`），缺口按调用者所在、可用协调者的组计算，并标注“你当前不能使用该 Agent”的成员；外部成员候选仍取自 `/api/auth/v1/agents`。取代上文“非操作者只显示无权读取说明”的偏差。

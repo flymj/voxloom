@@ -84,10 +84,15 @@ describe("团队校验", () => {
     expect(teamsOfAgent([parseTeam(team())], "agent_c")[0]!.role).toBe("协调者");
     expect(() => parseTeam({ ...team(), members: "x" })).toThrow();
   });
-  test("grant gaps list only groups that hold the coordinator", () => {
+  test("grant gaps cover only caller groups holding the coordinator, skip owned members and flag unusable ones", () => {
     const names = (r: { agentId: string }) => r.agentId;
-    const groups = [{ groupId: "g1", name: "研发", agents: [ref("agent_c")] }, { groupId: "g2", name: "运营", agents: [ref("agent_r")] }, { groupId: "g3", name: "全开", agents: [ref("agent_c"), ref("agent_r")] }];
-    expect(grantGaps(base(), groups, names).map(gap => gap.groupId)).toEqual(["g1"]);
+    const fact = (agentId: string, extra: Record<string, unknown>) => ({ ...ref(agentId), visible: true, ownedByCaller: false, groupIds: [], ...extra });
+    const facts = { groups: [{ groupId: "g1", name: "研发" }, { groupId: "g2", name: "运营" }, { groupId: "g3", name: "全开" }], grants: [
+      fact("agent_c", { groupIds: ["g1", "g3", "gX"] }), fact("agent_r", { groupIds: ["g3"] }), fact("agent_w", { ownedByCaller: true }), fact("agent_x", { visible: false })] };
+    const draft = { ...base(), members: [member("agent_r", "研究"), member("agent_w", "写作"), member("agent_x", "外部")] };
+    const result = grantGaps(draft as any, facts, names);
+    expect(result.gaps.map(gap => gap.groupId + ":" + gap.member)).toEqual(["g1:agent_r"]);
+    expect(result.unusable).toEqual(["agent_x"]);
   });
 });
 
@@ -164,16 +169,30 @@ describe("团队编辑器", () => {
     const text = h.page.node.textContent as string;
     expect(text).toContain("研究员：成功"); expect(text).toContain("写作员：source_changed"); h.dispose();
   });
-  test("grant check lists the gap with a link to the groups page", async () => {
-    const h = await open((path) => path === "/groups" ? [{ groupId: "g1", name: "研发" }] : path === "/groups/g1" ? { agents: [{ ...ref("agent_c"), name: "协调" }] } : undefined);
+  const grantFact = (agentId: string, extra: Record<string, unknown> = {}) => ({ ...ref(agentId), visible: true, ownedByCaller: false, groupIds: [], ...extra });
+  const grantsHandler = (facts: unknown) => (path: string) => path.startsWith("/api/auth/v1/agent-grants?agents=") ? facts : undefined;
+  test("grant check asks the participant endpoint and lists the gap with a link to the groups page", async () => {
+    const h = await open(grantsHandler({ groups: [{ groupId: "g1", name: "研发" }], grants: [grantFact("agent_c", { groupIds: ["g1"] }), grantFact("agent_r")] }));
     await click(h, "编辑 PM 团队"); await click(h, "检查授权");
+    expect(h.calls.some((c: any) => c.path === "/api/auth/v1/agent-grants?agents=" + encodeURIComponent(OWNER + "/agent_c") + "," + encodeURIComponent(OWNER + "/agent_r"))).toBe(true);
+    expect(h.calls.some((c: any) => c.path === "/groups")).toBe(false);
     expect(h.page.node.textContent).toContain("组 研发 可用协调者但不可用成员 研究员");
     expect(h.page.node.querySelectorAll("a").some((a: any) => a.getAttribute("href") === "#groups")).toBe(true); h.dispose();
   });
-  test("grant check says why it cannot read groups for a non-operator", async () => {
-    const h = await open((path) => { if (path === "/groups") throw Object.assign(new Error("no"), { status: 403, code: "operator_required" }); return undefined; });
+  test("grant check reports no gap when the member is granted to the same group", async () => {
+    const h = await open(grantsHandler({ groups: [{ groupId: "g1", name: "研发" }], grants: [grantFact("agent_c", { groupIds: ["g1"] }), grantFact("agent_r", { groupIds: ["g1"] })] }));
     await click(h, "编辑 PM 团队"); await click(h, "检查授权");
-    expect(h.page.node.textContent).toContain("需要平台操作者权限"); h.dispose();
+    expect(h.page.node.textContent).toContain("未发现缺口"); expect(h.page.node.textContent).not.toContain("可用协调者但不可用成员"); h.dispose();
+  });
+  test("grant check flags a member the caller cannot use", async () => {
+    const h = await open(grantsHandler({ groups: [], grants: [grantFact("agent_c"), grantFact("agent_r", { visible: false })] }));
+    await click(h, "编辑 PM 团队"); await click(h, "检查授权");
+    expect(h.page.node.textContent).toContain("研究员：你当前不能使用该 Agent"); h.dispose();
+  });
+  test("grant check refuses an off-shape response", async () => {
+    const h = await open(grantsHandler({ groups: "x" }));
+    await click(h, "编辑 PM 团队"); await click(h, "检查授权");
+    expect(h.page.node.textContent).toContain("格式异常"); h.dispose();
   });
   test("preview refresh re-reads and renders both texts", async () => {
     let n = 0;

@@ -5,7 +5,7 @@ import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, personalAgentGrantsSchema, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
 } from "./http-contract.ts";
@@ -17,6 +17,7 @@ const ACCOUNTS = "/api/auth/v1/personal-accounts";
 const SESSIONS = "/api/auth/v1/personal-auth-sessions";
 const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
+const AGENT_GRANTS = "/api/auth/v1/agent-grants";
 const SCHEDULES = "/api/auth/v1/personal-schedules";
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
@@ -97,6 +98,7 @@ type Route =
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" }
   | { kind: "scheduleRuns"; id: string }
   | { kind: "agentGrants"; agentId: string }
+  | { kind: "agentGrantsQuery" }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
   | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "taskCollaboration" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
@@ -111,6 +113,7 @@ function route(path: string, method: string): Route {
   if (path === TASKS + "/summary" && method === "GET") return { kind: "taskSummary" };
   if (path === AGENTS && method === "GET") return { kind: "agents" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
+  if (path === AGENT_GRANTS && method === "GET") return { kind: "agentGrantsQuery" };
   const grants = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/grants$/.exec(path);
   if (grants && method === "GET") return { kind: "agentGrants", agentId: grants[1]! };
   const schedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/(runs|pause|resume|delete)$/.exec(path);
@@ -195,11 +198,29 @@ function runsQuery(url: URL): number {
   return Number(match[1]);
 }
 
+/** `agents=<ownerAccountId>/<agentId>,...`: canonical UUID owners, at most 32 distinct refs, nothing else in the query. */
+function grantsRefs(url: URL): Array<{ ownerAccountId: string; agentId: string }> {
+  if (url.hash) fail("invalid_request");
+  const match = /^agents=([^&]*)$/.exec(url.search.slice(1));
+  if (!match || match[1] === "") fail("invalid_request");
+  const parts = match![1]!.split(",");
+  if (parts.length > PERSONAL_AGENT_GRANTS_MAX_REFS) fail("invalid_request");
+  const seen = new Set<string>();
+  return parts.map(part => {
+    const ref = /^([0-9a-f-]{36})(?:\/|%2F)([A-Za-z0-9._-]{1,128})$/i.exec(part);
+    const owner = ref === null ? undefined : personalUuidSchema.safeParse(ref[1]);
+    if (ref === null || !owner?.success || seen.has(part)) return fail("invalid_request");
+    seen.add(part);
+    return { ownerAccountId: owner.data, agentId: ref[2]! };
+  });
+}
+
 /** Only the task list takes a query: `limit` (1-100) and `filter`, each at most once, in canonical spelling. */
 function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter } {
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
   if (selected.kind === "taskCollaboration" || selected.kind === "taskArtifact") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
+  if (selected.kind === "agentGrantsQuery") return { limit: 20 }; // grantsRefs validates its own query.
   if (selected.kind === "taskTrace" || selected.kind === "taskEvents" || selected.kind === "scheduleRuns") return { limit: 20 };
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
@@ -253,6 +274,7 @@ export class PersonalHttp {
   private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
   private readonly runEvents: PersonalRunEventsPort | null;
   private readonly schedules: PersonalSchedulesPort | null;
+  private readonly agentGrantsFor: ((userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants) | null;
   private readonly ownedAgentGrants: ((userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null) | null;
 
   /**
@@ -260,7 +282,7 @@ export class PersonalHttp {
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null }) {
+  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -274,6 +296,7 @@ export class PersonalHttp {
     this.runEvents = options.runEvents ?? null;
     this.schedules = options.schedules ?? null;
     this.ownedAgentGrants = options.ownedAgentGrants ?? null;
+    this.agentGrantsFor = options.agentGrantsFor ?? null;
   }
 
   #user(request: Request, previous?: string): string {
@@ -391,7 +414,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS, SCHEDULES].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -431,6 +454,13 @@ export class PersonalHttp {
           if (groups === null) return fail("not_found");
           return { groups };
         }, personalAgentGrantsSchema);
+        case "agentGrantsQuery": {
+          const refs = grantsRefs(url);
+          return await reply(async () => {
+            if (this.agentGrantsFor === null) throw new Error("grants unavailable");
+            return this.agentGrantsFor(userId, refs);
+          }, personalAgentGrantsQuerySchema);
+        }
         case "schedules": return await reply(async () => ({ schedules: this.#named(this.#schedules().list(userId), userId) }), personalSchedulesSchema);
         case "scheduleRuns": {
           const limit = runsQuery(url);

@@ -177,23 +177,45 @@ export async function applySkillsToAgent(request: TeamRequest, agent: { agentId:
 }
 
 export interface GrantGap { groupId: string; groupName: string; member: string; memberKey: string }
-export interface GrantGroup { groupId: string; name: string; agents: TeamRef[] }
+export interface GrantFacts {
+  groups: Array<{ groupId: string; name: string }>;
+  grants: Array<{ ownerAccountId: string; agentId: string; visible: boolean; ownedByCaller: boolean; groupIds: string[] }>;
+}
+/** Strict read of GET /api/auth/v1/agent-grants; anything off-shape is rejected rather than half-trusted. */
+export function parseGrantFacts(value: unknown): GrantFacts {
+  const bad = () => new ApiError(502, "invalid_response", "授权检查结果格式异常，请重试。");
+  if (!object(value) || !Array.isArray(value.groups) || !Array.isArray(value.grants)) throw bad();
+  const groups = value.groups.map(item => { if (!object(item) || typeof item.groupId !== "string" || typeof item.name !== "string") throw bad(); return { groupId: item.groupId, name: item.name }; });
+  const grants = value.grants.map(item => {
+    if (!object(item) || typeof item.ownerAccountId !== "string" || typeof item.agentId !== "string" || typeof item.visible !== "boolean" || typeof item.ownedByCaller !== "boolean"
+      || !Array.isArray(item.groupIds) || item.groupIds.some(id => typeof id !== "string")) throw bad();
+    return { ownerAccountId: item.ownerAccountId, agentId: item.agentId, visible: item.visible, ownedByCaller: item.ownedByCaller, groupIds: item.groupIds as string[] };
+  });
+  return { groups, grants };
+}
+export function grantsPath(refs: readonly TeamRef[]): string {
+  // Slash escaped, comma kept raw: the server splits on commas first.
+  return "/api/auth/v1/agent-grants?agents=" + refs.map(ref => encodeURIComponent(ref.ownerAccountId + "/" + ref.agentId)).join(",");
+}
 /**
- * A group whose users may use the coordinator must also be granted every member, otherwise those users get a team whose
- * members they cannot reach. The owner themself always has their own Agents, so no gap is reported for the owner.
+ * The caller's groups that may use the coordinator must also reach every member they do not own. Only the caller's own groups are
+ * considered: for a foreign Agent the server reports nothing about other groups, so a wider scope would invent gaps.
+ * Members the caller cannot use at all are reported separately (no group can be judged for them).
  */
-export function grantGaps(team: Pick<TeamDraft, "coordinator" | "members">, groups: readonly GrantGroup[], names: (ref: TeamRef) => string): GrantGap[] {
-  if (!team.coordinator) return [];
-  const coordinatorKey = refKey(team.coordinator), gaps: GrantGap[] = [];
-  for (const group of groups) {
-    const granted = new Set(group.agents.map(refKey));
-    if (!granted.has(coordinatorKey)) continue;
-    for (const member of team.members) {
-      const key = refKey(member.ref);
-      if (!granted.has(key)) gaps.push({ groupId: group.groupId, groupName: group.name, member: names(member.ref), memberKey: key });
+export function grantGaps(team: Pick<TeamDraft, "coordinator" | "members">, facts: GrantFacts, names: (ref: TeamRef) => string): { gaps: GrantGap[]; unusable: string[] } {
+  if (!team.coordinator) return { gaps: [], unusable: [] };
+  const find = (ref: TeamRef) => facts.grants.find(item => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId);
+  const coordinator = find(team.coordinator), gaps: GrantGap[] = [], unusable: string[] = [];
+  const members = team.members.map(member => ({ ref: member.ref, fact: find(member.ref) }));
+  for (const { ref, fact } of members) if (!fact?.visible) unusable.push(names(ref));
+  for (const group of facts.groups) {
+    if (!coordinator?.groupIds.includes(group.groupId)) continue;
+    for (const { ref, fact } of members) {
+      if (!fact?.visible || fact.ownedByCaller || fact.groupIds.includes(group.groupId)) continue;
+      gaps.push({ groupId: group.groupId, groupName: group.name, member: names(ref), memberKey: refKey(ref) });
     }
   }
-  return gaps;
+  return { gaps, unusable };
 }
 
 const trialKey = (ownerId: string) => "voxloom.console.team-trials." + ownerId;

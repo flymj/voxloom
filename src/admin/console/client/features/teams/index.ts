@@ -7,8 +7,8 @@ import { parseCatalog } from "../extensions/model.ts";
 import { createSkillPicker, type SkillPicker } from "../extensions/skill-picker.ts";
 import type { SkillSelectionDraft } from "../extensions/picker-model.ts";
 import {
-  apiErrorOf, applySkillsToAgent, defaultTrialInput, deleteTeam, emptyMember, emptyTeamDraft, grantGaps, loadPreview, loadSkillNames, loadTeams, readTrials, refKey, rememberTrial, runtimeWarning,
-  saveTeam, teamDraft, teamLimits, validateTeamDraft, type GrantGroup, type TeamDraft, type TeamPreview, type TeamRecord, type TeamRef,
+  apiErrorOf, applySkillsToAgent, defaultTrialInput, deleteTeam, emptyMember, emptyTeamDraft, grantGaps, grantsPath, loadPreview, loadSkillNames, loadTeams, parseGrantFacts, readTrials, refKey, rememberTrial, runtimeWarning,
+  saveTeam, teamDraft, teamLimits, validateTeamDraft, type TeamDraft, type TeamPreview, type TeamRecord, type TeamRef,
 } from "./model.ts";
 import { area, collapsible, link, renderTeamList, section } from "./view.ts";
 
@@ -344,19 +344,14 @@ export function createTeamsPage(ctx: FeatureContext): FeaturePage {
     gapLines = ["正在检查…"]; renderGaps();
     const draft = editing.draft;
     try {
-      const list = await ctx.request("/groups");
-      if (!Array.isArray(list)) throw new Error("bad");
-      const groups: GrantGroup[] = [];
-      for (const item of list as Array<{ groupId?: unknown; name?: unknown }>) {
-        if (typeof item.groupId !== "string") continue;
-        const detail = await ctx.request("/groups/" + encodeURIComponent(item.groupId)) as { agents?: Array<Partial<TeamRef> & { missing?: true }> } | null;
-        groups.push({ groupId: item.groupId, name: typeof item.name === "string" ? item.name : item.groupId, agents: (detail?.agents ?? []).filter(row => !row.missing && typeof row.agentId === "string" && typeof row.ownerAccountId === "string") as TeamRef[] });
-      }
-      const gaps = grantGaps(draft, groups, nameOf);
-      gapLines = gaps.length ? gaps.map(gap => `组 ${gap.groupName} 可用协调者但不可用成员 ${gap.member}`) : ["没有发现缺口：所有可用协调者的用户组也能用到每个成员。你本人始终可以使用自己名下的成员。"];
+      if (!draft.coordinator) throw new ApiError(0, "no_coordinator", "请先选择协调者。");
+      const refs = [draft.coordinator, ...draft.members.map(member => member.ref)].filter((ref, index, all) => all.findIndex(other => refKey(other) === refKey(ref)) === index);
+      const { gaps, unusable } = grantGaps(draft, parseGrantFacts(await ctx.request(grantsPath(refs))), nameOf);
+      gapLines = [...unusable.map(name => `成员 ${name}：你当前不能使用该 Agent`), ...gaps.map(gap => `组 ${gap.groupName} 可用协调者但不可用成员 ${gap.member}`)];
+      if (!gaps.length) gapLines.push("未发现缺口：你所在的可用协调者的用户组也能用到每个成员。你本人始终可以使用自己名下的成员。");
     } catch (error) {
       const known = apiErrorOf(error);
-      gapLines = [known && (known.status === 403 || known.code === "operator_required") ? "读取用户组需要平台操作者权限，当前帐号无法自行检查；请联系管理员在用户组页核对授权。" : "用户组读取失败，请稍后重试。"];
+      gapLines = [known?.code === "no_coordinator" || known?.code === "invalid_response" ? known.message : "授权检查读取失败，请稍后重试。"];
     }
     if (live() && editing) renderGaps();
   }
