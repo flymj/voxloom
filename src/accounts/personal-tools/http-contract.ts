@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { agentServiceProfileSchema, type AgentServiceProfile } from "../../domain.ts";
+import type { MessagePart } from "./collaboration-store.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
 
@@ -66,6 +67,27 @@ export interface PersonalCollaborationView {
   artifacts?: Array<{ artifactId: string; revisionId: string; kind: "text" | "json" | "file"; name: string; mediaType: string; sizeBytes: number;
     state: "available" | "expired"; origin: "self" | "child" | "parent" | "external" }> | undefined;
 }
+export type PersonalMessagePart = MessagePart;
+export interface PersonalCollaborationCall {
+  callId: string;
+  /** "child": this task called the counterpart; "parent": the counterpart called this task. Agent fields always describe the counterpart (the callee of a child call, the caller of the parent call). */
+  direction: "child" | "parent";
+  counterpartRequestId: string | null;
+  targetAgentId: string; targetOwnerAccountId: string;
+  childKind: "personal" | "a2a"; state: string; depth: number; deadlineAt: number; reason: string | null;
+  remoteTaskId?: string | undefined; createdAt: number; updatedAt: number;
+  externalRefs: Array<{ id: string; name: string; mediaType: string; sizeBytes: number }>;
+}
+export interface PersonalCollaborationDetail {
+  calls: PersonalCollaborationCall[];
+  messages: Array<{ messageId: string; callId: string; direction: "to_child" | "from_child"; purpose: string; parts: PersonalMessagePart[]; seq: number; createdAt: number }>;
+  artifacts: Array<{ artifactId: string; revisionId: string; kind: "text" | "json" | "file"; name: string; description: string; mediaType: string; sizeBytes: number;
+    sha256: string; origin: "self" | "child" | "parent" | "external"; state: "available" | "expired"; createdAt: number;
+    supersedesRevisionId: string | null; derivedFromRevisionId: string | null; source: Record<string, unknown> | null }>;
+  /** Every `revision_id=<uuid>` the report (and the text revisions this task can read) mentions, with whether this task can read it. */
+  evidence: Array<{ revisionId: string; available: boolean; name?: string | undefined }>;
+}
+export interface PersonalArtifactDownload { name: string; mediaType: string; bytes: Uint8Array }
 export type PersonalOperationJson = null | boolean | number | string | PersonalOperationJson[] | { [key: string]: PersonalOperationJson };
 export interface PersonalOperationView {
   operationId: string;
@@ -171,6 +193,10 @@ export interface PersonalHttpService {
   trace(userId: string, taskId: string, options: { after: number; limit: number }): Promise<PersonalTraceView>;
   /** Owner-only: what of a private channel task's result may still be published, and the digest of the exact text the server holds. */
   channelPublishState(userId: string, taskId: string): Promise<PersonalPublishStateView>;
+  /** Owner-only collaboration detail (calls, message timeline, readable artifacts, report evidence). Absent in fakes; the route then answers 503. */
+  collaboration?(userId: string, taskId: string): Promise<PersonalCollaborationDetail>;
+  /** Owner-only bytes of a revision this task can read; NOT_FOUND for anything else (foreign task, unreadable revision) without telling which. */
+  artifactDownload?(userId: string, taskId: string, revisionId: string): Promise<PersonalArtifactDownload>;
   /** Owner-only: publishes the server-held result text when `digest` matches it. The browser never sends the text. */
   publishChannelResult(userId: string, taskId: string, input: { target: "conversation" | "robot"; digest: string }): Promise<PersonalPublishStateView>;
 }
@@ -319,6 +345,34 @@ export const personalTraceSchema = z.object({
   taskId: personalUuidSchema, steps: z.array(traceStepSchema).max(PERSONAL_TRACE_PAGE.maxLimit),
   nextAfter: integer, hasMore: z.boolean(), total: integer,
 }).strict() satisfies z.ZodType<PersonalTraceView>;
+// Lenient strings: display labels from the store must never fail the whole view on a stray character.
+const label = (maximum: number) => z.string().min(1).max(maximum);
+const callState = z.enum(["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"]);
+const messagePart = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("text"), text: z.string().max(RESULT_TEXT_MAX * 10) }).strict(),
+  z.object({ kind: z.literal("data"), data: z.record(z.string(), z.unknown()).refine(value => Buffer.byteLength(JSON.stringify(value)) <= 256 * 1024) }).strict(),
+  z.object({ kind: z.literal("artifact_ref"), revision_id: label(128), artifact_id: label(128).optional(), name: label(400).optional(),
+    artifact_kind: z.enum(["text", "json", "file"]).optional(), external_reference: z.literal(true).optional(), url: label(2_048).optional() }).strict(),
+]);
+export const personalCollaborationDetailSchema = z.object({
+  calls: z.array(z.object({
+    callId: personalUuidSchema, direction: z.enum(["child", "parent"]), counterpartRequestId: personalUuidSchema.nullable(), targetAgentId: label(200),
+    targetOwnerAccountId: label(64), childKind: z.enum(["personal", "a2a"]), state: callState, depth: integer, deadlineAt: integer, reason: z.string().max(400).nullable(),
+    remoteTaskId: label(400).optional(), createdAt: integer, updatedAt: integer,
+    externalRefs: z.array(z.object({ id: label(400), name: label(400), mediaType: label(200), sizeBytes: integer }).strict()).max(64),
+  }).strict()).max(65),
+  messages: z.array(z.object({
+    messageId: personalUuidSchema, callId: personalUuidSchema, direction: z.enum(["to_child", "from_child"]),
+    purpose: z.enum(["request", "question", "reply", "result", "rework", "cancel"]), parts: z.array(messagePart).min(1).max(64), seq: positive, createdAt: integer,
+  }).strict()).max(6_500),
+  artifacts: z.array(z.object({
+    artifactId: personalUuidSchema, revisionId: personalUuidSchema, kind: z.enum(["text", "json", "file"]), name: label(200), description: z.string().max(2_000),
+    mediaType: label(120), sizeBytes: integer, sha256: z.string().regex(/^[0-9a-f]{64}$/), origin: z.enum(["self", "child", "parent", "external"]),
+    state: z.enum(["available", "expired"]), createdAt: integer, supersedesRevisionId: personalUuidSchema.nullable(), derivedFromRevisionId: personalUuidSchema.nullable(),
+    source: z.record(z.string(), z.unknown()).nullable(),
+  }).strict()).max(200),
+  evidence: z.array(z.object({ revisionId: personalUuidSchema, available: z.boolean(), name: label(200).optional() }).strict()).max(64),
+}).strict() satisfies z.ZodType<PersonalCollaborationDetail>;
 export const personalTaskFilterSchema = z.enum(PERSONAL_TASK_FILTERS);
 export const personalTaskSummarySchema = z.object({ all: integer, attention: integer, running: integer, done: integer, rehearsal: z.literal(true).optional() }).strict() satisfies z.ZodType<PersonalTaskSummary>;
 export const personalAgentSchema = z.object({

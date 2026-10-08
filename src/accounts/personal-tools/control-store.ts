@@ -5,7 +5,7 @@ import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpat
 import { isAbsolute, join, normalize, parse } from "node:path";
 import { preparePersonalAction } from "./actions.ts";
 import { A2A_ARTIFACT_V13_SCHEMA, A2A_INBOUND_SCHEMA, A2aArtifactLinkStore, A2aInboundStore } from "./a2a-inbound-store.ts";
-import { A2A_OUTBOUND_V14_SCHEMA, PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
+import { A2A_OUTBOUND_V14_SCHEMA, MESSAGE_PARTS_V15_SCHEMA, PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
 import { PERSONAL_SCHEDULE_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
@@ -349,7 +349,13 @@ export const SCHEMA_V13 = SCHEMA_V12.replace("PRAGMA user_version = 12;", A2A_AR
 const MIGRATE_V13_TO_V14 = `${A2A_OUTBOUND_V14_SCHEMA}
 PRAGMA user_version = 14;
 `;
-const SCHEMA = SCHEMA_V13.replace("PRAGMA user_version = 13;", A2A_OUTBOUND_V14_SCHEMA + "PRAGMA user_version = 14;");
+/** The v14 schema, exported for migration tests only. */
+export const SCHEMA_V14 = SCHEMA_V13.replace("PRAGMA user_version = 13;", A2A_OUTBOUND_V14_SCHEMA + "PRAGMA user_version = 14;");
+/** v14 -> v15: purely additive structured message parts. */
+const MIGRATE_V14_TO_V15 = `${MESSAGE_PARTS_V15_SCHEMA}
+PRAGMA user_version = 15;
+`;
+const SCHEMA = SCHEMA_V14.replace("PRAGMA user_version = 14;", MESSAGE_PARTS_V15_SCHEMA + "PRAGMA user_version = 15;");
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -514,7 +520,7 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
           if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -525,6 +531,7 @@ export class PersonalControlStore {
           if (version >= 4 && version <= 11) database.exec(MIGRATE_V11_TO_V12);
           if (version >= 4 && version <= 12) database.exec(MIGRATE_V12_TO_V13);
           if (version >= 4 && version <= 13) database.exec(MIGRATE_V13_TO_V14);
+          if (version >= 4 && version <= 14) database.exec(MIGRATE_V14_TO_V15);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -570,7 +577,7 @@ export class PersonalControlStore {
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
         if (version === 4 || version === 5 || version === 6 || version === 7 || version === 8) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 14) fail("UNAVAILABLE");
+        if (version !== 15) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }

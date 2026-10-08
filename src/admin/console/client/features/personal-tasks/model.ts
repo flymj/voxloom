@@ -22,6 +22,8 @@ export interface TaskView {
   rehearsal: boolean;
   /** Owner-only summaries of the personal operations this task ran (detail reads only; absent in lists and older servers). */
   operations: TaskOperation[];
+  /** Calls of this task (agent_call). Null when the server does not run collaboration; `collaborating` is true while a child call is still unfinished. */
+  collaboration: { hasParent: boolean; children: number } | null; collaborating: boolean;
   approvals: { approvalId: string; revision: number; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
 }
 function list(value: unknown, maximum: number): unknown[] { if (!Array.isArray(value) || value.length > maximum) throw new Error("Invalid task"); return value; }
@@ -64,7 +66,14 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const rawResult = dto.result === null || dto.result === undefined ? null : record(dto.result);
   const result = rawResult === null ? null : { text: prose(rawResult.text, 20_000), completedAt: integer(rawResult.completedAt) };
   if (result !== null && state !== "completed") throw new Error("Invalid task");
-  return { id, owner: userId, question, result, attention, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
+  return { id, owner: userId, question, result, ...collaborationSummary(dto.collaboration), attention, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
+}
+const callStateNames = ["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"] as const;
+function collaborationSummary(value: unknown): { collaboration: TaskView["collaboration"]; collaborating: boolean } {
+  if (value === undefined || value === null) return { collaboration: null, collaborating: false };
+  const row = record(value), children = list(row.children, 64).map(item => oneOf(record(item).state, callStateNames));
+  const hasParent = row.parent !== null && row.parent !== undefined; if (hasParent) record(row.parent);
+  return { collaboration: { hasParent, children: children.length }, collaborating: children.some(state => state !== "completed" && state !== "failed" && state !== "cancelled") };
 }
 export const TASK_LIST_MAX = 100;
 export function taskList(value: unknown, owner: string): TaskView[] { const tasks = list(value, TASK_LIST_MAX).map(item => taskView(item, owner)); unique(tasks.map(item => item.id)); return tasks; }

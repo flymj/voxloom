@@ -78,6 +78,11 @@ ALTER TABLE agent_calls ADD COLUMN remote_reconciled_at INTEGER;
 ALTER TABLE agent_calls ADD COLUMN remote_reconcile_reason TEXT;
 `;
 
+/** v15 (additive): structured message parts (design L10); `text` stays the rendered model input, parts are what the timeline shows. */
+export const MESSAGE_PARTS_V15_SCHEMA = `
+ALTER TABLE agent_messages ADD COLUMN parts_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(parts_json));
+`;
+
 export type PersonalCollaborationErrorCode = "invalid_input" | "not_found" | "conflict" | "terminal";
 export class PersonalCollaborationError extends Error {
   constructor(readonly code: PersonalCollaborationErrorCode) { super(code); this.name = "PersonalCollaborationError"; }
@@ -99,11 +104,17 @@ export interface AgentCallRecord {
 }
 export interface ExternalArtifactRef { id: string; name: string; mediaType: string; sizeBytes: number; url?: string }
 export const EXTERNAL_REFS_MAX = 64;
+export type MessagePart =
+  | { kind: "text"; text: string }
+  | { kind: "data"; data: Record<string, unknown> }
+  | { kind: "artifact_ref"; revision_id: string; artifact_id?: string | undefined; name?: string | undefined; artifact_kind?: "text" | "json" | "file" | undefined; external_reference?: true | undefined; url?: string | undefined };
+export const MESSAGE_PARTS_MAX = 64;
+const PARTS_JSON_MAX = 1024 * 1024;
 export type AgentMessageDirection = "to_child" | "from_child";
 export type AgentMessagePurpose = "request" | "question" | "reply" | "result" | "rework" | "cancel";
 export interface AgentMessageRecord {
   messageId: string; callId: string; userId: string; protocolMessageId: string | null; direction: AgentMessageDirection;
-  purpose: AgentMessagePurpose; replyToMessageId: string | null; text: string; seq: number; createdAt: number;
+  purpose: AgentMessagePurpose; replyToMessageId: string | null; text: string; parts: MessagePart[]; seq: number; createdAt: number;
 }
 export type AgentWaiterState = "pending" | "consumed" | "expired" | "invalidated";
 export interface AgentWaiterRecord {
@@ -121,7 +132,7 @@ interface CallRow {
 }
 interface MessageRow {
   message_id: string; call_id: string; user_id: string; protocol_message_id: string | null; direction: AgentMessageDirection;
-  purpose: AgentMessagePurpose; reply_to_message_id: string | null; text: string; seq: number; created_at: number;
+  purpose: AgentMessagePurpose; reply_to_message_id: string | null; text: string; seq: number; created_at: number; parts_json?: string;
 }
 interface WaiterRow {
   waiter_id: string; call_id: string; parent_request_id: string; parent_run_round: number; tool_call_id: string; deadline_at: number;
@@ -140,9 +151,47 @@ const callRecord = (r: CallRow): AgentCallRecord => ({
 function parseRefs(raw: string | undefined): ExternalArtifactRef[] {
   try { const parsed: unknown = JSON.parse(raw ?? "[]"); return Array.isArray(parsed) ? parsed as ExternalArtifactRef[] : []; } catch { return []; }
 }
+/** Rows from before v15 have no parts; they read back as their text so every message always has at least one part. */
+function parseParts(raw: string | undefined, fallbackText: string): MessagePart[] {
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "[]");
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed as MessagePart[];
+  } catch { /* fall through to the text part */ }
+  return [{ kind: "text", text: fallbackText }];
+}
+function checkParts(parts: MessagePart[]): MessagePart[] {
+  if (!Array.isArray(parts) || parts.length === 0 || parts.length > MESSAGE_PARTS_MAX) return fail("invalid_input");
+  const clean = parts.map((part): MessagePart => {
+    if (part === null || typeof part !== "object") return fail("invalid_input");
+    if (part.kind === "text") return { kind: "text", text: body(part.text, AGENT_CALL_LIMITS.resultMaxChars) };
+    if (part.kind === "data") {
+      if (typeof part.data !== "object" || part.data === null || Array.isArray(part.data)) return fail("invalid_input");
+      return { kind: "data", data: part.data };
+    }
+    if (part.kind === "artifact_ref") {
+      const revisionId = text(part.revision_id, 128);
+      const out: MessagePart = { kind: "artifact_ref", revision_id: revisionId };
+      if (part.artifact_id !== undefined) out.artifact_id = text(part.artifact_id, 128);
+      if (part.name !== undefined) out.name = text(part.name, 400);
+      if (part.artifact_kind !== undefined) {
+        if (part.artifact_kind !== "text" && part.artifact_kind !== "json" && part.artifact_kind !== "file") return fail("invalid_input");
+        out.artifact_kind = part.artifact_kind;
+      }
+      if (part.external_reference !== undefined) {
+        if (part.external_reference !== true) return fail("invalid_input");
+        out.external_reference = true;
+      }
+      if (part.url !== undefined) out.url = text(part.url, 2_048);
+      return out;
+    }
+    return fail("invalid_input");
+  });
+  if (JSON.stringify(clean).length > PARTS_JSON_MAX) return fail("invalid_input");
+  return clean;
+}
 const messageRecord = (r: MessageRow): AgentMessageRecord => ({
   messageId: r.message_id, callId: r.call_id, userId: r.user_id, protocolMessageId: r.protocol_message_id, direction: r.direction,
-  purpose: r.purpose, replyToMessageId: r.reply_to_message_id, text: r.text, seq: r.seq, createdAt: r.created_at,
+  purpose: r.purpose, replyToMessageId: r.reply_to_message_id, text: r.text, parts: parseParts(r.parts_json, r.text), seq: r.seq, createdAt: r.created_at,
 });
 const waiterRecord = (r: WaiterRow): AgentWaiterRecord => ({
   waiterId: r.waiter_id, callId: r.call_id, parentRequestId: r.parent_request_id, parentRunRound: r.parent_run_round, toolCallId: r.tool_call_id,
@@ -302,13 +351,14 @@ export class PersonalCollaborationStore {
 
   appendMessage(input: {
     callId: string; userId: string; direction: AgentMessageDirection; purpose: AgentMessagePurpose; text: string;
-    protocolMessageId?: string; replyToMessageId?: string; now: number;
+    protocolMessageId?: string; replyToMessageId?: string; now: number; parts?: MessagePart[];
   }): AgentMessageRecord {
     if (input.direction !== "to_child" && input.direction !== "from_child") return fail("invalid_input");
     if (!MESSAGE_PURPOSES.includes(input.purpose)) return fail("invalid_input");
     const userId = text(input.userId), now = int(input.now);
     const content = body(input.text, AGENT_CALL_LIMITS.resultMaxChars);
     if (content === "") return fail("invalid_input");
+    const parts = checkParts(input.parts ?? [{ kind: "text", text: content }]);
     const protocolId = input.protocolMessageId === undefined ? null : text(input.protocolMessageId);
     const replyTo = input.replyToMessageId === undefined ? null : text(input.replyToMessageId);
     return this.#db.transaction(() => {
@@ -316,8 +366,8 @@ export class PersonalCollaborationStore {
       if (call.user_id !== userId) return fail("not_found");
       const seq = this.#db.query<{ n: number }, [string]>("SELECT COALESCE(MAX(seq),0)+1 AS n FROM agent_messages WHERE call_id=?").get(call.call_id)!.n;
       const messageId = randomUUID();
-      this.#db.query(`INSERT INTO agent_messages(message_id,call_id,user_id,protocol_message_id,direction,purpose,reply_to_message_id,text,seq,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?)`).run(messageId, call.call_id, userId, protocolId, input.direction, input.purpose, replyTo, content, seq, now);
+      this.#db.query(`INSERT INTO agent_messages(message_id,call_id,user_id,protocol_message_id,direction,purpose,reply_to_message_id,text,seq,created_at,parts_json)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(messageId, call.call_id, userId, protocolId, input.direction, input.purpose, replyTo, content, seq, now, JSON.stringify(parts));
       return messageRecord(this.#db.query<MessageRow, [string]>("SELECT * FROM agent_messages WHERE message_id=?").get(messageId)!);
     }).immediate();
   }

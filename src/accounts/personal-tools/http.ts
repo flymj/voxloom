@@ -6,8 +6,8 @@ import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
   personalAgentsSchema, personalAgentGrantsSchema, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
-  personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
-  type PersonalAgentView, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
+  personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
+  type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
@@ -99,8 +99,9 @@ type Route =
   | { kind: "agentGrants"; agentId: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
-  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
-  | { kind: "decideApproval"; id: string; approvalId: string };
+  | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "taskCollaboration" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
+  | { kind: "decideApproval"; id: string; approvalId: string }
+  | { kind: "taskArtifact"; id: string; revisionId: string };
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
 function route(path: string, method: string): Route {
@@ -128,11 +129,16 @@ function route(path: string, method: string): Route {
       : method === "POST" ? "callback" : null;
     if (kind) return { kind, id: input(personalUuidSchema, session[1]) };
   }
-  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(trace|events|resume|reply|cancel|publish|approvals\/([^/]+)))?$/.exec(path);
+  const task = /^\/api\/auth\/v1\/personal-tasks\/([^/]+)(?:\/(trace|events|collaboration|resume|reply|cancel|publish|approvals\/([^/]+)|artifacts\/([^/]+)))?$/.exec(path);
   if (task) {
     if (task[2] === undefined && method === "GET") return { kind: "task", id: input(personalUuidSchema, task[1]) };
     if (task[2] === "trace") { if (method === "GET") return { kind: "taskTrace", id: input(personalUuidSchema, task[1]) }; return fail("not_found"); }
     if (task[2] === "events") { if (method === "GET") return { kind: "taskEvents", id: input(personalUuidSchema, task[1]) }; return fail("not_found"); }
+    if (task[2] === "collaboration") { if (method === "GET") return { kind: "taskCollaboration", id: input(personalUuidSchema, task[1]) }; return fail("not_found"); }
+    if (task[4] !== undefined) {
+      if (method === "GET") return { kind: "taskArtifact", id: input(personalUuidSchema, task[1]), revisionId: input(personalUuidSchema, task[4]) };
+      return fail("not_found");
+    }
     if (task[2] === "publish" && method === "GET") return { kind: "publishState", id: input(personalUuidSchema, task[1]) };
     if (method === "POST" && task[2] !== undefined) {
       const id = input(personalUuidSchema, task[1]);
@@ -193,6 +199,7 @@ function runsQuery(url: URL): number {
 function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter } {
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
+  if (selected.kind === "taskCollaboration" || selected.kind === "taskArtifact") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "taskTrace" || selected.kind === "taskEvents" || selected.kind === "scheduleRuns") return { limit: 20 };
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
@@ -363,6 +370,25 @@ export class PersonalHttp {
     return Response.json({ events: page.events, next: page.next }, { status: 200, headers: HEADERS });
   }
 
+  /**
+   * Owner-only file download. Bytes are always an attachment with nosniff, so a stored page can never render under this origin;
+   * a foreign task and an unreadable revision are the same 404 (decided by the service).
+   */
+  async #download(request: Request, userId: string, taskId: string, revisionId: string): Promise<Response> {
+    const read = this.service.artifactDownload?.bind(this.service);
+    if (read === undefined) return fail("unavailable");
+    this.#user(request, userId);
+    let file: PersonalArtifactDownload;
+    try { file = await read(userId, taskId, revisionId); }
+    finally { this.#user(request, userId); }
+    const mediaType = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/.test(file.mediaType) ? file.mediaType : "application/octet-stream";
+    // ASCII fallback for old clients plus the RFC 5987 form for the real (possibly Chinese) name.
+    const fallback = file.name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 80) || "artifact";
+    const encoded = encodeURIComponent(file.name.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 200)).replace(/['()*]/g, ch => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
+    return new Response(file.bytes, { status: 200, headers: { ...HEADERS, "content-type": mediaType, "content-length": String(file.bytes.byteLength),
+      "content-disposition": `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}` } });
+  }
+
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
     if (![ACCOUNTS, SESSIONS, TASKS, AGENTS, SCHEDULES].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
@@ -420,6 +446,12 @@ export class PersonalHttp {
           const page = traceQuery(url);
           return await reply(() => this.service.trace(userId, selected.id, page), personalTraceSchema.refine(value => value.taskId === selected.id));
         }
+        case "taskCollaboration": {
+          const read = this.service.collaboration?.bind(this.service);
+          if (read === undefined) return fail("unavailable");
+          return await reply(() => read(userId, selected.id), personalCollaborationDetailSchema);
+        }
+        case "taskArtifact": return await this.#download(request, userId, selected.id, selected.revisionId);
         case "taskEvents": {
           const query = eventsQuery(url);
           return await this.#eventsPage(request, userId, selected.id, query);

@@ -16,14 +16,14 @@ import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type Ta
 const pageSize = 20;
 const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents", schedulesPath = "/api/auth/v1/personal-schedules";
 /** Filter and search survive the remount that every row selection causes; they are per signed-in user. */
-const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number; source: string; agent: string; initiator: string } = { owner: undefined, filter: "all", query: "", limit: pageSize, source: "", agent: "", initiator: "" };
+const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number; source: string; agent: string; initiator: string; collab: string } = { owner: undefined, filter: "all", query: "", limit: pageSize, source: "", agent: "", initiator: "", collab: "" };
 const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
 
 export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): FeaturePage {
   const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status(), mode = el("div", "rehearsal-slot");
   node.dataset.design = "v2";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
-  if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; memory.limit = pageSize; memory.source = memory.agent = memory.initiator = ""; }
+  if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; memory.limit = pageSize; memory.source = memory.agent = memory.initiator = memory.collab = ""; }
   let disposed = false, loading = false, acting = false, selecting = false, epoch = 0, renderEpoch = 0;
   let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = "result";
   let names = new Map<string, string>(), namesLoaded = false;
@@ -153,7 +153,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
     go: hash => { if (current() && !loading) ctx.navigate(hash); },
   };
   const caller = ctx.session.user?.displayName || ctx.session.user?.username || "本人";
-  const matchesFilters = (task: TaskView) => matchesQuery(task, memory.query) && (!memory.source || task.source === memory.source) && (!memory.agent || agentKey(task.agent) === memory.agent) && (!memory.initiator || task.owner === owner);
+  const matchesFilters = (task: TaskView) => matchesQuery(task, memory.query) && (!memory.source || task.source === memory.source) && (!memory.agent || agentKey(task.agent) === memory.agent) && (!memory.initiator || task.owner === owner) && (!memory.collab || task.collaborating);
   async function chooseTask(item: TaskView) {
     if (!current() || loading || acting) return;
     if (!ctx.replaceSubviewHash) { ctx.navigate("#tasks/" + item.id); return; }
@@ -217,7 +217,17 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       if (!current() || !alive()) throw new Error("Stream view closed");
       return eventPage(value);
     }, onTerminal: () => { const key = traceId + "@" + task.revision; if (terminalTasks.has(key)) return; terminalTasks.add(key); void refresh("任务已结束，已刷新。"); } };
-    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: !selecting, trace, events, publish }));
+    const collaboration = { alive, load: async () => {
+      if (!current() || !alive()) throw new Error("Collaboration view closed");
+      return await ctx.request(base + "/" + traceId + "/collaboration");
+    }, loadTask: async (id: string) => {
+      if (!current() || !alive()) throw new Error("Collaboration view closed");
+      return await ctx.request(base + "/" + uuid(id) + "/collaboration");
+    }, agentName: (ownerAccountId: string, agentId: string) => names.get(agentKey({ ownerAccountId, agentId })),
+      // A plain cookie-authenticated GET: the server answers with Content-Disposition: attachment.
+      downloadHref: (revisionId: string) => base + "/" + traceId + "/artifacts/" + uuid(revisionId),
+      go: (hash: string) => { if (current() && !loading) ctx.navigate(hash); } };
+    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: !selecting, trace, events, publish, collaboration }));
   }
   function render() {
     scrub(content); content.replaceChildren(); rowsBox = foot = detailBox = null; shownDetail = null;
@@ -227,7 +237,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
       content.append(empty); return;
     }
     if (counts && counts.attention > 0) content.append(attentionNotice(counts.attention, () => pick("attention")));
-    const toolbar = taskToolbar({ facets: { source: memory.source, agent: memory.agent, initiator: memory.initiator, caller, agents: [...names.entries()], change: (key, value) => { if (!current()) return; memory[key] = value; renderRegion(false); } }, filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } });
+    const toolbar = taskToolbar({ facets: { source: memory.source, agent: memory.agent, initiator: memory.initiator, collab: memory.collab, caller, agents: [...names.entries()], change: (key, value) => { if (!current()) return; memory[key] = value; renderRegion(false); } }, filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } });
     const workspace = el("section", "task-workspace"), left = el("div", "task-list"), head = el("div", "table-head");
     head.setAttribute("aria-hidden", "true"); for (const label of ["任务", "来源", "发起者", "Agent", "状态", "更新"]) head.append(el("span", "", label));
     rowsBox = el("div", "task-rows"); foot = el("div", "list-foot"); detailBox = el("article", "detail"); detailBox.setAttribute("aria-label", "任务详情");

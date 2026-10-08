@@ -33,7 +33,7 @@ import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-cat
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
-  type PersonalPublishStateView, type PersonalTraceView,
+  type PersonalPublishStateView, type PersonalTraceView, type PersonalCollaborationDetail, type PersonalArtifactDownload,
 } from "./http-contract.ts";
 import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
 import type { PrivateModelRoute } from "../private-model-route.ts";
@@ -57,6 +57,7 @@ const RECONCILE_BOUND_MS = 30_000;
 import { AgentCallCoordinator, type CallableAgent } from "./agent-calls.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
+import { AgentArtifactError } from "./agent-artifact-protocol.ts";
 import { AGENT_ARTIFACT_INSTRUCTION } from "./agent-artifact-protocol.ts";
 import { agentArtifactBindingForDispatch, createAgentArtifactCapabilityProvider, type AgentArtifactCapabilityRun } from "../../executor/agent-artifacts-capability.ts";
 import { AGENT_CALL_INSTRUCTION } from "./agent-call-protocol.ts";
@@ -366,6 +367,18 @@ const ownerRevoked = "personal_request_revoked";
 /** Only fixed control errors reach callers; anything else is a generic UNAVAILABLE. */
 function wrapUnexpected(error: unknown): never {
   throw error instanceof PersonalControlError ? error : new PersonalControlError("UNAVAILABLE");
+}
+
+const DETAIL_MESSAGES_PER_CALL = 100;
+const DETAIL_SCAN_BYTES = 64 * 1024;
+const DETAIL_SCAN_CHARS = 64 * 1024;
+/** A revision's provenance for the owner's view; remote download links can carry capability tokens, so `url` never leaves. */
+function publicSource(source: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (source === null) return null;
+  const remote = source.remote;
+  if (typeof remote !== "object" || remote === null || Array.isArray(remote)) return source;
+  const { url: _url, ...rest } = remote as Record<string, unknown>;
+  return { ...source, remote: rest };
 }
 
 /**
@@ -1656,6 +1669,71 @@ export class PersonalToolsService implements PersonalHttpService {
     return counts;
   }
   async task(userId: string, taskId: string): Promise<PersonalTaskView> { return this.#view(userId, taskId); }
+
+  /**
+   * Owner-only collaboration detail: both directions of this task's calls, their message timeline, the revisions this task can read and the
+   * `revision_id=` mentions of its report resolved against that readable set. Everything comes from the durable stores, so it survives restarts.
+   */
+  async collaboration(userId: string, taskId: string): Promise<PersonalCollaborationDetail> {
+    const view = this.#view(userId, taskId, false);
+    if (this.#agentCalls === null) fail("UNAVAILABLE");
+    const store = this.#store.collaboration(), artifacts = this.#artifacts;
+    const parent = store.findByChild(taskId);
+    const records = [...(parent !== null && parent.userId === userId ? [{ call: parent, direction: "parent" as const }] : []),
+      ...store.listByParent(userId, taskId).map(call => ({ call, direction: "child" as const }))];
+    const calls: PersonalCollaborationDetail["calls"] = records.map(({ call, direction }) => ({
+      callId: call.callId, direction, counterpartRequestId: direction === "parent" ? call.parentRequestId : call.childRequestId,
+      // The counterpart's identity: the callee of a child call, the caller of the parent call.
+      targetAgentId: direction === "parent" ? call.callerAgentId : call.targetAgentId,
+      targetOwnerAccountId: direction === "parent" ? call.callerOwnerAccountId : call.targetOwnerAccountId,
+      childKind: call.childKind, state: call.state, depth: call.depth, deadlineAt: call.deadlineAt, reason: call.reason,
+      ...(call.remoteTaskId === null ? {} : { remoteTaskId: call.remoteTaskId }), createdAt: call.createdAt, updatedAt: call.updatedAt,
+      // Remote file links may carry capability tokens: only names and sizes leave the store.
+      externalRefs: call.externalRefs.map(ref => ({ id: ref.id, name: ref.name, mediaType: ref.mediaType, sizeBytes: ref.sizeBytes })),
+    }));
+    const messages = records.flatMap(({ call }) => store.listMessages(userId, call.callId, DETAIL_MESSAGES_PER_CALL).map(message => ({
+      messageId: message.messageId, callId: message.callId, direction: message.direction, purpose: message.purpose, parts: message.parts, seq: message.seq, createdAt: message.createdAt,
+    }))).sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq);
+    const readable = artifacts === null ? [] : artifacts.list(taskId, { limit: 200 }).filter(record => record.userId === userId);
+    const artifactViews: PersonalCollaborationDetail["artifacts"] = readable.map(record => ({
+      artifactId: record.artifactId, revisionId: record.revisionId, kind: record.kind, name: record.name, description: record.description, mediaType: record.mediaType,
+      sizeBytes: record.sizeBytes, sha256: record.sha256, origin: artifacts!.toView(record, taskId).origin, state: record.state === "available" ? "available" : "expired",
+      createdAt: record.createdAt, supersedesRevisionId: record.supersedesRevisionId, derivedFromRevisionId: record.derivedFromRevisionId, source: publicSource(record.source),
+    }));
+    // Evidence: scan the report and the readable text revisions (bounded per text) for revision ids, in order of first mention.
+    const seen = new Set<string>();
+    const scan = (value: string): void => {
+      for (const match of value.matchAll(/revision_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi)) if (seen.size < 64) seen.add(match[1]!.toLowerCase());
+    };
+    if (view.result !== null) scan(view.result.text.slice(0, DETAIL_SCAN_CHARS));
+    if (artifacts !== null) {
+      for (const record of readable) {
+        if (record.kind !== "text" || record.state !== "available") continue;
+        try { scan(new TextDecoder().decode(artifacts.readBytes(taskId, record.revisionId).bytes.subarray(0, DETAIL_SCAN_BYTES))); } catch { /* an unreadable text simply contributes no evidence */ }
+      }
+    }
+    const evidence = [...seen].map((revisionId): PersonalCollaborationDetail["evidence"][number] => {
+      const found = artifacts?.describe(taskId, revisionId) ?? null;
+      return found === null ? { revisionId, available: false } : { revisionId, available: true, name: found.name };
+    });
+    return { calls, messages, artifacts: artifactViews, evidence };
+  }
+
+  /** Bytes of a revision this task can read. A foreign task, a missing revision and an unreadable one are all the same NOT_FOUND. */
+  async artifactDownload(userId: string, taskId: string, revisionId: string): Promise<PersonalArtifactDownload> {
+    guarded(() => this.#store.readRequest(userId, taskId));
+    const artifacts = this.#artifacts;
+    if (artifacts === null) return fail("NOT_FOUND");
+    try {
+      const { record, bytes } = artifacts.readBytes(taskId, revisionId);
+      if (record.userId !== userId) return fail("NOT_FOUND");
+      return { name: record.name, mediaType: record.mediaType, bytes };
+    } catch (error) {
+      if (error instanceof PersonalControlError) throw error;
+      if (error instanceof AgentArtifactError && error.code === "agent_artifact_failed") return fail("UNAVAILABLE");
+      return fail("NOT_FOUND");
+    }
+  }
 
   /** A task is only acted on by a service of the mode it was admitted in; the mark is durable (see the rehearsal source). */
   #sameMode(request: PersonalTaskRequest): void {

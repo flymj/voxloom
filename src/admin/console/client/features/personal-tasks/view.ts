@@ -16,7 +16,7 @@ export function attentionNotice(count: number, apply: () => void): HTMLElement {
   box.append(line, go); return box;
 }
 
-export interface ToolbarOptions { filter: TaskFilter; counts: TaskCounts | null; query: string; facets?: { source: string; agent: string; initiator: string; caller: string; agents: ReadonlyArray<readonly [string, string]>; change(key: "source" | "agent" | "initiator", value: string): void }; pick(filter: TaskFilter): void; search(query: string): void }
+export interface ToolbarOptions { filter: TaskFilter; counts: TaskCounts | null; query: string; facets?: { source: string; agent: string; initiator: string; collab: string; caller: string; agents: ReadonlyArray<readonly [string, string]>; change(key: "source" | "agent" | "initiator" | "collab", value: string): void }; pick(filter: TaskFilter): void; search(query: string): void }
 export function taskToolbar(options: ToolbarOptions): HTMLElement {
   const tools = el("div", "task-tools"), filters = el("nav", "filters");
   filters.setAttribute("aria-label", "任务筛选");
@@ -33,6 +33,7 @@ export function taskToolbar(options: ToolbarOptions): HTMLElement {
       ["source", "来源", [["", "全部来源"], ...Object.entries(sources)]],
       ["agent", "Agent", [["", "全部 Agent"], ...values.agents]],
       ["initiator", "发起者", [["", "全部发起者"], ["self", values.caller]]],
+      ["collab", "协作", [["", "全部任务"], ["1", "协作中"]]],
     ] as const) {
       const control = select("task-filter-" + key, choices, values[key]);
       control.setAttribute("aria-label", "按" + label + "筛选");
@@ -71,5 +72,5 @@ export function taskRow(task: TaskView, agentName: string | undefined, selected:
   if (selected) row.setAttribute("aria-current", "true");
   copy.append(el("strong", "", task.title || "（未命名任务）"));
   title.title = task.title;
-  title.append(copy); if (task.rehearsal) title.append(rehearsalBadge()); row.append(title, el("span", "task-cell", sources[task.source]), el("span", "task-cell", caller), el("span", "task-cell", agentName ?? "助手"), taskBadgeNode(task), el("span", "time", relativeTime(task.createdAt))); return row;
+  title.append(copy); if (task.rehearsal) title.append(rehearsalBadge()); if (task.collaborating) title.append(el("span", "badge collab-badge", "协作中")); row.append(title, el("span", "task-cell", sources[task.source]), el("span", "task-cell", caller), el("span", "task-cell", agentName ?? "助手"), taskBadgeNode(task), el("span", "time", relativeTime(task.createdAt))); return row;
 }
