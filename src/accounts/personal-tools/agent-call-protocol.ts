@@ -1,0 +1,122 @@
+/**
+ * agent_call: the host capability through which a running personal Agent calls another Agent and continues with the
+ * result. The executor exposes it to the model; every invocation crosses the executor link to the parent, which owns
+ * identity, target resolution, permission, depth/budget limits, cycle prevention, persistence and child dispatch.
+ *
+ * This file is the single wire contract shared by the executor-side provider, the link schema and the parent-side
+ * coordinator. Fixed codes only: no causes, paths or identifiers ever travel in an error.
+ */
+import { z } from "zod";
+
+export const AGENT_CALL_OPERATIONS = ["list", "call", "submit", "wait", "get", "send_input", "cancel"] as const;
+export type AgentCallOperation = (typeof AGENT_CALL_OPERATIONS)[number];
+
+export const AGENT_CALL_STATES = ["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"] as const;
+export type AgentCallState = (typeof AGENT_CALL_STATES)[number];
+export const AGENT_CALL_TERMINAL_STATES: readonly AgentCallState[] = ["completed", "failed", "cancelled"];
+export function isTerminalCallState(state: AgentCallState): boolean { return AGENT_CALL_TERMINAL_STATES.includes(state); }
+
+export const AGENT_CALL_ERROR_CODES = [
+  "agent_call_invalid_input", "agent_call_unavailable", "agent_call_target_unavailable", "agent_call_not_permitted",
+  "agent_call_depth_exceeded", "agent_call_budget_exceeded", "agent_call_cycle", "agent_call_unknown_call",
+  "agent_call_not_waiting", "agent_call_cancelled", "agent_call_timed_out", "agent_call_failed",
+] as const;
+export type AgentCallErrorCode = (typeof AGENT_CALL_ERROR_CODES)[number];
+
+/** Fixed codes only: never attach causes, paths or identifiers. */
+export class AgentCallError extends Error {
+  constructor(readonly code: AgentCallErrorCode) { super(code); this.name = "AgentCallError"; }
+}
+
+/** Default limits of the controlled call graph (see the collaboration design §7). Enforced by the parent only. */
+export const AGENT_CALL_LIMITS = Object.freeze({
+  /** Root tasks have depth 0; a call from depth d creates a child at d+1, refused once d+1 would exceed this. */
+  maxDepth: 2,
+  /** Direct child calls one task may create (reworks and follow-ups included). */
+  maxChildrenPerTask: 3,
+  /** Tasks in one chain, the root included. */
+  maxChainTasks: 12,
+  /** Default and ceiling of one blocking wait; the parent's own deadline always wins. */
+  defaultWaitSeconds: 120,
+  maxWaitSeconds: 600,
+  /** Bounds of the text the model may send and the text it gets back. */
+  messageMaxChars: 32_000,
+  resultMaxChars: 60_000,
+} as const);
+
+export const AGENT_CALL_PROVIDER_ID = "voxloom.agent-call";
+export const AGENT_CALL_NAMESPACE = "agent_call";
+
+const agentId = z.string().min(1).max(200);
+const accountId = z.string().uuid();
+const callId = z.string().uuid();
+const message = z.string().min(1).max(AGENT_CALL_LIMITS.messageMaxChars).refine(value => value.trim() !== "" && value.isWellFormed()
+  && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value), "agent_call_invalid_input");
+const waitSeconds = z.number().int().min(0).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional();
+export const agentCallTargetSchema = z.object({ agent_id: agentId, owner_account_id: accountId.optional() }).strict();
+
+export const agentCallArgsSchemas = {
+  list: z.object({}).strict(),
+  call: z.object({ target: agentCallTargetSchema, message, wait_seconds: waitSeconds }).strict(),
+  submit: z.object({ target: agentCallTargetSchema, message }).strict(),
+  wait: z.object({ call_id: callId, wait_seconds: waitSeconds }).strict(),
+  get: z.object({ call_id: callId }).strict(),
+  send_input: z.object({ call_id: callId, message, wait_seconds: waitSeconds }).strict(),
+  cancel: z.object({ call_id: callId }).strict(),
+} as const;
+
+export const agentCallInvocationSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal("list"), args: agentCallArgsSchemas.list }).strict(),
+  z.object({ operation: z.literal("call"), args: agentCallArgsSchemas.call }).strict(),
+  z.object({ operation: z.literal("submit"), args: agentCallArgsSchemas.submit }).strict(),
+  z.object({ operation: z.literal("wait"), args: agentCallArgsSchemas.wait }).strict(),
+  z.object({ operation: z.literal("get"), args: agentCallArgsSchemas.get }).strict(),
+  z.object({ operation: z.literal("send_input"), args: agentCallArgsSchemas.send_input }).strict(),
+  z.object({ operation: z.literal("cancel"), args: agentCallArgsSchemas.cancel }).strict(),
+]);
+export type AgentCallInvocation = z.infer<typeof agentCallInvocationSchema>;
+
+const short = z.string().max(400);
+export const agentCallTargetViewSchema = z.object({
+  agent_id: agentId, owner_account_id: accountId, name: short, summary: short,
+}).strict();
+export const agentCallListResultSchema = z.object({ targets: z.array(agentCallTargetViewSchema).max(256) }).strict();
+
+/** What the calling model sees of one call: state, the child's committed answer or question, never ids beyond the call. */
+export const agentCallStatusSchema = z.object({
+  call_id: callId,
+  target: agentCallTargetSchema.required(),
+  state: z.enum(AGENT_CALL_STATES),
+  /** Present once the child finished with an answer (completed) or a partial answer the child committed before failing. */
+  result_text: z.string().max(AGENT_CALL_LIMITS.resultMaxChars).optional(),
+  /** Present while `state` is input_required: the question the child asked; answer it with send_input. */
+  question: z.string().max(6_000).optional(),
+  /** Fixed reason code of a failed/cancelled/unknown call, or of an auth_required wait. */
+  reason: short.optional(),
+  /** True when a blocking wait returned before the call settled; call wait/get again. */
+  still_waiting: z.boolean().optional(),
+  depth: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxDepth),
+}).strict();
+export type AgentCallStatus = z.infer<typeof agentCallStatusSchema>;
+
+export const agentCallResultSchema = z.union([agentCallListResultSchema, agentCallStatusSchema]);
+export type AgentCallResult = z.infer<typeof agentCallResultSchema>;
+
+export function agentCallResultSchemaFor(operation: AgentCallOperation): z.ZodTypeAny {
+  return operation === "list" ? agentCallListResultSchema : agentCallStatusSchema;
+}
+
+/** The parent-side port the link server forwards executor invocations to. `toolCallId` is the model's tool call id: the idempotency key of call/submit. */
+export interface AgentCallExecutionPort {
+  invoke(operation: AgentCallOperation, args: Record<string, unknown>, context: {
+    toolCallId: string; signal: AbortSignal; deadlineAt: number | null;
+  }): Promise<Record<string, unknown>>;
+}
+
+export const AGENT_CALL_INSTRUCTION = [
+  "你可以通过 agent_call.* 调用其他 Agent 完成子任务，然后用结果继续自己的工作：",
+  "agent_call.list 列出你当前可调用的 Agent；agent_call.call 把一项明确的任务交给某个 Agent 并等待结果（可设 wait_seconds）；",
+  "返回 still_waiting 时用 agent_call.wait 继续等；返回 input_required 时先根据已有信息用 agent_call.send_input 回答它的问题，答不了再向用户提问；",
+  "agent_call.submit 只提交不等待，之后用 agent_call.get / wait 取结果；agent_call.cancel 取消。",
+  "每次调用都由系统按你的身份和权限独立检查，调用深度、次数和总预算有限，预算不足时会明确告知；请把子任务写清楚范围、截止要求和完成标准，不要把同一件事重复提交。",
+].join("");

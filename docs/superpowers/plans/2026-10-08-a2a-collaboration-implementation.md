@@ -1,0 +1,104 @@
+---
+status: in-progress
+date: 2026-10-08
+design: ../specs/2026-10-08-a2a-collaboration-design.md
+evaluation: ../specs/2026-10-08-a2a-support-evaluation.md
+code-baseline: 4af7727
+---
+
+# A2A 协作实施计划：复审结论、S0 结果与切片
+
+## 1. 对 4af7727 两份文档的复审结论
+
+**可以进入实现。** 设计与 4af7727 的代码没有硬冲突；以下是必须在实现里落实的修正条款（默认改法已定，不再等待拍板）。
+
+### 1.1 相对 a1943ef 评估的修正：对的部分
+
+- 从"一张边表"改为调用、消息、等待、产物四类记录，并保留三套执行存储：正确。`personal_requests`（control-store v9）、`coding_tasks`、`chat_runs` 的状态机互不相通，合并代价远大于收益。
+- 未知提交（submission_unknown）与"收到 taskId 才能对账"：正确，A2A 1.0 不保证 SendMessage 幂等。
+- 跨平台取消只能尽力：正确。
+- AgentCatalog 只列 local（`src/accounts/agent-catalog.ts:27`）、`loadTenantAgentDefinition` 拒绝非 local（`src/accounts/personal-tools/agent-run.ts:120`）、按 kind 校验（`src/domain.ts:177-232`）：都与代码一致，`kind:"a2a"` 必须在本地 run 构建之前被分派。
+- SDK 结论改为"预研后决定复用范围"：正确，S0 已给出结论（见 §2）。
+
+### 1.2 新引入的风险与默认处理
+
+| 风险 | 代码事实 | 默认处理 |
+|---|---|---|
+| 等待槽：父等待占住子任务需要的唯一槽位 | 运行槽位按 request 分配（`personal_runtime_slots`，一 request 一槽），执行器同时跑多个 run，唯一性只在**同一私有会话 key**（`executor-main.ts` "One live run per session"）。父进程没有按用户的并发上限 | 子任务不带父的 session key（无 key 或独立 key）。风险关闭，不需要运行时改造 |
+| 阻塞 `call` 的时长 | agent-core 的 host capability 调用没有自己的超时，只跟随取消信号（`governed-assembly.ts:2482`）；link 调用带 deadlineAt；父任务 wall clock 默认 300 s（`agent-run.ts:127`），`replyTask` 会重置它 | `call/wait` 的等待上限 = min(请求值, 600 s, 父剩余时间 − 5 s)。链有绝对截止时间（根任务 deadline）存入 `agent_calls`，子任务 wall clock 取 min(定义值, 链剩余)。父 Agent 的 `maxTaskRuntimeSeconds` 需要调大才能承载多级调用，这是配置约束，写进验收 |
+| 投影水位保护源日志 | `RunEventLog.prune` 只按 30 天 / 每用户 500 个终态任务清理，没有保留钩子 | S3 加 `retain(taskId)` 钩子：A2A 投影水位未到终态的任务不清理。S1 不需要（子任务结果直接由父进程 `#persistAndRetire` 回调写入 `agent_calls`，不经日志投影） |
+| 子问题归谁答 | 子任务 waiting_user 由 `#execute` 写 `question` 事件并 park | 子问题进入 `agent_calls.state = input_required` 并唤醒父的 waiter；父模型用 `send_input` 回答（走 `replyTask`），答不了再向用户提问 |
+| 外部调用方身份 | `PersonalHttp.#user` 只接受 cookie，拒绝 Authorization（`http.ts:272`） | S3 独立路由组 + `a2a_clients` 表；去重键 = (client, 发布目标, messageId) |
+| 入站内容契约 | `replyTask` 只接受 ≤ 4000 字文本 | S1 子任务消息用文本；结构化 data 与产物引用在 S4 扩展 |
+| 父先结束、子还活着 | 无现有机制 | S1 默认：父终态时对仍活跃子任务发取消（尽力），waiter 失效，记录 `cancel_requested`；界面保留子任务 |
+
+### 1.3 与现有代码的衔接点（无冲突）
+
+| 位置 | 衔接 |
+|---|---|
+| control-store（v9，`PRAGMA user_version`） | v10 追加 `agent_calls / agent_messages / agent_waiters / agent_artifacts`，纯增量迁移，与 v8→v9 的 `PERSONAL_SCHEDULE_SCHEMA` 同样做法；子存储类 `PersonalCollaborationStore` 共用同一 `Database` |
+| run-events | 不新增生产者；S3 的 A2A 服务端读 `RunEventLog`。`UserRunEvent` 不变 |
+| channel-ledger | 不改。渠道任务不是首版入口 |
+| media/inbound-file-store | S4 复用其路径/symlink/哈希校验写受管产物存储；S1 只建 `agent_artifacts` 表 |
+| host capability / parent-port | `agent_call` 作为第 3 个 `hostCapabilities` provider（与 machines、self 同 subject，grants 合并），link 新增 `agents.invoke`，照 `self.invoke` 的注册与 RunEntry 模式 |
+| PersonalAgentResolver | `list(userId)` 即 `agent_call.list` 的来源；目标必须在发起人可用集合内才可调用 |
+| AgentDefinition.kind | S1 只调 `local`；S2 加 `a2a` 取值并在 `#admitAndStart` 之前分派 |
+| `PersonalRequestSource.provider` | 增加 `agent`（S1）与 `a2a`（S3）；同步 `control-validation.ts:115`、`self-protocol.ts:76`、`self-context.ts`、`http-contract.ts:238`、`agent-run.ts` 的回传说明 |
+
+## 2. S0 结果（2026-10-08）
+
+- `@a2a-js/sdk@1.3.0`：`bun add` 成功，只带入 1 个运行依赖（`jose`）。express / gRPC / kysely 等均为可选 peer，不装也能用。
+- 服务端：`DefaultRequestHandler + InMemoryTaskStore + JsonRpcTransportHandler` 直接挂在裸 `Bun.serve` 上可用，不需要 express；流式响应就是把 handler 返回的 AsyncGenerator 逐条写成 `data: <json>\n\n`。版本校验用 SDK 的 `validateVersion`。
+- 客户端：`new ClientFactory().createFromUrl(base)` 完成 Card 发现与 JSON-RPC 传输选择；`sendMessage`（直接 Message 与 Task 两种结果）、`sendMessageStream`（task → statusUpdate → artifactUpdate → statusUpdate）、input-required 后用同 taskId/contextId 续问得到 COMPLETED、`getTask`、`cancelTask`（CANCELED）全部通过。
+- 线上 JSON 形态确认为 1.0：`status.state: "TASK_STATE_COMPLETED"`、`parts: [{text}]`、`role: "ROLE_USER"`；SDK 内部 TS 类型是 proto 风格（`$case` 联合、数值枚举），序列化由 SDK 完成。错误码 `-32001 TaskNotFound` 带 `google.rpc.ErrorInfo` 数据。
+- 结论：S2 客户端与类型直接用 SDK；S3 服务端优先用 SDK 的 `JsonRpcTransportHandler + DefaultRequestHandler`，由 VoxLoom 实现 `TaskStore`（映射个人任务与 `agent_calls`）和 `AgentExecutor`（创建个人任务并把 `RunEventLog` 投影推进 `ExecutionEventBus`）；只有实测不适配时才手写路由层。
+- 非 VoxLoom 参考对端：S0 用 SDK 的 `InMemoryTaskStore` + 自写 `AgentExecutor` 作为参考服务端；S4 换成 a2a-samples 的 sample-agent 并记录版本。
+- 探测脚本不进仓库（scratchpad）；仓库在 S2 才加依赖。
+
+## 3. 切片顺序
+
+| 片 | 内容 | 完成标准 |
+|---|---|---|
+| S0 | 复审、SDK/Bun 探测、本计划、协议契约 `agent-call-protocol.ts` | 本文档提交 |
+| S1 | 本地调本地：`PersonalCollaborationStore`（v10）、`agent_call` 宿主能力、link `agents.invoke`、父进程协调器、子任务 provider `agent`、等待/唤醒、取消级联、任务视图 `collaboration` 字段 | A 调 B 后继续并完成；同一 toolCallId 重试不建第二个子任务；深度/子数/环路被拒；子提问 → 父 `send_input`；父取消级联；in-process 测试全部通过，`bun run typecheck` 通过 |
+| S2 | `kind:"a2a"` 定义与校验、CallTarget 适配器、SDK 客户端、Card 拉取限制、未知提交 | 对 S0 参考服务端跑通 S1 同套验收 |
+| S3 | 入站：独立路由、`a2a_clients`、六个方法、RunEventLog 投影、`prune` 保留钩子 | 外部 SDK 客户端驱动本地任务，提问/审批/取消往返 |
+| S4 | 消息内容契约扩展、产物存储与授权、PM hang 场景、非 VoxLoom 对端 | 设计 §10 P2/P5 验收 |
+
+## 4. S1 文件级规格
+
+### 4.1 新文件
+
+- `src/accounts/personal-tools/agent-call-protocol.ts`（已提交）：操作、状态、错误码、限额、参数/结果 zod 契约、`AgentCallExecutionPort`、模型说明文案。
+- `src/accounts/personal-tools/collaboration-store.ts`：`PERSONAL_COLLABORATION_SCHEMA`（四张表）与 `PersonalCollaborationStore`（共用 control-store 的 `Database`）。
+  - `agent_calls`：call_id、chain_id、user_id、parent_request_id、parent_tool_call_id、child_kind(`personal|a2a`)、child_request_id、remote_task_id、remote_context_id、caller/target 的 owner_account_id 与 agent_id、depth、path_json（根到本调用的目标 agent 列表）、state、reason、result_text、question、deadline_at、created_at、updated_at；`UNIQUE(parent_request_id, parent_tool_call_id)` 是入口去重键。
+  - `agent_messages`：message_id、call_id、user_id、protocol_message_id、direction(`to_child|from_child`)、purpose(`request|question|reply|result|rework|cancel`)、reply_to_message_id、text、seq、created_at。
+  - `agent_waiters`：waiter_id、call_id、parent_request_id、parent_run_round、tool_call_id、deadline_at、state(`pending|consumed|expired|invalidated`)、created_at、updated_at。
+  - `agent_artifacts`：artifact_id、revision_id(PK)、user_id、producer_request_id、call_id、kind、name、media_type、size_bytes、sha256、storage_ref、source_json、supersedes_revision_id、derived_from_revision_id、state(`pending|available|expired|revoked`)、retention_until、created_at。S1 只建表。
+  - API：`createCall`（幂等，返回 `{record, created}`）、`bindChild`、`transition`（state + reason/result/question，终态后拒绝回退）、`get(userId, callId)`、`listByParent`、`findByChild`、`chainSize(chainId)`、`childCount(parentRequestId)`、`appendMessage`、`listMessages`、`createWaiter / consumeWaiter / invalidateWaiters(parentRequestId)`、`prune(now)`。
+- `src/accounts/personal-tools/agent-calls.ts`：`AgentCallCoordinator`。输入：store、`callableAgents(userId)`、服务回调（`startChild`、`replyChild`、`cancelChild`、`parentRemainingMs`）。实现 list/call/submit/wait/get/send_input/cancel；内存 waiter（callId → resolvers）+ 持久 `agent_waiters`；`onChildQuestion`、`onChildFinal` 由服务在 `#execute` 与 `#persistAndRetire` 调用；`cancelChildrenOf(parentRequestId)`；限额检查（深度、子数、链大小、祖先路径不重复目标、父剩余时间）。
+- `src/executor/agent-call-capability.ts`：`createAgentCallCapabilityProvider`、`agentCallBindingForDispatch`，镜像 `self-capability.ts`：同样的 run 校验、deadline、取消、参数与结果 schema 校验、固定拒绝码。
+- `tests/agent-collaboration-store.test.ts`、`tests/agent-call-capability.test.ts`、`tests/agent-call-local.test.ts`（in-process，照 `tests/personal-task-flow.test.ts` 的 fixture）。
+
+### 4.2 修改文件
+
+- `control-store.ts`：`MIGRATE_V9_TO_V10`，`SCHEMA` 升到 10，`collaboration()` 访问器。
+- `model.ts` / `control-validation.ts` / `self-protocol.ts` / `self-context.ts` / `http-contract.ts` / `agent-run.ts`：provider 增加 `agent`；`agent-run.ts` 为 provider=agent 生成"结果回给调用方 Agent"的回传说明。
+- `link-server.ts`：`PARENT_METHODS.agentsInvoke = "agents.invoke"`；`linkSchemas.agentsParams/agentsResult`；`dispatchParams.agents`；`RunEntry.agents`；handler 注册；`dispatchRun` 接受 `agents` 端口。
+- `executor-main.ts`：`agentsEnabled/agentsBinding`，provider 创建，三方 grants 合并，说明文案追加，`hostCapabilities` 加入。
+- `service.ts`：选项 `agentCalls?: { callableAgents }`；dispatch 传 `agents` 端口；`#admitAndStart` 支持 `deadlineCapMs` 与 provider=agent 的 source；在 `#execute` 的 waiting_user 分支与 `#persistAndRetire` 通知协调器；`cancelTask` 级联；`hostOptions()` 返回 `hostCapabilities`，`#runInProcess` 注入 binding 与说明；`#view` 增加 `collaboration`。
+- `http-contract.ts`：`PersonalTaskView.collaboration?`。
+- `console-server.ts`：把 `PersonalAgentResolver.list` 接到 `agentCalls.callableAgents`。
+
+### 4.3 S1 验收（自动化）
+
+1. A（父）调用 B：B 完成后 A 的工具结果含 B 的 result_text，A 继续并完成；`agent_calls` 一行 completed；B 的任务 source.provider = agent，conversationId = A 的 requestId。
+2. 同一 toolCallId 重放：只有一个子任务；不同 toolCallId 相同内容：第二个子任务。
+3. 深度：A→B→C 允许（depth 2），C→D 拒绝 `agent_call_depth_exceeded`。
+4. 子数：第 4 个 `submit` 拒绝 `agent_call_budget_exceeded`。
+5. 环路：A→B→A 拒绝 `agent_call_cycle`。
+6. 不可调用目标（不在发起人可用集合）拒绝 `agent_call_not_permitted`。
+7. B 提问：A 的 `call` 返回 input_required + question；A `send_input` 后 B 完成，A 拿到结果。
+8. A 取消：B 被取消，`agent_calls` 为 cancelled；A 结束时仍运行的 B 被请求取消。
+9. `wait_seconds` 短于子任务时长：返回 still_waiting；随后 `wait` 得到结果；等待不超过父剩余时间。
+10. 任务视图：A 的 detail 含 children，B 的 detail 含 parent。
