@@ -250,6 +250,20 @@ describe("agent_artifacts bridge", () => {
     await expect(invoke()).rejects.toThrow("agent_artifact_unavailable");
     expect(seen).toHaveLength(1);
   });
+  test("handoff travels the link and its result is validated", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const seen: unknown[] = [];
+    const handed = { handed: [{ ...view, origin: "child" }] };
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), artifacts: {
+      async invoke(operation, args) { seen.push({ operation, args }); return seen.length === 1 ? handed : { handed: [{ bogus: true }] }; },
+    } });
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const call = () => executor.channel.call("artifacts.invoke", { runRef, toolCallId: "tc-1", operation: "handoff", args: { revision_ids: [view.revision_id] } });
+    expect(await call()).toEqual(handed);
+    await expect(call()).rejects.toThrow();
+    expect(seen).toHaveLength(2);
+  });
   test("an oversized file payload is refused before the port; file bytes round trip on read", async () => {
     const { server, dir } = await startServer();
     const executor = await connectReady(server, dir);

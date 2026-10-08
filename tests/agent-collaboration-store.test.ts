@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGENT_CALL_LIMITS } from "../src/accounts/personal-tools/agent-call-protocol.ts";
 import { PersonalCollaborationError } from "../src/accounts/personal-tools/collaboration-store.ts";
-import { PersonalControlStore, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V9 } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlStore, SCHEMA_V10, SCHEMA_V11, SCHEMA_V12, SCHEMA_V13, SCHEMA_V14, SCHEMA_V15, SCHEMA_V9 } from "../src/accounts/personal-tools/control-store.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
@@ -29,11 +29,11 @@ function fixture() {
 const code = (fn: () => unknown): string | null => { try { fn(); return null; } catch (e) { return e instanceof PersonalCollaborationError ? e.code : "other"; } };
 
 describe("agent collaboration store", () => {
-  test("fresh database is v15", () => {
+  test("fresh database is v16", () => {
     const { control, path } = fixture();
     control.close();
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     raw.close();
   });
 
@@ -151,7 +151,7 @@ describe("agent collaboration store", () => {
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='a2a_inbound_tasks'").get()).toEqual({ name: "a2a_inbound_tasks" });
     const tables = after.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%' ORDER BY name").all().map(r => r.name);
     expect(tables).toEqual(["agent_artifact_grants", "agent_artifacts", "agent_calls", "agent_messages", "agent_waiters"]);
@@ -171,7 +171,7 @@ describe("agent collaboration store", () => {
     expect(control.a2aInbound().get("none")).toBeNull();
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     after.close();
   });
 
@@ -186,7 +186,7 @@ describe("agent collaboration store", () => {
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='a2a_artifact_links'").get()).toEqual({ name: "a2a_artifact_links" });
     expect(after.query("SELECT name FROM pragma_table_info('a2a_inbound_tasks') WHERE name='projected_revisions_json'").get()).toEqual({ name: "projected_revisions_json" });
     expect(after.query("SELECT name FROM pragma_table_info('agent_calls') WHERE name='external_refs_json'").get()).toEqual({ name: "external_refs_json" });
@@ -208,7 +208,7 @@ describe("agent collaboration store", () => {
     expect(control.collaboration().listOpenRemote().map(r => r.callId)).toEqual(["c1"]);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     expect(after.query("SELECT name FROM pragma_table_info('agent_calls') WHERE name IN ('remote_card_url','remote_auth','remote_reconciled_at','remote_reconcile_reason') ORDER BY name").all().length).toBe(4);
     after.close();
   });
@@ -228,7 +228,7 @@ describe("agent collaboration store", () => {
     expect(control.collaboration().listMessages(A, "c1", 10)).toMatchObject([{ text: "legacy text", parts: [{ kind: "text", text: "legacy text" }] }]);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     expect(after.query("SELECT parts_json FROM agent_messages").get()).toEqual({ parts_json: "[]" });
     expect(() => after.query("UPDATE agent_messages SET parts_json='{'").run()).toThrow();
     after.close();
@@ -285,9 +285,31 @@ describe("agent collaboration store", () => {
     stores.push(control);
     control.close();
     const after = new Database(join(path, "control", "personal-tools.sqlite"));
-    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
     expect(after.query("SELECT description FROM agent_artifacts").get()).toEqual({ description: "" });
     expect(after.query("SELECT name FROM sqlite_master WHERE name='agent_artifact_grants'").get()).toEqual({ name: "agent_artifact_grants" });
+    after.close();
+  });
+  test("a v15 database migrates to v16: grants keep their rows and accept source handoff", () => {
+    const path = root();
+    mkdirSync(join(path, "control"), { mode: 0o700 });
+    const raw = new Database(join(path, "control", "personal-tools.sqlite"));
+    raw.exec(SCHEMA_V15); chmodSync(join(path, "control", "personal-tools.sqlite"), 0o600);
+    raw.query(`INSERT INTO agent_artifacts(artifact_id,revision_id,user_id,producer_request_id,kind,name,media_type,size_bytes,sha256,storage_ref,state,created_at)
+      VALUES('a1','r1',?,'p1','text','n','text/plain',1,?,'r1','available',?)`).run(A, "0".repeat(64), NOW);
+    raw.query("INSERT INTO agent_artifact_grants(revision_id,grantee_request_id,permission,source,call_id,granted_at) VALUES('r1','p1','read','producer',NULL,?)").run(NOW);
+    expect(() => raw.query("INSERT INTO agent_artifact_grants(revision_id,grantee_request_id,permission,source,granted_at) VALUES('r1','p2','read','handoff',?)").run(NOW)).toThrow();
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+    raw.close();
+    const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+    stores.push(control);
+    control.close();
+    const after = new Database(join(path, "control", "personal-tools.sqlite"));
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    expect(after.query("SELECT revision_id,grantee_request_id,source FROM agent_artifact_grants").all()).toEqual([{ revision_id: "r1", grantee_request_id: "p1", source: "producer" }]);
+    after.query("INSERT INTO agent_artifact_grants(revision_id,grantee_request_id,permission,source,call_id,granted_at) VALUES('r1','p2','read','handoff','c',?)").run(NOW);
+    expect(() => after.query("INSERT INTO agent_artifact_grants(revision_id,grantee_request_id,permission,source,granted_at) VALUES('r1','p3','read','bogus',?)").run(NOW)).toThrow();
+    expect(after.query("SELECT name FROM sqlite_master WHERE name='agent_artifact_grants_grantee'").get()).toEqual({ name: "agent_artifact_grants_grantee" });
     after.close();
   });
 });

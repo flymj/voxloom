@@ -173,6 +173,10 @@ export function createAgentArtifactCapabilityProvider(options: AgentArtifactCapa
         description: "读取某个产物版本：文本返回 text，JSON 返回 data；文件一律会写入本任务工作目录的 artifacts/ 下并返回相对 path（文件无法内联返回，所以即使不传 materialize 也会落盘），之后再用普通工具处理。",
         parameters: { type: "object", additionalProperties: false, required: ["revision_id"], properties: { revision_id: uuid, materialize: { type: "boolean" } } },
       },
+      handoff: {
+        description: "把你可读的产物版本（你自己发布的、调用方交给你的、你调用的 Agent 返回给你的）交给调用你的任务读取，让它直接拿到原始证据。revision_ids 为 1 到 32 个 revision_id；已交接的重复交接无副作用；没有调用方（你是根任务）或有版本不可读时会被拒绝。返回调用方将看到的版本元信息。",
+        parameters: { type: "object", additionalProperties: false, required: ["revision_ids"], properties: { revision_ids: { type: "array", minItems: 1, maxItems: 32, items: uuid } } },
+      },
     },
     async invoke(context, operation, args) {
       if (context.signal.aborted) throw refusal("agent_artifact_cancelled");

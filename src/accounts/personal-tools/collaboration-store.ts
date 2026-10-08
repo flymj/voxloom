@@ -83,6 +83,22 @@ export const MESSAGE_PARTS_V15_SCHEMA = `
 ALTER TABLE agent_messages ADD COLUMN parts_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(parts_json));
 `;
 
+/**
+ * v16 (rebuild): grants gain source 'handoff' (a callee passing a revision it can read up to its caller, design L8). SQLite
+ * cannot alter a CHECK, so the table is created anew, copied, swapped; the index is recreated because it dies with the old table.
+ */
+export const HANDOFF_V16_SCHEMA = `
+CREATE TABLE agent_artifact_grants_v16 (
+  revision_id TEXT NOT NULL REFERENCES agent_artifacts(revision_id), grantee_request_id TEXT NOT NULL,
+  permission TEXT NOT NULL CHECK(permission='read'), source TEXT NOT NULL CHECK(source IN ('producer','call_input','call_result','manual','handoff')),
+  call_id TEXT, granted_at INTEGER NOT NULL, revoked_at INTEGER, PRIMARY KEY(revision_id, grantee_request_id)
+);
+INSERT INTO agent_artifact_grants_v16 SELECT revision_id,grantee_request_id,permission,source,call_id,granted_at,revoked_at FROM agent_artifact_grants;
+DROP TABLE agent_artifact_grants;
+ALTER TABLE agent_artifact_grants_v16 RENAME TO agent_artifact_grants;
+CREATE INDEX agent_artifact_grants_grantee ON agent_artifact_grants(grantee_request_id);
+`;
+
 export type PersonalCollaborationErrorCode = "invalid_input" | "not_found" | "conflict" | "terminal";
 export class PersonalCollaborationError extends Error {
   constructor(readonly code: PersonalCollaborationErrorCode) { super(code); this.name = "PersonalCollaborationError"; }

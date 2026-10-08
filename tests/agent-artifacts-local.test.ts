@@ -18,7 +18,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 type Args = Record<string, unknown> | ((toolResults: string[]) => Record<string, unknown>);
-type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "list" | "ask" | "art.publish" | "art.list" | "art.describe" | "art.read"; args: Args; id?: string };
+type Step = { tool: "call" | "submit" | "wait" | "send_input" | "cancel" | "list" | "ask" | "art.publish" | "art.list" | "art.describe" | "art.read" | "art.handoff"; args: Args; id?: string };
 const NAMES = ["ALPHA", "BETA", "GAMMA", "DELTA"] as const;
 type Name = (typeof NAMES)[number];
 const marker = (name: Name) => `AGENT-${name}-MARK`;
@@ -324,4 +324,83 @@ test("g: request and result messages carry structured parts; the collaboration d
   await expect(f.service.artifactDownload(USER, call.childRequestId!, ghost)).rejects.toMatchObject({ code: "NOT_FOUND" });
   await expect(f.service.artifactDownload("22222222-2222-4222-8222-222222222222", aId, evidenceRev)).rejects.toMatchObject({ code: "NOT_FOUND" });
   await expect(f.service.collaboration("22222222-2222-4222-8222-222222222222", aId)).rejects.toMatchObject({ code: "NOT_FOUND" });
+}, 60_000);
+
+const NOT_PERMITTED = /agent_artifact_not_permitted|你没有权限访问该产物/;
+
+test("h: handoff passes a grandchild's evidence up; the caller reads it directly (origin child, via handoff); repeating is a no-op", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "call", args: { target: target(f, "BETA"), message: REQ } },
+    { tool: "art.describe", args: results => ({ revision_id: revisionIn(results[0]) }) },
+    { tool: "art.read", args: results => ({ revision_id: revisionIn(results[0]) }) },
+  ];
+  f.scripts.BETA = [
+    { tool: "call", args: { target: target(f, "GAMMA"), message: REQ } },
+    { tool: "art.handoff", args: results => ({ revision_ids: [revisionIn(results[0])] }) },
+    { tool: "art.handoff", args: results => ({ revision_ids: [revisionIn(results[0]), revisionIn(results[0])] }) },
+  ];
+  f.scripts.GAMMA = [{ tool: "art.publish", args: { kind: "text", name: "raw-sample", text: "RAW-SAMPLE-BYTES" } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-DONE"; f.finals.GAMMA = "G-DONE";
+  const created = await f.start("ALPHA");
+  const aId = created.request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  const a = f.results("ALPHA").map(compact);
+  const b = f.results("BETA").map(compact);
+  const raw = revisionIn(a[0]);
+  // The grandchild's revision shows up in the caller's call status, marked as handed up.
+  expect(a[0]).toContain('"via":"handoff"');
+  expect(a[0]).toContain("raw-sample");
+  expect(a[1]).toContain('"origin":"child"');
+  expect(a[2]).toContain("RAW-SAMPLE-BYTES");
+  // BETA's result is the view as ALPHA sees it, and a second handoff of the same revision succeeds without effect.
+  expect(b[1]).toContain('"handed"');
+  expect(b[1]).toContain('"origin":"child"');
+  expect(b[2]).toContain(raw);
+  const aView = await f.service.task(USER, aId);
+  expect(aView.collaboration?.artifacts?.map(x => [x.revisionId, x.origin])).toEqual([[raw, "child"]]);
+}, 60_000);
+
+test("i: a root task cannot hand off; an unreadable revision is refused as not found", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [
+    { tool: "art.publish", args: { kind: "text", name: "mine", text: "x" } },
+    { tool: "art.handoff", args: results => ({ revision_ids: [revisionIn(results[0])] }) },
+  ];
+  const one = await f.start("ALPHA");
+  await f.until(one.request.requestId, v => v.status === "completed");
+  expect(f.results("ALPHA")[1]).toMatch(NOT_PERMITTED);
+  const rev = revisionIn(f.results("ALPHA")[0]);
+  // A callee holding one readable and one unreadable revision: nothing is handed.
+  f.scripts.GAMMA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.scripts.BETA = [
+    { tool: "art.publish", args: { kind: "text", name: "beta-own", text: "y" } },
+    { tool: "art.handoff", args: results => ({ revision_ids: [revisionIn(results[0]), rev] }) },
+    { tool: "art.handoff", args: { revision_ids: ["not-a-uuid"] } },
+  ];
+  const g = await f.start("GAMMA");
+  await f.until(g.request.requestId, v => v.status === "completed");
+  const b = f.results("BETA");
+  expect(b[1]).toMatch(NOT_FOUND);
+  expect(b[2]).toMatch(/invalid_arguments|agent_artifact_invalid_input/);
+  // All-or-nothing: the caller received nothing, not even BETA's own revision.
+  const aView = await f.service.task(USER, g.request.requestId);
+  expect(aView.collaboration?.artifacts?.map(x => x.name)).toEqual(["beta-own"]); // via the normal call_result grant at the end
+  const status = f.results("GAMMA")[0]!;
+  expect(status).not.toContain('"via"');
+}, 60_000);
+
+test("j: the callee's first turn reads a handed revision (grants exist before the child is admitted)", async () => {
+  const f = await fixture();
+  // The child model answers as slowly as it likes; what matters is that its FIRST tool call already sees the grant.
+  f.hold.BETA = 150;
+  f.scripts.ALPHA = [
+    { tool: "art.publish", args: { kind: "text", name: "evidence", text: "FIRST-TURN-EVIDENCE" } },
+    { tool: "call", args: results => ({ target: target(f, "BETA"), message: REQ, artifacts: [revisionIn(results[0])] }) },
+  ];
+  f.scripts.BETA = [{ tool: "art.read", args: () => ({ revision_id: revisionIn(JSON.stringify(f.requests.get("BETA")![0]!.messages).replace(/\\"/g, '"').replace(/revision_id=([0-9a-f-]{36})/, '"revision_id":"$1"')) }) }];
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  expect(f.results("BETA")[0]).toContain("FIRST-TURN-EVIDENCE");
+  expect(f.results("BETA")[0]).not.toMatch(NOT_FOUND);
 }, 60_000);

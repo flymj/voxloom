@@ -55,7 +55,7 @@ test("binding is granted only to a trusted personal dispatch and shares the pers
   }
 });
 
-test("provider exposes the four operations; text/json/list/describe pass through validated", async () => {
+test("provider exposes the five operations; text/json/list/describe pass through validated", async () => {
   const { provider, calls } = setup(null, op => op === "list" ? { artifacts: [view()] } : { artifact: view() });
   expect(provider.namespace).toBe("agent_artifacts");
   expect(Object.keys(provider.operations)).toEqual([...AGENT_ARTIFACT_OPERATIONS]);
@@ -65,6 +65,17 @@ test("provider exposes the four operations; text/json/list/describe pass through
   expect(await provider.invoke(context(), "describe", { revision_id: REV })).toEqual({ artifact: view() });
   expect(calls[0]).toEqual({ op: "publish", args: { kind: "text", name: "n", media_type: "text/plain", text: "hi" }, toolCallId: "tool-call-1" });
   expect(calls).toHaveLength(4);
+});
+
+test("handoff validates its ids and returns the views the caller will see", async () => {
+  const { provider, calls } = setup(null, () => ({ handed: [view({ origin: "child" })] }));
+  expect(await provider.invoke(context(), "handoff", { revision_ids: [REV] })).toEqual({ handed: [view({ origin: "child" })] });
+  expect(calls[0]).toEqual({ op: "handoff", args: { revision_ids: [REV] }, toolCallId: "tool-call-1" });
+  for (const bad of [{}, { revision_ids: [] }, { revision_ids: ["nope"] }, { revision_ids: Array(33).fill(REV) }, { revision_ids: [REV], extra: 1 }]) {
+    await expect(provider.invoke(context(), "handoff", bad)).rejects.toMatchObject({ code: "agent_artifact_invalid_input" });
+  }
+  await expect(setup(null, () => ({ handed: [] })).provider.invoke(context(), "handoff", { revision_ids: [REV] })).rejects.toMatchObject({ code: "agent_artifact_failed" });
+  expect(calls).toHaveLength(1);
 });
 
 test("refusals are fixed codes and never reach the host", async () => {

@@ -123,12 +123,24 @@ H2 的两项决定（评审时确认）：出站无公网 origin 时按消息附
 
 验收：PM 场景中 Diag 用 handoff 把 Collect 的原始样本交给 PM，PM 能 describe/read 原始证据；子任务首轮即可读交接产物（用注入延迟的测试证明无窗口）。
 
+已落地（H5）：
+- control-store v16：`agent_artifact_grants` 重建，来源加 `handoff`（改写表 + 重建索引）；`admitRequest(userId, input, now, { requestId })` 接受预分配 uuid（格式错误 INVALID_INPUT，已被占用 CONFLICT）。
+- `agent_artifacts.handoff({ revision_ids })`（1–32 个）：把调用者可读的版本授予调用它的任务（`findByChild`）；根任务 `agent_artifact_not_permitted`，任一版本不可读则整批 `agent_artifact_not_found`，重复交接无副作用，父任务已可读时保留原授权。返回父任务将看到的视图（origin `child`）；`agent_call` 状态的 `artifacts` 并入 handoff 版本并标 `via: "handoff"`（自己发布的不重复列出）。跨任务 supersede 仍拒绝。
+- 竞态：协调器先生成 `childRequestId`、写 `call_input` 授权，再 `startChild({ requestId })`；任何失败（含返回的 id 不一致）撤销这些授权；`bindChild` 仍是调用行得知子任务 id 的时刻。测试用 startChild 内注入延迟，断言此时授权已存在而调用行尚未绑定。
+- PM 场景：Diag 把 Collect 的原始线程栈与补采样本交接给 PM，PM 直接 describe / read（保留 evidence-bundle 路径作并行断言）。记录的次数：四角色 工具调用共 20 次（PM 7 / Diag 7 / Collect 3 / Report 3），发布 6 份；一次返工 24 次，发布 7 份（H4 时为 18 / 22）。
+- 已知窗口：子任务在 `bindChild` 之前就调用 `handoff` 或 `publish` 时还找不到自己的调用行（`handoff` 返回 not_permitted、publish 的 call_id 为空）；首轮模型请求是一次网络往返，实际不会先于绑定，未改动。
+
 ### H6 实机验证与评估（2–3 天 + 评估另计）
 
 - L13：在有 provider skills bundle 的机器上跑 `tests/personal-executor-routing.test.ts` 风格的真实执行器子进程用例：`agent_call` 与 `agent_artifacts` 经 link 的完整往返（含 8 MiB 文件发布与 materialize）；`bun run verify`。
 - L15：用真实模型跑设计 §10 第 7 条：同一 hang 样本（线程栈 + 有界日志），单 Agent 与四角色各跑 N 次，记录人工介入次数、诊断与引用质量（人工评分）、耗时、模型与工具成本、失败恢复结果；结论写进 `docs/verification/`。
 
 验收：实机 e2e 通过并留回执；评估报告给出是否默认推荐四角色流程的结论。
+
+已落地（H6）：
+- L13 部分验证：播种夹具 provider skills 包后，`tests/personal-executor-routing.test.ts` 在本机 50 项通过；新增 `tests/personal-executor-agent-call.test.ts`，经真实 `agent-executor` 子进程跑通 A 调 B、B 提问与 `send_input`、发布 json 与文件并 materialize、8 MiB 文件往返、交接产物、取消级联共 6 项。回执见 `docs/verification/2026-10-08-a2a-real-executor-receipt.md`。
+- 未能验证：真实 DWS/a1 provider 与真实 skills 发布包、隔离边界（同 uid 测试路径）、`bun run smoke:compiled`（本次因工作树不干净报 stale VoxLoom revision）和完整 `bun run verify`。
+- L15 只写了协议 `docs/verification/2026-10-08-a2a-four-role-evaluation-protocol.md`，没有执行：没有真实模型数据，也没有是否默认推荐四角色的结论。
 
 ## 3. 需要拍板的决定（括号内为默认）
 

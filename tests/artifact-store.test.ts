@@ -220,4 +220,61 @@ describe("external artifacts and A2A download links", () => {
     expect(links.resolve(third.token, NOW + 7)).toBeNull(); // the artifact is no longer available
     expect(links.prune(NOW + 10 * 86_400_000)).toBeGreaterThan(0);
   });
+  test("handoff: a callee passes readable revisions to its caller (origin child), idempotently and all-or-nothing", () => {
+    const { store, control } = fixture();
+    const collab = control.collaboration();
+    const { record: call } = collab.createCall({ userId: USER, parentRequestId: "pm", parentToolCallId: "t1", callerOwnerAccountId: USER, callerAgentId: "pm",
+      target: { ownerAccountId: USER, agentId: "diag" }, chainId: "pm", depth: 1, path: ["x/pm", "x/diag"], deadlineAt: NOW + 60_000, now: NOW });
+    collab.bindChild(call.callId, "diag", NOW);
+    const raw = text(store, "collect"); // produced by a grandchild, readable by diag through a call_result grant
+    store.grant(raw.revisionId, "diag", "call_result", "other-call", NOW);
+    expect(store.canRead("pm", raw.revisionId)).toBe(false);
+    const handed = store.handoff("diag", [raw.revisionId, raw.revisionId], NOW + 1);
+    expect(handed.parentRequestId).toBe("pm");
+    expect(store.canRead("pm", raw.revisionId)).toBe(true);
+    expect(store.toView(raw, "pm").origin).toBe("child");
+    expect(store.listHandedTo("pm", call.callId).map(r => r.revisionId)).toEqual([raw.revisionId]);
+    expect(store.handoff("diag", [raw.revisionId], NOW + 2).records).toHaveLength(1); // idempotent
+    // Unreadable revision refuses the whole batch; a root task has no caller.
+    const mine = text(store, "diag", { name: "mine" });
+    const hidden = text(store, "elsewhere");
+    expect(code(() => store.handoff("diag", [mine.revisionId, hidden.revisionId], NOW))).toBe("agent_artifact_not_found");
+    expect(store.canRead("pm", mine.revisionId)).toBe(false);
+    expect(code(() => store.handoff("pm", [raw.revisionId], NOW))).toBe("agent_artifact_not_permitted");
+  });
+
+  test("revokeGrant withdraws one grantee only; a revoked grant can be granted again", () => {
+    const { store } = fixture();
+    const a = text(store, "p1");
+    store.grant(a.revisionId, "p2", "call_input", "c1", NOW);
+    store.grant(a.revisionId, "p3", "call_input", "c1", NOW);
+    expect(store.revokeGrant(a.revisionId, "p2", NOW)).toBe(1);
+    expect(store.revokeGrant(a.revisionId, "p2", NOW)).toBe(0);
+    expect(store.canRead("p2", a.revisionId)).toBe(false);
+    expect(store.canRead("p3", a.revisionId)).toBe(true);
+    expect(store.canRead("p1", a.revisionId)).toBe(true);
+    store.grant(a.revisionId, "p2", "handoff", "c1", NOW + 1);
+    expect(store.canRead("p2", a.revisionId)).toBe(true);
+  });
+
+  test("a grant for a request id can exist before that request is admitted, and admission under the id keeps it", () => {
+    const { store, control } = fixture();
+    const a = text(store, "parent");
+    const pre = randomUUID();
+    store.grant(a.revisionId, pre, "call_input", "c1", NOW);
+    expect(store.canRead(pre, a.revisionId)).toBe(true);
+    expect(() => control.readRequest(USER, pre)).toThrow(); // no request row yet
+    const admission = {
+      source: { provider: "agent" as const, connectionScope: "agent:parent", conversationId: "parent", messageId: "c1" },
+      agent: { ownerAccountId: USER, agentId: "child", revision: 1 },
+      input: "go", policy: { revision: 0, catalogRevision: 1, actionIds: ["dws.doc.search" as const] }, idempotencyKey: "c1",
+    };
+    const request = control.admitRequest(USER, admission, NOW, { requestId: pre });
+    expect(request.requestId).toBe(pre);
+    expect(control.readRequest(USER, pre).requestId).toBe(pre);
+    expect(store.canRead(pre, a.revisionId)).toBe(true);
+    // A taken id is a conflict, a malformed one is invalid input.
+    expect(() => control.admitRequest(USER, { ...admission, idempotencyKey: "c2", source: { ...admission.source, messageId: "c2" } }, NOW, { requestId: pre })).toThrow();
+    expect(() => control.admitRequest(USER, { ...admission, idempotencyKey: "c3", source: { ...admission.source, messageId: "c3" } }, NOW, { requestId: "nope" })).toThrow();
+  });
 });

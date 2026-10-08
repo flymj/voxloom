@@ -24,7 +24,7 @@ const DISPLAY: Record<Name, string> = { PM: "PM", DIAG: "Diag", COLLECT: "Collec
 const SUMMARY: Record<Name, string> = { PM: "项目经理", DIAG: "hang 诊断", COLLECT: "系统采集", REPORT: "报告" };
 const marker = (name: Name) => `AGENT-${name}-MARK`;
 
-type ToolName = "call" | "art.publish" | "art.list" | "art.describe" | "art.read";
+type ToolName = "call" | "art.publish" | "art.list" | "art.describe" | "art.read" | "art.handoff";
 type Ctx = { results: string[]; input: string };
 type Step = { tool: ToolName; args: Record<string, unknown> | ((ctx: Ctx) => Record<string, unknown>) };
 /** A script is a function of the model request: the step for "n tool results seen so far", or null for the final answer. */
@@ -180,8 +180,9 @@ function roles(ref: { f: Awaited<ReturnType<typeof fixture>> | null }, opts: { g
     { tool: "art.read", args: ({ results }) => ({ revision_id: firstUuidAfter(results[1]!, /REPORT-FINAL revision_id/) }) },
     { tool: "art.describe", args: ({ results }) => ({ revision_id: firstUuidAfter(results.at(-1)!, /evidence revision_id/) }) },
     { tool: "art.read", args: ({ results }) => ({ revision_id: revOf(results.at(-1), "evidence-bundle") }) },
-    // The raw sample Collect published for Diag was never handed to the PM: the chain does not share it implicitly (design 6.3).
+    // Diag handed Collect's raw samples up explicitly (agent_artifacts.handoff), so the PM can check the evidence itself.
     { tool: "art.describe", args: ({ results }) => ({ revision_id: [...compact(results.at(-1)!).matchAll(new RegExp(`"from":\\[[^\\]]*?(${UUID})"\\]`, "g"))][0]![1]! }) },
+    { tool: "art.read", args: ({ results }) => ({ revision_id: revOf(results.at(-1)) }) },
   ];
   const pmFinal: Final = ({ results }) => `诊断完成，报告 revision_id=${firstUuidAfter(results.find(r => r.includes("REPORT-FINAL"))!, /REPORT-FINAL revision_id/)}`;
 
@@ -199,6 +200,8 @@ function roles(ref: { f: Awaited<ReturnType<typeof fixture>> | null }, opts: { g
       data: { verdict: "worker 线程在 lock-A 上死锁", service: "service-x" },
       source: { evidence: [revOf(results[4], "evidence-bundle")], host: "node-7" },
       derived_from_revision_id: revOf(results[4], "evidence-bundle") }) },
+    // The raw evidence is not shared implicitly (design 6.3): Diag passes Collect's dump and samples up to whoever called it.
+    { tool: "art.handoff", args: ({ results }) => ({ revision_ids: [revOf(results[0], "thread-dump"), revOf(results[2], "thread-samples")] }) },
     ...(opts.greedyDiag ? [
       { tool: "call" as const, args: () => ({ target: t("COLLECT"), message: "交叉验证：再采一次", wait_seconds: 60 }) },
       { tool: "call" as const, args: () => ({ target: t("COLLECT"), message: "第四次采集（应被预算拒绝）", wait_seconds: 60 }) },
@@ -292,8 +295,14 @@ test("1 PM -> Diag -> Collect x2 -> Report: call tree, evidence chain, report ci
   expect(described).toContain('"name":"evidence-bundle"');
   expect(described).toContain('"state":"available"');
   expect(compact(pmResults[4]!)).toContain('"from":[');
-  // ... but the raw sample Collect published for Diag was never handed up the chain: indistinguishable from a missing revision.
-  expect(pmResults[5]).toMatch(/agent_artifact_not_found|找不到该产物版本/);
+  // ... and Diag handed Collect's raw samples up, so the PM describes and reads the raw evidence itself (origin child, listed via handoff).
+  const rawDescribed = compact(pmResults[5]!);
+  expect(rawDescribed).toContain('"name":"thread-samples"');
+  expect(rawDescribed).toContain('"origin":"child"');
+  expect(compact(pmResults[6]!)).toContain('"blocked":12');
+  expect(compact(pmResults[0]!).match(/"via":"handoff"/g)).toHaveLength(2);
+  const handedNames = (view.collaboration?.artifacts ?? []).filter(a => a.name === "thread-dump" || a.name === "thread-samples");
+  expect(handedNames.map(a => a.origin)).toEqual(["child", "child"]);
 
   // Collect's revisions: the second one is derived from the first, the cross-task supersede attempt was refused.
   const diagResults = f.allResults("DIAG");

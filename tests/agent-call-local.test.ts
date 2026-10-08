@@ -313,3 +313,55 @@ test("list shows the callable agents except the caller", async () => {
   // each target states its single-run limit so the caller can size wait_seconds
   expect(listed).toContain("\"max_task_runtime_seconds\": 300");
 }, 60_000);
+
+// Coordinator over a real collaboration + artifact store and a fake startChild: the child's id is chosen before admission.
+function coordinatorFixture(startChild: (input: { requestId: string; callId: string }) => Promise<{ childRequestId: string }>) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-preassigned-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const control = PersonalControlStore.open(root, { isUserEnabled: () => true });
+  cleanups.push(() => control.close());
+  const artifacts = control.artifacts({ root: join(root, "artifacts") });
+  const store = control.collaboration();
+  const coordinator = new AgentCallCoordinator({
+    store, callableAgents: () => [{ ownerAccountId: USER, agentId: "child", revision: 1, name: "child", summary: "", maxTaskRuntimeSeconds: 300 }],
+    startChild: input => startChild(input), replyChild: async () => undefined, cancelChild: async () => undefined, artifacts,
+  });
+  const parent = { userId: USER, requestId: "parent-req", agent: { ownerAccountId: USER, agentId: "parent" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true };
+  const evidence = artifacts.publish({ userId: USER, producerRequestId: "parent-req", kind: "text", name: "evidence", mediaType: "text/plain", content: { text: "E" }, now: Date.now() });
+  const submit = () => coordinator.port(parent).invoke("submit", { target: { agent_id: "child", owner_account_id: USER }, message: "m", artifacts: [evidence.revisionId] },
+    { toolCallId: "tc-1", signal: new AbortController().signal, deadlineAt: null });
+  return { artifacts, store, submit, evidence };
+}
+
+test("11 the input grant exists before the child is admitted, under the id the call is then bound to", async () => {
+  let seen: { requestId: string; readable: boolean; bound: string | null } | null = null;
+  const f: ReturnType<typeof coordinatorFixture> = coordinatorFixture(async input => {
+    // Injected delay: the child would already be running here in the old order, and its first read would race the grant.
+    await Bun.sleep(50);
+    seen = { requestId: input.requestId, readable: f.artifacts.canRead(input.requestId, f.evidence.revisionId),
+      bound: f.store.listByParent(USER, "parent-req")[0]?.childRequestId ?? null };
+    return { childRequestId: input.requestId };
+  });
+  await f.submit();
+  expect(seen).toMatchObject({ readable: true, bound: null });
+  const call = f.store.listByParent(USER, "parent-req")[0]!;
+  expect(call.childRequestId).toBe(seen!.requestId);
+  expect(call.state).toBe("running");
+  expect(f.artifacts.canRead(call.childRequestId!, f.evidence.revisionId)).toBe(true);
+});
+
+test("12 a child that fails to start leaves no grant behind, and a child admitted under another id is treated as failed", async () => {
+  for (const mode of ["throw", "mismatch"] as const) {
+    let id = "";
+    const f = coordinatorFixture(async input => {
+      id = input.requestId;
+      if (mode === "throw") throw new Error("policy resolution failed");
+      return { childRequestId: randomUUID() };
+    });
+    const status = await f.submit();
+    expect(status).toMatchObject({ state: "failed", reason: "child_start_failed" });
+    expect(f.artifacts.canRead(id, f.evidence.revisionId)).toBe(false);
+    expect(f.artifacts.canRead("parent-req", f.evidence.revisionId)).toBe(true); // the caller's own read is untouched
+    expect(f.store.listByParent(USER, "parent-req")[0]!.childRequestId).toBeNull();
+  }
+});
