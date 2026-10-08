@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { Role, Task, TaskState } from "@a2a-js/sdk";
 import type { AgentCard, Message, Part } from "@a2a-js/sdk";
+import { UnsupportedOperationError } from "@a2a-js/sdk/errors";
 import { AgentEvent, DefaultExecutionEventBusManager, DefaultRequestHandler, JsonRpcTransportHandler, ResultManager, ServerCallContext, defaultServerCallContextBuilder, validateVersion } from "@a2a-js/sdk/server";
 import type { AgentExecutionEvent, AgentExecutor, ExecutionEventBus, ExecutionEventBusManager, RequestContext, TaskStore, User } from "@a2a-js/sdk/server";
 import type { AgentGrantRef } from "../store.ts";
@@ -41,6 +42,8 @@ export interface A2aInboundServerOptions {
   publishedTtlMs?: number;
   /** Follow-loop poll interval; the run-event log has no push channel. */
   pollMs?: number;
+  /** How often parked (INPUT_REQUIRED) tasks are checked for an answer or cancel made outside A2A (the Console). Default 2000 ms. */
+  watchMs?: number;
   /** Plain http to loopback for url file parts (tests, local peers). Default: VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK=1. */
   allowInsecureLoopback?: boolean;
   /** Test seam for the url-part DNS check. */
@@ -151,6 +154,10 @@ async function fetchLimited(raw: string, partType: string, server: { allowInsecu
 }
 const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
 const ADOPT_LIMIT = 200;
+const WATCH_BATCH = 500;
+/** How long a replayed submit waits for the original admission to record its personal request. */
+const ADMIT_WAIT_MS = 5_000;
+const REPLY_WAIT_MS = 5_000;
 const stateName = (state: TaskState): string => TaskState[state] ?? "TASK_STATE_UNSPECIFIED";
 const stateOf = (record: A2aInboundRecord): TaskState => (TaskState as unknown as Record<string, TaskState>)[record.state] ?? TaskState.TASK_STATE_UNSPECIFIED;
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -272,6 +279,12 @@ export class A2aInboundServer {
   /** Rows created after this instant belong to this process (their own request is projecting them); older ones are from a previous process. */
   readonly #bornAt = Date.now();
   #closed = false;
+  /** Parked tasks with no live follower (insertion order = oldest first), checked every watchMs. */
+  readonly #watched = new Set<string>();
+  #watchTimer: ReturnType<typeof setInterval> | null = null;
+  #ticking = false;
+  /** taskId -> the follow-up message being applied; a different message meanwhile is refused (reply_in_flight). */
+  readonly #replying = new Map<string, string>();
 
   constructor(options: A2aInboundServerOptions) {
     this.#options = options;
@@ -287,6 +300,9 @@ export class A2aInboundServer {
   /** Stops every follow loop (rows keep their watermark, so a later instance resumes them). */
   async close(): Promise<void> {
     this.#closed = true;
+    if (this.#watchTimer !== null) clearInterval(this.#watchTimer);
+    this.#watchTimer = null;
+    this.#watched.clear();
     const followers = [...this.#followers.values()];
     for (const follower of followers) follower.kick();
     await Promise.all(followers.map(follower => follower.done.catch(() => undefined)));
@@ -307,9 +323,8 @@ export class A2aInboundServer {
       try {
         if (record.createdAt > this.#bornAt || this.#followers.has(record.taskId)) continue;
         const state = stateOf(record);
-        if (state === TaskState.TASK_STATE_INPUT_REQUIRED || TERMINAL.has(state)) continue; // parked waits for its client; a terminal row only lacks the mark
-        const tasks = new InboundTaskStore(store, { ownerAccountId: record.ownerAccountId, agentId: record.agentId }, () => undefined);
-        const projector = new Projector(this, { ownerAccountId: record.ownerAccountId, agentId: record.agentId }, 0, tasks);
+        if (state === TaskState.TASK_STATE_INPUT_REQUIRED) { this.watch(record.taskId); continue; } // parked waits for its client, or for an answer given in the Console
+        if (TERMINAL.has(state)) continue; // a terminal row only lacks the mark
         if (record.requestId === null) {
           // Admission never recorded a personal task: nothing will ever answer, so say so once.
           const task = taskOf(record);
@@ -321,13 +336,69 @@ export class A2aInboundServer {
         }
         const view = await this.#options.service.task(record.userId, record.requestId);
         const ended = view.status === "completed" || view.status === "failed" || view.status === "cancelled" || view.status === "unavailable" || view.status === "unknown";
-        const done = projector.adopt(record, this.#buses);
+        const done = this.follow(record);
         if (ended) { finishing.push(done); out.projected += 1; } else out.resumed += 1;
       } catch { out.skipped += 1; /* no detail: nothing here may carry a token or an id */ }
     }
     await Promise.all(finishing);
     return out;
   }
+
+  /** A background follower for a stored task (restart, or a parked task answered elsewhere). Resolves when the loop ends. */
+  follow(record: A2aInboundRecord): Promise<void> {
+    const agent = { ownerAccountId: record.ownerAccountId, agentId: record.agentId };
+    const existing = this.#followers.get(record.taskId);
+    if (existing !== undefined) return existing.done;
+    const tasks = new InboundTaskStore(this.#options.store, agent, () => undefined);
+    return new Projector(this, agent, 0, tasks).adopt(record, this.#buses);
+  }
+
+  /**
+   * Console answers and cancels do not pass through A2A, and the service has no hook for them, so a task parked on a
+   * question is polled: once its personal task is no longer waiting, the normal follow loop projects WORKING and then the
+   * rest. Rows are registered when a loop parks and when resume() finds them; one that is terminal is dropped.
+   */
+  watch(taskId: string): void {
+    if (this.#closed) return;
+    this.#watched.add(taskId);
+    if (this.#watchTimer === null) {
+      this.#watchTimer = setInterval(() => { void this.#tick(); }, this.#options.watchMs ?? 2_000);
+      (this.#watchTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  async #tick(): Promise<void> {
+    if (this.#ticking || this.#closed) return;
+    this.#ticking = true;
+    try {
+      let n = 0;
+      for (const taskId of [...this.#watched]) {
+        if (this.#closed || n >= WATCH_BATCH) break;
+        n += 1;
+        try { await this.#check(taskId); } catch { /* retried next tick; no detail may leak */ }
+      }
+    } finally { this.#ticking = false; }
+  }
+
+  async #check(taskId: string): Promise<void> {
+    const row = this.#options.store.get(taskId);
+    const state = row === null ? TaskState.TASK_STATE_UNSPECIFIED : stateOf(row);
+    if (row === null || row.requestId === null || row.terminalProjected || TERMINAL.has(state)) { this.#watched.delete(taskId); return; }
+    if (this.#followers.has(taskId)) {
+      // A loop is projecting it (a reply through A2A, or an earlier tick). Keep the row only for the moment before that loop's INPUT_REQUIRED is overwritten.
+      if (state !== TaskState.TASK_STATE_INPUT_REQUIRED && state !== TaskState.TASK_STATE_AUTH_REQUIRED) this.#watched.delete(taskId);
+      return;
+    }
+    if (this.#replying.has(taskId)) return; // a client reply is being applied; its request follows
+    const view = await this.#options.service.task(row.userId, row.requestId);
+    if (view.status === "running" || view.status === "queued" || view.status === "completed" || view.status === "failed" || view.status === "cancelled") {
+      this.#watched.delete(taskId);
+      void this.follow(row).catch(() => undefined);
+    }
+  }
+
+  /** True when this process created the row (its own request projects it); older rows are from a previous process. */
+  isLocal(record: A2aInboundRecord): boolean { return record.createdAt > this.#bornAt; }
 
   /** True while an inbound task still has run events to project; the run-event log keeps those. */
   retains(requestId: string): boolean {
@@ -451,9 +522,56 @@ export class A2aInboundServer {
     catch (error) {
       return Response.json({ jsonrpc: "2.0", id: rpcId(record?.id), error: JsonRpcTransportHandler.mapToJSONRPCError(error) }, { status: 400, headers: HEADERS });
     }
-    const out = await bundle.rpc.handle(record ?? body, context);
-    if (typeof (out as AsyncGenerator<unknown>)?.[Symbol.asyncIterator] !== "function") return Response.json(out, { headers: HEADERS });
-    return sse(out as AsyncGenerator<unknown>, rpcId(record?.id));
+    const guard = record === null ? null : await this.#replyGuard(record, client, published);
+    if (guard instanceof Response) return guard;
+    // The claim lives as long as this request: the reply is applied and its consequences projected inside it.
+    const release = () => { if (guard !== null) this.releaseReply(guard.taskId, guard.messageId); };
+    let out: unknown;
+    try { out = await bundle.rpc.handle(record ?? body, context); } catch (error) { release(); throw error; }
+    if (typeof (out as AsyncGenerator<unknown>)?.[Symbol.asyncIterator] !== "function") { release(); return Response.json(out, { headers: HEADERS }); }
+    const source = out as AsyncGenerator<unknown>;
+    return sse((async function* () { try { yield* source; } finally { release(); } })(), rpcId(record?.id));
+  }
+
+  /**
+   * Follow-up messages (replies on an existing task). The SDK appends every incoming message to the stored Task history
+   * before the executor runs, so a messageId already in that history was applied once: the answer is the current snapshot,
+   * whatever state the task is in now. A different message while one is being applied gets UnsupportedOperation
+   * (-32004, reason reply_in_flight). It is raised here because an error thrown from AgentExecutor.execute never reaches
+   * the client as a JSON-RPC error: the SDK turns it into a FAILED task. Returns a claim to release, a response, or null.
+   */
+  async #replyGuard(rpc: Record<string, unknown>, client: A2aClientIdentity, published: A2aPublishedAgent): Promise<{ taskId: string; messageId: string } | Response | null> {
+    if (rpc.method !== "SendMessage" && rpc.method !== "SendStreamingMessage") return null;
+    const message = (rpc.params as { message?: { messageId?: unknown; taskId?: unknown } } | undefined)?.message;
+    const messageId = message?.messageId, taskId = message?.taskId;
+    if (typeof messageId !== "string" || messageId === "" || typeof taskId !== "string" || taskId === "") return null;
+    const store = this.#options.store;
+    const mine = (row: A2aInboundRecord | null): row is A2aInboundRecord => row !== null && row.ownerAccountId === published.ownerAccountId && row.agentId === published.view.agentId;
+    let row = store.getForToken(client.tokenId, taskId);
+    if (!mine(row)) return null; // the SDK answers TaskNotFound
+    const seenBefore = (r: A2aInboundRecord): boolean => (taskOf(r).history ?? []).some(m => m.messageId === messageId);
+    const id = rpcId(rpc.id);
+    const snapshot = (r: A2aInboundRecord): Response => {
+      const result = { task: Task.toJSON(taskOf(r)) };
+      return rpc.method === "SendMessage" ? Response.json({ jsonrpc: "2.0", id, result }, { headers: HEADERS })
+        : sse((async function* () { yield { jsonrpc: "2.0", id, result }; })(), id);
+    };
+    const claimed = this.#replying.get(taskId);
+    if (claimed === messageId) {
+      // The same message is being applied right now: answer once it is through.
+      for (const end = Date.now() + REPLY_WAIT_MS; this.#replying.get(taskId) === messageId && Date.now() < end;) await sleep(25);
+      row = store.getForToken(client.tokenId, taskId);
+      return mine(row) ? snapshot(row) : null;
+    }
+    if (seenBefore(row)) return snapshot(row);
+    if (claimed !== undefined) {
+      const error = new UnsupportedOperationError({ message: "reply_in_flight", metadata: { reason: "reply_in_flight" } });
+      const body = { jsonrpc: "2.0", id, error: JsonRpcTransportHandler.mapToJSONRPCError(error) };
+      return rpc.method === "SendMessage" ? Response.json(body, { headers: HEADERS }) : sse((async function* () { yield body; })(), id);
+    }
+    if (stateOf(row) !== TaskState.TASK_STATE_INPUT_REQUIRED) return null;
+    this.claimReply(taskId, messageId);
+    return { taskId, messageId };
   }
 
   // ---- used by the executor ----
@@ -465,6 +583,9 @@ export class A2aInboundServer {
   get pollMs(): number { return this.#options.pollMs ?? 300; }
   resolve(userId: string, ref: AgentGrantRef): PersonalAgentView | null { return this.#options.resolveAgent(userId, ref); }
   follower(taskId: string): Follower | undefined { return this.#followers.get(taskId); }
+  claimedReply(taskId: string): string | undefined { return this.#replying.get(taskId); }
+  claimReply(taskId: string, messageId: string): void { this.#replying.set(taskId, messageId); }
+  releaseReply(taskId: string, messageId: string): void { if (this.#replying.get(taskId) === messageId) this.#replying.delete(taskId); }
   setFollower(taskId: string, follower: Follower | null): void { if (follower === null) this.#followers.delete(taskId); else this.#followers.set(taskId, follower); }
 }
 
@@ -504,10 +625,22 @@ class Projector implements AgentExecutor {
       else await this.#followUp(ctx, bus, client, ctx.task);
     } catch {
       // Fixed text only: an internal error message must never reach an external client.
+      this.#persist(ctx.taskId, TaskState.TASK_STATE_FAILED, TEXT.failed);
       this.#status(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_FAILED, agentMessage(ctx.taskId, ctx.contextId, [textPart(TEXT.failed)]));
       this.server.store.setProjection(ctx.taskId, 0, true);
     }
   };
+
+  /** Writes a terminal snapshot straight to the row: a replayed submit reads the row, not the SDK's (asynchronous) persistence of the bus event. */
+  #persist(taskId: string, state: TaskState, text: string): void {
+    try {
+      const row = this.server.store.get(taskId);
+      if (row === null || TERMINAL.has(stateOf(row))) return;
+      const task = taskOf(row);
+      task.status = { state, message: agentMessage(taskId, task.contextId, [textPart(text)]), timestamp: new Date().toISOString() };
+      this.server.store.upsertTask({ ...row, taskJson: JSON.stringify(Task.toJSON(task)), state: stateName(state) });
+    } catch { /* the bus event still carries it */ }
+  }
 
   cancelTask = async (taskId: string, bus: ExecutionEventBus): Promise<void> => {
     const record = this.server.store.get(taskId);
@@ -624,7 +757,18 @@ class Projector implements AgentExecutor {
   }
 
   /** A retried submit: the original task is the answer; the retry never starts a second personal task. */
-  async #replay(existing: A2aInboundRecord, bus: ExecutionEventBus): Promise<void> {
+  async #replay(first: A2aInboundRecord, bus: ExecutionEventBus): Promise<void> {
+    // The original submit inserts the row before it admits the personal task (the row is what de-duplicates), so for a moment
+    // the row has no request id yet. Wait for it (or for a rejection) instead of answering with a stale SUBMITTED. If admission
+    // takes longer than ADMIT_WAIT_MS the retry gets the SUBMITTED snapshot and can poll GetTask; a crash between admission and
+    // the request-id write leaves the row to resume(), which rejects it.
+    let existing = first;
+    if (this.server.isLocal(first)) {
+      for (const end = Date.now() + ADMIT_WAIT_MS; existing.requestId === null && !TERMINAL.has(stateOf(existing)) && Date.now() < end;) {
+        await sleep(25);
+        existing = this.server.store.get(first.taskId) ?? existing;
+      }
+    }
     const snapshot = taskOf(existing);
     bus.publish(AgentEvent.task(snapshot));
     for (;;) {
@@ -659,6 +803,9 @@ class Projector implements AgentExecutor {
     }
     if (accepted) {
       this.#status(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING);
+      // The Console watcher may have started a loop for this task between the reply and here; its events reach this request's bus too.
+      const live = this.server.follower(ctx.taskId);
+      if (live !== undefined) { await live.done; return; }
       await this.#follow({ taskId: ctx.taskId, contextId: ctx.contextId, requestId: record.requestId, userId: record.userId, sink: busSink(bus), lastState: TaskState.TASK_STATE_WORKING });
       return;
     }
@@ -693,6 +840,7 @@ class Projector implements AgentExecutor {
   }
 
   #end(bus: ExecutionEventBus, task: Task, state: TaskState, text: string): void {
+    this.#persist(task.id, state, text);
     this.#status(bus, task.id, task.contextId, state, agentMessage(task.id, task.contextId, [textPart(text)]));
     this.server.store.setProjection(task.id, 0, true);
   }
@@ -727,7 +875,11 @@ class Projector implements AgentExecutor {
               if (logged.event.kind === "question" || logged.event.kind === "terminal") this.#revisions(c);
               const outcome = this.#project(c, logged, committed);
               after = logged.readSeq;
-              if (outcome !== null) { await c.sink.flush(); store.setProjection(c.taskId, after, outcome === "terminal"); return; }
+              if (outcome !== null) {
+                await c.sink.flush(); store.setProjection(c.taskId, after, outcome === "terminal");
+                if (outcome === "parked") this.server.watch(c.taskId); // an answer or cancel in the Console reaches this task only through the watcher
+                return;
+              }
               store.setProjection(c.taskId, after, false);
             }
             more = page.next !== null;
@@ -790,7 +942,7 @@ class Projector implements AgentExecutor {
         this.#state(c, TaskState.TASK_STATE_AUTH_REQUIRED, TEXT.approval);
         return null;
       case "running":
-        if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED) this.#state(c, TaskState.TASK_STATE_WORKING);
+        if (c.lastState === TaskState.TASK_STATE_AUTH_REQUIRED || c.lastState === TaskState.TASK_STATE_INPUT_REQUIRED) this.#state(c, TaskState.TASK_STATE_WORKING); // answered in the Console: no A2A request saw the reply
         return null;
       case "unknown":
         if (c.adopted !== true) return null;

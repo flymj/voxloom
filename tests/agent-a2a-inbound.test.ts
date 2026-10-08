@@ -10,6 +10,7 @@ import type { Message, StreamResponse, Task } from "@a2a-js/sdk";
 import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory } from "@a2a-js/sdk/client";
 import type { llmGateway } from "@aerie/agent-core";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import { rpcPost } from "./helpers/a2a-wire.ts";
 import { A2aInboundServer, type A2aClientIdentity } from "../src/accounts/personal-tools/a2a-server.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalAgentView, PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
@@ -62,7 +63,7 @@ async function fixture() {
   ] };
   const hold = new Set<string>();
   /** What the scripted model saw: the latest request text and tool results per marker, and the bytes of every materialized file. */
-  const seen = { input: {} as Record<string, string>, results: [] as string[], files: [] as string[] };
+  const seen = { input: {} as Record<string, string>, results: [] as string[], files: [] as string[], count: {} as Record<string, number> };
   const flags = { loopback: false };
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
@@ -72,6 +73,7 @@ async function fixture() {
       const text = JSON.stringify(request.messages);
       const marker = /MARK-\d+/u.exec(text)?.[0];
       if (marker === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
+      seen.count[marker] = (seen.count[marker] ?? 0) + 1;
       for (let i = 0; i < 400 && hold.has(marker) && (request as { signal?: AbortSignal }).signal?.aborted !== true; i += 1) await Bun.sleep(25);
       seen.input[marker] = text;
       const toolResults = request.messages.filter(m => m.role === "tool").map(m => typeof m.content === "string" ? m.content : JSON.stringify(m.content));
@@ -134,7 +136,7 @@ async function fixture() {
   };
   let server: A2aInboundServer | null = null;
   const makeServer = (base: string) => new A2aInboundServer({
-    origin: base, service, store: service.a2aInbound(), publishedTtlMs: 0, pollMs: 40,
+    origin: base, service, store: service.a2aInbound(), publishedTtlMs: 0, pollMs: 40, watchMs: 100,
     get allowInsecureLoopback() { return flags.loopback; },
     authenticate: request => tokens[/^Bearer (\S+)$/u.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""] ?? null,
     resolveAgent: () => view(),
@@ -637,4 +639,84 @@ test("22 a reply with a raw part on an INPUT_REQUIRED task: the resumed task can
   const row = f.inbound.get(task.id)!;
   const [rev] = revisionsOf(f, row.requestId!);
   expect(rev).toMatchObject({ name: "answer.csv", producerRequestId: task.id });
+}, 60_000);
+
+// ---- H3: question/reply consistency ----
+const parked = async (f: Awaited<ReturnType<typeof fixture>>) => {
+  const client = await f.clientFor("vlu_token-a");
+  const events = await collect(client.sendMessageStream(f.request(f.message("MARK-4 need a project"))));
+  expect(kindOf(events.at(-1)!)).toBe("status:TASK_STATE_INPUT_REQUIRED");
+  const task = events.find(e => e.payload?.$case === "task")!.payload!.value as Task;
+  return { client, task, requestId: f.inbound.get(task.id)!.requestId! };
+};
+const waitFor = async (check: () => Promise<boolean> | boolean, ms = 6000) => { for (let i = 0; i < ms / 50 && !(await check()); i += 1) await Bun.sleep(50); };
+
+test("23 an answer given in the Console is projected: a subscriber sees WORKING, the artifact and COMPLETED", async () => {
+  const f = await fixture();
+  const { client, task, requestId } = await parked(f);
+  const seen: string[] = [];
+  const subscriber = (async () => { for await (const ev of client.resubscribeTask({ tenant: "", id: task.id } as never)) seen.push(kindOf(ev)); })();
+  await waitFor(() => seen.length > 0);
+  expect(seen[0]).toBe("task:TASK_STATE_INPUT_REQUIRED");
+  const view = await f.service.task(USER, requestId);
+  expect(view.status).toBe("waiting_for_input");
+  await f.service.replyTask(USER, requestId, view.request.revision, "Project Orion");
+  await waitFor(async () => await stateOfTask(client, task.id) === "TASK_STATE_COMPLETED");
+  expect(await stateOfTask(client, task.id)).toBe("TASK_STATE_COMPLETED");
+  await subscriber;
+  expect(seen).toContain("status:TASK_STATE_WORKING");
+  expect(seen).toContain(`artifact:${FINAL}`);
+  expect(seen.at(-1)).toBe("status:TASK_STATE_COMPLETED");
+  expect(f.inbound.get(task.id)!.terminalProjected).toBe(true);
+}, 60_000);
+
+test("24 a cancel in the Console is projected as CANCELED", async () => {
+  const f = await fixture();
+  const { client, task, requestId } = await parked(f);
+  await f.service.cancelTask(USER, requestId);
+  await waitFor(async () => await stateOfTask(client, task.id) === "TASK_STATE_CANCELED");
+  expect(await stateOfTask(client, task.id)).toBe("TASK_STATE_CANCELED");
+  expect(f.inbound.get(task.id)!.terminalProjected).toBe(true);
+}, 60_000);
+
+test("25 the same follow-up messageId twice returns the same Task and replies to the personal task once", async () => {
+  const f = await fixture();
+  const { client, task } = await parked(f);
+  const reply = f.message("Project Orion", { taskId: task.id, contextId: task.contextId });
+  const first = await client.sendMessage(f.request(reply)) as Task;
+  expect(TaskState[first.status!.state]).toBe("TASK_STATE_COMPLETED");
+  const asked = f.seen.count["MARK-4"];
+  const again = await client.sendMessage(f.request({ ...reply })) as Task; // also after the task finished: the answer is the snapshot, not a terminal-state error
+  expect(again.id).toBe(first.id);
+  expect(TaskState[again.status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(f.seen.count["MARK-4"]).toBe(asked);
+  expect(asked).toBe(2); // the question turn and the one resumed turn
+  expect(again.history.filter(m => m.messageId === reply.messageId)).toHaveLength(1);
+}, 60_000);
+
+test("26 a second, different reply while one is being applied gets -32004 reply_in_flight; the first completes", async () => {
+  const f = await fixture();
+  const { client, task } = await parked(f);
+  f.hold.add("MARK-4"); // the resumed turn waits, so the first reply stays in flight
+  const params = (text: string) => ({ message: { messageId: randomUUID(), role: "ROLE_USER", parts: [{ text }], taskId: task.id, contextId: task.contextId } });
+  const headers = { Authorization: "Bearer vlu_token-a" };
+  const first = client.sendMessage(f.request(f.message("Project Orion", { taskId: task.id, contextId: task.contextId })));
+  await waitFor(() => (f.seen.count["MARK-4"] ?? 0) >= 2);
+  const refused = await (await rpcPost(f.rpcUrl, "SendMessage", params("Project Vega"), headers)).json() as { error?: { code: number; message: string } };
+  expect(refused.error).toMatchObject({ code: -32004, message: "reply_in_flight" });
+  const streamed = await (await rpcPost(f.rpcUrl, "SendStreamingMessage", params("Project Vega"), headers)).text();
+  expect(streamed).toContain("-32004");
+  f.hold.clear();
+  expect(TaskState[((await first) as Task).status!.state]).toBe("TASK_STATE_COMPLETED");
+  expect(f.seen.count["MARK-4"]).toBe(2);
+}, 60_000);
+
+test("27 the same first messageId sent concurrently: one task, one personal task", async () => {
+  const f = await fixture();
+  const client = await f.clientFor("vlu_token-a");
+  const msg = f.message("MARK-7 once");
+  const [a, b] = await Promise.all([client.sendMessage(f.request(msg)), client.sendMessage(f.request({ ...msg }))]) as [Task, Task];
+  expect(b.id).toBe(a.id);
+  expect(f.inbound.listForToken("tok-a", { limit: 50 })).toHaveLength(1);
+  expect((await f.service.tasks(USER, 50)).length).toBe(1);
 }, 60_000);

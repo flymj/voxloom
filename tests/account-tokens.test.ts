@@ -280,3 +280,38 @@ test("the token route mints a2a keys only for published local Agents the user ma
   expect(noResolver.chatUser(request("me", { token: created.token }))).toBeNull();
   expect(db.query("SELECT count(*) AS n FROM account_access_tokens").get()).toEqual({ n: 1 });
 });
+
+test("a2a key lifecycle over HTTP: 201 once, listed with scope and Agents, revoked by DELETE, never a chat or management credential, invalid_agents by code", async () => {
+  const { store, alice } = await fixture();
+  const http = new AccountHttp(store, ORIGIN, { resolveAgent: (_user, ref) => ref.agentId === "helper" ? view({}) : ref.agentId === "draft" ? view({ a2aPublished: false }) : null });
+  const mint = async (body: unknown) => (await http.handle(request("tokens", { body, session: alice })))!;
+  const created = await mint({ scope: "a2a", agents: [AGENT] });
+  expect(created.status).toBe(201);
+  expect(created.headers.get("cache-control")).toBe("no-store");
+  const key = await created.json() as { token: string; tokenId: string; expiresAt: number; scope: string; agents: unknown[] };
+  expect(key).toMatchObject({ scope: "a2a", agents: [AGENT] });
+  expect(key.token).toMatch(/^vlu_/u);
+  // The secret is shown once: listing carries metadata only.
+  const listed = await http.handle(request("tokens", { session: alice }));
+  const listText = await listed!.text();
+  expect(listText).not.toContain(key.token);
+  expect(JSON.parse(listText).tokens).toEqual([expect.objectContaining({ tokenId: key.tokenId, scope: "a2a", agents: [AGENT] })]);
+  // Not a chat identity, and not a way to manage keys.
+  expect(http.chatUser(request("me", { token: key.token }))).toBeNull();
+  expect(store.getAccessToken(key.token, ORIGIN)).toBeNull();
+  for (const denied of [request("tokens", { token: key.token }), request("tokens", { token: key.token, body: { scope: "a2a", agents: [AGENT] } }), request(`tokens/${key.tokenId}`, { token: key.token, method: "DELETE" })]) {
+    expect((await http.handle(denied))?.status).toBe(401);
+  }
+  expect(store.getA2aAccessToken(key.token, ORIGIN)).not.toBeNull();
+  // An unpublished or unknown Agent is a 400 with the fixed code, and nothing is minted.
+  for (const agentId of ["draft", "gone"]) {
+    const refused = await mint({ scope: "a2a", agents: [{ ...AGENT, agentId }] });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ code: "invalid_agents" });
+  }
+  expect(store.listAccessTokens(alice.user.userId)).toHaveLength(1);
+  // Revocation through the route ends it.
+  expect((await http.handle(request(`tokens/${key.tokenId}`, { method: "DELETE", session: alice })))?.status).toBe(204);
+  expect(store.getA2aAccessToken(key.token, ORIGIN)).toBeNull();
+  expect((await (await http.handle(request("tokens", { session: alice })))!.json() as { tokens: Array<{ revoked: boolean }> }).tokens.every(item => item.revoked)).toBe(true);
+});

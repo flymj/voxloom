@@ -96,6 +96,12 @@ H2 的两项决定（评审时确认）：出站无公网 origin 时按消息附
 
 验收：Console 回答后外部对端收到 WORKING 并最终 COMPLETED；重复续问幂等；并发回复只有一个被接受；wire 测试覆盖六个方法。
 
+已落地（H3）：
+- L3 不改 service：入站服务对停在 INPUT_REQUIRED 的行起轻量 watcher（`watchMs`，默认 2 s，每轮最多 500 行、最老优先，`close()` 停止）；个人任务不再等待（running/queued/completed/failed/cancelled）时用与重启续跟随相同的 follower 投影 WORKING 与后续事件。跟随循环停在提问时、`resume()` 扫到时登记；终态或行消失时移除。
+- L4 去重靠存储的 Task `history`（SDK 在执行器之前把每条消息追加进去，重启后仍在）：已出现的 messageId 直接返回当前快照（含任务已结束）。并发的不同回复由 #rpc 在进入 SDK 前返回 `UnsupportedOperation`（-32004，message/metadata.reason=`reply_in_flight`）。执行器里抛错到不了客户端（SDK 会把它变成 FAILED 的 Task），所以不能在 `execute` 里报。占用在整个请求期间保持。
+- 入场窗口：没有 `state="admitting"`（SDK 自己的快照写入会覆盖该列）；以"本进程创建、request_id 为空、非终态"判定入场中，重放最多等 5 s；入场失败直接把行写成 REJECTED/FAILED。剩余窗口：入场超过 5 s 时重试得到 SUBMITTED 快照；`admitA2aTask` 成功后、写 request_id 前崩溃，该行在重启后被拒绝。
+- L12：原始 wire 补 SubscribeToTask（快照→事件；终态 -32004；他人 -32001）与 ListTasks（分页、contextId/status 过滤、includeArtifacts、两个 Key 互不可见）；令牌路由补 HTTP 级生命周期测试。
+
 ### H4 协作视图与结构化消息（4–5 天）
 
 - L10：`agent_messages` 加 `parts_json`（text / data / artifact_ref），`agent_call.call/submit/send_input` 的 `data` 与 `artifacts` 以 parts 落库，文本渲染只用于模型输入；`listMessages` 返回 parts。
@@ -103,6 +109,12 @@ H2 的两项决定（评审时确认）：出站无公网 origin 时按消息附
 - 任务列表的"协作中"筛选（有活跃子调用或等待子任务）。
 
 验收：PM 场景跑完后，任务页能展开两层调用树、看到补采与返工消息、下载报告、点开证据引用；外人访问下载路由 404。
+
+已落地（H4）：
+- control-store v15：`agent_messages.parts_json`（`text` / `data` / `artifact_ref`）。artifact_ref 的产物种类字段叫 `artifact_kind`，因为部件判别字段已经占用了 `kind`。`agent_call` 的请求 / 回复带原文 + data + 交接版本引用，结果带结果文本 + 子任务交回的版本引用（外部引用无 revision_id，只留在调用上）；`text` 仍是渲染后的模型输入。旧行读作单个 text part。
+- 只读 API：`GET /personal-tasks/:id/collaboration`（调用、消息、产物、证据；证据 = 最终报告与可读文本版本里的 `revision_id=` 逐条按可读性解析，每段扫描 ≤ 64 KiB）和 `GET /personal-tasks/:id/artifacts/:revisionId`（attachment + nosniff + no-store；所有者且 `canRead`，其余一律 404）。两条路由不接受查询串；来源里的远端 `url`（可能带令牌）和外部引用链接不外发。
+- Console 详情页新增「协作」标签（有 `collaboration` 时）：调用树（本地子调用可打开任务页并展开下级调用）、消息时间线、产物列表（下载链接为带 cookie 的普通 GET）、报告证据；结果文本里的 `revision_id=` 变链接。列表对有未结束子调用的任务显示「协作中」，并加「协作」筛选。
+- 限制：Console 测试用模拟请求对真实 bundle（真实 PersonalHttp 只在 http 层与服务层测试里覆盖，因为测试用 Console 主机没有开 agent_call）；下载不做预览；消息时间线每个调用最多读最新之前的前 100 条。
 
 ### H5 证据交接与授权竞态（2 天）
 
