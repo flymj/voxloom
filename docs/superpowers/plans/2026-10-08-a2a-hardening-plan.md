@@ -1,5 +1,5 @@
 ---
-status: implemented-H0-H6 (real-model evaluation pending, see docs/verification/2026-10-08-a2a-four-role-evaluation-protocol.md)
+status: completed (H0–H6 implemented and pushed; the real-model four-role evaluation is a hand-off item executed outside this environment per decision 7, protocol in docs/verification/2026-10-08-a2a-four-role-evaluation-protocol.md)
 date: 2026-10-08
 code-baseline: eaf245b
 previous: 2026-10-08-a2a-collaboration-implementation.md（S0–S4 已完成）
@@ -158,4 +158,4 @@ H2 的两项决定（评审时确认）：出站无公网 origin 时按消息附
 
 ## 5. 完成状态（2026-10-08）
 
-H0–H6 均已落地并推送到 origin/main（H0 841f73e、H1 0ee16aa、H2 d64fd19、H3 59386e6、H4 00a00f5、H5 cb58ff1、H6 a11d1b8）。各片的"已落地"说明记录了实际做法与剩余窗口。H6 的真实模型四角色评估只写了方案、未执行。`bun run verify` 在干净提交 8b059f7 上：compile 与 `smoke:compiled` 通过；typecheck 只剩 agent-core 的两条环境 TS2307；全量 `bun test` 的失败经逐文件与基线 4af7727 对照后，全部归为级联或既有环境失败，本轮引入的版本断言与目录字段回归已在后续提交修复（详见 docs/verification/2026-10-08-a2a-real-executor-receipt.md 补充节）。
+H0–H6 均已落地并推送到 origin/main（H0 841f73e、H1 0ee16aa、H2 d64fd19、H3 59386e6、H4 00a00f5、H5 cb58ff1、H6 a11d1b8）。各片的"已落地"说明记录了实际做法与剩余窗口。本轮计划内没有未完成的任务。H6 的真实模型四角色评估按决定 7 不属于本轮交付：它需要真实模型与 hang 样本，本环境没有，已作为交接项以可执行方案形式交付（docs/verification/2026-10-08-a2a-four-role-evaluation-protocol.md），由具备条件的环境执行并把结论写回 docs/verification。`bun run verify` 在干净提交 8b059f7 上：compile 与 `smoke:compiled` 通过；typecheck 只剩 agent-core 的两条环境 TS2307；全量 `bun test` 的失败经逐文件与基线 4af7727 对照后，全部归为级联或既有环境失败，本轮引入的版本断言与目录字段回归已在后续提交修复（详见 docs/verification/2026-10-08-a2a-real-executor-receipt.md 补充节）。

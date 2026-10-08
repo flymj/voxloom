@@ -77,3 +77,16 @@ bun run smoke:compiled
 - **本轮引入并已修复（提交随本回执）**：11 个测试文件把 registry 版本写死为 57（我们升到 59）→ 改为 `REGISTRY_SCHEMA_VERSION`；`personal-auth-sessions` 把 control-store 版本写死为 9（现为 16）且降级夹具未删新表；`personal-account-console` 的"不支持的私有 schema"夹具同样未删新表；`account-groups` 的目录行期望缺 kind / a2a / maxTaskRuntimeSeconds 字段。修复后这些文件单独运行全部通过。
 
 结论：`verify` 的 compile 与 smoke 两步在干净提交上通过；typecheck 与全量 test 在本环境因既有环境问题不能整体为零失败，但 A2A 工作没有留下未修的回归。
+
+## 补充 2：修复后在干净提交 e66304f 上逐文件运行全套（2026-10-08）
+
+为排除 in-process Runtime 级联，把 463 个测试文件各自在独立 bun 进程里运行（两批并行，种入 provider skills bundle）：
+
+| 指标 | 值 |
+|---|---|
+| 文件 | 463 |
+| 用例通过 | 7653 |
+| 用例失败 | 102 |
+| 失败文件 | 26（console-client 9 个共 84 条；其余 17 个文件共 18 条） |
+
+26 个失败文件全部在 A2A 之前就失败的环境清单内（见测试基线与补充 1 的基线对照）：account-console、account-runtime-integration、chat-worker-live、doctor、executor-process、knowloom-endpoint、managed-knowledge-e2e、personal-account-console、personal-console-root、personal-dws-account、personal-fixed-runtime-launch、personal-service、run-event-sender-process、run-events-service-lifecycle、skill-catalog、skill-cli、telemetry-delivery，以及 console-client 的 agent-skill-editor、app、contextual-shell、library-leave、participant-visual、personal-tools-http、personal-tools、route-migration、settings。本轮引入的 4 类测试回归（补充 1）修复后全部通过；A2A 新增的全部测试文件（a2a-*、agent-*、artifact-store、net-policy、personal-executor-agent-call）在本次运行中 0 失败。
