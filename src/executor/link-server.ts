@@ -46,6 +46,7 @@ import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
 import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
 import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
@@ -60,6 +61,7 @@ export const PARENT_METHODS = Object.freeze({
   events: "run.events",
   machineInvoke: "machines.invoke",
   selfInvoke: "self.invoke",
+  agentsInvoke: "agents.invoke",
   skillsInvoke: "skills.invoke",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
@@ -103,6 +105,8 @@ export const linkSchemas = {
     machines: z.boolean().optional(),
     /** Presence grants agent_self; the parent retains the actual port. */
     self: z.boolean().optional(),
+    /** Presence grants agent_call; the parent retains the actual port. */
+    agents: z.boolean().optional(),
     /** Presence grants the forwarded host_skills.* tools; the parent retains the actual port. */
     skills: z.boolean().optional(),
     personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite() }).strict().nullable(),
@@ -139,6 +143,8 @@ export const linkSchemas = {
     z.object({ runRef, operation: z.literal("schedule_history"), args: scheduleHistoryArgsSchema }).strict(),
   ]),
   selfResult: selfResultSchema,
+  agentsParams: z.object({ runRef, toolCallId: callId, operation: z.enum(AGENT_CALL_OPERATIONS), args: jsonObject }).strict(),
+  agentsResult: agentCallResultSchema,
   skillsParams: z.object({
     runRef,
     context: z.object({ subject_id: z.string().min(1).max(512), subject_revision: z.number().int().nonnegative(), session_id: z.string().min(1).max(512),
@@ -379,6 +385,8 @@ export interface ExecutorLinkServer {
     machines?: MachineExecutionPort;
     /** Host-only agent_self port bound to the tracked task. Never serialized to the executor. */
     self?: SelfExecutionPort;
+    /** Host-only agent_call port bound to the tracked task. Never serialized to the executor. */
+    agents?: AgentCallExecutionPort;
     /** Host-only forwarded host_skills.* port bound to the tracked task. Never serialized to the executor. */
     skills?: SkillsExecutionPort;
     /**
@@ -421,6 +429,7 @@ interface RunEntry {
   events: ((batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void) | null;
   machines: MachineExecutionPort | null;
   self: SelfExecutionPort | null;
+  agents: AgentCallExecutionPort | null;
   skills: SkillsExecutionPort | null;
   machineAbort: AbortController;
 }
@@ -573,6 +582,27 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         } catch (error) {
           if (error instanceof SelfExecutionError) throw new SelfExecutionError(error.code);
           throw new SelfExecutionError("self_failed");
+        } finally { clearTimeout(timer); }
+      },
+    });
+    channel.register(PARENT_METHODS.agentsInvoke, {
+      params: linkSchemas.agentsParams, result: linkSchemas.agentsResult, codes: [...AGENT_CALL_ERROR_CODES],
+      async handler(p, ctx) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null || entry.agents === null || entry.machineAbort.signal.aborted) throw new AgentCallError("agent_call_unavailable");
+        if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new AgentCallError("agent_call_timed_out");
+        const expiry = new AbortController();
+        const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer.unref?.();
+        const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
+        try {
+          const result = await entry.agents.invoke(p.operation, p.args, { toolCallId: p.toolCallId, signal, deadlineAt: entry.deadlineAt });
+          if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new AgentCallError("agent_call_cancelled");
+          if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new AgentCallError("agent_call_timed_out");
+          return linkSchemas.agentsResult.parse(result);
+        } catch (error) {
+          if (error instanceof AgentCallError) throw new AgentCallError(error.code);
+          throw new AgentCallError("agent_call_failed");
         } finally { clearTimeout(timer); }
       },
     });
@@ -829,8 +859,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   return {
     isLive: () => current !== null && current.live && !current.ended,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
-    async dispatchRun({ input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, skills, session: privateSession, knowledge }) {
-      if ((machines !== undefined || self !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
+    async dispatchRun({ input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, skills, session: privateSession, knowledge }) {
+      if ((machines !== undefined || self !== undefined || agents !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
@@ -843,7 +873,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, skills: skills ?? null, machineAbort: new AbortController() };
+      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, skills: skills ?? null, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       try {
         const params = {
@@ -851,6 +881,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(nativeCliGuidance === undefined || nativeCliGuidance === null ? {} : { nativeCliGuidance }),
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),
+          ...(agents === undefined ? {} : { agents: true }),
           ...(skills === undefined ? {} : { skills: true }),
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),

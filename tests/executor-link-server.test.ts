@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { AgentCallError } from "../src/accounts/personal-tools/agent-call-protocol.ts";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -168,6 +169,59 @@ describe("knowledge dispatch compatibility", () => {
     const executor = await connectReady(server, dir, { dispatchParams: linkSchemas.dispatchParams });
     await expect(server.dispatchRun({ ...dispatchArgs(), knowledge, nativeCliGuidance: "x".repeat(8193) })).rejects.toMatchObject({ code: "executor_call_failed" });
     expect(executor.dispatches).toEqual([]);
+  });
+});
+
+describe("agent_call bridge", () => {
+  const CALL = "11111111-1111-4111-8111-111111111111";
+  const status = { call_id: CALL, target: { agent_id: "agent-b", owner_account_id: "22222222-2222-4222-8222-222222222222" }, state: "completed", result_text: "done", depth: 1 };
+  test("a bound run invokes its own port with the tool call id; stray runs and keys are refused", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const seen: unknown[] = [];
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), agents: {
+      async invoke(operation, args, context) { seen.push({ operation, args, toolCallId: context.toolCallId, deadlineAt: context.deadlineAt }); return status; },
+    } });
+    expect(executor.dispatches[0]!.agents).toBe(true);
+    expect(JSON.stringify(executor.dispatches)).not.toContain("invoke");
+    const args = { target: { agent_id: "agent-b" }, message: "go" };
+    const invoke = (ref = runRef, extra = {}) => executor.channel.call("agents.invoke", { runRef: ref, toolCallId: "tc-1", operation: "call", args, ...extra });
+    await expect(invoke()).rejects.toThrow("agent_call_unavailable");
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(await invoke()).toEqual(status);
+    expect(seen).toEqual([{ operation: "call", args, toolCallId: "tc-1", deadlineAt: 4_000_000_000_000 }]);
+    await expect(invoke(runRef, { userId: "x" })).rejects.toThrow();
+    await expect(invoke(runRef, { operation: "bogus" })).rejects.toThrow();
+    await expect(invoke("unknown")).rejects.toThrow("agent_call_unavailable");
+    server.releaseRun(runRef);
+    await expect(invoke()).rejects.toThrow("agent_call_unavailable");
+    expect(seen).toHaveLength(1);
+  });
+  test("port errors keep fixed codes, bad results and ungranted or expired runs are refused", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    let mode: "budget" | "leak" | "bad" = "budget";
+    const port = { async invoke() {
+      if (mode === "budget") throw new AgentCallError("agent_call_budget_exceeded");
+      if (mode === "leak") throw new Error("/private/secret");
+      return { ...status, path: "/private" };
+    } };
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), agents: port });
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const call = () => executor.channel.call("agents.invoke", { runRef, toolCallId: "tc", operation: "get", args: { call_id: CALL } });
+    await expect(call()).rejects.toThrow("agent_call_budget_exceeded");
+    mode = "leak";
+    await expect(call()).rejects.toThrow("agent_call_failed");
+    mode = "bad";
+    await expect(call()).rejects.toThrow();
+    const plain = await server.dispatchRun(dispatchArgs());
+    const expired = await server.dispatchRun({ ...dispatchArgs(), personal: { ...dispatchArgs().personal!, deadlineAt: Date.now() - 1 }, agents: port });
+    expect(executor.dispatches[1]!.agents).toBeUndefined();
+    for (const ref of [plain.runRef, expired.runRef]) {
+      await executor.channel.call("personal.bindRun", { runRef: ref, ...IDS }).catch(() => null);
+      await expect(executor.channel.call("agents.invoke", { runRef: ref, toolCallId: "tc", operation: "get", args: { call_id: CALL } })).rejects.toThrow();
+    }
+    await expect(server.dispatchRun({ ...dispatchArgs(null), agents: port })).rejects.toMatchObject({ code: "executor_call_failed" });
   });
 });
 

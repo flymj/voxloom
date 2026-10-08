@@ -1,0 +1,130 @@
+import { inProcess } from "@aerie/agent-core";
+import {
+  AGENT_CALL_ERROR_CODES, AGENT_CALL_LIMITS, AGENT_CALL_NAMESPACE, AGENT_CALL_OPERATIONS, AGENT_CALL_PROVIDER_ID,
+  agentCallInvocationSchema, agentCallResultSchemaFor, type AgentCallErrorCode, type AgentCallOperation,
+} from "../accounts/personal-tools/agent-call-protocol.ts";
+
+const messages: Record<AgentCallErrorCode, string> = {
+  agent_call_invalid_input: "调用其他 Agent 的参数无效。",
+  agent_call_unavailable: "本次运行不能调用其他 Agent。",
+  agent_call_target_unavailable: "目标 Agent 不存在或当前不可调用。",
+  agent_call_not_permitted: "你没有权限调用该 Agent。",
+  agent_call_depth_exceeded: "调用层级已达上限，不能再向下调用其他 Agent。",
+  agent_call_budget_exceeded: "调用次数或总预算已用完，不能再调用其他 Agent。",
+  agent_call_cycle: "该 Agent 已在本次调用链中，不能循环调用。",
+  agent_call_unknown_call: "找不到这次调用，请检查 call_id。",
+  agent_call_not_waiting: "这次调用当前没有在等待你的回答。",
+  agent_call_cancelled: "对其他 Agent 的调用已取消。",
+  agent_call_timed_out: "对其他 Agent 的调用超时。",
+  agent_call_failed: "对其他 Agent 的调用失败。",
+};
+export function agentCallRefusalMessage(code: AgentCallErrorCode): string { return messages[code]; }
+function refusal(code: AgentCallErrorCode): inProcess.HostCapabilityError {
+  return new inProcess.HostCapabilityError(code, messages[code]);
+}
+
+export interface AgentCallCapabilityRun {
+  runRef: string;
+  personal: unknown | null;
+  agentsEnabled: boolean;
+  deadlineAt: number;
+  final: boolean;
+  cancelled: boolean;
+  agentsBinding: inProcess.HostCapabilityBinding | null;
+}
+export interface AgentCallCapabilityOptions {
+  runForClientRequestId(id: string): AgentCallCapabilityRun | undefined;
+  invoke(runRef: string, operation: AgentCallOperation, args: Record<string, unknown>, context: {
+    toolCallId: string; signal: AbortSignal; deadlineAt: number | null;
+  }): Promise<Record<string, unknown>>;
+}
+export function agentCallBindingForDispatch(input: {
+  enabled: boolean; personal: unknown | null; clientRequestId: string; instructionRevision: number;
+}): inProcess.HostCapabilityBinding | null {
+  if (!input.enabled || input.personal === null || !Number.isSafeInteger(input.instructionRevision) || input.instructionRevision < 1) return null;
+  return {
+    schema_version: "flyclaw.runtime.host-capability-binding.v1",
+    // Same subject as the self and machine bindings so their grants merge into the one binding the Runtime accepts.
+    subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
+    grants: [{ provider_id: AGENT_CALL_PROVIDER_ID, operations: [...AGENT_CALL_OPERATIONS] }],
+  };
+}
+
+const target = {
+  type: "object", additionalProperties: false, required: ["agent_id"],
+  properties: { agent_id: { type: "string", minLength: 1, maxLength: 200 }, owner_account_id: { type: "string", format: "uuid" } },
+} as const;
+const message = { type: "string", minLength: 1, maxLength: AGENT_CALL_LIMITS.messageMaxChars } as const;
+const waitSeconds = { type: "integer", minimum: 0, maximum: AGENT_CALL_LIMITS.maxWaitSeconds } as const;
+const callId = { type: "string", format: "uuid" } as const;
+
+export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOptions): inProcess.HostCapabilityProvider {
+  return {
+    provider_id: AGENT_CALL_PROVIDER_ID, revision: "1", namespace: AGENT_CALL_NAMESPACE,
+    operations: {
+      list: {
+        description: "列出你当前可以调用的 Agent（agent_id、owner_account_id、名称和简介）。不接受任何参数；可调用范围由系统按你的身份和权限决定。",
+        parameters: { type: "object", properties: {}, additionalProperties: false },
+      },
+      call: {
+        description: "把一项明确的子任务交给另一个 Agent 并等待结果。target 来自 list；message 要写清范围和完成标准；wait_seconds 为最长等待秒数（默认 120，最大 600）。返回 call_id 与 state：completed 时 result_text 是对方的答复；still_waiting 为 true 表示尚未完成，请用 wait 继续等；input_required 时 question 是对方的问题，用 send_input 回答。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, wait_seconds: waitSeconds } },
+      },
+      submit: {
+        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message } },
+      },
+      wait: {
+        description: "继续等待一次之前的调用，最多 wait_seconds 秒（默认 120，最大 600）。返回当前 state；仍未完成时 still_waiting 为 true。",
+        parameters: { type: "object", additionalProperties: false, required: ["call_id"], properties: { call_id: callId, wait_seconds: waitSeconds } },
+      },
+      get: {
+        description: "不等待，立即查看一次之前调用的当前状态与已有结果。",
+        parameters: { type: "object", additionalProperties: false, required: ["call_id"], properties: { call_id: callId } },
+      },
+      send_input: {
+        description: "当某次调用处于 input_required 时，回答对方的问题并继续该调用；message 是你的回答，wait_seconds 为最长等待秒数。",
+        parameters: { type: "object", additionalProperties: false, required: ["call_id", "message"], properties: { call_id: callId, message, wait_seconds: waitSeconds } },
+      },
+      cancel: {
+        description: "取消一次尚未结束的调用。已结束的调用不受影响，返回其最终状态。",
+        parameters: { type: "object", additionalProperties: false, required: ["call_id"], properties: { call_id: callId } },
+      },
+    },
+    async invoke(context, operation, args) {
+      if (context.signal.aborted) throw refusal("agent_call_cancelled");
+      const current = options.runForClientRequestId(context.client_request_id);
+      const originId = context.origin_client_request_id || context.client_request_id;
+      const origin = options.runForClientRequestId(originId);
+      const record = origin ?? current;
+      if (!record || !origin || (current !== undefined && current !== origin) || context.provider_id !== AGENT_CALL_PROVIDER_ID ||
+        record.personal === null || !record.agentsEnabled || record.final || record.agentsBinding === null ||
+        record.agentsBinding.subject_id !== context.subject_id || record.agentsBinding.subject_revision !== context.subject_revision) {
+        throw refusal("agent_call_unavailable");
+      }
+      if (record.cancelled) throw refusal("agent_call_cancelled");
+      if (record.deadlineAt <= Date.now()) throw refusal("agent_call_timed_out");
+      const invocation = agentCallInvocationSchema.safeParse({ operation, args });
+      if (!invocation.success) throw refusal("agent_call_invalid_input");
+      if (!record.agentsBinding.grants.some(grant => grant.provider_id === AGENT_CALL_PROVIDER_ID && grant.operations.includes(operation))) throw refusal("agent_call_unavailable");
+      try {
+        const result = await options.invoke(record.runRef, invocation.data.operation, invocation.data.args, {
+          toolCallId: context.call_id, signal: context.signal, deadlineAt: record.deadlineAt,
+        });
+        if (context.signal.aborted || record.cancelled) throw refusal("agent_call_cancelled");
+        const safe = agentCallResultSchemaFor(invocation.data.operation).safeParse(result);
+        if (!safe.success) throw refusal("agent_call_failed");
+        return safe.data as Record<string, unknown>;
+      } catch (error) {
+        if (context.signal.aborted || record.cancelled) throw refusal("agent_call_cancelled");
+        if (error instanceof inProcess.HostCapabilityError) throw error;
+        const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+        if (typeof code === "string" && (AGENT_CALL_ERROR_CODES as readonly string[]).includes(code)) throw refusal(code as AgentCallErrorCode);
+        if (code === "link_aborted") throw refusal("agent_call_cancelled");
+        if (code === "link_deadline_exceeded") throw refusal("agent_call_timed_out");
+        if (code === "link_closed" || code === "link_method_unknown" || code === "link_not_ready" || code === "link_heartbeat_lost") throw refusal("agent_call_unavailable");
+        throw refusal("agent_call_failed");
+      }
+    },
+  };
+}

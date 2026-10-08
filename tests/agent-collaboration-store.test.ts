@@ -1,0 +1,162 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AGENT_CALL_LIMITS } from "../src/accounts/personal-tools/agent-call-protocol.ts";
+import { PersonalCollaborationError } from "../src/accounts/personal-tools/collaboration-store.ts";
+import { PersonalControlStore, SCHEMA_V9 } from "../src/accounts/personal-tools/control-store.ts";
+
+const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
+const NOW = Date.parse("2026-10-08T00:00:00Z");
+const roots: string[] = [];
+const stores: PersonalControlStore[] = [];
+afterEach(() => { for (const s of stores.splice(0)) { try { s.close(); } catch { /* closed */ } } for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }); });
+
+function root() { const path = realpathSync(mkdtempSync(join(tmpdir(), "agent-collab-store-"))); roots.push(path); return path; }
+function fixture() {
+  const path = root();
+  const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+  stores.push(control);
+  const store = control.collaboration();
+  const call = (extra: Record<string, unknown> = {}) => store.createCall({
+    userId: A, parentRequestId: "req-1", parentToolCallId: "tc-1", callerOwnerAccountId: A, callerAgentId: "caller",
+    target: { ownerAccountId: A, agentId: "child" }, chainId: "chain-1", depth: 1, path: [`${A}/caller`, `${A}/child`], deadlineAt: NOW + 60_000, now: NOW, ...extra,
+  });
+  return { control, store, path, call };
+}
+const code = (fn: () => unknown): string | null => { try { fn(); return null; } catch (e) { return e instanceof PersonalCollaborationError ? e.code : "other"; } };
+
+describe("agent collaboration store", () => {
+  test("fresh database is v10", () => {
+    const { control, path } = fixture();
+    control.close();
+    const raw = new Database(join(path, "control", "personal-tools.sqlite"));
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+    raw.close();
+  });
+
+  test("createCall is idempotent on the parent tool call and rejects a different target", () => {
+    const { store, call } = fixture();
+    const first = call();
+    expect(first.created).toBe(true);
+    expect(first.record).toMatchObject({ state: "submitted", childKind: "personal", depth: 1, path: [`${A}/caller`, `${A}/child`], childRequestId: null });
+    const again = call();
+    expect(again.created).toBe(false);
+    expect(again.record.callId).toBe(first.record.callId);
+    expect(code(() => call({ target: { ownerAccountId: A, agentId: "other" } }))).toBe("conflict");
+    expect(code(() => call({ depth: 17 }))).toBe("invalid_input");
+    expect(store.get(B, first.record.callId)).toBeNull();
+    expect(store.get(A, first.record.callId)?.callId).toBe(first.record.callId);
+  });
+
+  test("bindChild binds once and findByChild resolves it; bindRemote marks a2a", () => {
+    const { store, call } = fixture();
+    const { record } = call();
+    expect(store.bindChild(record.callId, "child-req", NOW + 1).childRequestId).toBe("child-req");
+    expect(code(() => store.bindChild(record.callId, "child-req-2", NOW + 2))).toBe("conflict");
+    expect(store.findByChild("child-req")?.callId).toBe(record.callId);
+    expect(code(() => store.bindChild(randomLike(), "x", NOW))).toBe("not_found");
+    const remote = call({ parentToolCallId: "tc-2" }).record;
+    expect(store.bindRemote(remote.callId, { taskId: "t", contextId: "c" }, NOW)).toMatchObject({ childKind: "a2a", remoteTaskId: "t", remoteContextId: "c" });
+  });
+
+  test("transition handles questions, bounds text and refuses to leave a terminal state", () => {
+    const { store, call } = fixture();
+    const { record } = call();
+    expect(store.transition(record.callId, "running", { now: NOW + 1 }).state).toBe("running");
+    const asked = store.transition(record.callId, "input_required", { question: "q".repeat(7_000), now: NOW + 2 });
+    expect(asked.question?.length).toBe(6_000);
+    const resumed = store.transition(record.callId, "running", { question: "ignored", now: NOW + 3 });
+    expect(resumed.question).toBeNull();
+    expect(store.transition(record.callId, "running", { question: "ignored", now: NOW + 3 }).question).toBeNull();
+    const done = store.transition(record.callId, "completed", { resultText: "r".repeat(AGENT_CALL_LIMITS.resultMaxChars + 10), now: NOW + 4 });
+    expect(done.resultText?.length).toBe(AGENT_CALL_LIMITS.resultMaxChars);
+    expect(code(() => store.transition(record.callId, "running", { now: NOW + 5 }))).toBe("terminal");
+    expect(code(() => store.transition(record.callId, "failed", { now: NOW + 5 }))).toBe("terminal");
+    expect(code(() => store.transition(record.callId, "bogus" as never, { now: NOW }))).toBe("invalid_input");
+    expect(store.get(A, record.callId)?.state).toBe("completed");
+  });
+
+  test("counts and active children", () => {
+    const { store, call } = fixture();
+    expect(store.chainSize("chain-1")).toBe(1);
+    const one = call().record;
+    call({ parentToolCallId: "tc-2" });
+    call({ parentRequestId: "req-2", parentToolCallId: "tc-1" });
+    expect(store.chainSize("chain-1")).toBe(4);
+    expect(store.childCount("req-1")).toBe(2);
+    store.transition(one.callId, "completed", { now: NOW + 1 });
+    expect(store.activeChildren("req-1")).toHaveLength(1);
+    expect(store.listByParent(A, "req-1")).toHaveLength(2);
+    expect(store.listByParent(B, "req-1")).toHaveLength(0);
+  });
+
+  test("messages get consecutive sequence numbers and are user scoped", () => {
+    const { store, call } = fixture();
+    const { record } = call();
+    const m = (text: string, extra: Record<string, unknown> = {}) => store.appendMessage({ callId: record.callId, userId: A, direction: "to_child", purpose: "request", text, now: NOW, ...extra });
+    expect(m("one").seq).toBe(1);
+    expect(m("two", { direction: "from_child", purpose: "question", protocolMessageId: "p1", replyToMessageId: "x" }).seq).toBe(2);
+    expect(store.listMessages(A, record.callId, 10).map(x => x.text)).toEqual(["one", "two"]);
+    expect(store.listMessages(B, record.callId, 10)).toEqual([]);
+    expect(code(() => m("x", { userId: B }))).toBe("not_found");
+    expect(code(() => m("x", { purpose: "nope" }))).toBe("invalid_input");
+  });
+
+  test("waiter lifecycle", () => {
+    const { store, call } = fixture();
+    const { record } = call();
+    const w = (round: number, deadlineAt: number, parentRequestId = "req-1") => store.createWaiter({ callId: record.callId, parentRequestId, parentRunRound: round, toolCallId: "tc-1", deadlineAt, now: NOW });
+    const w1 = w(0, NOW + 100), w2 = w(1, NOW + 5_000), w3 = w(2, NOW + 5_000, "req-9");
+    expect(store.pendingWaiters(record.callId)).toHaveLength(3);
+    expect(store.consumeWaiter(w1.waiterId, NOW + 1)).toBe(true);
+    expect(store.consumeWaiter(w1.waiterId, NOW + 2)).toBe(false);
+    expect(store.expireWaiters(NOW + 6_000)).toBe(2);
+    expect(store.pendingWaiters(record.callId)).toHaveLength(0);
+    const w4 = w(3, NOW + 9_000);
+    expect(store.invalidateWaiters("req-1", NOW + 7)).toBe(1);
+    expect(store.consumeWaiter(w4.waiterId, NOW + 8)).toBe(false);
+    expect([w2, w3].length).toBe(2);
+  });
+
+  test("prune removes old finished chains only", () => {
+    const { store, call } = fixture();
+    const old = call().record;
+    store.appendMessage({ callId: old.callId, userId: A, direction: "to_child", purpose: "request", text: "hi", now: NOW });
+    store.createWaiter({ callId: old.callId, parentRequestId: "req-1", parentRunRound: 0, toolCallId: "tc-1", deadlineAt: NOW, now: NOW });
+    store.transition(old.callId, "completed", { now: NOW });
+    const live = call({ parentRequestId: "req-2", chainId: "chain-2" }).record;
+    const finishedInLive = call({ parentRequestId: "req-3", chainId: "chain-2" }).record;
+    store.transition(finishedInLive.callId, "failed", { now: NOW });
+    const recent = call({ parentRequestId: "req-4", chainId: "chain-4" }).record;
+    store.transition(recent.callId, "completed", { now: NOW + 900_000 });
+    expect(store.prune(NOW + 1_000_000, 500_000)).toBe(1);
+    expect(store.get(A, old.callId)).toBeNull();
+    expect(store.listMessages(A, old.callId, 10)).toEqual([]);
+    for (const kept of [live, finishedInLive, recent]) expect(store.get(A, kept.callId)).not.toBeNull();
+  });
+
+  test("a v9 database migrates to v10 keeping its data", () => {
+    const path = root();
+    mkdirSync(join(path, "control"), { mode: 0o700 });
+    const raw = new Database(join(path, "control", "personal-tools.sqlite"));
+    raw.exec(SCHEMA_V9); chmodSync(join(path, "control", "personal-tools.sqlite"), 0o600);
+    raw.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at)
+      VALUES('req-old',?,'sk','ik','{}','{}','{}','hello','d','{}',1,?)`).run(A, NOW);
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+    raw.close();
+    const control = PersonalControlStore.open(path, { isUserEnabled: () => true });
+    stores.push(control);
+    control.close();
+    const after = new Database(join(path, "control", "personal-tools.sqlite"));
+    expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+    const tables = after.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%' ORDER BY name").all().map(r => r.name);
+    expect(tables).toEqual(["agent_artifacts", "agent_calls", "agent_messages", "agent_waiters"]);
+    expect(after.query("SELECT request_id FROM personal_requests").all()).toEqual([{ request_id: "req-old" }]);
+    after.close();
+  });
+});
+
+function randomLike(): string { return "00000000-0000-4000-8000-000000000000"; }
