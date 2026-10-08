@@ -1,0 +1,105 @@
+---
+status: draft-for-review
+date: 2026-10-08
+code-baseline: eaf245b
+previous: 2026-10-08-a2a-collaboration-implementation.md（S0–S4 已完成）
+design: ../specs/2026-10-08-a2a-collaboration-design.md
+---
+
+# A2A 协作第二轮：把 S1–S4 记录的局限收口
+
+S0–S4 跑通了三条链路、本地与跨 A2A 的产物交换、PM 四角色场景和手写对端互操作。本文把各切片实现时记录的局限整理为下一轮计划。先列局限与来源，再按依赖排成切片 H0–H6，每片给验收与量级，最后是需要拍板的决定（附默认）。
+
+## 1. 局限清单（按来源）
+
+| # | 局限 | 来源切片 | 影响 |
+|---|---|---|---|
+| L1 | 出站 a2a 调用的会话状态（SDK client、远端 taskId/contextId）只在内存：父进程重启后在途调用的 `send_input` 记为 `child_reply_failed`，`cancel` 无效 | S2 | 重启后远端任务继续跑，本地却失联 |
+| L2 | 入站任务重启后不自动续跟随：`terminal_projected = 0` 的行只保留日志 31 天，外部调用方 GetTask 看到的是最后快照 | S3 | 外部对端拿不到终态 |
+| L3 | 所有者在 Console 回答了被 A2A 挂起的问题时，不会投影到 A2A 任务（外部对端停留在 INPUT_REQUIRED） | S3 | 两个出口不一致 |
+| L4 | 入站续问消息不按 messageId 去重；并发第二个回复以"不接受"文案拒绝；重放若落在"行已插入、request_id 未写"的窗口只返回快照 | S3 | 幂等保证不完整 |
+| L5 | 出站 https 目标没有私网 / 链路本地地址的 SSRF 过滤；轮询错误在截止前静默重试 | S2 | 配置了内网 Card 时会访问内网 |
+| L6 | 文件产物不外发给外部 Agent（`artifacts` 只允许 text/json）；入站不接受 raw/url 文件作为输入 | S4-B | 跨平台只能交换文本与 JSON |
+| L7 | 外部引用（未导入的远端产物）在调用状态里用确定性 uuid 占位，`agent_artifacts.read` 返回 not_found；对端返回的答案文本也被存成一个文本版本 | S4-B | 模型可能误把占位 id 当可读产物；产物列表有噪声 |
+| L8 | 父任务不能直接读孙任务的原始证据（子任务只交回自己发布的产物）；跨任务 supersede 被拒 | S4-A/C | 多级链路要重复发布证据包 |
+| L9 | 子任务对交接产物的读授权在 `bindChild` 后写入，与子任务首轮模型调用之间有理论竞态 | S4-A | 极小概率首轮读取 not_found |
+| L10 | `agent_messages` 只有 `text`，`data` 与产物引用被渲染进文本；没有结构化 parts | S1/S4-A | 消息时间线无法区分数据与引用 |
+| L11 | 任务详情 API 有 `collaboration`（父子调用、产物），Console 的"我的任务"没有调用树 / 消息时间线 / 产物列表 / 证据引用视图（设计 §9） | S1–S4 | 用户只能从 API 看协作状态 |
+| L12 | 手写对端互操作未覆盖 SubscribeToTask 与 ListTasks 的原始 wire；令牌管理路由只有 AdminService 级测试 | S3/S4-C | 契约回归风险 |
+| L13 | 真实执行器子进程的端到端、`smoke:compiled` 在本环境不可跑（provider skills bundle 缺失）；执行器侧 `agent_call` / `agent_artifacts` 只由 link 往返与类型检查覆盖 | S1–S4 | 执行器集成缺实机验证 |
+| L14 | 多级调用要求父 Agent 的 `maxTaskRuntimeSeconds` 足够大；`replyTask` 会重置任务 deadline（链截止只在子任务上 clamp） | S1 | 配置不当会让父任务先于子任务超时 |
+| L15 | 设计 §10 第 7 条"单 Agent 与四角色对比"只在脚本化模型上记录了计数，没有真实模型评估 | S4-C | 价值未验证 |
+| L16 | 服务端不校验 `qca:remote` / `a2a:remote` 模型哨兵，只有 Console 校验 | S2 | 直接调 API 可配出无效 modelId |
+
+## 2. 切片
+
+依赖顺序：H0 → H1 → H2 → H3；H4、H5 可与 H2/H3 并行；H6 最后。量级为开发含测试。
+
+### H0 小修（0.5–1 天）
+
+- L7：`agentCallArtifactRefSchema` 的 `artifact_id` / `revision_id` 在 `external_reference: true` 时可省略；状态里的外部引用不再带占位 id。入站/出站约定：VoxLoom 对端的答案产物名为 `result`，导入时若 artifact 名为 `result` 且与 `result_text` 相同则不建版本（只保留 result_text）。
+- L5（轮询部分）：轮询连续失败 N 次（默认 5）后记 `remote_unreachable` 并停止，不再静默到截止。
+- L16：服务端 `createAgent/updateAgent` 对 `kind:"a2a"` 强制 `modelId === "a2a:remote"`，对 `kind:"qca"` 强制 `qca:remote`。
+- L14：文档化配置约束；`agent_call.list` 的目标描述里带目标 Agent 的 `maxTaskRuntimeSeconds`，PM 可据此设置 `wait_seconds`。
+
+验收：外部引用无占位 id；对端 `result` 产物不重复入库；轮询失败 5 次后状态为 failed/remote_unreachable；API 创建 a2a Agent 带错误 modelId 返回 400。
+
+### H1 重启韧性（3–4 天）
+
+- L1：`agent_calls` 持久化 `remote_card_url`、`remote_auth`、`remote_context_id`（已有 `remote_task_id`）；适配器按需从行重建 client；`send_input` / `cancel` 在没有内存项时走重建路径。父进程启动时对非终态 a2a 调用做一次 `GetTask` 对账：终态则落库并唤醒，非终态则重新 `SubscribeToTask`，网络失败保持原状态并记 `reconcile_failed`。
+- L2：入站服务启动时扫描 `terminal_projected = 0` 的行：request 已终态 → 直接投影终态并写 task_json；request 仍活跃 → 重新启动跟随循环（无总线时只更新 task_json，供 GetTask / SubscribeToTask 读取）。
+- 与现有"执行恢复不在范围"的边界保持一致：只恢复投影与远端对账，不恢复模型执行栈。
+
+验收：出站调用中重启父进程，重启后 `send_input` 能到达远端、`cancel` 能确认；入站任务重启后外部对端 `GetTask` 看到终态；对账失败不改状态。
+
+### H2 文件与外部引用的跨平台交换（3–4 天）
+
+- L6 出站：`artifacts` 允许文件版本。部署有公网 `origin` 时复用入站的 `/a2a/artifacts/<token>` 链接作为 url part（链接绑定目标连接，TTL 1 小时）；没有公网 origin 时 ≤ 8 MiB 的文件以 raw（base64）内联，超过则拒绝并提示。
+- L6 入站：接受 raw/url 文件 part 作为输入：按出站导入同样的策略（raw ≤ 8 MiB；url 必须 https 或回环、与调用方 Card 同源不可知时只允许 https、无重定向、大小上限）导入为该任务可读的产物（grant 来源 `call_input`，origin external），输入文本里给出 revision_id；不能导入的在输入里标 external_reference。
+- L5（SSRF）：出站与入站 url 导入在解析 DNS 后拒绝私网、链路本地、回环（除显式回环开关）地址；重定向继续拒绝。
+
+验收：VoxLoom A 把文件产物交给外部 B（SDK 参考对端与手写对端）并能下载；外部对端带 raw/url 文件调用 VoxLoom，任务能 `agent_artifacts.read` 到；私网 url 被拒；超限明确报错。
+
+### H3 提问与回复的一致性（2–3 天）
+
+- L3：所有者在 Console 回复（`replyTask`）或取消一个由 A2A 发起的任务时，入站服务收到通知（服务侧 hook：`onTaskReplied(requestId)` / 已有 `cancelTask` 路径），把 WORKING / CANCELED 投影到 A2A 任务并唤醒订阅者。
+- L4：续问消息按 (token, taskId, messageId) 去重：重复返回同一结果；并发第二个回复返回 `TaskNotCancelable` 之外的明确 JSON-RPC 错误（用 `UnsupportedOperation` 带 data.reason=`reply_in_flight`）；行插入与 `request_id` 写入放到同一事务，消除快照窗口。
+- L12：手写对端测试补 SubscribeToTask（快照 + 后续事件）与 ListTasks（分页、按 Key 过滤）的原始 wire 校验；令牌路由补 HTTP 级测试（签发、列举、撤销、错误 Agent 400）。
+
+验收：Console 回答后外部对端收到 WORKING 并最终 COMPLETED；重复续问幂等；并发回复只有一个被接受；wire 测试覆盖六个方法。
+
+### H4 协作视图与结构化消息（4–5 天）
+
+- L10：`agent_messages` 加 `parts_json`（text / data / artifact_ref），`agent_call.call/submit/send_input` 的 `data` 与 `artifacts` 以 parts 落库，文本渲染只用于模型输入；`listMessages` 返回 parts。
+- L11：Console"我的任务"详情增加协作标签页：调用树（父子、目标 Agent、状态、深度、截止、取消确认状态）、消息时间线（请求 / 问题 / 回复 / 结果 / 返工 / 取消，按 call 分组）、产物列表（名称、类型、大小、版本、来源任务、origin、预览 / 下载入口）、证据引用（报告文本里的 `revision_id=` 解析为链接并标可用性）。只读；下载走已有授权检查的新路由 `GET /api/auth/v1/personal-tasks/:id/artifacts/:revisionId`（cookie 认证，所有者且可读）。
+- 任务列表的"协作中"筛选（有活跃子调用或等待子任务）。
+
+验收：PM 场景跑完后，任务页能展开两层调用树、看到补采与返工消息、下载报告、点开证据引用；外人访问下载路由 404。
+
+### H5 证据交接与授权竞态（2 天）
+
+- L8：新增 `agent_artifacts.handoff({ revision_ids })`：子任务把自己**可读**的版本（含从孙任务收到的）授予调用方读取（grant 来源 `handoff`，记 call_id）；`agent_call` 状态的 `artifacts` 包含 handoff 的版本并标 `via: "handoff"`。跨任务 supersede 维持拒绝（provenance 不混）。
+- L9：`startChild` 接受预分配的 `requestId`（协调器用 uuid 生成，`admitRequest` 支持显式 request_id），在 `admitAndStart` 之前先写 `call_input` grant，彻底消除竞态；失败时回滚 grant。
+
+验收：PM 场景中 Diag 用 handoff 把 Collect 的原始样本交给 PM，PM 能 describe/read 原始证据；子任务首轮即可读交接产物（用注入延迟的测试证明无窗口）。
+
+### H6 实机验证与评估（2–3 天 + 评估另计）
+
+- L13：在有 provider skills bundle 的机器上跑 `tests/personal-executor-routing.test.ts` 风格的真实执行器子进程用例：`agent_call` 与 `agent_artifacts` 经 link 的完整往返（含 8 MiB 文件发布与 materialize）；`bun run verify`。
+- L15：用真实模型跑设计 §10 第 7 条：同一 hang 样本（线程栈 + 有界日志），单 Agent 与四角色各跑 N 次，记录人工介入次数、诊断与引用质量（人工评分）、耗时、模型与工具成本、失败恢复结果；结论写进 `docs/verification/`。
+
+验收：实机 e2e 通过并留回执；评估报告给出是否默认推荐四角色流程的结论。
+
+## 3. 需要拍板的决定（括号内为默认）
+
+1. H1 重启对账只做远端 GetTask / 重订阅与入站投影续跟随，不恢复模型执行栈。（是）
+2. H2 没有公网 origin 时文件以 raw 内联，上限 8 MiB；更大的文件拒绝而不是分块。（是）
+3. H2 SSRF 过滤对 https 也生效（私网、链路本地、回环），只保留 `VOXLOOM_A2A_ALLOW_INSECURE_LOOPBACK` 这一个回环豁免。（是）
+4. H3 并发第二个回复返回明确错误而不是"不接受"的状态文案。（是）
+5. H4 下载走个人任务路由（cookie），不复用 A2A 的 token 链接。（是）
+6. H5 用显式 `handoff` 操作而不是自动把子任务可读的一切都授予父任务。（是）
+7. H6 的真实模型评估不阻塞 H0–H5 合入。（是）
+
+## 4. 非目标
+
+不做 push notification webhook、gRPC/REST 绑定、Card 签名；不统一三套任务存储；不迁移 QCA / Workbench / Room；不做跨部署无限期归档；不实现任意运行栈恢复。
