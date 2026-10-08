@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
-import { Registry, type RuntimeSessionRecord } from "../src/storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION, type RuntimeSessionRecord } from "../src/storage/registry.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 function world() {
@@ -77,7 +77,7 @@ test("v44 migration attributes historical sessions before any post-upgrade rebin
   legacy.close();
   const reopened = Registry.open(legacyPath);
   try {
-    expect(reopened.schemaVersion()).toBe(57); // current registry version (board channel + robot subscriptions + service profiles)
+    expect(reopened.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION); // current registry version (board channel + robot subscriptions + service profiles)
     expect(reopened.getRuntimeSession(oldScope)?.invalidatedAt).not.toBeNull();
     expect(reopened.getRuntimeSession(untouchedScope)).toMatchObject({ boundEpoch: 1, invalidatedAt: null });
     const current = reopened.getInstallation(other.installationId)!;

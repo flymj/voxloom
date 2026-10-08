@@ -7,7 +7,7 @@ import { runCli } from "../src/cli.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { DreamService } from "../src/dream/dream-service.ts";
 import type { GenericRunInput } from "../src/runtime/runtime-host.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 /**
@@ -68,7 +68,7 @@ test("M5 default: every installation is immediate — new ones, and existing one
   db.close();
   const upgraded = Registry.open(path);
   try {
-    expect(upgraded.schemaVersion()).toBe(57); // v49 → v50 (M5) → current v57 (service profiles)
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION); // v49 → v50 (M5) → current v57 (service profiles)
     expect(upgraded.memoryPrompts(installation.installationId)).toBe("immediate");
     expect(upgraded.getAgent(installation.agentId)!.memoryModelId).toBeNull();
     const raw = new Database(path, { readonly: true });

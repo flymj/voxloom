@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Registry } from "../src/storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import type { RoutineCreate } from "../src/automation/model.ts";
 
 const scratch: string[] = [];
@@ -239,7 +239,7 @@ describe("scheduled routine storage", () => {
     raw.exec("DROP TABLE routine_requests; DROP TABLE routine_run_grants; UPDATE schema_meta SET version=43");
     raw.close();
     const upgraded = Registry.open(path); registries.push(upgraded);
-    expect(upgraded.schemaVersion()).toBe(57); // current registry version (board channel + robot subscriptions + service profiles)
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION); // current registry version (board channel + robot subscriptions + service profiles)
     expect(upgraded.getRoutine(routine.routineId)).toMatchObject({ schedule: null, owner: { kind: "operator" }, delivery: { kind: "none" }, deletedAt: null });
     expect(upgraded.getAutomationJob(job.jobId)).toMatchObject({ delivery: { kind: "none" }, deliveryAnnouncementId: "", deliveryError: "" });
     expect(upgraded.listPendingRoutineRequests(now)).toEqual([]);

@@ -58,3 +58,22 @@ bun run smoke:compiled
 - `bun run smoke:compiled` 与完整 `bun run verify`（见上，需要在干净提交上重跑）。
 - 真实模型的工具选择与长任务行为（见 `2026-10-08-a2a-four-role-evaluation-protocol.md`，尚未执行）。
 - 重启后对账（H1）、跨平台文件交换（H2）、入站问题回复（H3）经真实执行器的端到端本次没有覆盖。
+
+## 补充：`bun run verify` 四步在干净提交 8b059f7 上的实际结果（2026-10-08）
+
+在 `/workspace/fly-family/` 下用 `git worktree add --detach` 建干净 worktree（`node_modules` 软链到主检出并写入 `.git/info/exclude`，否则 provenance 判脏），逐步执行：
+
+| 步骤 | 结果 |
+|---|---|
+| `bun run compile` | 通过 |
+| `bun run smoke:compiled` | **通过**（`status: passed`，含编译态进程重启、deep doctor、管理控制台鉴权与技能/仓库绑定检查）。此前基线记录的 doctor 失败未复现；在脏工作树上会先报 `compiled provenance is dirty` |
+| `bun run typecheck` | `typecheck:server` 只剩 `node_modules/@aerie/agent-core/src/rpc-server/run-submission.ts` 两条 TS2307（缺 migration_fixtures，环境问题）；`typecheck:console` 干净 |
+| `bun test`（全量，466 文件 7859 用例，850 s） | 183 失败。逐文件单独重跑并与 A2A 之前的基线 4af7727 对照后分类见下 |
+
+全量失败分类：
+
+- **级联（非回归）**：110 条 `VoxLoom already has an active in-process Runtime`，由 `runtime-host-telemetry` 等先失败的套件遗留 in-process Runtime 引起（测试基线已记录）；单独运行受影响文件全部通过（如 `memory-m6-group-memory` 10/10、`agent-artifacts-local`、`personal-service-runtime`）。
+- **环境（基线 4af7727 上同样失败）**：console-client 84 条（"real Console app bundle" 等）、`personal-dws-account` 2、`knowloom-endpoint` 2、`telemetry-delivery`、`skill-cli`、`run-events-service-lifecycle`、`run-event-sender-process`、`personal-service`、`personal-fixed-runtime-launch`、`personal-console-root`、`managed-knowledge-e2e`、`executor-process`、`doctor`、`chat-worker-live`、`account-runtime-integration`、`account-console`、`deploy-script` 4、`credential-store` 互斥锁偶发。
+- **本轮引入并已修复（提交随本回执）**：11 个测试文件把 registry 版本写死为 57（我们升到 59）→ 改为 `REGISTRY_SCHEMA_VERSION`；`personal-auth-sessions` 把 control-store 版本写死为 9（现为 16）且降级夹具未删新表；`personal-account-console` 的"不支持的私有 schema"夹具同样未删新表；`account-groups` 的目录行期望缺 kind / a2a / maxTaskRuntimeSeconds 字段。修复后这些文件单独运行全部通过。
+
+结论：`verify` 的 compile 与 smoke 两步在干净提交上通过；typecheck 与全量 test 在本环境因既有环境问题不能整体为零失败，但 A2A 工作没有留下未修的回归。

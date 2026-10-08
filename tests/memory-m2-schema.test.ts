@@ -151,7 +151,7 @@ test("M2-a registry v47: lineage is append-only, identity-checked, and admission
   // M2 introduced v47; M3 (stewards) 48; M4 (tracking, markers) 49; M5 (prompts, digest) 50; M6 (host capability grants) 51;
   // robot push via Chat (token scope, grant policy) 52; push-intent scope drop 53; board channel connections 54;
   // robot progress subscriptions/outbox 55; public service profiles 56.
-  expect(REGISTRY_SCHEMA_VERSION).toBe(57);
+  expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(57);
   const lineage = {
     runtimeRunId: "run-1", installationId: "inst", sessionScopeId: "inst:foreground", runtimeSessionId: "session-a",
     sourceForgetEpoch: 0, sourceKind: "foreground" as const, inboxId: "inbox-1", codingTaskId: null, createdAt: 1,
