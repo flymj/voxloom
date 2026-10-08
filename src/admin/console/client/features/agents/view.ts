@@ -7,6 +7,7 @@ import { createSkillPicker, type SkillPicker, type SkillPickerContext } from "..
 import { parseCatalog } from "../extensions/model.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
+import { loadTeams, teamsOfAgent } from "../teams/model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 
 const kindLabel = (kind: AgentDraft["kind"], long = false) => kind === "local" ? (long ? "本地 Agent" : "本地") : kind === "a2a" ? (long ? "外部 A2A Agent" : "A2A") : (long ? "QCA Agent" : "QCA");
@@ -450,6 +451,28 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   access.addEventListener("change", () => change({ pzoneAccess: access.value === "public" ? "public" : access.value === "registered" ? "registered" : "off" }));
   const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
   limits.append(field("编程执行方式", execution), field("聊天访问范围", access, "仅自己：所有者仍可调用；已登录用户：其他注册用户可创建并调用单聊；匿名访客：无需登录也可创建并调用单聊。均消耗所有者的模型额度。共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力。开放匿名调用须再次确认；QCA 不能接待会话。"), field("经验整理默认时间", dream, "HH:mm，可留空；不是定时运行 Agent。"));
+  // Read-only: where this Agent is used. Teams are edited on their own page, so these are plain hash links.
+  const teamLine = el("div", "field"), teamCtx = a2aRequest();
+  teamLine.append(el("span", "field-label", "所属团队"));
+  const teamList = el("span", "hint", teamCtx && state.objectId ? "读取中…" : "保存后显示");
+  teamLine.append(teamList); limits.append(teamLine);
+  if (teamCtx && state.objectId) {
+    const agentId = state.objectId;
+    void (async () => {
+      try {
+        teamCtx.guard();
+        const found = teamsOfAgent(await loadTeams(teamCtx.request), agentId);
+        if (disposed || !teamCtx.isCurrent()) return;
+        teamList.replaceChildren();
+        if (!found.length) { teamList.textContent = "未加入任何团队"; return; }
+        found.forEach((item, index) => {
+          const anchor = el("a", "", item.team.name + "（" + item.role + "）"); anchor.setAttribute("href", "#teams");
+          if (index) teamList.append(document.createTextNode("、"));
+          teamList.append(anchor);
+        });
+      } catch { if (!disposed) teamList.textContent = "团队信息读取失败"; }
+    })();
+  }
   renderRemote(); renderCapabilities(); refreshModels(); renderSkills(); switchSection(activeSection);
   const bindingLock = el("fieldset", "agent-binding-lock"), bindingHint = note("", "hint");
   if (actions.compact) {

@@ -161,7 +161,7 @@ describe("deep links and the secondary area", () => {
     for (const label of ["首页", "我的任务", "个人资源", "我的账号"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
     // Agent and resource views share a single navigation row.
     const config = nav(h, "创建与配置");
-    expect(config.querySelectorAll("button").map(node => node.textContent)).toEqual(["Agents", "知识库", "群知识", "入站连接", "Agent 会话", "代码仓库", "技能", "模型与运行"]);
+    expect(config.querySelectorAll("button").map(node => node.textContent)).toEqual(["Agents", "协作团队", "知识库", "群知识", "入站连接", "Agent 会话", "代码仓库", "技能", "模型与运行"]);
     h.button("知识库").click(); await tick();
     expect(h.location.hash).toBe("#resources/libraries"); expect(mounted(h)).toEqual(["library"]);
     expect(h.button("创建与配置 Agent").getAttribute("aria-current")).toBe("page");

@@ -75,7 +75,7 @@ export type WorkspaceRoot = keyof typeof workspaceRoutes;
 export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot];
-export type FeatureRoute = WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" }
+export type FeatureRoute = WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams" }
   | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
   | FeatureRoute | { page: "task"; id: string } | { page: "home" } | { page: "not-found" };
@@ -143,6 +143,7 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
   if (hash === "" || hash === "#" || hash === "#agents") return { page: "list", selected: null };
   if (hash === "#agents/new") return { page: "new" };
   if (hash === "#account") return { page: "feature", root: "account", key: "account" };
+  if (hash === "#teams") return { page: "feature", root: "teams", key: "teams" };
   const selected = /^#agents\?selected=([^&#]*)$/.exec(hash);
   if (selected) {
     const id = identifier(selected[1]!, true);
@@ -186,7 +187,7 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
     case "feature": if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : root === "supply" || root === "rooms" ? "#" + root : `#${root}/${route.view}`; }
-      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "agents" ? agentWorkspaceHash(route.id) : `#${route.root}/${"view" in route ? route.view : ""}`;
+      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? "#teams" : route.root === "agents" ? agentWorkspaceHash(route.id) : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id;
     case "not-found": return "#not-found";
   }

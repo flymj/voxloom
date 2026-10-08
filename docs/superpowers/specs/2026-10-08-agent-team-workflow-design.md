@@ -66,3 +66,9 @@ relates-to: 2026-10-08-a2a-collaboration-design.md, ../plans/2026-10-08-a2a-hard
 | T1 服务端团队 | registry v60 两表、domain schema、AdminService CRUD、管理 API（`/api/admin/v1/teams`）、TeamResolver、`agent_call` 的限定/角色视图/限额/指令注入 | 协调者只能调成员；`agent_call.list` 带角色字段；成员互调被拒；超限收紧；注入文本含全部角色；非协调者行为不变 |
 | T2 服务端技能根目录 | settings `skillRoots`、校验、并入目录根、管理 API 增删、Console 设置页 | 新根可 browse/scan/apply；非法路径被拒；私有目录被拒 |
 | T3 Console 团队 | 团队列表与编辑器、成员技能抽屉与多成员分配、授权检查、注入预览、试运行、Agent 页所属团队 | 用 PM 四角色配出团队并试运行成功；为两个成员分别选不同 Skills |
+
+## 已落地（T3）
+
+- Console 新增 `#teams`（导航“协作团队”，位于 Agents 之后）：`features/teams/{model,view,index}.ts`，列表（含 localStorage 记录的上次试运行）、编辑器各分区、成员技能抽屉（复用 `createSkillPicker` 与 `/agents/:id/skills/apply`，同名覆盖需确认）、批量分配（以第一个本帐号成员浏览目录，逐成员追加到其现有技能，失败逐条显示）、注入预览、试运行（`POST /api/auth/v1/personal-tasks` 后跳转 `#tasks/<id>`）。Agent 编辑页“权限与限制”增加只读“所属团队”。
+- 与设计的偏差：团队只在参与者帐号的 worker 内可用（操作者会话不请求）；外部成员候选取自 `/api/auth/v1/agents` 中非本帐号的授权 Agent（`/agent-catalog`、`/groups` 对帐号会话返回 `operator_required`）；“授权检查”依赖 `/groups`，非操作者会话只显示无权读取的说明，不改服务端。
+- 未新增服务端接口；测试见 `tests/console-client/teams.test.ts`。
