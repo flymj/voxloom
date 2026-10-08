@@ -131,7 +131,7 @@ describe("registry", () => {
     expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a", a2aCardUrl: "http://example.com/card" })).toThrow();
     expect(() => first.createAgent({ displayName: "Bad", modelId: "a2a:remote", kind: "a2a" })).toThrow();
     expect(() => first.createAgent({ displayName: "Bad", modelId: "fixture:model", a2aCardUrl: "https://agent.example.com/c" })).toThrow();
-    expect(() => first.updateAgent(local.agentId, 1, { kind: "a2a", a2aCardUrl: "https://agent.example.com/c" })).not.toThrow();
+    expect(() => first.updateAgent(local.agentId, 1, { kind: "a2a", modelId: "a2a:remote", a2aCardUrl: "https://agent.example.com/c" })).not.toThrow();
     expect(canFrontConversation({ kind: "a2a" })).toBe(false);
     first.close();
     const legacy = new Database(path, { strict: true });

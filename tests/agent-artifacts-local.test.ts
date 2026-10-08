@@ -96,7 +96,7 @@ async function fixture() {
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: { callableAgents: () => NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
-      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent` })) },
+      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })) },
     execution: {
       paths,
       inProcessForTests: { runtime: async () => ({

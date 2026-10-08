@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   channelConnectionIdentity,
   normalizePzoneBaseUrl,
@@ -226,6 +227,17 @@ export interface KnowLoomBridgePort {
 
 export type KnowLoomBridgeFactory = (endpoint: string, authorization?: string) => KnowLoomBridgePort;
 
+/**
+ * A remote qca Agent runs no local model, so NEW ones must carry the "qca:remote" sentinel. This is not in the domain
+ * schema because stored legacy qca definitions (and many fixtures) carry other ids and must keep loading.
+ * Surfaces as a ZodError, i.e. the same 400 as any other invalid Agent input.
+ */
+function assertQcaSentinel(kind: string | undefined, modelId: string): void {
+  if (kind === "qca" && modelId !== "qca:remote") {
+    throw new z.ZodError([{ code: "custom", path: ["modelId"], message: "a qca Agent must use modelId qca:remote" }]);
+  }
+}
+
 export class AdminService {
   readonly #registry: Registry;
   readonly #workspaces: WorkspaceManager;
@@ -410,6 +422,7 @@ export class AdminService {
       throw new Error("Create the Agent before installing and selecting its skills");
     }
     this.#assertKnowledgeSources(input.knowloomKbs ?? [], []);
+    assertQcaSentinel(input.kind, input.modelId);
     return this.#registry.createAgent(input);
   }
 
@@ -444,6 +457,10 @@ export class AdminService {
     }
     if (patch.knowloomKbs !== undefined) {
       this.#assertKnowledgeSources(patch.knowloomKbs, this.agent(agentId).knowloomKbs);
+    }
+    // Only a conversion to qca is checked; existing qca Agents keep whatever modelId they were stored with.
+    if (patch.kind === "qca" && this.agent(agentId).kind !== "qca") {
+      assertQcaSentinel("qca", patch.modelId ?? this.agent(agentId).modelId);
     }
     return revisionChecked(
       () => this.#registry.updateAgent(agentId, expectedRevision, patch),

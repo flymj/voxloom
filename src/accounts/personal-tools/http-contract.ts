@@ -139,6 +139,8 @@ export interface PersonalAgentView {
   a2aAuth: "none" | "bearer";
   /** Published local Agents are reachable by A2A clients holding an a2a access key. */
   a2aPublished: boolean;
+  /** Single-run time limit of the Agent; callers size agent_call waits from it. */
+  maxTaskRuntimeSeconds: number;
 }
 
 /**
@@ -323,6 +325,7 @@ export const personalAgentSchema = z.object({
   ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
   access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),
   kind: z.enum(["local", "a2a"]), a2aCardUrl: z.string().max(2048).nullable(), a2aAuth: z.enum(["none", "bearer"]), a2aPublished: z.boolean(),
+  maxTaskRuntimeSeconds: z.number().int().min(1),
 }).strict() satisfies z.ZodType<PersonalAgentView>;
 /** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */
 export const PERSONAL_AGENTS_MAX = 200;

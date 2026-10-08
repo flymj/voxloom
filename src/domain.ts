@@ -193,6 +193,7 @@ export function isA2aCardUrl(raw: string): boolean {
 function validateAgentKindIdentity(
   value: {
     kind: "local" | "qca" | "a2a";
+    modelId: string;
     qcaAgentId: string;
     qcaEnvironmentId: string;
     a2aCardUrl: string;
@@ -210,6 +211,7 @@ function validateAgentKindIdentity(
   if (value.kind === "a2a") {
     const issue = (path: string, message: string) =>
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+    if (value.modelId !== "a2a:remote") issue("modelId", "an a2a Agent must use modelId a2a:remote");
     if (value.thinkingEffort !== null) issue("thinkingEffort", "an a2a Agent must not set thinking effort");
     if (!isA2aCardUrl(value.a2aCardUrl)) {
       issue("a2aCardUrl", "an a2a Agent requires an https Agent Card URL (http only for localhost/127.0.0.1)");

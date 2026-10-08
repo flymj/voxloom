@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -684,6 +685,19 @@ test("binding a non-self KB ref requires a source the account can resolve", () =
   writeSettings(value.paths, { knowledgeSources: [] });
   const renamed = service.updateAgent(agent.agentId, agent.revision, { displayName: "Renamed", knowloomKbs: ["u:mine/kb_1"] });
   expect(renamed.knowloomKbs).toEqual(["u:mine/kb_1"]);
+});
+
+test("a new qca Agent must use the qca:remote sentinel; stored legacy qca Agents keep updating", () => {
+  const { service, registry } = fixture();
+  const qca = { displayName: "Q", kind: "qca" as const, capabilityPacks: ["coding" as const], qcaAgentId: "agent_x", qcaEnvironmentId: "env_x" };
+  expect(() => service.createAgent({ ...qca, modelId: "fixture:model" })).toThrow(z.ZodError);
+  expect(service.createAgent({ ...qca, modelId: "qca:remote" }).modelId).toBe("qca:remote");
+  // a legacy definition (written straight to the registry) is not rejected on ordinary updates
+  const legacy = registry.createAgent({ ...qca, modelId: "legacy:remote" });
+  expect(service.updateAgent(legacy.agentId, legacy.revision, { displayName: "Q2" }).displayName).toBe("Q2");
+  // converting a local Agent to qca is checked
+  const local = service.createAgent({ displayName: "L", modelId: "m" });
+  expect(() => service.updateAgent(local.agentId, local.revision, { kind: "qca", qcaAgentId: "agent_y", qcaEnvironmentId: "env_y", capabilityPacks: ["coding"] })).toThrow(z.ZodError);
 });
 
 test("A2A tokens are write-only, scoped to a2a Agents and reported as configured", () => {
