@@ -126,7 +126,7 @@ describe("update_config through the service port", () => {
     const { id, port } = await f.start();
     const result = await port.invoke("update_config", { expected_revision: 1, patch: { displayName: "Renamed", modelId: "fixture.other", thinkingEffort: "high" } }, ctx());
     expect(result).toEqual({ agent_revision: 2, effective: "future_run", changed: ["displayName", "modelId", "thinkingEffort"] });
-    expect(calls).toEqual([[A, f.agent.agentId, { expectedRevision: 1, displayName: "Renamed", modelId: "fixture.other", thinkingEffort: "high" }]]);
+    expect(calls).toEqual([[A, f.agent.agentId, { expectedRevision: 1, patch: { displayName: "Renamed", modelId: "fixture.other", thinkingEffort: "high" }, acknowledged: [], actor: A, dryRun: false }]]);
     const notes = await f.notes(id);
     expect(notes).toHaveLength(1);
     expect(notes[0]!.detail).toEqual({ operation: "update_config", outcome: "applied", agent_revision: 2, changed: ["displayName", "modelId", "thinkingEffort"] });

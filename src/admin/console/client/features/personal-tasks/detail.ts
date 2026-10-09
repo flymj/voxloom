@@ -2,7 +2,7 @@ import { button, el, field, icon, note } from "../../ui/dom.ts";
 import { dateText } from "../personal-account/metadata.ts";
 import { relativeTime } from "./badge.ts";
 import { taskBadgeNode } from "./badge-view.ts";
-import type { TaskOperation, TaskView } from "./model.ts";
+import type { SelfApproval, TaskOperation, TaskView } from "./model.ts";
 import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from "./rehearsal.ts";
 import { sources } from "./view.ts";
 import { publishSection, type PublishInput } from "./publish.ts";
@@ -42,6 +42,31 @@ function operation(approval: Approval): HTMLElement {
   return rows("operation", [["操作", actionLabel(approval.actionId)], ["目标", approval.target], ["执行账号", providerName(approval.provider)], ["预期影响", approval.effect], ["到期", dateText(approval.expiresAt)]]);
 }
 
+const selfKinds: Record<SelfApproval["kind"], string> = { agent_config: "修改自己的配置", agent_skills: "启用技能" };
+const selfActions: Record<SelfApproval["items"][number]["action"], string> = { set: "改为", add: "新增", change: "变更", remove: "移除" };
+const selfStates: Record<SelfApproval["state"], string> = { pending: "待确认", approved: "写入中", applied: "已批准并写入", rejected: "已拒绝", expired: "已过期", stale: "未写入（Agent 已变化）", failed: "写入失败" };
+/** The Agent's proposal as the host rendered it: every field with before -> after, and which items need the owner's confirmation. */
+function selfChange(approval: SelfApproval, live: boolean, actions: TaskActions): HTMLElement {
+  const box = el("div", "self-change");
+  box.append(el("p", "", "Agent 提议" + selfKinds[approval.kind] + "（基于 Agent 版本 " + approval.agentRevision + "）。标为“需要你确认”的项会扩大 Agent 的能力；批准后这些项连同无需确认的项一并写入，对之后的运行生效。拒绝或到期则不会修改任何内容。"));
+  for (const item of approval.items) box.append(rows("operation", [[item.label, selfActions[item.action] + "：" + item.before + " → " + item.after], ["级别", item.tier === "confirm" ? "需要你确认" : "无需确认"]]));
+  box.append(rows("operation", [["到期", dateText(approval.expiresAt)]]));
+  if (live) {
+    const row = el("div", "buttons");
+    row.append(button("批准", () => actions.decide(approval.approvalId, approval.revision, "approve"), "button primary"), button("拒绝", () => actions.decide(approval.approvalId, approval.revision, "reject"), "button danger"));
+    box.append(row);
+  }
+  return box;
+}
+/** Pending proposals outside the waiting_for_approval card (the run may already be over; the proposal stays decidable until it expires). */
+function selfApprovalNodes(task: TaskView, live: boolean, actions: TaskActions): HTMLElement[] {
+  const pending = task.selfApprovals.filter(item => item.state === "pending");
+  if (!pending.length || task.state === "waiting_for_approval") return [];
+  const card = el("section", "action-needed"); card.append(el("h3", "", "Agent 请求修改自己，等你确认"));
+  for (const approval of pending) card.append(selfChange(approval, live, actions));
+  return [card];
+}
+
 /** "为什么停了": on request, the trace steps that explain a stopped or never-started task, with the way to the full trace. */
 function reasonNodes(trace: TraceInput | undefined, automatic = false): HTMLElement[] {
   if (!trace) return [];
@@ -78,7 +103,9 @@ function stateCard(task: TaskView, live: boolean, actions: TaskActions, trace?: 
       card.append(el("h3", "", "待你确认一项操作"), el("p", "", "有具体操作等待你确认。授权账号不等于批准这次操作，批准前不会执行。"));
       if (task.rehearsal) card.append(note("演练：批准后也不会执行任何真实操作，只会返回“未执行”回执。", "hint rehearsal-note"));
       const pending = task.approvals.filter(item => item.state === "pending");
-      if (!pending.length) card.append(note("暂时没有待确认的具体操作，请稍后重新读取。"));
+      const selfPending = task.selfApprovals.filter(item => item.state === "pending");
+      if (!pending.length && !selfPending.length) card.append(note("暂时没有待确认的具体操作，请稍后重新读取。"));
+      for (const approval of selfPending) card.append(selfChange(approval, live, actions));
       for (const approval of pending) {
         card.append(operation(approval));
         if (live) {
@@ -210,7 +237,7 @@ function operationNodes(task: TaskView): HTMLElement[] {
 }
 
 function resultNodes(task: TaskView, live: boolean, actions: TaskActions, trace?: TraceInput, publish?: PublishInput, onRevision?: (revisionId: string) => void): HTMLElement[] {
-  const nodes: HTMLElement[] = [stateCard(task, live, actions, trace, onRevision), ...operationNodes(task)];
+  const nodes: HTMLElement[] = [stateCard(task, live, actions, trace, onRevision), ...selfApprovalNodes(task, live, actions), ...operationNodes(task)];
   const publishing = live ? publishSection(task, publish) : null; if (publishing) nodes.push(publishing);
   if (task.revokedAt !== null) nodes.push(note("请求授权已撤销；此记录不能证明执行已取消或完成。", "hint revoked-note"));
   const request = el("details", "request"); request.append(el("summary", "", "查看我发出的原始请求"), el("p", "", task.input)); nodes.push(request);
@@ -255,6 +282,14 @@ function processNodes(task: TaskView, caller: string, agentName: string | undefi
   for (const approval of task.approvals) {
     const row = el("div", "process-item"); row.append(el("strong", "", "操作 " + approval.actionId));
     row.append(rows("process-facts", [["工作账号", providerName(approval.provider)], ["目标", approval.target], ["预期影响", approval.effect], ["状态", approvalStates[approval.state]], ["到期于", dateText(approval.expiresAt)]])); approvals.append(row);
+  }
+  if (task.selfApprovals.length) {
+    const own = section("Agent 自我修改确认");
+    for (const approval of task.selfApprovals) {
+      const row = el("div", "process-item"); row.append(el("strong", "", selfKinds[approval.kind]));
+      row.append(rows("process-facts", [["状态", selfStates[approval.state]], ["基于 Agent 版本", String(approval.agentRevision)], ["到期于", dateText(approval.expiresAt)], ...approval.items.map(item => [item.label + (item.tier === "confirm" ? "（需确认）" : ""), item.before + " → " + item.after] as const), ...(approval.outcome === null ? [] : [["结果", approval.outcome] as const])])); own.append(row);
+    }
+    approvals.append(...own.childNodes);
   }
   const operations = section("个人操作记录");
   if (!task.operations.length) operations.append(note("暂无已记录的个人操作。"));

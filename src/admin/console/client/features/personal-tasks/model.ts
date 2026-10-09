@@ -2,6 +2,12 @@ import { identity, integer, nullableInteger, oneOf, providers, record, text, uui
 import { taskStates } from "./badge.ts";
 export { taskStates };
 const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"] as const;
+/** An Agent's proposal to widen its own capabilities, with the host-rendered field diff the owner decides on. */
+export interface SelfApproval {
+  approvalId: string; revision: number; kind: "agent_config" | "agent_skills"; agentRevision: number; expiresAt: number; outcome: string | null;
+  state: "pending" | "approved" | "applied" | "rejected" | "expired" | "stale" | "failed";
+  items: { key: string; label: string; action: "set" | "add" | "change" | "remove"; tier: "direct" | "confirm"; before: string; after: string }[];
+}
 export interface TaskOperation { operationId: string; actionId: typeof actionIds[number]; outcome: "completed" | "failed" | "unknown" | "cancelled"; result: unknown; truncated: boolean; completedAt: number; /** Answered by the rehearsal driver: synthetic result, nothing real executed. */ rehearsal: boolean }
 export const OPERATIONS_MAX = 20;
 const RESULT_JSON_MAX = 70_000;
@@ -25,6 +31,8 @@ export interface TaskView {
   /** Calls of this task (agent_call). Null when the server does not run collaboration; `collaborating` is true while a child call is still unfinished. */
   collaboration: { hasParent: boolean; children: number } | null; collaborating: boolean;
   approvals: { approvalId: string; revision: number; actionId: string; provider: Provider; target: string; effect: string; state: "pending" | "approved" | "consumed" | "rejected"; expiresAt: number }[];
+  /** Detail reads only; empty in lists and older servers. Decided over the same approvals route as `approvals`. */
+  selfApprovals: SelfApproval[];
 }
 function list(value: unknown, maximum: number): unknown[] { if (!Array.isArray(value) || value.length > maximum) throw new Error("Invalid task"); return value; }
 /** The Runtime's multi-line question: bounded, well-formed, no control characters besides line breaks and tabs. */
@@ -49,6 +57,17 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
     nullableInteger(row.bindingGeneration, 1); oneOf(row.approvalClass, ["admission", "caller_exact"]); integer(row.operationRevision, 1); integer(row.createdAt);
     return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), actionId: oneOf(row.actionId, actionIds), provider: oneOf(row.provider, providers), target: text(row.targetSummary, 1024), effect: text(row.effectSummary, 1024), state: oneOf(row.state, ["pending", "approved", "consumed", "rejected"] as const), expiresAt: integer(row.expiresAt) };
   }); unique(approvals.map(row => row.approvalId));
+  const selfApprovals = dto.selfApprovals === undefined || dto.selfApprovals === null ? [] : list(dto.selfApprovals, 20).map((item): SelfApproval => {
+    const row = record(item); if (uuid(row.requestId) !== id) throw new Error("Invalid task");
+    const items = list(row.items, 64).map(entry => {
+      const value = record(entry);
+      return { key: text(value.key, 200), label: text(value.label, 200), action: oneOf(value.action, ["set", "add", "change", "remove"] as const), tier: oneOf(value.tier, ["direct", "confirm"] as const), before: text(value.before, 1200), after: text(value.after, 1200) };
+    });
+    if (!items.length) throw new Error("Invalid task");
+    return { approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), kind: oneOf(row.kind, ["agent_config", "agent_skills"] as const), agentRevision: integer(row.agentRevision, 1),
+      expiresAt: integer(row.expiresAt), outcome: row.outcome === null || row.outcome === undefined ? null : text(row.outcome, 200),
+      state: oneOf(row.state, ["pending", "approved", "applied", "rejected", "expired", "stale", "failed"] as const), items };
+  }); unique(selfApprovals.map(row => row.approvalId));
   const operations = dto.operations === undefined || dto.operations === null ? [] : list(dto.operations, OPERATIONS_MAX).map(item => {
     const row = record(item), outcome = oneOf(row.outcome, ["completed", "failed", "unknown", "cancelled"] as const);
     const result = row.result === undefined ? null : row.result;
@@ -66,7 +85,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   const rawResult = dto.result === null || dto.result === undefined ? null : record(dto.result);
   const result = rawResult === null ? null : { text: prose(rawResult.text, 20_000), completedAt: integer(rawResult.completedAt) };
   if (result !== null && state !== "completed") throw new Error("Invalid task");
-  return { id, owner: userId, question, result, ...collaborationSummary(dto.collaboration), attention, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals };
+  return { id, owner: userId, question, result, ...collaborationSummary(dto.collaboration), attention, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals, selfApprovals };
 }
 const callStateNames = ["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"] as const;
 function collaborationSummary(value: unknown): { collaboration: TaskView["collaboration"]; collaborating: boolean } {

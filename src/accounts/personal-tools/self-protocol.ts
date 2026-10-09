@@ -11,7 +11,7 @@ export interface SelfExecutionPort {
 }
 
 export const SELF_ERROR_CODES = [
-  "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_stale_revision", "self_model_unavailable",
+  "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable",
   "self_unavailable", "self_schedule_limit", "self_cancelled", "self_timed_out", "self_failed",
 ] as const;
 export type SelfErrorCode = (typeof SELF_ERROR_CODES)[number];
@@ -77,11 +77,25 @@ export const selfDescribeResultSchema = z.object({
   available_operations: z.array(short).max(64),
   unavailable: z.array(z.object({ op: short, code: z.enum(SELF_ERROR_CODES) }).strict()).max(64),
 }).strict().refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= SELF_RESULT_MAX_BYTES, "self_result_too_large");
-export const selfUpdateConfigResultSchema = z.object({
+const selfUpdateConfigAppliedSchema = z.object({
   agent_revision: z.number().int().min(1),
   effective: z.literal("future_run"),
   changed: z.array(z.enum(SELF_CONFIG_KEYS)).min(1).max(SELF_CONFIG_KEYS.length),
 }).strict();
+/**
+ * A capability-widening change is NOT written. The human owner decides in the task page; nothing here is, or carries,
+ * an approval handle: the model has no way to approve.
+ */
+export const selfAwaitingApprovalSchema = z.object({
+  status: z.literal("awaiting_user_approval"),
+  effective: z.literal("after_user_approval"),
+  /** Host-fixed text; never model- or user-supplied. */
+  message: z.string().max(400),
+  /** The Agent fields (or `skills`) whose change waits for the owner. */
+  needs_approval: z.array(z.string().max(64)).min(1).max(16),
+}).strict();
+export const selfUpdateConfigResultSchema = z.union([selfUpdateConfigAppliedSchema, selfAwaitingApprovalSchema]);
+export const AWAITING_APPROVAL_MESSAGE = "该变更会扩大 Agent 的能力，尚未写入。已请求所有者在任务页确认（10 分钟内有效）；在确认之前不要声称已生效，也不要重复提交相同的变更。";
 const iso = z.string().min(20).max(40);
 export const scheduleCreateResultSchema = z.object({
   schedule_id: scheduleId, next_run_at: iso.nullable(), summary: z.string().max(400), destination: z.object({ kind: z.literal("task_page") }).strict(), revision: z.number().int().min(1),
@@ -98,7 +112,8 @@ export const scheduleResultSchemas = {
   schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
 } as const;
 export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema]);
-export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigResultSchema>;
+export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
+export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;
 
 export type SkillsOperation = "info" | "list" | "install" | "enable";

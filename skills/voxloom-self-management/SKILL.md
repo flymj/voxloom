@@ -25,6 +25,7 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 2. 调用 `agent_self.update_config`，参数 `{ expected_revision, patch }`。`patch` 只允许这些键：`displayName`、`serviceProfile`、`instructions`、`modelId`、`thinkingEffort`、`knowloomKbs`，至少一个；其他任何键都会被拒绝（`self_invalid_input`），不要尝试。
 3. 成功会返回 `agent_revision` 和 `changed`。把这两项原样告诉用户，并说明：修改只对之后的新运行生效，当前这次运行不变。
 4. 修改 `instructions` 或 `modelId` 这类影响大的项之前，先向用户确认具体内容。拒绝时按下面的表转告。
+5. 扩大能力的修改（换模型、提高思考强度、新增知识库）不会直接写入：工具返回 `status: "awaiting_user_approval"` 和 `needs_approval`（需要确认的字段）。这时什么都还没改。如实告诉用户：这项修改需要他本人在 Console「我的任务」里这个任务的「待确认」中批准，批准后才生效，10 分钟内有效；你无法替他批准，也不要重复提交同一修改。改名称、服务介绍、指令这类不扩大能力的修改仍然直接生效。
 
 ## 管理自己的技能（host_skills）
 
@@ -34,6 +35,7 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 2. 安装用 `host_skills.install`：`source` 必须是 HTTPS 或 SSH 的 Git 仓库地址，可选 `subdirectory`、`ref`；本地路径在本次运行里不可用。默认只安装不启用，`enable: true` 才同时启用。安装前先向用户确认来源。
 3. 启用用 `host_skills.enable`：`names` 是完整的目标技能名单（空列表表示全部停用），`expected_revision` 用最近一次 list/info 返回的 `current_revision`。
 4. 把结果里的 `current_revision` / `agent_revision`、已安装或已启用的技能名原样告诉用户，并说明：技能的变更只对之后的新运行生效，当前这次运行的技能不变。
+   新启用技能（`enable`，或 `install` 带 `enable: true`）同样需要用户批准：结果为 `status: "awaiting_user_approval"` 时，技能已安装但尚未启用，按上一节第 5 步的说法告诉用户去「我的任务」批准。停用技能直接生效。
 5. 出错时按下面“被拒绝时怎么告诉用户”转告；`self_stale_revision` 时重新 list 后再向用户确认。
 
 ## 定时任务（schedule_*）
@@ -59,6 +61,7 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 |---|---|---|
 | `self_not_owner` | 这是共享 Agent，调用者不是所有者 | 这是共享 Agent，只有所有者（describe 里给出了名字）可以修改；建议联系所有者，或使用自己的 Agent。 |
 | `self_scheduled_run` | 本次运行由定时任务触发 | 定时触发的运行不能修改自己；请用户在普通对话中提出修改。 |
+| `self_delegated_run` | 本次运行由另一个 Agent 调用或经 A2A 发起 | 被其他 Agent 调用时不能修改自己的配置或技能；请用户直接和你对话提出修改。 |
 | `self_stale_revision` | Agent 在此期间被更新 | 配置已被更新；先重新调用 describe 看最新版本，再向用户确认后重试。 |
 | `self_model_unavailable` | 所选模型当前不可用 | 该模型现在不可用；请用户换一个可用的模型。 |
 | `self_schedule_limit` | 定时任务已达 20 个上限 | 先删除不用的定时任务再创建。 |
