@@ -1,8 +1,8 @@
 ---
-status: design
+status: implemented
 date: 2026-10-09
 scope: P0 + P1
-implementation-status: not-implemented
+implementation-status: implemented (5af490c, 8dd656b, eb2ca6f, a5ad6d7)
 ---
 
 # Agent 配置助手：设计
@@ -82,3 +82,23 @@ Agent 工作区新增入口「配置助手」（路由 `#agents/<id>/assistant`�
 | S5 | `CHANGELOG.md` Unreleased、操作说明 | — |
 
 每个切片：`bun test`（与 main 的失败集合比对，不新增失败）、`bun run typecheck`、客户端改动后 `bun run console:build` 与 `console:check`。
+
+## 实现记录（2026-10-09）
+
+| 切片 | 提交 |
+|---|---|
+| S1 分级、revision 历史、带确认的写入、回滚、审计 | `5af490c` |
+| S2 助手对话接口（含 S1 部分 `limits` 补默认值的修复） | `8dd656b` |
+| S3 Console「配置助手」页 | `eb2ca6f` |
+| S4 试运行对比 | `a5ad6d7` |
+| S5 说明与 CHANGELOG | 本提交 |
+
+实现中确定的细节与已知限制：
+
+- 审计中的 actor 是 AdminService 的所属账号（账号 worker 内为账号 ID，根 Console 为 `platform`），代理不转发具体登录用户。
+- 只有助手写入和回滚会写审计；现有编辑器、启用/停用和 Agent 自身更新不写，版本记录里这些版本的来源显示「未知」。
+- 同名技能 digest 变化记为需确认（`skills~:<name>`）；`thinkingEffort` 从未设置到任意值、或改为 `auto`，记为需确认；限额从数值改为不限记为放宽。
+- 助手只能使用 Console 模型目录中的模型；账号私有路由的模型返回 `assistant_model_unavailable`。
+- 指令超过 16k 字符时只把首尾发给模型，此时助手不会改写指令。
+- 试运行失败时，现有任务详情接口只给状态不给原因，对比栏提示到任务详情查看；完成任务的回答文本若未保留在服务器内存中，同样提示打开任务。
+- 待议：`agent_self.update_config` 仍可不经确认直接修改 `knowloomKbs`。
