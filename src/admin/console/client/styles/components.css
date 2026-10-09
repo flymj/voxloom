@@ -619,3 +619,11 @@ a.task-row:focus-visible, a.recent-row:focus-visible { outline: 2px solid var(--
 .assistant-pre { white-space: pre-wrap; }
 .assistant-notice:empty { display: none; }
 .assistant-conflict { border-left: 2px solid var(--danger); padding: 8px 12px; background: #fcf3f3; }
+.assistant-trial-questions { display: grid; gap: 8px; margin: 10px 0; }
+.assistant-trial-questions textarea { width: 100%; min-width: 0; resize: vertical; padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+.assistant-trial-row { margin-top: 12px; }
+.assistant-trial-question { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; margin: 0 0 6px; }
+.assistant-trial-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.assistant-trial-cell { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); min-width: 0; font-size: 12px; }
+.assistant-trial-answer { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; margin: 6px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; }
+@media (max-width: 720px) { .assistant-trial-grid { grid-template-columns: 1fr; } }

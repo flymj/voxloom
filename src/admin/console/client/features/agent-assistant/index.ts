@@ -6,6 +6,7 @@ import {
   applyPatch, failureOf, formatTime, loadRevision, loadRevisions, restoreRevision, sendMessage, sourceLabel, summarizeKeys, TEXT_LIMIT,
   type ChangeItem, type ChatTurn, type Proposal, type RevisionRow,
 } from "./model.ts";
+import { createTrialPanel, type TrialOptions } from "./trial.ts";
 import { renderDefinition, renderItems, renderSkipped } from "./view.ts";
 
 interface Bubble { role: "user" | "assistant" | "error"; text: string }
@@ -13,7 +14,7 @@ interface Draft extends Proposal { checked: Set<string>; stale: boolean; reviewe
 interface RestoreDraft { revision: number; items: ChangeItem[]; checked: Set<string> }
 
 /** Console page 「配置助手」: chat, proposal card with guarded apply, and revision history with restore. Memory-only conversation. */
-export function createAgentAssistantPage(ctx: FeatureContext, agentId: string): FeaturePage {
+export function createAgentAssistantPage(ctx: FeatureContext, agentId: string, trialOptions: TrialOptions = {}): FeaturePage {
   const node = el("section", "page assistant-page"); node.dataset.design = "v2";
   const header = el("header", "page-head"), identity = el("div"), title = el("h1", "", "配置助手"), summary = el("p", "hint");
   identity.append(title, summary);
@@ -31,7 +32,8 @@ export function createAgentAssistantPage(ctx: FeatureContext, agentId: string): 
   chatPanel.append(el("h2", "", "对话"), note0("助手只给出可审阅的修改提议，不会自行写入；对话仅保存在本页面内存中。"), log, composerRow);
   const historyHost = el("div"), viewHost = el("div"), restoreHost = el("div");
   historyPanel.append(el("h2", "", "版本记录"), historyHost, viewHost, restoreHost);
-  node.append(header, message, notice, chatPanel, proposalHost, historyPanel);
+  const trial = createTrialPanel(ctx, trialOptions, () => [...bubbles].reverse().find(bubble => bubble.role === "user")?.text ?? "");
+  node.append(header, message, notice, chatPanel, proposalHost, trial.node, historyPanel);
   function note0(text: string) { return el("p", "hint", text); }
 
   let disposed = false, epoch = 0, agent: AgentRecord | undefined;
@@ -47,6 +49,7 @@ export function createAgentAssistantPage(ctx: FeatureContext, agentId: string): 
     title.textContent = agent ? `配置助手 · ${agent.displayName}` : "配置助手";
     summary.textContent = agent ? `${agent.agentId} · 当前版本 revision ${agent.revision}` : "正在读取 Agent…";
     sendButton.disabled = !agent || sending || applying || restoreBusy;
+    trial.setAgent(agent);
   }
   function renderNotice() {
     notice.replaceChildren();
@@ -267,7 +270,7 @@ export function createAgentAssistantPage(ctx: FeatureContext, agentId: string): 
     if (live()) renderAll();
   }
 
-  function dispose() { disposed = true; epoch++; node.replaceChildren(); }
+  function dispose() { disposed = true; epoch++; trial.dispose(); node.replaceChildren(); }
   renderAll();
   return {
     node,
