@@ -110,7 +110,11 @@ test("executor retransmits the identical first batch after two failed ACKs befor
   expect(attempts.slice(0, 3)).toEqual([attempts[0]!, attempts[0]!, attempts[0]!]);
   expect(attempts.slice(2).map(batch => batch.batchSeq)).toEqual(attempts.slice(2).map((_, index) => index + 1));
   expect(attempts.every(batch => batch.runRound === 3)).toBe(true);
-  expect(accepted[0]).toEqual({ kind: "body.start", outputId: "model-turn-1" });
+  expect(accepted.slice(0, 3)).toEqual([
+    { kind: "stage", code: "run_started" },
+    { kind: "stage", code: "reply_started" },
+    { kind: "body.start", outputId: "model-turn-1" },
+  ]);
   expect(accepted.filter(event => (event as { kind: string }).kind === "body.delta").map(event => (event as { delta: string }).delta).join("")).toBe("Done.");
   expect(accepted.at(-1)).toEqual({ kind: "body.commit", outputId: "model-turn-1", text: "" });
 }, 30_000);

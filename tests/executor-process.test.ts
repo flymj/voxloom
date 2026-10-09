@@ -172,10 +172,13 @@ describe("agent-executor process", () => {
     expect(final.status).toBe("completed");
     // Everything was delivered before `run.await` answered: nothing may trail the result.
     const kinds = steps.map((step) => step.kind);
-    expect(kinds[0]).toBe("executor.run.accepted");
+    // Parent-side binding traces arrive immediately, ahead of the executor's batched trace.
+    expect(kinds.slice(0, 2)).toEqual(["personal.bind.started", "personal.bind.completed"]);
+    const accepted = steps.find((step) => step.kind === "executor.run.accepted");
+    expect(accepted).toBeDefined();
     expect(kinds.at(-1)).toBe("executor.run.settled");
     for (const kind of ["run.started", "model.requested", "model.tool.request.completed", "tool.completed", "model.text", "run.completed"]) expect(kinds).toContain(kind);
-    expect(steps[0]).toMatchObject({ origin: "executor", detail: { kind: "personal", capabilities: ["read"], model: "fixture:model" } });
+    expect(accepted).toMatchObject({ origin: "executor", detail: { kind: "personal", capabilities: ["read"], model: "fixture:model" } });
     expect(steps.at(-1)).toMatchObject({ origin: "executor", level: "info", detail: { status: "completed" } });
     const call = steps.find((step) => step.kind === "model.tool.request.completed")!;
     expect(call.origin).toBe("runtime");

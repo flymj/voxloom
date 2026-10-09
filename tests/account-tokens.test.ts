@@ -249,7 +249,8 @@ test("a2a keys carry their Agents, resolve only through getA2aAccessToken and ne
   const chat = store.issueAccessToken(alice.user.userId, ORIGIN);
   expect(store.getA2aAccessToken(chat.token, ORIGIN)).toBeNull();
   expect(store.getA2aAccessToken(issued.token, ORIGIN, Date.now() + 15 * 86_400_000)).toBeNull();
-  expect(store.listAccessTokens(alice.user.userId).map(item => [item.scope, item.agents.length])).toEqual([["a2a", 1], ["chat", 0]]);
+  const listed = store.listAccessTokens(alice.user.userId).sort((left, right) => left.scope.localeCompare(right.scope));
+  expect(listed.map(item => [item.scope, item.agents.length])).toEqual([["a2a", 1], ["chat", 0]]);
   expect(() => store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "a2a" })).toThrow();
   expect(() => store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "a2a", agents: [] })).toThrow();
   expect(() => store.issueAccessToken(alice.user.userId, ORIGIN, Date.now(), { scope: "a2a", agents: Array.from({ length: 33 }, (_, i) => ({ ownerAccountId: "o", agentId: `a${i}` })) })).toThrow();

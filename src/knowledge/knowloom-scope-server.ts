@@ -133,7 +133,8 @@ function validProperty(value: unknown, property: Property): boolean {
 }
 
 function validateTool(params: JsonObject): { name: string; args: JsonObject; ids: string[] } {
-  if (Object.keys(params).some((key) => key !== "name" && key !== "arguments")) throw new Error("invalid tool parameters");
+  if (Object.keys(params).some((key) => key !== "name" && key !== "arguments" && key !== "_meta")
+    || (Object.hasOwn(params, "_meta") && !isObject(params._meta))) throw new Error("invalid tool parameters");
   const definition = definitions.find((d) => d.name === params.name);
   const args = params.arguments === undefined ? {} : params.arguments;
   if (!definition || !isObject(args)) throw new Error("unsupported tool");
