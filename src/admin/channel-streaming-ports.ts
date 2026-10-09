@@ -17,8 +17,11 @@ export interface ChannelStreamingFactsPorts {
 export function createChannelStreamingPorts(ports: ChannelStreamingFactsPorts): ChannelStreamingPorts {
   return {
     modeInput: ({ intake, userId }) => {
-      // E0 covers single-chat DingTalk cards only; group and workbench delivery stay on the established result path.
-      if (intake.conversationKind === "group" || intake.provider === "workbench") return { verdict: null, connectionTemplateConfigured: false, producerSupported: false };
+      // A workbench conversation streams its answer as a live preview (no card template, no E0 verdict); its durable messages stay on
+      // the delivery path. Whether the installation produces run events is the only condition.
+      if (intake.provider === "workbench") return { verdict: null, connectionTemplateConfigured: false, producerSupported: ports.service.producesRunEvents, workbench: true };
+      // E0 covers single-chat DingTalk cards only; group delivery stays on the established result path.
+      if (intake.conversationKind === "group") return { verdict: null, connectionTemplateConfigured: false, producerSupported: false };
       const connection = ports.getConnection(intake.connectionId, userId);
       const templateId = connection === null ? null : effectiveCodingCardTemplateId(connection);
       return {

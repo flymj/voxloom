@@ -1099,6 +1099,8 @@ export class AppHost {
             finalBody: (id) => log.finalBody(taskLogId(id)),
           },
           send,
+          // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.
+          preview: (record) => ledger.getIntake(record.intakeId)?.provider === "workbench",
           visibility: (streamId) => {
             const record = ledger.streamRecord(streamId);
             if (record === null) return { conversationKind: "direct", tainted: true, epoch: 0, approvalActive: false, recipientAddressable: false };

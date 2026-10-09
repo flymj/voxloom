@@ -99,3 +99,20 @@ health、消息 normalize、reaction、streaming presentation、proactive send�
     账本 `decision` 表（channel ledger schema 10）→ 协调器 `#decisionPass` 复核并调用
     `decideApproval`，以固定代码结算并发 `approval_outcome` 更新卡片。审批仍在内存，
     Console 重启后卡片显示「已过期或已变化」。
+  - 流式回答（live preview）：workbench 私有任务在安装能产生 run events 时（无需钉钉卡片 E0
+    verdict）选 `streaming` 模式并写 `stream_record`，复用钉钉的 stream pump，但流只是
+    **回答文字的实时预览**；问题、审批卡、状态、结果、失败、取消仍走账本 outbox 投递，所以
+    存储（`workbench_private_messages`）与不流式时完全一致，最终回答只由 `result` 投递写入一次。
+    链路：Console 进程里执行器的 run events 经 `ParentEventSink` 写 run-event log →
+    协调器 `#publishLogGrowth` 在日志增长时发布 stream version（终态时 `#closePreview` 标记
+    terminal）→ serve 根进程的 `StreamDeliveryPump`（`preview` 钩子识别 workbench）读 log，
+    只取当前这一轮模型文字（候选或刚结算的一轮；之后出现 stage / status / question 即清空，
+    让步骤行重新可见），250ms 节流，经 `createAccountStreamSendPort` →
+    `workbenchAdapter.privateTaskStreams(userId)` → IPC `private_task_stream_*` → 账号 worker
+    的 `createWorkerStreamHandler`（workbench 连接转给 `WorkbenchPrivateTasks.startPreview /
+    updatePreview`，不碰渠道 adapter）→ hub `start` / `delta`（整段替换）。预览不落库：只在
+    worker 内存里，快照带 `stream`，刷新后看到已有文字并继续；worker 重启则丢失预览（最终回答
+    仍到）。存储的 result/failure 投递会结束并封存该流（迟到的更新被忽略）；question 只清空文字，
+    回答后的下一轮继续。终态更新为空文字的 `final`，pump 对 workbench 不发 finalized 回退
+    （回退即现有投递路径）；流启动失败 / 中断时对话与不流式一致。无 sink、探测未决或
+    `personalRunEventStreaming` 关闭时回到普通投递，不落 `stream_record`。无 schema 变更。

@@ -1,7 +1,7 @@
 ---
 status: design
 date: 2026-10-09
-implementation-status: implemented (W1-W3)
+implementation-status: implemented (W1-W3, S1 streaming)
 ---
 
 # Web workbench 私有任务与对话内审批：设计
@@ -40,7 +40,7 @@ workbench 消息成为个人任务，当且仅当：
 
 ## 执行中状态
 
-私有任务不流式输出，回执「已接收，正在为你处理。」之后可能长时间没有新消息，用户会误以为已经结束。要求：
+回执「已接收，正在为你处理。」之后可能长时间没有新消息（回答文字的流式预览见「实现记录」S1），用户会误以为已经结束。要求：
 
 - 任务未结束期间，会话持续显示「执行中」：沿用 workbench 现有的忙碌样式（顶栏进度条、头像光环、对话末尾的「思考中」气泡），气泡文字为「任务执行中 · 已用 N 分 N 秒」，并显示最近一步的步骤标题（来自任务轨迹的宿主步骤标题，不用模型原文）。
 - 状态区分：排队中、执行中、等待你回答、等待你批准（指向下方卡片）、需要连接账号；结果、失败或取消送达后立即清除。
@@ -63,7 +63,7 @@ workbench 消息成为个人任务，当且仅当：
 | W2 | `PersonalRequestSource` 加 `workbench`；服务接受；协调器身份解析与 `decideWorkbenchAdmission`；端到端（任务、问答、取消、新会话、普通会话不变） |
 | W3 | 投递与持久化、执行中状态、审批卡片、决定通道（账本 decision 表、IPC、协调器 `#decisionPass`、workbench 路由与 UI）、会话头部任务模式开关、文档 |
 
-流式输出（`privateTaskStreams`）不在本次范围：workbench 以完整消息投递，后续单独做。
+流式输出（`privateTaskStreams`）后来作为 S1 实现，见「实现记录」。
 
 ## 风险
 
@@ -92,4 +92,26 @@ W3（投递、执行中状态、审批卡片、决定通道、头部开关）已
   或失败而未生效时，同样记为「已过期或已变化」。一个审批只能被决定一次（账本唯一键）；卡片版本过期后需在 Console「我的任务」处理。
 - 头部开关：Console 的 task-mode 路由在另一个源（47821），工作台页面无法跨源调用，所以在 worker 的工作台叶子上提供
   `POST /api/workbench/v1/conversations/:cid/task-mode`，对该账号租户 registry 做同一个 `setInstallationTaskMode`（带 revision 校验）。
-- 未做：流式输出；审批持久化（仍在内存，Console 重启后卡片显示「已过期或已变化」）。
+- 未做：审批持久化（仍在内存，Console 重启后卡片显示「已过期或已变化」）。流式输出见下一节。
+
+### S1：流式回答
+
+私有任务的回答文字现在逐步出现，与普通 workbench 会话一致。选择与取舍如下。
+
+**钉钉流式链路（复用对象）**
+
+1. 执行器子进程把模型输出投影成 run events（`body.start/delta/commit/reset`、`stage`、`status`），经 link 发给 Console 进程的 `PersonalToolsService`，由 `ParentEventSink` 写入 run-event log（共享文件存储）。
+2. Console 进程的 `ChannelTaskCoordinator`：任务进入 watch 时 `#modeFor` 经 `ChannelStreamingPorts.modeInput`（`src/admin/channel-streaming-ports.ts`，E0 verdict + 卡片模板 + 能否产生 run events）选 `legacy` / `streaming`，并写账本 `stream_record`；streaming 时 `#publishLogGrowth` 在日志增长时发布递增的 stream version，问题和终态也只经 stream version（不入 outbox），终态用 `markStreamTerminal` 关闭。
+3. serve 根进程的 `StreamDeliveryPump`（`src/dispatch/stream-pump.ts`，`app.ts` 里创建）从账本 `pendingStreamIds` 发现待发的流，认领最新 version，读 run-event log 构造卡片全文（状态行、阶段行、已结算段落、候选段落，2000 字截断并附「全文」Console 链接），经 `StreamSendPort` 发 `startStream` / `updateStream`（整段替换，终态 `final`）。发送失败重试，累计失败则隔离并降级为成品消息 `sendFinalized`（回退，幂等键 `<streamId>:finalized`）。
+4. 跨进程：账号用户的连接在账号 worker 里，所以根进程的端口是 `createAccountStreamSendPort`（按 `stream_record.hostAccountId` 路由）→ `workbenchAdapter.privateTaskStreams(userId)` → `createRootStreamPort`（IPC `private_task_stream_start|update|finalized|capabilities`，白名单应答）→ worker 的 `createWorkerStreamHandler` → worker 自己的渠道 adapter。
+
+**workbench 的做法：实时预览 + 持久投递分离**
+
+- 协调器对 workbench 选 `streaming`（`chooseDeliveryMode` 的 `workbench` 输入：只要求安装能产生 run events，不要 E0 verdict / 模板）；无 sink、探测未决、`personalRunEventStreaming` 关闭、不能产生 run events 时回到普通投递，不写 `stream_record`。workbench 不再因探测未决而卡住投递。
+- 与钉钉不同，workbench 的 streaming 模式**不**把问题和终态交给流：问题、审批卡、状态、结果、失败、取消照旧入 outbox 并由 worker 写入 `workbench_private_messages`。流只承载回答文字的实时预览，终态时（任务结束、结果/失败已入队之后）关闭。因此「最终回答恰好存一次」由现有 `delivery:<id>` 去重保证，不存在流与旧式 finalized 双份；流坏了或没启动，对话行为与不流式一致（这就是回退）。重启重建 watch 时，workbench 以投递键（`result` / `failure`）判定是否已结束，并补关未关的预览流。
+- pump 对 workbench（`preview` 钩子）：内容只取当前这一轮模型文字——正在流的候选，或刚结算的一轮；之后出现 `stage` / `status` / `question` 或 `body.reset` 即为空（页面回到「任务执行中」气泡与步骤行）；不带状态行、不截断、不加「全文」链接；250ms 节流；文字未变不重复发送；任务在首次展示前结束则根本不开流；终态发空文字的 `final`；不发 `sendFinalized` 回退；不向渠道查询 capabilities。受众规则不变：workbench 私有会话是 direct、仅所有者（`recipientAddressable`、`approvalActive` 等事实照旧复核）。
+- worker：`WorkbenchPrivateTasks.startPreview / updatePreview` 把预览发成 hub `start` / `delta`（整段替换，`final` 恒为 false）；预览**不落库**，只在 worker 内存，快照与 `/messages` 带 `stream: {streamId, content}`，刷新后页面显示已有文字，流继续。选择理由：落库部分文字会产生需要清理的半成品行，并要求与最终回答去重；内存预览丢失的代价只是 worker 重启时少一段实时文字。存储的 result / failure 投递结束并封存该流，迟到的更新与迟到的 start 被忽略；question 投递只清空文字，用户回答后的下一轮继续。流的信封在 worker 里按 workbench 连接分流，**不进入渠道 adapter**；对 workbench 的 `<streamId>:finalized` 只回确认、不再发消息。
+- 取消：`取消` 使任务 cancelled，协调器入队「已取消」failure 投递并关闭流；该投递清除预览，之后上游即使继续产出文字也不再显示。失败同理，失败文字是存储的消息，预览文字不会被当作答案存下来。
+- 隐私：预览文字只在所有者打开的会话里出现，不进 workspace 会话记录、记忆、peer 公告、共享聊天室；`workbench_private_messages` 里没有预览文字。无 schema 变更。
+
+**未做 / 已知限制**：worker 重启后进行中的预览不恢复（最终回答仍送达）；预览与存储的最终回答之间在极短窗口内可能先清空再出现；页面不对预览文字做 Markdown 之外的特殊处理（与普通会话一致）。

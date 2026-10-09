@@ -24,6 +24,9 @@ import { handlePrivateTaskDecision } from "../src/accounts/private-task-channel.
 import type { SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { PrivateTaskDeliveryPump, createChannelDeliverySend } from "../src/dispatch/private-task-delivery.ts";
+import { StreamDeliveryPump } from "../src/dispatch/stream-pump.ts";
+import { createChannelStreamingPorts } from "../src/admin/channel-streaming-ports.ts";
+import { createRootStreamPort, createWorkerStreamHandler } from "../src/accounts/private-task-channel.ts";
 import { PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT, createLedgerIntakePort } from "../src/dispatch/private-task-intake.ts";
 import { WORKBENCH_SENDER_ID } from "../src/channels/workbench/model.ts";
 import type { ChannelEvent } from "../src/domain.ts";
@@ -41,13 +44,20 @@ const releases: Array<() => void> = [];
 afterEach(async () => { for (const release of releases.splice(0)) release(); for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
-type Step = "search" | "ask" | "fail" | "hold" | "self";
-/** Upstream script per marker found in the conversation text; the final answer is `Done <marker>`. */
-function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>) {
+type Step = "search" | "ask" | "fail" | "hold" | "self" | "break";
+/** Stops a streamed model response until the test calls `upstream.go()`. */
+const HOLD = Symbol("hold");
+/** Text a model response streams, by the number of tool results already in the conversation (0 = the first model call). */
+type Streams = Record<string, Record<number, Array<string | typeof HOLD>>>;
+/** Upstream script per marker found in the conversation text; the final answer is `Done <marker>` unless `streams` gives it text. */
+function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>, streams: Streams = {}) {
   const log = { requests: [] as string[] };
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   releases.push(release);
+  let go!: () => void;
+  const streamGate = new Promise<void>((resolve) => { go = resolve; });
+  releases.push(go);
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -66,6 +76,26 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
         : step === "self" ? names.find((n) => n.includes("update_config")) : undefined;
       const args = step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : step === "self" ? selfCall?.() ?? {} : { prompt: "Which project?" };
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
+      const streamed = marker === undefined ? undefined : streams[marker]?.[index];
+      if (streamed !== undefined && body.stream !== false) {
+        const sse = (c: unknown) => new TextEncoder().encode(`data: ${JSON.stringify(c)}\n\n`);
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            for (const part of streamed) {
+              if (part === HOLD) { await streamGate; continue; }
+              controller.enqueue(sse(chunk({ role: "assistant", content: part }, null)));
+              await Bun.sleep(60);
+            }
+            // "break": the connection dies in the middle of the answer, as a provider outage would.
+            if (step === "break") { controller.error(new Error("upstream broke")); return; }
+            if (name !== undefined) controller.enqueue(sse(chunk({ tool_calls: [{ index: 0, id: `call-${log.requests.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, null)));
+            controller.enqueue(sse(chunk({}, name !== undefined ? "tool_calls" : "stop")));
+            controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      }
       const chunks = name !== undefined
         ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, null), chunk({}, "tool_calls")]
         : [chunk({ role: "assistant", content: `Done ${marker ?? "plain"}` }, null), chunk({}, "stop")];
@@ -74,15 +104,15 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
     },
   });
   cleanups.push(() => server.stop(true));
-  return { url: `http://127.0.0.1:${server.port}`, log };
+  return { url: `http://127.0.0.1:${server.port}`, log, go };
 }
 
-async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean } = {}) {
+async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean; stream?: Streams } = {}) {
   const dispatch = makeDispatchFixture({ provider: "workbench" });
   const root = tmp("wb-e2e-");
   const paths = resolvePaths(root);
   let selfAgent: { agentId: string; revision: number } | null = null;
-  const upstream = fakeUpstream(scripts, () => ({ expected_revision: selfAgent!.revision, patch: { knowloomKbs: ["kb-e2e"], displayName: "Renamed by self" } }));
+  const upstream = fakeUpstream(scripts, () => ({ expected_revision: selfAgent!.revision, patch: { knowloomKbs: ["kb-e2e"], displayName: "Renamed by self" } }), options.stream ?? {});
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
     { providerId: "fixture", label: "Fixture", baseUrl: upstream.url, apiKey: UPSTREAM_KEY, apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
   ] });
@@ -138,6 +168,8 @@ async function harness(scripts: Record<string, Step[]>, options: { workbench?: b
   };
   const coordinator = new ChannelTaskCoordinator({
     ledger, tasks: service, owner: "wb-e2e",
+    // The Console's wiring: a workbench conversation is chosen for streaming whenever the installation produces run events.
+    ...(options.stream === undefined ? {} : { streaming: createChannelStreamingPorts({ service, getConnection: () => null, verdictPath: join(root, "no-e0-verdict.json") }) }),
     resolveSender: (s, intake) => intake.provider === "workbench" ? resolveWorkbenchSender(s, intake, (id) => enabled.get(id) === true) : null,
     admission: ({ userId, intake }) => decideWorkbenchAdmission({ userId, intake, userEnabled: enabled.get(userId) === true }),
     loadAgent: (ref) => registry.getAgent(ref.agentId),
@@ -175,6 +207,31 @@ async function harness(scripts: Record<string, Step[]>, options: { workbench?: b
     live = { adapter, origin, connectionId: connection.connectionId, conversationId, events, headers: { authorization: `Bearer ${token}`, origin, "content-type": "application/json" } };
   }
   const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: U1, send: createChannelDeliverySend(dispatch.channel, undefined, sink ?? undefined), owner: "wb-e2e-pump" });
+  // The serve root's stream pump, wired to the account worker over the real stream envelopes (root port -> worker handler), as app.ts does.
+  // The worker's own channel adapter must never see a workbench stream: it throws if it does.
+  let streamPump: StreamDeliveryPump | null = null;
+  const streamOps: string[] = [];
+  if (options.stream !== undefined) {
+    let toWorker: (message: unknown) => boolean = () => false;
+    const rootPort = createRootStreamPort((message) => { toWorker(message); });
+    const refuse = async (): Promise<never> => { throw new Error("the worker's channel adapter must not carry a workbench stream"); };
+    toWorker = createWorkerStreamHandler({ startStream: refuse, updateStream: refuse, sendFinalized: refuse, capabilities: () => { throw new Error("no capabilities"); } },
+      (message) => { rootPort.receive(message); }, { workbench: sink! });
+    streamPump = new StreamDeliveryPump({
+      ledger, throttleMs: 50, previewThrottleMs: 20,
+      log: { readPage: (id, after, limit) => service.runEventLog.readPage(ledger.getIntake(id)?.requestId ?? id, after, limit), finalBody: (id) => service.runEventLog.finalBody(ledger.getIntake(id)?.requestId ?? id) },
+      send: {
+        capabilities: () => { throw new Error("a preview never asks for capabilities"); },
+        startStream: (input) => { streamOps.push("start"); return rootPort.port.startStream(input); },
+        updateStream: (input) => { streamOps.push(input.final ? "final" : "update"); return rootPort.port.updateStream(input); },
+        sendFinalized: (input) => { streamOps.push("finalized"); return rootPort.port.sendFinalized(input); },
+      },
+      preview: (record) => ledger.getIntake(record.intakeId)?.provider === "workbench",
+      visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 0, approvalActive: true, recipientAddressable: true }),
+    });
+    streamPump.start();
+    cleanups.push(() => streamPump!.stop());
+  }
   // `account: U1` is the account worker's own configuration; the root process / a root bearer session has none.
   const dispatcherFor = (account: string | null) => new Dispatcher({
     ...dispatch.dependencies,
@@ -196,7 +253,7 @@ async function harness(scripts: Record<string, Step[]>, options: { workbench?: b
   const intakes = () => ledger.listIntake({ limit: 100 });
   const taskIds = () => intakes().map((r) => r.requestId).filter((id): id is string => id !== null);
   const trace = async (user: string, id: string) => (await service.trace(user, id, { after: 0, limit: 500 })).steps.map((s) => s.kind);
-  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, dispatcherFor, enabled, agent, admin, live: live as typeof live };
+  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, dispatcherFor, enabled, agent, admin, streamOps, live: live as typeof live };
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
@@ -399,5 +456,172 @@ describe("approval cards in the workbench conversation (real executor child, rea
     // the result and the card never entered the workspace transcript
     const installation = h.registry.findInstallation("workbench", w.connectionId, w.conversationId)!;
     expect(h.dispatch.workspaceManager.open(installation).listConversationMessages().some((m) => m.text.includes("Done M-SELF"))).toBe(false);
+  }, 240_000);
+});
+
+describe("streamed answers in the workbench conversation (real executor child, real workbench adapter, real stream pump over the worker envelopes)", () => {
+  type Harness = Awaited<ReturnType<typeof harness>>;
+  const session = async (h: Harness) => {
+    const w = h.live!;
+    const api = (path: string, init: RequestInit = {}) => fetch(`${w.origin}/api/workbench/v1${path}`, { headers: w.headers, ...init });
+    const post = (path: string, body: unknown) => api(path, { method: "POST", body: JSON.stringify(body) });
+    const cid = encodeURIComponent(w.conversationId);
+    const read = async () => await (await api(`/conversations/${cid}/messages`)).json() as { messages: Array<Record<string, any>>; task: Record<string, any> | null; stream: { streamId: string; content: string } | null };
+    const opened = await (await post("/threads", { agentId: h.agent.agentId })).json() as { installationRevision: number };
+    expect((await post(`/conversations/${cid}/task-mode`, { taskMode: "private_task", expectedRevision: opened.installationRevision })).status).toBe(200);
+    const say = async (text: string) => expect((await post(`/conversations/${cid}/messages`, { text })).status).toBe(202);
+    const until = async (done: () => boolean | Promise<boolean>, what: string, ms = 90_000) => {
+      const end = Date.now() + ms;
+      for (;;) { await h.tick(); if (await done()) return; if (Date.now() > end) throw new Error(`timeout waiting for ${what}; events=${JSON.stringify(w.events.slice(-12))}`); await Bun.sleep(15); }
+    };
+    const deltas = () => w.events.flatMap((e) => (e.type === "start" || e.type === "delta") ? [e as Extract<WorkbenchPushEvent, { type: "start" | "delta" }>] : []);
+    const answers = async (needle: string) => (await read()).messages.filter((m) => m.messageType === "text" && m.direction === "assistant" && String(m.text).includes(needle));
+    return { w, api, post, cid, read, say, until, deltas, answers };
+  };
+  const visible = (events: Array<{ content: string }>) => events.map((e) => e.content).filter((c) => c.trim() !== "");
+
+  test("the answer arrives token by token in order, is stored once, and nothing of it reaches the transcript, memory or peers", async () => {
+    // turn 1 streams some words and asks a question; the answer to it starts turn 2, which streams the final answer
+    const h = await harness({ "M-STREAM": ["ask"] }, { workbench: true, stream: { "M-STREAM": { 0: ["Let me ", "check first."], 1: ["Hel", "lo, ", "stream", "ed ", "world"] } } });
+    const s = await session(h);
+    await s.say("M-STREAM please");
+    await s.until(async () => (await s.read()).messages.some((m) => String(m.text).includes("Which project?")), "the question");
+    // the first turn's words were shown live, and the question took their place
+    expect(visible(s.deltas()).some((c) => c.includes("Let me"))).toBe(true);
+    expect((await s.read()).stream).toBeNull();
+    const beforeAnswer = s.deltas().length;
+    await s.say("Project Atlas");
+    await s.until(async () => (await s.answers("Hello, streamed world")).length > 0, "the stored answer");
+    await h.quiet(10);
+
+    // after the question the same stream carried the final turn; growth is by prefix, in order, and no event was a terminal message
+    const second = visible(s.deltas().slice(beforeAnswer));
+    expect(second.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < second.length; i += 1) expect(second[i]!.startsWith(second[i - 1]!)).toBe(true);
+    expect(second.every((c) => "Hello, streamed world".startsWith(c) || c === "")).toBe(true);
+    expect(s.deltas().some((e) => e.type === "delta" && e.final)).toBe(false);
+    // the running state kept being reported while the answer streamed in
+    expect(s.w.events.some((e) => e.type === "status" && e.phase === "task" && e.state === "running")).toBe(true);
+
+    // exactly one stored copy of the answer and of the question, one finalized event each; the stream preceded the answer
+    expect(await s.answers("Hello, streamed world")).toHaveLength(1);
+    expect(await s.answers("Which project?")).toHaveLength(1);
+    const finals = s.w.events.filter((e) => e.type === "finalized");
+    expect(finals.filter((e) => JSON.stringify((e as { presentation: unknown }).presentation).includes("Hello, streamed world"))).toHaveLength(1);
+    const firstDelta = s.w.events.findIndex((e, i) => i >= beforeAnswer && e.type === "delta" && e.content.includes("Hel"));
+    const finalIndex = s.w.events.findIndex((e) => e.type === "finalized" && JSON.stringify(e).includes("Hello, streamed world"));
+    expect(firstDelta).toBeGreaterThanOrEqual(0);
+    expect(firstDelta).toBeLessThan(finalIndex);
+
+    // the live answer is gone, the running state is gone, and the stream record is finished
+    const after = await s.read();
+    expect(after.stream).toBeNull();
+    expect(after.task).toBeNull();
+    const id = h.taskIds()[0]!;
+    const record = h.ledger.listIntake({ limit: 10 }).map((i) => h.ledger.streamRecord(i.intakeId)).find((r) => r !== null)!;
+    expect(record).toMatchObject({ mode: "streaming", hostAccountId: U1, connectionId: s.w.connectionId });
+    expect(record.terminalVersion).not.toBeNull();
+    expect(h.ledger.pendingStreamIds()).toEqual([]);
+    expect((await h.service.task(U1, id)).status).toBe("completed");
+    expect(h.streamOps).not.toContain("finalized");
+    expect(h.streamOps.at(-1)).toBe("final");
+
+    // privacy: not in the workspace transcript, no peer announcement, not in any shared room
+    const installation = h.registry.findInstallation("workbench", s.w.connectionId, s.w.conversationId)!;
+    const transcript = h.dispatch.workspaceManager.open(installation).listConversationMessages();
+    expect(transcript.some((m) => m.direction !== "inbound" && (m.text.includes("Let me") || m.text.includes("world")))).toBe(false);
+    expect(s.w.events.some((e) => e.type === "peer")).toBe(false);
+    expect(h.dispatch.runtime.calls).toHaveLength(0);
+  }, 240_000);
+
+  test("a reload while the answer streams shows the text so far, and the stream goes on to the one stored answer", async () => {
+    const h = await harness({ "M-RELOAD": [] }, { workbench: true, stream: { "M-RELOAD": { 0: ["First half ", HOLD, "second half"] } } });
+    const s = await session(h);
+    await s.say("M-RELOAD please");
+    await s.until(() => visible(s.deltas()).some((c) => c.includes("First half")), "the first part of the answer");
+
+    // a fresh page load: the snapshot (messages route and event stream) carries the text so far and the running task
+    const reloaded = await s.read();
+    expect(reloaded.task).toMatchObject({ state: "running" });
+    expect(reloaded.stream?.content).toContain("First half");
+    expect(reloaded.messages.some((m) => String(m.text).includes("First half"))).toBe(false); // transient, not stored
+    const events = await s.api(`/conversations/${s.cid}/events`);
+    const reader = events.body!.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    await reader.cancel();
+    expect(first).toContain('"type":"snapshot"');
+    expect(first).toContain("First half");
+
+    // the model goes on: the page that reloaded sees the rest arrive, and the answer is stored exactly once
+    h.upstream.go();
+    await s.until(async () => (await s.answers("First half second half")).length > 0, "the stored answer");
+    await h.quiet(8);
+    expect(visible(s.deltas()).some((c) => c.includes("second half"))).toBe(true);
+    expect(await s.answers("First half second half")).toHaveLength(1);
+    const done = await s.read();
+    expect(done.stream).toBeNull();
+    expect(done.messages.filter((m) => String(m.text).includes("First half"))).toHaveLength(1);
+  }, 240_000);
+
+  test("取消 while the answer streams stops it: the cancelled text replaces the live answer and no text arrives afterwards", async () => {
+    const h = await harness({ "M-CANCEL": [] }, { workbench: true, stream: { "M-CANCEL": { 0: ["Working on ", HOLD, "never shown"] } } });
+    const s = await session(h);
+    await s.say("M-CANCEL long job");
+    await s.until(() => visible(s.deltas()).some((c) => c.includes("Working on")), "the first part of the answer");
+    await s.say("取消");
+    await s.until(async () => (await s.read()).messages.some((m) => m.messageType === "text" && String(m.text).includes("取消")), "the cancelled text");
+    const id = h.taskIds()[0]!;
+    expect((await h.service.task(U1, id)).status).toBe("cancelled");
+    await h.quiet(10);
+    h.upstream.go(); // a model that ignored the cancel must not bring text back
+    await h.quiet(20);
+    const after = await s.read();
+    expect(after.stream).toBeNull();
+    expect(after.task).toBeNull();
+    expect(visible(s.deltas()).some((c) => c.includes("never shown"))).toBe(false);
+    expect(after.messages.some((m) => String(m.text).includes("never shown"))).toBe(false);
+    // the stream ended with the task, and the cancelled text is stored once
+    const record = h.ledger.listIntake({ limit: 10 }).map((i) => h.ledger.streamRecord(i.intakeId)).find((r) => r !== null)!;
+    expect(record.terminalVersion).not.toBeNull();
+    expect(h.ledger.pendingStreamIds()).toEqual([]);
+    expect(after.messages.filter((m) => String(m.text).includes("取消") && m.direction === "assistant")).toHaveLength(1);
+  }, 240_000);
+
+  test("a failure after a streamed turn ends the stream with the failure text, never the partial text as an answer", async () => {
+    const h = await harness({ "M-FAIL": ["break"] }, { workbench: true, stream: { "M-FAIL": { 0: ["Looking it up for you"] } } });
+    const s = await session(h);
+    await s.say("M-FAIL please");
+    await s.until(async () => (await h.service.task(U1, h.taskIds()[0] ?? "x").catch(() => ({ status: "" }))).status === "failed", "the failed task", 120_000);
+    await s.until(async () => (await s.read()).task === null && (await s.read()).messages.some((m) => m.direction === "assistant" && m.messageType === "text"), "the failure message");
+    await h.quiet(8);
+    const after = await s.read();
+    expect(after.stream).toBeNull();
+    expect(after.task).toBeNull();
+    // the partial turn was only ever a live text; the stored conversation holds the failure notice, not the turn
+    expect(after.messages.some((m) => String(m.text).includes("Looking it up for you"))).toBe(false);
+    expect(after.messages.filter((m) => m.direction === "assistant" && m.messageType === "text").length).toBeGreaterThanOrEqual(1);
+    const record = h.ledger.listIntake({ limit: 10 }).map((i) => h.ledger.streamRecord(i.intakeId)).find((r) => r !== null)!;
+    expect(record.terminalVersion).not.toBeNull();
+    expect(h.ledger.pendingStreamIds()).toEqual([]);
+    expect(s.w.events.filter((e) => e.type === "status" && e.phase === "task").at(-1)).toMatchObject({ state: "done" });
+  }, 240_000);
+
+  test("a stream that cannot reach the worker leaves the conversation exactly as without streaming: the answer is delivered and stored once", async () => {
+    const h = await harness({ "M-BROKEN": [] }, { workbench: true, stream: { "M-BROKEN": { 0: ["Plain ", "answer ", "text"] } } });
+    // the account worker is unreachable for streams (not for deliveries): the pump's sends all fail
+    h.streamOps.length = 0;
+    const s = await session(h);
+    const real = h.live!.adapter.privateTaskSink()!;
+    const originalStart = real.startPreview.bind(real), originalUpdate = real.updatePreview.bind(real);
+    real.startPreview = () => { throw new Error("worker stream down"); };
+    real.updatePreview = () => { throw new Error("worker stream down"); };
+    cleanups.push(() => { real.startPreview = originalStart; real.updatePreview = originalUpdate; });
+    await s.say("M-BROKEN please");
+    await s.until(async () => (await s.answers("Plain answer text")).length > 0, "the stored answer");
+    await h.quiet(10);
+    expect(await s.answers("Plain answer text")).toHaveLength(1);
+    expect(visible(s.deltas())).toEqual([]);
+    expect((await s.read()).task).toBeNull();
+    expect(h.streamOps).not.toContain("finalized");
   }, 240_000);
 });

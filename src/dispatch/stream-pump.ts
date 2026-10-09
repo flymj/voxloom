@@ -21,6 +21,7 @@ import type {
 } from "../channels/contracts.ts";
 import { DEFAULT_PUBLIC_PATH_POLICY } from "../presentation/public-path-policy.ts";
 import { channelDeliveryCode } from "./private-task-delivery.ts";
+import { CHANNEL_OUTBOX_BODY_MAX_CHARS } from "../accounts/personal-tools/channel-ledger.ts";
 
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
 
@@ -28,6 +29,8 @@ const OWNER = "stream-delivery-pump";
 const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 const CARD_BODY_LIMIT = 2000;
+const PREVIEW_THROTTLE_MS = 250;
+const PREVIEW_TITLE = "任务回复";
 
 export interface StreamSendPort {
   capabilities(connectionId: string): ChannelCapabilities & { isolatesStaleUpdates: boolean };
@@ -70,6 +73,13 @@ export interface StreamDeliveryPumpPorts {
   consoleUrl?: string;
   taskUrl?: (streamId: string) => string;
   trace?: (step: StreamTraceStep) => void;
+  /**
+   * True for a stream that is only a live preview of the answer text (a workbench conversation). Such a stream sends the current
+   * answer text and nothing else, never a status card, never a truncated copy with a link, and it has no finalized fallback:
+   * its durable messages are delivered separately, so nothing is lost when the preview breaks.
+   */
+  preview?: (record: StreamRecordView) => boolean;
+  previewThrottleMs?: number;
 }
 
 export function buildCardPayload(input: {
@@ -112,6 +122,9 @@ export class StreamDeliveryPump {
   readonly #consoleUrl: string;
   readonly #taskUrl: ((streamId: string) => string) | undefined;
   readonly #tracePort: ((step: StreamTraceStep) => void) | undefined;
+  readonly #preview: ((record: StreamRecordView) => boolean) | undefined;
+  readonly #previewThrottleMs: number;
+  readonly #lastPreview = new Map<string, string>();
   readonly #inflight = new Map<string, InflightSend>();
   readonly #lastUpdateAt = new Map<string, number>();
   readonly #facts = new Map<string, VisibilityFacts>();
@@ -140,6 +153,8 @@ export class StreamDeliveryPump {
     this.#consoleUrl = ports.consoleUrl ?? "/";
     this.#taskUrl = ports.taskUrl;
     this.#tracePort = ports.trace;
+    this.#preview = ports.preview;
+    this.#previewThrottleMs = ports.previewThrottleMs ?? PREVIEW_THROTTLE_MS;
   }
 
   start(): void {
@@ -219,30 +234,44 @@ export class StreamDeliveryPump {
     const claim = this.#ledger.claimStreamSend(OWNER, streamId);
     if (claim === null) return;
     const created = this.#created.has(streamId) || record.createState === "created";
+    const preview = this.#isPreview(record);
     const lastUpdate = this.#lastUpdateAt.get(streamId);
-    if (!claim.terminal && created && lastUpdate !== undefined && now - lastUpdate < this.#throttleMs) {
+    if (!claim.terminal && created && lastUpdate !== undefined && now - lastUpdate < (preview ? this.#previewThrottleMs : this.#throttleMs)) {
       this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry" });
+      return;
+    }
+    if (preview && !created && claim.terminal) {
+      // The task ended before any preview was shown: there is nothing to end, and a preview started now could outlive the final message.
+      this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "created" });
+      this.#markTerminal(streamId, claim.version);
+      return;
+    }
+    const content = preview ? this.#previewContent(record, facts, blocked, claim.terminal) : null;
+    if (preview && created && !claim.terminal && content === this.#lastPreview.get(streamId)) {
+      // The log grew without changing the answer text (a status or stage event): nothing to send.
+      this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "updated" });
       return;
     }
     const gen = (this.#generation.get(streamId) ?? 0) + 1;
     this.#generation.set(streamId, gen);
     this.#lastAttempt.set(streamId, now);
     this.#inflight.set(streamId, { version: claim.version, startedAt: now, terminal: claim.terminal });
-    const content = this.#cardContent(record, claim, facts, blocked);
+    const text = content ?? this.#cardContent(record, claim, facts, blocked);
+    if (preview) { this.#lastPreview.set(streamId, text); this.#lastUpdateAt.set(streamId, now); }
     if (!created) {
       const create = this.#send.startStream({
         target: this.#target(record),
         streamId,
         templateId: "run-event-card",
         contentKey: "content",
-        content,
-        title: content.split("\n")[0]?.slice(0, 40) || PROGRESS_UNAVAILABLE_TEXT,
+        content: text,
+        title: preview ? PREVIEW_TITLE : text.split("\n")[0]?.slice(0, 40) || PROGRESS_UNAVAILABLE_TEXT,
         feedbackEnabled: false,
       });
       const finalizedCreate = claim.terminal ? create.then(async receipt => {
         if (this.#generation.get(streamId) !== gen) return receipt;
         return await this.#send.updateStream({ connectionId: record.connectionId, streamId,
-          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content, full: true, final: true, error: this.#terminalError(record) }) ?? receipt;
+          operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, full: true, final: true, error: !preview && this.#terminalError(record) }) ?? receipt;
       }) : create;
       void this.#deliver(streamId, claim, gen, finalizedCreate, "created");
     } else {
@@ -252,10 +281,10 @@ export class StreamDeliveryPump {
         streamId,
         operationId: stableOperationId(streamId, claim.version),
         contentKey: "content",
-        content,
+        content: text,
         full: true,
         final: claim.terminal,
-        error: claim.terminal && this.#terminalError(record),
+        error: !preview && claim.terminal && this.#terminalError(record),
       }), "updated");
     }
   }
@@ -334,10 +363,11 @@ export class StreamDeliveryPump {
 
   async #staleTimeout(streamId: string, inflight: InflightSend, record: StreamRecordView): Promise<void> {
     this.#trace({ kind: "channel.stream_timeout", title: "任务卡片投递超时", detail: { stream_id: streamId, error_code: "send_timeout" }, level: "warn" });
-    const capabilities = this.#send.capabilities(record.connectionId);
+    // A preview update replaces the whole text, so a late one is harmless: retry without asking the channel.
+    const isolatesStaleUpdates = this.#isPreview(record) || this.#send.capabilities(record.connectionId).isolatesStaleUpdates;
     this.#generation.set(streamId, (this.#generation.get(streamId) ?? 0) + 1);
     this.#inflight.delete(streamId);
-    if (capabilities.isolatesStaleUpdates) {
+    if (isolatesStaleUpdates) {
       try { this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "retry" }); }
       catch { /* the next start releases a claim that this settle missed */ }
       return;
@@ -350,6 +380,8 @@ export class StreamDeliveryPump {
   async #fallback(streamId: string): Promise<SendReceipt | null> {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null) return null;
+    // A preview has no finalized copy: the answer reaches the conversation as its own delivery, so there is nothing to fall back to.
+    if (this.#isPreview(record)) return { providerMessageId: `${streamId}:preview`, mode: "proactive" };
     let bodyAllowed = false;
     try {
       const facts = this.#visibility(streamId);
@@ -384,6 +416,7 @@ export class StreamDeliveryPump {
   }
 
   #markTerminal(streamId: string, version: number): void {
+    this.#lastPreview.delete(streamId);
     try {
       this.#ledger.markStreamTerminal(streamId, version);
     } catch { /* the terminal barrier is idempotent per version */ }
@@ -433,6 +466,33 @@ export class StreamDeliveryPump {
     if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, record.intakeId.slice(0, 8));
     return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
+  }
+
+  #isPreview(record: StreamRecordView): boolean {
+    try { return this.#preview?.(record) === true; } catch { return false; }
+  }
+
+  /**
+   * What the open conversation shows as the answer so far: the text of the model turn that is streaming now, or the one that
+   * just ended while nothing else has happened since. A tool step, a status change or a question after it ends the text, so the
+   * conversation's running-state line is visible again between turns. Terminal sends carry no text: the answer itself arrives
+   * as the task's result message.
+   */
+  #previewContent(record: StreamRecordView, facts: VisibilityFacts, blocked: boolean, terminal: boolean): string {
+    if (terminal || blocked || eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) === null) return "";
+    let candidate: string | null = null;
+    let committed = "";
+    let open = false;
+    for (const logged of this.#tailPage(record.intakeId).events) {
+      const event = logged.event;
+      if (event.kind === "body.start") { candidate = ""; open = true; }
+      else if (event.kind === "body.delta") { candidate = `${candidate ?? ""}${event.delta}`; open = true; }
+      else if (event.kind === "body.reset") { candidate = null; committed = ""; open = false; }
+      else if (event.kind === "body.commit") { committed = event.text; candidate = null; open = true; }
+      else if (event.kind === "stage" || event.kind === "status" || event.kind === "question") { candidate = null; committed = ""; open = false; }
+    }
+    const text = open ? candidate ?? committed : "";
+    return text.length <= CHANNEL_OUTBOX_BODY_MAX_CHARS ? text : text.slice(-CHANNEL_OUTBOX_BODY_MAX_CHARS);
   }
 
   #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean): string {

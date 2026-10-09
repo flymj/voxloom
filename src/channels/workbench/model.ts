@@ -41,6 +41,8 @@ export interface WorkbenchLiveState {
   busy: { label: string; since: number } | null;
   /** A private task that has not ended. */
   task: WorkbenchTaskStatus | null;
+  /** The answer text a private task has streamed so far; never stored, gone once the stored message arrives. */
+  stream: { streamId: string; content: string } | null;
 }
 
 export type WorkbenchPushEvent =
@@ -50,6 +52,7 @@ export type WorkbenchPushEvent =
     messages: WorkbenchStoredMessage[];
     busy?: WorkbenchLiveState["busy"];
     task?: WorkbenchLiveState["task"];
+    stream?: WorkbenchLiveState["stream"];
   }
   | {
     type: "start";
