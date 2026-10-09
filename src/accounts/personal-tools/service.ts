@@ -47,10 +47,12 @@ import { MachineExecutionError, type MachineExecutionPort } from "../machine-pro
 import { describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
+import { SelfApprovalError, SelfApprovals, type FrozenSelfChange } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
-import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
+import { invokeAgentSkills, isSkillsPending, type InvokeAgentSkills } from "./self-skills.ts";
+import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-protocol.ts";
 import { A2aCallAdapter } from "./a2a-client.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
@@ -413,6 +415,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
   readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
   readonly #invokeAgentSkills: PersonalToolsServiceOptions["invokeAgentSkills"];
+  /** Owner approvals of capability-widening self changes (config / skills). In memory, like a held DWS approval. */
+  readonly #selfApprovals = new SelfApprovals();
   readonly #detachedSinks = new Map<string, ParentEventSink>();
   readonly #eventBatch = new Map<string, number>();
   readonly #applyingBatch = new Map<string, number>();
@@ -1233,6 +1237,7 @@ export class PersonalToolsService implements PersonalHttpService {
                 resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(execution.paths, ownerAccountId, modelId); },
                 ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
               });
+              if ("pending" in result) return this.#proposeSelfChange(tracked, live(), "update_config", result.pending);
               tracked.latestRevision = result.agent_revision;
               this.#note(tracked, "task.self_management", "Agent 配置已更新，对之后的运行生效", { operation: "update_config", outcome: "applied", agent_revision: result.agent_revision, changed: result.changed });
               return result;
@@ -1284,9 +1289,15 @@ export class PersonalToolsService implements PersonalHttpService {
               request: this.#store.readRequest(tracked.userId, tracked.requestId), userId: tracked.userId, requestId: tracked.requestId,
               pinnedRevision: tracked.self.revision, operation, args, runId: context.runId, callId: context.callId,
               ...(this.#invokeAgentSkills === undefined ? {} : { invokeAgentSkills: this.#invokeAgentSkills }),
+              ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
             });
+            if (isSkillsPending(body)) {
+              const waiting = this.#proposeSelfChange(tracked, this.#store.readRequest(tracked.userId, tracked.requestId), `host_skills.${operation}`, body.pending);
+              return { ...body.partial, ...waiting };
+            }
             if (receipt) {
-              const revision = Number.isSafeInteger(body.agent_revision) && (body.agent_revision as number) >= 1 ? body.agent_revision as number : undefined;
+              const written = Number.isSafeInteger(body.agent_revision) ? body.agent_revision : body.current_revision;
+              const revision = Number.isSafeInteger(written) && (written as number) >= 1 ? written as number : undefined;
               if (revision !== undefined && (tracked.latestRevision === null || revision > tracked.latestRevision)) tracked.latestRevision = revision;
               this.#note(tracked, "task.self_management", "Agent 技能已更新，对之后的运行生效", { operation: `host_skills.${operation}`, outcome: "applied", ...(revision === undefined ? {} : { agent_revision: revision }) });
             }
@@ -1607,7 +1618,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.waitingForInput) return "waiting_for_input";
     const waiting = this.#waiters!.pending(request.requestId);
     if (waiting !== null) return waiting;
-    return approvals.some((a) => a.state === "pending") ? "waiting_for_approval" : "running";
+    return approvals.some((a) => a.state === "pending") || this.#selfApprovals.hasPending(request.requestId) ? "waiting_for_approval" : "running";
   }
 
   /** A run of a previous process (or one that lost its tracker): fence its slot once and drop its open approvals. */
@@ -1642,8 +1653,10 @@ export class PersonalToolsService implements PersonalHttpService {
       const text = full === null ? null : safeResult(full);
       if (text !== null) result = { text, completedAt: this.#runEventLog.terminal(taskId)?.at ?? 0 };
     }
+    const selfApprovals = detail ? this.#selfApprovals.list(userId, taskId) : [];
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
       attention: taskAttention(status), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
+      ...(selfApprovals.length === 0 ? {} : { selfApprovals }),
       ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}),
       ...(this.#agentCalls === null ? {} : { collaboration: this.#collaborationView(userId, taskId) }) };
   }
@@ -1857,7 +1870,52 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.replyTask(userId, taskId, revision, message);
   }
 
+  /**
+   * A self change the worker refused to write without the owner's acknowledgement becomes an approval of this task. The result
+   * the model gets is fixed host text: no approval id, no token, and no path from the model to approve.
+   */
+  #proposeSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange): SelfAwaitingApproval {
+    const approval = this.#selfApprovals.create({ userId: tracked.userId, requestId: tracked.requestId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, change });
+    const fields = [...new Set(change.items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
+    this.#note(tracked, "task.self_approval", "Agent 提议的变更会扩大它的能力，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, fields, expires_at: approval.expiresAt }, "warn");
+    return { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needs_approval: fields };
+  }
+
+  /** The owner decides a self-change approval. Owner session only (the HTTP route), unexpired, CAS on the approval and on the Agent revision. */
+  async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
+    const request = guarded(() => this.#store.readRequest(userId, taskId));
+    guarded(() => this.#sameMode(request));
+    if (this.#execution === null || request.revokedAt !== null || !this.#isUserEnabled(userId) || request.agent.ownerAccountId !== userId) fail("CONFLICT");
+    let apply;
+    try { apply = this.#selfApprovals.decide(userId, taskId, approvalId, expectedRevision, decision); } catch (error) {
+      if (error instanceof SelfApprovalError) fail(error.code === "not_found" ? "NOT_FOUND" : "CONFLICT");
+      throw error;
+    }
+    const ids = { userId, requestId: taskId };
+    if (apply === null) {
+      this.#note(ids, "approval.rejected", "你拒绝了 Agent 提议的变更，未做任何修改", { approval: approvalId }, "warn");
+      return guarded(() => this.#view(userId, taskId));
+    }
+    let outcome: "applied" | "stale" | "failed" = "failed";
+    let revision: number | undefined;
+    try {
+      if (this.#updateAgent === undefined) throw new Error("self_unavailable");
+      const response = await this.#updateAgent(apply.ownerAccountId, apply.agentId,
+        { expectedRevision: apply.expectedRevision, patch: apply.patch, acknowledged: apply.confirmKeys, actor: userId, dryRun: false });
+      const body = typeof response.body === "object" && response.body !== null ? response.body as Record<string, unknown> : {};
+      if (response.status === 200 && Number.isSafeInteger(body.revision) && (body.revision as number) >= 1) { outcome = "applied"; revision = body.revision as number; }
+      else if (response.status === 409 && body.code === "revision_conflict") outcome = "stale";
+    } catch { outcome = "failed"; }
+    this.#selfApprovals.finish(apply.approvalId, outcome);
+    const tracked = this.#tracked.get(taskId);
+    if (revision !== undefined && tracked && (tracked.latestRevision === null || revision > tracked.latestRevision)) tracked.latestRevision = revision;
+    this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的变更，已写入，对之后的运行生效" : `Agent 提议的变更未写入：${outcome}`,
+      { operation: "approval", outcome, ...(revision === undefined ? {} : { agent_revision: revision }) }, outcome === "applied" ? "info" : "warn");
+    return guarded(() => this.#view(userId, taskId));
+  }
+
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
+    if (this.#selfApprovals.has(userId, taskId, approvalId)) return await this.#decideSelfApproval(userId, taskId, approvalId, expectedRevision, decision);
     return guarded(() => {
       this.#sameMode(this.#store.readRequest(userId, taskId));
       if (this.#execution === null) return fail("UNAVAILABLE");
@@ -1873,6 +1931,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   async cancelTask(userId: string, taskId: string): Promise<void> {
     this.#store.revokeRequest(userId, taskId);
+    this.#selfApprovals.expireTask(taskId);
     this.#note({ userId, requestId: taskId }, "task.cancel_requested", "你取消了任务", undefined, "warn");
     this.#waiters?.rejectAll(taskId, ownerRevoked);
     const tracked = this.#tracked.get(taskId);

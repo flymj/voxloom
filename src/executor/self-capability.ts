@@ -11,6 +11,7 @@ const messages: Record<SelfErrorCode, string> = {
   self_invalid_input: "自我管理操作的参数无效。",
   self_not_owner: "这是共享 Agent，只有它的所有者才能修改它的配置。",
   self_scheduled_run: "定时触发的运行不能修改自己。",
+  self_delegated_run: "由其他 Agent 或外部 A2A 调用方发起的运行不能修改 Agent 的配置或技能。",
   self_stale_revision: "Agent 配置已被更新，请重新调用 agent_self.describe 后再试。",
   self_model_unavailable: "所选模型当前不可用。",
   self_unavailable: "自我管理在本次运行中不可用。",
@@ -59,7 +60,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", properties: {}, additionalProperties: false },
       },
       update_config: {
-        description: "修改你自己的配置（仅所有者、仅交互式任务可用）。先调用 describe 获取当前版本，把它作为 expected_revision 传入；patch 只能包含 displayName、serviceProfile、instructions、modelId、thinkingEffort、knowloomKbs 中的字段，至少一个。修改只对之后的新运行生效，不影响当前这次运行。返回新的 agent_revision 与 changed；原样转述给用户。",
+        description: "修改你自己的配置（仅所有者、仅交互式任务可用）。先调用 describe 获取当前版本，把它作为 expected_revision 传入；patch 只能包含 displayName、serviceProfile、instructions、modelId、thinkingEffort、knowloomKbs 中的字段，至少一个。修改只对之后的新运行生效，不影响当前这次运行。会扩大能力的变更（更换模型、提高思考强度、新增知识库）不会立即写入：返回 status=awaiting_user_approval，由所有者在任务页确认，确认前不要声称已生效。其余变更返回新的 agent_revision 与 changed；原样转述给用户。",
         parameters: {
           type: "object", additionalProperties: false, required: ["expected_revision", "patch"],
           properties: {

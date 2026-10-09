@@ -139,6 +139,28 @@ describe("任务与结果 state cards", () => {
     for (const t of ["操作", "创建我的待办", "目标", "Exact destination", "执行账号", "DWS", "预期影响", "Create the TODO", "到期"]) expect(preview.textContent).toContain(t);
     expect(labels(h)).toContain("批准"); expect(labels(h)).toContain("拒绝");
   });
+  test("confirm: an Agent's self-change proposal shows the field diff with tiers, and decides over the same approvals route", async () => {
+    const selfId = "7d0c1f0e-5e3b-4a39-8f5d-3a3a2c2c9b99";
+    const proposal = { approvalId: selfId, requestId: ids[0], kind: "agent_config", state: "pending", revision: 1, agentRevision: 4, createdAt: 1700000000000, expiresAt: 1800000000000, outcome: null, items: [
+      { key: "displayName", field: "displayName", label: "显示名称", action: "set", tier: "direct", before: "旧名字", after: "新名字" },
+      { key: "modelId", field: "modelId", label: "模型", action: "set", tier: "confirm", before: "fixture.model", after: "fixture.other" },
+    ] };
+    const { h } = await open({ taskId: ids[0]!, tasks: [task(ids[0]!, "waiting_for_approval", { attention: "confirm", selfApprovals: [proposal] })] });
+    const card = cls(h, "action-needed")[0];
+    for (const t of ["Agent 提议修改自己的配置", "版本 4", "显示名称", "旧名字 → 新名字", "无需确认", "模型", "fixture.model → fixture.other", "需要你确认"]) expect(card.textContent).toContain(t);
+    expect(card.textContent).not.toContain("暂时没有待确认");
+    expect(labels(h)).toContain("批准"); expect(labels(h)).toContain("拒绝");
+    h.button("批准").click(); await flush();
+    const sent = h.calls.find((c: any) => c.path.endsWith("/approvals/" + selfId) && c.options?.method === "POST");
+    const payload = typeof sent!.options.body === "string" ? JSON.parse(sent!.options.body) : sent!.options.body;
+    expect(payload).toEqual({ expectedRevision: 1, decision: "approve" });
+  });
+  test("a proposal that outlives the run is still decidable from a completed task", async () => {
+    const proposal = { approvalId: "7d0c1f0e-5e3b-4a39-8f5d-3a3a2c2c9b98", requestId: ids[0], kind: "agent_skills", state: "pending", revision: 1, agentRevision: 2, createdAt: 1, expiresAt: 1800000000000, outcome: null,
+      items: [{ key: "skills+:calc", field: "skills", label: "技能：calc", action: "add", tier: "confirm", before: "（无）", after: "calc @ aaaaaaaaaaaa" }] };
+    const { h } = await open({ taskId: ids[0]!, tasks: [task(ids[0]!, "completed", { result: { text: "done", completedAt: Date.now() }, selfApprovals: [proposal] })] });
+    expect(text(h)).toContain("Agent 请求修改自己，等你确认"); expect(text(h)).toContain("技能：calc"); expect(labels(h)).toContain("批准");
+  });
   test("account: connect guidance, a link to 我的账号 and 恢复", async () => {
     const { h } = await open({ taskId: ids[0]!, tasks: [task(ids[0]!, "waiting_for_account", { attention: "account" })] });
     const card = cls(h, "action-needed")[0]; expect(card.textContent).toContain("连接你的"); expect(card.textContent).toContain("DWS"); expect(card.textContent).toContain("我的账号"); expect(labels(h)).toContain("恢复");

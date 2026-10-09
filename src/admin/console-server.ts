@@ -104,6 +104,7 @@ import {
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
+import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
 import { ASSISTANT_FIELDS } from "./agent-change.ts";
 import { ASSISTANT_MAX_HISTORY, ASSISTANT_MAX_TEXT } from "./agent-assistant.ts";
@@ -176,7 +177,7 @@ function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", s
   };
 }
 function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
-  const call = workerAgentCall(workers, "PATCH", "");
+  const call = workerAgentCall(workers, "POST", "/self-apply");
   return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
 function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
@@ -198,6 +199,18 @@ const assistantApplySchema = z.object({
   source: z.enum(["assistant", "restore"]),
   restoredFrom: z.number().int().positive().optional(),
 }).strict();
+/**
+ * Host-internal write of an Agent's own configuration from a personal run (parent -> owner worker). Same classification
+ * and acknowledgement rules as the assistant apply; audited with source "self" and the approving user as actor.
+ */
+const selfApplySchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  patch: z.record(z.string(), z.unknown()).refine(value => Object.keys(value).length > 0, "patch must not be empty"),
+  acknowledged: z.array(z.string().max(500)).max(200).default([]),
+  actor: z.string().min(1).max(200),
+  dryRun: z.boolean().default(false),
+}).strict();
+const SELF_APPLY_FIELDS: readonly string[] = [...SELF_CONFIG_KEYS, "skills"];
 const assistantMessageSchema = z.object({
   expectedRevision: z.number().int().positive(),
   messages: z.array(z.object({
@@ -1533,6 +1546,20 @@ async function routeRequest(
       ...(body.restoredFrom === undefined ? {} : { restoredFrom: body.restoredFrom }),
     });
     return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
+  }
+  const agentSelfApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/self-apply$/u);
+  if (agentSelfApply !== null && request.method === "POST") {
+    const body = selfApplySchema.parse(await requestBody(request));
+    const disallowed = Object.keys(body.patch).filter(key => !SELF_APPLY_FIELDS.includes(key));
+    if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
+    const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
+      .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
+    const agentId = decodeURIComponent(agentSelfApply[1]!);
+    if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
+    const result = admin.applyAgentAssistantPatch({
+      agentId, expectedRevision: body.expectedRevision, patch, acknowledged: body.acknowledged, source: "self", actor: body.actor,
+    });
+    return jsonResponse(200, { revision: result.agent.revision, items: result.items });
   }
   const agentAssistantMessage = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/assistant\/message$/u);
   if (agentAssistantMessage !== null && request.method === "POST") {

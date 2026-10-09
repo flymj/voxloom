@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { agentServiceProfileSchema, type AgentServiceProfile } from "../../domain.ts";
 import type { MessagePart } from "./collaboration-store.ts";
+import type { SelfApprovalView } from "./self-approvals.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
 
@@ -34,6 +35,11 @@ export interface PersonalTaskView {
   /** Sourced from Runtime/service, never inferred by this HTTP controller. */
   status: "waiting_for_account" | "waiting_for_approval" | "waiting_for_input" | "queued" | "running" | "completed" | "failed" | "cancelled" | "unknown" | "unavailable";
   approvals: PersonalApprovalView[];
+  /**
+   * Owner approvals of capability-widening changes the Agent proposed to itself (config, skills), with the host-rendered
+   * field diff. Detail views only; absent when there are none. Decided over the same approvals route as `approvals`.
+   */
+  selfApprovals?: SelfApprovalView[] | undefined;
   input: string;
   /** The Runtime's question, only while `status` is `waiting_for_input`; otherwise null. Never a ref or digest. */
   question: string | null;
@@ -286,6 +292,16 @@ const taskRequest = z.object({
   accountPins: z.array(pin).max(2).refine(value => new Set(value.map(item => item.provider)).size === value.length),
   audience: z.literal("private"), createdAt: integer, revision: positive, revokedAt: integer.nullable(),
 }).strict() satisfies z.ZodType<PersonalTaskRequest>;
+const selfApproval = z.object({
+  approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.enum(["agent_config", "agent_skills"]),
+  state: z.enum(["pending", "approved", "applied", "rejected", "expired", "stale", "failed"]), revision: positive, agentRevision: positive,
+  items: z.array(z.object({
+    key: z.string().min(1).max(200), field: z.string().min(1).max(64), label: z.string().min(1).max(200),
+    action: z.enum(["set", "add", "change", "remove"]), tier: z.enum(["direct", "confirm"]),
+    before: z.string().min(1).max(1_200), after: z.string().min(1).max(1_200),
+  }).strict()).min(1).max(64),
+  createdAt: integer, expiresAt: integer, outcome: z.string().min(1).max(200).nullable(),
+}).strict() satisfies z.ZodType<SelfApprovalView>;
 const approval = z.object({
   operationId: personalUuidSchema, requestId: personalUuidSchema, actionId, digest, provider,
   bindingGeneration: positive.nullable(), approvalClass: z.enum(["admission", "caller_exact"]),
@@ -315,7 +331,7 @@ export const personalTaskSchema = z.object({
   request: taskRequest,
   status: z.enum(["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"]),
   // Bounded owner-private review batch. Larger histories need a future explicit pagination contract.
-  approvals: z.array(approval).max(100), input: taskInput,
+  approvals: z.array(approval).max(100), selfApprovals: z.array(selfApproval).max(20).optional(), input: taskInput,
   question: z.string().min(1).max(6_000).nullable(),
   result: z.object({ text: z.string().min(1).max(RESULT_TEXT_MAX)
     .refine(value => value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)), completedAt: integer }).strict().nullable(),
@@ -335,6 +351,7 @@ export const personalTaskSchema = z.object({
     }).strict()).max(200).optional(),
   }).strict().optional(),
 }).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
+  && (value.selfApprovals ?? []).every(item => item.requestId === value.request.requestId)
   && (value.question === null || value.status === "waiting_for_input")
   && (value.result === null || value.status === "completed")
   && value.attention === taskAttention(value.status)) satisfies z.ZodType<PersonalTaskView>;

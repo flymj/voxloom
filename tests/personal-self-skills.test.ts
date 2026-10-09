@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { invokeAgentSkills, type InvokeAgentSkills } from "../src/accounts/personal-tools/self-skills.ts";
+import type { SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
 import type { SkillsExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
@@ -54,7 +55,7 @@ describe("invokeAgentSkills gates", () => {
     expect(await out.result).toEqual({ current_revision: 4 });
   });
   test("worker responses map to stable codes; option absent is unavailable", async () => {
-    const outcome = (status: number, body: unknown) => run(request(), "enable", async () => ({ status, body })).then(r => r.result);
+    const outcome = (status: number, body: unknown) => run(request(), "install", async () => ({ status, body })).then(r => r.result);
     await expect(outcome(409, { code: "revision_conflict" })).rejects.toMatchObject({ code: "self_stale_revision" });
     await expect(outcome(404, {})).rejects.toMatchObject({ code: "self_unavailable" });
     await expect(outcome(400, {})).rejects.toMatchObject({ code: "self_failed" });
@@ -74,7 +75,7 @@ function stub() {
   };
   return { state, link };
 }
-function fixture(options: { invokeAgentSkills?: InvokeAgentSkills; owner?: string } = {}) {
+function fixture(options: { invokeAgentSkills?: InvokeAgentSkills; updateAgent?: SelfUpdateAgent; owner?: string } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-self-skills-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
@@ -86,6 +87,7 @@ function fixture(options: { invokeAgentSkills?: InvokeAgentSkills; owner?: strin
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(options.invokeAgentSkills === undefined ? {} : { invokeAgentSkills: options.invokeAgentSkills }),
+    ...(options.updateAgent === undefined ? {} : { updateAgent: options.updateAgent }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     execution: { paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId), executor: { link: () => s.link, boundaryVerified: () => true } },
   });
@@ -103,12 +105,15 @@ function fixture(options: { invokeAgentSkills?: InvokeAgentSkills; owner?: strin
 describe("host_skills through the service port", () => {
   test("owner install and enable forward the tracked identity and leave keys-only notes; info and list leave none", async () => {
     const calls: unknown[] = [];
-    const f = fixture({ invokeAgentSkills: async (...p) => { calls.push(p); return { status: 200, body: { agent_revision: 2, current_revision: 2 } }; } });
+    const f = fixture({
+      invokeAgentSkills: async (...p) => { calls.push(p); return { status: 200, body: p[2].operation === "list" ? { current_revision: 1, skills: [], latest_selected: [] } : { agent_revision: 2, current_revision: 2 } }; },
+      updateAgent: async () => ({ status: 200, body: { revision: 2 } }),
+    });
     const { id, port, agent } = await f.start();
     await port.invoke("info", {}, ctx("c0"));
     await port.invoke("list", {}, ctx("c1"));
     await port.invoke("install", { source: "https://example.invalid/private-skills.git" }, ctx("c2"));
-    await port.invoke("enable", { names: ["x"], expected_revision: 1 }, ctx("c3"));
+    await port.invoke("enable", { names: [], expected_revision: 1 }, ctx("c3"));
     expect(calls[2]).toEqual([A, agent.agentId, { context: { subject_revision: agent.revision, session_id: `personal:${id}`, run_id: "run-1", call_id: "c2" }, operation: "install", args: { source: "https://example.invalid/private-skills.git" } }]);
     const notes = await f.notes(id);
     expect(notes.map(n => n.detail)).toEqual([
@@ -129,7 +134,7 @@ describe("host_skills through the service port", () => {
     ]);
   });
   test("a stale enable is self_stale_revision and recorded", async () => {
-    const f = fixture({ invokeAgentSkills: async () => ({ status: 409, body: { code: "revision_conflict" } }) });
+    const f = fixture({ invokeAgentSkills: async () => ({ status: 409, body: { code: "revision_conflict" } }), updateAgent: async () => ({ status: 200, body: { revision: 2 } }) });
     const { id, port } = await f.start();
     await expect(port.invoke("enable", { names: [], expected_revision: 1 }, ctx())).rejects.toMatchObject({ code: "self_stale_revision" });
     expect((await f.notes(id)).map(n => n.detail)).toEqual([{ operation: "host_skills.enable", outcome: "refused", code: "self_stale_revision" }]);

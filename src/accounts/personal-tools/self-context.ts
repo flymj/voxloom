@@ -13,6 +13,8 @@ export const ALL_SELF_OPERATIONS = [
   "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
 ] as const;
 export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
+/** Never available to a run another Agent (agent_call) or an external A2A caller started. */
+const CONFIG_WRITES = new Set(["update_config", "host_skills.install", "host_skills.enable"]);
 const OWNER_ONLY = new Set(["update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
 
 export function selfOperationStatuses(input: {
@@ -22,6 +24,7 @@ export function selfOperationStatuses(input: {
   return ALL_SELF_OPERATIONS.map((op): SelfOperationStatus => {
     if (op === "describe") return { op, available: true, code: null };
     if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
+    if (CONFIG_WRITES.has(op) && (input.sourceProvider === "agent" || input.sourceProvider === "a2a")) return { op, available: false, code: "self_delegated_run" };
     if (OWNER_ONLY.has(op) && !input.owned) return { op, available: false, code: "self_not_owner" };
     if (!implemented.has(op)) return { op, available: false, code: "self_unavailable" };
     return { op, available: true, code: null };
@@ -53,6 +56,7 @@ export interface SelfContextInput {
 const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_not_owner: "共享 Agent，只有所有者能修改",
   self_scheduled_run: "定时触发的运行不能修改自己",
+  self_delegated_run: "由其他 Agent 或 A2A 发起的运行不能修改配置或技能",
   self_unavailable: "此部署暂未开放",
 };
 const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方" };
