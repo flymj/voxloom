@@ -105,10 +105,13 @@ import {
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
+import { ASSISTANT_FIELDS } from "./agent-change.ts";
 import { hostSkillsRoute } from "./host-skills-route.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
   AdminKnowledgeSourceError,
+  AdminAssistantFieldError,
+  AdminConfirmationRequiredError,
   AdminRevisionConflictError,
   AdminService,
   AdminTeamError,
@@ -184,6 +187,18 @@ const teamPatchSchema = agentTeamCreateObjectSchema.partial().extend({
 }).strict();
 const agentPatchSchema = agentCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
+}).strict();
+const assistantApplySchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  patch: z.record(z.string(), z.unknown()).refine(value => Object.keys(value).length > 0, "patch must not be empty"),
+  acknowledged: z.array(z.string().max(500)).max(200).default([]),
+  source: z.enum(["assistant", "restore"]),
+  restoredFrom: z.number().int().positive().optional(),
+}).strict();
+const agentRestoreSchema = z.object({
+  revision: z.number().int().positive(),
+  expectedRevision: z.number().int().positive(),
+  acknowledged: z.array(z.string().max(500)).max(200).default([]),
 }).strict();
 const channelCreateSchema = z.object({
   provider: z.enum(["dingtalk", "feishu", "workbench", "pzone"]).default("dingtalk"),
@@ -1259,6 +1274,12 @@ async function handleRequest(
     if (error instanceof RoutineServiceError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
+    if (error instanceof AdminAssistantFieldError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message, fields: error.fields });
+    }
+    if (error instanceof AdminConfirmationRequiredError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message, items: error.items });
+    }
     if (error instanceof AdminRevisionConflictError) {
       return jsonResponse(409, {
         code: "revision_conflict",
@@ -1455,6 +1476,36 @@ async function routeRequest(
   }
   if (agentA2aToken !== null && request.method === "DELETE") {
     return jsonResponse(200, admin.deleteA2aToken(decodeURIComponent(agentA2aToken[1]!)));
+  }
+  const agentRevisions = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/revisions(?:\/(\d+))?$/u);
+  if (agentRevisions !== null && request.method === "GET") {
+    const agentId = decodeURIComponent(agentRevisions[1]!);
+    if (agentRevisions[2] !== undefined) {
+      return jsonResponse(200, admin.agentView(admin.agentRevision(agentId, Number(agentRevisions[2]))));
+    }
+    const limit = z.coerce.number().int().min(1).max(200).default(50).parse(url.searchParams.get("limit") ?? undefined);
+    return jsonResponse(200, { revisions: admin.listAgentRevisions(agentId, limit) });
+  }
+  const agentAssistantApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/assistant\/apply$/u);
+  if (agentAssistantApply !== null && request.method === "POST") {
+    const body = assistantApplySchema.parse(await requestBody(request));
+    const disallowed = Object.keys(body.patch).filter(key => !(ASSISTANT_FIELDS as readonly string[]).includes(key));
+    if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
+    const result = admin.applyAgentAssistantPatch({
+      agentId: decodeURIComponent(agentAssistantApply[1]!),
+      expectedRevision: body.expectedRevision,
+      patch: Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch)).filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>,
+      acknowledged: body.acknowledged,
+      source: body.source,
+      ...(body.restoredFrom === undefined ? {} : { restoredFrom: body.restoredFrom }),
+    });
+    return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
+  }
+  const agentRestore = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/restore$/u);
+  if (agentRestore !== null && request.method === "POST") {
+    const body = agentRestoreSchema.parse(await requestBody(request));
+    const result = admin.restoreAgentRevision({ agentId: decodeURIComponent(agentRestore[1]!), ...body });
+    return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items, skipped: result.skipped });
   }
   const agentMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)$/u);
   if (agentMatch !== null && request.method === "PATCH") {
