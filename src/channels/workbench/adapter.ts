@@ -31,7 +31,7 @@ import type {
 import { ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import type { CredentialStore } from "../../secrets/credential-store.ts";
-import type { Registry } from "../../storage/registry.ts";
+import { RevisionConflictError, type Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
 import {
@@ -49,6 +49,8 @@ import {
   workbenchImeConfig,
   type WorkbenchImeMode,
 } from "./ime/builtin-ime.ts";
+import type { PrivateTaskDecisionInput, PrivateTaskDecisionRefusal } from "../../accounts/private-task-channel.ts";
+import { WorkbenchPrivateTasks } from "./private-task.ts";
 import {
   parseWorkbenchAgentId,
   WORKBENCH_CONTENT_KEY,
@@ -57,6 +59,7 @@ import {
   WORKBENCH_TEMPLATE_ID,
   WorkbenchHub,
   workbenchConversationId,
+  type WorkbenchLiveState,
   type WorkbenchPushEvent,
   type WorkbenchStoredMessage,
 } from "./model.ts";
@@ -114,6 +117,12 @@ interface ConnectionState {
 interface StreamState {
   conversationId: string;
 }
+
+/** An ordinary conversation counts as "still waiting for its reply" for at most this long after the message was accepted. */
+const BUSY_MAX_MS = 6 * 60 * 60_000;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+/** The worker's way to hand an owner decision to the serve root (set once the private-task IPC is attached). */
+export type WorkbenchPrivateTaskDecider = (input: PrivateTaskDecisionInput) => Promise<"ok" | PrivateTaskDecisionRefusal>;
 
 function templateDigest(templateId: string, contentKey: string): string {
   return createHash("sha256")
@@ -245,6 +254,10 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #connections = new Map<string, ConnectionState>();
   readonly #health = new Map<string, ChannelHealth>();
   readonly #streams = new Map<string, StreamState>();
+  /** Conversations whose last accepted message has not produced output yet; in memory, restored into every snapshot. */
+  readonly #busy = new Map<string, { label: string; since: number }>();
+  #privateTasks: WorkbenchPrivateTasks | null = null;
+  #decider: WorkbenchPrivateTaskDecider | null = null;
   #server: ReturnType<typeof Bun.serve> | null = null;
   #accountHttp: AccountHttp | null = null;
   #origin = "";
@@ -269,6 +282,27 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
 
   openUrl(): string | null {
     return this.#openUrl;
+  }
+
+  /**
+   * The account worker's private-task delivery handler: persists into this tenant's registry and pushes to the open
+   * conversation. Null when the adapter has no registry (nothing to persist into).
+   */
+  privateTaskSink(): WorkbenchPrivateTasks | null {
+    const registry = this.#registry;
+    if (registry === undefined) return null;
+    this.#privateTasks ??= new WorkbenchPrivateTasks({
+      store: registry.workbenchPrivate(), hub: this.hub, now: this.#now,
+      conversationAvailable: (connectionId, conversationId) => {
+        try { this.#requireConversation(connectionId, conversationId); return this.#connections.has(connectionId); } catch { return false; }
+      },
+      onOutput: (conversationId) => { this.#busy.delete(conversationId); },
+    });
+    return this.#privateTasks;
+  }
+
+  setPrivateTaskDecider(decider: WorkbenchPrivateTaskDecider | null): void {
+    this.#decider = decider;
   }
 
   async connect(connection: ChannelConnection): Promise<void> {
@@ -443,7 +477,10 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         ? {}
         : { generationMeta: input.generationMeta }),
     });
-    if (input.final) this.#streams.delete(input.streamId);
+    if (input.final) {
+      this.#streams.delete(input.streamId);
+      this.#busy.delete(stream.conversationId);
+    }
   }
 
   async send(
@@ -452,6 +489,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   ): Promise<SendReceipt> {
     this.#active(target.connectionId);
     const providerMessageId = crypto.randomUUID();
+    this.#busy.delete(target.conversationId);
     this.hub.publish({
       type: "message",
       conversationId: target.conversationId,
@@ -465,6 +503,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     this.#active(input.target.connectionId);
     const providerMessageId = crypto.randomUUID();
+    this.#busy.delete(input.target.conversationId);
     this.hub.publish({
       type: "finalized",
       conversationId: input.target.conversationId,
@@ -487,6 +526,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   }
 
   announcePeer(conversationId: string, input: WorkbenchPeerAnnouncement): void {
+    this.#busy.delete(conversationId);
     this.hub.publish({
       type: "peer",
       conversationId,
@@ -533,6 +573,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       senderId,
       senderDisplayName,
     });
+    this.#busy.set(input.conversationId, { label: "正在思考", since: now });
     this.hub.publish({
       type: "status",
       conversationId: input.conversationId,
@@ -761,6 +802,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       this.#requireConversation(connectionId, conversationId);
       return jsonResponse(200, {
         messages: this.#messages(connectionId, conversationId),
+        ...this.#live(connectionId, conversationId),
       });
     }
     if (messages !== null && request.method === "POST") {
@@ -778,6 +820,18 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       });
       return jsonResponse(202, result);
     }
+    const decision = path.match(
+      /^\/api\/workbench\/v1\/conversations\/([^/]+)\/private-tasks\/([^/]+)\/approvals\/([^/]+)$/u,
+    );
+    if (decision !== null && request.method === "POST") {
+      return await this.#decideApproval(request, connectionId, decodeURIComponent(decision[1]!), decodeURIComponent(decision[2]!), decodeURIComponent(decision[3]!));
+    }
+    const taskMode = path.match(
+      /^\/api\/workbench\/v1\/conversations\/([^/]+)\/task-mode$/u,
+    );
+    if (taskMode !== null && request.method === "POST") {
+      return await this.#setTaskMode(request, connectionId, decodeURIComponent(taskMode[1]!));
+    }
     const events = path.match(
       /^\/api\/workbench\/v1\/conversations\/([^/]+)\/events$/u,
     );
@@ -787,6 +841,57 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       return this.#sse(connectionId, conversationId, request.signal);
     }
     return jsonResponse(404, { code: "not_found", message: "Not found." });
+  }
+
+  /**
+   * The signed-in owner's decision on an approval card of a private task. Only an account worker (reached through the cookie
+   * proxy) serves it; the root bearer never does. The conversation must be this account's own enabled private-task
+   * conversation and the card must be one this worker delivered and that is still waiting. The decision then goes to the
+   * serve root, which checks the task's intake again before anything is recorded.
+   */
+  async #decideApproval(request: Request, connectionId: string, conversationId: string, requestId: string, approvalId: string): Promise<Response> {
+    if (!this.#accountWorker || this.#registry === undefined) throw new AccountHttpError(404, "not_found", "Not found.");
+    this.#requireConversation(connectionId, conversationId);
+    const installation = this.#registry.findInstallation("workbench", connectionId, conversationId);
+    if (installation === null || installation.taskMode !== "private_task") throw new AccountHttpError(404, "not_found", "Not found.");
+    if (!UUID_PATTERN.test(requestId) || approvalId === "" || approvalId.length > 128) throw new AccountHttpError(404, "not_found", "Not found.");
+    const body = await readAccountJson(request) as { decision?: unknown; expectedRevision?: unknown };
+    const decision = body.decision === "approve" || body.decision === "reject" ? body.decision : null;
+    const revision = typeof body.expectedRevision === "number" && Number.isSafeInteger(body.expectedRevision) && body.expectedRevision >= 1 ? body.expectedRevision : null;
+    if (decision === null || revision === null) throw new AccountHttpError(400, "invalid_request", "decision and expectedRevision are required.");
+    const card = this.#registry.workbenchPrivate().approval(connectionId, conversationId, approvalId);
+    if (card === null || card.requestId !== requestId) throw new AccountHttpError(404, "not_found", "Not found.");
+    if (card.state !== "pending") throw new AccountHttpError(409, "approval_decided", "This confirmation has already been handled.");
+    const decider = this.#decider;
+    if (decider === null) throw new AccountHttpError(503, "decision_unavailable", "Decisions are unavailable right now.");
+    const answer = await decider({ conversationId, requestId, approvalId, decision, expectedRevision: revision });
+    if (answer === "ok") return jsonResponse(202, { accepted: true });
+    if (answer === "decision_not_found") throw new AccountHttpError(404, "not_found", "Not found.");
+    if (answer === "decision_conflict") throw new AccountHttpError(409, "approval_decided", "This confirmation has already been handled.");
+    if (answer === "decision_invalid") throw new AccountHttpError(400, "invalid_request", "The decision could not be accepted.");
+    throw new AccountHttpError(503, "decision_unavailable", "Decisions are unavailable right now.");
+  }
+
+  /** The owner's 私有任务 switch for one conversation: the installation task-mode write the Console route performs, in this tenant's registry. */
+  async #setTaskMode(request: Request, connectionId: string, conversationId: string): Promise<Response> {
+    if (!this.#accountWorker || this.#registry === undefined) throw new AccountHttpError(404, "not_found", "Not found.");
+    this.#requireConversation(connectionId, conversationId);
+    const installation = this.#registry.findInstallation("workbench", connectionId, conversationId);
+    if (installation === null) throw new AccountHttpError(404, "not_found", "Not found.");
+    const body = await readAccountJson(request) as { taskMode?: unknown; expectedRevision?: unknown };
+    const mode = body.taskMode === "conversation" || body.taskMode === "private_task" ? body.taskMode : null;
+    if (mode === null || typeof body.expectedRevision !== "number" || !Number.isSafeInteger(body.expectedRevision)) {
+      throw new AccountHttpError(400, "invalid_request", "taskMode and expectedRevision are required.");
+    }
+    try {
+      const updated = this.#registry.setInstallationTaskMode(installation.installationId, mode, body.expectedRevision);
+      return jsonResponse(200, { taskMode: updated.taskMode, installationRevision: updated.revision });
+    } catch (error) {
+      if (error instanceof RevisionConflictError) {
+        throw new AccountHttpError(409, "revision_conflict", "The conversation changed; reload and try again.");
+      }
+      throw error;
+    }
   }
 
   #requireConversation(connectionId: string, conversationId: string): void {
@@ -804,6 +909,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   #threadSummary(connectionId: string, agentId: string): {
     conversationId: string;
     installationId: string | null;
+    taskMode: "conversation" | "private_task";
+    installationRevision: number | null;
     lastMessage: { text: string; direction: string; occurredAt: number } | null;
   } {
     const registry = this.#registry!;
@@ -823,6 +930,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     return {
       conversationId,
       installationId: installation?.installationId ?? null,
+      taskMode: installation?.taskMode ?? "conversation",
+      installationRevision: installation?.revision ?? null,
       lastMessage: lastMessage === null
         ? null
         : { text: lastMessage.text, direction: lastMessage.direction, occurredAt: lastMessage.occurredAt },
@@ -894,6 +1003,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       capabilityPacks: readonly string[];
       conversationId: string;
       installationId: string | null;
+      taskMode: "conversation" | "private_task";
+      installationRevision: number | null;
       lastMessage: { text: string; direction: string; occurredAt: number } | null;
     }>;
     teams: WorkbenchSessionTeam[];
@@ -917,6 +1028,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           capabilityPacks: agent.capabilityPacks,
           conversationId: summary.conversationId,
           installationId: summary.installationId,
+          taskMode: summary.taskMode,
+          installationRevision: summary.installationRevision,
           lastMessage: summary.lastMessage,
         };
       }),
@@ -928,6 +1041,10 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     conversationId: string;
     installationId: string;
     messages: WorkbenchStoredMessage[];
+    taskMode: "conversation" | "private_task";
+    installationRevision: number;
+    busy: WorkbenchLiveState["busy"];
+    task: WorkbenchLiveState["task"];
   } {
     const registry = this.#registry;
     if (registry === undefined) throw new Error("workbench registry is unavailable");
@@ -965,6 +1082,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       conversationId,
       installationId: installation.installationId,
       messages: this.#messages(connectionId, conversationId),
+      taskMode: installation.taskMode,
+      installationRevision: installation.revision,
+      ...this.#live(connectionId, conversationId),
     };
   }
 
@@ -978,8 +1098,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       conversationId,
     );
     if (installation === null) return [];
+    let transcript: WorkbenchStoredMessage[] = [];
     try {
-      return workspaces.open(installation).listConversationMessages()
+      transcript = workspaces.open(installation).listConversationMessages()
         .filter((message) =>
           message.messageType === "text" ||
           message.messageType === "rich_text" ||
@@ -995,8 +1116,54 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           occurredAt: message.occurredAt,
         }));
     } catch {
-      return [];
+      transcript = [];
     }
+    return this.#withPrivate(connectionId, conversationId, installation.agentId, transcript);
+  }
+
+  /**
+   * A private-task conversation also shows what the task delivered (results, questions, failures, approval cards). Those live
+   * in the tenant-local store, never in the workspace transcript, so they are merged here and only here.
+   */
+  #withPrivate(
+    connectionId: string,
+    conversationId: string,
+    agentId: string,
+    transcript: WorkbenchStoredMessage[],
+  ): WorkbenchStoredMessage[] {
+    const registry = this.#registry;
+    if (registry === undefined) return transcript;
+    let rows: ReturnType<ReturnType<Registry["workbenchPrivate"]>["list"]>;
+    try { rows = registry.workbenchPrivate().list(connectionId, conversationId); } catch { return transcript; }
+    if (rows.length === 0) return transcript;
+    const actorDisplayName = registry.getAgent(agentId)?.displayName ?? "";
+    const privateMessages = rows.map((row): WorkbenchStoredMessage => ({
+      messageId: `private:${row.itemKey}`,
+      direction: "assistant",
+      actorId: agentId,
+      actorDisplayName,
+      text: row.text,
+      messageType: row.kind === "approval" ? "approval_card" : "text",
+      occurredAt: row.occurredAt,
+      ...(row.card === null ? {} : { card: row.card }),
+    }));
+    // Stable merge: the transcript keeps its order, private rows slot in by time.
+    return [...transcript, ...privateMessages]
+      .map((message, index) => ({ message, index }))
+      .sort((a, b) => a.message.occurredAt - b.message.occurredAt || a.index - b.index)
+      .map((item) => item.message);
+  }
+
+  /** What the conversation is doing now, for a snapshot: a waiting ordinary reply and/or a running private task. */
+  #live(connectionId: string, conversationId: string): WorkbenchLiveState {
+    let busy = this.#busy.get(conversationId) ?? null;
+    if (busy !== null && this.#now() - busy.since > BUSY_MAX_MS) {
+      this.#busy.delete(conversationId);
+      busy = null;
+    }
+    let task: WorkbenchLiveState["task"] = null;
+    try { task = this.#registry?.workbenchPrivate().currentTask(connectionId, conversationId) ?? null; } catch { task = null; }
+    return { busy, task };
   }
 
   #conversationTitle(conversationId: string): string {
@@ -1017,6 +1184,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       type: "snapshot",
       conversationId,
       messages: this.#messages(connectionId, conversationId),
+      ...this.#live(connectionId, conversationId),
     });
     const connected = encoder.encode(": connected\n\n");
     // Preserve complete startup history, but match the gateway's 16 MiB cap.

@@ -919,7 +919,8 @@ describe("workbench intake through the coordinator", () => {
     expect(view).toMatchObject({ state: "settled", outcome: "task", userId: U1, provider: "workbench", connectionScope: `workbench:wb:${U1}` });
     const task = await f.service.task(U1, view.requestId!);
     expect(task.request.source).toMatchObject({ provider: "workbench", connectionScope: `workbench:wb:${U1}`, conversationId: "wb-cid" });
-    expect(f.deliveries(id)).toMatchObject([{ kind: "result", targetKind: "direct", audience: "initiator", recipient: { subjectKind: "account", subjectId: U1 } }]);
+    // beside the result, a workbench conversation also gets the running-state delivery (slice W3)
+    expect(f.deliveries(id).filter((d) => d.kind !== "status")).toMatchObject([{ kind: "result", targetKind: "direct", audience: "initiator", recipient: { subjectKind: "account", subjectId: U1 } }]);
     expect(f.bodyOf(id, "result")).toBe("RESULT-WB");
     expect(f.ledger.streamRecord(id)).toBeNull(); // always the legacy, non-streaming exit
     const steps = (await f.service.trace(U1, view.requestId!, { after: 0, limit: 200 })).steps;

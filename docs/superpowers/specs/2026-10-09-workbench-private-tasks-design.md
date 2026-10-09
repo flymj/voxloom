@@ -1,7 +1,7 @@
 ---
 status: design
 date: 2026-10-09
-implementation-status: in-progress
+implementation-status: implemented (W1-W3)
 ---
 
 # Web workbench 私有任务与对话内审批：设计
@@ -72,3 +72,24 @@ workbench 消息成为个人任务，当且仅当：
 - 隐私：个人工具输出不进会话记录、记忆、peer 广播或共享聊天室。
 - 审批在内存：Console 重启后丢失，卡片显示「已过期或已变化」。
 - 账本 schema 9：旧二进制拒绝打开，升级前停止所有实例并备份。
+
+## 实现记录
+
+W3（投递、执行中状态、审批卡片、决定通道、头部开关）已实现，与上文设计的差异和落点如下。
+
+- 持久化：registry schema 61 新增 `workbench_private_messages`（`src/channels/workbench/private-store.ts`），由 worker 侧
+  `WorkbenchPrivateTasks`（`private-task.ts`）唯一写入；`WorkbenchAdapter#messages` 与 SSE 快照把它合并进会话消息（审批卡片以
+  `messageType: "approval_card"` 带 `card`）。投递处理经 `createChannelDeliverySend(..., workbench)` 在 `subjectKind "account"`
+  时走该 sink，不再经 `sendFinalized`；IPC 投递 wire 新增 `kind`、`dedupeKey`、`requestId`、`cardJson`。
+- 账本 schema 10：`outbox.card_json`（随正文在 sent/failed 后清除）与 `decision` 表（`unique(request_id, approval_id)`，
+  `submitDecision` / `claimDecisions` / `settleDecision`，固定结果代码 `approved|rejected|expired|refused`）。
+  `replaceStatusDelivery` 保证每个 request 只保留最新状态（`status:<requestId>`）；正在发送的行不被改写，协调器下一轮再提供。
+- 执行中状态：`since` 取 intake 的 `receivedAt`（整个任务的已用时间）；`step` 取任务轨迹中 `origin = host` 的最新步骤标题，
+  不含 `channel.*` 记账步骤。普通会话：adapter 内存里记录「已接收、尚无输出」，快照带 `busy`，在 message / finalized / 流结束 / peer
+  时清除（上限 6 小时）；原先刷新后页面只能靠下一条 `status` 事件恢复。
+- 审批：同一 `#observe` 每轮检查；工作台不再入队 `approval:<n>` 的编号文本。决定后协调器入队 `decision:<approvalId>` 提示，
+  卡片据此变为「已批准 / 已拒绝 / 已过期或已变化」；任务结束时仍未决定的卡片由 worker 标为已过期。批准自我配置但写入因 Agent 已变化
+  或失败而未生效时，同样记为「已过期或已变化」。一个审批只能被决定一次（账本唯一键）；卡片版本过期后需在 Console「我的任务」处理。
+- 头部开关：Console 的 task-mode 路由在另一个源（47821），工作台页面无法跨源调用，所以在 worker 的工作台叶子上提供
+  `POST /api/workbench/v1/conversations/:cid/task-mode`，对该账号租户 registry 做同一个 `setInstallationTaskMode`（带 revision 校验）。
+- 未做：流式输出；审批持久化（仍在内存，Console 重启后卡片显示「已过期或已变化」）。

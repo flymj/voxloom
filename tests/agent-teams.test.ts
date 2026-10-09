@@ -64,8 +64,8 @@ test("migrates a v59 registry to v60 and the new tables accept teams", () => {
   legacy.exec("DROP TABLE agent_team_members; DROP TABLE agent_teams; UPDATE schema_meta SET version=59 WHERE singleton=1;");
   legacy.close();
   const upgraded = open(path);
-  expect(REGISTRY_SCHEMA_VERSION).toBe(60);
-  expect(upgraded.schemaVersion()).toBe(60);
+  expect(REGISTRY_SCHEMA_VERSION).toBe(61);
+  expect(upgraded.schemaVersion()).toBe(61);
   expect(upgraded.listAgents()).toHaveLength(1);
   expect(upgraded.createTeam({ name: "After", coordinator: ref("c"), members: [] }).revision).toBe(1);
 });

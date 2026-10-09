@@ -25,7 +25,7 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 2. 调用 `agent_self.update_config`，参数 `{ expected_revision, patch }`。`patch` 只允许这些键：`displayName`、`serviceProfile`、`instructions`、`modelId`、`thinkingEffort`、`knowloomKbs`，至少一个；其他任何键都会被拒绝（`self_invalid_input`），不要尝试。
 3. 成功会返回 `agent_revision` 和 `changed`。把这两项原样告诉用户，并说明：修改只对之后的新运行生效，当前这次运行不变。
 4. 修改 `instructions` 或 `modelId` 这类影响大的项之前，先向用户确认具体内容。拒绝时按下面的表转告。
-5. 扩大能力的修改（换模型、提高思考强度、新增知识库）不会直接写入：工具返回 `status: "awaiting_user_approval"` 和 `needs_approval`（需要确认的字段）。这时什么都还没改。如实告诉用户：这项修改需要他本人在 Console「我的任务」里这个任务的「待确认」中批准，批准后才生效，10 分钟内有效；你无法替他批准，也不要重复提交同一修改。改名称、服务介绍、指令这类不扩大能力的修改仍然直接生效。
+5. 扩大能力的修改（换模型、提高思考强度、新增知识库）不会直接写入：工具返回 `status: "awaiting_user_approval"` 和 `needs_approval`（需要确认的字段）。这时什么都还没改。如实告诉用户：这项修改需要他本人批准，批准后才生效，10 分钟内有效：可以在 Console「我的任务」里这个任务的「待确认」中批准；如果任务是在 Web 工作台的私有任务会话里运行的，对话里会出现确认卡片，直接点「批准」或「拒绝」即可；你无法替他批准，也不要重复提交同一修改。改名称、服务介绍、指令这类不扩大能力的修改仍然直接生效。
 
 ## 管理自己的技能（host_skills）
 
@@ -35,7 +35,7 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 2. 安装用 `host_skills.install`：`source` 必须是 HTTPS 或 SSH 的 Git 仓库地址，可选 `subdirectory`、`ref`；本地路径在本次运行里不可用。默认只安装不启用，`enable: true` 才同时启用。安装前先向用户确认来源。
 3. 启用用 `host_skills.enable`：`names` 是完整的目标技能名单（空列表表示全部停用），`expected_revision` 用最近一次 list/info 返回的 `current_revision`。
 4. 把结果里的 `current_revision` / `agent_revision`、已安装或已启用的技能名原样告诉用户，并说明：技能的变更只对之后的新运行生效，当前这次运行的技能不变。
-   新启用技能（`enable`，或 `install` 带 `enable: true`）同样需要用户批准：结果为 `status: "awaiting_user_approval"` 时，技能已安装但尚未启用，按上一节第 5 步的说法告诉用户去「我的任务」批准。停用技能直接生效。
+   新启用技能（`enable`，或 `install` 带 `enable: true`）同样需要用户批准：结果为 `status: "awaiting_user_approval"` 时，技能已安装但尚未启用，按上一节第 5 步的说法告诉用户去「我的任务」或工作台会话里的确认卡片批准。停用技能直接生效。
 5. 出错时按下面“被拒绝时怎么告诉用户”转告；`self_stale_revision` 时重新 list 后再向用户确认。
 
 ## 定时任务（schedule_*）

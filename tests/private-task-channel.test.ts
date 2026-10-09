@@ -12,9 +12,10 @@ import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { ChannelTaskLedger, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
 import {
-  createWorkerDeliveryHandler, createWorkerIntakePort, handlePrivateTaskIntake, PrivateTaskParentLink,
+  attachWorkerPrivateTask, createWorkerDeliveryHandler, createWorkerIntakePort, handlePrivateTaskIntake, PrivateTaskParentLink,
 } from "../src/accounts/private-task-channel.ts";
 import { ChannelSendError, type MessageTarget } from "../src/channels/contracts.ts";
+import { PrivateTaskSendRejected } from "../src/dispatch/private-task-delivery.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const c of cleanups.splice(0).reverse()) { try { c(); } catch { /* closed */ } } });
@@ -345,4 +346,112 @@ test("worker IPC retains image bytes and rejects malformed image input", () => {
   expect(f.ask(f.input({ images: [image] }))).toMatchObject({ result: "ok" });
   expect(f.ledger.claimIntake("image-test", { limit: 1, staleAfterMs: 1000 })[0]?.images).toEqual([image]);
   expect(f.ask(f.input({ images: [{ ...image, dataBase64: "invalid" }] }))).toMatchObject({ result: "refused" });
+});
+
+describe("workbench delivery and decisions over the worker IPC", () => {
+  const REQUEST = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const taskIntake = (f: ReturnType<typeof fixture>, over: Partial<SubmitIntakeInput> = {}, requestId = REQUEST, userId = f.accountId) => {
+    const { intakeId } = f.ledger.submitIntake(f.workbenchInput(over));
+    f.ledger.claimIntake("t", { limit: 5, staleAfterMs: 1000 });
+    f.ledger.settleIntake("t", intakeId, { outcome: "task", userId, requestId });
+    return intakeId;
+  };
+  const link = (f: ReturnType<typeof fixture>, allowed = true) => {
+    const replies: Array<Record<string, unknown>> = [];
+    const parent = new PrivateTaskParentLink({ ...f.ctx(allowed), ledger: () => f.ledger, send: m => { replies.push(m as Record<string, unknown>); } });
+    cleanups.push(() => parent.stop());
+    const decide = (input: Record<string, unknown>, id = "d1") => { replies.length = 0; parent.handle({ type: "private_task_decision", requestId: id, input }); return replies[0]!; };
+    return { parent, decide, replies };
+  };
+  const input = (f: ReturnType<typeof fixture>, over: Record<string, unknown> = {}) => ({ conversationId: "wbc", requestId: REQUEST, approvalId: "ap1", decision: "approve", expectedRevision: 2, ...over });
+
+  test("the root records a decision for the worker's own workbench task and nothing else", () => {
+    const f = fixture(); taskIntake(f);
+    const { decide } = link(f);
+    expect(decide(input(f))).toEqual({ type: "private_task_decision_result", requestId: "d1", result: "ok" });
+    expect(f.ledger.listDecisions({ requestId: REQUEST })).toMatchObject([{ userId: f.accountId, conversationId: "wbc", approvalId: "ap1", decision: "approve", expectedRevision: 2, state: "queued" }]);
+    // the same decision again is idempotent; a different one for the same approval is a conflict
+    expect(decide(input(f))).toMatchObject({ result: "ok" });
+    expect(decide(input(f, { decision: "reject" }))).toMatchObject({ result: "refused", code: "decision_conflict" });
+    expect(f.ledger.listDecisions({ requestId: REQUEST })).toHaveLength(1);
+  });
+
+  test("another conversation, an unknown or foreign request, another account's task and a DingTalk task are refused with nothing recorded", () => {
+    const f = fixture(); taskIntake(f);
+    const { decide } = link(f);
+    expect(decide(input(f, { conversationId: "elsewhere" }))).toMatchObject({ result: "refused", code: "decision_not_found" });
+    expect(decide(input(f, { requestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }))).toMatchObject({ result: "refused", code: "decision_not_found" });
+    // a task of another account that happens to sit in this ledger (the ledger is shared by every worker)
+    const g = fixture();
+    const foreign = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    taskIntake(g, {}, foreign, OTHER);
+    const viaG = link({ ...g, ledger: g.ledger } as never);
+    expect(viaG.decide(input(g, { requestId: foreign }))).toMatchObject({ result: "refused", code: "decision_not_found" });
+    // a DingTalk task of the same account
+    const dingtalk = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const { intakeId } = f.ledger.submitIntake(f.input({ messageId: "dt-1" }));
+    f.ledger.claimIntake("t", { limit: 5, staleAfterMs: 1000 });
+    f.ledger.settleIntake("t", intakeId, { outcome: "task", userId: f.accountId, requestId: dingtalk });
+    expect(decide(input(f, { requestId: dingtalk, conversationId: "g1" }))).toMatchObject({ result: "refused", code: "decision_not_found" });
+    expect(f.ledger.listDecisions({ requestId: REQUEST })).toEqual([]);
+    expect(g.ledger.listDecisions({ requestId: foreign })).toEqual([]);
+  });
+
+  test("malformed input, a stopped worker and a message naming extra fields are refused with fixed codes", () => {
+    const f = fixture(); taskIntake(f);
+    const { decide } = link(f);
+    expect(decide(input(f, { decision: "maybe" }))).toMatchObject({ result: "refused", code: "decision_invalid" });
+    expect(decide(input(f, { expectedRevision: 0 }))).toMatchObject({ result: "refused", code: "decision_invalid" });
+    expect(decide(input(f, { requestId: "not-a-uuid" }))).toMatchObject({ result: "refused", code: "decision_invalid" });
+    expect(decide({ ...input(f), userId: OTHER })).toMatchObject({ result: "refused", code: "decision_invalid" });
+    expect(link(f, false).decide(input(f))).toMatchObject({ result: "refused", code: "decision_unavailable" });
+    expect(f.ledger.listDecisions({ requestId: REQUEST })).toEqual([]);
+  });
+
+  test("the worker's port round-trips the root's answer, times out as unavailable and refuses after close", async () => {
+    const f = fixture(); taskIntake(f);
+    const listeners: Array<(m: unknown) => void> = [];
+    // the root's replies go back down to the worker's listener
+    const root = new PrivateTaskParentLink({ ...f.ctx(), ledger: () => f.ledger, send: m => { for (const l of listeners) l(m); } });
+    cleanups.push(() => root.stop());
+    const ipc = { connected: true, send: (m: unknown) => { root.handle(m); return true; }, on: (event: string, l: (m: unknown) => void) => { if (event === "message") listeners.push(l); }, removeListener: () => {} };
+    const worker = attachWorkerPrivateTask({ send: async () => ({ providerMessageId: "x", mode: "proactive" }) } as never, ipc as never, { timeoutMs: 40 });
+    expect(await worker.decide({ conversationId: "wbc", requestId: REQUEST, approvalId: "ap1", decision: "reject", expectedRevision: 3 })).toBe("ok");
+    expect(await worker.decide({ conversationId: "elsewhere", requestId: REQUEST, approvalId: "ap1", decision: "reject", expectedRevision: 3 })).toBe("decision_not_found");
+    const silent = attachWorkerPrivateTask({ send: async () => ({ providerMessageId: "x", mode: "proactive" }) } as never, { connected: true, send: () => true, on: () => {}, removeListener: () => {} } as never, { timeoutMs: 20 });
+    expect(await silent.decide({ conversationId: "wbc", requestId: REQUEST, approvalId: "ap1", decision: "reject", expectedRevision: 3 })).toBe("decision_unavailable");
+    silent.close();
+    expect(await silent.decide({ conversationId: "wbc", requestId: REQUEST, approvalId: "ap1", decision: "reject", expectedRevision: 3 })).toBe("decision_unavailable");
+    worker.close();
+  });
+
+  test("a workbench account delivery goes to the worker's workbench sink with its kind, key, task and card, never to the channel adapter", async () => {
+    const f = fixture(); const intakeId = taskIntake(f);
+    const card = JSON.stringify({ kind: "approval", approvalId: "ap1" });
+    f.ledger.enqueueDelivery({ intakeId, requestId: REQUEST, dedupeKey: "approval:ap1", kind: "approval_needed", audience: "conversation", text: "fallback", cardJson: card });
+    const sink: unknown[] = []; const channelSends: unknown[] = [];
+    let parent!: PrivateTaskParentLink;
+    const handler = createWorkerDeliveryHandler({ send: async (t) => { channelSends.push(t); return { providerMessageId: "x", mode: "proactive" } as never; } }, m => { parent.handle(m); }, undefined,
+      { deliver: input => { sink.push(input); } });
+    parent = new PrivateTaskParentLink({ ...f.ctx(), ledger: () => f.ledger, pump: { pollMs: 60_000 }, send: m => { handler(m); } });
+    cleanups.push(() => parent.stop());
+    parent.startPump(); await parent.tick();
+    expect(channelSends).toEqual([]);
+    expect(sink).toEqual([{ deliveryId: expect.any(String), connectionId: "wb", conversationId: "wbc", kind: "approval_needed", dedupeKey: "approval:ap1", requestId: REQUEST, text: "fallback", cardJson: card }]);
+    expect(f.ledger.listDeliveries({ intakeId })[0]).toMatchObject({ state: "sent" });
+  });
+
+  test("a sink that fails is retried, and one that rejects fails the delivery with a fixed code", async () => {
+    for (const [error, expected] of [[new Error("db locked"), { state: "queued", errorCode: "send_failed" }], [null, { state: "failed", errorCode: "send_rejected" }]] as const) {
+      const f = fixture(); const intakeId = taskIntake(f);
+      f.ledger.enqueueDelivery({ intakeId, requestId: REQUEST, dedupeKey: "result", kind: "result", audience: "initiator", text: "r" });
+      let parent!: PrivateTaskParentLink;
+      const handler = createWorkerDeliveryHandler({ send: async () => { throw new Error("must not send"); } }, m => { parent.handle(m); }, undefined,
+        { deliver: () => { if (error !== null) throw error; throw new PrivateTaskSendRejected("conversation unavailable"); } });
+      parent = new PrivateTaskParentLink({ ...f.ctx(), ledger: () => f.ledger, pump: { pollMs: 60_000 }, send: m => { handler(m); } });
+      cleanups.push(() => parent.stop());
+      parent.startPump(); await parent.tick();
+      expect(f.ledger.listDeliveries({ intakeId })[0]).toMatchObject(expected);
+    }
+  });
 });

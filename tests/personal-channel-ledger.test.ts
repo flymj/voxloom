@@ -704,14 +704,111 @@ describe("schema 9: workbench provider and account subjects", () => {
     expect(upgraded.enqueueDelivery({ intakeId: wb.intakeId, dedupeKey: "r", kind: "result", audience: "initiator", targetKind: "direct", text: "ok" }).created).toBe(true);
     upgraded.close();
     const check = raw(root);
-    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(9);
+    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
     expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(check.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE name LIKE '%_v8'").all()).toEqual([]);
     expect(check.query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master WHERE type='index' AND name IN ('intake_state_received','intake_sender','outbox_ready','stream_record_intake')").get()?.n).toBe(4);
     check.close();
     expect(ledger(root).getIntake(old)?.state).toBe("queued");
   });
-  test("schema version constant is 9", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(9);
+});
+
+describe("schema 10: workbench cards and owner decisions", () => {
+  const workbench = (over: Partial<SubmitIntakeInput> = {}): SubmitIntakeInput => intake({
+    provider: "workbench", hostAccountId: OWNER, connectionId: "wb-conn", installationId: "inst-wb", conversationId: "wb-cid", messageId: "wm-1",
+    sender: { clientId: "wb-conn", corpId: OWNER, subjectKind: "account", subjectId: OWNER, displayName: "Ada" }, ...over,
+  });
+  const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
+  const REQUEST = randomUUID();
+  test("schema version constant is 10", () => {
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(10);
+  });
+  test("a card travels with its delivery and is cleared with the body once sent", () => {
+    const root = tmp(); const l = ledger(root);
+    const { intakeId } = l.submitIntake(workbench());
+    const cardJson = JSON.stringify({ kind: "approval", approvalId: "a1" });
+    const { deliveryId } = l.enqueueDelivery({ intakeId, requestId: REQUEST, dedupeKey: "approval:a1", kind: "approval_needed", audience: "conversation", text: "fallback", cardJson });
+    expect(l.enqueueDelivery({ intakeId, requestId: REQUEST, dedupeKey: "approval:a1", kind: "approval_needed", audience: "conversation", text: "fallback", cardJson })).toEqual({ deliveryId, created: false });
+    expect(code(() => l.enqueueDelivery({ intakeId, requestId: REQUEST, dedupeKey: "approval:a1", kind: "approval_needed", audience: "conversation", text: "fallback", cardJson: JSON.stringify({ kind: "approval", approvalId: "a1", x: 1 }) }))).toBe("CONFLICT");
+    expect(code(() => l.enqueueDelivery({ intakeId, dedupeKey: "bad", kind: "notice", audience: "conversation", text: "t", cardJson: "[1]" }))).toBe("INVALID_INPUT");
+    expect(code(() => l.enqueueDelivery({ intakeId, dedupeKey: "bad2", kind: "notice", audience: "conversation", text: "t", cardJson: "not json" }))).toBe("INVALID_INPUT");
+    const [claimed] = l.claimDeliveries("pump", { hostAccountId: OWNER, limit: 5 });
+    expect(claimed).toMatchObject({ deliveryId, text: "fallback", cardJson });
+    l.settleDelivery("pump", deliveryId, { status: "sent" });
+    const db = raw(root);
+    expect(db.query<{ body: string | null; card_json: string | null }, [string]>("SELECT body, card_json FROM outbox WHERE delivery_id=?").get(deliveryId)).toEqual({ body: null, card_json: null });
+    db.close();
+  });
+  test("the status delivery keeps only the latest state: replaced while queued, re-queued after it was sent, never while being sent", () => {
+    const l = ledger(tmp());
+    const { intakeId } = l.submitIntake(workbench());
+    const put = (state: string) => l.replaceStatusDelivery({ intakeId, requestId: REQUEST, text: state, cardJson: card(state) });
+    const first = put("queued");
+    expect(first.applied).toBe(true);
+    expect(put("running")).toEqual({ deliveryId: first.deliveryId, applied: true });
+    expect(l.listDeliveries({ intakeId }).filter(d => d.dedupeKey === `status:${REQUEST}`)).toHaveLength(1);
+    const [claimed] = l.claimDeliveries("pump", { hostAccountId: OWNER, limit: 5 });
+    expect(claimed).toMatchObject({ kind: "status", text: "running" });
+    expect(JSON.parse(claimed!.cardJson!)).toMatchObject({ state: "running" });
+    expect(put("waiting_for_input")).toEqual({ deliveryId: first.deliveryId, applied: false });
+    l.settleDelivery("pump", first.deliveryId, { status: "sent" });
+    expect(put("waiting_for_input").applied).toBe(true);
+    const [again] = l.claimDeliveries("pump", { hostAccountId: OWNER, limit: 5 });
+    expect(again).toMatchObject({ deliveryId: first.deliveryId, text: "waiting_for_input", attempts: 1 });
+    expect(JSON.parse(again!.cardJson!)).toMatchObject({ state: "waiting_for_input" });
+  });
+  test("decisions: one per approval, idempotent, conflicting repeats refused, claimed once, settled with a fixed code", () => {
+    const l = ledger(tmp());
+    const input = { requestId: REQUEST, approvalId: "ap1", userId: OWNER, conversationId: "wb-cid", decision: "approve" as const, expectedRevision: 1 };
+    const { decisionId, created } = l.submitDecision(input);
+    expect(created).toBe(true);
+    expect(l.submitDecision(input)).toEqual({ decisionId, created: false });
+    expect(code(() => l.submitDecision({ ...input, decision: "reject" }))).toBe("CONFLICT");
+    expect(code(() => l.submitDecision({ ...input, approvalId: "ap2", decision: "maybe" as never }))).toBe("INVALID_INPUT");
+    expect(code(() => l.submitDecision({ ...input, userId: "not-a-uuid", approvalId: "ap3" }))).toBe("INVALID_INPUT");
+    const [row] = l.claimDecisions("console", { limit: 5, staleAfterMs: 60_000 });
+    expect(row).toMatchObject({ decisionId, state: "claimed", requestId: REQUEST, approvalId: "ap1", decision: "approve", expectedRevision: 1, conversationId: "wb-cid" });
+    expect(l.claimDecisions("other", { limit: 5, staleAfterMs: 60_000 })).toEqual([]);
+    expect(code(() => l.settleDecision("other", decisionId, "approved"))).toBe("CONFLICT");
+    expect(code(() => l.settleDecision("console", decisionId, "maybe" as never))).toBe("INVALID_INPUT");
+    l.settleDecision("console", decisionId, "approved");
+    l.settleDecision("console", decisionId, "approved");
+    expect(code(() => l.settleDecision("console", decisionId, "rejected"))).toBe("CONFLICT");
+    expect(l.listDecisions({ requestId: REQUEST })).toMatchObject([{ decisionId, state: "settled", outcome: "approved" }]);
+    // a claim whose owner died is taken over once stale
+    const stale = l.submitDecision({ ...input, approvalId: "ap4" }).decisionId;
+    l.claimDecisions("dead", { limit: 5, staleAfterMs: 1000 });
+    clock += 5000;
+    expect(l.claimDecisions("alive", { limit: 5, staleAfterMs: 1000 }).map(d => d.decisionId)).toEqual([stale]);
+  });
+  for (const version of [9]) test(`a schema ${version} database gains the card column and the decision table, keeping its rows`, () => {
+    const root = tmp(); const l = ledger(root);
+    const { intakeId } = l.submitIntake(workbench());
+    const { deliveryId } = l.enqueueDelivery({ intakeId, dedupeKey: "ack", kind: "ack", audience: "conversation", text: "queued receipt" });
+    l.close();
+    const db = new Database(dbPath(root));
+    db.exec("ALTER TABLE outbox DROP COLUMN card_json; DROP TABLE decision; PRAGMA user_version=9;");
+    db.close();
+    const upgraded = ledger(root);
+    expect(upgraded.getIntake(intakeId)).toMatchObject({ provider: "workbench", state: "queued" });
+    expect(upgraded.listDeliveries({ intakeId })).toMatchObject([{ deliveryId, state: "queued" }]);
+    const card2 = JSON.stringify({ kind: "approval", approvalId: "a9" });
+    expect(upgraded.enqueueDelivery({ intakeId, dedupeKey: "approval:a9", kind: "approval_needed", audience: "conversation", text: "t", cardJson: card2 }).created).toBe(true);
+    expect(upgraded.submitDecision({ requestId: REQUEST, approvalId: "a9", userId: OWNER, conversationId: "wb-cid", decision: "reject", expectedRevision: 2 }).created).toBe(true);
+    upgraded.close();
+    const check = raw(root);
+    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(10);
+    expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    check.close();
+  });
+  test("a settled decision is pruned with old intake; an unsettled one is kept", () => {
+    const l = ledger(tmp());
+    const settled = l.submitDecision({ requestId: REQUEST, approvalId: "s1", userId: OWNER, conversationId: "wb-cid", decision: "approve", expectedRevision: 1 }).decisionId;
+    const open = l.submitDecision({ requestId: REQUEST, approvalId: "s2", userId: OWNER, conversationId: "wb-cid", decision: "approve", expectedRevision: 1 }).decisionId;
+    l.claimDecisions("c", { limit: 1, staleAfterMs: 1000 });
+    l.settleDecision("c", settled, "expired");
+    clock += 10_000;
+    l.prune({ olderThanMs: 1000 });
+    expect(l.listDecisions({ requestId: REQUEST }).map(d => d.decisionId)).toEqual([open]);
   });
 });

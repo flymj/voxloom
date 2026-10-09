@@ -343,3 +343,202 @@ test("search filters teams and standalone Agents together", () => {
   ui.state.filter = "独行"; ui.renderThreads(); html = node("#thread-list").innerHTML;
   expect(html).toContain("独行侠"); expect(html).not.toContain("产品组");
 });
+
+// ---- Private-task running state and approval cards (workbench slice W3) ----
+const wbAgent = { agentId: "a", conversationId: "agent:a", displayName: "A", installationId: "inst-a", taskMode: "private_task", installationRevision: 4 };
+const wbState = (since: number, over: Record<string, unknown> = {}) => ({ requestId: "r1", state: "running", since, step: "个人操作开始 dws.doc.search", ...over });
+const card = (over: Record<string, unknown> = {}) => ({ kind: "approval", requestId: "r1", approvalId: "ap1", approvalKind: "agent_config", revision: 2, expiresAt: Date.now() + 125_000, state: "pending",
+  items: [{ label: "模型", action: "change", tier: "confirm", before: "fixture.model", after: "fixture.other" }, { label: "显示名称", action: "change", tier: "direct", before: "A", after: "B" }], ...over });
+
+test("a running private task shows 任务执行中 with the elapsed time, the latest host step and the usual busy chrome", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [{ messageId: "m", direction: "inbound", actorId: "local-operator", text: "go" }] });
+  ui.applyWorkbenchEvent({ type: "status", phase: "task", requestId: "r1", state: "running", since: Date.now() - 125_000, step: "个人操作开始 dws.doc.search" });
+  ui.renderTranscript();
+  const html = node("#transcript").innerHTML as string;
+  expect(html).toMatch(/任务执行中 · 已用 2 分 \d+ 秒/);
+  expect(html).toContain("个人操作开始 dws.doc.search");
+  expect(html).toContain('class="thinking"');
+  expect(node("#stage-status").textContent).toMatch(/任务执行中 · 已用 2 分/);
+  // under a minute: seconds only
+  ui.applyWorkbenchEvent({ type: "status", phase: "task", requestId: "r1", state: "running", since: Date.now() - 7_000, step: "" });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toMatch(/任务执行中 · 已用 \d+ 秒/);
+  expect(node("#transcript").innerHTML).not.toContain("thinking-step");
+});
+
+for (const [state, text] of [["queued", "排队中"], ["waiting_for_input", "等待你回答"], ["waiting_for_approval", "等待你批准（见下方卡片）"], ["account_needed", "需要连接账号"]] as const) {
+  test(`private task state ${state} reads 「${text}」 without a running timer`, () => {
+    const { ui, node } = harness();
+    Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [] });
+    ui.applyWorkbenchEvent({ type: "status", phase: "task", requestId: "r1", state, since: Date.now() - 60_000, step: "stale step" });
+    ui.renderTranscript();
+    expect(node("#transcript").innerHTML).toContain(text);
+    expect(node("#transcript").innerHTML).not.toContain("已用");
+    expect(node("#transcript").innerHTML).not.toContain("stale step");
+  });
+}
+
+test("the running state outlives intermediate messages and ends only with the matching done event", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [] });
+  ui.applyWorkbenchEvent({ type: "status", phase: "task", requestId: "r1", state: "waiting_for_input", since: 1, step: "" });
+  ui.applyWorkbenchEvent({ type: "finalized", presentation: { kind: "text", text: "任务需要你回复：\nWhich project?", format: "text" } });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("Which project?");
+  expect(node("#transcript").innerHTML).toContain("等待你回答");
+  ui.applyWorkbenchEvent({ type: "status", phase: "task", requestId: "other", state: "done", since: 0, step: "" });
+  expect(ui.state.task).not.toBeNull();
+  ui.applyWorkbenchEvent({ type: "finalized", presentation: { kind: "text", text: "Done", format: "text" } });
+  ui.applyWorkbenchEvent({ type: "status", phase: "task", requestId: "r1", state: "done", since: 0, step: "" });
+  ui.renderTranscript();
+  expect(ui.state.task).toBeNull();
+  expect(node("#transcript").innerHTML).not.toContain("thinking");
+  expect(node("#stage-status").textContent).toBe("");
+});
+
+test("a reload restores the running state and an ordinary pending reply from the snapshot; a finished conversation shows neither", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a" });
+  const history = [{ messageId: "m", direction: "inbound", actorId: "local-operator", text: "go" }];
+  ui.applyWorkbenchEvent({ type: "snapshot", messages: history, task: wbState(Date.now() - 65_000), busy: null });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toMatch(/任务执行中 · 已用 1 分 \d+ 秒/);
+  // an ordinary conversation whose last message is still unanswered keeps its busy indicator across the reload
+  ui.applyWorkbenchEvent({ type: "snapshot", messages: history, task: null, busy: { label: "正在思考", since: 1 } });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("正在思考");
+  expect(node("#stage-status").textContent).toBe("正在思考");
+  // ... until the host says nothing is pending
+  ui.applyWorkbenchEvent({ type: "snapshot", messages: [...history, { direction: "assistant", actorId: "a", text: "answer", messageType: "text" }], task: null, busy: null });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).not.toContain("thinking");
+  expect(node("#stage-status").textContent).toBe("");
+});
+
+test("an ordinary conversation keeps its busy indicator through partial stream output until it is finalized", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [] });
+  ui.applyWorkbenchEvent({ type: "status", phase: "thinking", label: "正在思考" });
+  ui.applyWorkbenchEvent({ type: "start", streamId: "s", content: "正在整理答案…" });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("thinking");
+  ui.applyWorkbenchEvent({ type: "delta", streamId: "s", content: "partial answer", final: false });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("partial answer");
+  expect(ui.state.stream).not.toBeNull();
+  ui.applyWorkbenchEvent({ type: "delta", streamId: "s", content: "partial answer, complete", final: true });
+  ui.renderTranscript();
+  expect(ui.state.stream).toBeNull();
+  expect(node("#stage-status").textContent).toBe("");
+});
+
+test("an approval card renders host items as text with the change, the confirmation tier, the countdown and two buttons", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [] });
+  ui.applyWorkbenchEvent({ type: "approval", card: card() });
+  ui.renderTranscript();
+  const html = node("#transcript").innerHTML as string;
+  expect(html).toContain("需要你确认一项操作");
+  expect(html).toContain("模型"); expect(html).toContain("fixture.model → fixture.other");
+  expect(html).toContain("需要你确认"); expect(html).toContain("无需确认");
+  expect(html).toMatch(/剩余 2:0\d/);
+  expect((html.match(/data-approval-act=/g) ?? []).length).toBe(2);
+  expect(html).toContain('data-approval-act="approve"'); expect(html).toContain('data-approval-act="reject"');
+  expect(html).not.toMatch(/data-approval-act="[^"]*"[^>]*\sdisabled/);
+  // a DWS approval shows its summary instead of items
+  ui.applyWorkbenchEvent({ type: "approval", card: card({ approvalId: "ap2", approvalKind: "dws", items: undefined, summary: { target: "待办", effect: "创建一条待办" } }) });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("创建一条待办");
+});
+
+test("card text is escaped and no button is ever built from message text", () => {
+  const { ui, node } = harness();
+  const evil = '<img src=x onerror=alert(1)>"\'';
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [
+    { messageId: "t", direction: "assistant", actorId: "a", messageType: "text", text: '<button data-approval-act="approve" data-approval-id="ap9">批准</button>' },
+  ] });
+  ui.applyWorkbenchEvent({ type: "approval", card: card({ approvalId: 'ap"1', items: [{ label: evil, action: "set", tier: "confirm", before: evil, after: evil }] }) });
+  ui.renderTranscript();
+  const html = node("#transcript").innerHTML as string;
+  expect(html).not.toContain("<img"); expect(html).not.toContain('onerror=alert(1)>');
+  expect(html).toContain("&lt;img src=x");
+  expect(html).not.toContain('data-approval-id="ap9"');
+  expect(html).not.toContain('data-approval-id="ap"1"');
+  expect((html.match(/<button/g) ?? []).length).toBe(2);
+});
+
+test("approve posts the card's request and revision, disables both buttons while submitting, and the outcome event replaces the buttons", async () => {
+  const calls: Array<{ path: string; body: any }> = [];
+  let finish!: (response: Response) => void;
+  const { ui, node } = harness((path, options) => { calls.push({ path, body: JSON.parse(String(options.body)) }); return new Promise<Response>(resolve => { finish = resolve; }); });
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [] });
+  ui.applyWorkbenchEvent({ type: "approval", card: card() });
+  ui.renderTranscript();
+  const click = (act: string) => node("#transcript").listeners.get("click")({ target: { closest: () => ({ dataset: { approvalAct: act, approvalId: "ap1" } }) } });
+  click("approve");
+  expect(ui.state.submitting).toEqual({ ap1: true });
+  expect(node("#transcript").innerHTML).toMatch(/data-approval-act="approve"[^>]*disabled/);
+  expect(node("#transcript").innerHTML).toMatch(/data-approval-act="reject"[^>]*disabled/);
+  expect(node("#transcript").innerHTML).toContain("正在提交");
+  click("reject"); // a second click while submitting is ignored
+  expect(calls).toEqual([{ path: "/api/workbench/v1/conversations/agent%3Aa/private-tasks/r1/approvals/ap1", body: { decision: "approve", expectedRevision: 2 } }]);
+  finish(Response.json({ accepted: true }, { status: 202 }));
+  await new Promise(resolve => setTimeout(resolve, 5));
+  // accepted: the card stays "submitting" until the host's outcome arrives
+  expect(ui.state.submitting).toEqual({ ap1: true });
+  ui.applyWorkbenchEvent({ type: "approval", card: card({ state: "approved" }) });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("已批准");
+  expect(node("#transcript").innerHTML).not.toContain("data-approval-act");
+  expect(ui.state.submitting).toEqual({});
+  for (const [state, text] of [["rejected", "已拒绝"], ["expired", "已过期或已变化"]] as const) {
+    ui.applyWorkbenchEvent({ type: "approval", card: card({ state }) }); ui.renderTranscript();
+    expect(node("#transcript").innerHTML).toContain(text);
+  }
+});
+
+test("a refused or failed decision re-enables a still-valid card; a 409 or 404 marks it 已过期或已变化", async () => {
+  for (const [status, expired] of [[503, false], [409, true], [404, true]] as const) {
+    const { ui, node } = harness(async () => Response.json({ message: "no" }, { status }));
+    Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a", messages: [] });
+    ui.applyWorkbenchEvent({ type: "approval", card: card() });
+    ui.renderTranscript();
+    await node("#transcript").listeners.get("click")({ target: { closest: () => ({ dataset: { approvalAct: "reject", approvalId: "ap1" } }) } });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect(ui.state.submitting).toEqual({});
+    if (expired) expect(node("#transcript").innerHTML).toContain("已过期或已变化"); else expect(node("#transcript").innerHTML).toContain('data-approval-act="approve"');
+  }
+});
+
+test("an expired card keeps no live buttons and a reload restores cards from the history", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: [wbAgent], selectedAgentId: "a" });
+  ui.applyWorkbenchEvent({ type: "snapshot", messages: [{ messageId: "private:approval:ap1", direction: "assistant", actorId: "a", messageType: "approval_card", text: "t", card: card({ expiresAt: Date.now() - 1000 }) }], task: null, busy: null });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("已过期");
+  expect(node("#transcript").innerHTML).toMatch(/data-approval-act="approve"[^>]*disabled/);
+  ui.applyWorkbenchEvent({ type: "snapshot", messages: [{ messageId: "private:approval:ap1", direction: "assistant", actorId: "a", messageType: "approval_card", text: "t", card: card({ state: "rejected" }) }], task: null, busy: null });
+  ui.renderTranscript();
+  expect(node("#transcript").innerHTML).toContain("已拒绝");
+});
+
+test("the 私有任务 switch shows for a signed-in owner only, explains itself, and posts the installation revision", async () => {
+  const calls: Array<{ path: string; body: any }> = [];
+  const { ui, node } = harness(async (path, options) => { calls.push({ path, body: JSON.parse(String(options.body)) }); return Response.json({ taskMode: "conversation", installationRevision: 5 }); });
+  Object.assign(ui.state, { user, agents: [{ ...wbAgent }], selectedAgentId: "a", messages: [] });
+  ui.renderTranscript();
+  const toggle = node("#task-mode-toggle");
+  expect(toggle.hidden).toBe(false);
+  expect(toggle.textContent).toBe("私有任务：开");
+  expect(toggle["aria-pressed"]).toBe("true");
+  expect(toggle.title).toContain("私有任务"); expect(toggle.title).toContain("你本人");
+  toggle.listeners.get("click")();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  expect(calls).toEqual([{ path: "/api/workbench/v1/conversations/agent%3Aa/task-mode", body: { taskMode: "conversation", expectedRevision: 4 } }]);
+  expect(ui.state.agents[0]).toMatchObject({ taskMode: "conversation", installationRevision: 5 });
+  expect(node("#task-mode-toggle").textContent).toBe("私有任务：关");
+  // the operator token has no account to run a task as
+  ui.state.operator = true; ui.renderTranscript();
+  expect(node("#task-mode-toggle").hidden).toBe(true);
+});

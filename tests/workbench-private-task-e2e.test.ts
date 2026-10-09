@@ -16,6 +16,13 @@ import { ensureLlmProxy } from "../src/admin/llm-proxy.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { AdminService } from "../src/admin/admin-service.ts";
+import { WorkbenchAdapter } from "../src/channels/workbench/adapter.ts";
+import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
+import { workbenchConversationId, type WorkbenchPushEvent } from "../src/channels/workbench/model.ts";
+import { handlePrivateTaskDecision } from "../src/accounts/private-task-channel.ts";
+import type { SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { PrivateTaskDeliveryPump, createChannelDeliverySend } from "../src/dispatch/private-task-delivery.ts";
 import { PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT, createLedgerIntakePort } from "../src/dispatch/private-task-intake.ts";
 import { WORKBENCH_SENDER_ID } from "../src/channels/workbench/model.ts";
@@ -34,9 +41,9 @@ const releases: Array<() => void> = [];
 afterEach(async () => { for (const release of releases.splice(0)) release(); for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
-type Step = "search" | "ask" | "fail" | "hold";
+type Step = "search" | "ask" | "fail" | "hold" | "self";
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>`. */
-function fakeUpstream(scripts: Record<string, Step[]>) {
+function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>) {
   const log = { requests: [] as string[] };
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -55,8 +62,9 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
       if (step === "fail") return new Response("upstream down", { status: 500 });
       if (step === "hold") await gate;
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
-      const name = step === "search" ? names.find((n) => n.startsWith("personal_tools_execute")) : step === "ask" ? names.find((n) => n.startsWith("ask_user_question")) : undefined;
-      const args = step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : { prompt: "Which project?" };
+      const name = step === "search" ? names.find((n) => n.startsWith("personal_tools_execute")) : step === "ask" ? names.find((n) => n.startsWith("ask_user_question"))
+        : step === "self" ? names.find((n) => n.includes("update_config")) : undefined;
+      const args = step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : step === "self" ? selfCall?.() ?? {} : { prompt: "Which project?" };
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = name !== undefined
         ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, null), chunk({}, "tool_calls")]
@@ -69,22 +77,38 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function harness(scripts: Record<string, Step[]>) {
+async function harness(scripts: Record<string, Step[]>, options: { workbench?: boolean } = {}) {
   const dispatch = makeDispatchFixture({ provider: "workbench" });
   const root = tmp("wb-e2e-");
   const paths = resolvePaths(root);
-  const upstream = fakeUpstream(scripts);
+  let selfAgent: { agentId: string; revision: number } | null = null;
+  const upstream = fakeUpstream(scripts, () => ({ expected_revision: selfAgent!.revision, patch: { knowloomKbs: ["kb-e2e"], displayName: "Renamed by self" } }));
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
     { providerId: "fixture", label: "Fixture", baseUrl: upstream.url, apiKey: UPSTREAM_KEY, apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
   ] });
   const proxy = ensureLlmProxy(root); cleanups.push(() => proxy.stop());
   const registry = dispatch.registry;
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
+  selfAgent = agent;
+  // The owner worker's self-apply, as the Console serves it: classified, acknowledged, audited with source "self" and the approving user.
+  const credentials = CredentialStore.open(join(tmp("wb-cred-"), "credentials.json"));
+  const admin = new AdminService({ registry, workspaces: dispatch.workspaceManager, credentials });
+  const updateAgent: SelfUpdateAgent = async (_owner, agentId, body) => {
+    try {
+      const result = admin.applyAgentAssistantPatch({ agentId, expectedRevision: body.expectedRevision, patch: body.patch as never, acknowledged: body.acknowledged, source: "self", actor: body.actor });
+      return { status: 200, body: { revision: result.agent.revision, items: result.items } };
+    } catch (error) {
+      const name = error instanceof Error ? error.constructor.name : "";
+      if (name === "AdminRevisionConflictError") return { status: 409, body: { code: "revision_conflict" } };
+      if (name === "AdminConfirmationRequiredError") return { status: 409, body: { code: "confirmation_required", items: (error as unknown as { items: unknown }).items } };
+      throw error;
+    }
+  };
   const driver: PersonalActionDriver = { async *execute() { yield { kind: "completed", payload: { ok: true } }; } };
   let server: ExecutorLinkServer | null = null;
   const enabled = new Map<string, boolean>([[U1, true], [U2, true]]);
   const service = new PersonalToolsService({
-    platformRoot: root, isUserEnabled: (userId) => enabled.get(userId) === true,
+    platformRoot: root, isUserEnabled: (userId) => enabled.get(userId) === true, ...(options.workbench === true ? { updateAgent } : {}),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     execution: { paths, executor: { link: () => server, boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
   });
@@ -120,7 +144,37 @@ async function harness(scripts: Record<string, Step[]>) {
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
   });
   service.setChannelPublisher(coordinator);
-  const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: U1, send: createChannelDeliverySend(dispatch.channel), owner: "wb-e2e-pump" });
+  // `workbench: true` runs the account worker's real workbench half too: the adapter (HTTP, hub, tenant store), its private-task
+  // sink for deliveries, and the decision hop to the root, which here is the real IPC handler over the same ledger.
+  let live: null | {
+    adapter: WorkbenchAdapter; origin: string; headers: Record<string, string>; connectionId: string; conversationId: string; events: WorkbenchPushEvent[];
+  } = null;
+  let sink: ReturnType<WorkbenchAdapter["privateTaskSink"]> = null;
+  if (options.workbench === true) {
+    // The fixture's connection "c1" is the workbench connection; give it the credential the adapter reads.
+    const connection = ensureWorkbenchConnection(registry, credentials);
+    credentials.putDingTalkSecret(connection.secretRef, "e2e-workbench-token");
+    const adapter = new WorkbenchAdapter({
+      credentials,
+      acceptInbound: async (event) => { const accepted = registry.acceptEvent(event); return { inboxId: accepted.inboxId, duplicate: !accepted.inserted }; },
+      listen: { hostname: "127.0.0.1", port: 0 }, registry, workspaces: dispatch.workspaceManager, accountWorker: true,
+    });
+    await adapter.connect(connection);
+    cleanups.push(() => adapter.disconnect(connection.connectionId));
+    const url = adapter.openUrl()!; const origin = url.slice(0, url.indexOf("/#"));
+    const token = decodeURIComponent(new URL(url).hash.replace(/^#token=/, ""));
+    const conversationId = workbenchConversationId(agent.agentId);
+    const events: WorkbenchPushEvent[] = [];
+    cleanups.push(adapter.hub.subscribe(conversationId, (event) => events.push(event)));
+    adapter.setPrivateTaskDecider(async (input) => {
+      const replies: Array<{ result: string; code?: string }> = [];
+      handlePrivateTaskDecision({ type: "private_task_decision", requestId: "e2e", input }, { accountId: U1, allowed: () => true, ledger: () => ledger, send: (m) => replies.push(m as never) });
+      return replies[0]?.result === "ok" ? "ok" : (replies[0]?.code ?? "decision_failed") as never;
+    });
+    sink = adapter.privateTaskSink();
+    live = { adapter, origin, connectionId: connection.connectionId, conversationId, events, headers: { authorization: `Bearer ${token}`, origin, "content-type": "application/json" } };
+  }
+  const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: U1, send: createChannelDeliverySend(dispatch.channel, undefined, sink ?? undefined), owner: "wb-e2e-pump" });
   // `account: U1` is the account worker's own configuration; the root process / a root bearer session has none.
   const dispatcherFor = (account: string | null) => new Dispatcher({
     ...dispatch.dependencies,
@@ -142,7 +196,7 @@ async function harness(scripts: Record<string, Step[]>) {
   const intakes = () => ledger.listIntake({ limit: 100 });
   const taskIds = () => intakes().map((r) => r.requestId).filter((id): id is string => id !== null);
   const trace = async (user: string, id: string) => (await service.trace(user, id, { after: 0, limit: 500 })).steps.map((s) => s.kind);
-  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, dispatcherFor, enabled, agent };
+  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, dispatcherFor, enabled, agent, admin, live: live as typeof live };
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
@@ -250,4 +304,100 @@ describe("workbench private tasks end to end (real executor child)", () => {
     await h.quiet(10);
     expect(h.intakes()).toEqual([]);
   }, 120_000);
+});
+
+describe("approval cards in the workbench conversation (real executor child, real workbench adapter)", () => {
+  test("switch on, send a task that proposes a capability-widening self change, see the card and the running state, approve it in the conversation, and a reload keeps everything", async () => {
+    const h = await harness({ "M-SELF": ["self", "hold"] }, { workbench: true });
+    const w = h.live!;
+    const api = (path: string, init: RequestInit = {}) => fetch(`${w.origin}/api/workbench/v1${path}`, { headers: w.headers, ...init });
+    const post = (path: string, body: unknown) => api(path, { method: "POST", body: JSON.stringify(body) });
+    const cid = encodeURIComponent(w.conversationId);
+    const read = async () => await (await api(`/conversations/${cid}/messages`)).json() as { messages: Array<Record<string, any>>; task: Record<string, any> | null; busy: unknown };
+
+    // the owner opens the conversation and turns 私有任务 on from the header switch
+    const opened = await (await post("/threads", { agentId: h.agent.agentId })).json() as { taskMode: string; installationRevision: number };
+    expect(opened.taskMode).toBe("conversation");
+    const on = await post(`/conversations/${cid}/task-mode`, { taskMode: "private_task", expectedRevision: opened.installationRevision });
+    expect(on.status).toBe(200);
+    expect((await on.json() as { taskMode: string }).taskMode).toBe("private_task");
+
+    // the message goes through the real workbench ingest, the dispatcher and the coordinator
+    expect((await post(`/conversations/${cid}/messages`, { text: "M-SELF please widen yourself" })).status).toBe(202);
+    const card = async () => (await read()).messages.find((m) => m.messageType === "approval_card" && m.card.state === "pending")?.card;
+    let pending: Record<string, any> | undefined;
+    for (let i = 0; i < 600 && pending === undefined; i += 1) { await h.tick(); pending = await card(); if (pending === undefined) await Bun.sleep(25); }
+    expect(pending).toBeDefined();
+    expect(pending!.approvalKind).toBe("agent_config");
+    expect(pending!.items).toContainEqual(expect.objectContaining({ tier: "confirm", after: expect.stringContaining("kb-e2e") }));
+    expect(pending!.items).toContainEqual(expect.objectContaining({ tier: "direct", before: "Assistant", after: "Renamed by self" }));
+    // nothing is written before the decision
+    expect(h.registry.getAgent(h.agent.agentId)!.displayName).toBe("Assistant");
+
+    // the conversation shows the task as still running, waiting for the approval, across a reload
+    await h.quiet(4);
+    expect((await read()).task).toMatchObject({ state: "waiting_for_approval", requestId: pending!.requestId });
+    expect(w.events.filter((e) => e.type === "status" && e.phase === "task").map((e) => (e as { state: string }).state)).toContain("running");
+    // the card text came from the host: the model's words (the Agent name it chose) are in the diff only as the proposed value
+    expect(JSON.stringify(pending)).not.toContain("M-SELF");
+
+    // approve in the conversation: the browser route -> worker -> IPC handler -> ledger -> coordinator -> service
+    const path = `/conversations/${cid}/private-tasks/${pending!.requestId}/approvals/${encodeURIComponent(pending!.approvalId)}`;
+    expect((await post(path, { decision: "approve", expectedRevision: pending!.revision + 7 })).status).toBe(202); // stale revision: accepted by the route, settled as changed
+    let settled: Record<string, any> | undefined;
+    for (let i = 0; i < 400 && settled === undefined; i += 1) {
+      await h.tick(); await Bun.sleep(10);
+      settled = (await read()).messages.find((m) => m.card?.approvalId === pending!.approvalId && m.card.state !== "pending")?.card;
+    }
+    expect(settled!.state).toBe("expired"); // 已过期或已变化
+    expect(h.registry.getAgent(h.agent.agentId)!.displayName).toBe("Assistant");
+    // a decision is final for its approval: the card cannot be decided again from the page
+    expect((await post(path, { decision: "approve", expectedRevision: pending!.revision })).status).toBe(409);
+  }, 240_000);
+
+  test("approve with the card's own revision writes the change as source self, settles the card, and the final result clears the running state", async () => {
+    const h = await harness({ "M-SELF": ["self", "hold"] }, { workbench: true });
+    const w = h.live!;
+    const api = (path: string, init: RequestInit = {}) => fetch(`${w.origin}/api/workbench/v1${path}`, { headers: w.headers, ...init });
+    const post = (path: string, body: unknown) => api(path, { method: "POST", body: JSON.stringify(body) });
+    const cid = encodeURIComponent(w.conversationId);
+    const read = async () => await (await api(`/conversations/${cid}/messages`)).json() as { messages: Array<Record<string, any>>; task: Record<string, any> | null };
+    const opened = await (await post("/threads", { agentId: h.agent.agentId })).json() as { installationRevision: number };
+    await post(`/conversations/${cid}/task-mode`, { taskMode: "private_task", expectedRevision: opened.installationRevision });
+    await post(`/conversations/${cid}/messages`, { text: "M-SELF go" });
+    let pending: Record<string, any> | undefined;
+    for (let i = 0; i < 3600 && pending === undefined; i += 1) { await h.tick(); pending = (await read()).messages.find((m) => m.messageType === "approval_card")?.card; if (pending === undefined) await Bun.sleep(25); }
+    expect(pending).toBeDefined();
+
+    const path = `/conversations/${cid}/private-tasks/${pending!.requestId}/approvals/${encodeURIComponent(pending!.approvalId)}`;
+    expect((await post(path, { decision: "approve", expectedRevision: pending!.revision })).status).toBe(202);
+    let approved: Record<string, any> | undefined;
+    for (let i = 0; i < 400 && approved === undefined; i += 1) {
+      await h.tick(); await Bun.sleep(10);
+      approved = (await read()).messages.find((m) => m.card?.approvalId === pending!.approvalId && m.card.state !== "pending")?.card;
+    }
+    expect(approved!.state).toBe("approved");
+    expect(h.registry.getAgent(h.agent.agentId)).toMatchObject({ displayName: "Renamed by self", knowloomKbs: ["kb-e2e"] });
+    expect(h.admin.listAgentRevisions(h.agent.agentId, 5)[0]).toMatchObject({ source: "self" });
+    const steps = await h.trace(U1, pending!.requestId);
+    expect(steps).toContain("channel.approval_decision");
+
+    // the approval is done, the task is still running (the upstream is held): the conversation keeps saying so
+    await h.quiet(4);
+    expect((await read()).task).toMatchObject({ requestId: pending!.requestId });
+    expect(["running", "waiting_for_approval"]).toContain((await read()).task!.state);
+    // release the upstream: the result arrives in the conversation, stored, and the running state and the card's buttons are gone
+    for (const release of releases) release();
+    for (let i = 0; i < 2400; i += 1) {
+      await h.tick(); await Bun.sleep(10);
+      if ((await read()).messages.some((m) => m.messageType === "text" && String(m.text).includes("Done M-SELF"))) break;
+    }
+    const after = await read();
+    expect(after.messages.some((m) => String(m.text).includes("Done M-SELF"))).toBe(true);
+    expect(after.task).toBeNull();
+    expect(w.events.filter((e) => e.type === "status" && e.phase === "task").at(-1)).toMatchObject({ state: "done" });
+    // the result and the card never entered the workspace transcript
+    const installation = h.registry.findInstallation("workbench", w.connectionId, w.conversationId)!;
+    expect(h.dispatch.workspaceManager.open(installation).listConversationMessages().some((m) => m.text.includes("Done M-SELF"))).toBe(false);
+  }, 240_000);
 });

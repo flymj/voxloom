@@ -4,7 +4,7 @@
  * never decides who sees it.
  */
 import { createHash, randomUUID } from "node:crypto";
-import type { ChannelTaskLedger, ClaimedDelivery, IntakeView } from "../accounts/personal-tools/channel-ledger.ts";
+import type { ChannelTaskLedger, ClaimedDelivery, DeliveryKind, IntakeView } from "../accounts/personal-tools/channel-ledger.ts";
 import { ChannelSendError, type MessageTarget, type SendReceipt, type FinalizedSend } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
 import { robotPublicContent, robotPublicPolicy, type RobotPublicPolicy } from "../notify/robot-presentation.ts";
@@ -212,11 +212,34 @@ export interface PrivateTaskChannelDeliveryPort {
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
   sendFinalized?(input: FinalizedSend): Promise<SendReceipt>;
 }
+/**
+ * The account worker's own persistence and push for a signed-in user's workbench conversation. A delivery to a workbench account
+ * conversation goes here and nowhere else: not the workspace transcript, not memory, not a peer announcement, not a shared room.
+ */
+export interface WorkbenchPrivateTaskSink {
+  deliver(input: {
+    deliveryId: string; connectionId: string; conversationId: string; kind: DeliveryKind | null; dedupeKey: string | null;
+    requestId: string | null; text: string; cardJson: string | null;
+  }): void | Promise<void>;
+}
+
 export function createChannelDeliverySend(
   channels: PrivateTaskChannelDeliveryPort,
   robot?: RobotAnnouncementSend,
+  workbench?: WorkbenchPrivateTaskSink,
 ): PrivateTaskDeliveryPumpPorts["send"] {
   return async (delivery, intake) => {
+    if (intake.sender.subjectKind === "account" && workbench !== undefined) {
+      if (delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
+      try {
+        await workbench.deliver({ deliveryId: delivery.deliveryId, connectionId: delivery.connectionId, conversationId: delivery.conversationId,
+          kind: delivery.kind ?? null, dedupeKey: delivery.dedupeKey ?? null, requestId: delivery.requestId ?? null, text: delivery.text, cardJson: delivery.cardJson ?? null });
+      } catch (error) {
+        if (error instanceof PrivateTaskSendRejected || error instanceof PrivateTaskSendRetry) throw error;
+        throw new PrivateTaskSendRetry();
+      }
+      return;
+    }
     if (delivery.targetKind === "robot") {
       const chosen = intake.resultRobot;
       if (robot === undefined || delivery.robotId === null || chosen === null || chosen === undefined || chosen.robotId !== delivery.robotId) {
