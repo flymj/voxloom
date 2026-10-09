@@ -1,0 +1,23 @@
+{
+  "schema_version": "aerie.wubi-source.v1",
+  "upstream": {
+    "name": "rime/rime-wubi",
+    "url": "https://github.com/rime/rime-wubi",
+    "revision": "152a0d3f3efe40cae216d1e3b338242446848d07",
+    "path": "wubi86.dict.yaml",
+    "license": "GNU LGPL v3.0"
+  },
+  "generator": {
+    "path": "generate_index.py",
+    "reference_repository": "git@gitlab.alibaba-inc.com:luoti.mj/openkb.git",
+    "reference_repository": "git@github.com:fly-family/openkb.git",
+    "reference_revision": "b211b636c99b3dbceab40af8ad5a23ebd648214a",
+    "command": "python3 generate_index.py wubi86.dict.yaml wubi86.index --expect-sha256 8e413135247c59c4d2725856cda4837fd5f148f7e5c7611815fac2ec70533885"
+  },
+  "output": {
+    "path": "wubi86.index",
+    "sha256": "8e413135247c59c4d2725856cda4837fd5f148f7e5c7611815fac2ec70533885",
+    "bytes": 1327249,
+    "lines": 99080
+  }
+}

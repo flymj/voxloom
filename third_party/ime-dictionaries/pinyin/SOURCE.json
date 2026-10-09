@@ -1,0 +1,20 @@
+{
+  "schema_version": "aerie.pinyin-source.v1",
+  "upstream": {
+    "name": "rime/rime-pinyin-simp",
+    "url": "https://github.com/rime/rime-pinyin-simp",
+    "path": "pinyin_simp.dict.yaml",
+    "license": "Apache-2.0",
+    "revision": "0c6861ef7420ee780270ca6d993d18d4101049d0"
+  },
+  "generator": {
+    "path": "packaging/pinyin/generate_index.py",
+    "command": "python3 packaging/pinyin/generate_index.py pinyin_simp.dict.yaml packaging/pinyin/pinyin.index --expect-sha256 ef6dc7badce4c847fc0a6aab3f669c0d345ea281a8c328b7b392f7696fe4589b"
+  },
+  "output": {
+    "path": "pinyin.index",
+    "sha256": "ef6dc7badce4c847fc0a6aab3f669c0d345ea281a8c328b7b392f7696fe4589b",
+    "bytes": 812413,
+    "lines": 38999
+  }
+}

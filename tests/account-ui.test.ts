@@ -58,7 +58,7 @@ function harness(fetcher: FetchStub = async path => Response.json(baseResponse(p
   const document = { querySelector: node, querySelectorAll: () => [], body: node("body"), listeners: new Map(), addEventListener(name: string, callback: Function) { this.listeners.set(name, callback); } };
   const source = WORKBENCH_JS.replace(/(?:restoreSession|boot)\(\);\s*$/, "");
   const ui = new Function("document", "window", "location", "fetch", "history", "FormData", "setTimeout", "globalThis", source + `
-    return { state, api, boot, openAgent, renderTranscript, applyWorkbenchEvent,
+    return { state, api, boot, openAgent, renderTranscript, renderThreads, applyWorkbenchEvent,
       restoreSession: typeof restoreSession === "function" ? restoreSession : null,
       logout: typeof logout === "function" ? logout : null,
       setAuthMode: typeof setAuthMode === "function" ? setAuthMode : null,
@@ -242,4 +242,104 @@ test("chat 401 clears drafts, message caches and active SSE", async () => {
   await expect(ui.api("/session")).rejects.toHaveProperty("status", 401);
   expect(abort.signal.aborted).toBe(true); expect(ui.state.messages).toEqual([]); expect(ui.state.agents).toEqual([]);
   expect(ui.state.selectedAgentId).toBe(""); expect(node("#draft").value).toBe("");
+});
+
+// ---- Sidebar team tree (slice D) ----
+const teamAgents = [
+  { agentId: "lead", displayName: "幕僚长", capabilityPacks: ["assistant"], conversationId: "agent:lead", lastMessage: { text: "团队最后一句", direction: "outbound", occurredAt: 1 } },
+  { agentId: "coder", displayName: "研发助手", capabilityPacks: ["assistant"], conversationId: "agent:coder", lastMessage: null },
+  { agentId: "solo", displayName: "独行侠", capabilityPacks: ["assistant"], conversationId: "agent:solo", lastMessage: null },
+];
+const teamFixture = (enabled = true) => ({ teamId: "t1", name: "产品组", enabled, revision: 1, coordinatorAgentId: "lead", conversationId: "agent:lead", lastMessage: { text: "团队最后一句", direction: "outbound", occurredAt: 1 }, members: [
+  { agentId: "lead", ownerAccountId: "o", role: "", displayName: "幕僚长", openable: true, isCoordinator: true },
+  { agentId: "coder", ownerAccountId: "o", role: "研发", displayName: "研发助手", openable: true, isCoordinator: false },
+  { agentId: "far", ownerAccountId: "o", role: "远端", displayName: "远端专家", openable: false, isCoordinator: false },
+] });
+function sidebarClick(node: (selector: string) => any, kind: "toggle" | "button", dataset: Record<string, string>) {
+  const target = { closest: (selector: string) => (selector.includes("data-toggle-team") ? (kind === "toggle" ? { dataset } : null) : (kind === "button" ? { dataset } : null)) };
+  node("#thread-list").listeners.get("click")({ target });
+}
+
+test("sidebar renders a team node with indented members, then standalone Agents", async () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: teamAgents, teams: [teamFixture()] });
+  ui.renderThreads();
+  const html = node("#thread-list").innerHTML as string;
+  expect(html).toContain('data-team="t1"'); expect(html).toContain("<svg"); expect(html).toContain("产品组");
+  expect(html).toContain("团队最后一句");
+  expect(html).toContain('role="group"'); expect(html).toContain('aria-expanded="true"');
+  // coordinator first with the badge, then role members with their role text
+  expect(html.indexOf("协调</em>")).toBeGreaterThan(-1);
+  expect(html.indexOf("幕僚长")).toBeLessThan(html.indexOf("研发助手"));
+  expect(html).toContain("<small>研发</small>");
+  // standalone section lists only Agents outside enabled teams
+  const standalone = html.slice(html.indexOf("rail-heading"));
+  expect(standalone).toContain("Agents"); expect(standalone).toContain("独行侠");
+  expect(standalone).not.toContain("研发助手");
+});
+
+test("non-openable team member is greyed, explained and not a button", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: teamAgents, teams: [teamFixture()] });
+  ui.renderThreads();
+  const html = node("#thread-list").innerHTML as string;
+  expect(html).toContain('aria-disabled="true"'); expect(html).toContain("无法在此打开");
+  expect(html).not.toContain('data-agent="far"');
+});
+
+test("disabled team shows a badge and its members stay standalone-free", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: teamAgents, teams: [teamFixture(false)] });
+  ui.renderThreads();
+  const html = node("#thread-list").innerHTML as string;
+  expect(html).toContain("已停用");
+  // a disabled team does not claim its members: they also appear under Agents
+  expect(html.slice(html.indexOf("rail-heading"))).toContain("研发助手");
+});
+
+test("clicking a team opens the coordinator conversation with team header and team-only chips", async () => {
+  const calls: Array<{ path: string; body: any }> = [];
+  const { ui, node } = harness(async (path, options) => {
+    if (path === "/api/workbench/v1/threads") { calls.push({ path, body: JSON.parse(String(options.body)) }); return Response.json({ conversationId: "agent:lead", installationId: "i", messages: [] }); }
+    return Response.json(baseResponse(path));
+  });
+  Object.assign(ui.state, { user, agents: teamAgents, teams: [teamFixture()] });
+  ui.renderThreads();
+  sidebarClick(node, "button", { agent: "lead", team: "t1" });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(calls).toEqual([{ path: "/api/workbench/v1/threads", body: { agentId: "lead" } }]);
+  expect(ui.state.selectedAgentId).toBe("lead"); expect(ui.state.selectedTeamId).toBe("t1");
+  expect(node("#stage-title").textContent).toBe("团队 · 产品组");
+  const chips = node("#team-chips").innerHTML as string;
+  expect(chips).toContain("@研发助手"); expect(chips).not.toContain("@独行侠"); expect(chips).not.toContain("@远端专家");
+  // a member opens its own 1:1 conversation with the usual header and all-Agent chips
+  sidebarClick(node, "button", { agent: "coder" });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(ui.state.selectedTeamId).toBe(""); expect(node("#stage-title").textContent).toBe("研发助手");
+  expect(node("#team-chips").innerHTML).toContain("@独行侠");
+});
+
+test("team collapse is remembered per viewer and survives a storage failure", () => {
+  const { ui, node, stored, window } = harness();
+  Object.assign(ui.state, { user, agents: teamAgents, teams: [teamFixture()] });
+  ui.renderThreads();
+  sidebarClick(node, "toggle", { toggleTeam: "t1" });
+  expect(JSON.parse(stored.get("voxloom.workbench.collapsed-teams")!)).toEqual(["t1"]);
+  expect(node("#thread-list").innerHTML).toContain('aria-expanded="false"');
+  expect(node("#thread-list").innerHTML).toContain(" hidden");
+  ui.renderThreads(); expect(node("#thread-list").innerHTML).toContain('aria-expanded="false"');
+  sidebarClick(node, "toggle", { toggleTeam: "t1" });
+  expect(node("#thread-list").innerHTML).toContain('aria-expanded="true"');
+  window.localStorage.getItem = () => { throw new Error("blocked"); };
+  expect(() => ui.renderThreads()).not.toThrow();
+});
+
+test("search filters teams and standalone Agents together", () => {
+  const { ui, node } = harness();
+  Object.assign(ui.state, { user, agents: teamAgents, teams: [teamFixture()], filter: "研发" });
+  ui.renderThreads();
+  let html = node("#thread-list").innerHTML as string;
+  expect(html).toContain("研发助手"); expect(html).not.toContain("独行侠"); expect(html).not.toContain("远端专家");
+  ui.state.filter = "独行"; ui.renderThreads(); html = node("#thread-list").innerHTML;
+  expect(html).toContain("独行侠"); expect(html).not.toContain("产品组");
 });

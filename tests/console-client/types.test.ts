@@ -21,12 +21,14 @@ async function fixture() {
   expect(await Bun.file(join(projectRoot, "tsconfig.console.json")).exists()).toBe(true);
   const root = await realpath(await mkdtemp(join(tmpdir(), "voxloom-console-types-")));
   temporaryRoots.push(root);
-  for (const file of ["tsconfig.json", "tsconfig.console.json", "package.json"]) {
+  for (const file of ["tsconfig.json", "tsconfig.console.json", "tsconfig.workbench-ime.json", "package.json"]) {
     await cp(join(projectRoot, file), join(root, file));
   }
   await symlink(join(projectRoot, "node_modules"), join(root, "node_modules"));
   await put(root, "src/admin/console/client/entry.ts", browserSource);
   await put(root, "src/server.ts", serverSource);
+  // The Workbench IME client is the third (browser) type domain.
+  await put(root, "src/channels/workbench/ime/client/entry.ts", browserSource);
   // Build tests live in the Bun/server domain; never import browser TS into them.
   await put(root, "tests/console-client/spine.test.ts", 'import { expect, test } from "bun:test";\ntest("Bun environment", () => expect(Bun.version).toBeString());\n');
   return root;
@@ -56,7 +58,8 @@ describe("Console and server type boundaries", () => {
     expect(scripts["console:check"]).toBe("bun scripts/build-console.ts --check");
     expect(scripts["typecheck:server"]).toBe("tsc --noEmit");
     expect(scripts["typecheck:console"]).toBe("tsc --noEmit -p tsconfig.console.json");
-    expect(scripts.typecheck).toBe("bun run typecheck:server && bun run typecheck:console");
+    expect(scripts["typecheck:workbench-ime"]).toBe("tsc --noEmit -p tsconfig.workbench-ime.json");
+    expect(scripts.typecheck).toBe("bun run typecheck:server && bun run typecheck:console && bun run typecheck:workbench-ime");
     expect(scripts.verify).toBe("bun test && bun run typecheck && bun run compile && bun run smoke:compiled");
   });
 
@@ -100,6 +103,7 @@ describe("Console and server type boundaries", () => {
     expect(valid.status).toBe(0);
     expect(valid.output).toContain("$ tsc --noEmit");
     expect(valid.output).toContain("$ tsc --noEmit -p tsconfig.console.json");
+    expect(valid.output).toContain("$ tsc --noEmit -p tsconfig.workbench-ime.json");
     await put(root, "src/admin/console/client/entry.ts", `${browserSource}\nexport const forbidden = process.argv;\n`);
     const invalidClient = run(root, ["run", "typecheck"]);
     expect(invalidClient.status).not.toBe(0);

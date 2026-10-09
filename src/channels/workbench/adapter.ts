@@ -38,9 +38,17 @@ import {
   WORKBENCH_CSS,
   WORKBENCH_HTML,
   WORKBENCH_ICON_SVG,
+  WORKBENCH_IME_JS,
   WORKBENCH_JS,
   WORKBENCH_MANIFEST,
 } from "./assets.ts";
+import {
+  isWorkbenchImeScheme,
+  loadWorkbenchImeIndex,
+  parseWorkbenchBuiltinIme,
+  workbenchImeConfig,
+  type WorkbenchImeMode,
+} from "./ime/builtin-ime.ts";
 import {
   parseWorkbenchAgentId,
   WORKBENCH_CONTENT_KEY,
@@ -58,6 +66,7 @@ import type {
   WorkbenchPeerAnnouncement,
 } from "./team.ts";
 
+const IME_ROUTE_PREFIX = "/api/workbench/v1/ime/";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const SECURITY_HEADERS = {
   "cache-control": "no-store",
@@ -93,6 +102,8 @@ export interface WorkbenchAdapterOptions {
   chat?: Pick<ChatAdapter, "handle">;
   /** The serve root's channel ledger, lent to the serve-kind account workers' private-task IPC. */
   privateTaskLedger?: () => ChannelTaskLedger | null;
+  /** Built-in pinyin/wubi86 IME for the page; default from VOXLOOM_WORKBENCH_BUILTIN_IME, else "on". */
+  builtinIme?: WorkbenchImeMode;
 }
 
 interface ConnectionState {
@@ -184,6 +195,27 @@ function requestError(error: unknown): Response {
   });
 }
 
+export interface WorkbenchSessionTeamMember {
+  agentId: string;
+  ownerAccountId: string;
+  role: string;
+  displayName: string;
+  openable: boolean;
+  isCoordinator: boolean;
+}
+
+export interface WorkbenchSessionTeam {
+  teamId: string;
+  name: string;
+  enabled: boolean;
+  revision: number;
+  coordinatorAgentId: string;
+  /** The coordinator's own 1:1 conversation; null when it cannot be opened. */
+  conversationId: string | null;
+  lastMessage: { text: string; direction: string; occurredAt: number } | null;
+  members: WorkbenchSessionTeamMember[];
+}
+
 export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration {
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
   readonly #acceptInbound: AcceptInbound;
@@ -203,6 +235,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   #workerPort: number | null = null;
   readonly #providedAccountWorkers: AccountWorkerPool | undefined;
   readonly #privateTaskLedger: (() => ChannelTaskLedger | null) | undefined;
+  readonly #builtinIme: WorkbenchImeMode;
   #accountWorkers: AccountWorkerPool | null = null;
   #accountReconcile: Promise<void> | null = null;
   #knowledgeReconciler: KnowLoomTenantReconciler | null = null;
@@ -231,6 +264,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#accountWorker = options.accountWorker === true;
     this.#providedAccountWorkers = options.accountWorkers;
     this.#privateTaskLedger = options.privateTaskLedger;
+    this.#builtinIme = options.builtinIme ?? parseWorkbenchBuiltinIme();
   }
 
   openUrl(): string | null {
@@ -618,6 +652,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (request.method === "GET" && url.pathname === "/assets/workbench.js") {
       return textResponse(WORKBENCH_JS, "text/javascript; charset=utf-8");
     }
+    if (request.method === "GET" && url.pathname === "/assets/workbench-ime.js") {
+      return textResponse(WORKBENCH_IME_JS, "text/javascript; charset=utf-8");
+    }
     if (url.pathname.startsWith("/internal/chat/")) {
       if (!this.#accountWorker || this.#chat === undefined) return jsonResponse(404, { code: "not_found" });
       if (!authorized(request, token)) return jsonResponse(401, { code: "unauthorized" });
@@ -627,6 +664,14 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (chatResponse != null) return chatResponse;
     const authResponse = await this.#accountHttp?.handle(request);
     if (authResponse != null) return authResponse;
+    if (request.method === "GET" && url.pathname.startsWith(IME_ROUTE_PREFIX)) {
+      // Static dictionaries: the root bearer or any signed-in account may read
+      // them directly, with no per-account worker involved.
+      if (!authorized(request, token) && this.#accountHttp?.user(request) == null) {
+        return jsonResponse(401, { code: "unauthorized", message: "Workbench authorization is required." });
+      }
+      return await this.#imeRoute(url);
+    }
     if (!/^\/api\/workbench\/v1(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(404, { code: "not_found", message: "Not found." });
     }
@@ -664,6 +709,33 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       });
     }
     return await this.#route(request, url, connectionId);
+  }
+
+  async #imeRoute(url: URL): Promise<Response> {
+    const path = url.pathname.slice(IME_ROUTE_PREFIX.length);
+    if (path === "config") {
+      return jsonResponse(200, await workbenchImeConfig(this.#builtinIme, "/api/workbench/v1"));
+    }
+    const match = path.match(/^index\/([a-z0-9]+)$/u);
+    if (match === null || !isWorkbenchImeScheme(match[1]!) || !this.#imeEnabled(match[1])) {
+      return jsonResponse(404, { code: "not_found", message: "Not found." });
+    }
+    const { text, sha256 } = await loadWorkbenchImeIndex(match[1]);
+    return new Response(text, {
+      status: 200,
+      headers: {
+        ...SECURITY_HEADERS,
+        "content-type": "text/plain; charset=utf-8",
+        // The URL carries the digest (?sha256=...), so a cached copy is exact.
+        "cache-control": "private, max-age=31536000, immutable",
+        etag: `"${sha256}"`,
+        "x-voxloom-ime-sha256": sha256,
+      },
+    });
+  }
+
+  #imeEnabled(scheme: "pinyin" | "wubi86"): boolean {
+    return this.#builtinIme === "on" || this.#builtinIme === scheme;
   }
 
   async #route(
@@ -729,6 +801,89 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     }
   }
 
+  #threadSummary(connectionId: string, agentId: string): {
+    conversationId: string;
+    installationId: string | null;
+    lastMessage: { text: string; direction: string; occurredAt: number } | null;
+  } {
+    const registry = this.#registry!;
+    const conversationId = workbenchConversationId(agentId);
+    let installation = registry.findInstallation("workbench", connectionId, conversationId);
+    // Disabled or detached installations must not expose stale previews.
+    if (installation !== null) {
+      try {
+        this.#requireConversation(connectionId, conversationId);
+      } catch {
+        installation = null;
+      }
+    }
+    const lastMessage = installation === null
+      ? null
+      : this.#messages(connectionId, conversationId).at(-1) ?? null;
+    return {
+      conversationId,
+      installationId: installation?.installationId ?? null,
+      lastMessage: lastMessage === null
+        ? null
+        : { text: lastMessage.text, direction: lastMessage.direction, occurredAt: lastMessage.occurredAt },
+    };
+  }
+
+  /**
+   * Teams as the sidebar tree. A team conversation is the coordinator's own
+   * 1:1 conversation, so no installation exists per team. Only teams whose
+   * coordinator is a local Agent of this registry are listed; members that
+   * cannot front a conversation here (remote, granted from another account,
+   * disabled) are listed with `openable: false`.
+   */
+  #sessionTeams(connectionId: string): WorkbenchSessionTeam[] {
+    const registry = this.#registry!;
+    const teams: WorkbenchSessionTeam[] = [];
+    for (const team of registry.listTeams()) {
+      const ownerAccountId = team.coordinator.ownerAccountId;
+      const localAgent = (ref: { ownerAccountId: string; agentId: string }) => {
+        if (ref.ownerAccountId !== ownerAccountId) return null;
+        const agent = registry.getAgent(ref.agentId);
+        return agent !== null && agent.enabled && canFrontConversation(agent) ? agent : null;
+      };
+      const coordinator = registry.getAgent(team.coordinator.agentId);
+      if (coordinator === null) continue;
+      const front = localAgent(team.coordinator);
+      const summary = front === null ? null : this.#threadSummary(connectionId, front.agentId);
+      const members: WorkbenchSessionTeamMember[] = [{
+        agentId: coordinator.agentId,
+        ownerAccountId,
+        role: "",
+        displayName: coordinator.displayName,
+        openable: front !== null,
+        isCoordinator: true,
+      }];
+      for (const member of team.members) {
+        const agent = registry.getAgent(member.ref.agentId);
+        const known = member.ref.ownerAccountId === ownerAccountId && agent !== null;
+        members.push({
+          agentId: member.ref.agentId,
+          ownerAccountId: member.ref.ownerAccountId,
+          role: member.role,
+          displayName: known ? agent.displayName : member.ref.agentId,
+          openable: localAgent(member.ref) !== null,
+          isCoordinator: false,
+        });
+      }
+      teams.push({
+        teamId: team.teamId,
+        name: team.name,
+        enabled: team.enabled,
+        revision: team.revision,
+        coordinatorAgentId: coordinator.agentId,
+        conversationId: summary?.conversationId ?? null,
+        lastMessage: summary?.lastMessage ?? null,
+        members,
+      });
+    }
+    return teams;
+  }
+
   #session(connectionId: string): {
     connectionId: string;
     user: null;
@@ -741,10 +896,11 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       installationId: string | null;
       lastMessage: { text: string; direction: string; occurredAt: number } | null;
     }>;
+    teams: WorkbenchSessionTeam[];
   } {
     const registry = this.#registry;
     if (registry === undefined) {
-      return { connectionId, user: null, operator: true, agents: [] };
+      return { connectionId, user: null, operator: true, agents: [], teams: [] };
     }
     const agents = registry.listAgents().filter(
       (agent) => agent.enabled && canFrontConversation(agent),
@@ -754,38 +910,17 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       user: null,
       operator: true,
       agents: agents.map((agent) => {
-        const conversationId = workbenchConversationId(agent.agentId);
-        let installation = registry.findInstallation(
-          "workbench",
-          connectionId,
-          conversationId,
-        );
-        // Disabled or detached installations must not expose stale previews.
-        if (installation !== null) {
-          try {
-            this.#requireConversation(connectionId, conversationId);
-          } catch {
-            installation = null;
-          }
-        }
-        const lastMessage = installation === null
-          ? null
-          : this.#messages(connectionId, conversationId).at(-1) ?? null;
+        const summary = this.#threadSummary(connectionId, agent.agentId);
         return {
           agentId: agent.agentId,
           displayName: agent.displayName,
           capabilityPacks: agent.capabilityPacks,
-          conversationId,
-          installationId: installation?.installationId ?? null,
-          lastMessage: lastMessage === null
-            ? null
-            : {
-              text: lastMessage.text,
-              direction: lastMessage.direction,
-              occurredAt: lastMessage.occurredAt,
-            },
+          conversationId: summary.conversationId,
+          installationId: summary.installationId,
+          lastMessage: summary.lastMessage,
         };
       }),
+      teams: this.#sessionTeams(connectionId),
     };
   }
 
