@@ -79,7 +79,7 @@ const overview = shape({ ...totalsSchema, window: readWindow, agents: array(shap
 export type TelemetryOverview = ReturnType<typeof overview>;
 const run = shape({ traceId, runtimeIdentity: text, publicRunId: text, agentId: nullable(text), registeredAgentId: nullable(text),
   agentRevision: nullable(integer), installationId: nullable(text), taskId: nullable(text), attemptId: nullable(text), correlationId: nullable(text), modelId: nullable(text),
-  source: oneOf("coding", "conversation", "chat", "intake", "routine", "analysis", "unknown"), startedAt: integer, updatedAt: integer,
+  source: oneOf("coding", "conversation", "chat", "intake", "routine", "analysis", "agent_assistant", "unknown"), startedAt: integer, updatedAt: integer,
   status: text, sequence: integer, latestSequence: integer, coverage: oneOf("pending", "retained", "partial", "unavailable"), gap: nullable(text) });
 export type TelemetryRun = ReturnType<typeof run>;
 const runs = shape({ window: readWindow, items: array(run, 100), publicRunCount: integer, limit: positive, offset: integer, nextOffset: nullable(integer) });

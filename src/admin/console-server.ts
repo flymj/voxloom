@@ -84,7 +84,7 @@ import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../kno
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
-import { handleKnowledgeVisibleRequest } from "../knowledge/knowledge-visible-api.ts";
+import { handleKnowledgeVisibleRequest, listVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
@@ -106,11 +106,14 @@ import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
 import { ASSISTANT_FIELDS } from "./agent-change.ts";
+import { ASSISTANT_MAX_HISTORY, ASSISTANT_MAX_TEXT } from "./agent-assistant.ts";
+import { RuntimeAgentAssistantPort, type AgentAssistantPort } from "./agent-assistant-port.ts";
 import { hostSkillsRoute } from "./host-skills-route.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import {
   AdminKnowledgeSourceError,
   AdminAssistantFieldError,
+  AdminAssistantUnavailableError,
   AdminConfirmationRequiredError,
   AdminRevisionConflictError,
   AdminService,
@@ -194,6 +197,14 @@ const assistantApplySchema = z.object({
   acknowledged: z.array(z.string().max(500)).max(200).default([]),
   source: z.enum(["assistant", "restore"]),
   restoredFrom: z.number().int().positive().optional(),
+}).strict();
+const assistantMessageSchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  messages: z.array(z.object({
+    role: z.enum(["user", "assistant"]),
+    text: z.string().max(ASSISTANT_MAX_TEXT),
+  }).strict()).max(ASSISTANT_MAX_HISTORY).default([]),
+  message: z.string().trim().min(1).max(ASSISTANT_MAX_TEXT),
 }).strict();
 const agentRestoreSchema = z.object({
   revision: z.number().int().positive(),
@@ -476,6 +487,8 @@ export async function startAdminConsole(options: {
   // Test seam: replaces the QCA platform call behind /qca/catalog.
   qcaReadiness?: () => Promise<QcaReadinessReport>;
   announcementDraft?: AnnouncementDraftPort;
+  // Test seam: replaces the Runtime completion behind the Agent configuration assistant; null leaves it unavailable.
+  agentAssistant?: AgentAssistantPort | null;
   /**
    * Agent executor link for personal tasks (env fallbacks in {@link resolveExecutorConfig}). Missing or refused
    * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
@@ -609,6 +622,15 @@ export async function startAdminConsole(options: {
         run: async (input, runOptions) =>
           await (await ensureRuntime()).run(input, runOptions),
       }),
+    ...(options.agentAssistant === null ? {} : {
+      agentAssistant: options.agentAssistant ?? new RuntimeAgentAssistantPort({
+        completePrompt: async (input) => await (await ensureRuntime()).completePrompt(input),
+      }),
+    }),
+    ...(options.accountWorker === true ? {
+      visibleKnowledge: async () => (await listVisibleKnowledge({ paths: options.paths, credentials })).kbs
+        .map(kb => ({ ref: kb.ref, name: kb.name, label: kb.label, docs: kb.docs, queryable: kb.queryable })),
+    } : {}),
   });
   // Owner-configured robot progress publication. It reads only durable task facts
   // and the owner's subscriptions; it never mutates task state and never grants
@@ -1277,6 +1299,9 @@ async function handleRequest(
     if (error instanceof AdminAssistantFieldError) {
       return jsonResponse(error.status, { code: error.code, message: error.message, fields: error.fields });
     }
+    if (error instanceof AdminAssistantUnavailableError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
     if (error instanceof AdminConfirmationRequiredError) {
       return jsonResponse(error.status, { code: error.code, message: error.message, items: error.items });
     }
@@ -1491,15 +1516,28 @@ async function routeRequest(
     const body = assistantApplySchema.parse(await requestBody(request));
     const disallowed = Object.keys(body.patch).filter(key => !(ASSISTANT_FIELDS as readonly string[]).includes(key));
     if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
+    const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
+      .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
+    // Limit fields default to null (unlimited); keep only the limits the request named so a partial
+    // limits object never widens the others.
+    const rawLimits = body.patch.limits;
+    if (patch.limits !== undefined && rawLimits !== null && typeof rawLimits === "object") {
+      patch.limits = Object.fromEntries(Object.entries(patch.limits).filter(([name]) => name in rawLimits)) as AgentCreateInput["limits"];
+    }
     const result = admin.applyAgentAssistantPatch({
       agentId: decodeURIComponent(agentAssistantApply[1]!),
       expectedRevision: body.expectedRevision,
-      patch: Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch)).filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>,
+      patch,
       acknowledged: body.acknowledged,
       source: body.source,
       ...(body.restoredFrom === undefined ? {} : { restoredFrom: body.restoredFrom }),
     });
     return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items });
+  }
+  const agentAssistantMessage = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/assistant\/message$/u);
+  if (agentAssistantMessage !== null && request.method === "POST") {
+    const body = assistantMessageSchema.parse(await requestBody(request));
+    return jsonResponse(200, await admin.agentAssistantMessage({ agentId: decodeURIComponent(agentAssistantMessage[1]!), ...body }));
   }
   const agentRestore = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/restore$/u);
   if (agentRestore !== null && request.method === "POST") {

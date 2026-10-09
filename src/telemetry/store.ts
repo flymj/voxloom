@@ -4,7 +4,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { sanitizeRuntimeEvent, type TelemetryEvent } from "./normalize.ts";
 
-export type TelemetrySource = "coding" | "conversation" | "chat" | "intake" | "routine" | "analysis" | "unknown";
+export type TelemetrySource = "coding" | "conversation" | "chat" | "intake" | "routine" | "analysis" | "agent_assistant" | "unknown";
 export interface RunAttribution {
   runtimeIdentity: string; publicRunId: string; source: TelemetrySource; startedAt: number;
   agentId?: string | null; agentRevision?: number | null; installationId?: string | null;
@@ -202,7 +202,7 @@ export class TelemetryStore {
     const startedAt = nonnegative(input.startedAt), now = Date.now();
     const agentId = optionalId(input.agentId), installationId = optionalId(input.installationId);
     const revision = input.agentRevision == null ? null : nonnegative(input.agentRevision);
-    if (!["coding", "conversation", "chat", "intake", "routine", "analysis", "unknown"].includes(input.source)) throw new Error("Invalid telemetry source");
+    if (!["coding", "conversation", "chat", "intake", "routine", "analysis", "agent_assistant", "unknown"].includes(input.source)) throw new Error("Invalid telemetry source");
     this.db.transaction(() => {
       const old = this.run(traceId);
       if (old && ((old.agentId && agentId && old.agentId !== agentId) || (old.installationId && installationId && old.installationId !== installationId))) throw new Error("Telemetry run attribution conflict");
