@@ -200,6 +200,7 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     expect(scriptText).toContain("function renderWorkbenchMarkdown");
     expect(scriptText).toContain('class="md"');
     expect(scriptText).toContain("syncConversation");
+    expect(scriptText).toContain("data-toggle-team");
     expect(scriptText).toContain("event.type === \"snapshot\"");
     expect(scriptText).toContain("restoreSession");
     expect(scriptText).toContain("error.status === 401");
@@ -220,7 +221,9 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     });
     const sessionBody = await session.json() as {
       agents: Array<{ agentId: string; displayName: string }>;
+      teams: unknown[];
     };
+    expect(sessionBody.teams).toEqual([]);
     expect(sessionBody.agents).toEqual([
       expect.objectContaining({ agentId: agent.agentId, displayName: "幕僚长" }),
     ]);

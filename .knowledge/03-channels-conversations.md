@@ -63,3 +63,19 @@ health、消息 normalize、reaction、streaming presentation、proactive send�
 - 真实回调/卡片/reaction/主动消息证据属独立 live gate：
   `bun run gate:coding:live -- --provider dingtalk --data-dir DATA --installation ID`，
   核对原回复关系、有意义标题/正文、无 loading 卡残留。
+
+## Web workbench：输入法与团队
+
+- 输入框按 Enter 发送时，与 aerie-web 一致：`isComposing`、`keyCode 229` 或处于
+  `compositionstart`→`compositionend` 之间时不发送（含 Safari 在 compositionend 后紧跟的
+  Enter），登录表单同样处理。
+- 内置输入法（拼音 / 五笔 86）复用 aerie 的 `packages/ime-core` 与 aerie-web `lib/ime`，
+  按键与文案相同：Ctrl+Shift+Space 切换方案，Shift 切换中/英。开关
+  `VOXLOOM_WORKBENCH_BUILTIN_IME=on|off|pinyin|wubi86`（默认 `on`）。词库按 sha256
+  从 `GET /api/workbench/v1/ime/config`、`/ime/index/<scheme>` 下发，嵌入编译产物；
+  许可见 `third_party/ime-dictionaries/`。页面脚本由 `bun run workbench-ime:build`
+  生成，aerie 侧 IME 源码变更后需重新生成（`workbench-ime:check` 在编译时校验）。
+- 左侧会话列表按团队成树：团队节点（图标、名称、停用标记）下缩进列出成员，协调者
+  在前并标「协调」。点团队打开协调者的会话，顶栏显示「团队 · 名称」，@ 候选只列本团队
+  成员；点成员打开其 1:1 会话。不可打开的成员（远程、A2A、其他账号）置灰。`/session`
+  响应新增 `teams[]`，`agents[]` 不变。

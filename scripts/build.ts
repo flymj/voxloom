@@ -10,6 +10,7 @@ import {
 import { join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { checkConsoleBundle } from "./build-console.ts";
+import { checkWorkbenchImeBundle } from "./build-workbench-ime.ts";
 
 import {
   embeddedBinaryPaths,
@@ -18,6 +19,7 @@ import {
 } from "./binary-paths.ts";
 
 await checkConsoleBundle(resolve(import.meta.dir, ".."));
+await checkWorkbenchImeBundle(resolve(import.meta.dir, ".."));
 
 const bunBuildArtifact = /^\..+\.bun-build$/;
 const artifactsBeforeBuild = new Set(

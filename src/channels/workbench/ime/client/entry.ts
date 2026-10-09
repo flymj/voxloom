@@ -1,0 +1,265 @@
+// Vanilla-DOM port of Aerie's components/web-ime.tsx. The engine
+// (@fly-family/ime-core) and the framework-free controller/adapter/helpers are
+// bundled unmodified from the sibling Aerie checkout; see scripts/build-workbench-ime.ts.
+import { parseImeIndex, PinyinScheme, WubiScheme } from "@fly-family/ime-core";
+import { WebImeAdapter } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/adapter";
+import { caretRect } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/caret-rect";
+import { WebImeController, type WebImeSnapshot } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/controller";
+import { defaultTextInserter, type EditableTarget } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/insert-text";
+import { readWebImeMode, writeWebImeMode } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/mode-storage";
+import { placePanel } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/panel-position";
+import { isSlashCommandContext } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/slash-policy";
+import {
+	builtinImePlan,
+	type AppConfig,
+	type BuiltinImeSchemeConfig,
+	type WebImeSchemeId,
+} from "../../../../../../aerie/aerie-desktop/webview/lib/ime/types";
+
+const INDEX_FORMAT: Record<WebImeSchemeId, { maxCodeLength: number; lastCodeCharCode: number }> = {
+	wubi86: { maxCodeLength: 4, lastCodeCharCode: 121 },
+	pinyin: { maxCodeLength: 24, lastCodeCharCode: 122 },
+};
+const MAX_INDEX_ATTEMPTS = 3;
+
+/** The Workbench `api()` helper: relative `/ime/...` paths resolve under /api/workbench/v1. */
+export type WorkbenchApi = (path: string, options?: { stream?: boolean }) => Promise<unknown>;
+
+function schemeFromIndex(id: WebImeSchemeId, text: string) {
+	const index = parseImeIndex(text, INDEX_FORMAT[id]);
+	return id === "pinyin" ? new PinyinScheme(index) : new WubiScheme(index);
+}
+
+function activeEditable(): EditableTarget | null {
+	const element = document.activeElement;
+	return element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement ? element : null;
+}
+
+/** The composer extends below the textarea to the send row, so the hint uses that box when present. */
+function imeAnchor(target: HTMLElement): HTMLElement {
+	const anchor = target.closest("[data-web-ime-anchor]");
+	return anchor instanceof HTMLElement ? anchor : target;
+}
+
+function schemeName(id: WebImeSchemeId | null | undefined): string {
+	return id === "pinyin" ? "拼音" : id === "wubi86" ? "五笔" : "英文";
+}
+
+function shortcutText(snapshot: WebImeSnapshot | null, schemes: readonly BuiltinImeSchemeConfig[]): string {
+	const active = Boolean(snapshot?.active && !snapshot.latin && snapshot.scheme);
+	const current = active ? schemeName(snapshot?.scheme) : "英文";
+	if (schemes.length < 2) return `${current} · Ctrl+Shift+Space 切换 · Shift 中/英`;
+	const ids = schemes.map((scheme) => scheme.id);
+	const index = active && snapshot?.scheme ? ids.indexOf(snapshot.scheme) : -1;
+	const next = ids[index + 1];
+	return `${current} · Ctrl+Shift+Space ${next ? schemeName(next) : "英文"} · Shift 中/英`;
+}
+
+async function sha256Hex(text: string): Promise<string | null> {
+	const subtle = globalThis.crypto?.subtle;
+	if (!subtle) return null; // insecure origins have no SubtleCrypto; the server digest header still binds the payload
+	const digest = await subtle.digest("SHA-256", new TextEncoder().encode(text));
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
+	const node = document.createElement(tag);
+	node.className = className;
+	return node;
+}
+
+class WorkbenchIme {
+	private snapshot: WebImeSnapshot | null = null;
+	private schemes: readonly BuiltinImeSchemeConfig[] = [];
+	private attempt = 0;
+	private lastScheme: WebImeSchemeId | null | undefined;
+	private loading: WebImeSchemeId | null = null;
+	private armed = false;
+	private savedMode = "";
+	private frame = 0;
+	private panel: HTMLDivElement | null = null;
+	private hint: HTMLDivElement | null = null;
+	private readonly controller: WebImeController;
+	private readonly adapter: WebImeAdapter;
+
+	constructor(private readonly api: WorkbenchApi) {
+		this.controller = new WebImeController({
+			onChange: (next) => this.onChange(next),
+			shouldStartComposition: (text, caret) => !isSlashCommandContext(text, caret),
+		});
+		this.adapter = new WebImeAdapter(document, this.controller, defaultTextInserter);
+	}
+
+	async start(): Promise<boolean> {
+		const config = await this.api("/ime/config") as AppConfig;
+		const plan = builtinImePlan(config);
+		if (plan.schemes.length === 0) return false; // mode off: nothing is attached or shown
+		this.adapter.attach();
+		this.schemes = plan.schemes;
+		this.controller.arm(plan.schemes.map((scheme) => scheme.id), plan.startActive, readWebImeMode());
+		this.armed = true;
+		this.savedMode = JSON.stringify(this.controller.mode);
+		document.addEventListener("focusin", this.placeHint);
+		window.addEventListener("resize", this.placeHint);
+		window.addEventListener("scroll", this.placeHint, true);
+		this.placeHint();
+		return true;
+	}
+
+	private onChange(next: WebImeSnapshot): void {
+		this.snapshot = next;
+		if (this.armed) {
+			// Composition emits on every key; only a mode change is written.
+			const mode = JSON.stringify(this.controller.mode);
+			if (mode !== this.savedMode) {
+				this.savedMode = mode;
+				writeWebImeMode(this.controller.mode);
+			}
+		}
+		if (next.scheme !== this.lastScheme) {
+			this.lastScheme = next.scheme;
+			this.attempt = 0;
+		}
+		this.loadIndex();
+		this.renderPanel();
+		this.renderHint();
+	}
+
+	// The dictionary loads when a scheme is active so boot stays cheap while the
+	// adapter is off. A failed fetch schedules another attempt; after a few
+	// failures while that scheme stays selected it stops, and the next
+	// activation starts over.
+	private loadIndex(): void {
+		const schemeId = this.snapshot?.scheme;
+		const spec = this.schemes.find((scheme) => scheme.id === schemeId);
+		if (!schemeId || !spec || this.controller.hasScheme || this.attempt >= MAX_INDEX_ATTEMPTS) return;
+		if (this.loading === schemeId) return;
+		this.loading = schemeId;
+		void this.fetchIndex(schemeId, spec.index_sha256).then((text) => {
+			this.loading = null;
+			// The person may have switched scheme while the index loaded.
+			if (this.snapshot?.scheme !== schemeId || this.controller.hasScheme) return;
+			this.controller.setScheme(schemeFromIndex(schemeId, text));
+		}).catch(() => {
+			this.loading = null;
+			if (this.snapshot?.scheme !== schemeId) return;
+			this.attempt += 1;
+			this.loadIndex();
+		});
+	}
+
+	private async fetchIndex(schemeId: WebImeSchemeId, expected: string): Promise<string> {
+		const response = await this.api(`/ime/index/${schemeId}?sha256=${expected}`, { stream: true }) as Response;
+		if (!response.ok) throw new Error("index unavailable");
+		const text = await response.text();
+		if (response.headers.get("x-voxloom-ime-sha256") !== expected) throw new Error("index digest mismatch");
+		const actual = await sha256Hex(text);
+		if (actual !== null && actual !== expected) throw new Error("index digest mismatch");
+		return text;
+	}
+
+	private renderPanel(): void {
+		const snapshot = this.snapshot;
+		window.removeEventListener("resize", this.schedule);
+		window.removeEventListener("scroll", this.schedule, true);
+		window.visualViewport?.removeEventListener("resize", this.schedule);
+		window.visualViewport?.removeEventListener("scroll", this.schedule);
+		cancelAnimationFrame(this.frame);
+		if (!snapshot?.active || snapshot.latin || !snapshot.composing) {
+			this.panel?.remove();
+			this.panel = null;
+			return;
+		}
+		if (!this.panel) {
+			this.panel = el("div", "wb-ime-panel");
+			this.panel.setAttribute("data-web-wubi-panel", "");
+			this.panel.style.visibility = "hidden";
+			document.body.append(this.panel);
+		}
+		const label = el("span", "wb-ime-muted");
+		label.textContent = `${snapshot.scheme === "pinyin" ? "拼音" : "五笔"} ${snapshot.preedit}`;
+		const list = el("ol", "wb-ime-list");
+		snapshot.candidates.forEach((candidate, index) => {
+			const item = document.createElement("li");
+			if (index === snapshot.activeIndex) item.className = "is-active";
+			item.textContent = `${index + 1}. ${candidate}`;
+			list.append(item);
+		});
+		this.panel.replaceChildren(label, list);
+		if (snapshot.hasPreviousPage || snapshot.hasNextPage) {
+			const pages = el("span", "wb-ime-muted wb-ime-pages");
+			pages.textContent = `${snapshot.hasPreviousPage ? "↑" : ""}${snapshot.hasNextPage ? "↓" : ""}`;
+			this.panel.append(pages);
+		}
+		window.addEventListener("resize", this.schedule);
+		window.addEventListener("scroll", this.schedule, true);
+		window.visualViewport?.addEventListener("resize", this.schedule);
+		window.visualViewport?.addEventListener("scroll", this.schedule);
+		this.schedule();
+	}
+
+	private schedule = (): void => {
+		cancelAnimationFrame(this.frame);
+		this.frame = requestAnimationFrame(this.reposition);
+	};
+
+	private reposition = (): void => {
+		const panel = this.panel;
+		const target = activeEditable();
+		if (!panel || !target || panel.offsetWidth < 1 || panel.offsetHeight < 1) return;
+		const viewport = {
+			width: window.visualViewport?.width ?? window.innerWidth,
+			height: window.visualViewport?.height ?? window.innerHeight,
+		};
+		const next = placePanel(caretRect(target), { width: panel.offsetWidth, height: panel.offsetHeight }, viewport);
+		panel.style.left = `${next.left}px`;
+		panel.style.top = next.above ? "auto" : `${next.top}px`;
+		panel.style.bottom = next.above ? `${next.bottom}px` : "auto";
+		panel.style.maxHeight = `${next.maxHeight}px`;
+		panel.style.visibility = "visible";
+	};
+
+	private placeHint = (): void => {
+		this.renderHint();
+	};
+
+	private renderHint(): void {
+		const target = this.schemes.length > 0 ? activeEditable() : null;
+		if (!target) {
+			this.hint?.remove();
+			this.hint = null;
+			return;
+		}
+		if (!this.hint) {
+			this.hint = el("div", "wb-ime-hint");
+			this.hint.setAttribute("data-web-ime-hint", "");
+			this.hint.setAttribute("aria-hidden", "true");
+			document.body.append(this.hint);
+		}
+		const text = shortcutText(this.snapshot, this.schemes);
+		if (this.hint.textContent !== text) this.hint.textContent = text;
+		const rect = imeAnchor(target).getBoundingClientRect();
+		const height = this.hint.offsetHeight || 16;
+		const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+		// The Workbench composer sits flush with the bottom edge, so the hint flips
+		// above the control when there is no room under it.
+		const below = rect.bottom + 4;
+		this.hint.style.left = `${rect.left}px`;
+		this.hint.style.top = `${below + height > viewportHeight ? Math.max(0, rect.top - height - 4) : below}px`;
+	}
+}
+
+let started: Promise<void> | null = null;
+
+/** Idempotent; a failed config fetch (for example a 401) lets the next login retry. */
+function start(api: WorkbenchApi): Promise<void> {
+	if (started) return started;
+	const ime = new WorkbenchIme(api);
+	started = ime.start().then(() => {}, (error) => {
+		started = null;
+		throw error;
+	});
+	return started;
+}
+
+(globalThis as unknown as { voxloomWorkbenchIme: { start: typeof start } }).voxloomWorkbenchIme = { start };

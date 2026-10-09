@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": ["bun"],
+    "exactOptionalPropertyTypes": false,
+    "noUncheckedIndexedAccess": false,
+    "paths": { "@fly-family/ime-core": ["../aerie/packages/ime-core/src/index.ts"] }
+  },
+  "include": ["src/channels/workbench/ime/client/**/*.ts", "tests/workbench-ime-controller.test.ts", "src/channels/workbench/ime/indexes.ts"],
+  "exclude": []
+}

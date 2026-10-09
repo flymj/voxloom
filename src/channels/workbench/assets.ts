@@ -1,4 +1,5 @@
 import { workbenchMarkdownBrowserSource } from "./markdown.ts";
+export { WORKBENCH_IME_JS } from "./ime/generated.ts";
 
 export const WORKBENCH_HTML = `<!doctype html>
 <html lang="zh-CN">
@@ -69,7 +70,7 @@ export const WORKBENCH_HTML = `<!doctype html>
         <div class="busy-bar" aria-hidden="true"></div>
       </header>
       <section class="transcript" id="transcript" aria-live="polite"></section>
-      <form class="composer" id="composer">
+      <form class="composer" id="composer" data-web-ime-anchor>
         <button type="button" class="icon-btn" disabled title="附件稍后支持" aria-label="附件">+</button>
         <textarea id="draft" rows="1" placeholder="先选择一个 Agent" disabled></textarea>
         <button type="submit" class="icon-btn send" id="send" disabled aria-label="发送">↑</button>
@@ -77,6 +78,7 @@ export const WORKBENCH_HTML = `<!doctype html>
     </main>
   </div>
   <div id="feedback" class="feedback" role="status" hidden></div>
+  <script defer src="/assets/workbench-ime.js"></script>
   <script type="module" src="/assets/workbench.js"></script>
 </body>
 </html>`;
@@ -137,6 +139,21 @@ body { background: var(--bg); }
   font-size: .85rem; font-weight: 700; color: #111; background: #888;
 }
 .avatar.local { background: #f4a6c8; }
+.avatar.team-avatar { background: #2c3a4a; color: #cfe3f7; }
+.team-node { display: grid; gap: .1rem; }
+.team-row { display: grid; grid-template-columns: 1.6rem minmax(0,1fr); align-items: center; gap: .1rem; }
+.team-row > .thread { min-width: 0; }
+.team-toggle { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: .4rem 0; border-radius: .5rem; font: inherit; }
+.team-toggle:hover { color: var(--ink); background: #222; }
+.team-members { display: grid; gap: .1rem; margin-left: 1.9rem; padding-left: .5rem; border-left: 1px solid var(--line); }
+.team-members[hidden] { display: none; }
+.thread.member { grid-template-columns: 1.7rem minmax(0,1fr); gap: .55rem; padding: .45rem .55rem; }
+.thread.member .avatar { width: 1.7rem; height: 1.7rem; font-size: .72rem; }
+.thread.is-disabled { opacity: .5; cursor: not-allowed; }
+.thread.is-disabled:hover { background: transparent; }
+.badge { margin-left: .4rem; padding: .05rem .4rem; border-radius: 999px; background: #1f3a2e; color: #9fd8b8; font-size: .65rem; font-style: normal; font-weight: 600; vertical-align: middle; }
+.badge.is-off { background: #3a2a1f; color: #e0b48a; }
+.rail-heading { margin: .7rem .4rem .2rem; font-size: .7rem; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
 .rail-foot { border-top: 1px solid var(--line); padding: .85rem; display: grid; gap: .75rem; }
 .plugin-row, .who { display: flex; gap: .7rem; align-items: center; color: var(--muted); font-size: .9rem; }
 .plug { width: 2.1rem; height: 2.1rem; display: grid; place-items: center; border-radius: .7rem; background: #222; color: var(--ink); }
@@ -266,6 +283,21 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   .composer, .transcript { padding-left: 1rem; padding-right: 1rem; margin-left: .6rem; margin-right: .6rem; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; scroll-behavior: auto !important; } }
+.wb-ime-panel {
+  position: fixed; z-index: 60; display: flex; align-items: baseline; gap: .75rem;
+  max-width: calc(100vw - 1rem); overflow-x: auto; white-space: nowrap;
+  border: 1px solid var(--line); border-radius: .5rem; background: var(--panel);
+  color: var(--ink); padding: .25rem .5rem; font-size: .875rem;
+  box-shadow: 0 6px 18px rgba(0,0,0,.45);
+}
+.wb-ime-panel .wb-ime-muted { color: var(--muted); }
+.wb-ime-panel .wb-ime-pages { font-size: .75rem; }
+.wb-ime-list { display: flex; gap: .75rem; margin: 0; padding: 0; list-style: none; }
+.wb-ime-list .is-active { font-weight: 600; color: var(--accent); }
+.wb-ime-hint {
+  position: fixed; z-index: 50; pointer-events: none; white-space: nowrap;
+  font-size: .75rem; color: var(--muted);
+}
 `;
 
 const WORKBENCH_JS_TEMPLATE = `
@@ -297,8 +329,10 @@ const state = {
   selection: 0,
   consoleOrigin: "",
   agents: [],
+  teams: [],
   connectionId: "",
   selectedAgentId: "",
+  selectedTeamId: "",
   messages: [],
   stream: null,
   activity: null,
@@ -363,14 +397,14 @@ function hideLogin() { loginVeil.hidden = true; shell.inert = false; }
 function clearConversation() {
   state.selection += 1;
   if (state.abort) state.abort.abort();
-  state.abort = null; state.selectedAgentId = ""; state.messages = []; state.stream = null; state.activity = null;
+  state.abort = null; state.selectedAgentId = ""; state.selectedTeamId = ""; state.messages = []; state.stream = null; state.activity = null;
   draft.value = ""; draft.style.height = "auto";
 }
 function clearSession() {
   state.generation += 1;
   clearConversation();
   state.token = ""; state.operator = false; state.user = null; state.connectionId = "";
-  state.agents = []; state.consoleOrigin = "";
+  state.agents = []; state.teams = []; state.consoleOrigin = "";
   state.filter = ""; search.value = "";
   document.querySelector("#feedback").hidden = true;
   document.querySelector("#feedback").textContent = "";
@@ -477,25 +511,113 @@ function setBusyChrome(agent, busy, label) {
   }
   if (stageStatus) stageStatus.textContent = busy ? (label || "正在思考") : "";
 }
+const TEAM_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M3 19c0-3.2 2.7-5.2 6-5.2s6 2 6 5.2"/><path d="M15.5 14.2c3 0 5.5 1.7 5.5 4.6"/></svg>';
+const COLLAPSED_TEAMS_KEY = "voxloom.workbench.collapsed-teams";
+function readCollapsedTeams() {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(COLLAPSED_TEAMS_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed.filter(function(item) { return typeof item === "string"; }) : [];
+  } catch (error) { return []; }
+}
+function writeCollapsedTeams(ids) {
+  try { window.localStorage.setItem(COLLAPSED_TEAMS_KEY, JSON.stringify(ids)); } catch (error) { /* per-viewer convenience only */ }
+}
+function selectedTeam() {
+  if (!state.selectedTeamId) return null;
+  return (state.teams || []).find(function(item) { return item.teamId === state.selectedTeamId; }) || null;
+}
+function toggleTeam(teamId) {
+  const ids = readCollapsedTeams();
+  const index = ids.indexOf(teamId);
+  if (index >= 0) ids.splice(index, 1); else ids.push(teamId);
+  writeCollapsedTeams(ids);
+  renderThreads();
+}
+// Agents that @mention chips offer for the current conversation: the selected
+// team's other openable members, otherwise every other Agent.
+function chipMates(agent) {
+  const team = selectedTeam();
+  if (!team) return state.agents.filter(function(item) { return item.agentId !== agent.agentId; });
+  const seen = {};
+  const mates = [];
+  team.members.forEach(function(member) {
+    if (!member.openable || member.agentId === agent.agentId || seen[member.agentId]) return;
+    const known = state.agents.find(function(item) { return item.agentId === member.agentId; });
+    if (!known) return;
+    seen[member.agentId] = true;
+    mates.push(known);
+  });
+  return mates;
+}
+function snippetOf(lastMessage, busy) {
+  if (busy) return "正在思考…";
+  return lastMessage && lastMessage.text ? lastMessage.text : "还没有消息";
+}
+function memberRowMarkup(team, member, query) {
+  const label = member.isCoordinator ? "协调" : (member.role || "");
+  const badge = member.isCoordinator ? '<em class="badge">协调</em>' : "";
+  const role = !member.isCoordinator && member.role ? '<small>' + esc(member.role) + '</small>' : "";
+  const avatar = '<span class="avatar ' + avatarClass(member.agentId) + '">' + mark(member.displayName) + '</span>';
+  if (!member.openable) {
+    const why = "无法在此打开：该成员是远程 Agent、其他帐号授权的 Agent，或已停用。";
+    return '<span class="thread member is-disabled" aria-disabled="true" tabindex="0" title="' + esc(why) + '" aria-label="' +
+      esc(member.displayName + (label ? "（" + label + "）" : "") + "：" + why) + '">' + avatar +
+      '<span><strong>' + esc(member.displayName) + badge + '</strong>' + role + '</span></span>';
+  }
+  const active = !state.selectedTeamId && member.agentId === state.selectedAgentId ? " is-active" : "";
+  return '<button type="button" class="thread member' + active + '" data-agent="' + esc(member.agentId) + '">' + avatar +
+    '<span><strong>' + esc(member.displayName) + badge + '</strong>' + role + '</span></button>';
+}
 function renderThreads() {
   const query = state.filter.trim().toLowerCase();
-  const items = state.agents.filter(function(item) {
-    return !query || item.displayName.toLowerCase().includes(query);
+  const matches = function(text) { return String(text || "").toLowerCase().includes(query); };
+  const teams = state.teams || [];
+  const inTeam = {};
+  teams.forEach(function(team) {
+    if (!team.enabled) return;
+    team.members.forEach(function(member) { inTeam[member.agentId] = true; });
   });
-  if (!items.length) {
+  const collapsed = readCollapsedTeams();
+  const teamHtml = [];
+  teams.forEach(function(team) {
+    const nameHit = !query || matches(team.name);
+    const members = team.members.filter(function(member) {
+      return nameHit || matches(member.displayName) || matches(member.role);
+    });
+    if (!members.length) return;
+    // A search always reveals matching members, regardless of the saved fold.
+    const open = query ? true : collapsed.indexOf(team.teamId) < 0;
+    const active = team.teamId === state.selectedTeamId ? " is-active" : "";
+    const busy = Boolean(active) && isBusy();
+    const panel = "team-members-" + team.teamId;
+    const toggle = '<button type="button" class="team-toggle" data-toggle-team="' + esc(team.teamId) + '" aria-expanded="' + open +
+      '" aria-controls="' + esc(panel) + '" aria-label="' + (open ? "收起团队 " : "展开团队 ") + esc(team.name) + '"><span class="chev" aria-hidden="true">' + (open ? "▾" : "▸") + '</span></button>';
+    const disabledBadge = team.enabled ? "" : '<em class="badge is-off">已停用</em>';
+    const body = '<span class="avatar team-avatar">' + TEAM_ICON + '</span><span><strong>' + esc(team.name) + disabledBadge + '</strong><small>' +
+      esc(snippetOf(team.lastMessage, busy)) + '</small></span>';
+    const head = team.conversationId
+      ? '<button type="button" class="thread team-open' + active + '" data-team="' + esc(team.teamId) + '" data-agent="' + esc(team.coordinatorAgentId) + '">' + body + '</button>'
+      : '<span class="thread team-open is-disabled" aria-disabled="true" tabindex="0" title="无法在此打开：团队协调人不可用。">' + body + '</span>';
+    teamHtml.push('<section class="team-node" data-team-node="' + esc(team.teamId) + '"><div class="team-row">' + toggle + head + '</div>' +
+      '<div class="team-members" id="' + esc(panel) + '" role="group" aria-label="' + esc(team.name + " 的成员") + '"' + (open ? "" : " hidden") + '>' +
+      members.map(function(member) { return memberRowMarkup(team, member, query); }).join("") + '</div></section>');
+  });
+  const agents = state.agents.filter(function(item) {
+    return (!query || matches(item.displayName)) && !inTeam[item.agentId];
+  });
+  const agentHtml = agents.map(function(item) {
+    const active = !state.selectedTeamId && item.agentId === state.selectedAgentId ? " is-active" : "";
+    const busy = Boolean(active) && isBusy();
+    return '<button type="button" class="thread' + active + '" data-agent="' + esc(item.agentId) + '">' +
+      '<span class="avatar ' + avatarClass(item.agentId) + (busy ? " is-busy" : "") + '">' + mark(item.displayName) + '</span>' +
+      '<span><strong>' + esc(item.displayName) + '</strong><small>' + esc(snippetOf(item.lastMessage, busy)) + '</small></span></button>';
+  });
+  if (!teamHtml.length && !agentHtml.length) {
     threadList.innerHTML = query ? '<p class="empty-copy">没有匹配的 Agent</p>' : '<p class="empty-copy">还没有可对话的 Agent。请在管理控制台创建。</p>';
     return;
   }
-  threadList.innerHTML = items.map(function(item) {
-    const active = item.agentId === state.selectedAgentId ? " is-active" : "";
-    const busy = item.agentId === state.selectedAgentId && isBusy();
-    const snippet = busy
-      ? "正在思考…"
-      : (item.lastMessage && item.lastMessage.text ? item.lastMessage.text : "还没有消息");
-    return '<button type="button" class="thread' + active + '" data-agent="' + esc(item.agentId) + '">' +
-      '<span class="avatar ' + avatarClass(item.agentId) + (busy ? " is-busy" : "") + '">' + mark(item.displayName) + '</span>' +
-      '<span><strong>' + esc(item.displayName) + '</strong><small>' + esc(snippet) + '</small></span></button>';
-  }).join("");
+  threadList.innerHTML = teamHtml.join("") +
+    (teamHtml.length && agentHtml.length ? '<h3 class="rail-heading">Agents</h3>' : "") + agentHtml.join("");
 }
 function renderTranscript() {
   const agent = selectedAgent();
@@ -513,13 +635,20 @@ function renderTranscript() {
     if (teamChips) teamChips.innerHTML = "";
     return;
   }
-  stageTitle.textContent = agent.displayName;
-  stageAvatar.textContent = String(agent.displayName || "·").slice(0, 1);
-  stageAvatar.className = "avatar " + avatarClass(agent.agentId);
-  const mates = state.agents.filter(function(item) { return item.agentId !== agent.agentId; });
+  const team = selectedTeam();
+  if (team) {
+    stageTitle.textContent = "团队 · " + team.name;
+    stageAvatar.innerHTML = TEAM_ICON;
+    stageAvatar.className = "avatar team-avatar";
+  } else {
+    stageTitle.textContent = agent.displayName;
+    stageAvatar.textContent = String(agent.displayName || "·").slice(0, 1);
+    stageAvatar.className = "avatar " + avatarClass(agent.agentId);
+  }
+  const mates = chipMates(agent);
   draft.placeholder = mates.length
-    ? "给 " + agent.displayName + " 发消息，或 @同事 转交"
-    : "给 " + agent.displayName + " 发消息";
+    ? "给 " + (team ? "团队 " + team.name : agent.displayName) + " 发消息，或 @同事 转交"
+    : "给 " + (team ? "团队 " + team.name : agent.displayName) + " 发消息";
   draft.disabled = false;
   send.disabled = false;
   const packs = (agent.capabilityPacks || []).map(function(value) {
@@ -687,7 +816,7 @@ async function listen(conversationId) {
   }
 }
 
-async function openAgent(agentId) {
+async function openAgent(agentId, teamId) {
   const generation = state.generation;
   clearConversation();
   const selection = state.selection;
@@ -696,6 +825,7 @@ async function openAgent(agentId) {
   guard(generation);
   if (selection !== state.selection) return;
   state.selectedAgentId = agentId;
+  state.selectedTeamId = teamId || "";
   state.messages = opened.messages || [];
   const agent = selectedAgent();
   if (agent) agent.conversationId = opened.conversationId;
@@ -717,9 +847,11 @@ async function boot(autoOpen = true) {
   state.operator = Boolean(session.operator);
   if (!state.operator) state.token = "";
   state.agents = session.agents || [];
+  state.teams = session.teams || [];
   if (!selectedAgent()) clearConversation();
   hideLogin();
   renderIdentity(); renderThreads(); renderTranscript();
+  if (window.voxloomWorkbenchIme) window.voxloomWorkbenchIme.start(api).catch(function() {});
   if (autoOpen && state.agents.length === 1) await openAgent(state.agents[0].agentId);
 }
 
@@ -752,8 +884,10 @@ async function logout() {
   finally { if (generation === state.generation) authBusy(false); }
 }
 threadList.addEventListener("click", function(event) {
+  const toggle = event.target.closest("button[data-toggle-team]");
+  if (toggle) { toggleTeam(toggle.dataset.toggleTeam); return; }
   const button = event.target.closest("button[data-agent]");
-  if (button) openAgent(button.dataset.agent).catch(reportError);
+  if (button) openAgent(button.dataset.agent, button.dataset.team || "").catch(reportError);
 });
 document.querySelector("#logout").addEventListener("click", logout);
 document.querySelector("#toggle-threads").addEventListener("click", function(event) { const open = shell.classList.toggle("threads-open"); event.currentTarget.setAttribute("aria-expanded", String(open)); });
@@ -774,7 +908,21 @@ draft.addEventListener("input", function() {
   draft.style.height = "auto";
   draft.style.height = Math.min(draft.scrollHeight, 128) + "px";
 });
+// Same rule as aerie-web's chat input: while an IME is composing, Enter commits
+// the composition and must not send. WebKit can fire the committing Enter after
+// compositionend with isComposing already false but the legacy keyCode 229.
+let imeComposing = false;
+document.addEventListener("compositionstart", function() { imeComposing = true; }, true);
+document.addEventListener("compositionend", function() { imeComposing = false; }, true);
+function imeEnterGuard(event, composing) {
+  return Boolean(composing || event.isComposing || event.keyCode === 229);
+}
+document.addEventListener("keydown", function(event) {
+  // Implicit form submission (login) must also ignore a composing Enter.
+  if (event.key === "Enter" && event.target !== draft && imeEnterGuard(event, imeComposing)) event.preventDefault();
+}, true);
 draft.addEventListener("keydown", function(event) {
+  if (imeEnterGuard(event, imeComposing)) return;
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     composer.requestSubmit();

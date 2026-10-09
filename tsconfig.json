@@ -15,5 +15,5 @@
     "types": ["bun"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"],
-  "exclude": ["src/admin/console/client/**"]
+  "exclude": ["src/admin/console/client/**", "src/channels/workbench/ime/client/**", "tests/workbench-ime-controller.test.ts"]
 }

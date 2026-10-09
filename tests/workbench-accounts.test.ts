@@ -446,3 +446,35 @@ for (const accountWorker of [false, true]) {
     }
   });
 }
+
+test("session lists teams with coordinator, openable members and last message, from the serving registry", async () => {
+  const value = await fixture();
+  const owner = crypto.randomUUID();
+  const foreign = crypto.randomUUID();
+  const leaf = value.alice.leaf;
+  const lead = value.alice.agent;
+  const coder = leaf.registry.createAgent({ displayName: "研发助手", modelId: "fixture:model" });
+  const remote = leaf.registry.createAgent({ displayName: "远端", modelId: "fixture:model", capabilityPacks: ["coding"], kind: "qca", qcaAgentId: "agent_00o8tennlspa8gg24bn9", qcaEnvironmentId: "env_00o8t90v62cxtaibrvv3" });
+  const team = leaf.registry.createTeam({ name: "产品组", coordinator: { ownerAccountId: owner, agentId: lead.agentId }, members: [
+    { ref: { ownerAccountId: owner, agentId: coder.agentId }, role: "研发" },
+    { ref: { ownerAccountId: owner, agentId: remote.agentId }, role: "远端" },
+    { ref: { ownerAccountId: foreign, agentId: "granted" }, role: "授权" },
+  ] });
+  leaf.registry.createTeam({ name: "停用组", enabled: false, coordinator: { ownerAccountId: owner, agentId: lead.agentId }, members: [] });
+  await opened(value);
+  const body = await (await value.request("/api/workbench/v1/session", { headers: value.alice.headers })).json() as { agents: unknown[]; teams: any[] };
+  expect(body.agents).toHaveLength(2); // lead and coder; the remote Agent cannot front a conversation
+  expect(body.teams.map(item => [item.name, item.enabled])).toEqual([["产品组", true], ["停用组", false]]);
+  const first = body.teams[0];
+  expect(first).toMatchObject({ teamId: team.teamId, revision: 1, coordinatorAgentId: lead.agentId, conversationId: workbenchConversationId(lead.agentId),
+    lastMessage: { text: "alice private message", direction: "inbound" } });
+  expect(first.members.map((item: any) => [item.agentId, item.role, item.openable, item.isCoordinator])).toEqual([
+    [lead.agentId, "", true, true], [coder.agentId, "研发", true, false], [remote.agentId, "远端", false, false], ["granted", "授权", false, false],
+  ]);
+  // another account never sees alice's teams
+  const bob = await (await value.request("/api/workbench/v1/session", { headers: value.bob.headers })).json() as { teams: unknown[] };
+  expect(bob.teams).toEqual([]);
+  // root session stays independent
+  const root = await (await value.request("/api/workbench/v1/session", { headers: value.operator })).json() as { teams: unknown[] };
+  expect(root.teams).toEqual([]);
+});
