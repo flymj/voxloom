@@ -152,6 +152,43 @@ and later sends the finalized result. A bound workspace is not a knowledge
 base: a question that requires reading it is never treated as an immediate
 knowledge answer.
 
+## Agent configuration assistant
+
+The Agent workspace has a **配置助手** button (`#agents/<id>/assistant`). It
+lets the owner describe a change in plain language; the assistant replies and
+may propose a patch, but it never writes anything itself.
+
+- **Proposals.** Each proposal lists the changed fields with before and after
+  values. Fields marked **直接生效** apply as they are. Fields marked
+  **需要确认** widen what the Agent can do or spend: adding knowledge bases,
+  capability packs or skills, widening PZone access, publishing over A2A,
+  turning on source or path disclosure, changing the model or memory model,
+  or raising thinking effort or a limit. Each such field needs its own tick
+  before **应用修改** is enabled. The server classifies the change again on
+  write and refuses it with `confirmation_required` if any widening field was
+  not acknowledged, so the model's text never grants anything.
+- **Out of reach.** The assistant cannot change the Agent kind, QCA or A2A
+  connection and authentication, the A2A token, or enable/disable; use the
+  regular editor. Sessions, repositories, robot push, routines and teams are
+  configured on their own pages.
+- **Model.** The assistant uses the edited Agent's own model, which must be in
+  the Console model catalog; otherwise the page says the model cannot be used.
+  It does not fall back to another model.
+- **Revisions.** Every apply creates a new revision. **版本记录** lists
+  revisions with their source and changed fields; **恢复到此版本** writes an
+  old revision's values as a new revision through the same confirmation rule.
+  Earlier revisions are never modified, so installations pinned to them keep
+  working. Assistant and restore writes are recorded in the audit table with
+  actor, source and changed fields; edits made elsewhere show source 未知.
+- **试运行对比.** For local, enabled Agents with the `assistant` pack, up to
+  three sample questions run as ordinary personal tasks against the current
+  revision, and again after a change, shown side by side. They appear under
+  我的任务 and count against the Agent's task limits.
+
+API: `POST /api/admin/v1/agents/:id/assistant/message` (read-only),
+`POST .../assistant/apply`, `POST .../restore`, `GET .../revisions`,
+`GET .../revisions/:rev`.
+
 ## Path disclosure
 
 VoxLoom hides filesystem paths learned from the Runtime, tools, workspaces, or
