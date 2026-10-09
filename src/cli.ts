@@ -40,7 +40,15 @@ import {
 import { Registry } from "./storage/registry.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
-import { AdminService } from "./admin/admin-service.ts";
+import { AdminConfirmationRequiredError, AdminService } from "./admin/admin-service.ts";
+import {
+  agentRevisionCommand,
+  assertAcksMatch,
+  confirmationResult,
+  dryRunResult,
+  extractAcks,
+  previewOf,
+} from "./agent-config-cli.ts";
 import { parseRepositoryBindings } from "./admin/repository-bindings.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
 import { connectCommand, CONNECT_HELP, parseApiFormat } from "./connect-cli.ts";
@@ -92,6 +100,10 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] init [--json]
   voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
+  voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/pack/skill, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
+  voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
+  voxloom [--data-dir PATH] agent revision ID REV [--json]  # the stored definition of one revision
+  voxloom [--data-dir PATH] agent restore ID REV [--expected-revision N] [--ack KEY ...] [--json]  # restore a revision's configuration as a new revision; same --ack rule (preview + exit 3 when confirmation is missing); kind/qca/a2a connection/enabled are never restored and are listed as skipped
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] workspace-pool add|list|show|configure|enable|disable [options] [--json]
@@ -580,12 +592,16 @@ async function agentCommand(
       json,
     );
   }
+  if (action === "revisions" || action === "revision" || action === "restore") {
+    return agentRevisionCommand(admin, action, args.slice(1), json);
+  }
   if (action === "update") {
-    const options = parseOptions(args.slice(1), [
+    const { rest: updateArgs, acks } = extractAcks(args.slice(1));
+    const options = parseOptions(updateArgs, [
       "--agent",
       "--expected-revision",
       ...AGENT_CONFIG_OPTIONS,
-    ]);
+    ], ["--dry-run"]);
     const patch: Partial<AgentCreateInput> = {};
     if (options.values.has("--skills")) {
       const names = (options.values.get("--skills") ?? "").split(",").map((name) => name.trim()).filter(Boolean);
@@ -617,14 +633,32 @@ async function agentCommand(
     if (dreamTime !== undefined) patch.dreamTime = dreamTime;
     if (discloseKnowledgeSources !== undefined) patch.discloseKnowledgeSources = discloseKnowledgeSources;
     if (discloseCodePaths !== undefined) patch.discloseCodePaths = discloseCodePaths;
-    return success(
-      admin.updateAgent(
-        required(options, "--agent"),
-        integer(options, "--expected-revision")!,
-        patch,
-      ),
-      json,
-    );
+    const agentId = required(options, "--agent");
+    const dryRun = options.flags.has("--dry-run");
+    if (dryRun && !options.values.has("--expected-revision")) {
+      return dryRunResult(previewOf(admin.classifyAgentPatch(agentId, patch).items, acks), json);
+    }
+    const expectedRevision = integer(options, "--expected-revision")!;
+    if (Object.keys(patch).length === 0) {
+      if (dryRun) return dryRunResult(previewOf([], acks), json);
+      return success(admin.updateAgent(agentId, expectedRevision, patch), json);
+    }
+    const { items } = admin.classifyAgentPatch(agentId, patch);
+    assertAcksMatch(items, acks);
+    const preview = previewOf(items, acks);
+    if (dryRun) return dryRunResult(preview, json);
+    if (preview.missing.length > 0) return confirmationResult("update", preview, json);
+    try {
+      return success(
+        admin.updateAgentConfirmed({ agentId, expectedRevision, patch, acknowledged: acks, actor: "cli" }).agent,
+        json,
+      );
+    } catch (error) {
+      if (error instanceof AdminConfirmationRequiredError) {
+        return confirmationResult("update", previewOf(error.items, acks), json);
+      }
+      throw error;
+    }
   }
   if (action === "enable" || action === "disable") {
     const options = parseOptions(args.slice(1), ["--agent", "--expected-revision"]);

@@ -382,6 +382,9 @@ test("creates and revision-updates a coding-capable Agent", async () => {
     "--max-task-runtime-seconds", "1200",
     "--max-child-runtime-seconds", "300",
     "--max-tool-calls", "500",
+    // Confirm-tier since the Agent-config assistant slice: execution mode change and an unbounded child limit.
+    "--ack", "codingExecutionMode",
+    "--ack", "limits.maxChildAgentsPerTask",
     "--json",
   ]);
 
@@ -461,6 +464,7 @@ test("configures and validates the Agent coding execution mode", async () => {
     "--agent", created.agentId,
     "--expected-revision", String(created.revision),
     "--coding-execution-mode", "background",
+    "--ack", "codingExecutionMode",
     "--json",
   ]);
   expect(updated.code).toBe(0);
@@ -478,7 +482,7 @@ test("sets and clears Agent thinking effort through the CLI", async () => {
   const agent = JSON.parse(created.stdout) as { agentId: string; revision: number; thinkingEffort: string | null };
   expect(agent.thinkingEffort).toBe("high");
   const changed = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", agent.agentId,
-    "--expected-revision", String(agent.revision), "--thinking-effort", "ultra", "--json"]);
+    "--expected-revision", String(agent.revision), "--thinking-effort", "ultra", "--ack", "thinkingEffort", "--json"]);
   expect(changed.code).toBe(0);
   expect(JSON.parse(changed.stdout).thinkingEffort).toBe("ultra");
   const cleared = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", agent.agentId,

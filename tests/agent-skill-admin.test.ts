@@ -74,7 +74,7 @@ test("scoped CLI installation does not start Runtime or alter global skill roots
   expect(listed.code).toBe(0);
   expect(JSON.parse(listed.stdout).skills).toEqual([expect.objectContaining({ name: "research" })]);
   const updated = await invoke(["agent", "update", "--agent", agent.agentId,
-    "--expected-revision", String(agent.revision), "--skills", "research"]);
+    "--expected-revision", String(agent.revision), "--skills", "research", "--ack", "skills+:research"]);
   expect(updated.code).toBe(0);
   expect(JSON.parse(updated.stdout).skills).toEqual([{ name: "research", digest: installed.digest }]);
   expect(() => readFileSync(join(paths.runtimeDataDir, "runtime-skill-roots.json"))).toThrow();

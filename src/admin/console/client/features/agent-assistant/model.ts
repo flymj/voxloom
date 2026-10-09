@@ -4,7 +4,7 @@ export type Tier = "direct" | "confirm";
 export interface ChangeItem { key: string; field: string; tier: Tier; before: unknown; after: unknown }
 export interface Proposal { patch: Record<string, unknown>; rationale: string; items: ChangeItem[]; skipped: string[] }
 export interface Outcome { reply: string; proposal: Proposal | null; revision: number | null }
-export type RevisionSource = "console" | "assistant" | "restore" | "self" | "unknown";
+export type RevisionSource = "console" | "assistant" | "restore" | "self" | "cli" | "unknown";
 export interface RevisionRow { revision: number; createdAt: number; changedKeys: string[]; source: RevisionSource }
 export interface ChatTurn { role: "user" | "assistant"; text: string }
 
@@ -40,7 +40,7 @@ export function summarizeKeys(keys: readonly string[], shown = 4): string {
   const parts = keys.slice(0, shown).map(keySummary);
   return parts.join("、") + (keys.length > shown ? ` 等 ${keys.length} 项` : "");
 }
-export const sourceLabel = (source: RevisionSource): string => ({ assistant: "配置助手", restore: "恢复", console: "编辑器", self: "Agent 自身", unknown: "未知" } as const)[source];
+export const sourceLabel = (source: RevisionSource): string => ({ assistant: "配置助手", restore: "恢复", console: "编辑器", self: "Agent 自身", cli: "CLI", unknown: "未知" } as const)[source];
 const accessLabels: Record<string, string> = { off: "仅自己", registered: "已登录用户", public: "匿名访客" };
 const modeLabels: Record<string, string> = { background: "后台任务", foreground: "前台执行" };
 
@@ -152,7 +152,7 @@ export function parseRevisions(payload: unknown): RevisionRow[] {
   if (!object(payload) || !Array.isArray(payload.revisions)) throw invalid();
   return payload.revisions.map(row => {
     if (!object(row) || !Number.isSafeInteger(row.revision) || typeof row.createdAt !== "number") throw invalid();
-    const source: RevisionSource = row.source === "assistant" || row.source === "restore" || row.source === "console" || row.source === "self" ? row.source : "unknown";
+    const source: RevisionSource = row.source === "assistant" || row.source === "restore" || row.source === "console" || row.source === "self" || row.source === "cli" ? row.source : "unknown";
     return { revision: row.revision as number, createdAt: row.createdAt, changedKeys: strings(row.changedKeys), source };
   });
 }
