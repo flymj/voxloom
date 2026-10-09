@@ -197,7 +197,7 @@ export interface DispatcherDependencies {
   onRuntimeStarted?: (inboxId: string, started: { runtimeSessionId: string; runtimeRunId: string }) => Promise<void>;
   /** Where messages for `private_task` installations go; absent means such installations answer "unavailable". */
   /** `ingressIsolated`: this process resolved `localExecution` as disabled at its own start; stamped on every intake row. */
-  privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string; ingressIsolated?: boolean };
+  privateTaskIntake?: { port: PrivateTaskIntakePort; hostAccountId: string; ingressIsolated?: boolean; workbenchAccountId?: string | null };
 }
 
 function errorText(error: unknown): string {
@@ -2097,6 +2097,7 @@ export class Dispatcher {
       agentId: agent.agentId,
       agentRevision: agent.revision,
       clientId: this.#registry.getConnection(event.connectionId)?.clientId ?? null,
+      workbenchAccountId: configured?.workbenchAccountId ?? null,
       robots: this.#registry.notifyRobots().activeRobotsForAgent(agent.agentId),
     });
     if (decision.action === "refuse") {

@@ -82,7 +82,8 @@ export interface ChannelStreamingPorts {
 }
 export interface ChannelTaskCoordinatorPorts {
   ledger: ChannelTaskLedger;
-  resolveSender(sender: ChannelSender): { userId: string } | null;
+  /** `intake` is the row being resolved; a workbench sender is an account that must equal the row's host account and Agent owner. */
+  resolveSender(sender: ChannelSender, intake: IntakeView): { userId: string } | null;
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
@@ -98,6 +99,8 @@ export interface ChannelTaskCoordinatorPorts {
 }
 
 interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null }
+/** Where the person reads the reply; only used in task trace titles. */
+const channelLabel = (provider: IntakeView["provider"]): string => provider === "workbench" ? "工作台" : "钉钉";
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
 const CLAIM_LIMIT = 20;
 /** An intake of a sender with no bound user waits this long for the binding (6A.4). */
@@ -112,7 +115,7 @@ const streamPayloadDigest = (kind: string, readSeqFrom: number, readSeqTo: numbe
   createHash("sha256").update(JSON.stringify({ kind, readSeqFrom, readSeqTo }), "utf8").digest("hex");
 
 /** A queued delivery whose outcome (sent / failed) is still to be written to the task trace. */
-interface PendingReceipt { intakeId: string; userId: string; requestId: string; kind: DeliveryKind }
+interface PendingReceipt { provider: IntakeView["provider"]; intakeId: string; userId: string; requestId: string; kind: DeliveryKind }
 
 export class ChannelTaskCoordinator {
   readonly #p: ChannelTaskCoordinatorPorts;
@@ -176,7 +179,7 @@ export class ChannelTaskCoordinator {
     }
     for (const row of this.#p.ledger.claimParkedIntake(this.#owner, { limit: PARKED_LIMIT, now })) {
       let who: { userId: string } | null = null;
-      try { who = this.#p.resolveSender(row.sender); } catch { /* treated as still unbound */ }
+      try { who = this.#p.resolveSender(row.sender, row); } catch { /* treated as still unbound */ }
       try {
         if (who === null) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
         else await this.#proceed(row, who, row.text, true, row.images);
@@ -240,7 +243,7 @@ export class ChannelTaskCoordinator {
         return true;
       }
       settle("reply", undefined, live.requestId);
-      this.#step(userId, live.requestId, "channel.reply", "钉钉消息作为回复送达任务", { chars: Array.from(t).length });
+      this.#step(userId, live.requestId, "channel.reply", `${channelLabel(intake.provider)}消息作为回复送达任务`, { chars: Array.from(t).length });
       return true;
     }
     if (live !== null) {
@@ -258,8 +261,9 @@ export class ChannelTaskCoordinator {
   }
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
-    const who = this.#p.resolveSender(intake.sender);
-    if (who === null) return this.#park(intake);
+    const who = this.#p.resolveSender(intake.sender, intake);
+    // A workbench sender is never "not bound yet": the account is the identity, so a mismatch is a refusal, not a parked wait.
+    if (who === null) return intake.provider === "workbench" ? this.#reject(intake, "workbench_identity_unavailable") : this.#park(intake);
     return this.#proceed(intake, who, text, intake.expiresAt !== null, images);
   }
 
@@ -276,7 +280,7 @@ export class ChannelTaskCoordinator {
     try {
       session = this.#p.ledger.openSession(this.#sessionScope(who.userId, intake));
       const view = await this.#p.tasks.admitChannelTask(who.userId, {
-        source: { provider: "dingtalk", connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
+        source: { provider: intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
         input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId: who.userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
@@ -287,7 +291,7 @@ export class ChannelTaskCoordinator {
       return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : "service_unavailable");
     }
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId: who.userId, requestId });
-    this.#step(who.userId, requestId, "channel.ingress", "钉钉消息已转为任务",
+    this.#step(who.userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
       { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
     if (claimedBack) this.#step(who.userId, requestId, "channel.binding_claimed", "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
     this.#addWatch(intake, who.userId, requestId, session);
@@ -315,7 +319,7 @@ export class ChannelTaskCoordinator {
   #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
     const streamId = intake.intakeId;
     try {
-      if (this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
+      if (intake.provider === "workbench" || this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
       if (persisted !== null) return { mode: persisted.mode, streamId };
       const s = this.#p.streaming;
@@ -479,7 +483,7 @@ export class ChannelTaskCoordinator {
         const version = (this.#p.ledger.streamRecord(w.streamId)?.targetVersion ?? 0) + 1;
         this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest(published, readSeqFrom, readSeqTo));
         if (terminal) this.#p.ledger.markStreamTerminal(w.streamId, version);
-        this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
+        this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`,
           { kind: published, mode: "streaming", stream_version: version, read_seq_from: readSeqFrom, read_seq_to: readSeqTo });
         w.lastReadSeq = readSeqTo;
       }
@@ -516,8 +520,8 @@ export class ChannelTaskCoordinator {
       for (const p of [...queued.plans].reverse()) {
         const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${queued.key}${p.dedupeSuffix}`, kind: queued.kind as DeliveryKind,
           audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
-        this.#remember(deliveryId, { intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: queued.kind as DeliveryKind });
-        this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
+        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: queued.kind as DeliveryKind });
+        this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`,
           { kind: queued.kind, target_kind: p.targetKind, audience: p.audience, chars: p.text.length, tainted, ...(queued.kind === "result" ? { robot: robotDecision } : {}) });
       }
     }
@@ -571,7 +575,7 @@ export class ChannelTaskCoordinator {
       throw error;
     }
     if (queued.created) {
-      this.#remember(queued.deliveryId, { intakeId: intake.intakeId, userId, requestId, kind: "result" });
+      this.#remember(queued.deliveryId, { provider: intake.provider, intakeId: intake.intakeId, userId, requestId, kind: "result" });
       this.#step(userId, requestId, "channel.published", "你已决定把完整结果发布出去",
         { target: input.target, chars: Array.from(input.text).length, digest: createHash("sha256").update(input.text, "utf8").digest("hex") }, "warn");
     }
@@ -608,7 +612,7 @@ export class ChannelTaskCoordinator {
     const readSeqFrom = Math.min(w.lastReadSeq + 1, readSeqTo);
     const version = record.targetVersion + 1;
     this.#p.ledger.publishStreamVersion(w.streamId, version, streamPayloadDigest("body", readSeqFrom, readSeqTo));
-    this.#step(w.userId, w.requestId, "channel.delivery_queued", "已排队回复钉钉",
+    this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`,
       { kind: "body", mode: "streaming", stream_version: version, read_seq_from: readSeqFrom, read_seq_to: readSeqTo });
     w.lastReadSeq = readSeqTo;
   }
@@ -660,10 +664,10 @@ export class ChannelTaskCoordinator {
         if (d === undefined) { this.#receipts.delete(id); continue; }
         if (d.state === "sent") {
           this.#receipts.delete(id);
-          this.#step(r.userId, r.requestId, "channel.delivered", "已回复钉钉", { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts });
+          this.#step(r.userId, r.requestId, "channel.delivered", `已回复${channelLabel(r.provider)}`, { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts });
         } else if (d.state === "failed") {
           this.#receipts.delete(id);
-          this.#step(r.userId, r.requestId, "channel.delivery_failed", "回复钉钉失败", { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts, error_code: d.errorCode }, "error");
+          this.#step(r.userId, r.requestId, "channel.delivery_failed", `回复${channelLabel(r.provider)}失败`, { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts, error_code: d.errorCode }, "error");
         }
       } catch { /* retried next tick */ }
     }

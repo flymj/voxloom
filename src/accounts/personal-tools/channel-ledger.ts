@@ -28,15 +28,15 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 8;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 9;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
 export const PARKED_PER_IDENTITY = 5;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
 export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
 
-export type ChannelProvider = "dingtalk";
+export type ChannelProvider = "dingtalk" | "workbench";
 export type ConversationKind = "direct" | "group";
-export type SubjectKind = "staff" | "open";
+export type SubjectKind = "staff" | "open" | "account";
 export type IntakeState = "queued" | "claimed" | "settled";
 export type IntakeOutcome = "task" | "reply" | "command" | "rejected" | "pending_binding";
 export type DeliveryKind = "ack" | "status" | "question" | "approval_needed" | "account_needed" | "result" | "failure" | "notice";
@@ -224,11 +224,12 @@ const digest = (value: string): string => createHash("sha256").update(value, "ut
 function sender(value: unknown): ChannelSender {
   const s = obj(value, ["clientId", "corpId", "subjectKind", "subjectId", "displayName"]);
   return {
-    clientId: ident(s.clientId), corpId: ident(s.corpId, true), subjectKind: oneOf(s.subjectKind, ["staff", "open"] as const),
+    clientId: ident(s.clientId), corpId: ident(s.corpId, true), subjectKind: oneOf(s.subjectKind, SUBJECT_KINDS),
     subjectId: ident(s.subjectId), displayName: ident(s.displayName, true),
   };
 }
-const PROVIDERS = ["dingtalk"] as const;
+const PROVIDERS = ["dingtalk", "workbench"] as const;
+const SUBJECT_KINDS = ["staff", "open", "account"] as const;
 function connectionScope(provider: ChannelProvider, who: ChannelSender): string {
   return `${provider}:${who.clientId}:${who.corpId}`;
 }
@@ -238,7 +239,7 @@ const SCHEMA = `
 CREATE TABLE intake (
   intake_id TEXT PRIMARY KEY NOT NULL,
   source_key TEXT NOT NULL UNIQUE,
-  provider TEXT NOT NULL CHECK (provider IN ('dingtalk')),
+  provider TEXT NOT NULL CHECK (provider IN ('dingtalk','workbench')),
   connection_scope TEXT NOT NULL,
   host_account_id TEXT NOT NULL,
   connection_id TEXT NOT NULL,
@@ -248,7 +249,7 @@ CREATE TABLE intake (
   message_id TEXT NOT NULL,
   client_id TEXT NOT NULL,
   corp_id TEXT NOT NULL,
-  subject_kind TEXT NOT NULL CHECK (subject_kind IN ('staff','open')),
+  subject_kind TEXT NOT NULL CHECK (subject_kind IN ('staff','open','account')),
   subject_id TEXT NOT NULL,
   display_name TEXT NOT NULL,
   agent_owner_id TEXT NOT NULL,
@@ -287,7 +288,7 @@ CREATE TABLE outbox (
   connection_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
-  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open')),
+  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open','account')),
   recipient_subject_id TEXT,
   robot_id TEXT,
   audience TEXT NOT NULL CHECK (audience IN ('initiator','conversation','public')),
@@ -315,7 +316,7 @@ CREATE TABLE stream_record (
   connection_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
-  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open')),
+  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open','account')),
   recipient_subject_id TEXT,
   mode TEXT NOT NULL CHECK (mode IN ('legacy','streaming')),
   create_state TEXT NOT NULL CHECK (create_state IN ('none','creating','created')),
@@ -357,7 +358,7 @@ CREATE TABLE IF NOT EXISTS stream_record (
   connection_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
-  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open')),
+  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open','account')),
   recipient_subject_id TEXT,
   mode TEXT NOT NULL CHECK (mode IN ('legacy','streaming')),
   create_state TEXT NOT NULL CHECK (create_state IN ('none','creating','created')),
@@ -390,6 +391,29 @@ function migrateLegacySchema(db: Database): void {
   if (!tables.has("stream_record")) db.exec(STREAM_RECORD_MIGRATION);
   const streamColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(stream_record)").all().map(row => row.name));
   if (!streamColumns.has("fallback_state")) db.exec(STREAM_FALLBACK_MIGRATION);
+  rebuildForWorkbench(db);
+}
+/**
+ * v9: `workbench` provider and `account` subject kind widen CHECK constraints, which SQLite cannot alter in place. Rebuild
+ * intake, outbox and stream_record from the current schema and copy every row by column name. The caller disables foreign
+ * keys around the transaction (a pragma that cannot change inside one); legacy_alter_table keeps the old tables' references
+ * from being rewritten by the renames.
+ */
+function rebuildForWorkbench(db: Database): void {
+  const sql = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='table' AND name='intake'").get()?.sql ?? "";
+  if (sql.includes("'workbench'")) return;
+  const tables = ["intake", "outbox", "stream_record"] as const;
+  for (const index of ["intake_state_received", "intake_sender", "outbox_ready", "stream_record_intake"]) db.exec(`DROP INDEX IF EXISTS ${index};`);
+  db.exec("PRAGMA legacy_alter_table=ON;");
+  for (const table of tables) db.exec(`ALTER TABLE ${table} RENAME TO ${table}_v8;`);
+  db.exec(SCHEMA);
+  for (const table of tables) {
+    const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(row => row.name).join(",");
+    db.exec(`INSERT INTO ${table} (${columns}) SELECT ${columns} FROM ${table}_v8;`);
+  }
+  for (const table of ["stream_record", "outbox", "intake"]) db.exec(`DROP TABLE ${table}_v8;`);
+  db.exec("PRAGMA legacy_alter_table=OFF;");
+  if (db.query("PRAGMA foreign_key_check").get()) fail("UNAVAILABLE");
 }
 interface SessionRow { scope_key: string; epoch: number; tainted_at: number | null }
 const SCOPE_KEY = /^[a-f0-9]{64}$/;
@@ -510,7 +534,8 @@ export class ChannelTaskLedger {
         database.exec("PRAGMA busy_timeout=5000;");
         const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
         if (!Number.isInteger(version) || version < 0 || version > CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
-        database.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
+        const migrating = version >= 1 && version < CHANNEL_LEDGER_SCHEMA_VERSION;
+        database.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=${migrating ? "OFF" : "ON"}; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;`);
         database.transaction(() => {
           const again = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
           if (again === 0) {
@@ -523,6 +548,7 @@ export class ChannelTaskLedger {
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again !== CHANNEL_LEDGER_SCHEMA_VERSION) fail("UNAVAILABLE");
         }).immediate();
+        if (migrating) database.exec("PRAGMA foreign_keys=ON;");
         for (const suffix of ["", "-wal", "-shm"]) privateFile(path + suffix);
         return new ChannelTaskLedger(database, (opts.now as (() => number) | undefined) ?? Date.now);
       } catch (error) {
@@ -741,7 +767,7 @@ export class ChannelTaskLedger {
     let recipient: { subjectKind: SubjectKind; subjectId: string } | undefined;
     if (i.recipient !== undefined) {
       const r = obj(i.recipient, ["subjectKind", "subjectId"]);
-      recipient = { subjectKind: oneOf(r.subjectKind, ["staff", "open"] as const), subjectId: ident(r.subjectId) };
+      recipient = { subjectKind: oneOf(r.subjectKind, SUBJECT_KINDS), subjectId: ident(r.subjectId) };
     }
     const robotId = i.robotId === undefined ? undefined : ident(i.robotId);
     if (targetKind !== "direct" && recipient !== undefined) fail("INVALID_INPUT");
@@ -844,7 +870,7 @@ export class ChannelTaskLedger {
     let recipient: { subjectKind: SubjectKind; subjectId: string } | null = null;
     if (i.recipient !== undefined && i.recipient !== null) {
       const r = obj(i.recipient, ["subjectKind", "subjectId"]);
-      recipient = { subjectKind: oneOf(r.subjectKind, ["staff", "open"] as const), subjectId: ident(r.subjectId) };
+      recipient = { subjectKind: oneOf(r.subjectKind, SUBJECT_KINDS), subjectId: ident(r.subjectId) };
     }
     const mode = oneOf(i.mode, ["legacy", "streaming"] as const);
     this.#tx((now) => {
@@ -1086,7 +1112,7 @@ export class ChannelTaskLedger {
   /** The most recent settled intake rows (up to 20, newest first) for exactly this sender, conversation and Agent. */
   findOpenIntakeBySender(input: FindSenderInput): IntakeView[] {
     const f = obj(input, ["clientId", "corpId", "subjectKind", "subjectId", "conversationId", "agentOwnerId", "agentId"]);
-    const args = [ident(f.clientId), ident(f.corpId, true), oneOf(f.subjectKind, ["staff", "open"] as const), ident(f.subjectId),
+    const args = [ident(f.clientId), ident(f.corpId, true), oneOf(f.subjectKind, SUBJECT_KINDS), ident(f.subjectId),
       ident(f.conversationId), uuid(f.agentOwnerId), ident(f.agentId)];
     return this.#read(() => this.#db.query<IntakeRow, string[]>(
       `SELECT ${INTAKE_COLS} FROM intake WHERE state='settled' AND outcome IS NOT 'pending_binding' AND client_id=? AND corp_id=? AND subject_kind=? AND subject_id=?

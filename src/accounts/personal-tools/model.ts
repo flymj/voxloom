@@ -93,7 +93,7 @@ export interface PersonalRevoke {
   state: "revoking";
 }
 export interface PersonalRequestSource {
-  provider: "web" | "dingtalk" | "routine" | "agent" | "a2a";
+  provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
   /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
   connectionScope: string;
   conversationId: string;

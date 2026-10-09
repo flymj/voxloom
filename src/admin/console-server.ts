@@ -48,7 +48,7 @@ import { ensureLlmProxy, revokeLlmProxyToken, type LlmProxyHandle } from "./llm-
 import { createDedicatedBoundaryVerifier, createReportBoundaryVerifier } from "../executor/boundary-check.ts";
 import { readExecutorPool } from "../executor/executor-pool.ts";
 import { resolveLocalExecution } from "../config/local-execution.ts";
-import { computeRequireDedicated, decideChannelAdmission } from "../accounts/personal-tools/channel-admission.ts";
+import { computeRequireDedicated, decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
 import { TaskModeApprovals } from "../accounts/personal-tools/task-mode-approvals.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
@@ -834,13 +834,18 @@ export async function startAdminConsole(options: {
         const ledger = channelLedger = ChannelTaskLedger.open(personalRoot);
         const coordinator = channelCoordinator = new ChannelTaskCoordinator({
           ledger, tasks: personalService,
-          resolveSender: (sender) => {
+          resolveSender: (sender, intake) => {
+            if (intake.provider === "workbench") return resolveWorkbenchSender(sender, intake, userId => registry.accounts().getUser(userId)?.enabled === true);
+            if (sender.subjectKind === "account") return null;
             const user = registry.accounts().dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId, subjectKind: sender.subjectKind, subjectId: sender.subjectId });
             return user === null ? null : { userId: user.userId };
           },
           // `allowlist` (default): the allow list is the whole policy. `bound_users`: every hard gate of design §6A. Settings,
           // isolation and approvals are read on every decision; only the Console's own isolation flag is fixed at its start.
           admission: async ({ userId, intake }) => {
+            if (intake.provider === "workbench") {
+              return decideWorkbenchAdmission({ userId, intake, userEnabled: registry.accounts().getUser(userId)?.enabled === true });
+            }
             const settings = readSettings(options.paths);
             const bound = settings.channelTaskAccess === "bound_users";
             return decideChannelAdmission({

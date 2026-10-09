@@ -952,7 +952,7 @@ export class AppHost {
           privateTaskIntake: { port: createLedgerIntakePort(channelLedger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
         }),
         ...(privateTaskWorker === null || workerAccountId === undefined ? {} : {
-          privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId, ingressIsolated: localExecutionDisabled },
+          privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId, ingressIsolated: localExecutionDisabled, workbenchAccountId: workerAccountId },
         }),
         registry,
         runtime: privateTaskWorker === null ? runtime : projectWorkerRunEvents(runtime, privateTaskWorker),

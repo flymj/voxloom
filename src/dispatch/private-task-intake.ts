@@ -16,6 +16,7 @@ import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 
 export const PRIVATE_TASK_TEXT_ONLY_TEXT = "私有任务支持文字和图片，暂不支持其他附件。";
 export const PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT = "无法确认你的钉钉身份，暂时不能创建私有任务。";
+export const PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT = "请登录账号后使用私有任务";
 export const PRIVATE_TASK_ACK_TEXT = "已接收，正在为你处理。";
 export const PRIVATE_TASK_UNAVAILABLE_TEXT = "此会话的私有任务暂不可用。";
 
@@ -23,6 +24,7 @@ export type PrivateTaskRefusalCode =
   | "private_task_provider_unsupported"
   | "private_task_text_only"
   | "private_task_identity_unavailable"
+  | "private_task_account_required"
   | "private_task_connection_unavailable"
   | "private_task_conversation_unsupported";
 
@@ -49,6 +51,11 @@ export interface PrivateTaskIntakeContext {
   agentRevision: number;
   /** The connection's DingTalk client id; null when the connection record is missing. */
   clientId: string | null;
+  /**
+   * The account of the worker that took the message (workbench only). Set by the account worker's own configuration, never
+   * from the event; null/undefined (the root process, a root-bearer session) means no signed-in account.
+   */
+  workbenchAccountId?: string | null | undefined;
   /** The Agent's ACTIVE robot bindings (enabled binding and enabled robot); empty when it has none. */
   robots?: ReadonlyArray<{ binding: Pick<AgentRobotBinding, "bindingId">; robot: Pick<NotifyRobot, "robotId" | "displayName" | "aliases"> }>;
 }
@@ -82,8 +89,44 @@ export function decideResultRobot(text: string, robots: NonNullable<PrivateTaskI
 
 const refuse = (code: PrivateTaskRefusalCode, text: string): PrivateTaskIntakeDecision => ({ action: "refuse", code, text });
 
+function decideWorkbenchIntake(context: PrivateTaskIntakeContext): PrivateTaskIntakeDecision {
+  const { event } = context;
+  if (!humanTriggeredEvent(event)) return { action: "ignore" };
+  const accountId = context.workbenchAccountId;
+  if (accountId === undefined || accountId === null || accountId === "") {
+    return refuse("private_task_account_required", PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT);
+  }
+  if (event.messageType !== "text" || (event.attachments ?? []).length > 0 || (context.images?.length ?? 0) > 0 || event.text.trim() === "") {
+    return refuse("private_task_text_only", PRIVATE_TASK_TEXT_ONLY_TEXT);
+  }
+  return {
+    action: "submit",
+    input: {
+      provider: "workbench",
+      hostAccountId: context.hostAccountId,
+      connectionId: event.connectionId,
+      installationId: context.installationId,
+      conversationId: event.conversationId,
+      conversationKind: "direct",
+      messageId: event.transportEventId,
+      sender: {
+        clientId: event.connectionId,
+        corpId: accountId,
+        subjectKind: "account",
+        subjectId: accountId,
+        displayName: event.senderDisplayName,
+      },
+      agentOwnerId: context.hostAccountId,
+      agentId: context.agentId,
+      agentRevision: context.agentRevision,
+      text: event.text,
+    },
+  };
+}
+
 export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): PrivateTaskIntakeDecision {
   const { event } = context;
+  if (event.provider === "workbench") return decideWorkbenchIntake(context);
   if (event.provider !== "dingtalk") {
     return refuse("private_task_provider_unsupported", PRIVATE_TASK_UNAVAILABLE_TEXT);
   }

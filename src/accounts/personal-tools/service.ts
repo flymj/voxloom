@@ -847,7 +847,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
    */
   async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string } }): Promise<PersonalTaskView> {
-    if (input.source.provider !== "dingtalk") fail("INVALID_INPUT");
+    if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench") fail("INVALID_INPUT");
     if (this.#rehearsal) fail("UNAVAILABLE");
     let session: { key: string } | undefined;
     if (input.session !== undefined) {
@@ -1199,7 +1199,7 @@ export class PersonalToolsService implements PersonalHttpService {
             && this.#isUserEnabled(tracked.userId) && link.isLive(),
           beforeAccess: async () => {
             if (!(await this.#executionTrusted(tracked.target))) throw new Error("personal_knowledge_execution_untrusted");
-            if (request.source.provider === "dingtalk") {
+            if (request.source.provider === "dingtalk" || request.source.provider === "workbench") {
               if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_knowledge_visibility_unavailable");
               this.#channelPublisher.protectKnowledge(tracked.userId, tracked.requestId);
             }
