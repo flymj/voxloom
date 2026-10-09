@@ -6,7 +6,7 @@ export interface ApiMutationDetails {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string, readonly details?: ApiMutationDetails, readonly index?: number) {
+  constructor(readonly status: number, readonly code: string, message: string, readonly details?: ApiMutationDetails, readonly index?: number, readonly extra?: Readonly<Record<string, unknown>>) {
     super(message);
     this.name = "ApiError";
   }
@@ -83,7 +83,27 @@ function skillMutationError(status: number, value: unknown): ApiError | null {
   return new ApiError(status, row.code, skillMessages[row.code as keyof typeof skillMessages], details);
 }
 
+/** Agent configuration assistant codes. Their bodies carry facts the page renders itself (`items`, `fields`), kept as inert data. */
+const assistantMessages = Object.freeze({
+  confirmation_required: "这次修改包含需要确认的项目，请逐项确认。",
+  assistant_field_not_allowed: "修改包含配置助手不能修改的字段。",
+  assistant_unavailable: "配置助手在当前环境不可用。",
+  assistant_model_unavailable: "该 Agent 的模型无法用于配置助手。",
+  assistant_failed: "配置助手调用模型失败，请稍后重试。",
+});
+function assistantError(status: number, payload: unknown): ApiError | null {
+  if (status < 400 || status > 599 || status === 401 || !payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const row = payload as Record<string, unknown>;
+  if (typeof row.code !== "string" || !Object.hasOwn(assistantMessages, row.code)) return null;
+  const extra: Record<string, unknown> = {};
+  if (Array.isArray(row.items)) extra.items = structuredClone(row.items.slice(0, 200));
+  if (Array.isArray(row.fields)) extra.fields = row.fields.filter((item): item is string => typeof item === "string").slice(0, 50);
+  return new ApiError(status, row.code, assistantMessages[row.code as keyof typeof assistantMessages], undefined, undefined, Object.freeze(extra));
+}
+
 export function responseError(status: number, payload: unknown): ApiError {
+  const assistant = assistantError(status, payload);
+  if (assistant !== null) return assistant;
   const skillError = skillMutationError(status, payload);
   if (skillError !== null) return skillError;
   const raw = payload !== null && typeof payload === "object" ? (payload as { code?: unknown }).code : undefined;

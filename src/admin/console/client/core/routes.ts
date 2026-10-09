@@ -76,7 +76,8 @@ export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot];
 export type FeatureRoute = WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams" }
-  | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string };
+  | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string }
+  | { page: "feature"; root: "agents"; key: "agentAssistant"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
   | FeatureRoute | { page: "task"; id: string } | { page: "home" } | { page: "not-found" };
 /**
@@ -154,6 +155,11 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
     const id = identifier(edit[1]!);
     return id === null ? notFound() : { page: "edit", id };
   }
+  const assistant = /^#agents\/([^/?#]+)\/assistant$/.exec(hash);
+  if (assistant) {
+    const id = identifier(assistant[1]!);
+    return id === null || id === "new" ? notFound() : { page: "feature", root: "agents", key: "agentAssistant", id };
+  }
   const agent = /^#agents\/([^/?#]+)$/.exec(hash);
   if (agent) {
     const id = identifier(agent[1]!);
@@ -175,6 +181,10 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
 }
 export const agentListHash = (id: string | null): string => "#agents" + (id ? "?selected=" + encodeURIComponent(id) : "");
 export const agentEditHash = (id: string): string => "#agents/" + encodeURIComponent(id) + "/edit";
+export const agentAssistantHash = (id: string): string => {
+  const encoded = encodeURIComponent(id);
+  return identifier(encoded) === null || id === "new" ? "#not-found" : "#agents/" + encoded + "/assistant";
+};
 export const agentWorkspaceHash = (id: string): string => {
   const encoded = encodeURIComponent(id);
   return identifier(encoded) === null || id === "new" ? "#not-found" : "#agents/" + encoded;
@@ -187,7 +197,7 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
     case "feature": if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : root === "supply" || root === "rooms" ? "#" + root : `#${root}/${route.view}`; }
-      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? "#teams" : route.root === "agents" ? agentWorkspaceHash(route.id) : `#${route.root}/${"view" in route ? route.view : ""}`;
+      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? "#teams" : route.root === "agents" ? (route.key === "agentAssistant" ? agentAssistantHash(route.id) : agentWorkspaceHash(route.id)) : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id;
     case "not-found": return "#not-found";
   }
