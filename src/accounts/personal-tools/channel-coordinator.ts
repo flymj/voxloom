@@ -337,20 +337,21 @@ export class ChannelTaskCoordinator {
   #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
     const streamId = intake.intakeId;
     try {
-      if (intake.provider === "workbench" || this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
+      if (this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
       if (persisted !== null) return { mode: persisted.mode, streamId };
       const s = this.#p.streaming;
       if (s === undefined) return { mode: "legacy", streamId };
       const chosen = chooseDeliveryMode(s.modeInput({ userId, intake }));
-      if (chosen === "streaming" && s.sink({ userId, taskId: requestId }) === null) return { mode: null, streamId };
+      // A workbench conversation never waits on the stream: its messages are delivered either way, so a missing sink only means no live preview.
+      if (chosen === "streaming" && s.sink({ userId, taskId: requestId }) === null) return { mode: intake.provider === "workbench" ? "legacy" : null, streamId };
       this.#p.ledger.ensureStreamRecord({ streamId, intakeId: intake.intakeId, targetKind: intake.conversationKind === "direct" ? "direct" : "conversation",
         hostAccountId: intake.hostAccountId, connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
         ...(intake.conversationKind === "direct" ? { recipient: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId } } : {}), mode: chosen });
       const stored = this.#p.ledger.streamRecord(streamId);
       return { mode: stored !== null ? stored.mode : chosen, streamId };
     } catch (error) {
-      return { mode: error instanceof Error && error.message === "run_event_support_pending" ? null : "legacy", streamId };
+      return { mode: error instanceof Error && error.message === "run_event_support_pending" && intake.provider !== "workbench" ? null : "legacy", streamId };
     }
   }
 
@@ -366,10 +367,15 @@ export class ChannelTaskCoordinator {
     for (const intake of this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "settled" })) {
       if (intake.outcome !== "task" || intake.userId === null || intake.requestId === null) continue;
       const keys = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId }).map((d) => d.dedupeKey);
-      if (keys.includes("result") || keys.includes("failure")) continue;
-      // A streaming task never queues terminal deliveries; its stream record's terminal version is the finished mark.
+      if (keys.includes("result") || keys.includes("failure")) {
+        // A workbench preview whose task ended just before a restart: its live answer must not outlive the task.
+        if (intake.provider === "workbench") this.#closePreview(intake.intakeId);
+        continue;
+      }
+      // A streaming task never queues terminal deliveries; its stream record's terminal version is the finished mark. A workbench
+      // preview is not that: its terminal deliveries are queued as for any other task, so only the delivery keys above decide.
       const stream = this.#p.ledger.streamRecord(intake.intakeId);
-      if (stream !== null && stream.terminalVersion !== null) continue;
+      if (stream !== null && stream.terminalVersion !== null && intake.provider !== "workbench") continue;
       // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
       try { this.#addWatch(intake, intake.userId, intake.requestId, this.#p.ledger.openSession(this.#sessionScope(intake.userId, intake))); } catch { this.#overflow = true; }
     }
@@ -398,7 +404,7 @@ export class ChannelTaskCoordinator {
       }
     }
     if (!w.seeded) {
-      if (w.mode === "streaming") {
+      if (w.mode === "streaming" && !this.#preview(w)) {
         // After a restart, states already written to the event log must not be published again.
         const record = this.#p.ledger.streamRecord(w.streamId);
         const publishedTos: number[] = [];
@@ -459,7 +465,7 @@ export class ChannelTaskCoordinator {
       robotDecision = decided.robot;
       return decided.plans;
     };
-    if (w.mode === "streaming") {
+    if (w.mode === "streaming" && !this.#preview(w)) {
       // Questions and terminal states leave only through the stream record: the parent sink writes the event log first and
       // the published payload is a digest of the snapshot reference (kind plus the log readSeq range it covers).
       const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
@@ -511,6 +517,7 @@ export class ChannelTaskCoordinator {
       w.last = status;
       return terminal;
     }
+    if (this.#preview(w)) await this.#previewStatusChange(w, status, outcome.question ?? "", restart);
     if (status === "waiting_for_input") {
       const { n, fresh } = next("question");
       if (fresh) queued = { key: `question:${n}`, kind: "question", plans: plan("question", questionText(outcome.question ?? ""), safeStatus("question")) };
@@ -547,10 +554,44 @@ export class ChannelTaskCoordinator {
           { kind: queued.kind, target_kind: p.targetKind, audience: p.audience, chars: p.text.length, tainted, ...(queued.kind === "result" ? { robot: robotDecision } : {}) });
       }
     }
+    // The task is over: its live answer ends here, after the terminal message is queued (a restart in between still finds the delivery key).
+    if (terminal && this.#preview(w)) this.#closePreview(w.streamId);
     w.last = status;
     return terminal;
   }
 
+  // ---- B1. workbench: the live answer preview ----
+  /**
+   * A workbench task in `streaming` mode keeps every durable message (question, card, result, failure, cancel) on the delivery path,
+   * so the stored conversation is the same with or without a stream. The stream record only carries the answer text as it grows:
+   * the serve root's pump turns its versions into a transient preview in the open conversation.
+   */
+  #preview(w: Watch): boolean { return w.mode === "streaming" && w.intake.provider === "workbench"; }
+
+  /** The log grew, or a question was asked: let the pump see it. The question also goes into the log, which ends the preview text. */
+  async #previewStatusChange(w: Watch, status: string, question: string, restart: boolean): Promise<void> {
+    try {
+      if (status === "waiting_for_input") {
+        const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
+        const existing = restart ? this.#loggedEvents(w).findLast((e) => e.event.kind === "question") : undefined;
+        if (sink !== null && !(existing?.event.kind === "question" && existing.event.text === question)) {
+          await sink.writeParentEvent({ kind: "question", text: question }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+        }
+      }
+      await this.#publishLogGrowth(w);
+    } catch { /* the preview is best effort; the durable messages do not depend on it */ }
+  }
+
+  /** Ends the preview: the terminal version is the pump's last send for this stream. Idempotent. */
+  #closePreview(streamId: string): void {
+    try {
+      const record = this.#p.ledger.streamRecord(streamId);
+      if (record === null || record.mode !== "streaming" || record.terminalVersion !== null) return;
+      const version = record.targetVersion + 1;
+      this.#p.ledger.publishStreamVersion(streamId, version, streamPayloadDigest("terminal", 0, version));
+      this.#p.ledger.markStreamTerminal(streamId, version);
+    } catch { /* a stream that cannot be closed here stays a stale preview at worst; the worker drops it when the terminal message lands */ }
+  }
 
   // ---- B2. workbench: running state and approval cards ----
   async #workbenchLive(w: Watch, status: string): Promise<void> {

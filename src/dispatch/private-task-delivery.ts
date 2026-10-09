@@ -221,6 +221,13 @@ export interface WorkbenchPrivateTaskSink {
     deliveryId: string; connectionId: string; conversationId: string; kind: DeliveryKind | null; dedupeKey: string | null;
     requestId: string | null; text: string; cardJson: string | null;
   }): void | Promise<void>;
+  /**
+   * The live answer preview of a running private task (see `WorkbenchPrivateTasks`). Transient by design: nothing a preview shows
+   * is stored, and the stored message that follows always replaces it. A sink without these does not take part in streams.
+   */
+  handlesConnection?(connectionId: string): boolean;
+  startPreview?(input: { streamId: string; connectionId: string; conversationId: string; title: string; content: string }): void;
+  updatePreview?(input: { streamId: string; connectionId: string; content: string; final: boolean }): void;
 }
 
 export function createChannelDeliverySend(

@@ -334,8 +334,9 @@ export interface PrivateTaskStreamAdapter {
 export function createWorkerStreamHandler(
   adapter: PrivateTaskStreamAdapter,
   reply: (message: unknown) => void,
-  options: { isolatesStaleUpdates?: boolean } = {},
+  options: { isolatesStaleUpdates?: boolean; workbench?: WorkbenchPrivateTaskSink } = {},
 ): (message: unknown) => boolean {
+  const workbench = options.workbench;
   const isolatesStaleUpdates = options.isolatesStaleUpdates ?? false;
   const answer = (id: string, payload:
     | { result: "receipt"; receipt: SendReceipt }
@@ -355,6 +356,11 @@ export function createWorkerStreamHandler(
     if (id === null) return true;
     if (type === STREAM_FINALIZED) {
       const parsed = streamFinalizedRequest.safeParse(message);
+      // A workbench stream is a preview: its answer was delivered as a message of its own, so a finalized copy would only duplicate it.
+      if (parsed.success && workbench?.handlesConnection?.(parsed.data.input.target.connectionId) === true) {
+        answer(id, { result: "receipt", receipt: { providerMessageId: `${parsed.data.input.idempotencyKey}`, mode: "proactive" } });
+        return true;
+      }
       if (!parsed.success || adapter.sendFinalized === undefined) { fail(id); return true; }
       void adapter.sendFinalized(parsed.data.input as FinalizedSend).then(receipt => {
         const safe = streamReceipt.safeParse(receipt);
@@ -372,6 +378,18 @@ export function createWorkerStreamHandler(
     }
     const parsed = type === STREAM_START ? streamStartRequest.safeParse(message) : streamUpdateRequest.safeParse(message);
     if (!parsed.success) { fail(id); return true; }
+    if (workbench?.startPreview !== undefined && workbench.updatePreview !== undefined) {
+      const data = parsed.data.input;
+      const connectionId = "target" in data ? data.target.connectionId : data.connectionId;
+      if (workbench.handlesConnection?.(connectionId) === true) {
+        try {
+          if ("target" in data) workbench.startPreview({ streamId: data.streamId, connectionId, conversationId: data.target.conversationId, title: data.title, content: data.content });
+          else workbench.updatePreview({ streamId: data.streamId, connectionId, content: data.content, final: data.final });
+          answer(id, { result: "ok" });
+        } catch (error) { fail(id, error); }
+        return true;
+      }
+    }
     const run = type === STREAM_START
       ? adapter.startStream(parsed.data.input as StreamStart)
       : adapter.updateStream(parsed.data.input as StreamUpdate);

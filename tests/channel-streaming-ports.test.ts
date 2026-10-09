@@ -121,11 +121,25 @@ test("connection lookup is scoped to the admitted account", () => {
   finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("a workbench intake is always legacy: no verdict, no template, no producer", () => {
-  const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
+test("a workbench intake streams whenever the installation produces run events: no verdict, no card template", () => {
+  const f = fixture({ verdict: false, connection: null, produces: true, drained: true });
+  try {
+    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "wb-1", conversationKind: "direct", provider: "workbench" } as never });
+    expect(input).toEqual({ verdict: null, connectionTemplateConfigured: false, producerSupported: true, workbench: true });
+    expect(chooseDeliveryMode(input)).toBe("streaming");
+    // the connection of a workbench is never looked up in the DingTalk card registry
+    expect(f.seen.owners).toEqual([]);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("a workbench intake stays legacy when the installation cannot produce run events, and a pending probe is the caller's to retry", () => {
+  const f = fixture({ verdict: true, connection: DINGTALK, produces: false, drained: true });
   try {
     const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "direct", provider: "workbench" } as never });
-    expect(input).toEqual({ verdict: null, connectionTemplateConfigured: false, producerSupported: false });
     expect(chooseDeliveryMode(input)).toBe("legacy");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
+  const pending = fixture({ verdict: true, connection: DINGTALK, produces: "pending", drained: true });
+  try {
+    expect(() => pending.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "direct", provider: "workbench" } as never })).toThrow("run_event_support_pending");
+  } finally { rmSync(pending.root, { recursive: true, force: true }); }
 });

@@ -840,6 +840,8 @@ async function decideApproval(approvalId, decision) {
 function applyLive(live) {
   state.task = live && live.task ? live.task : null;
   state.activity = live && live.busy ? live.busy.label || "正在思考" : null;
+  // The answer a private task has streamed so far; the stream goes on from here.
+  if (live && live.stream && live.stream.content) state.stream = { streamId: live.stream.streamId, content: live.stream.content };
 }
 function applySnapshot(messages, live) {
   state.messages = Array.isArray(messages) ? messages : [];
@@ -866,7 +868,7 @@ function applyWorkbenchEvent(event) {
     return;
   }
   if (event.type === "status" && event.phase === "task") {
-    if (event.state === "done") { if (!state.task || state.task.requestId === event.requestId) state.task = null; }
+    if (event.state === "done") { if (!state.task || state.task.requestId === event.requestId) { state.task = null; state.stream = null; } }
     else state.task = { requestId: event.requestId, state: event.state, since: event.since, step: event.step || "" };
     return;
   }

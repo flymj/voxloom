@@ -929,15 +929,62 @@ describe("workbench intake through the coordinator", () => {
     for (const s of steps) expect(s.title).not.toContain("钉钉");
   }, 60_000);
 
-  test("workbench never uses streaming, even when the streaming ports would choose it", async () => {
+  // The streaming ports a workbench conversation gets: no DingTalk card verdict, only "this installation produces run events".
+  const wbStreaming = (f: Awaited<ReturnType<typeof fixture>>, over: Partial<NonNullable<ChannelTaskCoordinatorPorts["streaming"]>> = {}): NonNullable<ChannelTaskCoordinatorPorts["streaming"]> => ({
+    modeInput: () => ({ verdict: null, connectionTemplateConfigured: false, producerSupported: true, workbench: true }),
+    sink: ({ userId, taskId }) => f.service.taskEventSink(taskId, userId),
+    readPage: (taskId, after, limit) => f.service.runEventLog.readPage(taskId, after, limit),
+    producerDrained: () => true,
+    ...over,
+  });
+
+  test("a workbench task is chosen for streaming without a card verdict, yet every message still goes out as a delivery and the stream is closed at the end", async () => {
+    const f = await fixture({ "MARK-Q": "ask" }, { "MARK-Q": "RESULT-Q" });
+    const id = wbSubmit(f, "MARK-Q please");
+    const c = fresh(wbPorts(f, () => true, { streaming: wbStreaming(f) }));
+    await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "question"));
+    // streaming mode, persisted on the stream record; the question is a delivery of its own (it is the person's to answer)
+    expect(f.ledger.streamRecord(id)).toMatchObject({ mode: "streaming", targetKind: "direct", hostAccountId: U1, recipient: { subjectKind: "account", subjectId: U1 }, terminalVersion: null });
+    expect(f.deliveries(id).filter((d) => d.kind === "question")).toHaveLength(1);
+    // the question also lands in the run-event log, which ends the answer text the preview shows
+    const task = f.ledger.getIntake(id)!.requestId!;
+    expect(f.service.runEventLog.readPage(task, 0, 100).events.some((e) => e.event.kind === "question")).toBe(true);
+    expect(f.ledger.streamRecord(id)!.targetVersion).toBeGreaterThan(0);
+    // answered on the same task: the result is the second durable message, queued exactly once, and then the stream is terminal
+    const reply = wbSubmit(f, "Project Atlas", { messageId: "m-reply" } as never);
+    await f.pump(c, () => f.deliveries(id).concat(f.deliveries(reply)).some((d) => d.kind === "result"));
+    const owner = f.deliveries(id).some((d) => d.kind === "result") ? id : reply;
+    expect(f.deliveries(owner).filter((d) => d.kind === "result")).toHaveLength(1);
+    const record = f.ledger.streamRecord(id)!;
+    expect(record.terminalVersion).not.toBeNull();
+    expect(record.targetVersion).toBe(record.terminalVersion!);
+    // nothing is duplicated by a restart: a new coordinator over the same ledger queues no second result and publishes no further version
+    const version = record.targetVersion;
+    await fresh(wbPorts(f, () => true, { streaming: wbStreaming(f) })).tick();
+    expect(f.deliveries(owner).filter((d) => d.kind === "result")).toHaveLength(1);
+    expect(f.ledger.streamRecord(id)!.targetVersion).toBe(version);
+  }, 90_000);
+
+  test("without a sink, or when the mode cannot be decided, a workbench task falls back to plain deliveries instead of waiting", async () => {
+    const f = await fixture({}, { "MARK-A": "RESULT-A", "MARK-B": "RESULT-B", "MARK-C": "RESULT-C" });
+    const noSink = wbSubmit(f, "MARK-A");
+    await f.pump(fresh(wbPorts(f, () => true, { streaming: wbStreaming(f, { sink: () => null }) })), () => f.deliveries(noSink).some((d) => d.kind === "result"));
+    expect(f.ledger.streamRecord(noSink)).toBeNull();
+    const pending = wbSubmit(f, "MARK-B");
+    const pendingPorts = wbStreaming(f, { modeInput: () => { throw new Error("run_event_support_pending"); } });
+    await f.pump(fresh(wbPorts(f, () => true, { streaming: pendingPorts })), () => f.deliveries(pending).some((d) => d.kind === "result"));
+    expect(f.ledger.streamRecord(pending)).toBeNull();
+    // a legacy decision from the ports is the same
+    const legacy = wbSubmit(f, "MARK-C");
+    const legacyPorts = wbStreaming(f, { modeInput: () => ({ verdict: null, connectionTemplateConfigured: false, producerSupported: false, workbench: true }) });
+    await f.pump(fresh(wbPorts(f, () => true, { streaming: legacyPorts })), () => f.deliveries(legacy).some((d) => d.kind === "result"));
+    expect(f.ledger.streamRecord(legacy)?.mode ?? "legacy").toBe("legacy");
+  }, 120_000);
+
+  test("the personalRunEventStreaming switch turns the workbench stream off too", async () => {
     const f = await fixture({}, { "MARK-S": "RESULT-S" });
-    let asked = 0;
-    const streaming = { modeInput: () => { asked += 1; return { verdict: null, connectionTemplateConfigured: true, producerSupported: true } as never; },
-      sink: () => null, readPage: () => ({ events: [], next: null }) as never, producerDrained: () => true };
     const id = wbSubmit(f, "MARK-S");
-    const c = fresh(wbPorts(f, () => true, { streaming }));
-    await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
-    expect(asked).toBe(0);
+    await f.pump(fresh(wbPorts(f, () => true, { streaming: wbStreaming(f), personalRunEventStreaming: () => false })), () => f.deliveries(id).some((d) => d.kind === "result"));
     expect(f.ledger.streamRecord(id)).toBeNull();
   }, 60_000);
 

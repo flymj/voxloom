@@ -297,6 +297,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         try { this.#requireConversation(connectionId, conversationId); return this.#connections.has(connectionId); } catch { return false; }
       },
       onOutput: (conversationId) => { this.#busy.delete(conversationId); },
+      hasConnection: (connectionId) => this.#connections.has(connectionId),
     });
     return this.#privateTasks;
   }
@@ -1045,6 +1046,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     installationRevision: number;
     busy: WorkbenchLiveState["busy"];
     task: WorkbenchLiveState["task"];
+    stream: WorkbenchLiveState["stream"];
   } {
     const registry = this.#registry;
     if (registry === undefined) throw new Error("workbench registry is unavailable");
@@ -1163,7 +1165,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     }
     let task: WorkbenchLiveState["task"] = null;
     try { task = this.#registry?.workbenchPrivate().currentTask(connectionId, conversationId) ?? null; } catch { task = null; }
-    return { busy, task };
+    // The answer a private task has streamed so far (transient, held by the account worker); a reload shows it and the stream goes on.
+    const stream = this.#privateTasks?.previewOf(conversationId) ?? null;
+    return { busy, task, stream };
   }
 
   #conversationTitle(conversationId: string): string {
