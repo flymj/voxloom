@@ -3299,6 +3299,7 @@ export class Registry {
     agentId: string,
     expectedRevision: number,
     patch: Partial<AgentCreateInput>,
+    audit?: { action: "agent.update" | "agent.restore"; detail: Record<string, unknown> },
   ): AgentDefinition {
     if (Object.keys(patch).length === 0) {
       throw new Error("Agent update requires at least one field");
@@ -3386,8 +3387,31 @@ export class Registry {
         throw new RevisionConflictError(`agent ${agentId} revision conflict`);
       }
       this.#recordCurrentAgentRevision(agentId, now);
-      return this.getAgent(agentId)!;
+      const updated = this.getAgent(agentId)!;
+      if (audit !== undefined) this.audit(audit.action, "agent", agentId, { ...audit.detail, revision: updated.revision });
+      return updated;
     }).immediate();
+  }
+
+  /** Newest first, plus one extra older row (when it exists) so the caller can diff the oldest returned revision. */
+  agentRevisionHistory(agentId: string, limit: number): Array<{ revision: number; createdAt: number; definition: AgentDefinition; source: string | null }> {
+    const rows = this.db
+      .query("SELECT * FROM agent_revisions WHERE agent_id=? ORDER BY revision DESC LIMIT ?")
+      .all(agentId, limit + 1) as Array<AgentRow & { created_at: number }>;
+    const sources = new Map<number, string>();
+    const audits = this.db
+      .query("SELECT detail_json FROM audit WHERE entity_type='agent' AND entity_id=? AND action IN ('agent.update','agent.restore') ORDER BY created_at")
+      .all(agentId) as Array<{ detail_json: string }>;
+    for (const row of audits) {
+      try {
+        const detail = JSON.parse(row.detail_json) as { revision?: unknown; source?: unknown };
+        if (typeof detail.revision === "number" && typeof detail.source === "string") sources.set(detail.revision, detail.source);
+      } catch { /* unreadable audit detail carries no source */ }
+    }
+    return rows.map(row => ({
+      revision: Number(row.revision), createdAt: Number(row.created_at), definition: agentFromRow(row),
+      source: sources.get(Number(row.revision)) ?? null,
+    }));
   }
 
   setAgentEnabled(

@@ -12,6 +12,10 @@ import {
   type ConversationInstallation,
   type Provider,
 } from "../domain.ts";
+import {
+  ASSISTANT_FIELDS, classifyAgentChange, confirmationKeys, patchFromDefinition,
+  type AgentChangeItem, type AgentLike,
+} from "./agent-change.ts";
 import { renderTeamInstruction } from "../accounts/personal-tools/agent-run.ts";
 import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
@@ -174,6 +178,38 @@ export class AdminKnowledgeSourceError extends Error {
     super(`Knowledge source ${sourceId} is not available to this account.`);
     this.name = "AdminKnowledgeSourceError";
   }
+}
+
+export class AdminAssistantFieldError extends Error {
+  readonly status = 400;
+  readonly code = "assistant_field_not_allowed";
+  constructor(readonly fields: string[]) {
+    super(`Fields not allowed through the Agent assistant: ${fields.join(", ")}`);
+    this.name = "AdminAssistantFieldError";
+  }
+}
+
+export class AdminConfirmationRequiredError extends Error {
+  readonly status = 409;
+  readonly code = "confirmation_required";
+  constructor(readonly items: AgentChangeItem[]) {
+    super("This change widens the Agent's capabilities and needs explicit confirmation.");
+    this.name = "AdminConfirmationRequiredError";
+  }
+}
+
+export type AgentRevisionSource = "console" | "assistant" | "restore" | "self" | "unknown";
+
+export interface AgentRevisionSummary {
+  revision: number;
+  createdAt: number;
+  changedKeys: string[];
+  source: AgentRevisionSource;
+}
+
+export interface AgentAssistantApplyResult {
+  agent: AgentDefinition;
+  items: AgentChangeItem[];
 }
 
 function revisionChecked<T>(
@@ -513,6 +549,15 @@ export class AdminService {
     expectedRevision: number,
     patch: Partial<AgentCreateInput>,
   ): AgentDefinition {
+    return this.#updateAgentChecked(agentId, expectedRevision, patch);
+  }
+
+  #updateAgentChecked(
+    agentId: string,
+    expectedRevision: number,
+    patch: Partial<AgentCreateInput>,
+    audit?: { action: "agent.update" | "agent.restore"; detail: Record<string, unknown> },
+  ): AgentDefinition {
     if (patch.skills !== undefined && patch.skills.length > 0) {
       this.agent(agentId);
       new AgentSkillStore(this.#requirePaths().root).scope(agentId, patch.skills);
@@ -525,9 +570,89 @@ export class AdminService {
       assertQcaSentinel("qca", patch.modelId ?? this.agent(agentId).modelId);
     }
     return revisionChecked(
-      () => this.#registry.updateAgent(agentId, expectedRevision, patch),
+      () => this.#registry.updateAgent(agentId, expectedRevision, patch, audit),
       () => this.agent(agentId).revision,
     );
+  }
+
+  agentRevision(agentId: string, revision: number): AgentDefinition {
+    this.agent(agentId);
+    return this.#registry.getAgentRevision(agentId, revision) ?? notFound("Agent revision");
+  }
+
+  /** Newest first. `source` comes only from audit rows written by assistant/restore; other writers leave no audit, so they stay "unknown". */
+  listAgentRevisions(agentId: string, limit = 50): AgentRevisionSummary[] {
+    this.agent(agentId);
+    const rows = this.#registry.agentRevisionHistory(agentId, limit);
+    return rows.slice(0, limit).map((row, index) => {
+      const previous = rows[index + 1];
+      const diff = previous === undefined ? null : classifyAgentChange(previous.definition, row.definition);
+      const source: AgentRevisionSource = row.source === "assistant" || row.source === "restore" || row.source === "console" || row.source === "self"
+        ? row.source : "unknown";
+      return {
+        revision: row.revision,
+        createdAt: row.createdAt,
+        changedKeys: diff === null ? [] : [
+          ...diff.items.map(item => item.key), ...diff.forbidden,
+          ...(previous!.definition.enabled !== row.definition.enabled && !diff.forbidden.includes("enabled") ? ["enabled"] : []),
+        ],
+        source,
+      };
+    });
+  }
+
+  applyAgentAssistantPatch(input: {
+    agentId: string;
+    expectedRevision: number;
+    patch: Partial<AgentCreateInput>;
+    acknowledged: readonly string[];
+    source: "assistant" | "restore";
+    restoredFrom?: number;
+    actor?: string;
+  }): AgentAssistantApplyResult {
+    const disallowed = Object.keys(input.patch).filter(key => !(ASSISTANT_FIELDS as readonly string[]).includes(key));
+    if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
+    const current = this.agent(input.agentId);
+    if (current.revision !== input.expectedRevision) throw new AdminRevisionConflictError(current.revision);
+    const next: AgentLike = {
+      ...current,
+      ...(Object.fromEntries(Object.entries(input.patch).filter(([, value]) => value !== undefined)) as Partial<AgentLike>),
+      limits: { ...current.limits, ...(input.patch.limits ?? {}) } as AgentLike["limits"],
+    };
+    const { items } = classifyAgentChange(current, next);
+    const missing = items.filter(item => item.tier === "confirm" && !input.acknowledged.includes(item.key));
+    if (missing.length > 0) throw new AdminConfirmationRequiredError(items);
+    const restore = input.source === "restore";
+    const changedKeys = items.map(item => item.key);
+    const agent = this.#updateAgentChecked(input.agentId, input.expectedRevision, input.patch, {
+      action: restore ? "agent.restore" : "agent.update",
+      detail: {
+        actor: input.actor ?? this.#ownerAccountId, source: input.source, changedKeys,
+        ...(input.restoredFrom === undefined ? {} : { restoredFrom: input.restoredFrom }),
+      },
+    });
+    return { agent, items };
+  }
+
+  /** Restores the allowed fields of an old revision as a new revision; forbidden fields that differ are skipped and listed. */
+  restoreAgentRevision(input: {
+    agentId: string;
+    revision: number;
+    expectedRevision: number;
+    acknowledged: readonly string[];
+    actor?: string;
+  }): AgentAssistantApplyResult & { skipped: string[] } {
+    const old = this.agentRevision(input.agentId, input.revision);
+    const current = this.agent(input.agentId);
+    if (current.revision !== input.expectedRevision) throw new AdminRevisionConflictError(current.revision);
+    const { patch, skipped } = patchFromDefinition(old, current);
+    if (Object.keys(patch).length === 0) return { agent: current, items: [], skipped };
+    const result = this.applyAgentAssistantPatch({
+      agentId: input.agentId, expectedRevision: input.expectedRevision, patch: patch as Partial<AgentCreateInput>,
+      acknowledged: input.acknowledged, source: "restore", restoredFrom: input.revision,
+      ...(input.actor === undefined ? {} : { actor: input.actor }),
+    });
+    return { ...result, skipped };
   }
 
   /** Host Skill management for this tenant's own Agents (worker route for personal runs). */
