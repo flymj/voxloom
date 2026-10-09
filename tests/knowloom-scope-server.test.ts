@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { startKnowloomScopeServer } from "../src/knowledge/knowloom-scope-server.ts";
 import type { ScopeGrant } from "../src/knowledge/scope-grants.ts";
 import { postScopeRpc, requestFence } from "../src/knowledge/scope-mcp-transport.ts";
+import { mcpCallTool, mcpDiscoverServer, mcpServerConfigFromDict } from "../node_modules/@aerie/agent-core/src/rpc-server/mcp-client.ts";
 
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -134,6 +135,47 @@ test("explicit subset search, query, and document reads forward only validated a
     expect(result.result.content[0].text).toBe(`ok:${name}`);
     expect(f.calls.findLast((c) => c.params.name === name)?.params.arguments).toEqual(args);
   }
+});
+
+test("the Runtime MCP client discovers and calls scoped knowledge with its negotiated protocol", async () => {
+  const f = await fixture();
+  const config = mcpServerConfigFromDict(f.issued.serverId, {
+    transport: "http", url: f.proxy.url, headers: { Authorization: `Bearer ${f.issued.token}` },
+  });
+  const discovery = await mcpDiscoverServer(config);
+  expect(discovery.protocol_version).toBe("2026-07-28");
+  expect(discovery.tools.some(tool => tool.name === "query")).toBe(true);
+  expect(await mcpCallTool(config, "query", { kb: "kb_a", question: "needle" }, {
+    protocol_version: discovery.protocol_version,
+  })).toEqual({ ok: true, text: "ok:query" });
+  expect(f.calls.findLast(call => call.params.name === "query")?.params).toEqual({
+    name: "query", arguments: { kb: "kb_a", question: "needle" },
+  });
+});
+
+test("MCP request metadata is accepted without forwarding it or granting knowledge authority", async () => {
+  const f = await fixture();
+  const args = { kb: "kb_a", question: "needle" };
+  const metadata = { scopeId: "other-scope", kbIds: ["kb_secret"], authorization: "SECRET-META" };
+  const response = await reply(await f.rpc("tools/call", { name: "query", arguments: args, _meta: metadata }));
+  expect(response.result?.content[0].text).toBe("ok:query");
+  expect(f.calls.findLast(call => call.params.name === "query")?.params).toEqual({ name: "query", arguments: args });
+  expect(JSON.stringify(f.calls)).not.toContain("SECRET-META");
+  f.calls.length = 0;
+  await denied(await f.rpc("tools/call", {
+    name: "query", arguments: { ...args, kb: "kb_secret" }, _meta: { kbIds: ["kb_a"] },
+  }));
+  expect(f.calls.filter(call => call.params.name !== "list_kbs")).toHaveLength(0);
+});
+
+test("malformed MCP metadata and unexpected tool envelope fields remain denied", async () => {
+  const f = await fixture();
+  const params = { name: "query", arguments: { kb: "kb_a", question: "needle" } };
+  for (const metadata of [null, [], "metadata", 7, false]) {
+    await denied(await f.rpc("tools/call", { ...params, _meta: metadata }));
+  }
+  await denied(await f.rpc("tools/call", { ...params, _meta: {}, extra: true }));
+  expect(f.calls).toHaveLength(0);
 });
 
 test("cross-agent access and missing, ambiguous, unknown, path, wrong-type selectors fail closed", async () => {

@@ -120,7 +120,7 @@ test("failed execution has durable terminal without a channel coordinator", asyn
   const f = await fixture();
   f.done[0]!.resolve({ status: "failed", resultText: "" });
   await until(async () => (await f.service.task(f.user, f.id)).status === "failed");
-  expect(f.service.runEventLog.readPage(f.id, 0, 100).events.at(-1)?.event).toEqual({ kind: "terminal", code: "failed" });
+  expect(f.service.runEventLog.readPage(f.id, 0, 100).events.at(-1)?.event).toEqual({ kind: "terminal", code: "failed", reasonCode: "runtime_failed" });
 });
 
 test("executor cannot forge a parent terminal or replace the authoritative final", async () => {
