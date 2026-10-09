@@ -5,6 +5,7 @@ import { agentDraft, emptyAgentDraft, loadAgents, loadModels, saveAgent, toggleA
 import { createAgentEditor, createAgentList, type ListFilters } from "./features/agents/view.ts";
 import { servicePortrait } from "./features/agents/service-profile.ts";
 import { createAgentWorkspace } from "./features/agents/workspace.ts";
+import { createAgentAssistantPage } from "./features/agent-assistant/index.ts";
 import { button, el, field, icon, input, note, status } from "./ui/dom.ts";
 import { createDialogs } from "./ui/dialog.ts";
 import { createContextualEditorHost, type ContextualEditorHost } from "./ui/contextual-editor.ts";
@@ -644,7 +645,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         if (value.key === "personalTasks") return "我的任务";
         if (value.root === "platform") return "无权访问";
         if (value.root === "personal") return "个人资源 / " + features[value.key].label;
-        if (value.key === "agentWorkspace") return "创建与配置 Agent";
+        if (value.key === "agentWorkspace" || value.key === "agentAssistant") return "创建与配置 Agent";
         return "创建与配置 Agent / " + (groupOf(value.root)?.views.find(child => child.key === value.key)?.label ?? features[value.key].label);
       }
       default: return "创建与配置 Agent";
@@ -663,7 +664,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string) {
     if (!pageHost) return;
     const key = value.key;
-    if (key !== "agentWorkspace" && features[key].operatorOnly && !session.view().operator) {
+    if (key !== "agentWorkspace" && key !== "agentAssistant" && features[key].operatorOnly && !session.view().operator) {
       resetFeature();
       const denied = el("section", "page"), epoch = generation, [back, backHash] = fallbackTarget();
       denied.append(el("h1", "", "无权访问"), note("此页面仅供平台操作者使用。个人帐号不能读取或更改平台管理数据。"),
@@ -722,7 +723,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     contextualEditor = overlay;
     let candidate: unknown, installed = false;
     try {
-      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId) : features[value.key].create(context);
+      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
       const page = candidate;
@@ -778,7 +779,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     } else {
       if (breadcrumbRoot) breadcrumbRoot.textContent = "平台管理";
       if (breadcrumbPage) breadcrumbPage.textContent = value.page === "feature"
-        ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentWorkspace" ? "Agents" : features[value.key].label)
+        ? group && group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? "") : group?.label ?? (value.key === "agentWorkspace" || value.key === "agentAssistant" ? "Agents" : features[value.key].label)
         : value.page === "not-found" ? "未找到页面" : "平台管理";
     }
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
