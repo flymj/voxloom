@@ -57,6 +57,22 @@ test("apply: direct change needs no acknowledgement and writes audit", async () 
   })]);
 });
 
+test("apply: a partial limits object changes only the named limits", async () => {
+  const { call, agent } = await setup();
+  const id = agent.agentId;
+  const raised = await call("POST", `/${id}/assistant/apply`, {
+    expectedRevision: agent.revision, patch: { limits: { maxTaskRuntimeSeconds: 300 } },
+    acknowledged: ["limits.maxTaskRuntimeSeconds"], source: "assistant",
+  });
+  expect(raised.status).toBe(200);
+  const lowered = await call("POST", `/${id}/assistant/apply`, {
+    expectedRevision: raised.body.agent.revision, patch: { limits: { maxConcurrentTasks: 2 } }, source: "assistant",
+  });
+  expect(lowered.status).toBe(200);
+  expect(lowered.body.items.map((item: any) => [item.key, item.tier])).toEqual([["limits.maxConcurrentTasks", "direct"]]);
+  expect(lowered.body.agent.limits).toMatchObject({ maxConcurrentTasks: 2, maxTaskRuntimeSeconds: 300 });
+});
+
 test("apply: missing confirmation is 409 with items, acknowledged passes, partial ack still blocked", async () => {
   const { call, agent } = await setup();
   const id = agent.agentId;

@@ -16,6 +16,11 @@ import {
   ASSISTANT_FIELDS, classifyAgentChange, confirmationKeys, patchFromDefinition,
   type AgentChangeItem, type AgentLike,
 } from "./agent-change.ts";
+import {
+  ASSISTANT_SYSTEM_PROMPT, buildAssistantMessage, interpretAssistantOutput,
+  type AssistantKnowledgeBase, type AssistantMessage, type AssistantOutcome,
+} from "./agent-assistant.ts";
+import type { AgentAssistantPort } from "./agent-assistant-port.ts";
 import { renderTeamInstruction } from "../accounts/personal-tools/agent-run.ts";
 import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
@@ -198,6 +203,18 @@ export class AdminConfirmationRequiredError extends Error {
   }
 }
 
+/** The assistant cannot run: no port in this host (503), the Agent's model cannot be used (422) or the model call failed (502). */
+export class AdminAssistantUnavailableError extends Error {
+  constructor(
+    readonly code: "assistant_unavailable" | "assistant_model_unavailable" | "assistant_failed",
+    readonly status: 503 | 422 | 502,
+    message: string,
+  ) {
+    super(message);
+    this.name = "AdminAssistantUnavailableError";
+  }
+}
+
 export type AgentRevisionSource = "console" | "assistant" | "restore" | "self" | "unknown";
 
 export interface AgentRevisionSummary {
@@ -248,6 +265,9 @@ export interface AdminServiceOptions {
   dingTalkSmoke?: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   feishuSmoke?: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   announcementDraft?: AnnouncementDraftPort;
+  agentAssistant?: AgentAssistantPort;
+  /** Knowledge bases the owner can currently see; absent when this host has no such listing. */
+  visibleKnowledge?: () => Promise<AssistantKnowledgeBase[]>;
   now?: () => number;
   /** Read-only run-log archive port for the board task log panel; null until the
    * host owns a log store. Writes stay with the execution worker. */
@@ -301,6 +321,8 @@ export class AdminService {
   readonly #dingTalkSmoke: (input: DingTalkSmokeInput) => Promise<DingTalkSmokeResult>;
   readonly #feishuSmoke: (input: FeishuSmokeInput) => Promise<FeishuSmokeResult>;
   readonly #announcementDraft: AnnouncementDraftPort | null;
+  readonly #agentAssistant: AgentAssistantPort | null;
+  readonly #visibleKnowledge: (() => Promise<AssistantKnowledgeBase[]>) | null;
   readonly #now: () => number;
   readonly #opsRunLogs: RunLogReadPort | null;
   readonly #opsExecutionAvailable: boolean;
@@ -325,6 +347,8 @@ export class AdminService {
     this.#dingTalkSmoke = options.dingTalkSmoke ?? runDingTalkSmoke;
     this.#feishuSmoke = options.feishuSmoke ?? runFeishuSmoke;
     this.#announcementDraft = options.announcementDraft ?? null;
+    this.#agentAssistant = options.agentAssistant ?? null;
+    this.#visibleKnowledge = options.visibleKnowledge ?? null;
     this.#now = options.now ?? (() => Date.now());
     this.#opsRunLogs = options.opsRunLogs ?? null;
     this.#opsExecutionAvailable = options.opsExecutionAvailable === true;
@@ -632,6 +656,58 @@ export class AdminService {
       },
     });
     return { agent, items };
+  }
+
+  /**
+   * One assistant turn: read-only, never writes. The proposal is computed against `revision`, which must equal
+   * `expectedRevision`; the model is the Agent's own and is never substituted.
+   */
+  async agentAssistantMessage(input: {
+    agentId: string;
+    expectedRevision: number;
+    messages: readonly AssistantMessage[];
+    message: string;
+  }): Promise<AssistantOutcome & { revision: number }> {
+    const agent = this.agent(input.agentId);
+    if (agent.revision !== input.expectedRevision) throw new AdminRevisionConflictError(agent.revision);
+    if (this.#agentAssistant === null) {
+      throw new AdminAssistantUnavailableError("assistant_unavailable", 503, "配置助手在当前宿主上不可用。");
+    }
+    let catalog: Record<string, unknown>;
+    try {
+      const config = await this.modelConfig();
+      catalog = typeof config.catalog === "object" && config.catalog !== null ? config.catalog as Record<string, unknown> : {};
+    } catch {
+      throw new AdminAssistantUnavailableError("assistant_unavailable", 503, "无法读取模型目录，配置助手暂不可用。");
+    }
+    const entry = catalog[agent.modelId];
+    if (typeof entry !== "object" || entry === null) {
+      throw new AdminAssistantUnavailableError("assistant_model_unavailable", 422, agent.kind === "local"
+        ? `该 Agent 使用的模型 ${agent.modelId} 不在可用模型目录中（例如私有模型线路），配置助手不会改用其他模型。`
+        : "远程 Agent 使用占位模型，配置助手暂不支持；请在现有编辑器里修改。");
+    }
+    const models = Object.entries(catalog).flatMap(([id, value]) => typeof value !== "object" || value === null ? [] : [{
+      id, label: typeof (value as { label?: unknown }).label === "string" && (value as { label: string }).label !== "" ? (value as { label: string }).label : id,
+    }]);
+    let knowledgeBases: AssistantKnowledgeBase[] | null = null;
+    try { knowledgeBases = this.#visibleKnowledge === null ? null : await this.#visibleKnowledge(); } catch { /* unreadable: write-time checks still apply */ }
+    let skills: Array<{ name: string; digest: string; description: string }> = [];
+    try { skills = this.listAgentSkills(agent.agentId).map(({ name, digest, description }) => ({ name, digest, description })); } catch { /* none readable */ }
+    const context = { agent, models, knowledgeBases, skills };
+    let raw: string;
+    try {
+      raw = await this.#agentAssistant.complete({
+        requestId: `voxloom:agent-assistant:${crypto.randomUUID()}`,
+        modelId: agent.modelId,
+        systemPrompt: ASSISTANT_SYSTEM_PROMPT,
+        message: buildAssistantMessage(context, input.messages, input.message),
+        agentId: agent.agentId,
+        agentRevision: agent.revision,
+      });
+    } catch {
+      throw new AdminAssistantUnavailableError("assistant_failed", 502, "配置助手调用模型失败，请稍后重试。");
+    }
+    return { ...interpretAssistantOutput(raw, context), revision: agent.revision };
   }
 
   /** Restores the allowed fields of an old revision as a new revision; forbidden fields that differ are skipped and listed. */

@@ -11,7 +11,7 @@ function id(value: unknown): string {
   return value;
 }
 function count(value: number): number { if (!Number.isSafeInteger(value) || value < 0) throw new Error("Invalid telemetry attribution number"); return value; }
-const sources = new Set<TelemetrySource>(["coding", "conversation", "chat", "intake", "routine", "analysis", "unknown"]);
+const sources = new Set<TelemetrySource>(["coding", "conversation", "chat", "intake", "routine", "analysis", "agent_assistant", "unknown"]);
 const nullable = (value: string | null | undefined) => value == null ? null : id(value);
 function normalized(input: SubmissionAttribution): SubmissionAttribution {
   if (!sources.has(input.source)) throw new Error("Invalid telemetry source");
