@@ -152,6 +152,11 @@ export class PrivateTaskDeliveryPump {
  */
 export function privateTaskSendTarget(delivery: ClaimedDelivery, intake: IntakeView): MessageTarget {
   const base = { connectionId: delivery.connectionId, conversationId: delivery.conversationId, inboundTransportEventId: `private-task:${delivery.deliveryId}`, replyToMessageId: null, addressing: "conversation" as const };
+  // Workbench: the signed-in account's own conversation. The account is the identity; there is no employee to verify.
+  if (intake.sender.subjectKind === "account") {
+    if (delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
+    return { ...base, conversationKind: "direct", senderId: intake.sender.subjectId };
+  }
   if (delivery.targetKind === "conversation" && delivery.conversationKind === "group") return { ...base, conversationKind: "group", senderId: intake.sender.subjectId };
   const to = delivery.targetKind === "direct" ? delivery.recipient : { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId };
   if (to === null || delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");

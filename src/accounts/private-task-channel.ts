@@ -71,10 +71,10 @@ interface DeliveryAnswerWire { result: PrivateTaskDeliveryAnswer; code?: Channel
 const REQUEST_ID = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const TEXT = z.string().min(1).max(512);
 const sender = z.strictObject({
-  clientId: TEXT, corpId: z.string().max(512), subjectKind: z.enum(["staff", "open"]), subjectId: TEXT, displayName: z.string().max(512),
+  clientId: TEXT, corpId: z.string().max(512), subjectKind: z.enum(["staff", "open", "account"]), subjectId: TEXT, displayName: z.string().max(512),
 });
 const intakeInput = z.strictObject({
-  provider: z.literal("dingtalk"), hostAccountId: TEXT, connectionId: TEXT, installationId: TEXT, conversationId: TEXT,
+  provider: z.enum(["dingtalk", "workbench"]), hostAccountId: TEXT, connectionId: TEXT, installationId: TEXT, conversationId: TEXT,
   conversationKind: z.enum(["direct", "group"]), messageId: TEXT, sender, agentOwnerId: TEXT, agentId: TEXT,
   agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), text: z.string().max(CHANNEL_INTAKE_BODY_MAX_BYTES), images: taskImagesSchema.optional(),
   resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
@@ -90,7 +90,7 @@ const intakeResult = z.union([
     code: z.enum(["intake_invalid", "intake_unavailable", "intake_account_mismatch", "intake_connection_invalid", "intake_installation_invalid", "intake_failed"]),
   }),
 ]);
-const subject = z.strictObject({ subjectKind: z.enum(["staff", "open"]), subjectId: TEXT });
+const subject = z.strictObject({ subjectKind: z.enum(["staff", "open", "account"]), subjectId: TEXT });
 const deliveryRequest = z.strictObject({
   type: z.literal(DELIVERY), requestId: REQUEST_ID,
   delivery: z.strictObject({
@@ -468,8 +468,14 @@ function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, i
     ).get(input.installationId);
     const after = canonicalFile(path);
     if (before.dev !== after.dev || before.ino !== after.ino) throw unavailable();
-    if (connection?.provider !== "dingtalk" || connection.enabled !== 1 || connection.client_id !== input.sender.clientId) return "connection";
-    if (installation === null || installation === undefined || installation.provider !== "dingtalk" || installation.enabled !== 1
+    // A workbench message carries the account the ROOT derived from the sending worker (`accountId`), never one the worker named.
+    const workbench = input.provider === "workbench";
+    if (workbench
+      ? connection?.provider !== "workbench" || connection.enabled !== 1 || input.sender.clientId !== input.connectionId
+        || input.sender.subjectKind !== "account" || input.sender.subjectId !== accountId || input.sender.corpId !== accountId
+        || input.conversationKind !== "direct"
+      : connection?.provider !== "dingtalk" || connection.enabled !== 1 || connection.client_id !== input.sender.clientId || input.sender.subjectKind === "account") return "connection";
+    if (installation === null || installation === undefined || installation.provider !== input.provider || installation.enabled !== 1
       || installation.task_mode !== "private_task" || installation.connection_id !== input.connectionId
       || installation.conversation_id !== input.conversationId || installation.agent_id !== input.agentId) return "installation";
     // The robot the worker chose must be an active binding of this installation's Agent; anything else is dropped.

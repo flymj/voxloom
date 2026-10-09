@@ -650,3 +650,68 @@ describe("independent release-line migrations", () => {
     });
   }
 });
+
+describe("schema 9: workbench provider and account subjects", () => {
+  const workbench = (over: Partial<SubmitIntakeInput> = {}): SubmitIntakeInput => intake({
+    provider: "workbench", hostAccountId: OWNER, connectionId: "wb-conn", installationId: "inst-wb", conversationId: "wb-cid", messageId: "wm-1",
+    sender: { clientId: "wb-conn", corpId: OWNER, subjectKind: "account", subjectId: OWNER, displayName: "Ada" }, ...over,
+  });
+  test("a fresh ledger stores workbench intake with an account sender and a derived connection scope", () => {
+    const l = ledger(tmp());
+    const { intakeId, created } = l.submitIntake(workbench());
+    expect(created).toBe(true);
+    expect(l.getIntake(intakeId)).toMatchObject({ provider: "workbench", connectionScope: `workbench:wb-conn:${OWNER}`, sender: { subjectKind: "account", subjectId: OWNER } });
+    expect(l.submitIntake(workbench())).toEqual({ intakeId, created: false });
+    const { deliveryId } = l.enqueueDelivery({ intakeId, dedupeKey: "r", kind: "result", audience: "initiator", targetKind: "direct", text: "ok" });
+    expect(l.listDeliveries({ intakeId })).toMatchObject([{ deliveryId, recipient: { subjectKind: "account", subjectId: OWNER } }]);
+    expect(code(() => l.submitIntake(workbench({ messageId: "x", sender: { clientId: "c", corpId: "k", subjectKind: "robot" as never, subjectId: "s", displayName: "" } })))).toBe("INVALID_INPUT");
+  });
+  test("a schema 8 database is rebuilt forward-only: rows, deliveries, streams and sessions survive, and workbench becomes legal", () => {
+    const root = tmp(); const l = ledger(root);
+    const old = l.submitIntake(intake()).intakeId;
+    const { deliveryId } = l.enqueueDelivery({ intakeId: old, dedupeKey: "ack", kind: "ack", audience: "conversation", text: "queued receipt" });
+    l.ensureStreamRecord({ streamId: "s-old", intakeId: old, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn-1", conversationId: "cid-1", conversationKind: "direct", mode: "streaming" });
+    l.publishStreamVersion("s-old", 2, "draft");
+    const session = l.openSession({ userId: OWNER, agentOwnerId: OWNER, agentId: "assistant", connectionScope: "dingtalk:ding-app:corp-1", conversationId: "cid-1" });
+    l.close();
+    // Recreate the v8 shape: the same tables and indexes with the narrow CHECK constraints (a stock SQLite cannot edit them in place).
+    const db = new Database(dbPath(root));
+    const schema = db.query<{ type: string; name: string; sql: string }, []>("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name IN ('intake','outbox','stream_record','intake_state_received','intake_sender','outbox_ready','stream_record_intake')").all();
+    const narrowSql = (sql: string) => sql.replaceAll("('dingtalk','workbench')", "('dingtalk')").replaceAll("('staff','open','account')", "('staff','open')");
+    expect(schema.some(row => row.sql.includes("'workbench'"))).toBe(true);
+    db.exec("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;");
+    db.transaction(() => {
+      for (const row of schema.filter(row => row.type === "index")) db.exec(`DROP INDEX ${row.name}`);
+      for (const row of schema.filter(row => row.type === "table")) db.exec(`ALTER TABLE ${row.name} RENAME TO ${row.name}_keep`);
+      for (const row of schema.filter(row => row.type === "table")) db.exec(narrowSql(row.sql));
+      for (const row of schema.filter(row => row.type === "table")) db.exec(`INSERT INTO ${row.name} SELECT * FROM ${row.name}_keep; DROP TABLE ${row.name}_keep;`);
+      for (const row of schema.filter(row => row.type === "index")) db.exec(row.sql);
+    })();
+    db.exec("PRAGMA user_version=8;");
+    db.close();
+    const narrow = new Database(dbPath(root));
+    narrow.exec("PRAGMA foreign_keys=ON");
+    expect(() => narrow.run("UPDATE intake SET provider='workbench' WHERE intake_id=?", [old])).toThrow();
+    narrow.close();
+
+    const upgraded = ledger(root);
+    expect(upgraded.getIntake(old)).toMatchObject({ provider: "dingtalk", state: "queued" });
+    expect(upgraded.listDeliveries({ intakeId: old })).toMatchObject([{ deliveryId, state: "queued" }]);
+    expect(upgraded.streamRecord("s-old")).toMatchObject({ targetVersion: 2 });
+    expect(upgraded.openSession({ userId: OWNER, agentOwnerId: OWNER, agentId: "assistant", connectionScope: "dingtalk:ding-app:corp-1", conversationId: "cid-1" }).scopeKey).toBe(session.scopeKey);
+    const wb = upgraded.submitIntake(workbench());
+    expect(wb.created).toBe(true);
+    expect(upgraded.enqueueDelivery({ intakeId: wb.intakeId, dedupeKey: "r", kind: "result", audience: "initiator", targetKind: "direct", text: "ok" }).created).toBe(true);
+    upgraded.close();
+    const check = raw(root);
+    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(9);
+    expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(check.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE name LIKE '%_v8'").all()).toEqual([]);
+    expect(check.query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master WHERE type='index' AND name IN ('intake_state_received','intake_sender','outbox_ready','stream_record_intake')").get()?.n).toBe(4);
+    check.close();
+    expect(ledger(root).getIntake(old)?.state).toBe("queued");
+  });
+  test("schema version constant is 9", () => {
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(9);
+  });
+});

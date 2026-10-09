@@ -40,6 +40,9 @@ function fixture() {
     if (mode) admin.setInstallationTaskMode(inst.installationId, "private_task", inst.revision);
     return inst.installationId;
   };
+  registry.createConnection({ provider: "workbench", connectionId: "wb", displayName: "Workbench", clientId: "workbench-local", robotCode: "wb-robot", secretRef: "unused", secretGeneration: 1 });
+  registry.discover({ provider: "workbench", connectionId: "wb", conversationId: "wbc", conversationKind: "direct", displayName: "wbc", seenAt: 1 });
+  const wb = bind("wb", "wbc", true);
   const inst = bind("c1", "g1", true);
   const plain = bind("c1", "g2", false);
   const otherConn = bind("c2", "g1", true);
@@ -54,7 +57,11 @@ function fixture() {
   const sent: unknown[] = [];
   const ctx = (allowed = true) => ({ accountId, layout, allowed: () => allowed, ledger: () => ledger, send: (m: unknown) => { sent.push(m); } });
   const ask = (i: unknown, allowed = true, id = "r1") => { sent.length = 0; handlePrivateTaskIntake({ type: "private_task_intake", requestId: id, input: i }, ctx(allowed)); return sent[0] as Record<string, unknown>; };
-  return { root, layout, accountId, ledger, agent, inst, plain, otherConn, input, ask, sql, sent, ctx };
+  const workbenchInput = (over: Partial<SubmitIntakeInput> = {}): SubmitIntakeInput => input({
+    provider: "workbench", connectionId: "wb", installationId: wb, conversationId: "wbc", conversationKind: "direct",
+    sender: { clientId: "wb", corpId: accountId, subjectKind: "account", subjectId: accountId, displayName: "Ada" }, ...over,
+  });
+  return { root, layout, accountId, ledger, agent, inst, wb, plain, otherConn, input, workbenchInput, ask, sql, sent, ctx };
 }
 
 describe("ingress stamp over the worker IPC", () => {
@@ -157,6 +164,56 @@ describe("parent intake handler", () => {
     expect(handlePrivateTaskIntake({ type: "private_task_intake", requestId: "bad id!", input: f.input() }, f.ctx())).toBe(true);
     expect(f.sent).toHaveLength(0);
     expect(f.ask("junk")).toMatchObject({ code: "intake_invalid" });
+  });
+});
+
+describe("workbench intake over the worker IPC", () => {
+  test("a message for the worker's own account, connection and private_task installation is written", () => {
+    const f = fixture();
+    expect(f.ask(f.workbenchInput())).toMatchObject({ result: "ok", created: true });
+    expect(f.ledger.listIntake({ limit: 5 })).toMatchObject([{
+      provider: "workbench", connectionScope: `workbench:wb:${f.accountId}`, sender: { subjectKind: "account", subjectId: f.accountId, clientId: "wb" },
+    }]);
+  });
+  test("another account in the sender, the wrong corp or a group conversation is refused and writes nothing", () => {
+    const f = fixture();
+    const other = { clientId: "wb", corpId: OTHER, subjectKind: "account" as const, subjectId: OTHER, displayName: "Eve" };
+    for (const over of [
+      { sender: other },
+      { sender: { ...other, subjectId: f.accountId } },
+      { sender: { ...other, corpId: f.accountId } },
+      { sender: { ...f.workbenchInput().sender, clientId: "someone-else" } },
+      { conversationKind: "group" as const },
+    ]) expect(f.ask(f.workbenchInput(over))).toMatchObject({ result: "refused", code: "intake_connection_invalid" });
+    expect(f.ledger.listIntake({ limit: 5 })).toEqual([]);
+  });
+  test("a host or Agent owner of another account is an account mismatch", () => {
+    const f = fixture();
+    expect(f.ask(f.workbenchInput({ hostAccountId: OTHER }))).toMatchObject({ result: "refused", code: "intake_account_mismatch" });
+    expect(f.ask(f.workbenchInput({ agentOwnerId: OTHER }))).toMatchObject({ result: "refused", code: "intake_account_mismatch" });
+    expect(f.ledger.listIntake({ limit: 5 })).toEqual([]);
+  });
+  test("the wrong installation (conversation mode, other connection, other conversation, DingTalk's) is refused", () => {
+    const f = fixture();
+    for (const installationId of [f.plain, f.otherConn, f.inst]) {
+      expect(f.ask(f.workbenchInput({ installationId }))).toMatchObject({ result: "refused" });
+    }
+    expect(f.ask(f.workbenchInput({ conversationId: "elsewhere" }))).toMatchObject({ result: "refused", code: "intake_installation_invalid" });
+    expect(f.ask(f.workbenchInput({ installationId: "no-such-installation" }))).toMatchObject({ result: "refused", code: "intake_installation_invalid" });
+    expect(f.ledger.listIntake({ limit: 5 })).toEqual([]);
+  });
+  test("a workbench message cannot ride a DingTalk connection, nor a DingTalk message the workbench one", () => {
+    const f = fixture();
+    expect(f.ask(f.workbenchInput({ connectionId: "c1", installationId: f.inst, conversationId: "g1", sender: { ...f.workbenchInput().sender, clientId: "c1" } })))
+      .toMatchObject({ result: "refused", code: "intake_connection_invalid" });
+    expect(f.ask(f.input({ connectionId: "wb", installationId: f.wb, conversationId: "wbc", conversationKind: "direct" })))
+      .toMatchObject({ result: "refused", code: "intake_connection_invalid" });
+    expect(f.ask(f.input({ sender: { ...sender, subjectKind: "account" } }))).toMatchObject({ result: "refused", code: "intake_connection_invalid" });
+    expect(f.ledger.listIntake({ limit: 5 })).toEqual([]);
+  });
+  test("a stopped worker is refused", () => {
+    const f = fixture();
+    expect(f.ask(f.workbenchInput(), false)).toMatchObject({ result: "refused", code: "intake_unavailable" });
   });
 });
 

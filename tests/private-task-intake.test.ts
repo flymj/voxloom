@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import {
+  PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT,
   PRIVATE_TASK_ACK_TEXT,
   PRIVATE_TASK_IDENTITY_UNAVAILABLE_TEXT,
   PRIVATE_TASK_TEXT_ONLY_TEXT,
@@ -239,4 +240,74 @@ test("a conversation-mode installation is unaffected with the port configured", 
   expect(f.fixture.runtime.calls[0]).toMatchObject({ agentId: conv.agentId });
   expect(f.fixture.workspaceManager.open(conv).inboundMessageCount()).toBe(1);
   expect(f.texts()).not.toContain(PRIVATE_TASK_ACK_TEXT);
+});
+
+const ACCOUNT = "44444444-4444-4444-8444-444444444444";
+function workbenchEvent(over: Partial<ChannelEvent> = {}): ChannelEvent {
+  return {
+    provider: "workbench", connectionId: "wb-1", transportEventId: "w1", conversationId: "wb-conv", conversationKind: "direct",
+    conversationTitle: "", senderId: "local-operator", senderDisplayName: "Operator", mentioned: false, messageType: "text",
+    text: "整理一下待办", occurredAt: 0, receivedAt: 0, ...over,
+  } as ChannelEvent;
+}
+function workbenchCtx(over: Partial<ChannelEvent> = {}, extra: Partial<PrivateTaskIntakeContext> = {}): PrivateTaskIntakeContext {
+  return { event: workbenchEvent(over), hostAccountId: ACCOUNT, installationId: "inst", agentId: "agent", agentRevision: 3, clientId: "ignored", workbenchAccountId: ACCOUNT, ...extra };
+}
+
+test("workbench decision: the worker's account becomes the sender, scoped to the connection", () => {
+  expect(decidePrivateTaskIntake(workbenchCtx())).toEqual({
+    action: "submit",
+    input: {
+      provider: "workbench", hostAccountId: ACCOUNT, connectionId: "wb-1", installationId: "inst", conversationId: "wb-conv",
+      conversationKind: "direct", messageId: "w1",
+      sender: { clientId: "wb-1", corpId: ACCOUNT, subjectKind: "account", subjectId: ACCOUNT, displayName: "Operator" },
+      agentOwnerId: ACCOUNT, agentId: "agent", agentRevision: 3, text: "整理一下待办",
+    },
+  });
+});
+
+test("workbench decision: no account (root bearer, root process) is refused with the login text, whatever the event says", () => {
+  for (const workbenchAccountId of [undefined, null, ""]) {
+    expect(decidePrivateTaskIntake(workbenchCtx({}, { workbenchAccountId }))).toEqual({
+      action: "refuse", code: "private_task_account_required", text: PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT,
+    });
+  }
+  expect(PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT).toBe("请登录账号后使用私有任务");
+  // An account named by the event is never believed.
+  expect(decidePrivateTaskIntake(workbenchCtx({ senderId: ACCOUNT, senderCorpId: ACCOUNT, senderSubjectKind: "staff" }, { workbenchAccountId: null }))).toMatchObject({ action: "ignore" });
+  expect(decidePrivateTaskIntake(workbenchCtx({ senderCorpId: "corp-x" }, { workbenchAccountId: null }))).toMatchObject({ code: "private_task_account_required" });
+});
+
+test("workbench decision: text only, human operator only", () => {
+  for (const over of [
+    { messageType: "image" as const }, { messageType: "file" as const }, { text: "  " },
+    { attachments: [{ kind: "image" as const, downloadCode: "d", filename: "" }] },
+  ]) expect(decidePrivateTaskIntake(workbenchCtx(over))).toEqual({ action: "refuse", code: "private_task_text_only", text: PRIVATE_TASK_TEXT_ONLY_TEXT });
+  expect(decidePrivateTaskIntake(workbenchCtx({}, { images: [{ mime: "image/png", filename: "a.png", dataBase64: "AQID" }] }))).toMatchObject({ code: "private_task_text_only" });
+  expect(decidePrivateTaskIntake(workbenchCtx({ senderId: "teammate-agent" }))).toEqual({ action: "ignore" });
+  expect(decidePrivateTaskIntake(workbenchCtx({ senderKind: "bot" }))).toEqual({ action: "ignore" });
+});
+
+test("workbench dispatcher: a worker with an account takes the message; the root process refuses it with the login text", async () => {
+  for (const account of [ACCOUNT, null] as const) {
+    const fixture = makeDispatchFixture({ provider: "workbench" });
+    const dir = mkdtempSync(join(tmpdir(), "voxloom-wb-intake-"));
+    dirs.push(dir);
+    const ledger = ChannelTaskLedger.open(dir);
+    ledgers.push(ledger);
+    const bound = fixture.bind("wb-conv", "Task Agent", "Instruction", { conversationKind: "direct" });
+    fixture.registry.setInstallationTaskMode(bound.installationId, "private_task", bound.revision);
+    fixture.registry.acceptEvent(workbenchEvent({ connectionId: "c1" }));
+    await new Dispatcher({ ...fixture.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: account ?? HOST, ...(account === null ? {} : { workbenchAccountId: account }) } }).tick();
+    const rows = ledger.claimIntake("t", { limit: 5, staleAfterMs: 60_000 });
+    const texts = fixture.channel.sent.map(s => s.message.text);
+    expect(fixture.runtime.calls).toHaveLength(0);
+    if (account === null) {
+      expect(rows).toHaveLength(0);
+      expect(texts).toEqual([PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT]);
+    } else {
+      expect(rows).toMatchObject([{ provider: "workbench", text: "整理一下待办", sender: { subjectKind: "account", subjectId: ACCOUNT } }]);
+      expect(texts).toEqual([PRIVATE_TASK_ACK_TEXT]);
+    }
+  }
 });

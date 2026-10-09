@@ -4,7 +4,7 @@
  */
 import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
 
-export type SelfSourceProvider = "web" | "dingtalk" | "routine" | "agent" | "a2a";
+export type SelfSourceProvider = "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
 export interface SelfOperationStatus { op: string; available: boolean; code: SelfErrorCode | null }
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
@@ -59,10 +59,11 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_delegated_run: "由其他 Agent 或 A2A 发起的运行不能修改配置或技能",
   self_unavailable: "此部署暂未开放",
 };
-const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方" };
+const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方" };
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   web: "过程与最终结果由系统自动回到该任务页。",
   dingtalk: "过程与最终结果由系统自动回到发起任务的钉钉会话。",
+  workbench: "过程与最终结果由系统自动回到发起任务的工作台会话。",
   routine: "过程与最终结果由系统自动回到该定时任务的任务页或配置的目的地。",
   agent: "结果由系统自动回到调用方 Agent。",
   a2a: "结果经 A2A 返回给外部调用方。",

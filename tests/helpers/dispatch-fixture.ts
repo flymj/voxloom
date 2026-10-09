@@ -427,7 +427,7 @@ export class FakeCodingExecutor implements CodingTaskExecutor {
 export function makeDispatchFixture(
   options: {
     failFirstSend?: boolean;
-    provider?: "dingtalk" | "feishu";
+    provider?: "dingtalk" | "feishu" | "workbench";
     runtimeFailures?: number;
     qcaDelegateProbe?: QcaDelegateProbe;
   } = {},

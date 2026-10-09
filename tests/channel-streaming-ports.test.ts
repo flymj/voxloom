@@ -120,3 +120,12 @@ test("connection lookup is scoped to the admitted account", () => {
   try { f.ports.modeInput({ userId: "u1", intake: INTAKE }); expect(f.seen.owners).toEqual(["u1"]); }
   finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test("a workbench intake is always legacy: no verdict, no template, no producer", () => {
+  const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
+  try {
+    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "direct", provider: "workbench" } as never });
+    expect(input).toEqual({ verdict: null, connectionTemplateConfigured: false, producerSupported: false });
+    expect(chooseDeliveryMode(input)).toBe("legacy");
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});

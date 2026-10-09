@@ -17,8 +17,8 @@ export interface ChannelStreamingFactsPorts {
 export function createChannelStreamingPorts(ports: ChannelStreamingFactsPorts): ChannelStreamingPorts {
   return {
     modeInput: ({ intake, userId }) => {
-      // E0 covers single-chat cards only; group delivery remains on the established result path.
-      if (intake.conversationKind === "group") return { verdict: null, connectionTemplateConfigured: false, producerSupported: false };
+      // E0 covers single-chat DingTalk cards only; group and workbench delivery stay on the established result path.
+      if (intake.conversationKind === "group" || intake.provider === "workbench") return { verdict: null, connectionTemplateConfigured: false, producerSupported: false };
       const connection = ports.getConnection(intake.connectionId, userId);
       const templateId = connection === null ? null : effectiveCodingCardTemplateId(connection);
       return {

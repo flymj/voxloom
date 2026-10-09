@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { computeRequireDedicated, decideChannelAdmission, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
+import { computeRequireDedicated, decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
 import { TaskModeApprovals } from "../src/accounts/personal-tools/task-mode-approvals.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 
@@ -110,4 +110,25 @@ test("approvals: every file-safety or schema violation is no approvals plus a fi
   const owned = root(); writeFileSync(file(owned), JSON.stringify({ version: 1, approvals: [] }), { mode: 0o600 });
   expect(new TaskModeApprovals(owned, { uid: 0 + 4242 }).read().reason).toBe("approvals_unsafe");
   expect(readFileSync(file(owned), "utf8")).toContain("approvals");
+});
+
+test("workbench admission: only ownership and the account state matter, no allow list or approval", () => {
+  const own = { hostAccountId: U1, agentOwnerId: U1 };
+  expect(decideWorkbenchAdmission({ userId: U1, intake: own, userEnabled: true })).toEqual({ allowed: true });
+  expect(decideWorkbenchAdmission({ userId: U1, intake: own, userEnabled: false })).toEqual({ allowed: false, reason: "workbench_user_disabled" });
+  expect(decideWorkbenchAdmission({ userId: U1, intake: { hostAccountId: U1, agentOwnerId: U2 }, userEnabled: true })).toEqual({ allowed: false, reason: "workbench_agent_not_own" });
+  expect(decideWorkbenchAdmission({ userId: U1, intake: { hostAccountId: U2, agentOwnerId: U1 }, userEnabled: true })).toEqual({ allowed: false, reason: "workbench_agent_not_own" });
+  expect(decideWorkbenchAdmission({ userId: U2, intake: own, userEnabled: true })).toEqual({ allowed: false, reason: "workbench_agent_not_own" });
+});
+
+test("workbench sender resolves only to the host account that owns the Agent and is enabled", () => {
+  const sender = (over: Record<string, string> = {}) => ({ clientId: "c1", corpId: U1, subjectKind: "account" as const, subjectId: U1, displayName: "", ...over }) as never;
+  const own = { hostAccountId: U1, agentOwnerId: U1 };
+  expect(resolveWorkbenchSender(sender(), own, () => true)).toEqual({ userId: U1 });
+  expect(resolveWorkbenchSender(sender(), own, () => false)).toBeNull();
+  expect(resolveWorkbenchSender(sender({ subjectKind: "staff" }), own, () => true)).toBeNull();
+  expect(resolveWorkbenchSender(sender({ subjectId: U2 }), own, () => true)).toBeNull();
+  expect(resolveWorkbenchSender(sender({ corpId: U2 }), own, () => true)).toBeNull();
+  expect(resolveWorkbenchSender(sender(), { hostAccountId: U1, agentOwnerId: U2 }, () => true)).toBeNull();
+  expect(resolveWorkbenchSender(sender(), { hostAccountId: U2, agentOwnerId: U1 }, () => true)).toBeNull();
 });

@@ -1,5 +1,5 @@
 // C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
-import { decideChannelAdmission, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
+import { decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -110,7 +110,7 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
   const bodyOf = (intakeId: string, dedupe: string): string => {
     // Only the lowest outstanding delivery of an intake is handed out, so settle each one and claim again.
     for (let more = true; more;) {
-      const batch = ledger.claimDeliveries("test", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 100 });
+      const batch = [PLATFORM_OWNER_ACCOUNT_ID, U1, U2].flatMap((hostAccountId) => ledger.claimDeliveries("test", { hostAccountId, limit: 100 }));
       more = batch.length > 0;
       for (const d of batch) { seen.set(`${d.intakeId}|${d.dedupeKey}`, d.text); ledger.settleDelivery("test", d.deliveryId, { status: "sent" }); }
     }
@@ -896,4 +896,104 @@ test("a text-only model refuses an image task with a concrete diagnostic before 
   const task = await f.service.task(U1, requestId);
   expect(task.status).toBe("failed");
   expect(JSON.stringify(await f.service.trace(U1, requestId, { after: 0, limit: 500 }))).toContain("runtime_model_image_unsupported");
+});
+
+describe("workbench intake through the coordinator", () => {
+  const account = (id: string) => ({ clientId: "wb", corpId: id, subjectKind: "account" as const, subjectId: id, displayName: "Ada" });
+  const wbPorts = (f: Awaited<ReturnType<typeof fixture>>, enabled: (id: string) => boolean = () => true, over: Partial<ChannelTaskCoordinatorPorts> = {}) => f.ports({
+    resolveSender: (s, intake) => intake.provider === "workbench" ? resolveWorkbenchSender(s, intake, enabled) : null,
+    admission: ({ userId, intake }) => decideWorkbenchAdmission({ userId, intake, userEnabled: enabled(userId) }),
+    ...over,
+  });
+  const wbSubmit = (f: Awaited<ReturnType<typeof fixture>>, text: string, over: Partial<SubmitIntakeInput> = {}) => f.submit(text, {
+    provider: "workbench", hostAccountId: U1, connectionId: "wb", conversationId: "wb-cid", sender: account(U1), agentOwnerId: U1, ...over,
+  });
+
+  test("a signed-in user's message becomes their task, answered 1:1 to the account, with workbench trace titles", async () => {
+    const f = await fixture({}, { "MARK-WB": "RESULT-WB" });
+    f.allowed.clear(); // the DingTalk allow list plays no part
+    const id = wbSubmit(f, "please MARK-WB");
+    const c = fresh(wbPorts(f));
+    await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+    const view = f.ledger.getIntake(id)!;
+    expect(view).toMatchObject({ state: "settled", outcome: "task", userId: U1, provider: "workbench", connectionScope: `workbench:wb:${U1}` });
+    const task = await f.service.task(U1, view.requestId!);
+    expect(task.request.source).toMatchObject({ provider: "workbench", connectionScope: `workbench:wb:${U1}`, conversationId: "wb-cid" });
+    expect(f.deliveries(id)).toMatchObject([{ kind: "result", targetKind: "direct", audience: "initiator", recipient: { subjectKind: "account", subjectId: U1 } }]);
+    expect(f.bodyOf(id, "result")).toBe("RESULT-WB");
+    expect(f.ledger.streamRecord(id)).toBeNull(); // always the legacy, non-streaming exit
+    const steps = (await f.service.trace(U1, view.requestId!, { after: 0, limit: 200 })).steps;
+    expect(steps.find((s) => s.kind === "channel.ingress")?.title).toBe("工作台消息已转为任务");
+    expect(steps.find((s) => s.kind === "channel.delivery_queued")?.title).toBe("已排队回复工作台");
+    for (const s of steps) expect(s.title).not.toContain("钉钉");
+  }, 60_000);
+
+  test("workbench never uses streaming, even when the streaming ports would choose it", async () => {
+    const f = await fixture({}, { "MARK-S": "RESULT-S" });
+    let asked = 0;
+    const streaming = { modeInput: () => { asked += 1; return { verdict: null, connectionTemplateConfigured: true, producerSupported: true } as never; },
+      sink: () => null, readPage: () => ({ events: [], next: null }) as never, producerDrained: () => true };
+    const id = wbSubmit(f, "MARK-S");
+    const c = fresh(wbPorts(f, () => true, { streaming }));
+    await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+    expect(asked).toBe(0);
+    expect(f.ledger.streamRecord(id)).toBeNull();
+  }, 60_000);
+
+  test("another account, a foreign Agent owner, a different host or a disabled user is refused, never parked and never run", async () => {
+    const f = await fixture();
+    const cases: Array<[string, Partial<SubmitIntakeInput>, (id: string) => boolean, string]> = [
+      ["sender is another account", { sender: account(U2) }, () => true, "workbench_identity_unavailable"],
+      ["foreign Agent", { agentOwnerId: U2 }, () => true, "workbench_identity_unavailable"],
+      ["foreign host", { hostAccountId: U2, agentOwnerId: U2 }, () => true, "workbench_identity_unavailable"],
+      ["disabled user", {}, () => false, "workbench_identity_unavailable"],
+    ];
+    for (const [label, over, enabled, reason] of cases) {
+      const id = wbSubmit(f, label, over);
+      await fresh(wbPorts(f, enabled)).tick();
+      expect(f.ledger.getIntake(id), label).toMatchObject({ state: "settled", outcome: "rejected", reason });
+      expect(f.deliveries(id), label).toMatchObject([{ kind: "notice", dedupeKey: "rejected" }]);
+      expect(f.bodyOf(id, "rejected"), label).toMatch(/无法确认你的账号/);
+    }
+    expect((await f.service.tasks(U1, 50)).length).toBe(0);
+    expect((await f.service.tasks(U2, 50)).length).toBe(0);
+  }, 60_000);
+
+  test("a DingTalk resolver never sees workbench rows, and an account sender on a DingTalk row stays unbound", async () => {
+    const f = await fixture();
+    const asked: string[] = [];
+    const id = f.submit("dt", { sender: account(U1) });
+    await fresh(f.ports({ resolveSender: (s, intake) => { asked.push(intake.provider); return null; } })).tick();
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
+    expect(new Set(asked)).toEqual(new Set(["dingtalk"]));
+  });
+
+  test("question, answer, 取消 and 新会话 work for the signed-in user", async () => {
+    const f = await fixture({ "MARK-Q": "ask", "MARK-H": "hold" }, { "MARK-Q": "ANSWERED" });
+    const c = fresh(wbPorts(f));
+    const first = wbSubmit(f, "MARK-Q start");
+    await f.pump(c, () => f.deliveries(first).some((d) => d.kind === "question"));
+    expect(f.bodyOf(first, "question:1")).toContain("Which project?");
+    const requestId = f.ledger.getIntake(first)!.requestId!;
+    const answer = wbSubmit(f, "Atlas");
+    await f.pump(c, () => f.ledger.getIntake(answer)?.outcome === "reply");
+    expect(f.ledger.getIntake(answer)).toMatchObject({ outcome: "reply", requestId, userId: U1 });
+    await f.pump(c, () => f.deliveries(first).some((d) => d.kind === "result"));
+    expect(f.bodyOf(first, "result")).toBe("ANSWERED");
+
+    const running = wbSubmit(f, "MARK-H long job");
+    await f.pump(c, () => f.ledger.getIntake(running)?.requestId != null);
+    const cancel = wbSubmit(f, "取消");
+    await f.pump(c, () => f.ledger.getIntake(cancel)?.outcome === "command");
+    expect(f.ledger.getIntake(cancel)).toMatchObject({ reason: "cancelled", userId: U1 });
+    f.release();
+    await f.pump(c, () => f.deliveries(running).some((d) => d.kind === "failure"));
+
+    const before = f.ledger.openSession({ userId: U1, agentOwnerId: U1, agentId: f.agent.agentId, connectionScope: `workbench:wb:${U1}`, conversationId: "wb-cid" });
+    const fresher = wbSubmit(f, "新会话");
+    await f.pump(c, () => f.ledger.getIntake(fresher)?.outcome === "command");
+    const after = f.ledger.openSession({ userId: U1, agentOwnerId: U1, agentId: f.agent.agentId, connectionScope: `workbench:wb:${U1}`, conversationId: "wb-cid" });
+    expect(after.epoch).toBe(before.epoch + 1);
+    expect(f.bodyOf(fresher, "rejected")).toContain("已开始新会话");
+  }, 90_000);
 });

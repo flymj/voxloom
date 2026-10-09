@@ -2,7 +2,7 @@
  * The multi-user admission decision for DingTalk private tasks (design §6A.1–6A.5). Pure: every fact is an input, so the
  * decision cannot be skipped by configuration; the only way back to the old behaviour is `channelTaskAccess: "allowlist"`.
  */
-import type { IntakeView } from "./channel-ledger.ts";
+import type { ChannelSender, IntakeView } from "./channel-ledger.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "./channel-ledger.ts";
 
 export type ChannelTaskAccess = "allowlist" | "bound_users";
@@ -23,6 +23,8 @@ export interface ChannelAdmissionInput {
   platformOwnerId?: string;
 }
 
+export type WorkbenchAdmissionReason = "workbench_agent_not_own" | "workbench_user_disabled";
+
 export type ChannelAdmissionDecision = { allowed: true } | { allowed: false; reason: ChannelAdmissionReason };
 
 const deny = (reason: ChannelAdmissionReason): ChannelAdmissionDecision => ({ allowed: false, reason });
@@ -40,6 +42,37 @@ export function decideChannelAdmission(input: ChannelAdmissionInput): ChannelAdm
   if (!isolation.boundaryVerified) return deny("dedicated_executor_unverified");
   const own = intake.hostAccountId === (input.platformOwnerId ?? PLATFORM_OWNER_ACCOUNT_ID) || intake.hostAccountId === input.userId;
   if (!own && !input.approved) return deny("task_mode_not_approved");
+  return { allowed: true };
+}
+
+/**
+ * The user a workbench intake belongs to, or null. The sender is an account the serve root derived from the sending worker; it
+ * must still be the host account and the Agent's owner, and an enabled user. Nothing about it comes from DingTalk bindings.
+ */
+export function resolveWorkbenchSender(
+  sender: ChannelSender,
+  intake: Pick<IntakeView, "hostAccountId" | "agentOwnerId">,
+  userEnabled: (userId: string) => boolean,
+): { userId: string } | null {
+  if (sender.subjectKind !== "account") return null;
+  const accountId = sender.subjectId;
+  if (accountId !== intake.hostAccountId || accountId !== intake.agentOwnerId || sender.corpId !== accountId || !userEnabled(accountId)) return null;
+  return { userId: accountId };
+}
+
+/**
+ * Workbench private tasks (design 2026-10-09): the person is already signed in and the Agent is their own, which is the same
+ * as creating a task in Console「我的任务」. So only ownership and the account state matter; the DingTalk allow list and
+ * the task-mode approval guard bound identities and other accounts' Agents, neither of which exists here.
+ */
+export function decideWorkbenchAdmission(input: {
+  userId: string;
+  intake: Pick<IntakeView, "hostAccountId" | "agentOwnerId">;
+  userEnabled: boolean;
+}): { allowed: true } | { allowed: false; reason: WorkbenchAdmissionReason } {
+  const { userId, intake } = input;
+  if (intake.agentOwnerId !== userId || intake.hostAccountId !== userId) return { allowed: false, reason: "workbench_agent_not_own" };
+  if (!input.userEnabled) return { allowed: false, reason: "workbench_user_disabled" };
   return { allowed: true };
 }
 
