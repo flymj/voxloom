@@ -215,7 +215,7 @@ export class AdminAssistantUnavailableError extends Error {
   }
 }
 
-export type AgentRevisionSource = "console" | "assistant" | "restore" | "self" | "unknown";
+export type AgentRevisionSource = "console" | "assistant" | "restore" | "self" | "cli" | "unknown";
 
 export interface AgentRevisionSummary {
   revision: number;
@@ -611,7 +611,7 @@ export class AdminService {
     return rows.slice(0, limit).map((row, index) => {
       const previous = rows[index + 1];
       const diff = previous === undefined ? null : classifyAgentChange(previous.definition, row.definition);
-      const source: AgentRevisionSource = row.source === "assistant" || row.source === "restore" || row.source === "console" || row.source === "self"
+      const source: AgentRevisionSource = row.source === "assistant" || row.source === "restore" || row.source === "console" || row.source === "self" || row.source === "cli"
         ? row.source : "unknown";
       return {
         revision: row.revision,
@@ -625,12 +625,54 @@ export class AdminService {
     });
   }
 
+  /** The change `patch` would make to the current definition, classified exactly as the guarded writers do. */
+  classifyAgentPatch(agentId: string, patch: Partial<AgentCreateInput>): { items: AgentChangeItem[]; forbidden: string[] } {
+    const current = this.agent(agentId);
+    const next: AgentLike = {
+      ...current,
+      ...(Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as Partial<AgentLike>),
+      limits: { ...current.limits, ...(patch.limits ?? {}) } as AgentLike["limits"],
+    };
+    return classifyAgentChange(current, next);
+  }
+
+  /** Read-only: the classified change `patch` would make at `expectedRevision`. A moved revision is a conflict, never a guess. */
+  previewAgentPatch(agentId: string, expectedRevision: number, patch: Partial<AgentCreateInput>): { revision: number; items: AgentChangeItem[] } {
+    const current = this.agent(agentId);
+    if (current.revision !== expectedRevision) throw new AdminRevisionConflictError(current.revision);
+    return { revision: current.revision, items: this.classifyAgentPatch(agentId, patch).items };
+  }
+
+  /**
+   * Operator (CLI) editor: any field may change, but confirm-tier items must be
+   * acknowledged by key. Audited with source "cli".
+   */
+  updateAgentConfirmed(input: {
+    agentId: string;
+    expectedRevision: number;
+    patch: Partial<AgentCreateInput>;
+    acknowledged: readonly string[];
+    actor?: string;
+  }): AgentAssistantApplyResult {
+    const current = this.agent(input.agentId);
+    if (current.revision !== input.expectedRevision) throw new AdminRevisionConflictError(current.revision);
+    const { items } = this.classifyAgentPatch(input.agentId, input.patch);
+    if (items.some(item => item.tier === "confirm" && !input.acknowledged.includes(item.key))) {
+      throw new AdminConfirmationRequiredError(items);
+    }
+    const agent = this.#updateAgentChecked(input.agentId, input.expectedRevision, input.patch, {
+      action: "agent.update",
+      detail: { actor: input.actor ?? this.#ownerAccountId, source: "cli", changedKeys: items.map(item => item.key) },
+    });
+    return { agent, items };
+  }
+
   applyAgentAssistantPatch(input: {
     agentId: string;
     expectedRevision: number;
     patch: Partial<AgentCreateInput>;
     acknowledged: readonly string[];
-    source: "assistant" | "restore";
+    source: "assistant" | "restore" | "self";
     restoredFrom?: number;
     actor?: string;
   }): AgentAssistantApplyResult {

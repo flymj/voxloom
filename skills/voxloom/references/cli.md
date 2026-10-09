@@ -70,6 +70,30 @@ custom text, while later built-in template updates leave existing Agents
 unchanged. `--knowloom-kb` accepts one or more comma-separated KnowLoom KB
 ids; `none` clears the binding.
 
+Configuration history and the confirmation rule:
+
+```text
+voxloom --data-dir DATA agent revisions ID [--limit N] --json
+voxloom --data-dir DATA agent revision ID REV --json
+voxloom --data-dir DATA agent restore ID REV [--expected-revision N] [--ack KEY ...] --json
+voxloom --data-dir DATA agent update --agent ID --expected-revision N ... [--ack KEY ...] [--dry-run] --json
+```
+
+`agent revisions` lists newest first (revision, time, source `CLI`/`console`/
+`assistant`/`restore`/`agent-self`, changed keys); `agent revision` prints one
+stored definition. `agent restore` writes an old revision's configuration as a
+new revision; `kind`, QCA, A2A connection/auth and enable state are never
+restored and are listed as skipped. `agent update` and `agent restore` classify
+the change like the Console assistant: changes that widen the Agent (new
+knowledge base, pack or skill, wider PZone access, A2A publishing, enabling
+disclosure, a model or execution-mode change, higher effort or limits) are
+confirm-tier, everything else is written at once. Each confirm-tier key must be
+named with its own `--ack KEY` (repeatable; there is no blanket ack and an
+`--ack` that matches nothing is an error). Without it nothing is written, the
+items (key, field, before -> after) and the exact `--ack` flags to re-run with
+are printed, and the exit code is 3 (errors stay 2). `--dry-run` previews
+without writing (exit 0). `agent update` writes are audited with source `cli`.
+
 Coding-capable Agents accept:
 
 ```text

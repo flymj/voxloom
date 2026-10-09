@@ -158,7 +158,7 @@ test("M5 cost: observer and Dream use memoryModelId, fall back to modelId; the v
   const dataDir = dirname(fixture.registry.chatDatabase().filename);
   const agent = fixture.registry.getAgent(installation.agentId)!;
   const result = await runCli(["--data-dir", dataDir, "agent", "update", "--agent", agent.agentId, "--expected-revision", String(agent.revision),
-    "--memory-model", "none", "--json"]);
+    "--memory-model", "none", "--ack", "memoryModelId", "--json"]);
   expect(result.code).toBe(0);
   expect(fixture.registry.getAgent(installation.agentId)!.memoryModelId).toBeNull();
 }, 60_000);
