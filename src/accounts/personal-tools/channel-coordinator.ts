@@ -7,8 +7,8 @@ import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentDefinition } from "../../domain.ts";
-import { ChannelLedgerError, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, failureText, PENDING_BINDING_TEXT, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
+import { accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, PENDING_BINDING_TEXT, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { PersonalControlError } from "./control-store.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
@@ -87,7 +87,9 @@ export interface ChannelTaskCoordinatorPorts {
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
-  tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">;
+  tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">
+    /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
+    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace">>;
   streaming?: ChannelStreamingPorts;
   personalRunEventStreaming?: () => boolean;
   owner?: string;
@@ -98,7 +100,22 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null }
+/** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
+interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
+const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
+/** The task states a workbench conversation shows; the rest (terminal) clear the running state through the result delivery. */
+export const WORKBENCH_TASK_STATES = { queued: "queued", running: "running", waiting_for_input: "waiting_for_input", waiting_for_approval: "waiting_for_approval", waiting_for_account: "account_needed" } as const;
+export type WorkbenchTaskState = typeof WORKBENCH_TASK_STATES[keyof typeof WORKBENCH_TASK_STATES];
+const STATE_TEXT: Record<WorkbenchTaskState, string> = {
+  queued: "排队中", running: "任务执行中", waiting_for_input: "等待你回答", waiting_for_approval: "等待你批准", account_needed: "需要连接账号",
+};
+const STEP_SKIP = /^(channel\.|trace\.|task\.(admitted|finished|not_started|waiting_for_input)$)/u;
+const STEP_POLL_MS = 2_000;
+const DECISION_STALE_MS = 60_000;
+const APPROVAL_ITEMS_MAX = 30;
+// eslint-disable-next-line no-control-regex
+const STEP_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu;
 /** Where the person reads the reply; only used in task trace titles. */
 const channelLabel = (provider: IntakeView["provider"]): string => provider === "workbench" ? "工作台" : "钉钉";
 const TERMINAL = new Set(["completed", "failed", "cancelled", "unavailable", "unknown"]);
@@ -154,6 +171,7 @@ export class ChannelTaskCoordinator {
       await this.#claimPass();
       await this.#parkedPass();
       await this.#watchPass();
+      await this.#decisionPass();
       this.#receiptPass();
     } catch {
       if (!this.#warned) { this.#warned = true; console.warn("VoxLoom channel_coordinator_tick_failed"); }
@@ -307,7 +325,7 @@ export class ChannelTaskCoordinator {
     if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, lastReadSeq: 0, modePending: 0, modePendingReason: null, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, ...this.#modeFor(intake, userId, requestId) });
   }
 
   /**
@@ -396,7 +414,8 @@ export class ChannelTaskCoordinator {
         for (const d of this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })) {
           const [prefix] = d.dedupeKey.split(":");
           if (d.dedupeKey.endsWith(":private")) continue; // the copy of a numbered delivery, not another one
-          if (prefix === "question" || prefix === "approval" || prefix === "account") w.counts[prefix] += 1;
+          // Only the numbered text deliveries count; a workbench approval card is keyed by its approval id.
+          if (/^(question|approval|account):\d+$/u.test(d.dedupeKey) && (prefix === "question" || prefix === "approval" || prefix === "account")) w.counts[prefix] += 1;
         }
       }
       w.seeded = true;
@@ -411,6 +430,8 @@ export class ChannelTaskCoordinator {
         this.#step(w.userId, w.requestId, "channel.session_tainted", "任务触及个人数据，此会话的回复不再对群公开", { epoch: w.epoch }, "warn");
       }
     }
+    // A workbench conversation shows the running state and the approval cards; checked on every pass, not only on a change.
+    if (w.intake.provider === "workbench") await this.#workbenchLive(w, outcome.status);
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
       return false;
@@ -496,7 +517,8 @@ export class ChannelTaskCoordinator {
       w.counts.question = n;
     } else if (status === "waiting_for_approval") {
       const { n, fresh } = next("approval");
-      if (fresh) queued = { key: `approval:${n}`, kind: "approval_needed", plans: plan("approval_needed", approvalNeededText(shortId), approvalNeededText(shortId)) };
+      // A workbench conversation gets one card per approval from `#workbenchLive` instead of one numbered text.
+      if (fresh && w.intake.provider !== "workbench") queued = { key: `approval:${n}`, kind: "approval_needed", plans: plan("approval_needed", approvalNeededText(shortId), approvalNeededText(shortId)) };
       w.counts.approval = n;
     } else if (status === "waiting_for_account") {
       const { n, fresh } = next("account");
@@ -527,6 +549,109 @@ export class ChannelTaskCoordinator {
     }
     w.last = status;
     return terminal;
+  }
+
+
+  // ---- B2. workbench: running state and approval cards ----
+  async #workbenchLive(w: Watch, status: string): Promise<void> {
+    if (!Object.hasOwn(WORKBENCH_TASK_STATES, status)) return;
+    const state = WORKBENCH_TASK_STATES[status as keyof typeof WORKBENCH_TASK_STATES];
+    const step = await this.#latestStep(w);
+    const key = `${state}|${step}`;
+    if (key !== w.live.statusKey) {
+      // `since` is when the request reached the host, so the elapsed time the person sees covers the whole task.
+      const card = { kind: "status", requestId: w.requestId, state, since: w.intake.receivedAt, step };
+      try {
+        const queued = this.#p.ledger.replaceStatusDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, text: STATE_TEXT[state], cardJson: JSON.stringify(card) });
+        if (queued.applied) w.live.statusKey = key;
+      } catch { /* offered again on the next pass */ }
+    }
+    if (status === "waiting_for_approval") await this.#offerApprovals(w);
+  }
+
+  /** The newest host-authored step title of the task's trace; never model text, never a delivery bookkeeping step. */
+  async #latestStep(w: Watch): Promise<string> {
+    const now = (this.#p.now ?? Date.now)();
+    const read = this.#p.tasks.trace;
+    if (read === undefined || now - w.live.stepAt < STEP_POLL_MS) return w.live.step;
+    w.live.stepAt = now;
+    try {
+      for (let guard = 0; guard < 10; guard += 1) {
+        const page = await read.call(this.#p.tasks, w.userId, w.requestId, { after: w.live.traceAfter, limit: 200 });
+        for (const item of page.steps) {
+          if (item.origin !== "host" || STEP_SKIP.test(item.kind)) continue;
+          const title = item.title.replace(STEP_CONTROL, " ").trim();
+          if (title !== "") w.live.step = Array.from(title).slice(0, 80).join("");
+        }
+        w.live.traceAfter = page.nextAfter;
+        if (!page.hasMore) break;
+      }
+    } catch { /* the step line is best effort */ }
+    return w.live.step;
+  }
+
+  /** One `approval_needed` card per pending approval of the task, DWS and self-configuration alike; a later one never changes the status. */
+  async #offerApprovals(w: Watch): Promise<void> {
+    const read = this.#p.tasks.task;
+    if (read === undefined) return;
+    let view: Awaited<ReturnType<NonNullable<ChannelTaskCoordinatorPorts["tasks"]["task"]>>>;
+    try { view = await read.call(this.#p.tasks, w.userId, w.requestId); } catch { return; }
+    const cards: Array<{ approvalId: string; card: Record<string, unknown> }> = [];
+    for (const a of view.approvals) {
+      if (a.state !== "pending") continue;
+      cards.push({ approvalId: a.approvalId, card: { kind: "approval", requestId: w.requestId, approvalId: a.approvalId, approvalKind: "dws", revision: a.revision,
+        summary: { target: a.targetSummary, effect: a.effectSummary }, expiresAt: a.expiresAt } });
+    }
+    for (const a of view.selfApprovals ?? []) {
+      if (a.state !== "pending") continue;
+      cards.push({ approvalId: a.approvalId, card: { kind: "approval", requestId: w.requestId, approvalId: a.approvalId, approvalKind: a.kind, revision: a.revision,
+        items: a.items.slice(0, APPROVAL_ITEMS_MAX).map((i) => ({ label: i.label, action: i.action, tier: i.tier, before: i.before, after: i.after })), expiresAt: a.expiresAt } });
+    }
+    for (const { approvalId, card } of cards) {
+      if (w.live.offered.has(approvalId)) continue;
+      try {
+        const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `approval:${approvalId}`, kind: "approval_needed",
+          audience: "conversation", targetKind: "conversation", text: WORKBENCH_APPROVAL_TEXT, cardJson: JSON.stringify(card) });
+        w.live.offered.add(approvalId);
+        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
+        this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: card.approvalKind, target_kind: "conversation" });
+      } catch (error) {
+        // The same approval queued before a restart, with a card that has since changed: the stored one stands.
+        if (error instanceof ChannelLedgerError && error.code === "CONFLICT") w.live.offered.add(approvalId);
+      }
+    }
+  }
+
+  // ---- B3. workbench: the owner's decisions ----
+  /** Decisions the serve root recorded after its own identity check; each is checked again here before anything is decided. */
+  async #decisionPass(): Promise<void> {
+    if (this.#p.tasks.decideApproval === undefined) return;
+    for (const row of this.#p.ledger.claimDecisions(this.#owner, { limit: 20, staleAfterMs: DECISION_STALE_MS })) {
+      try { await this.#decide(row); } catch { /* re-claimed once stale */ }
+    }
+  }
+
+  async #decide(row: DecisionView): Promise<void> {
+    const intake = this.#p.ledger.findIntakeByRequest(row.requestId);
+    if (intake === null || intake.provider !== "workbench" || intake.userId !== row.userId || intake.hostAccountId !== row.userId
+      || intake.conversationId !== row.conversationId) {
+      this.#p.ledger.settleDecision(this.#owner, row.decisionId, "refused");
+      return;
+    }
+    let outcome: "approved" | "rejected" | "expired";
+    try {
+      const view = await this.#p.tasks.decideApproval!(row.userId, row.requestId, row.approvalId, row.expectedRevision, row.decision);
+      // An approved self change that could not be written (the Agent moved on, or the write failed) is not an approval the person gave effect to.
+      const own = view.selfApprovals?.find((a) => a.approvalId === row.approvalId);
+      outcome = row.decision === "reject" ? "rejected" : own !== undefined && own.state !== "applied" ? "expired" : "approved";
+    } catch { outcome = "expired"; }
+    this.#p.ledger.settleDecision(this.#owner, row.decisionId, outcome);
+    try {
+      const card = { kind: "approval_outcome", requestId: row.requestId, approvalId: row.approvalId, outcome };
+      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId: row.requestId, dedupeKey: `decision:${row.approvalId}`, kind: "notice",
+        audience: "conversation", targetKind: "conversation", text: WORKBENCH_DECISION_TEXT[outcome], cardJson: JSON.stringify(card) });
+    } catch { /* the card then keeps showing its buttons until the task ends; the decision itself is settled */ }
+    this.#step(row.userId, row.requestId, "channel.approval_decision", "你在工作台处理了一项确认", { outcome });
   }
 
   // ---- D. explicit publication (the initiator's own Console decision) ----

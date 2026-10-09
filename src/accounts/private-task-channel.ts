@@ -22,6 +22,7 @@ import {
   channelDeliveryCode,
   type PrivateTaskChannelDeliveryPort,
   type RobotAnnouncementSend,
+  type WorkbenchPrivateTaskSink,
   type ChannelDeliveryCode,
   PrivateTaskDeliveryPump,
   PrivateTaskSendRejected,
@@ -30,6 +31,7 @@ import {
 } from "../dispatch/private-task-delivery.ts";
 import type { PrivateTaskIntakePort } from "../dispatch/private-task-intake.ts";
 import {
+  CHANNEL_CARD_MAX_BYTES,
   CHANNEL_INTAKE_BODY_MAX_BYTES,
   CHANNEL_OUTBOX_BODY_MAX_CHARS,
   type ChannelTaskLedger,
@@ -50,8 +52,10 @@ const STREAM_UPDATE = "private_task_stream_update";
 const STREAM_FINALIZED = "private_task_stream_finalized";
 const STREAM_RESULT = "private_task_stream_result";
 const STREAM_CAPABILITIES = "private_task_stream_capabilities";
+const DECISION = "private_task_decision";
+const DECISION_RESULT = "private_task_decision_result";
 const TYPES: readonly unknown[] = [
-  INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, STREAM_FINALIZED, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
+  INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, DECISION, DECISION_RESULT, STREAM_FINALIZED, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
   RUN_USER_EVENTS_ENVELOPE_TYPE,
 ];
 const MAX_PENDING = 64;
@@ -97,12 +101,28 @@ const deliveryRequest = z.strictObject({
     deliveryId: TEXT, targetKind: z.enum(["conversation", "direct", "robot"]), connectionId: TEXT, conversationId: TEXT,
     conversationKind: z.enum(["direct", "group"]), recipient: subject.nullable(), text: z.string().max(CHANNEL_OUTBOX_BODY_MAX_CHARS),
     robotId: TEXT.nullable().optional(),
+    // Workbench deliveries: which kind of message this is, its dedupe key, the task, and the host-rendered card.
+    kind: z.enum(["ack", "status", "question", "approval_needed", "account_needed", "result", "failure", "notice"]).optional(),
+    dedupeKey: TEXT.optional(), requestId: z.string().max(64).nullable().optional(),
+    cardJson: z.string().max(CHANNEL_CARD_MAX_BYTES).nullable().optional(),
   }),
   intake: subject.extend({
     agentId: TEXT.optional(), agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
     resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   }),
 });
+const decisionInput = z.strictObject({
+  conversationId: TEXT, requestId: z.string().uuid(), approvalId: TEXT,
+  decision: z.enum(["approve", "reject"]), expectedRevision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+});
+const decisionRequest = z.strictObject({ type: z.literal(DECISION), requestId: REQUEST_ID, input: decisionInput });
+export type PrivateTaskDecisionRefusal = "decision_invalid" | "decision_unavailable" | "decision_not_found" | "decision_conflict" | "decision_failed";
+const DECISION_REFUSALS = ["decision_invalid", "decision_unavailable", "decision_not_found", "decision_conflict", "decision_failed"] as const;
+const decisionResult = z.union([
+  z.strictObject({ type: z.literal(DECISION_RESULT), requestId: REQUEST_ID, result: z.literal("ok") }),
+  z.strictObject({ type: z.literal(DECISION_RESULT), requestId: REQUEST_ID, result: z.literal("refused"), code: z.enum(DECISION_REFUSALS) }),
+]);
+export type PrivateTaskDecisionInput = z.infer<typeof decisionInput>;
 const deliveryResult = z.strictObject({
   type: z.literal(DELIVERY_RESULT), requestId: REQUEST_ID, result: z.enum(["sent", "retry", "rejected"]),
   code: z.enum(CHANNEL_DELIVERY_CODES).optional(),
@@ -225,6 +245,47 @@ export function createWorkerIntakePort(
   };
 }
 
+interface PendingDecision { timer: ReturnType<typeof setTimeout>; resolve(answer: "ok" | PrivateTaskDecisionRefusal): void }
+
+/**
+ * The worker's decision port: sends one owner decision up and settles on the root's fixed answer. The root derives the account
+ * from this worker and checks the task's intake itself; nothing here is believed on its own.
+ */
+export function createWorkerDecisionPort(
+  send: (message: unknown) => void,
+  options: { timeoutMs?: number } = {},
+): { submit(input: PrivateTaskDecisionInput): Promise<"ok" | PrivateTaskDecisionRefusal>; receive(message: unknown): boolean; close(): void } {
+  const timeoutMs = Math.max(1, options.timeoutMs ?? INTAKE_TIMEOUT_MS);
+  const pending = new Map<string, PendingDecision>();
+  let closed = false;
+  const finish = (id: string, answer: "ok" | PrivateTaskDecisionRefusal): void => {
+    const entry = pending.get(id);
+    if (entry === undefined) return;
+    clearTimeout(entry.timer);
+    pending.delete(id);
+    entry.resolve(answer);
+  };
+  return {
+    submit: input => new Promise(resolveSubmit => {
+      if (closed || pending.size >= MAX_PENDING) return resolveSubmit("decision_unavailable");
+      const id = randomUUID();
+      const timer = setTimeout(() => finish(id, "decision_unavailable"), timeoutMs);
+      pending.set(id, { timer, resolve: resolveSubmit });
+      try { send({ type: DECISION, requestId: id, input }); } catch { finish(id, "decision_unavailable"); }
+    }),
+    receive(message) {
+      if (typeOf(message) !== DECISION_RESULT) return false;
+      const parsed = decisionResult.safeParse(message);
+      if (parsed.success) finish(parsed.data.requestId, parsed.data.result === "ok" ? "ok" : parsed.data.code);
+      return true;
+    },
+    close() {
+      closed = true;
+      for (const id of [...pending.keys()]) finish(id, "decision_unavailable");
+    },
+  };
+}
+
 function permanent(error: unknown): boolean {
   if (error instanceof PrivateTaskSendRejected) return true;
   if (typeof error === "object" && error !== null && (error as { retryable?: unknown }).retryable === false) return true;
@@ -236,8 +297,9 @@ export function createWorkerDeliveryHandler(
   channels: PrivateTaskChannelDeliveryPort,
   reply: (message: unknown) => void,
   robot?: RobotAnnouncementSend,
+  workbench?: WorkbenchPrivateTaskSink,
 ): (message: unknown) => boolean {
-  const deliver = createChannelDeliverySend(channels, robot);
+  const deliver = createChannelDeliverySend(channels, robot, workbench);
   return message => {
     if (typeOf(message) !== DELIVERY) return false;
     const id = requestIdOf(message);
@@ -322,14 +384,15 @@ export function createWorkerStreamHandler(
 export function attachWorkerPrivateTask(
   channels: PrivateTaskChannelDeliveryPort & Partial<PrivateTaskStreamAdapter>,
   ipc: PrivateTaskIpcPort = processPort(),
-  options: { timeoutMs?: number; robot?: RobotAnnouncementSend; isolatesStaleUpdates?: boolean } = {},
-): { port: PrivateTaskIntakePort; sendRunEvents(envelope: unknown): boolean; close(): void } {
+  options: { timeoutMs?: number; robot?: RobotAnnouncementSend; isolatesStaleUpdates?: boolean; workbench?: WorkbenchPrivateTaskSink } = {},
+): { port: PrivateTaskIntakePort; decide(input: PrivateTaskDecisionInput): Promise<"ok" | PrivateTaskDecisionRefusal>; sendRunEvents(envelope: unknown): boolean; close(): void } {
   const send = (message: unknown): void => {
     if (!ipc.connected) throw new Error("private_task_unavailable");
     ipc.send(message);
   };
   const intake = createWorkerIntakePort(send, options);
-  const deliveries = createWorkerDeliveryHandler(channels, send, options.robot);
+  const deliveries = createWorkerDeliveryHandler(channels, send, options.robot, options.workbench);
+  const decisions = createWorkerDecisionPort(send, options);
   const streams = channels.startStream !== undefined && channels.updateStream !== undefined && channels.capabilities !== undefined
     ? createWorkerStreamHandler({
       startStream: input => channels.startStream!(input),
@@ -338,12 +401,13 @@ export function attachWorkerPrivateTask(
       ...(channels.sendFinalized === undefined ? {} : { sendFinalized: input => channels.sendFinalized!(input) }),
     }, send, options)
     : () => false;
-  const listener = (message: unknown): void => { if (!intake.receive(message)) { if (!deliveries(message)) streams(message); } };
-  const disconnect = (): void => intake.close();
+  const listener = (message: unknown): void => { if (!intake.receive(message) && !decisions.receive(message)) { if (!deliveries(message)) streams(message); } };
+  const disconnect = (): void => { intake.close(); decisions.close(); };
   ipc.on("message", listener);
   ipc.on("disconnect", disconnect);
   return {
     port: intake.port,
+    decide: input => decisions.submit(input),
     /** The worker's onOutput projection hands its Task 2 event envelopes here; invalid envelopes are dropped. */
     sendRunEvents(envelope: unknown): boolean {
       if (!personalRunUserEventsSchema.safeParse(envelope).success) return false;
@@ -353,6 +417,7 @@ export function attachWorkerPrivateTask(
       ipc.removeListener("message", listener);
       ipc.removeListener("disconnect", disconnect);
       intake.close();
+      decisions.close();
     },
   };
 }
@@ -532,6 +597,51 @@ export function handlePrivateTaskIntake(message: unknown, context: PrivateTaskIn
   return true;
 }
 
+export interface PrivateTaskDecisionContext {
+  /** The account of the worker that sent the message, as known by the manager. */
+  accountId: string;
+  allowed(): boolean;
+  ledger: () => Pick<ChannelTaskLedger, "findIntakeByRequest" | "submitDecision"> | null;
+  send(message: unknown): void;
+}
+
+/**
+ * Handles one owner decision from a worker. The account is the sending worker's, never a field of the message: the request must
+ * be a workbench task intake of exactly this account, in exactly the conversation the worker named. Anything else is refused
+ * with a fixed code and nothing is written.
+ */
+export function handlePrivateTaskDecision(message: unknown, context: PrivateTaskDecisionContext): boolean {
+  if (typeOf(message) !== DECISION) return false;
+  const id = requestIdOf(message);
+  if (id === null) return true;
+  let answer: { result: "ok" } | { result: "refused"; code: PrivateTaskDecisionRefusal };
+  try {
+    const parsed = decisionRequest.safeParse(message);
+    const ledger = context.allowed() ? context.ledger() : null;
+    if (!parsed.success) answer = { result: "refused", code: "decision_invalid" };
+    else if (ledger === null) answer = { result: "refused", code: "decision_unavailable" };
+    else {
+      const input = parsed.data.input;
+      const intake = ledger.findIntakeByRequest(input.requestId);
+      if (intake === null || intake.provider !== "workbench" || intake.userId !== context.accountId || intake.hostAccountId !== context.accountId
+        || intake.sender.subjectKind !== "account" || intake.sender.subjectId !== context.accountId || intake.conversationId !== input.conversationId) {
+        answer = { result: "refused", code: "decision_not_found" };
+      } else if (!context.allowed()) answer = { result: "refused", code: "decision_unavailable" };
+      else {
+        try {
+          ledger.submitDecision({ requestId: input.requestId, approvalId: input.approvalId, userId: context.accountId,
+            conversationId: input.conversationId, decision: input.decision, expectedRevision: input.expectedRevision });
+          answer = { result: "ok" };
+        } catch (error) {
+          answer = { result: "refused", code: (error as { code?: unknown }).code === "CONFLICT" ? "decision_conflict" : "decision_failed" };
+        }
+      }
+    }
+  } catch { answer = { result: "refused", code: "decision_failed" }; }
+  try { context.send({ type: DECISION_RESULT, requestId: id, ...answer }); } catch { /* the worker times out */ }
+  return true;
+}
+
 export interface PrivateTaskParentLinkOptions extends PrivateTaskIntakeContext {
   ledger: () => ChannelTaskLedger | null;
   deliveryTimeoutMs?: number;
@@ -555,6 +665,7 @@ export class PrivateTaskParentLink {
   handle(message: unknown): boolean {
     if (!ours(message)) return false;
     if (typeOf(message) === INTAKE) return handlePrivateTaskIntake(message, this.#o);
+    if (typeOf(message) === DECISION) return handlePrivateTaskDecision(message, this.#o);
     if (typeOf(message) === DELIVERY_RESULT) {
       const parsed = deliveryResult.safeParse(message);
       if (parsed.success) this.#settle(parsed.data.requestId, { result: parsed.data.result, ...(parsed.data.code === undefined ? {} : { code: parsed.data.code }) });
@@ -607,6 +718,7 @@ export class PrivateTaskParentLink {
             deliveryId: delivery.deliveryId, targetKind: delivery.targetKind, connectionId: delivery.connectionId,
             conversationId: delivery.conversationId, conversationKind: delivery.conversationKind,
             recipient: delivery.recipient, text: delivery.text, robotId: delivery.robotId,
+            kind: delivery.kind, dedupeKey: delivery.dedupeKey, requestId: delivery.requestId, cardJson: delivery.cardJson ?? null,
           },
           intake: {
             subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId,

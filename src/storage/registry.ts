@@ -35,6 +35,7 @@ import {
 } from "../domain.ts";
 import type { CodingTaskMessageKind } from "../coding/task-model.ts";
 import { AnnouncementStore } from "../announcements/store.ts";
+import { WORKBENCH_PRIVATE_DDL, WorkbenchPrivateStore } from "../channels/workbench/private-store.ts";
 import { ANNOUNCEMENT_INDEXES_DDL, ANNOUNCEMENT_MIGRATION_V43, ANNOUNCEMENT_MIGRATION_V50, ROBOT_TABLES_DDL } from "../announcements/schema.ts";
 import { NotifyRobotStore } from "../notify/robot-store.ts";
 import { TargetRegistry } from "../ops/target-registry.ts";
@@ -74,7 +75,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 60;
+export const REGISTRY_SCHEMA_VERSION = 61;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -233,6 +234,7 @@ CREATE TABLE IF NOT EXISTS schema_meta(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   version INTEGER NOT NULL
 );
+${WORKBENCH_PRIVATE_DDL}
 CREATE TABLE IF NOT EXISTS agent_teams(
   team_id TEXT PRIMARY KEY,
   name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 120),
@@ -3040,6 +3042,10 @@ export class Registry {
           // Agent teams: both tables are created by SCHEMA above (IF NOT EXISTS); nothing to rebuild or backfill.
           current = 60;
         }
+        if (current === 60) {
+          // Workbench private-task messages: created by SCHEMA above (IF NOT EXISTS); nothing to rebuild or backfill.
+          current = 61;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3099,6 +3105,11 @@ export class Registry {
 
   announcements(): AnnouncementStore {
     return new AnnouncementStore(this.db);
+  }
+
+  /** Tenant-local messages, running state and approval cards of workbench private-task conversations. */
+  workbenchPrivate(): WorkbenchPrivateStore {
+    return new WorkbenchPrivateStore(this.db);
   }
 
   notifyRobots(): NotifyRobotStore {

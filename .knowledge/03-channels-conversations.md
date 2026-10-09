@@ -79,3 +79,23 @@ health、消息 normalize、reaction、streaming presentation、proactive send�
   在前并标「协调」。点团队打开协调者的会话，顶栏显示「团队 · 名称」，@ 候选只列本团队
   成员；点成员打开其 1:1 会话。不可打开的成员（远程、A2A、其他账号）置灰。`/session`
   响应新增 `teams[]`，`agents[]` 不变。
+- 私有任务会话（slice W3）：已登录用户在会话头部打开「私有任务」开关（`POST
+  /api/workbench/v1/conversations/:cid/task-mode`，在该账号 worker 的租户 registry 里做
+  与 Console 路由相同的 CAS 写入；根令牌 404），之后该会话里的消息作为用户本人的个人任务
+  执行。输出（结果、问题、失败、状态、审批卡片）不进 workspace 会话记录、记忆、peer 公告和
+  共享聊天室，而是由 worker 的 `WorkbenchPrivateTasks` 写入租户本地表
+  `workbench_private_messages`（registry schema 61），并合并进 `/messages` 与 SSE 快照，
+  刷新后不丢。
+  - 执行中状态：协调器 `#observe` 在任务状态或最近一步变化时按 requestId 只保留最新一条状态
+    投递（`card_json = {kind:"status", requestId, state, since, step}`；step 取任务轨迹里
+    宿主步骤标题，不用模型原文）。worker 发 hub `status`（`phase:"task"`）并持久化；快照带
+    `task`；页面按 `since` 本地计时显示「任务执行中 · 已用 N 分 N 秒」，结果/失败/取消送达后
+    清除。普通会话的「思考中」由 adapter 内存标记 `busy` 恢复，直到有输出（message、
+    finalized、流结束、peer）。
+  - 审批卡片：每个待审批项（DWS、自我配置）入队 `approval_needed`，去重键
+    `approval:<approvalId>`；worker 发 hub `approval` 并持久化，页面把宿主数据按文本渲染。
+    决定：`POST /api/workbench/v1/conversations/:cid/private-tasks/:requestId/approvals/:aid`
+    → worker 校验 → IPC `private_task_decision` → 根进程按 `findIntakeByRequest` 复核后写
+    账本 `decision` 表（channel ledger schema 10）→ 协调器 `#decisionPass` 复核并调用
+    `decideApproval`，以固定代码结算并发 `approval_outcome` 更新卡片。审批仍在内存，
+    Console 重启后卡片显示「已过期或已变化」。

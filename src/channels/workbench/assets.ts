@@ -66,7 +66,10 @@ export const WORKBENCH_HTML = `<!doctype html>
             <small id="stage-status"></small>
           </div>
         </div>
-        <div class="stage-actions"><div class="team-chips" id="team-chips"></div></div>
+        <div class="stage-actions">
+          <button type="button" class="quiet-btn task-toggle" id="task-mode-toggle" aria-pressed="false" hidden>私有任务：关</button>
+          <div class="team-chips" id="team-chips"></div>
+        </div>
         <div class="busy-bar" aria-hidden="true"></div>
       </header>
       <section class="transcript" id="transcript" aria-live="polite"></section>
@@ -233,6 +236,21 @@ body { background: var(--bg); }
   0%, 80%, 100% { opacity: .22; transform: translateY(0); }
   40% { opacity: 1; transform: translateY(-3px); }
 }
+.thinking-step { color: var(--muted); font-size: .8rem; margin-top: .3rem; word-break: break-word; }
+.task-state { display: flex; flex-direction: column; }
+.task-toggle[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.approval-card {
+  max-width: min(36rem, 100%); background: #1a1a1a; border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: 1rem; padding: .85rem 1rem; display: grid; gap: .6rem; line-height: 1.5;
+}
+.approval-card h4 { margin: 0; font-size: .95rem; }
+.approval-card dl { margin: 0; display: grid; gap: .55rem; }
+.approval-card dt { font-weight: 600; font-size: .85rem; }
+.approval-card dd { margin: 0; color: var(--muted); font-size: .82rem; word-break: break-word; white-space: pre-wrap; }
+.approval-card .tier { color: var(--accent); font-size: .75rem; margin-left: .4rem; }
+.approval-card .tier.is-direct { color: var(--muted); }
+.approval-card .expiry, .approval-card .outcome { font-size: .8rem; color: var(--muted); }
+.approval-card .actions { display: flex; gap: .5rem; }
 .composer {
   margin: 0 8% 1.1rem; display: grid; grid-template-columns: auto 1fr auto;
   gap: .45rem; align-items: end; background: #1a1a1a; border: 1px solid var(--line);
@@ -336,9 +354,12 @@ const state = {
   messages: [],
   stream: null,
   activity: null,
+  task: null,
+  submitting: {},
   abort: null,
   filter: "",
 };
+let clockTimer = null;
 
 function esc(value) {
   return String(value == null ? "" : value)
@@ -397,7 +418,7 @@ function hideLogin() { loginVeil.hidden = true; shell.inert = false; }
 function clearConversation() {
   state.selection += 1;
   if (state.abort) state.abort.abort();
-  state.abort = null; state.selectedAgentId = ""; state.selectedTeamId = ""; state.messages = []; state.stream = null; state.activity = null;
+  state.abort = null; state.selectedAgentId = ""; state.selectedTeamId = ""; state.messages = []; state.stream = null; state.activity = null; state.task = null; state.submitting = {};
   draft.value = ""; draft.style.height = "auto";
 }
 function clearSession() {
@@ -495,13 +516,31 @@ function hasVisibleAnswer(content) {
   return text !== "" && text !== "正在整理答案…";
 }
 function isBusy() {
-  if (state.activity) return true;
+  if (state.task || state.activity) return true;
   return Boolean(state.stream && !hasVisibleAnswer(state.stream.content));
 }
-function thinkingMarkup(name, label) {
+// A private task's running state. The elapsed time is computed here from the task's start, never from a heartbeat.
+const TASK_TEXT = {
+  queued: "排队中",
+  running: "任务执行中",
+  waiting_for_input: "等待你回答",
+  waiting_for_approval: "等待你批准（见下方卡片）",
+  account_needed: "需要连接账号",
+};
+function elapsedText(since) {
+  const total = Math.max(0, Math.floor((Date.now() - (Number(since) || Date.now())) / 1000));
+  const minutes = Math.floor(total / 60);
+  return "已用 " + (minutes > 0 ? minutes + " 分 " : "") + (total % 60) + " 秒";
+}
+function taskLabel(task) {
+  const base = TASK_TEXT[task.state] || "任务执行中";
+  return task.state === "running" ? base + " · " + elapsedText(task.since) : base;
+}
+function thinkingMarkup(name, label, task) {
+  const step = task && task.state === "running" && task.step ? '<div class="thinking-step">' + esc(task.step) + '</div>' : "";
   return '<article class="msg is-bot is-pending"><div class="meta">' + esc(name) +
-    " · " + esc(label) + '</div><div class="thinking" aria-label="' + esc(label) +
-    '"><i></i><i></i><i></i></div></article>';
+    '</div><div class="task-state"><div class="thinking" aria-label="' + esc(label) +
+    '"><i></i><i></i><i></i></div><div class="task-label" id="task-label">' + esc(label) + '</div>' + step + '</div></article>';
 }
 function setBusyChrome(agent, busy, label) {
   if (stageHead) stageHead.classList.toggle("is-busy", Boolean(busy));
@@ -510,6 +549,60 @@ function setBusyChrome(agent, busy, label) {
     else stageAvatar.classList.remove("is-busy");
   }
   if (stageStatus) stageStatus.textContent = busy ? (label || "正在思考") : "";
+}
+// Approval cards: every string is host data from the card and goes through esc(); buttons exist only for a pending card.
+const APPROVAL_OUTCOME = { approved: "已批准", rejected: "已拒绝", expired: "已过期或已变化" };
+function countdownText(expiresAt) {
+  const left = Math.floor((Number(expiresAt) - Date.now()) / 1000);
+  if (!(left > 0)) return "已过期";
+  const minutes = Math.floor(left / 60), seconds = left % 60;
+  return "剩余 " + minutes + ":" + (seconds < 10 ? "0" : "") + seconds;
+}
+function approvalCardMarkup(message, agent) {
+  const card = message.card || {};
+  const id = String(card.approvalId || "");
+  let body = "";
+  if (Array.isArray(card.items) && card.items.length) {
+    body = "<dl>" + card.items.map(function(item) {
+      const confirm = item.tier === "confirm";
+      return "<div><dt>" + esc(item.label) + '<span class="tier ' + (confirm ? "is-confirm" : "is-direct") + '">' + (confirm ? "需要你确认" : "无需确认") + "</span></dt>" +
+        "<dd>" + esc(item.before) + " → " + esc(item.after) + "</dd></div>";
+    }).join("") + "</dl>";
+  } else if (card.summary) {
+    body = "<dl><div><dt>目标</dt><dd>" + esc(card.summary.target) + "</dd></div><div><dt>效果</dt><dd>" + esc(card.summary.effect) + "</dd></div></dl>";
+  }
+  let foot;
+  if (card.state === "pending") {
+    const off = state.submitting[id] || !(Number(card.expiresAt) > Date.now()) ? " disabled" : "";
+    foot = '<div class="expiry" data-expires="' + esc(card.expiresAt) + '">' + esc(countdownText(card.expiresAt)) + "</div>" +
+      '<div class="actions"><button type="button" class="primary-btn" data-approval-act="approve" data-approval-id="' + esc(id) + '"' + off + ">批准</button>" +
+      '<button type="button" class="quiet-btn" data-approval-act="reject" data-approval-id="' + esc(id) + '"' + off + ">拒绝</button></div>" +
+      (state.submitting[id] ? '<div class="outcome">正在提交…</div>' : "");
+  } else {
+    foot = '<div class="outcome">' + esc(APPROVAL_OUTCOME[card.state] || "已过期或已变化") + "</div>";
+  }
+  return '<article class="msg is-bot"><div class="meta">' + esc(message.actorDisplayName || agent.displayName) + '</div><section class="approval-card" data-approval="' + esc(id) + '">' +
+    "<h4>需要你确认一项操作</h4>" + body + foot + "</section></article>";
+}
+// One timer for what changes with the clock: the elapsed time of a running task and the countdown of a pending card.
+function tickClock() {
+  clockTimer = null;
+  const running = Boolean(state.task && state.task.state === "running");
+  if (running) {
+    const text = taskLabel(state.task);
+    const label = document.querySelector("#task-label");
+    if (label) label.textContent = text;
+    if (stageStatus) stageStatus.textContent = text;
+  }
+  const cards = document.querySelectorAll("[data-expires]");
+  cards.forEach(function(node) { node.textContent = countdownText(node.dataset.expires); });
+  scheduleClock();
+}
+function scheduleClock() {
+  if (clockTimer !== null) return;
+  const pending = state.messages.some(function(message) { return message.card && message.card.state === "pending"; });
+  if (!(state.task && state.task.state === "running") && !pending) return;
+  clockTimer = setTimeout(tickClock, 1000);
 }
 const TEAM_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M3 19c0-3.2 2.7-5.2 6-5.2s6 2 6 5.2"/><path d="M15.5 14.2c3 0 5.5 1.7 5.5 4.6"/></svg>';
 const COLLAPSED_TEAMS_KEY = "voxloom.workbench.collapsed-teams";
@@ -662,14 +755,16 @@ function renderTranscript() {
     }).join("");
   }
   const busy = isBusy();
-  const label = state.activity || "正在思考";
+  const label = state.task ? taskLabel(state.task) : state.activity || "正在思考";
   setBusyChrome(agent, busy, label);
-  if (!state.messages.length && !state.stream && !state.activity) {
+  renderTaskToggle(agent);
+  if (!state.messages.length && !state.stream && !state.activity && !state.task) {
     transcript.innerHTML = '<p class="empty-copy">给 ' + esc(agent.displayName) +
       (mates.length ? ' 发消息，或点右上角 @同事 把任务转交。' : ' 发一条消息。') + '</p>';
     return;
   }
   const rows = state.messages.map(function(message) {
+    if (message.messageType === "approval_card" && message.card) return approvalCardMarkup(message, agent);
     const mine = message.direction === "inbound" &&
       (!message.actorId || message.actorId === "local-operator");
     const peer = !mine && message.actorId && message.actorId !== agent.agentId;
@@ -687,23 +782,92 @@ function renderTranscript() {
     rows.push('<article class="msg is-bot"><div class="meta">' +
       esc(agent.displayName) + '</div><div class="md">' + renderMarkdown(state.stream.content) + '</div></article>');
   } else if (busy) {
-    rows.push(thinkingMarkup(agent.displayName, label));
+    rows.push(thinkingMarkup(agent.displayName, label, state.task));
   }
   transcript.innerHTML = rows.join("");
   transcript.scrollTop = transcript.scrollHeight;
+  scheduleClock();
+}
+// The owner's 私有任务 switch for this conversation. Not shown to the operator token, which has no account to run a task as.
+const TASK_TOGGLE_HINT = "开启后，你在这个会话里发的消息会作为你本人的私有任务执行：Agent 可以使用你自己的工具和已连接的账号，需要你确认的操作会以卡片出现在对话里；任务运行期间对话会一直显示“执行中”。关闭后恢复为普通对话。";
+function renderTaskToggle(agent) {
+  const toggle = document.querySelector("#task-mode-toggle");
+  if (!toggle) return;
+  const show = Boolean(agent && !state.operator && state.user && agent.installationId);
+  toggle.hidden = !show;
+  if (!show) return;
+  const on = agent.taskMode === "private_task";
+  toggle.textContent = "私有任务：" + (on ? "开" : "关");
+  toggle.title = TASK_TOGGLE_HINT;
+  toggle.setAttribute("aria-pressed", String(on));
+  toggle.disabled = Boolean(state.togglingTaskMode);
+}
+async function toggleTaskMode() {
+  const agent = selectedAgent();
+  if (!agent || !agent.conversationId || state.togglingTaskMode) return;
+  const generation = state.generation, selection = state.selection;
+  state.togglingTaskMode = true; renderTaskToggle(agent);
+  try {
+    const next = agent.taskMode === "private_task" ? "conversation" : "private_task";
+    const saved = await api("/conversations/" + encodeURIComponent(agent.conversationId) + "/task-mode", {
+      method: "POST", body: { taskMode: next, expectedRevision: agent.installationRevision },
+    });
+    agent.taskMode = saved.taskMode; agent.installationRevision = saved.installationRevision;
+  } catch (error) { reportError(error); }
+  finally {
+    state.togglingTaskMode = false;
+    if (generation === state.generation && selection === state.selection) renderTaskToggle(selectedAgent());
+  }
+}
+async function decideApproval(approvalId, decision) {
+  const agent = selectedAgent();
+  const message = state.messages.find(function(item) { return item.card && item.card.approvalId === approvalId; });
+  if (!agent || !agent.conversationId || !message || message.card.state !== "pending" || state.submitting[approvalId]) return;
+  const generation = state.generation, selection = state.selection;
+  state.submitting[approvalId] = true; renderTranscript();
+  try {
+    await api("/conversations/" + encodeURIComponent(agent.conversationId) + "/private-tasks/" + encodeURIComponent(message.card.requestId) +
+      "/approvals/" + encodeURIComponent(approvalId), { method: "POST", body: { decision: decision, expectedRevision: message.card.revision } });
+    // Accepted: the card changes when the host settles it and the result arrives as an approval event.
+  } catch (error) {
+    if (generation !== state.generation || selection !== state.selection) return;
+    delete state.submitting[approvalId];
+    if (error.status === 404 || error.status === 409) message.card.state = "expired";
+    reportError(error); renderTranscript();
+  }
 }
 
-function applySnapshot(messages) {
+function applyLive(live) {
+  state.task = live && live.task ? live.task : null;
+  state.activity = live && live.busy ? live.busy.label || "正在思考" : null;
+}
+function applySnapshot(messages, live) {
   state.messages = Array.isArray(messages) ? messages : [];
   const last = state.messages[state.messages.length - 1];
-  if (!last || last.direction === "assistant") {
-    state.stream = null;
-    state.activity = null;
-  }
+  if (!last || last.direction === "assistant") state.stream = null;
+  // What the host says is running (an ordinary reply still pending, or a private task) survives a reload.
+  applyLive(live);
+  state.submitting = {};
+}
+function upsertApprovalCard(card, agent) {
+  const index = state.messages.findIndex(function(item) { return item.card && item.card.approvalId === card.approvalId; });
+  if (index >= 0) { state.messages[index] = Object.assign({}, state.messages[index], { card: card }); return; }
+  state.messages.push({ messageId: "private:approval:" + card.approvalId, direction: "assistant", text: "任务需要你确认一项操作，请在下方卡片中处理",
+    messageType: "approval_card", card: card, actorId: (agent || {}).agentId || "", actorDisplayName: (agent || {}).displayName || "" });
 }
 function applyWorkbenchEvent(event) {
   if (event.type === "snapshot") {
-    applySnapshot(event.messages);
+    applySnapshot(event.messages, event);
+    return;
+  }
+  if (event.type === "approval" && event.card) {
+    upsertApprovalCard(event.card, selectedAgent());
+    if (event.card.state !== "pending") delete state.submitting[event.card.approvalId];
+    return;
+  }
+  if (event.type === "status" && event.phase === "task") {
+    if (event.state === "done") { if (!state.task || state.task.requestId === event.requestId) state.task = null; }
+    else state.task = { requestId: event.requestId, state: event.state, since: event.since, step: event.step || "" };
     return;
   }
   if (event.type === "start" || event.type === "delta") {
@@ -768,7 +932,7 @@ async function syncConversation(conversationId, abort, generation) {
   const payload = await api("/conversations/" + encodeURIComponent(conversationId) + "/messages", { signal: abort.signal });
   guard(generation);
   if (abort.signal.aborted) return;
-  applySnapshot(payload.messages || []);
+  applySnapshot(payload.messages || [], payload);
   renderThreads();
   renderTranscript();
 }
@@ -827,8 +991,14 @@ async function openAgent(agentId, teamId) {
   state.selectedAgentId = agentId;
   state.selectedTeamId = teamId || "";
   state.messages = opened.messages || [];
+  applyLive(opened);
   const agent = selectedAgent();
-  if (agent) agent.conversationId = opened.conversationId;
+  if (agent) {
+    agent.conversationId = opened.conversationId;
+    agent.installationId = opened.installationId;
+    agent.taskMode = opened.taskMode || "conversation";
+    agent.installationRevision = opened.installationRevision;
+  }
   shell.classList.remove("threads-open");
   document.querySelector("#toggle-threads").setAttribute("aria-expanded", "false");
   renderThreads();
@@ -889,6 +1059,11 @@ threadList.addEventListener("click", function(event) {
   const button = event.target.closest("button[data-agent]");
   if (button) openAgent(button.dataset.agent, button.dataset.team || "").catch(reportError);
 });
+transcript.addEventListener("click", function(event) {
+  const button = event.target.closest("button[data-approval-act]");
+  if (button) decideApproval(button.dataset.approvalId, button.dataset.approvalAct).catch(reportError);
+});
+document.querySelector("#task-mode-toggle").addEventListener("click", function() { toggleTaskMode().catch(reportError); });
 document.querySelector("#logout").addEventListener("click", logout);
 document.querySelector("#toggle-threads").addEventListener("click", function(event) { const open = shell.classList.toggle("threads-open"); event.currentTarget.setAttribute("aria-expanded", String(open)); });
 teamChips?.addEventListener("click", function(event) {

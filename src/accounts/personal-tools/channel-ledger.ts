@@ -28,7 +28,9 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 9;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 10;
+/** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
+export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
 export const PARKED_PER_IDENTITY = 5;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
@@ -116,6 +118,8 @@ export interface EnqueueDeliveryInput {
   recipient?: { subjectKind: SubjectKind; subjectId: string };
   robotId?: string;
   nextAttemptAt?: number;
+  /** Host-rendered card (JSON object text) for a workbench conversation: status, approval or approval outcome. Cleared with the body. */
+  cardJson?: string;
 }
 export interface DeliveryView {
   deliveryId: string;
@@ -142,11 +146,17 @@ export interface DeliveryView {
   createdAt: number;
   sentAt: number | null;
 }
-export interface ClaimedDelivery extends DeliveryView { text: string }
+export interface ClaimedDelivery extends DeliveryView { text: string; cardJson?: string | null }
 export type DeliveryResult =
   | { status: "sent" }
   | { status: "retry"; errorCode: string; nextAttemptAt: number }
   | { status: "failed"; errorCode: string };
+export const DECISION_OUTCOMES = ["approved", "rejected", "expired", "refused"] as const;
+export type DecisionOutcome = typeof DECISION_OUTCOMES[number];
+export interface SubmitDecisionInput { requestId: string; approvalId: string; userId: string; conversationId: string; decision: "approve" | "reject"; expectedRevision: number }
+export interface DecisionView extends SubmitDecisionInput {
+  decisionId: string; state: "queued" | "claimed" | "settled"; claimOwner: string | null; claimedAt: number | null; outcome: DecisionOutcome | null; createdAt: number; updatedAt: number;
+}
 export interface EnsureStreamRecordInput {
   streamId: string;
   intakeId: string;
@@ -218,6 +228,13 @@ function text(value: unknown, maxBytes: number | undefined, maxChars: number | u
   if (typeof value !== "string" || value.trim() === "" || !value.isWellFormed() || value.includes("\u0000")) fail("INVALID_INPUT");
   if (maxChars !== undefined && value.length > maxChars) fail("INVALID_INPUT");
   if (maxBytes !== undefined && Buffer.byteLength(value, "utf8") > maxBytes) fail("INVALID_INPUT");
+  return value;
+}
+function cardText(value: unknown): string {
+  if (typeof value !== "string" || !value.isWellFormed() || Buffer.byteLength(value, "utf8") > CHANNEL_CARD_MAX_BYTES) fail("INVALID_INPUT");
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); } catch { fail("INVALID_INPUT"); }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) fail("INVALID_INPUT");
   return value;
 }
 const digest = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
@@ -302,6 +319,7 @@ CREATE TABLE outbox (
   error_code TEXT,
   created_at INTEGER NOT NULL,
   sent_at INTEGER,
+  card_json TEXT,
   UNIQUE (intake_id, seq),
   UNIQUE (intake_id, dedupe_key),
   CHECK (target_kind <> 'direct' OR (recipient_subject_kind IS NOT NULL AND recipient_subject_id IS NOT NULL)),
@@ -330,6 +348,29 @@ CREATE TABLE stream_record (
   updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX stream_record_intake ON stream_record(intake_id);
+`;
+/**
+ * v10: one owner decision per (request, approval) submitted from a workbench conversation. The serve root writes it after
+ * re-checking the intake; the Console coordinator claims it, re-checks the intake again and settles it with a fixed code.
+ */
+const DECISION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS decision (
+  decision_id TEXT PRIMARY KEY NOT NULL,
+  request_id TEXT NOT NULL,
+  approval_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approve','reject')),
+  expected_revision INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('queued','claimed','settled')),
+  claim_owner TEXT,
+  claimed_at INTEGER,
+  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('approved','rejected','expired','refused')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (request_id, approval_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS decision_state ON decision(state, created_at);
 `;
 /** v2: one row per (user, Agent, connection scope, conversation); `epoch` advances on a reset, `tainted_at` is set once per epoch. */
 const SESSIONS_SCHEMA = `
@@ -392,6 +433,9 @@ function migrateLegacySchema(db: Database): void {
   const streamColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(stream_record)").all().map(row => row.name));
   if (!streamColumns.has("fallback_state")) db.exec(STREAM_FALLBACK_MIGRATION);
   rebuildForWorkbench(db);
+  const outboxColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(outbox)").all().map(row => row.name));
+  if (!outboxColumns.has("card_json")) db.exec("ALTER TABLE outbox ADD COLUMN card_json TEXT;");
+  db.exec(DECISION_SCHEMA);
 }
 /**
  * v9: `workbench` provider and `account` subject kind widen CHECK constraints, which SQLite cannot alter in place. Rebuild
@@ -408,7 +452,8 @@ function rebuildForWorkbench(db: Database): void {
   for (const table of tables) db.exec(`ALTER TABLE ${table} RENAME TO ${table}_v8;`);
   db.exec(SCHEMA);
   for (const table of tables) {
-    const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(row => row.name).join(",");
+    // The columns the old table has: a table added since (v10 card_json) stays NULL.
+    const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table}_v8)`).all().map(row => row.name).join(",");
     db.exec(`INSERT INTO ${table} (${columns}) SELECT ${columns} FROM ${table}_v8;`);
   }
   for (const table of ["stream_record", "outbox", "intake"]) db.exec(`DROP TABLE ${table}_v8;`);
@@ -438,7 +483,17 @@ interface OutboxRow {
   conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null; recipient_subject_id: string | null;
   robot_id: string | null; audience: DeliveryAudience; body: string | null; body_digest: string; state: DeliveryState;
   claim_owner: string | null; claimed_at: number | null; attempts: number; next_attempt_at: number; error_code: string | null;
-  created_at: number; sent_at: number | null;
+  created_at: number; sent_at: number | null; card_json: string | null;
+}
+interface DecisionRow {
+  decision_id: string; request_id: string; approval_id: string; user_id: string; conversation_id: string; decision: "approve" | "reject";
+  expected_revision: number; state: "queued" | "claimed" | "settled"; claim_owner: string | null; claimed_at: number | null;
+  outcome: DecisionOutcome | null; created_at: number; updated_at: number;
+}
+function decisionView(r: DecisionRow): DecisionView {
+  return { decisionId: r.decision_id, requestId: r.request_id, approvalId: r.approval_id, userId: r.user_id, conversationId: r.conversation_id,
+    decision: r.decision, expectedRevision: r.expected_revision, state: r.state, claimOwner: r.claim_owner, claimedAt: r.claimed_at,
+    outcome: r.outcome, createdAt: r.created_at, updatedAt: r.updated_at };
 }
 interface StreamRecordRow {
   stream_id: string; intake_id: string; target_kind: DeliveryTargetKind; host_account_id: string; connection_id: string;
@@ -542,6 +597,7 @@ export class ChannelTaskLedger {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
             database.exec(SESSIONS_SCHEMA);
+            database.exec(DECISION_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again >= 1 && again < CHANNEL_LEDGER_SCHEMA_VERSION) {
             migrateLegacySchema(database);
@@ -752,7 +808,7 @@ export class ChannelTaskLedger {
   // ---- outbox ----
   enqueueDelivery(input: EnqueueDeliveryInput): { deliveryId: string; created: boolean } {
     const i = obj(input, ["intakeId", "requestId", "dedupeKey", "kind", "audience", "text", "targetKind", "hostAccountId", "connectionId",
-      "conversationId", "conversationKind", "recipient", "robotId", "nextAttemptAt"]);
+      "conversationId", "conversationKind", "recipient", "robotId", "nextAttemptAt", "cardJson"]);
     const intakeId = uuid(i.intakeId);
     const requestId = i.requestId === undefined ? null : uuid(i.requestId);
     const dedupeKey = ident(i.dedupeKey);
@@ -773,7 +829,8 @@ export class ChannelTaskLedger {
     if (targetKind !== "direct" && recipient !== undefined) fail("INVALID_INPUT");
     if (targetKind === "robot" ? robotId === undefined : robotId !== undefined) fail("INVALID_INPUT");
     const nextAt = i.nextAttemptAt === undefined ? undefined : int(i.nextAttemptAt);
-    const bodyDigest = digest(body);
+    const card = i.cardJson === undefined ? null : cardText(i.cardJson);
+    const bodyDigest = digest(card === null ? body : `${body}\u0000${card}`);
     return this.#tx((now) => {
       const intake = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE intake_id=?`).get(intakeId);
       if (!intake) fail("NOT_FOUND");
@@ -787,11 +844,45 @@ export class ChannelTaskLedger {
       const deliveryId = randomUUID();
       this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
         conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
-        next_attempt_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?)`).run(
+        next_attempt_at,created_at,card_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',0,?,?,?)`).run(
         deliveryId, intakeId, requestId, seq, dedupeKey, kind, targetKind, host ?? intake.host_account_id,
         connection ?? intake.connection_id, conversation ?? intake.conversation_id, convKind ?? intake.conversation_kind,
-        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now);
+        to?.subjectKind ?? null, to?.subjectId ?? null, robotId ?? null, audience, body, bodyDigest, nextAt ?? now, now, card);
       return { deliveryId, created: true };
+    });
+  }
+
+  /**
+   * The workbench running-state delivery: one row per request that always holds the LATEST state. A row already delivered (or
+   * failed) is re-queued behind everything else with the new card; a row being sent right now cannot be changed, so the caller
+   * learns `applied: false` and offers the same state again on its next pass.
+   */
+  replaceStatusDelivery(input: { intakeId: string; requestId: string; text: string; cardJson: string }): { deliveryId: string; applied: boolean } {
+    const i = obj(input, ["intakeId", "requestId", "text", "cardJson"]);
+    const intakeId = uuid(i.intakeId);
+    const requestId = uuid(i.requestId);
+    const body = text(i.text, undefined, CHANNEL_OUTBOX_BODY_MAX_CHARS);
+    const card = cardText(i.cardJson);
+    const dedupeKey = `status:${requestId}`;
+    const bodyDigest = digest(`${body}\u0000${card}`);
+    return this.#tx((now) => {
+      const intake = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE intake_id=?`).get(intakeId);
+      if (!intake) fail("NOT_FOUND");
+      const seq = (this.#db.query<{ m: number | null }, [string]>("SELECT MAX(seq) AS m FROM outbox WHERE intake_id=?").get(intakeId)?.m ?? 0) + 1;
+      const existing = this.#db.query<OutboxRow, [string, string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE intake_id=? AND dedupe_key=?`).get(intakeId, dedupeKey);
+      if (existing) {
+        if (existing.state === "sending") return { deliveryId: existing.delivery_id, applied: false };
+        this.#db.query(`UPDATE outbox SET seq=?,body=?,body_digest=?,card_json=?,state='queued',claim_owner=NULL,claimed_at=NULL,attempts=0,
+          next_attempt_at=?,error_code=NULL,created_at=?,sent_at=NULL WHERE delivery_id=?`).run(seq, body, bodyDigest, card, now, now, existing.delivery_id);
+        return { deliveryId: existing.delivery_id, applied: true };
+      }
+      const deliveryId = randomUUID();
+      this.#db.query(`INSERT INTO outbox (delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,
+        conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body,body_digest,state,attempts,
+        next_attempt_at,created_at,card_json) VALUES (?,?,?,?,?,'status','conversation',?,?,?,?,NULL,NULL,NULL,'conversation',?,?,'queued',0,?,?,?)`).run(
+        deliveryId, intakeId, requestId, seq, dedupeKey, intake.host_account_id, intake.connection_id, intake.conversation_id,
+        intake.conversation_kind, body, bodyDigest, now, now, card);
+      return { deliveryId, applied: true };
     });
   }
 
@@ -813,7 +904,7 @@ export class ChannelTaskLedger {
       const update = this.#db.query("UPDATE outbox SET state='sending',claim_owner=?,claimed_at=?,attempts=attempts+1 WHERE delivery_id=?");
       return rows.map((r) => {
         update.run(who, clock, r.delivery_id);
-        return { ...deliveryView({ ...r, state: "sending", claim_owner: who, claimed_at: clock, attempts: r.attempts + 1 }), text: r.body ?? "" };
+        return { ...deliveryView({ ...r, state: "sending", claim_owner: who, claimed_at: clock, attempts: r.attempts + 1 }), text: r.body ?? "", cardJson: r.card_json };
       });
     });
   }
@@ -837,8 +928,8 @@ export class ChannelTaskLedger {
         fail("CONFLICT");
       }
       if (row.state !== "sending") fail("CONFLICT");
-      if (status === "sent") this.#db.query("UPDATE outbox SET state='sent',body=NULL,error_code=NULL,sent_at=? WHERE delivery_id=?").run(now, id);
-      else if (status === "failed") this.#db.query("UPDATE outbox SET state='failed',body=NULL,error_code=? WHERE delivery_id=?").run(errorCode, id);
+      if (status === "sent") this.#db.query("UPDATE outbox SET state='sent',body=NULL,card_json=NULL,error_code=NULL,sent_at=? WHERE delivery_id=?").run(now, id);
+      else if (status === "failed") this.#db.query("UPDATE outbox SET state='failed',body=NULL,card_json=NULL,error_code=? WHERE delivery_id=?").run(errorCode, id);
       else this.#db.query("UPDATE outbox SET state='queued',error_code=?,next_attempt_at=? WHERE delivery_id=?").run(errorCode, nextAt, id);
     });
   }
@@ -1003,6 +1094,59 @@ export class ChannelTaskLedger {
     });
   }
 
+  // ---- owner decisions from a workbench conversation ----
+  /** Records one decision. Repeating the identical submission is idempotent; a different one for the same approval is a conflict. */
+  submitDecision(input: SubmitDecisionInput): { decisionId: string; created: boolean } {
+    const i = obj(input, ["requestId", "approvalId", "userId", "conversationId", "decision", "expectedRevision"]);
+    const v = { request: uuid(i.requestId), approval: ident(i.approvalId), user: uuid(i.userId), conversation: ident(i.conversationId),
+      decision: oneOf(i.decision, ["approve", "reject"] as const), revision: int(i.expectedRevision, 1) };
+    return this.#tx((now) => {
+      const existing = this.#db.query<DecisionRow, [string, string]>("SELECT * FROM decision WHERE request_id=? AND approval_id=?").get(v.request, v.approval);
+      if (existing) {
+        if (existing.user_id === v.user && existing.conversation_id === v.conversation && existing.decision === v.decision && existing.expected_revision === v.revision) {
+          return { decisionId: existing.decision_id, created: false };
+        }
+        fail("CONFLICT");
+      }
+      const decisionId = randomUUID();
+      this.#db.query(`INSERT INTO decision (decision_id,request_id,approval_id,user_id,conversation_id,decision,expected_revision,state,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,'queued',?,?)`).run(decisionId, v.request, v.approval, v.user, v.conversation, v.decision, v.revision, now, now);
+      return { decisionId, created: true };
+    });
+  }
+
+  claimDecisions(owner: string, options: { limit: number; staleAfterMs: number }): DecisionView[] {
+    const who = ident(owner);
+    const o = obj(options, ["limit", "staleAfterMs"]);
+    const limit = int(o.limit, 1, 500);
+    const stale = int(o.staleAfterMs, 0);
+    return this.#tx((now) => {
+      const rows = this.#db.query<DecisionRow, [number, number]>(
+        "SELECT * FROM decision WHERE state='queued' OR (state='claimed' AND claimed_at<=?) ORDER BY created_at, rowid LIMIT ?",
+      ).all(now - stale, limit);
+      const update = this.#db.query("UPDATE decision SET state='claimed',claim_owner=?,claimed_at=?,updated_at=? WHERE decision_id=?");
+      return rows.map((r) => { update.run(who, now, now, r.decision_id); return decisionView({ ...r, state: "claimed", claim_owner: who, claimed_at: now, updated_at: now }); });
+    });
+  }
+
+  settleDecision(owner: string, decisionId: string, outcome: DecisionOutcome): void {
+    const who = ident(owner);
+    const id = uuid(decisionId);
+    const result = oneOf(outcome, DECISION_OUTCOMES);
+    this.#tx((now) => {
+      const row = this.#db.query<DecisionRow, [string]>("SELECT * FROM decision WHERE decision_id=?").get(id);
+      if (!row) fail("NOT_FOUND");
+      if (row.claim_owner !== who) fail("CONFLICT");
+      if (row.state === "settled") { if (row.outcome === result) return; fail("CONFLICT"); }
+      this.#db.query("UPDATE decision SET state='settled',outcome=?,updated_at=? WHERE decision_id=?").run(result, now, id);
+    });
+  }
+
+  listDecisions(options: { requestId: string }): DecisionView[] {
+    const id = uuid(obj(options, ["requestId"]).requestId);
+    return this.#read(() => this.#db.query<DecisionRow, [string]>("SELECT * FROM decision WHERE request_id=? ORDER BY created_at, rowid").all(id).map(decisionView));
+  }
+
   // ---- private sessions ----
   /** Admission may inherit an older private session even if another process has already reset it. */
   markRequestPrivateContext(userId: string, requestId: string): void {
@@ -1130,6 +1274,7 @@ export class ChannelTaskLedger {
       const cutoff = now - older;
       const deliveries = this.#db.query(`DELETE FROM outbox WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       const intake = this.#db.query(`DELETE FROM intake WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
+      this.#db.query("DELETE FROM decision WHERE state='settled' AND updated_at<=?").run(cutoff);
       return { intake, deliveries };
     });
   }

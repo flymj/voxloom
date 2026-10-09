@@ -119,3 +119,12 @@ export function groupSafeStatus(kind: GroupSafeKind, taskShortId: string, delive
     ? `任务 ${taskShortId} 本轮运行已结束，结果请在 Console「我的任务」查看。`
     : `任务 ${taskShortId} 在等你的回复，请在 Console「我的任务」查看并回复。`;
 }
+
+/** Workbench only: the text fallback beside an approval card. DingTalk keeps `approvalNeededText` (it points to the Console). */
+export const WORKBENCH_APPROVAL_TEXT = "任务需要你确认一项操作，请在下方卡片中处理";
+/** Workbench only: what the card shows once the decision has been settled; fixed host text. */
+export const WORKBENCH_DECISION_TEXT = {
+  approved: "已批准",
+  rejected: "已拒绝",
+  expired: "已过期或已变化",
+} as const;

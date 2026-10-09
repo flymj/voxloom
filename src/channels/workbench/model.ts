@@ -1,4 +1,5 @@
 import type { FinalizedPresentation } from "../contracts.ts";
+import type { WorkbenchApprovalCard, WorkbenchTaskState, WorkbenchTaskStatus } from "./private-store.ts";
 
 export const WORKBENCH_CLIENT_ID = "voxloom-workbench";
 export const WORKBENCH_ROBOT_CODE = "workbench";
@@ -30,6 +31,16 @@ export interface WorkbenchStoredMessage {
   text: string;
   messageType: string;
   occurredAt: number;
+  /** An approval card of a private task (messageType `approval_card`); host-rendered data, shown as text. */
+  card?: WorkbenchApprovalCard;
+}
+
+/** What a conversation is doing right now, so a reload shows it at once. */
+export interface WorkbenchLiveState {
+  /** An ordinary conversation still waiting for its reply (set when a message is accepted, cleared when output arrives). */
+  busy: { label: string; since: number } | null;
+  /** A private task that has not ended. */
+  task: WorkbenchTaskStatus | null;
 }
 
 export type WorkbenchPushEvent =
@@ -37,6 +48,8 @@ export type WorkbenchPushEvent =
     type: "snapshot";
     conversationId: string;
     messages: WorkbenchStoredMessage[];
+    busy?: WorkbenchLiveState["busy"];
+    task?: WorkbenchLiveState["task"];
   }
   | {
     type: "start";
@@ -75,6 +88,21 @@ export type WorkbenchPushEvent =
     conversationId: string;
     phase: "thinking";
     label: string;
+  }
+  | {
+    // A private task's running state; `done` clears it (result, failure or cancel delivered).
+    type: "status";
+    conversationId: string;
+    phase: "task";
+    requestId: string;
+    state: WorkbenchTaskState | "done";
+    since: number;
+    step: string;
+  }
+  | {
+    type: "approval";
+    conversationId: string;
+    card: WorkbenchApprovalCard;
   }
   | {
     type: "peer";

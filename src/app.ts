@@ -944,7 +944,12 @@ export class AppHost {
       const workerAccountId = process.env.VOXLOOM_ACCOUNT_ID;
       if (options.accountWorker === true && options.chatWorker !== true && workerAccountId !== undefined && workerAccountId !== ""
         && process.connected === true) {
-        privateTaskWorker = attachWorkerPrivateTask(channels, undefined, { robot: createRobotAnnouncementSend({ registry, knownSecrets }) });
+        const workbenchSink = workbenchAdapter.privateTaskSink();
+        const attached = attachWorkerPrivateTask(channels, undefined, {
+          robot: createRobotAnnouncementSend({ registry, knownSecrets }), ...(workbenchSink === null ? {} : { workbench: workbenchSink }),
+        });
+        privateTaskWorker = attached;
+        workbenchAdapter.setPrivateTaskDecider(input => attached.decide(input));
       }
       dispatcher = new Dispatcher({
         localExecutionDisabled,
