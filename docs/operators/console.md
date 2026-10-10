@@ -152,6 +152,17 @@ and later sends the finalized result. A bound workspace is not a knowledge
 base: a question that requires reading it is never treated as an immediate
 knowledge answer.
 
+## Team page
+
+A team opens on one page (`#teams/ID`) with these areas: **组成** (coordinator,
+member list and the selected member's role, brief and call hints), **协作流程**
+(who calls whom, in plain words), **高级设置** (call limits, instruction
+addendum), **运行** (start a run under the current team revision) and **最近运行**
+(recent runs with their team revision and a link to the collaboration view).
+Check marks beside members come from the server's pre-flight check; blocking
+items disable 运行, warnings do not. Skills are not edited here: manage them on the
+Agent page. The same flow is available from the terminal with `voxloom my team ...`.
+
 ## Agent configuration assistant
 
 The Agent workspace has a **配置助手** button (`#agents/<id>/assistant`). It
