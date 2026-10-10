@@ -274,3 +274,76 @@ Task detail includes execution mode, protocol, completion-delivery disposition,
 and message-effect states. Protocol-v2 group work orders acceptance before its
 independent group-summary and originator-direct completion effects. A completed
 foreground source stream does not send duplicate proactive effects.
+
+## Signed-in personal commands (voxloom my)
+
+`voxloom my` acts as a signed-in account user against a running service. It is
+separate from the `--data-dir` administration commands: no data-dir state is
+read except the stored session.
+
+```text
+voxloom my login --server URL --username USER [--password-stdin]
+voxloom my status [--server URL] [--json]
+voxloom my logout [--server URL]
+voxloom my team list
+voxloom my team show --team ID
+voxloom my team add --coordinator ID --member ID [--member ID ...] [--name NAME] [--dry-run] [--ack KEY]
+voxloom my team export --team ID
+voxloom my team apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]
+voxloom my team enable|disable --team ID [--expected-revision N] [--dry-run] [--ack KEY]
+voxloom my team delete --team ID [--expected-revision N]
+voxloom my team check --team ID
+voxloom my team preview --team ID [--revision N]
+voxloom my team run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]
+voxloom my team runs --team ID [--limit N]
+voxloom my team limits
+voxloom my agent list
+voxloom my agent show --agent ID
+voxloom my agent update --agent ID (--ability TEXT | --profile-file FILE) [--expected-revision N]
+voxloom my task show|collaboration|cancel --task ID
+voxloom my task reply --task ID --input TEXT [--expected-revision N]
+voxloom my task approve|reject --task ID --approval ID [--expected-revision N]
+```
+
+All commands accept `--json`, and `--server URL` selects a stored session when
+more than one exists.
+
+**Login.** `--password-stdin` reads the password from stdin (for scripts);
+without it the password is prompted with masking, and without a TTY the command
+fails. `--password` is refused because it leaks into process lists. `--server`
+must be the service's canonical origin (default `http://127.0.0.1:47821`;
+`localhost` is rejected, non-loopback hosts need https). The session cookie is
+stored in the 0600 credential store under the data dir (`credentials.json`, key
+`cli-session:<hash of origin>`), and `cli-session.json` remembers the last
+origin. No command prints the cookie; errors redact it. An expired session
+keeps the credential and asks for a new `login`.
+
+**Quick team flow.**
+
+```text
+voxloom my team add --coordinator COORD --member WRITER --member REVIEWER
+voxloom my team check --team TEAM          # exit 1 while blocked; warnings do not block
+voxloom my team run --team TEAM --input "..."   # prints the request id and the Console link
+voxloom my task collaboration --task ID    # child tree with states and child task ids
+voxloom my task reply --task CHILD_ID --input "..."          # child waiting for information
+voxloom my task approve --task CHILD_ID --approval APPROVAL  # child waiting for authorization
+voxloom my team runs --team TEAM
+```
+
+`team run` reads the team revision and the coordinator's current Agent
+revision and submits them; pass `--expected-revision` to pin the team revision
+you reviewed. A `team_selection_required` or `team_unavailable` answer is
+printed with the server's message. `task collaboration` marks `input_required`
+as 等待补充信息 and `auth_required` as 等待授权; use the printed child task id
+with `reply`, `approve`, `reject` or `cancel`.
+
+**Export and apply.** `team export` prints a portable JSON (including `teamId`
+and `revision`). Edit it and `team apply --file team.json` replaces the team as a
+whole, sending the current revision (or `--expected-revision N`) and never
+retrying on conflict. Use `--dry-run` to see the field diff without writing.
+Widening changes answer `confirmation_required`; the command lists
+`--ack KEY` lines and exits 3 until each key is acknowledged.
+
+**Exit codes.** 0 success; 1 a negative answer that is not an error (`team check`
+not ready, logout not completed); 2 error (not logged in, server refusal,
+revision conflict, bad arguments); 3 confirmation required.

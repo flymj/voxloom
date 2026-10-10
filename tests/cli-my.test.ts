@@ -280,3 +280,121 @@ test("canonical origin rules and the my entry point in runCli", async () => {
   expect(leaked.code).toBe(2);
   expect(leaked.stderr).not.toContain("hunter2-secret");
 });
+
+test("team check, preview, run, runs and limits against the real service", async () => {
+  const { f, my, login, agent } = await cli();
+  await login();
+  const [coordinator, writer] = [await agent("协调员"), await agent("写手")];
+  const empty = await (await f.call(f.alice, "/teams", "POST", { name: "空队", enabled: false, coordinator: { ownerAccountId: f.alice.user.userId, agentId: coordinator.agentId }, members: [] })).json() as { teamId: string };
+  const teamId = empty.teamId;
+  const blocked = await my(["team", "check", "--team", teamId]);
+  expect(blocked.code).toBe(1);
+  expect(blocked.stdout).toContain("阻断");
+  expect(JSON.parse((await my(["team", "check", "--team", teamId], { json: true })).stdout).status).not.toBe("ready");
+
+  const added = JSON.parse((await my(["team", "add", "--coordinator", coordinator.agentId, "--member", writer.agentId], { json: true })).stdout);
+  const ready = await my(["team", "check", "--team", added.teamId]);
+  expect(ready.code).toBe(0);
+  expect(ready.stdout).toContain("就绪");
+  expect(ready.stdout).toContain("提醒"); // no capability text yet: a warning, not a block
+
+  const preview = await my(["team", "preview", "--team", added.teamId]);
+  expect(preview.code).toBe(0);
+  expect(preview.stdout).toContain("协调者");
+  expect(preview.stdout).toContain("成员 写手");
+  const stale = await my(["team", "preview", "--team", added.teamId, "--revision", "99"]);
+  expect(stale.code).toBe(2);
+  expect(stale.stderr).toContain(`当前版本 ${added.revision}`);
+
+  expect((await my(["team", "limits"])).stdout).toContain("调用深度");
+  expect(JSON.parse((await my(["team", "limits"], { json: true })).stdout).ceilings).toBeDefined();
+
+  expect((await my(["team", "runs", "--team", added.teamId])).stdout).toBe("还没有运行记录");
+  const run = await my(["team", "run", "--team", added.teamId, "--input", "你好", "--idempotency-key", "key-1"], { json: true });
+  // The service accepts the task (201) even though the fixture runs no Runtime.
+  expect(run.code).toBe(0);
+  const task = JSON.parse(run.stdout);
+  expect(task.request.team).toMatchObject({ teamId: added.teamId, revision: added.revision });
+  expect(task.consoleUrl).toBe(`${f.parent.origin}/#tasks/${task.request.requestId}/collab`);
+  const rows = await my(["team", "runs", "--team", added.teamId]);
+  expect(rows.stdout).toContain(task.request.requestId);
+  expect(rows.stdout).toContain(`团队版本 ${added.revision}`);
+  expect(JSON.parse((await my(["team", "runs", "--team", added.teamId, "--limit", "1"], { json: true })).stdout)).toHaveLength(1);
+});
+
+test("team run, runs, check exit codes and task renderings with a fake service", async () => {
+  const { f, paths, login } = await cli();
+  await login();
+  const calls: Array<{ method: string; url: string; body: any }> = [];
+  const ref = { ownerAccountId: f.alice.user.userId, agentId: "coord" };
+  const taskId = crypto.randomUUID(), childId = crypto.randomUUID();
+  const respond = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status });
+  const handler = (routes: (method: string, url: URL) => Response) => async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    calls.push({ method: String(init.method), url: url.pathname + url.search, body: init.body === undefined ? undefined : JSON.parse(String(init.body)) });
+    return routes(String(init.method), url);
+  };
+  const base = (method: string, url: URL): Response => {
+    if (url.pathname === "/api/admin/v1/teams/T1") return respond(200, { teamId: "T1", name: "团", enabled: true, revision: 4, coordinator: ref, members: [] });
+    if (url.pathname === "/api/auth/v1/agents") return respond(200, [{ ...ref, name: "协调员", revision: 9 }]);
+    return respond(404, { code: "not_found", message: "x" });
+  };
+  const run = (args: string[], routes: (method: string, url: URL) => Response, json = false) => runMy(args, { paths, json, fetch: handler(routes) });
+
+  const ok = await run(["team", "run", "--team", "T1", "--input", "做事"], (method, url) =>
+    method === "POST" ? respond(201, { request: { requestId: taskId, team: { ownerAccountId: ref.ownerAccountId, teamId: "T1", revision: 4, name: "团" } }, status: "queued" }) : base(method, url));
+  expect(ok.code).toBe(0);
+  expect(ok.stdout).toContain(taskId);
+  expect(ok.stdout).toContain(`${f.parent.origin}/#tasks/${taskId}/collab`);
+  const post = calls.find((call) => call.method === "POST")!;
+  expect(post.url).toBe("/api/auth/v1/personal-tasks");
+  expect(post.body).toMatchObject({ agent: { ownerAccountId: ref.ownerAccountId, agentId: "coord", revision: 9 }, input: "做事", team: { teamId: "T1", revision: 4 } });
+  expect(post.body.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+  await run(["team", "run", "--team", "T1", "--input", "x", "--expected-revision", "3", "--idempotency-key", "k"], (method, url) => method === "POST" ? respond(201, { request: { requestId: taskId } }) : base(method, url));
+  expect(calls.at(-1)!.body).toMatchObject({ idempotencyKey: "k", team: { teamId: "T1", revision: 3 } });
+  const refused = await run(["team", "run", "--team", "T1", "--input", "x"], (method, url) => method === "POST" ? respond(409, { code: "team_selection_required", message: "有多个团队，请指定" }) : base(method, url));
+  expect(refused.code).toBe(2);
+  expect(refused.stderr).toBe("有多个团队，请指定");
+
+  const runs = await run(["team", "runs", "--team", "T1"], () => respond(200, [
+    { request: { requestId: taskId, createdAt: 1_700_000_000_000, team: { revision: 4 } }, status: "unknown" },
+    { request: { requestId: childId, createdAt: 1_700_000_100_000, team: { revision: 3 } }, status: "completed" },
+  ]));
+  expect(calls.at(-1)!.url).toBe("/api/auth/v1/personal-tasks?teamId=T1&limit=10");
+  expect(runs.stdout).toContain("未知");
+  expect(runs.stdout).toContain("已完成");
+
+  const check = (status: string) => run(["team", "check", "--team", "T1"], () => respond(200, {
+    revision: 4, status, blocking: status === "ready" ? [] : [{ code: "no_members", target: { kind: "field", field: "members" }, message: "团队还没有成员" }],
+    warnings: [{ code: "capability_missing", target: { kind: "member", ref }, message: "缺少能力说明" }],
+  }));
+  const blocked = await check("blocked");
+  expect([blocked.code, blocked.stdout.includes("阻断"), blocked.stdout.includes("提醒")]).toEqual([1, true, true]);
+  const readyWithWarnings = await check("ready");
+  expect(readyWithWarnings.code).toBe(0);
+  expect(readyWithWarnings.stdout).toContain("提醒");
+  expect((await run(["team", "check", "--team", "T1"], () => respond(200, { revision: 4, status: "disabled", blocking: [], warnings: [] }), true)).code).toBe(1);
+
+  const preview = await run(["team", "preview", "--team", "T1"], (method, url) =>
+    url.pathname.endsWith("/preview") ? respond(200, { revision: 4, coordinator: { ref, text: "协调者指令" }, members: [{ ref, role: "写手", text: "成员指令" }] }) : base(method, url));
+  expect(calls.at(-1)!.url).toBe("/api/auth/v1/teams/T1/preview?revision=4");
+  expect(preview.stdout).toContain("协调者指令");
+  expect(preview.stdout).toContain("成员指令");
+
+  const show = await run(["task", "show", "--task", taskId], () => respond(200, {
+    request: { requestId: taskId, revision: 2, team: { ownerAccountId: ref.ownerAccountId, teamId: "T1", revision: 4, name: "团" } },
+    status: "queued", attentionSource: { taskId: childId, agentName: "写手", depth: 1 },
+  }));
+  expect(show.stdout).toContain("团队：团（T1，版本 4）");
+  expect(show.stdout).toContain(`需要处理的子任务：写手（任务 ${childId}`);
+
+  const collab = await run(["task", "collaboration", "--task", taskId], () => respond(200, { calls: [
+    { callId: "c1", direction: "child", counterpartRequestId: childId, targetAgentId: "writer", state: "input_required", depth: 1 },
+    { callId: "c2", direction: "child", counterpartRequestId: null, targetAgentId: "deep", state: "auth_required", depth: 2 },
+    { callId: "c3", direction: "parent", counterpartRequestId: null, targetAgentId: "up", state: "running", depth: 1 },
+  ], messages: [], artifacts: [], evidence: [] }));
+  expect(collab.stdout).toContain(`writer  等待补充信息（等待补充信息）  任务 ${childId}`);
+  expect(collab.stdout).toContain("  - deep");
+  expect(collab.stdout).toContain("等待授权");
+  expect(collab.stdout).not.toContain("up");
+});

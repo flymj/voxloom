@@ -179,6 +179,7 @@ const HELP = `Usage:
   voxloom my login --server URL --username USER [--password-stdin]  # "my" = signed-in personal commands against a running service (separate from the local --data-dir admin commands); the session cookie is stored under the data dir
   voxloom my status|logout [--server URL] [--json]
   voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
+  voxloom my team check --team ID|preview --team ID [--revision N]|run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]|runs --team ID [--limit N]|limits  # check exits 1 unless the team is ready
   voxloom my agent list|show --agent ID|update --agent ID (--ability TEXT | --profile-file FILE) [--expected-revision N]
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not

@@ -1,5 +1,5 @@
-// `voxloom my ...`: signed-in personal commands against a running service. Extension points for the next slice
-// (team run|runs|check|preview, task extras): add a case to TEAM_ACTIONS / TASK_ACTIONS below.
+// `voxloom my ...`: signed-in personal commands against a running service. Teams, agents and tasks are dispatched
+// through TEAM_ACTIONS / TASK_ACTIONS below.
 import { existsSync, readFileSync } from "node:fs";
 import { autoRoleName, CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../../accounts/agent-capability.ts";
 import { extractAcks, CONFIRMATION_REQUIRED_EXIT_CODE } from "../../agent-config-cli.ts";
@@ -239,7 +239,7 @@ function renderDryRun(result: { before?: unknown; after?: unknown; items?: Chang
   return ["预演（未写入）：", ...(items.length === 0 ? ["  无变更"] : items.map((item) => `  [${item.tier === "confirm" ? "需确认 --ack " + item.key : "直接生效"}] ${item.field}: ${brief(item.before)} → ${brief(item.after)}`))].join("\n");
 }
 
-const TEAM_ACTIONS = ["list", "show", "add", "export", "apply", "enable", "disable", "delete"] as const;
+const TEAM_ACTIONS = ["list", "show", "add", "export", "apply", "enable", "disable", "delete", "check", "preview", "run", "runs", "limits"] as const;
 
 async function team(action: string | undefined, rawArgs: readonly string[], context: MyContext): Promise<CliResult> {
   if (action === undefined || !(TEAM_ACTIONS as readonly string[]).includes(action)) throw new Error(`用法：voxloom my team ${TEAM_ACTIONS.join("|")} ...`);
@@ -255,8 +255,9 @@ async function team(action: string | undefined, rawArgs: readonly string[], cont
     const teams = await clientFor(context, options).request<TeamView[]>("GET", "/api/admin/v1/teams");
     return success(json ? teams : teams.length === 0 ? "还没有团队" : teams.map(teamLine).join("\n"), json);
   }
-  const options = parseOptions(rest, ["--server", "--team", "--coordinator", "--name", "--file", "--expected-revision"], ["--dry-run"]);
+  const options = parseOptions(rest, ["--server", "--team", "--coordinator", "--name", "--file", "--expected-revision", "--revision", "--input", "--idempotency-key", "--limit"], ["--dry-run"]);
   const client = clientFor(context, options);
+  if (["check", "preview", "run", "runs", "limits"].includes(action)) return teamPersonal(action, options, client, context);
   const dryRun = options.flags.has("--dry-run");
   const query = dryRun ? { dryRun: "1" } : undefined;
   const writeResult = (result: any, okText: string): CliResult => {
@@ -314,6 +315,77 @@ async function team(action: string | undefined, rawArgs: readonly string[], cont
   const expectedRevision = await readRevision(teamId);
   await client.request("DELETE", `/api/admin/v1/teams/${encodeURIComponent(teamId)}`, { body: { expectedRevision } });
   return success(json ? { deleted: true, teamId } : `已删除团队 ${teamId}`, json);
+}
+
+const STATUS_TEXT: Record<string, string> = {
+  waiting_for_account: "等待绑定账号", waiting_for_approval: "等待授权", waiting_for_input: "等待补充信息", queued: "排队中", running: "运行中",
+  completed: "已完成", failed: "失败", cancelled: "已取消", unknown: "未知", unavailable: "未知",
+};
+
+function positiveInt(options: ParsedOptions, flag: string): number | undefined {
+  const raw = options.values.get(flag);
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/u.test(raw) || Number(raw) < 1) throw new Error(`${flag} 必须是正整数`);
+  return Number(raw);
+}
+
+function targetText(target: any): string {
+  if (target?.kind === "member") return `成员 ${target.ref?.agentId ?? ""}`;
+  if (target?.kind === "field") return `字段 ${target.field}${target.ref ? `（${target.ref.agentId}）` : ""}`;
+  return "团队";
+}
+
+/** check / preview / run / runs / limits: the team commands that go through the signed-in personal routes. */
+async function teamPersonal(action: string, options: ParsedOptions, client: MyClient, context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  if (action === "limits") {
+    const limits = await client.request<any>("GET", "/api/auth/v1/teams/limits");
+    return success(json ? limits : [`每任务子调用数：${limits.maxChildrenPerTask}（上限 ${limits.ceilings?.maxChildrenPerTask}）`, `调用深度：${limits.maxDepth}（上限 ${limits.ceilings?.maxDepth}）`, `成员数上限：${limits.maxMembers}`].join("\n"), json);
+  }
+  const teamId = required(options, "--team");
+  const id = encodeURIComponent(teamId);
+  const readTeam = () => client.request<TeamView>("GET", `/api/admin/v1/teams/${id}`);
+  if (action === "check") {
+    const result = await client.request<any>("GET", `/api/auth/v1/teams/${id}/check`);
+    const code = result.status === "ready" ? 0 : 1;
+    if (json) return { code, stdout: JSON.stringify(result, null, 2), stderr: "" };
+    const label = { ready: "就绪", blocked: "被阻断", disabled: "已停用" } as Record<string, string>;
+    const lines = [`团队 ${teamId} 版本 ${result.revision}：${label[result.status] ?? result.status}`,
+      ...(result.blocking ?? []).map((item: any) => `  阻断 [${targetText(item.target)}] ${item.message}`),
+      ...(result.warnings ?? []).map((item: any) => `  提醒 [${targetText(item.target)}] ${item.message}`)];
+    return { code, stdout: lines.join("\n"), stderr: "" };
+  }
+  if (action === "preview") {
+    const revision = positiveInt(options, "--revision") ?? (await readTeam()).revision;
+    const preview = await client.request<any>("GET", `/api/auth/v1/teams/${id}/preview`, { query: { revision: String(revision) } });
+    if (json) return success(preview, true);
+    return success([`团队 ${teamId} 版本 ${preview.revision} 的指令预览`, "", `== 协调者 ${preview.coordinator.ref.agentId} ==`, preview.coordinator.text,
+      ...preview.members.flatMap((member: any) => ["", `== 成员 ${member.role}（${member.ref.agentId}）==`, member.text])].join("\n"), false);
+  }
+  if (action === "runs") {
+    const limit = positiveInt(options, "--limit") ?? 10;
+    const rows = await client.request<any[]>("GET", "/api/auth/v1/personal-tasks", { query: { teamId, limit: String(limit) } });
+    if (json) return success(rows, true);
+    if (rows.length === 0) return success("还没有运行记录", false);
+    return success(rows.map((row) => `${row.request.requestId}  ${STATUS_TEXT[row.status] ?? row.status}  ${new Date(row.request.createdAt).toLocaleString("zh-CN", { hour12: false })}  团队版本 ${row.request.team?.revision ?? "-"}`).join("\n"), false);
+  }
+  // run
+  const input = required(options, "--input");
+  const found = await readTeam();
+  const teamRevision = optionalRevision(options) ?? found.revision;
+  const agents = await client.request<any>("GET", "/api/auth/v1/agents");
+  const list: any[] = Array.isArray(agents) ? agents : agents.agents ?? [];
+  const coordinator = list.find((item) => item.ownerAccountId === found.coordinator.ownerAccountId && item.agentId === found.coordinator.agentId);
+  if (coordinator === undefined) throw new Error(`协调者 ${found.coordinator.ownerAccountId}/${found.coordinator.agentId} 当前不可用`);
+  const created = await client.request<any>("POST", "/api/auth/v1/personal-tasks", {
+    body: {
+      agent: { ownerAccountId: coordinator.ownerAccountId, agentId: coordinator.agentId, revision: coordinator.revision },
+      input, idempotencyKey: options.values.get("--idempotency-key") ?? crypto.randomUUID(), team: { teamId, revision: teamRevision },
+    },
+  });
+  const requestId = created.request.requestId as string;
+  const link = `${client.origin}/#tasks/${requestId}/collab`;
+  return success(json ? { ...created, consoleUrl: link } : [`已提交运行 ${requestId}`, `团队版本：${created.request.team?.revision ?? teamRevision}`, `控制台：${link}`].join("\n"), json);
 }
 
 // ---------- agents ----------
@@ -376,7 +448,7 @@ async function task(action: string | undefined, rest: readonly string[], context
   }
   if (action === "collaboration") {
     const value = await client.request<any>("GET", `${base}/collaboration`);
-    return success(json ? value : JSON.stringify(value, null, 2), json);
+    return success(json ? value : renderCollaboration(value), json);
   }
   if (action === "cancel") {
     await client.request("POST", `${base}/cancel`, { body: {} });
@@ -394,5 +466,26 @@ async function task(action: string | undefined, rest: readonly string[], context
 
 function renderTask(value: any): string {
   const request = value.request ?? value;
-  return [`${value.taskId ?? request.taskId ?? ""}  ${value.title ?? request.title ?? ""}`.trim(), `状态：${value.state ?? request.state ?? "未知"}  版本 ${request.revision ?? ""}`].join("\n");
+  const lines = [`${value.taskId ?? request.taskId ?? ""}  ${value.title ?? request.title ?? ""}`.trim(), `状态：${value.state ?? request.state ?? value.status ?? "未知"}  版本 ${request.revision ?? ""}`];
+  if (request.team) lines.push(`团队：${request.team.name}（${request.team.teamId}，版本 ${request.team.revision}）`);
+  if (value.attentionSource) lines.push(`需要处理的子任务：${value.attentionSource.agentName}（任务 ${value.attentionSource.taskId}，深度 ${value.attentionSource.depth}）`);
+  return lines.join("\n");
+}
+
+const PENDING_TEXT: Record<string, string> = { input_required: "等待补充信息", auth_required: "等待授权" };
+const CALL_STATE_TEXT: Record<string, string> = {
+  submitted: "已提交", running: "运行中", input_required: "等待补充信息", auth_required: "等待授权",
+  completed: "已完成", failed: "失败", cancelled: "已取消", unknown: "未知",
+};
+
+function renderCollaboration(detail: any): string {
+  const calls: any[] = detail.calls ?? [];
+  const children = calls.filter((call) => call.direction === "child");
+  if (children.length === 0) return "没有子任务";
+  // Depth is relative to the calling task, so indentation follows it.
+  const base = Math.min(...children.map((call) => call.depth));
+  return children.map((call) => {
+    const pending = PENDING_TEXT[call.state];
+    return `${"  ".repeat(Math.max(0, call.depth - base))}- ${call.targetAgentId}  ${CALL_STATE_TEXT[call.state] ?? call.state}${pending === undefined ? "" : `（${pending}）`}  任务 ${call.counterpartRequestId ?? "（尚未创建）"}`;
+  }).join("\n");
 }
