@@ -67,9 +67,9 @@ test("create, list, get, patch (partial policy, members replaced), CAS 409, dele
   expect(Object.keys(preview.body.members)).toEqual([b.agentId]);
   expect(preview.body.members[b.agentId]).toContain("担任「写作」");
 
-  expect((await call("DELETE", `/teams/${teamId}`)).status).toBe(200);
+  expect((await call("DELETE", `/teams/${teamId}`, { expectedRevision: 4 })).status).toBe(200);
   expect((await call("GET", `/teams/${teamId}`)).status).toBe(404);
-  expect((await call("DELETE", `/teams/${teamId}`)).status).toBe(404);
+  expect((await call("DELETE", `/teams/${teamId}`, { expectedRevision: 4 })).status).toBe(404);
   expect((await call("PATCH", `/teams/${teamId}`, { expectedRevision: 1, name: "x" })).status).toBe(404);
 });
 
@@ -90,4 +90,86 @@ test("validation: foreign or unknown coordinator, unknown own member, schema err
   const without = await call("POST", "/teams", { name: "Solo", coordinator: ok });
   expect(without.status).toBe(201);
   expect(without.body.members).toEqual([]);
+});
+
+test("DELETE needs a JSON body with expectedRevision: missing is 400, stale is 409, current deletes", async () => {
+  const { call, agent } = await worker();
+  const c = await agent("协调");
+  const created = await call("POST", "/teams", { name: "D", coordinator: { ownerAccountId: OWNER, agentId: c.agentId } });
+  const teamId = created.body.teamId as string;
+  const missing = await call("DELETE", `/teams/${teamId}`);
+  expect(missing.status).toBe(400);
+  expect(missing.body).toMatchObject({ code: "invalid_request", message: "删除团队需要 expectedRevision" });
+  expect((await call("DELETE", `/teams/${teamId}`, { expectedRevision: 0 })).status).toBe(400);
+  expect((await call("DELETE", `/teams/${teamId}`, {})).status).toBe(400);
+  const stale = await call("DELETE", `/teams/${teamId}`, { expectedRevision: 7 });
+  expect(stale.status).toBe(409);
+  expect(stale.body).toMatchObject({ code: "revision_conflict", currentRevision: 1 });
+  expect((await call("GET", `/teams/${teamId}`)).status).toBe(200);
+  expect((await call("DELETE", `/teams/${teamId}`, { expectedRevision: 1 })).status).toBe(200);
+  expect((await call("DELETE", `/teams/${teamId}`, { expectedRevision: 1 })).status).toBe(404);
+});
+
+test("dryRun validates and classifies without writing, for create and patch", async () => {
+  const { call, agent } = await worker();
+  const [c, a] = [await agent("协调"), await agent("研究")];
+  const coordinator = { ownerAccountId: OWNER, agentId: c.agentId };
+  const dry = await call("POST", "/teams?dryRun=1", { name: "Dry", coordinator, members: [{ ref: { ownerAccountId: OWNER, agentId: a.agentId }, role: "研究" }], policy: { restrictCalls: false } });
+  expect(dry.status).toBe(200);
+  expect(dry.body).toMatchObject({ dryRun: true, before: null, after: { name: "Dry", policy: { restrictCalls: false } } });
+  expect(dry.body.items.map((item: any) => [item.key, item.tier])).toContainEqual(["policy~:restrictCalls", "confirm"]);
+  expect((await call("GET", "/teams")).body).toEqual([]);
+  // Validation still applies on a dry run.
+  expect((await call("POST", "/teams?dryRun=1", { name: "T", coordinator: { ownerAccountId: OWNER, agentId: "missing" } })).body.code).toBe("team_coordinator_invalid");
+
+  const created = await call("POST", "/teams", { name: "Real", coordinator });
+  const teamId = created.body.teamId as string;
+  const patch = await call("PATCH", `/teams/${teamId}?dryRun=1`, { expectedRevision: 1, name: "Renamed", policy: { allowMemberToMember: true } });
+  expect(patch.status).toBe(200);
+  expect(patch.body.before).toMatchObject({ name: "Real", revision: 1 });
+  expect(patch.body.after).toMatchObject({ name: "Renamed", policy: { allowMemberToMember: true, restrictCalls: true } });
+  expect(patch.body.items.map((item: any) => [item.key, item.tier])).toEqual([["name", "direct"], ["policy~:allowMemberToMember", "confirm"]]);
+  expect((await call("GET", `/teams/${teamId}`)).body).toMatchObject({ name: "Real", revision: 1 });
+  // A dry run honors CAS too.
+  const stale = await call("PATCH", `/teams/${teamId}?dryRun=1`, { expectedRevision: 9, name: "x" });
+  expect(stale.status).toBe(409);
+  expect(stale.body.code).toBe("revision_conflict");
+});
+
+test("widening the call policy needs acknowledgement by key; narrowing and other edits are direct", async () => {
+  const { call, agent } = await worker();
+  const c = await agent("协调");
+  const coordinator = { ownerAccountId: OWNER, agentId: c.agentId };
+  // Create with a widened policy.
+  const refused = await call("POST", "/teams", { name: "W", coordinator, policy: { restrictCalls: false } });
+  expect(refused.status).toBe(409);
+  expect(refused.body.code).toBe("confirmation_required");
+  expect(refused.body.items.find((item: any) => item.tier === "confirm").key).toBe("policy~:restrictCalls");
+  expect((await call("GET", "/teams")).body).toEqual([]);
+  expect((await call("POST", "/teams", { name: "W", coordinator, policy: { restrictCalls: false }, acknowledged: ["policy~:allowMemberToMember"] })).status).toBe(400);
+  const created = await call("POST", "/teams", { name: "W", coordinator, policy: { restrictCalls: false }, acknowledged: ["policy~:restrictCalls"] });
+  expect(created.status).toBe(201);
+  const teamId = created.body.teamId as string;
+
+  // Narrowing back is direct.
+  const narrowed = await call("PATCH", `/teams/${teamId}`, { expectedRevision: 1, policy: { restrictCalls: true } });
+  expect(narrowed.status).toBe(200);
+
+  // Widening again, and member-to-member, need acks.
+  const widen = { expectedRevision: 2, policy: { restrictCalls: false, allowMemberToMember: true } };
+  const need = await call("PATCH", `/teams/${teamId}`, widen);
+  expect(need.status).toBe(409);
+  expect(need.body.code).toBe("confirmation_required");
+  expect(need.body.items.filter((item: any) => item.tier === "confirm").map((item: any) => item.key).sort()).toEqual(["policy~:allowMemberToMember", "policy~:restrictCalls"]);
+  const partial = await call("PATCH", `/teams/${teamId}`, { ...widen, acknowledged: ["policy~:restrictCalls"] });
+  expect(partial.status).toBe(409);
+  expect((await call("GET", `/teams/${teamId}`)).body.revision).toBe(2);
+  const blanket = await call("PATCH", `/teams/${teamId}`, { ...widen, acknowledged: ["policy~:restrictCalls", "policy~:allowMemberToMember", "name"] });
+  expect(blanket.status).toBe(400);
+  expect(blanket.body.code).toBe("team_ack_invalid");
+  const ok = await call("PATCH", `/teams/${teamId}`, { ...widen, acknowledged: ["policy~:restrictCalls", "policy~:allowMemberToMember"] });
+  expect(ok.status).toBe(200);
+  expect(ok.body).toMatchObject({ revision: 3, policy: { restrictCalls: false, allowMemberToMember: true } });
+  // A non-policy edit while already wide needs no ack.
+  expect((await call("PATCH", `/teams/${teamId}`, { expectedRevision: 3, name: "W2" })).status).toBe(200);
 });

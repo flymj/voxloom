@@ -141,7 +141,7 @@ export async function saveTeam(request: TeamRequest, original: TeamRecord | null
     throw cause;
   }
 }
-export async function deleteTeam(request: TeamRequest, team: TeamRecord): Promise<void> { await request("/teams/" + encodeURIComponent(team.teamId), { method: "DELETE" }); }
+export async function deleteTeam(request: TeamRequest, team: TeamRecord): Promise<void> { await request("/teams/" + encodeURIComponent(team.teamId), { method: "DELETE", body: { expectedRevision: team.revision } }); }
 
 export interface TeamPreview { coordinator: string; members: Record<string, string> }
 export async function loadPreview(request: TeamRequest, teamId: string): Promise<TeamPreview> {

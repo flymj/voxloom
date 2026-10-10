@@ -13,6 +13,7 @@ import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
+import { DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { buildPersonalAgentRun, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
@@ -241,6 +242,8 @@ export interface PersonalToolsServiceOptions {
   invokeAgentSkills?: InvokeAgentSkills;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
+  /** The administrator's global agent_call limits, read per use; absent: {@link DEFAULT_AGENT_CALL_LIMITS}. */
+  callLimits?: () => { maxChildrenPerTask: number; maxDepth: number };
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
   agentCalls?: { callableAgents: (userId: string, parent: { ownerAccountId: string; agentId: string }) => Array<CallableAgent>;
     /** Team limits of a coordinator (only ever tighten the global defaults); absent: global limits. */
@@ -433,6 +436,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #traces: PersonalTraceStore | null;
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
+  readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
   readonly #teamFor: ((parent: { ownerAccountId: string; agentId: string }) => PersonalTeamContext | null) | null;
   readonly #a2a: A2aCallAdapter | null = null;
   readonly #artifacts: ArtifactStore | null = null;
@@ -450,6 +454,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#traces = traces;
     this.#isUserEnabled = options.isUserEnabled;
     this.#teamFor = options.agentCalls?.teamFor ?? null;
+    this.#callLimits = options.callLimits ?? (() => DEFAULT_AGENT_CALL_LIMITS);
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
     this.#updateAgent = options.updateAgent;
@@ -518,7 +523,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
       if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
       this.#agentCalls = new AgentCallCoordinator({
-        store: this.#store.collaboration(), callableAgents: callable, ...(options.agentCalls.limitsFor === undefined ? {} : { limitsFor: options.agentCalls.limitsFor }), ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
+        store: this.#store.collaboration(), callableAgents: callable, globalLimits: this.#callLimits, ...(options.agentCalls.limitsFor === undefined ? {} : { limitsFor: options.agentCalls.limitsFor }), ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
           issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
         startChild: async ({ userId, parent, callId, target, message, requestId }) => {
@@ -1064,6 +1069,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // A failing team lookup must never block the run: the Agent then simply runs without the team section.
       let teamContext: PersonalTeamContext | null = null;
       try { teamContext = this.#teamFor?.({ ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }) ?? null; } catch { teamContext = null; }
+      if (teamContext !== null) { try { teamContext = { ...teamContext, limits: this.#callLimits() }; } catch { /* defaults apply */ } }
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
         agent: request.agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.

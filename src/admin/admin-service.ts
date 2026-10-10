@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   agentTeamCreateSchema,
+  type AgentTeamCreate,
   channelConnectionIdentity,
   normalizePzoneBaseUrl,
   type AgentCreateInput,
@@ -16,6 +17,7 @@ import {
   ASSISTANT_FIELDS, classifyAgentChange, confirmationKeys, patchFromDefinition,
   type AgentChangeItem, type AgentLike,
 } from "./agent-change.ts";
+import { classifyTeamChange } from "./team-change.ts";
 import {
   ASSISTANT_SYSTEM_PROMPT, buildAssistantMessage, interpretAssistantOutput,
   type AssistantKnowledgeBase, type AssistantMessage, type AssistantOutcome,
@@ -170,8 +172,10 @@ export class AdminRevisionConflictError extends Error {
 /** Fixed-code 400 for a team whose coordinator or own-account member cannot be used. */
 export class AdminTeamError extends Error {
   readonly status = 400;
-  constructor(readonly code: "team_coordinator_invalid" | "team_member_invalid") {
-    super(code === "team_coordinator_invalid" ? "The coordinator must be an enabled local Agent of this account." : "A team member of this account must be an existing Agent.");
+  constructor(readonly code: "team_coordinator_invalid" | "team_member_invalid" | "team_ack_invalid") {
+    super(code === "team_coordinator_invalid" ? "The coordinator must be an enabled local Agent of this account."
+      : code === "team_member_invalid" ? "A team member of this account must be an existing Agent."
+      : "Every acknowledgement must name a confirm-tier change of this exact request (no blanket acknowledgements).");
     this.name = "AdminTeamError";
   }
 }
@@ -506,20 +510,57 @@ export class AdminService {
 
   team(teamId: string): AgentTeam { return this.#registry.getTeam(teamId) ?? notFound("Team"); }
 
-  createTeam(input: AgentTeamCreateInput): AgentTeam {
-    const parsed = agentTeamCreateSchema.parse(input);
-    this.#assertTeamRefs(parsed.coordinator, parsed.members);
-    return this.#registry.createTeam(parsed);
+  /** Rejects an acknowledgement that does not name a confirm-tier item of this exact change (no blanket acks), then any unacknowledged one. */
+  #assertTeamAcks(items: AgentChangeItem[], acknowledged: readonly string[]): void {
+    const valid = new Set(confirmationKeys(items));
+    if (acknowledged.some(key => !valid.has(key))) throw new AdminTeamError("team_ack_invalid");
+    if (items.some(item => item.tier === "confirm" && !acknowledged.includes(item.key))) throw new AdminConfirmationRequiredError(items);
   }
 
-  updateTeam(teamId: string, expectedRevision: number, patch: Partial<AgentTeamCreateInput>): AgentTeam {
-    this.team(teamId);
-    this.#assertTeamRefs(patch.coordinator, patch.members ?? []);
+  /** The full team a patch produces, merged exactly as Registry.updateTeam merges it (omitted fields keep their stored value). */
+  #resolveTeamPatch(current: AgentTeam, patch: Partial<AgentTeamCreateInput>): AgentTeamCreate {
+    return agentTeamCreateSchema.parse({
+      name: patch.name ?? current.name, description: patch.description ?? current.description, enabled: patch.enabled ?? current.enabled,
+      coordinator: patch.coordinator ?? current.coordinator, members: patch.members ?? current.members,
+      policy: patch.policy === undefined ? current.policy : { ...current.policy, ...patch.policy },
+      instructionsAddendum: patch.instructionsAddendum ?? current.instructionsAddendum,
+    });
+  }
+
+  /**
+   * Full validation of a create (`teamId` undefined) or update without writing: schema, references, the revision check and
+   * the confirmation classification. The routes' `?dryRun=1` and the real writers share it.
+   */
+  previewTeamChange(input: { teamId?: string; expectedRevision?: number; value: Partial<AgentTeamCreateInput> }):
+    { dryRun: true; before: AgentTeam | null; after: AgentTeamCreate; items: AgentChangeItem[] } {
+    if (input.teamId === undefined) {
+      const after = agentTeamCreateSchema.parse(input.value);
+      this.#assertTeamRefs(after.coordinator, after.members);
+      return { dryRun: true, before: null, after, items: classifyTeamChange(null, after) };
+    }
+    const before = this.team(input.teamId);
+    if (input.expectedRevision !== undefined && before.revision !== input.expectedRevision) throw new AdminRevisionConflictError(before.revision);
+    this.#assertTeamRefs(input.value.coordinator, input.value.members ?? []);
+    const after = this.#resolveTeamPatch(before, input.value);
+    return { dryRun: true, before, after, items: classifyTeamChange(before, after) };
+  }
+
+  createTeam(input: AgentTeamCreateInput, acknowledged: readonly string[] = []): AgentTeam {
+    const { after, items } = this.previewTeamChange({ value: input });
+    this.#assertTeamAcks(items, acknowledged);
+    return this.#registry.createTeam(after);
+  }
+
+  updateTeam(teamId: string, expectedRevision: number, patch: Partial<AgentTeamCreateInput>, acknowledged: readonly string[] = []): AgentTeam {
+    const { items } = this.previewTeamChange({ teamId, expectedRevision, value: patch });
+    this.#assertTeamAcks(items, acknowledged);
     return revisionChecked(() => this.#registry.updateTeam(teamId, expectedRevision, patch), () => this.team(teamId).revision);
   }
 
-  deleteTeam(teamId: string): void {
-    if (!this.#registry.deleteTeam(teamId)) notFound("Team");
+  /** Compare-and-swap delete: a stale revision is a conflict, an unknown team is not found. */
+  deleteTeam(teamId: string, expectedRevision: number): void {
+    this.team(teamId);
+    revisionChecked(() => this.#registry.deleteTeam(teamId, expectedRevision), () => this.#registry.getTeam(teamId)?.revision ?? 0);
   }
 
   /** The exact team text a run would receive (coordinator and each member), for the Console preview. */
@@ -2341,6 +2382,7 @@ export class AdminService {
     codingBriefTimeoutMs?: number | undefined;
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
+    agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   }): VoxLoomSettings {
     const next = writeSettings(this.#requirePaths(), patch);
     this.#knowloomBridge = null;

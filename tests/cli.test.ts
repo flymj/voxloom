@@ -249,6 +249,22 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+test("config set carries the global agent call limits", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-call-limits-"));
+  roots.push(dataDir);
+  expect((await runCli(["--data-dir", dataDir, "init", "--json"])).code).toBe(0);
+  const shown = await runCli(["--data-dir", dataDir, "config", "show", "--json"]);
+  expect(JSON.parse(shown.stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 6, maxDepth: 2 });
+  const set = await runCli(["--data-dir", dataDir, "config", "set", "--agent-call-max-children", "10", "--agent-call-max-depth", "3", "--json"]);
+  expect(set.code).toBe(0);
+  expect(JSON.parse(set.stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 10, maxDepth: 3 });
+  const partial = await runCli(["--data-dir", dataDir, "config", "set", "--agent-call-max-depth", "1", "--json"]);
+  expect(JSON.parse(partial.stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 10, maxDepth: 1 });
+  expect((await runCli(["--data-dir", dataDir, "config", "set", "--agent-call-max-children", "13", "--json"])).code).not.toBe(0);
+  expect((await runCli(["--data-dir", dataDir, "config", "set", "--agent-call-max-depth", "x", "--json"])).code).not.toBe(0);
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "config", "show", "--json"])).stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 10, maxDepth: 1 });
+});
+
 test("initializes and creates two distinct Agents", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-"));
   roots.push(dataDir);

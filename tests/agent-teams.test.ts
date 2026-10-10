@@ -25,8 +25,9 @@ test("domain refinements: coordinator not a member, unique members and roles, bo
   expect(() => agentTeamCreateSchema.parse({ ...base, members: [member("a", "一"), member("a", "二")] })).toThrow();
   expect(() => agentTeamCreateSchema.parse({ ...base, members: [member("a", "同名"), member("b", "同名")] })).toThrow();
   expect(() => agentTeamCreateSchema.parse({ ...base, members: Array.from({ length: 13 }, (_, i) => member(`m${i}`, `r${i}`)) })).toThrow();
-  expect(() => agentTeamCreateSchema.parse({ ...base, policy: { maxChildrenPerTask: 4 } })).toThrow(); // global ceiling is 3
-  expect(() => agentTeamCreateSchema.parse({ ...base, policy: { maxDepth: 3 } })).toThrow();
+  expect(() => agentTeamCreateSchema.parse({ ...base, policy: { maxChildrenPerTask: 13 } })).toThrow(); // hard ceiling is 12
+  expect(() => agentTeamCreateSchema.parse({ ...base, policy: { maxDepth: 5 } })).toThrow(); // hard ceiling is 4
+  expect(agentTeamCreateSchema.parse({ ...base, policy: { maxChildrenPerTask: 12, maxDepth: 4 } }).policy).toMatchObject({ maxChildrenPerTask: 12, maxDepth: 4 });
   expect(() => agentTeamCreateSchema.parse({ ...base, coordinator: { ownerAccountId: "nope", agentId: "c" } })).toThrow();
 });
 
@@ -51,8 +52,12 @@ test("registry: create, get, list, CAS update with wholesale member replacement,
   expect(registry.teamsCoordinatedBy(undefined, "c")).toHaveLength(1);
   expect(registry.teamsWithMember(ref("d", U2))).toHaveLength(1);
   expect(registry.teamsWithMember(ref("a"))).toHaveLength(0);
-  expect(registry.deleteTeam(team.teamId)).toBe(true);
-  expect(registry.deleteTeam(team.teamId)).toBe(false);
+  // Delete is a compare-and-swap: a stale revision or an unknown team throws and deletes nothing.
+  expect(() => registry.deleteTeam(team.teamId, 1)).toThrow(RevisionConflictError);
+  expect(registry.getTeam(team.teamId)).not.toBeNull();
+  registry.deleteTeam(team.teamId, 2);
+  expect(registry.getTeam(team.teamId)).toBeNull();
+  expect(() => registry.deleteTeam(team.teamId, 2)).toThrow(RevisionConflictError);
 });
 
 test("migrates a v59 registry to v60 and the new tables accept teams", () => {
@@ -106,4 +111,31 @@ test("narrowCallables and renderTeamInstruction are pure over the team", () => {
   const text = renderTeamInstruction(team, "coordinator", undefined, { [`${U1}/a`]: "小研" });
   for (const needle of ["团队工作流：PM", "角色「研究」", "小研", "角色「写作」", "data", "artifacts", "handoff", "最多 2 次子调用", "深度最多 2 层", "ADD\n多行"]) expect(text).toContain(needle);
   expect(renderTeamInstruction(team, "member", "研究")).toBe("你在团队「PM」中担任「研究」：研究职责\n结果和产物交回协调者，不要自行调用其他成员。");
+});
+
+test("narrowCallables: roster summary keeps capability and team duty apart, both coordinator branches annotate members", () => {
+  const registry = open(join(tmp("voxloom-teams-roster-"), "registry.sqlite"));
+  const inherit = { ...member("a", "研究"), brief: "" };
+  const team = registry.createTeam({ name: "PM", coordinator: ref("c"), members: [inherit, member("b", "写作")] });
+  const lookup = { coordinatorTeam: (o: string, a: string) => registry.teamsCoordinatedBy(o, a)[0] ?? null, memberTeams: (r: { ownerAccountId: string; agentId: string }) => registry.teamsWithMember(r) };
+  const all = ["a", "b", "z"].map(agentId => ({ ownerAccountId: U1, agentId, summary: `${agentId}能力` }));
+  const restricted = narrowCallables(all, ref("c"), lookup);
+  expect(restricted.map(x => [x.agentId, x.summary, x.role])).toEqual([["a", "能力：a能力", "研究"], ["b", "能力：b能力；本队职责：写作职责", "写作"]]);
+  registry.updateTeam(team.teamId, 1, { policy: { restrictCalls: false } });
+  const open_ = narrowCallables(all, ref("c"), lookup);
+  expect(open_.map(x => x.agentId)).toEqual(["a", "b", "z"]);
+  expect(open_[1]).toMatchObject({ summary: "能力：b能力；本队职责：写作职责", role: "写作", whenToCall: "", suggestedWaitSeconds: null });
+  expect(open_[2]).toEqual(all[2]!); // a non-member row is untouched
+  const long = [{ ownerAccountId: U1, agentId: "b", summary: "长".repeat(500) }];
+  const [row] = narrowCallables(long, ref("c"), lookup);
+  expect(Array.from(row!.summary).length).toBeLessThanOrEqual(400);
+});
+
+test("renderTeamInstruction prints the effective limits: min(team, global, ceiling)", () => {
+  const registry = open(join(tmp("voxloom-teams-limits-"), "registry.sqlite"));
+  const team = registry.createTeam({ name: "PM", coordinator: ref("c"), members: [member("a", "研究")], policy: { maxChildrenPerTask: 5 } });
+  const text = renderTeamInstruction(team, "coordinator", undefined, {}, { maxChildrenPerTask: 8, maxDepth: 3 });
+  expect(text).toContain("最多 5 次子调用");
+  expect(text).toContain("深度最多 3 层");
+  expect(renderTeamInstruction(team, "coordinator")).toContain("深度最多 2 层"); // defaults
 });

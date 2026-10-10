@@ -10,6 +10,7 @@
  *    bodies leave (body.start/delta/reset never do), questions become INPUT_REQUIRED, approvals become AUTH_REQUIRED.
  * Wire errors are the SDK's fixed ones; tokens, request ids and user ids never appear in a message.
  */
+import { publicCapabilitySummary } from "../agent-capability.ts";
 import { createHash } from "node:crypto";
 import { Role, Task, TaskState } from "@a2a-js/sdk";
 import type { AgentCard, Message, Part } from "@a2a-js/sdk";
@@ -457,7 +458,7 @@ export class A2aInboundServer {
   }
 
   #cardOf(agentId: string, view: PersonalAgentView): AgentCard {
-    const description = view.serviceProfile?.intro || view.serviceProfile?.tagline || "";
+    const description = publicCapabilitySummary(view.serviceProfile);
     return {
       name: view.name, description, version: String(view.revision), provider: undefined, documentationUrl: undefined,
       supportedInterfaces: [{ url: `${this.#options.origin}/a2a/agents/${agentId}`, protocolBinding: "JSONRPC", protocolVersion: "1.0", tenant: "" }],

@@ -3277,12 +3277,12 @@ export class Registry {
     }).immediate();
   }
 
-  deleteTeam(teamId: string): boolean {
-    // Existence is read first: a cascaded member delete would inflate `changes`.
-    return this.db.transaction(() => {
-      if (this.db.query("SELECT 1 FROM agent_teams WHERE team_id=?").get(teamId) === null) return false;
-      this.db.query("DELETE FROM agent_teams WHERE team_id=?").run(teamId);
-      return true;
+  /** Compare-and-swap on `revision`; a stale or unknown team throws RevisionConflictError and nothing is deleted. */
+  deleteTeam(teamId: string, expectedRevision: number): void {
+    this.db.transaction(() => {
+      const current = this.getTeam(teamId);
+      if (current === null || current.revision !== expectedRevision) throw new RevisionConflictError(`team ${teamId} revision conflict`);
+      this.db.query("DELETE FROM agent_teams WHERE team_id=? AND revision=?").run(teamId, expectedRevision);
     }).immediate();
   }
 

@@ -55,7 +55,7 @@ describe("协作团队列表", () => {
     await click(h, "删除 PM 团队"); expect(writes(h)).toHaveLength(0);
     await click(h, "取消"); expect(writes(h)).toHaveLength(0);
     await click(h, "删除 PM 团队"); await click(h, "确认删除");
-    expect(writes(h)).toEqual([{ path: "/teams/" + TEAM, options: { method: "DELETE" } }]); h.dispose();
+    expect(writes(h)).toEqual([{ path: "/teams/" + TEAM, options: { method: "DELETE", body: { expectedRevision: 2 } } }]); h.dispose();
   });
 });
 
