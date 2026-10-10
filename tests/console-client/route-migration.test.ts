@@ -102,6 +102,22 @@ describe("navigation convergence", () => {
     h.history.forward(); await tick(); expect(h.document.activeElement === h.button(label!)).toBe(true);
   });
 
+  test("focused flat configuration navigation survives Agent-editor and resource transitions", async () => {
+    const h = await harness(); await h.login();
+    const incoming = h.button("入站连接"); incoming.focus(); incoming.click(); await tick();
+    expect(incoming.isConnected).toBe(false);
+    expect(h.document.activeElement === h.button("入站连接")).toBe(true);
+    const agents = h.button("Agents"); agents.focus(); agents.click(); await tick();
+    expect(agents.isConnected).toBe(false);
+    expect(h.location.hash).toBe("#agents/" + encodeURIComponent(fakeAgent().agentId) + "/edit");
+    expect(h.document.activeElement === h.button("Agents")).toBe(true);
+    expect(h.document.activeElement?.getAttribute("aria-current")).toBe("page");
+    const returning = h.button("入站连接"); returning.focus(); returning.click(); await tick();
+    expect(returning.isConnected).toBe(false);
+    expect(h.document.activeElement === h.button("入站连接")).toBe(true);
+    expect(h.document.activeElement?.getAttribute("aria-current")).toBe("page");
+  });
+
   test("a destination without secondary navigation gets a focused heading only from a focused secondary origin", async () => {
     const h = await operatorHarness(); h.location.hash = "#health"; await tick(); h.button("运行记录").focus();
     h.location.hash = "#unknown"; await tick();
@@ -258,7 +274,8 @@ describe("navigation convergence", () => {
   test("same-root Save-and-leave keeps the authored editor mounted until its write settles", async () => {
     const gate = deferred<Response>();
     const h = await harness({ catalog: { providers: { p: { label: "Provider" } }, catalog: {} }, transport: (path, init) => path.endsWith("/models/providers/p") && init.method === "PUT" ? gate.promise : undefined });
-    await h.login(); h.location.hash = "#settings"; await tick(); h.button("编辑供应商 p").click(); await tick();
+    await h.login(); const initialHistory = h.history.entries.map(entry => entry.hash);
+    h.location.hash = "#settings"; await tick(); h.button("编辑供应商 p").click(); await tick();
     h.input("provider-label", "Saved model draft");
     const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "settings")!;
     const tab = h.button("入站连接"); tab.focus(); tab.click(); await tick(); expect(page.isConnected).toBe(true);
@@ -273,7 +290,7 @@ describe("navigation convergence", () => {
     expect(h.location.hash).toBe("#resources/connections"); expect(mounted(h)).toEqual(["connections"]); expect(page.isConnected).toBe(false);
     expect(h.document.activeElement?.isConnected).toBe(true); expect(h.document.activeElement === h.button("入站连接")).toBe(true);
     expect(h.calls.filter(call => call.init.method === "PUT")).toHaveLength(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#resources/models", "#resources/connections"]);
+    expect(h.history.entries.map(entry => entry.hash)).toEqual([...initialHistory, "#resources/models", "#resources/connections"]);
     h.history.back(); await tick(); expect(mounted(h)).toEqual(["settings"]);
     h.history.forward(); await tick(); expect(mounted(h)).toEqual(["connections"]);
   });

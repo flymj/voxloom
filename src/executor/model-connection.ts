@@ -12,6 +12,7 @@
  * those at the relay for the duration of `RuntimeHost.start`.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { forwardModelResponseBody } from "../runtime/model-response-body.ts";
 
 export interface ModelRelay {
   /** Loopback origin the Runtime should treat as the LLM proxy. */
@@ -34,7 +35,7 @@ export interface ModelRelayOptions {
 /** Same rule the parent applies before sending: http, loopback host, explicit port, no path. */
 export const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}$/u;
 const ROUTE = /^\/(?:p|u)\/[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._\-/]*$/u;
-const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "anthropic-version", "anthropic-beta"];
+const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", "x-opencode-session"];
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", "x-request-id", "request-id"];
 
 const fail = (status: number, code: string): Response => Response.json({ error: { message: code, type: "relay_error" } }, { status });
@@ -89,7 +90,7 @@ export function startModelRelay(options: ModelRelayOptions): ModelRelay {
       if (response.status >= 300 && response.status < 400) return fail(502, "model_proxy_redirected");
       const out = new Headers();
       for (const name of FORWARDED_RESPONSE_HEADERS) { const value = response.headers.get(name); if (value !== null) out.set(name, value); }
-      return new Response(response.body, { status: response.status, statusText: response.statusText, headers: out });
+      return new Response(forwardModelResponseBody(response), { status: response.status, statusText: response.statusText, headers: out });
     },
   });
   server.unref();

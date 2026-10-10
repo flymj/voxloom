@@ -1,7 +1,9 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { llmGateway } from "@aerie/agent-core";
 
+import { forwardModelResponseBody } from "../runtime/model-response-body.ts";
 import { readProvisionsRoot, type ProviderProvision } from "../config/provisions.ts";
 import { PRIVATE_MODEL_ROUTES, resolvePrivateModelUpstream, type PrivateModelRoute } from "../accounts/private-model-route.ts";
 
@@ -16,8 +18,16 @@ export const LLM_PROXY_ENVIRONMENT = Object.freeze({
  */
 export interface PrivateModelGrant {
   principal: string;
-  route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model">;
+  route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model">
+    & Partial<Pick<PrivateModelRoute, "requestProfile">>;
 }
+
+export interface LlmProxyOptions {
+  /** Internal transport seam for local upstream tests. */
+  fetchImpl?: typeof fetch;
+}
+
+type ActivePrivateModelGrant = PrivateModelGrant & { requestProfile: llmGateway.ProviderRequestProfile };
 
 export interface LlmProxyHandle {
   readonly url: string;
@@ -104,26 +114,36 @@ function matchesRoute(suffix: string, route: string): boolean {
 }
 
 const FORWARDED_REQUEST_HEADERS = new Set(["content-type", "accept"]);
+const ZEN_REQUEST_HEADERS = new Set(["user-agent", "x-opencode-session"]);
 const FORWARDED_RESPONSE_HEADERS = new Set([
   "content-type", "retry-after", "x-request-id", "request-id",
 ]);
 
-function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string | null): Headers {
+function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string | null, profile: llmGateway.ProviderRequestProfile): Headers {
   const result = new Headers();
   for (const [name, value] of headers.entries()) {
-    if (!FORWARDED_REQUEST_HEADERS.has(name)) continue;
+    if (!FORWARDED_REQUEST_HEADERS.has(name) && !(profile === "opencode-zen" && ZEN_REQUEST_HEADERS.has(name))) continue;
     result.set(name, value);
   }
   if (upstreamValue !== null) result.set(upstreamKey, upstreamValue);
   return result;
 }
 
-export function startLlmProxy(root: string): LlmProxyHandle {
+function requestMatchesProfile(headers: Headers, profile: llmGateway.ProviderRequestProfile): boolean {
+  const userAgent = headers.get("user-agent") ?? "";
+  const zenSession = llmGateway.isZenFreeTierSession(headers.get("x-opencode-session"));
+  return profile === "opencode-zen"
+    ? userAgent === llmGateway.ZEN_FREE_TIER_USER_AGENT && zenSession
+    : !userAgent.toLowerCase().startsWith("opencode/") && !zenSession;
+}
+
+export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmProxyHandle {
   const previous = liveProxies.get(root);
   if (previous !== undefined) void previous.stop();
   const secret = readSecret(root);
   const tokens = readTokens(root);
-  const privateGrants = new Map<string, PrivateModelGrant>();
+  const privateGrants = new Map<string, ActivePrivateModelGrant>();
+  const doFetch = options.fetchImpl ?? fetch;
   const mint = (userId: string) =>
     createHmac("sha256", secret).update(`${PURPOSE}:${userId}:${randomBytes(16).toString("hex")}`).digest("hex");
 
@@ -152,6 +172,7 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         } catch {
           return jsonError(500, "Private model configuration unavailable");
         }
+        if (upstream.requestProfile !== grant.requestProfile) return jsonError(409, "model_request_profile_mismatch");
         if (request.method === "GET" && MODEL_LIST_SUFFIXES.has(suffix)) {
           return Response.json({ object: "list", data: [{ id: grant.route.model, object: "model" }] });
         }
@@ -173,6 +194,10 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         } catch {
           return jsonError(500, "Private model configuration unavailable");
         }
+        if (upstream.requestProfile !== grant.requestProfile || !requestMatchesProfile(request.headers, upstream.requestProfile)) {
+          return jsonError(409, "model_request_profile_mismatch");
+        }
+        if (!matchesRoute(suffix, ALLOWED_ROUTES[upstream.apiFormat])) return jsonError(404, "Unknown proxy route");
         let requestedModel: unknown;
         try {
           requestedModel = (JSON.parse(Buffer.from(buffer).toString("utf8")) as { model?: unknown }).model;
@@ -192,10 +217,11 @@ export function startLlmProxy(root: string): LlmProxyHandle {
           request.headers,
           anthropic ? "x-api-key" : "authorization",
           upstream.apiKey === "" ? null : anthropic ? upstream.apiKey : `Bearer ${upstream.apiKey}`,
+          upstream.requestProfile,
         );
         let response: Response;
         try {
-          response = await fetch(upstreamUrl, {
+          response = await doFetch(upstreamUrl, {
             method: request.method,
             headers,
             body: buffer,
@@ -212,7 +238,7 @@ export function startLlmProxy(root: string): LlmProxyHandle {
           if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
           headersOut.set(name, value);
         }
-        return new Response(response.body, { status: response.status, statusText: response.statusText, headers: headersOut });
+        return new Response(forwardModelResponseBody(response), { status: response.status, statusText: response.statusText, headers: headersOut });
       }
 
       const match = /^\/p\/([A-Za-z0-9._-]{1,128})(\/.*)?$/.exec(url.pathname);
@@ -241,6 +267,16 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         return jsonError(413, "Request body too large or incomplete");
       }
       if (!(userId in tokens)) return jsonError(401, "Invalid proxy token");
+      // Configuration can change while a large completion body is uploading.
+      try {
+        provider = readProvisionsRoot(root).providers.find((item) => item.providerId === providerId);
+      } catch {
+        return jsonError(500, "Platform provisions unavailable");
+      }
+      if (provider === undefined) return jsonError(404, `Unknown shared provider ${providerId}`);
+      const profile = llmGateway.resolveProviderRequestProfile({ base_url: provider.baseUrl });
+      if (!requestMatchesProfile(request.headers, profile)) return jsonError(409, "model_request_profile_mismatch");
+      if (!matchesRoute(suffix, ALLOWED_ROUTES[provider.apiFormat])) return jsonError(404, "Unknown proxy route");
       let requestedModel: unknown;
       try {
         requestedModel = (JSON.parse(Buffer.from(buffer).toString("utf8")) as { model?: unknown }).model;
@@ -267,10 +303,11 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         request.headers,
         anthropic ? "x-api-key" : "authorization",
         provider.apiKey === "" ? null : anthropic ? provider.apiKey : `Bearer ${provider.apiKey}`,
+        profile,
       );
       let response: Response;
       try {
-        response = await fetch(upstream, {
+        response = await doFetch(upstream, {
           method: request.method,
           headers,
           body: buffer,
@@ -287,7 +324,7 @@ export function startLlmProxy(root: string): LlmProxyHandle {
         if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
         headersOut.set(name, value);
       }
-      return new Response(response.body, { status: response.status, statusText: response.statusText, headers: headersOut });
+      return new Response(forwardModelResponseBody(response), { status: response.status, statusText: response.statusText, headers: headersOut });
     },
   });
 
@@ -312,7 +349,10 @@ export function startLlmProxy(root: string): LlmProxyHandle {
     },
     grantPrivateModel(grant: PrivateModelGrant): string {
       const grantId = randomBytes(24).toString("base64url");
-      privateGrants.set(grantId, grant);
+      const requestProfile = llmGateway.resolveProviderRequestProfile({
+        request_profile: grant.route.requestProfile ?? resolvePrivateModelUpstream(grant.route).requestProfile,
+      });
+      privateGrants.set(grantId, { ...grant, route: { ...grant.route }, requestProfile });
       return grantId;
     },
     revokePrivateModel(grantId: string): void {

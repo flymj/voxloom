@@ -12,6 +12,7 @@ import {
 import { dirname, join } from "node:path";
 
 import { z } from "zod";
+import { llmGateway } from "@aerie/agent-core";
 
 import type { VoxLoomPaths } from "./paths.ts";
 
@@ -48,6 +49,7 @@ const sharedProviderProvisionSchema = z
     providerId: providerIdSchema,
     label: z.string().trim().min(1).max(200),
     apiFormat: z.enum(["openai", "openai-responses", "anthropic"]),
+    requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
     models: z.array(modelIdSchema).max(128).default([]),
   })
   .strict();
@@ -362,6 +364,9 @@ export function sharedProviderView(
     providerId: provider.providerId,
     label: provider.label,
     apiFormat: provider.apiFormat,
+    requestProfile: "baseUrl" in provider
+      ? llmGateway.resolveProviderRequestProfile({ base_url: provider.baseUrl })
+      : llmGateway.resolveProviderRequestProfile({ request_profile: provider.requestProfile }),
     models: shared === null
       ? [...provider.models]
       : provider.models.filter((model) => shared.includes(model)),

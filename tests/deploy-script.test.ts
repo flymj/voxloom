@@ -184,6 +184,7 @@ async function deployGate(options: {
 }) {
   // Fixtures live under the project's ignored .qoder root so a freshly created
   // executable is never judged by the host endpoint agent in a temp directory.
+  await mkdir(join(projectRoot, ".qoder"), { recursive: true });
   const root = await realpath(await mkdtemp(join(projectRoot, ".qoder", "deploy-gate-")));
   gateRoots.push(root);
   const bin = join(root, "bin");

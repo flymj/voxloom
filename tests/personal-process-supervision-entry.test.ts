@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { buildFixture } from "./helpers/isolated-build.ts";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -62,9 +63,11 @@ export async function runCli(args: string[]) {
 }`;
   writeFileSync(parent, harness + '\nawait runCli(Bun.argv.slice(2));\n');
   const built = join(root, "built-voxloom");
-  const result = await Bun.build({ entrypoints: [join(project, "src/main.ts")], target: "bun", compile: { outfile: built },
+  const result = await buildFixture({ config: { entrypoints: [join(project, "src/main.ts")], target: "bun", compile: { outfile: built },
     define: { VOXLOOM_BINARY_MODE: JSON.stringify("compiled") },
-    plugins: [{ name: "bounded-synthetic-cli", setup(build) { build.onLoad({ filter: /\/cli\.ts$/ }, () => ({ contents: harness, loader: "ts" })); } }],
+    }, plugins: [{ name: "bounded-synthetic-cli", rules: [{
+      kind: "onLoad", filter: /\/cli\.ts$/.source, result: { contents: harness, loader: "ts" },
+    }] }],
   });
   expect(result.success, result.logs.join("\n")).toBe(true);
   renameSync(built, compiled);

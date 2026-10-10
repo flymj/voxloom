@@ -58,3 +58,12 @@ test("native runtime tools and public progress project into the user stream", ()
   expect(projectRunEnvelope({ type: "run.output.progress", data: {} })).toEqual([]);
   expect(projectRunEnvelope({ type: "model.reasoning", data: { text: "private" } })).toEqual([]);
 });
+
+test("merging projected stages cannot mutate later envelope projections", async () => {
+  const { RunEventProducer } = await import("../src/accounts/personal-tools/run-events/producer.ts");
+  const producer = new RunEventProducer({ taskId: "template-owner", runRound: 1, now: () => 0, sink: async () => {} });
+  producer.push(projectRunEnvelope({ type: "tool.requested" }));
+  producer.push(projectRunEnvelope({ type: "model.requested" }));
+  expect(producer.pendingBatches()[0]?.events).toEqual([{ kind: "stage", code: "reply_started" }]);
+  expect(projectRunEnvelope({ type: "tool.requested" })).toEqual([{ kind: "stage", code: "tool_batch" }]);
+});

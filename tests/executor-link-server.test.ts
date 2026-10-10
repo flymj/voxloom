@@ -133,6 +133,25 @@ const CTX = { runtimeRunId: "rt-1", executionRunId: "task-1", callId: "c1", dead
 
 function bytesOf(chunks: Uint8Array[]): string { return Buffer.concat(chunks).toString("utf8"); }
 
+describe("private model request profile", () => {
+  test("dispatch carries the owner's profile through the strict schema without upstream details", async () => {
+    const grants: unknown[] = [];
+    const { server, dir } = await startServer({ grantPrivateModel: (grant) => { grants.push(grant); return "test-grant"; } });
+    const executor = await connectReady(server, dir, { dispatchParams: linkSchemas.dispatchParams });
+    const route = { tenantRoot: "/owner/private-root", modelId: "own", providerId: "renamed", model: "model-free", requestProfile: "opencode-zen" as const };
+    await server.dispatchRun({ ...dispatchArgs(), privateModel: { route, apiFormat: "openai", entry: { capabilities: ["text_generation"] } } });
+    const wire = executor.dispatches[0]!;
+    expect(wire.privateModel).toMatchObject({ grantId: "test-grant", providerId: "renamed", requestProfile: "opencode-zen" });
+    expect(JSON.stringify(wire)).not.toContain(route.tenantRoot);
+    expect(grants[0]).toEqual({ principal: "agent-executor", route });
+    for (const invalid of ["zen", null, 1]) {
+      const bad = structuredClone(wire);
+      (bad.privateModel as Record<string, unknown>).requestProfile = invalid;
+      expect(linkSchemas.dispatchParams.safeParse(bad).success).toBe(false);
+    }
+  });
+});
+
 describe("knowledge dispatch compatibility", () => {
   const knowledge = { serverId: "knowloom-scope-" + "a".repeat(36), url: "http://127.0.0.1:43210/mcp", token: "b".repeat(43), kbIds: ["kb_a"] };
   test("an old strict executor rejects knowledge with a bounded compatibility diagnostic and still accepts ordinary runs", async () => {

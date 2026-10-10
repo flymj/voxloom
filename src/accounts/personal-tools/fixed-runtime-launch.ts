@@ -99,7 +99,8 @@ export function createFixedPersonalRuntimeLauncher(platformRoot: string): Native
     const consumerExport = manifest.exports?.["./personal-worker-consumer"];
     if (typeof consumerExport !== "string" || !consumerExport.startsWith("./") || realpathSync(join(packageRoot, consumerExport)) !== consumer) refuse();
     invocation = [executable, main];
-    code = [main, realpathSync(fileURLToPath(new URL("./runtime-worker.ts", import.meta.url))), consumer,
+    code = [main, realpathSync(fileURLToPath(new URL("../../executor/native-cli-contract.ts", import.meta.url))),
+      realpathSync(fileURLToPath(new URL("./runtime-worker.ts", import.meta.url))), consumer,
       join(nativeRoot, "process-supervision-host.ts"), join(nativeRoot, "process-supervision.ts"),
       join(nativeRoot, "process-supervision-native.ts"), join(dirname(dirname(nativeRoot)), "package.json")];
     const installed = join(dirname(dirname(main)), "node_modules/@aerie/agent-core");

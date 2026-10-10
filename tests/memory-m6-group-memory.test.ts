@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -18,7 +18,9 @@ import { matchTombstone, tombstoneKey } from "../src/knowledge/memory-tombstones
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import type { CodingTaskRecord } from "../src/coding/task-model.ts";
-import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { disposeDispatchFixtures, makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+
+afterEach(disposeDispatchFixtures);
 
 /**
  * Plan 2.10.2 M6 `group_memory` against the real embedded Runtime (only the

@@ -4,6 +4,7 @@
 // (behind the real LLM proxy) and the provider action driver are fakes.
 import type { InvokeAgentSkills } from "../src/accounts/personal-tools/self-skills.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { llmGateway } from "@aerie/agent-core";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -20,6 +21,7 @@ import {
   type PersonalBoundaryVerifier, type PersonalExecutorLink,
 } from "../src/accounts/personal-tools/service.ts";
 import { applyTenantProvisions } from "../src/accounts/provision-applier.ts";
+import { readPrivateModelRoute, resolvePrivateModelUpstream } from "../src/accounts/private-model-route.ts";
 import { readExecutorSecret, resolveExecutorConfig, startPersonalExecutorLink } from "../src/admin/console-server.ts";
 import { ensureLlmProxy } from "../src/admin/llm-proxy.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -835,13 +837,13 @@ describe("personal tasks over the executor link (real executor child)", () => {
   test("personal task using a user-owned private model routes via /u/<grantId>, uses owner credentials, and never leaks them to the executor", async () => {
     const f = await fixture({ scripts: {} });
     const userSecretKey = "sk-user-secret-test-key-5555";
-    const userUpstreamSeen: Array<{ auth: string | null; body: Record<string, unknown> }> = [];
+    const userUpstreamSeen: Array<{ auth: string | null; userAgent: string | null; session: string | null; body: Record<string, unknown> }> = [];
     const userUpstream = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       async fetch(req) {
         if (req.method !== "POST") return new Response("no", { status: 404 });
-        userUpstreamSeen.push({ auth: req.headers.get("authorization"), body: await req.json() as Record<string, unknown> });
+        userUpstreamSeen.push({ auth: req.headers.get("authorization"), userAgent: req.headers.get("user-agent"), session: req.headers.get("x-opencode-session"), body: await req.json() as Record<string, unknown> });
         const chunk = (delta: Record<string, unknown>, finish: string | null) => ({
           id: "c1", object: "chat.completion.chunk", created: 1, model: "custom-model",
           choices: [{ index: 0, delta, finish_reason: finish }],
@@ -860,7 +862,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const tenantRoot = join(f.root, "users", A);
     mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
     writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
-      providers: { "my-custom-provider": { base_url: `http://127.0.0.1:${userUpstream.port}/v1`, credential_ref: "file:key", api_format: "openai" } },
+      providers: { "my-custom-provider": { base_url: `http://127.0.0.1:${userUpstream.port}/v1`, credential_ref: "file:key", api_format: "openai", request_profile: "opencode-zen" } },
       catalog: { "my-custom-provider.my-model": { provider: "my-custom-provider", model: "custom-model", api_format: "openai" } },
     }));
     writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key: userSecretKey }));
@@ -884,6 +886,10 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(userUpstreamSeen.length).toBeGreaterThanOrEqual(1);
     expect(userUpstreamSeen[0]!.auth).toBe(`Bearer ${userSecretKey}`);
     expect(userUpstreamSeen[0]!.body.model).toBe("custom-model");
+    expect(userUpstreamSeen[0]!.userAgent).toBe(llmGateway.ZEN_FREE_TIER_USER_AGENT);
+    expect(llmGateway.isZenFreeTierSession(userUpstreamSeen[0]!.session)).toBe(true);
+    expect(userUpstreamSeen[0]!.body.stream).toBe(true);
+    expect(f.calls.dispatchArgs[0]).toMatchObject({ privateModel: { route: { requestProfile: "opencode-zen" } } });
 
     // Credentials never exist on the executor filesystem
     const executorFiles = [...readdirSync(f.executorRoot, { recursive: true })].map(String);
@@ -982,6 +988,42 @@ describe("model.token origin validation (parent schema and executor relay use th
 
 describe("model.config content", () => {
   const SECRETS = ["sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZ", "super-channel-secret-value", "tenant-cred-ref-secret"];
+  test("request profiles survive shared config redaction and strict wire validation", () => {
+    const root = tmp("model-profile-");
+    const provider = { providerId: "zen-alias", label: "Zen", baseUrl: "https://opencode.ai/zen/v1", apiKey: "", apiFormat: "openai" as const, models: ["model-free"], sharedModels: ["model-free"] };
+    writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [provider] });
+    const config = buildExecutorModelConfig(root);
+    expect(config.runtimeModels.providers["zen-alias"]).toMatchObject({ base_url: "http://127.0.0.1/p/zen-alias", request_profile: "opencode-zen" });
+    expect(config.provisions.providers[0]).toMatchObject({ requestProfile: "opencode-zen" });
+    for (const invalid of ["zen", null, 1]) {
+      const badRuntime = structuredClone(config);
+      (badRuntime.runtimeModels.providers["zen-alias"] as Record<string, unknown>).request_profile = invalid;
+      expect(linkSchemas.modelConfig.safeParse(badRuntime).success).toBe(false);
+      const badProvisions = structuredClone(config);
+      (badProvisions.provisions.providers[0] as Record<string, unknown>).requestProfile = invalid;
+      expect(linkSchemas.modelConfig.safeParse(badProvisions).success).toBe(false);
+    }
+    writeProvisionsRoot(root, { schemaVersion: 1, revision: 2, channels: [], providers: [{ ...provider, baseUrl: "https://opencode.ai/zen/go/v1" }] });
+    expect(buildExecutorModelConfig(root).runtimeModels.providers["zen-alias"]).toMatchObject({ request_profile: "standard" });
+  });
+
+  test("private routes infer original upstream profile and respect explicit values", () => {
+    const root = tmp("private-profile-");
+    mkdirSync(join(root, "runtime"));
+    const write = (provider: Record<string, unknown>) => writeFileSync(join(root, "runtime", "runtime-models.json"), JSON.stringify({ providers: { renamed: provider }, catalog: { own: { provider: "renamed", model: "model-free" } } }));
+    write({ base_url: "https://opencode.ai/zen/v1" });
+    expect(readPrivateModelRoute(root, "own")).toMatchObject({ providerId: "renamed", requestProfile: "opencode-zen" });
+    write({ base_url: "https://opencode.ai/zen/v1", request_profile: "standard" });
+    expect(readPrivateModelRoute(root, "own")).toMatchObject({ requestProfile: "standard" });
+    write({ base_url: "http://127.0.0.1:1234/v1", request_profile: "opencode-zen" });
+    const route = readPrivateModelRoute(root, "own")!;
+    expect(route).toMatchObject({ requestProfile: "opencode-zen" });
+    expect(resolvePrivateModelUpstream(route)).toMatchObject({ requestProfile: "opencode-zen" });
+    for (const invalid of ["zen", null, 1]) {
+      write({ base_url: "https://opencode.ai/zen/v1", request_profile: invalid });
+      expect(() => readPrivateModelRoute(root, "own")).toThrow("personal_model_unavailable");
+    }
+  });
   test("built from the shared-provider view only: no key, upstream host, credential_ref or channel secret", () => {
     const root = tmp("model-config-");
     writeProvisionsRoot(root, { schemaVersion: 1, revision: 3, providers: [

@@ -12,6 +12,7 @@ import {
   readProvisionsRoot,
   readProvisionsStateRoot,
   readSharedProvisionsRoot,
+  sharedProviderView,
   withChannelProvision,
   withProviderProvision,
   withoutChannelProvision,
@@ -51,10 +52,10 @@ function statefulRecorder() {
   const runtimeConfig: ProvisionRuntimeConfig = async (method, params = {}) => {
     calls.push({ method, params });
     if (method === "runtime.config.upsert_provider") providers[String(params.provider_id)] = {
-      base_url: params.base_url, api_key: params.api_key,
+      base_url: params.base_url, api_key: params.api_key, request_profile: params.request_profile,
     };
     if (method === "runtime.config.upsert_model") catalog[String(params.model_id)] = {
-      provider: params.provider_id, model: params.upstream_model, capabilities: params.capabilities,
+      provider: params.provider_id, model: params.upstream_model, capabilities: params.capabilities, api_format: params.api_format,
     };
     if (method === "runtime.config.delete_model") delete catalog[String(params.model_id)];
     if (method === "runtime.config.delete_provider") {
@@ -85,6 +86,54 @@ const channel = {
   robotCode: "robot-shared",
   clientSecret: "secret-shared",
 };
+
+test("shared request profiles survive redaction and Zen to Go changes", () => {
+  const zen = sharedProviderView({ ...provider, baseUrl: "https://opencode.ai/zen/v1" });
+  expect(zen).toMatchObject({ requestProfile: "opencode-zen" });
+  expect(JSON.stringify(zen)).not.toContain("opencode.ai");
+  expect(sharedProviderView(zen)).toEqual(zen);
+  const go = sharedProviderView({ ...provider, baseUrl: "https://opencode.ai/zen/go/v1" });
+  expect(go).toMatchObject({ requestProfile: "standard" });
+  const snapshot = readSharedProvisionsRoot(fixture().root);
+  expect(provisionsDigest({ ...snapshot, providers: [zen] })).not.toBe(provisionsDigest({ ...snapshot, providers: [go] }));
+});
+
+test("tenant provider aliases preserve the profile and configured model wire format", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), {
+    ...provider, baseUrl: "https://opencode.ai/zen/v1",
+  }));
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  try {
+    const runtime = statefulRecorder();
+    runtime.providers[provider.providerId] = { base_url: "https://owner.example/v1" };
+    const report = await applyTenantProvisions({ root: tenant.root, registry, credentials: CredentialStore.open(tenant.credentialsFile), runtimeConfig: runtime.runtimeConfig, proxy });
+    expect(report.errors).toEqual([]);
+    const managed = runtime.calls.find((call) => call.method === "runtime.config.upsert_provider")!;
+    expect(managed.params.provider_id).not.toBe(provider.providerId);
+    expect(managed.params).toMatchObject({ request_profile: "opencode-zen", api_format: "openai" });
+    expect(runtime.calls.find((call) => call.method === "runtime.config.upsert_model")?.params).toMatchObject({ api_format: "openai" });
+  } finally { registry.close(); }
+});
+
+test("managed catalog upgrades missing api format without resetting probed metadata", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  writeProvisionsRoot(platform.root, withProviderProvision(readProvisionsRoot(platform.root), provider));
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  try {
+    const runtime = statefulRecorder();
+    const options = { root: tenant.root, registry, credentials: CredentialStore.open(tenant.credentialsFile), runtimeConfig: runtime.runtimeConfig, proxy };
+    await applyTenantProvisions(options);
+    runtime.catalog["shared-openai.gpt-4o"] = { provider: "shared-openai", model: "gpt-4o", capabilities: ["text_generation", "vision"], purpose: ["coding"], label: "Probed model", compatibility: { tool_choice: false } };
+    runtime.calls.length = 0;
+    expect((await applyTenantProvisions(options)).errors).toEqual([]);
+    expect(runtime.calls.find((call) => call.method === "runtime.config.upsert_model")?.params).toMatchObject({ api_format: "openai", capabilities: ["text_generation", "vision"], purpose: ["coding"], label: "Probed model" });
+  } finally { registry.close(); }
+});
 
 test("provisions persist and share a provider without an API key", () => {
   const platform = fixture();
@@ -308,6 +357,7 @@ test("apply provisions creates shared provider and channel once, then stays idem
       base_url: "http://127.0.0.1:9/p/shared-openai",
       api_key: "proxy-token",
       api_format: "openai",
+      request_profile: "standard",
     },
   }, {
     method: "runtime.config.upsert_model",
@@ -317,6 +367,7 @@ test("apply provisions creates shared provider and channel once, then stays idem
       upstream_model: "gpt-4o",
       label: "Shared OpenAI gpt-4o",
       capabilities: ["text_generation"],
+      api_format: "openai",
     },
   }]);
   const connections = registry.listConnections();
@@ -344,7 +395,7 @@ test("apply provisions creates shared provider and channel once, then stays idem
     { method: "runtime.config.get", params: {} },
     { method: "runtime.config.upsert_provider", params: {
       provider_id: "shared-openai", label: "Shared OpenAI", base_url: "http://127.0.0.1:9/p/shared-openai",
-      api_key: "proxy-token", api_format: "openai",
+      api_key: "proxy-token", api_format: "openai", request_profile: "standard",
     } },
   ]);
   expect(registry.listConnections().length).toBe(1);
@@ -613,7 +664,7 @@ test("a shared provider with an account-owned ID receives a separate runtime bin
     if (method === "runtime.config.get") return { config: { providers, catalog } };
     if (method === "runtime.config.upsert_provider") providers[String(params.provider_id)] = { ...params };
     if (method === "runtime.config.upsert_model") catalog[String(params.model_id)] = {
-      provider: params.provider_id, model: params.upstream_model, capabilities: params.capabilities,
+      provider: params.provider_id, model: params.upstream_model, capabilities: params.capabilities, api_format: params.api_format,
     };
     if (method === "runtime.config.delete_model") delete catalog[String(params.model_id)];
     if (method === "runtime.config.delete_provider") delete providers[String(params.provider_id)];
@@ -702,7 +753,8 @@ test("an old provision state keeps its existing model ID and probed capabilities
   try {
     expect((await applyTenantProvisions({ root: tenant.root, registry, credentials,
       runtimeConfig: runtime.runtimeConfig, proxy })).errors).toEqual([]);
-    expect(runtime.calls.filter(call => call.method === "runtime.config.upsert_model")).toEqual([]);
+    expect(runtime.calls.filter(call => call.method === "runtime.config.upsert_model")).toHaveLength(1);
+    expect(runtime.catalog["shared-openai.gpt-4o"]?.api_format).toBe("openai");
     expect(runtime.catalog["shared-openai.gpt-4o"]?.capabilities).toEqual(["text_generation", "vision"]);
     expect(readProvisionsStateRoot(tenant.root)?.providers["shared-openai"]).toMatchObject({
       runtimeProviderId: "shared-openai", modelIds: { "gpt-4o": "shared-openai.gpt-4o" },
@@ -740,7 +792,8 @@ test("a stale platform proxy port is rebound without resetting probed capabiliti
       base_url: "http://127.0.0.1:43615/p/shared-openai", api_key: "live-parent-token",
     });
     expect(catalog["shared-openai.gpt-4o"]!.capabilities).toEqual(["text_generation", "vision", "tool_call"]);
-    expect(calls.filter(call => call.method === "runtime.config.upsert_model")).toEqual([]);
+    expect(catalog["shared-openai.gpt-4o"]!.api_format).toBe("openai");
+    expect(calls.filter(call => call.method === "runtime.config.upsert_model")).toHaveLength(1);
     expect(readProvisionsStateRoot(tenant.root)?.providers["shared-openai"]?.models).toEqual(["gpt-4o"]);
   } finally { registry.close(); }
 });
@@ -753,7 +806,7 @@ test("models already registered through the proxy are re-synced, not treated as 
   const registry = Registry.open(tenant.registryDb);
   const credentials = CredentialStore.open(tenant.credentialsFile);
   const calls = recorder();
-  const selfOwned: ProvisionRuntimeConfig = async (method) => {
+  const selfOwned: ProvisionRuntimeConfig = async (method, params) => {
     if (method === "runtime.config.get") {
       return {
         config: {
@@ -762,7 +815,7 @@ test("models already registered through the proxy are re-synced, not treated as 
         },
       };
     }
-    return calls.runtimeConfig(method);
+    return calls.runtimeConfig(method, params);
   };
   const report = await applyTenantProvisions({
     root: tenant.root,
@@ -772,7 +825,7 @@ test("models already registered through the proxy are re-synced, not treated as 
     proxy,
   });
   expect(report.errors).toEqual([]);
-  expect(calls.calls.some((call) => call.method === "runtime.config.upsert_model")).toBe(false);
+  expect(calls.calls.find((call) => call.method === "runtime.config.upsert_model")?.params).toMatchObject({ api_format: "openai" });
   expect(readProvisionsStateRoot(tenant.root)?.providers["shared-openai"]?.models).toEqual(["gpt-4o"]);
   registry.close();
 });

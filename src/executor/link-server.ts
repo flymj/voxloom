@@ -38,7 +38,7 @@ import { z } from "zod";
 import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { entryDigest, isSharedProvider, provisionsDigest, readProvisionsRoot, sharedProviderView, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
-import type { PrivateModelApiFormat, PrivateModelRoute } from "../accounts/private-model-route.ts";
+import { resolvePrivateModelUpstream, type PrivateModelApiFormat, type PrivateModelRoute } from "../accounts/private-model-route.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import { LinkError } from "./link-protocol.ts";
 import { personalKnowledgeGrantSchema, type PersonalKnowledgeGrant } from "./knowledge.ts";
@@ -119,6 +119,7 @@ export const linkSchemas = {
       modelId: z.string().min(1).max(128),
       providerId: z.string().min(1).max(128),
       apiFormat: apiFormat,
+      requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
       model: z.string().min(1).max(200),
       label: z.string().min(1).max(420).optional(),
       entry: boundedRecord(64, z.unknown()),
@@ -223,6 +224,7 @@ export const linkSchemas = {
       schema_version: z.literal("flyclaw.runtime.models.v1"),
       providers: boundedRecord(32, z.object({
         label: z.string().min(1).max(200), base_url: z.string().regex(PLACEHOLDER_BASE_URL), api_format: apiFormat,
+        request_profile: z.enum(["standard", "opencode-zen"]).optional(),
       }).strict()),
       catalog: boundedRecord(512, z.object({
         id: z.string().min(1).max(128), provider: providerId, model: z.string().min(1).max(200), api_format: apiFormat,
@@ -233,6 +235,7 @@ export const linkSchemas = {
       schemaVersion: z.literal(1), revision: z.number().int().positive(),
       providers: z.array(z.object({
         providerId, label: z.string().min(1).max(200), apiFormat, models: z.array(z.string().min(1).max(200)).max(128),
+        requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
       }).strict()).max(32),
       channels: z.array(z.never()).max(0),
     }).strict(),
@@ -289,7 +292,7 @@ export function buildExecutorModelConfig(platformRoot: string): ExecutorModelCon
   const catalog: ExecutorModelConfig["runtimeModels"]["catalog"] = {};
   const stateProviders: ProvisionsState["providers"] = {};
   for (const provider of providers) {
-    runtimeProviders[provider.providerId] = { label: provider.label, base_url: `http://127.0.0.1/p/${provider.providerId}`, api_format: provider.apiFormat };
+    runtimeProviders[provider.providerId] = { label: provider.label, base_url: `http://127.0.0.1/p/${provider.providerId}`, api_format: provider.apiFormat, request_profile: provider.requestProfile ?? "standard" };
     const modelIds: Record<string, string> = {};
     for (const model of provider.models) {
       const id = sharedModelId(provider.providerId, model);
@@ -408,7 +411,7 @@ export interface ExecutorLinkServer {
     knowledge?: PersonalKnowledgeGrant | null;
     /** User-owned model information: when present, a private proxy grant is minted and sent to the executor. */
     privateModel?: {
-      route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model">;
+      route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model"> & Partial<Pick<PrivateModelRoute, "requestProfile">>;
       apiFormat: PrivateModelApiFormat;
       entry: Record<string, unknown>;
     } | null;
@@ -925,6 +928,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
             modelId: privateModel.route.modelId,
             providerId: privateModel.route.providerId,
             apiFormat: privateModel.apiFormat,
+            requestProfile: privateModel.route.requestProfile ?? resolvePrivateModelUpstream(privateModel.route).requestProfile,
             model: privateModel.route.model,
             entry: privateModel.entry,
           },

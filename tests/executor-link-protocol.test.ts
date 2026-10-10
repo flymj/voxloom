@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   FrameDecoder,
   LinkError,
+  LINK_PROTOCOL_VERSION,
   MAX_FRAME_BYTES,
   STREAM_WINDOW,
   computeNonceProof,
@@ -242,7 +243,7 @@ test("handshake: success with split chunks; sessionId matches; secret never on t
   if (challenge?.type === "challenge" && hello?.type === "hello") {
     expect(hello.nonceProof).toBe(computeNonceProof(SECRET, challenge.nonce));
     expect(hello.role).toBe("executor");
-    expect(hello.protocolVersion).toBe(1);
+    expect(hello.protocolVersion).toBe(2);
   }
 });
 
@@ -301,12 +302,12 @@ test("handshake: calls before ready are rejected; a call frame before hello is a
 test("handshake: wrong protocol version and missing proof are refused", async () => {
   const frames: Uint8Array[] = [];
   const server = new LinkChannel({ side: "server", secret: SECRET, transport: { write: (b) => void frames.push(b), close() {} } });
-  server.receive(frameOf(JSON.stringify({ type: "hello", role: "executor", protocolVersion: 2, nonceProof: "x" })));
+  server.receive(frameOf(JSON.stringify({ type: "hello", role: "executor", protocolVersion: 1, nonceProof: "x" })));
   expect((await rejection(server.ready)).code).toBe("link_protocol_error");
 
   const frames2: Uint8Array[] = [];
   const server2 = new LinkChannel({ side: "server", secret: SECRET, transport: { write: (b) => void frames2.push(b), close() {} } });
-  server2.receive(encodeMessage({ type: "hello", role: "executor", protocolVersion: 1 }));
+  server2.receive(encodeMessage({ type: "hello", role: "executor", protocolVersion: LINK_PROTOCOL_VERSION }));
   expect((await rejection(server2.ready)).code).toBe("link_auth_failed");
 });
 
@@ -677,7 +678,7 @@ test("deadline: enforced on the callee even when the caller never gives up first
   const challenge = decode()[0];
   if (challenge?.type !== "challenge") throw new Error("no challenge");
   server.receive(
-    encodeMessage({ type: "hello", role: "executor", protocolVersion: 1, nonceProof: computeNonceProof(SECRET, challenge.nonce) }),
+    encodeMessage({ type: "hello", role: "executor", protocolVersion: LINK_PROTOCOL_VERSION, nonceProof: computeNonceProof(SECRET, challenge.nonce) }),
   );
   await server.ready;
   const aborted = Promise.withResolvers<void>();

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { buildFixture } from "../helpers/isolated-build.ts";
 import { resolve } from "node:path";
 import ts from "typescript";
 import { emptyAgentDraft } from "../../src/admin/console/client/features/agents/model.ts";
@@ -11,24 +12,24 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 // Only this in-memory entry/factory is substituted. App, session, history,
 // dialogs, workflow and forms run their real code. No production test API,
 // shared harness edit, generated asset, provider, or native-browser claim.
-const bundle = Bun.build({
-  entrypoints: [client + "/entry.ts"], target: "browser", format: "iife",
-  plugins: [{ name: "contextual-shell-fixture", setup(build) {
-    build.onLoad({ filter: /\/client\/entry\.ts$/ }, () => ({ loader: "ts", resolveDir: client, contents: `
+const bundle = buildFixture({
+  config: { entrypoints: [client + "/entry.ts"], target: "browser", format: "iife" }, output: "text",
+  plugins: [{ name: "contextual-shell-fixture", rules: [
+    { kind: "onLoad", filter: /\/client\/entry\.ts$/.source, result: { loader: "ts", resolveDir: client, contents: `
       import { startConsole } from "./app.ts";
       import { createFeatureForm } from "./ui/feature-form.ts";
       import { createContextualEditorHost } from "./ui/contextual-editor.ts";
       window.contextualFixture = { createFeatureForm, createContextualEditorHost,
         shell: startConsole(document.getElementById("console-root")) };
-    ` }));
-    build.onLoad({ filter: /\/features\/overview\/index\.ts$/ }, () => ({ loader: "js", contents:
-      "export const createOverviewPage = context => window.contextualFixture.createFeature(context);" }));
-    build.onResolve({ filter: /^voxloom:agent-instructions$/ }, () => ({ path: "instructions", namespace: "fixture" }));
-    build.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ loader: "js", contents: 'export const BUILTIN_AGENT_INSTRUCTIONS = "Fixture instructions";' }));
-  } }],
-}).then(async result => {
+    ` } },
+    { kind: "onLoad", filter: /\/features\/overview\/index\.ts$/.source, result: { loader: "js", contents:
+      "export const createOverviewPage = context => window.contextualFixture.createFeature(context);" } },
+    { kind: "onResolve", filter: /^voxloom:agent-instructions$/.source, result: { path: "instructions", namespace: "fixture" } },
+    { kind: "onLoad", filter: /.*/.source, namespace: "fixture", result: { loader: "js", contents: 'export const BUILTIN_AGENT_INSTRUCTIONS = "Fixture instructions";' } },
+  ] }],
+}).then(result => {
   if (!result.success) throw new Error(result.logs.join("\n"));
-  return result.outputs[0]!.text();
+  return result.outputText!;
 });
 
 // Evaluate an isolated copy of the existing app harness with the test bundle
@@ -183,6 +184,7 @@ for (const movement of ["back", "forward", "hash"] as const) test(`${movement} S
   const parent = h.parent(), e = editor(h), result = e.open();
   const draft = h.input("dependency-draft", "Keep overlay"); draft.focus();
   const index = h.history.index, original = h.history.entries;
+  const previousHash = original[index - 1]!.hash;
   const move = () => movement === "hash" ? h.location.hash = "#home" : h.history[movement]();
   move(); await tick();
   // A manual hash entry acquires its position on first observation, as usual.
@@ -195,7 +197,7 @@ for (const movement of ["back", "forward", "hash"] as const) test(`${movement} S
   expect(draft.value).toBe("Keep overlay"); expect(h.events).not.toContain("parent-leave"); intact(h, parent);
   if (movement === "hash") h.history.forward(); else move();
   await tick(); h.button("放弃并离开").click(); await tick();
-  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe(movement === "back" ? "#agents" : "#home");
+  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe(movement === "back" ? previousHash : "#home");
   expect(h.history.entries).toEqual(expected); expect(h.events.slice(-3)).toEqual(["overlay-dispose", "parent-leave", "parent-dispose"]);
 });
 
@@ -255,6 +257,7 @@ test("busy clean overlay blocks buttons, logout, Back and unload, then releases 
 
 test("overlay Save-and-leave waits for delayed Back source restoration before pushing", async () => {
   const h = await fixture(), parent = await h.mount(), gate = deferred<unknown>();
+  const previousHash = h.history.entries[h.history.index - 1]!.hash;
   let e: any;
   e = editor(h, { definition: { submit: () => gate.promise, onSaved: () => { e.actions.complete({ resourceId: "saved", revision: 1 }); } } });
   const result = e.open(); h.input("dependency-draft", "Save locally");
@@ -262,9 +265,9 @@ test("overlay Save-and-leave waits for delayed Back source restoration before pu
   h.history.pauseGo(); h.history.back(); h.history.flushGo(); await tick();
   expect(h.history.index).toBe(0); expect(h.history.pendingGoCount).toBe(1);
   gate.resolve({}); await tick(); expect(await result).toEqual({ status: "saved", resource: { resourceId: "saved", revision: 1 } });
-  expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#tasks/overview"]); intact(h, parent);
+  expect(h.history.entries.map(entry => entry.hash)).toEqual([previousHash, "#tasks/overview"]); intact(h, parent);
   h.history.flushGo(); await tick();
-  expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents", "#tasks/overview", "#home"]);
+  expect(h.history.entries.map(entry => entry.hash)).toEqual([previousHash, "#tasks/overview", "#home"]);
   expect(h.history.index).toBe(2); expect(parent.disposals).toBe(1);
 });
 
@@ -369,6 +372,7 @@ for (const movement of ["button", "back"] as const) {
     let leaves = 0;
     parent.page.beforeLeave = () => { leaves++; return gate.promise; };
     const history = h.history.entries, calls = h.calls.length;
+    const previousHash = history[h.history.index - 1]!.hash;
     if (movement === "button") h.button("首页").click(); else h.history.back();
     await tick(); expect(leaves).toBe(1); expect(h.history.index).toBe(1);
     await expectOpeningBlocked(h);
@@ -378,7 +382,7 @@ for (const movement of ["button", "back"] as const) {
     expect(h.document.activeElement).toBe(draft); expect(h.calls.length).toBe(calls); intact(h, parent);
     gate.resolve(allowed); await tick();
     if (allowed) {
-      expect(h.location.hash).toBe(movement === "button" ? "#home" : "#agents"); expect(parent.disposals).toBe(1);
+      expect(h.location.hash).toBe(movement === "button" ? "#home" : previousHash); expect(parent.disposals).toBe(1);
     } else {
       expect(h.history.entries).toEqual(history); expect(h.history.index).toBe(1); intact(h, parent);
       const next = editor(h), result = next.open(); await next.actions.cancel();

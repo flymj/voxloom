@@ -41,5 +41,5 @@ export function projectRunEnvelope(envelope: Record<string, unknown>): UserRunEv
     return typeof outputId === "string" && outputId.trim() !== "" ? [{ kind: "body.commit", outputId, text: "" }] : [];
   }
   const hit = ENVELOPE_STAGES.find(([k]) => k === type);
-  return hit === undefined ? [] : [hit[1]];
+  return hit === undefined ? [] : [{ ...hit[1] }];
 }
