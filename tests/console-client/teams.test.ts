@@ -1,13 +1,13 @@
 import { describe, test, expect } from "bun:test";
-import { featureHarness, flush } from "./support/feature-harness.ts";
+import { deferred, featureHarness, flush } from "./support/feature-harness.ts";
 import { fakeAgent } from "./support/app-harness.ts";
 import {
-  autoRoleName, confirmationText, dutySummary, optionRange, parseCheck, parseLimits, parseTeam, rulesSummary, runLabel, teamPurpose, teamsOfAgent, validateTeamDraft, emptyTeamDraft,
+  confirmationText, dutySummary, optionRange, parseCheck, parseLimits, parseTeam, rulesSummary, teamPurpose, teamsOfAgent, validateTeamDraft, emptyTeamDraft,
 } from "../../src/admin/console/client/features/teams/model.ts";
 import { parseAgent } from "../../src/admin/console/client/features/agents/model.ts";
 
 const OWNER = "11111111-1111-4111-8111-111111111111", FOREIGN = "22222222-2222-4222-8222-222222222222";
-const TASK = "33333333-3333-4333-8333-333333333333", TEAM = "44444444-4444-4444-8444-444444444444", TEAM2 = "55555555-5555-4555-8555-555555555555";
+const TEAM = "44444444-4444-4444-8444-444444444444", TEAM2 = "55555555-5555-4555-8555-555555555555";
 const profile = (intro: string) => ({ portrait: "engineering", specialty: "", tagline: "", intro, example: "" });
 const limits = (maxTaskRuntimeSeconds: number | null) => ({ maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null });
 const agentRows = () => [
@@ -23,7 +23,7 @@ const team = (extra: Record<string, unknown> = {}) => ({ teamId: TEAM, name: "PM
 const ready = (revision = 2, warnings: unknown[] = []) => ({ revision, status: "ready", blocking: [], warnings });
 const teamLimits = { maxChildrenPerTask: 4, maxDepth: 2, maxMembers: 12, ceilings: { maxChildrenPerTask: 12, maxDepth: 4 } };
 const checkPath = (id: string) => "/api/auth/v1/teams/" + id + "/check";
-const runsPath = (id: string) => "/api/auth/v1/personal-tasks?teamId=" + id + "&limit=10";
+const agentValue = (agentId: string, ownerAccountId = OWNER) => ownerAccountId + "\u0000" + agentId;
 
 type Handler = (path: string, options: any) => unknown;
 async function open(handler?: Handler, teams: unknown[] = [team()], routeId?: string) {
@@ -34,7 +34,6 @@ async function open(handler?: Handler, teams: unknown[] = [team()], routeId?: st
     if (path === "/api/auth/v1/agents") return [{ ownerAccountId: FOREIGN, agentId: "agent_f", name: "外援", ownerDisplayName: "乙", kind: "local", revision: 1, serviceProfile: profile("外部支援") }];
     if (path === "/api/auth/v1/teams/limits") return teamLimits;
     if (/^\/api\/auth\/v1\/teams\/[^/]+\/check$/.test(path)) return ready();
-    if (path.startsWith("/api/auth/v1/personal-tasks?teamId=")) return [];
     return {};
   }, false, [routeId], OWNER);
   await h.page.refresh(); await flush(); return h;
@@ -43,7 +42,17 @@ const writes = (h: any) => h.calls.filter((c: any) => c.options?.method && c.opt
 const click = async (h: any, text: string) => { h.button(text).click(); await flush(); };
 const choose = (h: any, id: string, value: string) => { const node = h.byId(id); node.value = value; node.dispatch("change"); };
 const text = (h: any): string => h.page.node.textContent;
-const memberRow = (h: any, name: string) => h.page.node.querySelectorAll("button").find((b: any) => b.getAttribute("aria-label") === "选择成员 " + name);
+const memberRows = (h: any) => h.page.node.querySelectorAll(".team-member-edit");
+const rowButton = (h: any, index: number, label: string) => {
+  const button = memberRows(h)[index].querySelectorAll("button").find((item: any) => item.textContent === label);
+  if (!button) throw new Error("Missing member action " + label);
+  return button;
+};
+const deleteMember = async (h: any, index: number) => {
+  const button = h.page.node.querySelectorAll("button").find((item: any) => item.getAttribute("aria-label") === "删除成员 " + (index + 1));
+  if (!button) throw new Error("Missing delete action for member " + (index + 1));
+  button.click(); await flush();
+};
 const optionLabels = (h: any, id: string): string[] => h.byId(id).options.map((o: any) => o.textContent);
 const conflict = (code: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(code), { status: 409, code, ...extra });
 const foldOf = (h: any, className: string) => h.page.node.querySelectorAll("details").find((d: any) => d.className === className);
@@ -80,21 +89,13 @@ describe("团队列表", () => {
     h.input("team-search", "不存在"); expect(text(h)).toContain("没有匹配的团队");
     h.dispose();
   });
-  test("运行 opens the team page, 打开 too, and 新建团队 goes to #teams/new", async () => {
+  test("配置 opens the team editor and 新建团队 opens a new configuration, without run actions", async () => {
     const h = await open();
     const row = h.page.node.querySelector("[data-team-id=" + TEAM + "]");
-    row.querySelectorAll("button").find((b: any) => b.textContent === "运行").click();
-    row.querySelectorAll("button").find((b: any) => b.textContent === "打开").click();
+    expect(row.querySelectorAll("button").some((button: any) => button.textContent === "运行")).toBe(false);
+    row.querySelectorAll("button").find((b: any) => b.textContent === "配置").click();
     await click(h, "新建团队");
-    expect(h.navigations).toEqual(["#teams/" + TEAM, "#teams/" + TEAM, "#teams/new"]);
-    h.dispose();
-  });
-  test("运行 leaves the cursor in the run box of the page it opens", async () => {
-    const h = await open();
-    h.page.node.querySelector("[data-team-id=" + TEAM + "]").querySelectorAll("button").find((b: any) => b.textContent === "运行").click();
-    // The shell remounts the feature for the new hash; mount a second page of the same bundle the way it does.
-    const next = h.window.testFeatureFactory(h.context, TEAM); h.document.body.append(next.node); await next.refresh(); await flush();
-    expect(h.document.activeElement?.id).toBe("team-run-input");
+    expect(h.navigations).toEqual(["#teams/" + TEAM, "#teams/new"]);
     h.dispose();
   });
   test("an empty account gets one sentence and a create button, and no table header", async () => {
@@ -110,17 +111,28 @@ describe("团队列表", () => {
 });
 
 describe("团队页：新建", () => {
-  test("coordinator and member, auto role, inheritance hint, save and enable", async () => {
+  test("new teams offer two empty editable member rows without making the draft dirty", async () => {
+    const h = await open(undefined, [], "new");
+    expect(h.page.node.querySelectorAll(".team-member-edit")).toHaveLength(2);
+    for (let index = 0; index < 2; index++) {
+      expect(h.byId("team-member-agent-" + index).value).toBe("");
+      expect(h.byId("team-member-role-" + index).value).toBe("");
+      expect(h.byId("team-member-brief-" + index).value).toBe("");
+    }
+    expect(h.byId("team-template").value).toBe("custom");
+    expect(h.page.isDirty()).toBe(false);
+    h.dispose();
+  });
+  test("selecting one member assigns its role and saves without the untouched empty row", async () => {
     const saved = team({ revision: 1, name: "新团队", members: [member("agent_r", "研究员")] });
     const h = await open((path, options) => path === "/teams" && options?.method === "POST" ? saved : path === checkPath(TEAM) ? ready(1) : undefined, [], "new");
     const hashes: string[] = []; h.context.replaceSubviewHash = (hash: string) => hashes.push(hash);
-    expect(text(h)).toContain("保存后可运行"); expect(h.button("运行任务").disabled).toBe(true);
     h.input("team-name", "  新团队 ");
     choose(h, "team-coordinator", "agent_c"); expect(text(h)).toContain("能力：统筹分工并汇总");
-    choose(h, "team-add-agent", "0"); await click(h, "添加成员");
-    // The role defaults to the Agent's name; with no team-specific brief the duty is inherited and says where from.
-    expect((h.byId("team-member-role") as any).value).toBe("研究员");
-    expect(text(h)).toContain("继承：做资料调研"); expect(text(h)).toContain("来源：继承能力说明（做资料调研）");
+    choose(h, "team-member-agent-0", agentValue("agent_r"));
+    expect(h.byId("team-member-role-0").value).toBe("研究员");
+    expect(h.byId("team-member-brief-0").value).toBe("");
+    expect(memberRows(h)[0].textContent).toContain("做资料调研");
     h.input("team-addendum", "先问题单，后回帖");
     await click(h, "保存并启用");
     expect(writes(h)).toEqual([{ path: "/teams", options: { method: "POST", body: {
@@ -131,17 +143,97 @@ describe("团队页：新建", () => {
     expect(hashes).toEqual(["#teams/" + TEAM]);
     expect(h.calls.some((c: any) => c.path === checkPath(TEAM))).toBe(true);
     expect(h.page.isDirty()).toBe(false); expect(text(h)).toContain("v1"); expect(text(h)).toContain("已保存。");
+    expect(h.calls.some((call: any) => call.path.startsWith("/api/auth/v1/personal-tasks"))).toBe(false);
     h.dispose();
   });
-  test("a second member with the same name gets a numbered role; the picker excludes coordinator and offers granted foreign Agents", async () => {
+  test("each picker excludes the coordinator and other selected members, and offers granted foreign Agents", async () => {
     const h = await open(undefined, [], "new");
     choose(h, "team-coordinator", "agent_c");
-    const labels = optionLabels(h, "team-add-agent");
+    const labels = optionLabels(h, "team-member-agent-0");
     for (const label of ["研究员", "写作员", "外部（外部 A2A）", "外援（来自 乙）"]) expect(labels).toContain(label);
     expect(labels).not.toContain("协调");
-    choose(h, "team-add-agent", "0"); await click(h, "添加成员");
-    expect(autoRoleName("研究员", ["研究员"])).toBe("研究员 2"); expect(autoRoleName("  研究员 ", ["研究员", "研究员 2"])).toBe("研究员 3");
-    expect(autoRoleName("x".repeat(80), [])).toHaveLength(60);
+    choose(h, "team-member-agent-0", agentValue("agent_r"));
+    expect(optionLabels(h, "team-member-agent-1")).not.toContain("研究员");
+    expect(h.byId("team-member-agent-0").value).toBe(agentValue("agent_r"));
+    choose(h, "team-member-agent-1", agentValue("agent_f", FOREIGN));
+    expect(h.byId("team-member-role-1").value).toBe("外援");
+    h.dispose();
+  });
+  test("adding and deleting a row preserves the other rows and saves foreign member ownership", async () => {
+    const h = await open((path, options) => path === "/teams" && options?.method === "POST" ? team({ revision: 1 }) : undefined, [], "new");
+    h.input("team-name", "自定义团队"); choose(h, "team-coordinator", "agent_c");
+    choose(h, "team-member-agent-0", agentValue("agent_r"));
+    h.input("team-member-role-0", "证据核对"); h.input("team-member-brief-0", "检查事实");
+    await click(h, "添加一行"); expect(memberRows(h)).toHaveLength(3);
+    choose(h, "team-member-agent-2", agentValue("agent_f", FOREIGN));
+    h.input("team-member-role-2", "外部支持"); h.input("team-member-brief-2", "提供补充意见");
+    await deleteMember(h, 1);
+    expect(memberRows(h)).toHaveLength(2);
+    expect(h.byId("team-member-role-0").value).toBe("证据核对");
+    expect(h.byId("team-member-brief-0").value).toBe("检查事实");
+    expect(h.byId("team-member-agent-1").value).toBe(agentValue("agent_f", FOREIGN));
+    expect(h.byId("team-member-brief-1").value).toBe("提供补充意见");
+    await click(h, "保存并启用");
+    expect(writes(h)[0].options.body.members).toEqual([
+      { ref: ref("agent_r"), role: "证据核对", brief: "检查事实", whenToCall: "", expectedOutputs: "", suggestedWaitSeconds: null },
+      { ref: ref("agent_f", FOREIGN), role: "外部支持", brief: "提供补充意见", whenToCall: "", expectedOutputs: "", suggestedWaitSeconds: null },
+    ]);
+    h.dispose();
+  });
+  test("a partially filled row without an Agent is rejected before saving", async () => {
+    for (const field of ["role", "brief"]) {
+      const h = await open(undefined, [], "new");
+      h.input("team-name", "T"); choose(h, "team-coordinator", "agent_c");
+      h.input("team-member-" + field + "-0", "负责核对证据");
+      await click(h, "保存并启用");
+      expect(text(h)).toContain("请选择第 1 行的 Agent，或删除该行。");
+      expect(writes(h)).toHaveLength(0); expect(h.page.isDirty()).toBe(true);
+      h.dispose();
+    }
+  });
+  test("templates fill roles, duties and flow without choosing Agents or changing custom rows", async () => {
+    const h = await open(undefined, [], "new");
+    expect(optionLabels(h, "team-template")).toContain("研究分析");
+    expect(optionLabels(h, "team-template")).toContain("方案写作");
+    choose(h, "team-template", "research");
+    for (let index = 0; index < 2; index++) {
+      expect(h.byId("team-member-agent-" + index).value).toBe("");
+      expect(h.byId("team-member-role-" + index).value.trim().length).toBeGreaterThan(0);
+      expect(h.byId("team-member-brief-" + index).value.trim().length).toBeGreaterThan(0);
+    }
+    const researchFlow = h.byId("team-addendum").value;
+    expect(researchFlow.trim().length).toBeGreaterThan(0);
+    choose(h, "team-coordinator", "agent_c");
+    choose(h, "team-member-agent-0", agentValue("agent_r"));
+    choose(h, "team-member-agent-1", agentValue("agent_w"));
+    await click(h, "添加一行");
+    choose(h, "team-member-agent-2", agentValue("agent_f", FOREIGN));
+    h.input("team-member-role-2", "自定义支持"); h.input("team-member-brief-2", "提供补充意见");
+    h.input("team-member-wait-2", "75");
+    choose(h, "team-template", "writing");
+    expect(h.byId("team-template").value).toBe("writing");
+    expect(h.byId("team-member-agent-0").value).toBe(agentValue("agent_r"));
+    expect(h.byId("team-member-agent-1").value).toBe(agentValue("agent_w"));
+    for (let index = 0; index < 2; index++) {
+      expect(h.byId("team-member-role-" + index).value.trim().length).toBeGreaterThan(0);
+      expect(h.byId("team-member-brief-" + index).value.trim().length).toBeGreaterThan(0);
+    }
+    expect(h.byId("team-member-agent-2").value).toBe(agentValue("agent_f", FOREIGN));
+    expect(h.byId("team-member-role-2").value).toBe("自定义支持");
+    expect(h.byId("team-member-brief-2").value).toBe("提供补充意见");
+    expect(h.byId("team-member-wait-2").value).toBe("75");
+    expect(h.byId("team-addendum").value.trim().length).toBeGreaterThan(0);
+    expect(h.byId("team-addendum").value).not.toBe(researchFlow);
+    h.dispose();
+  });
+  test("editing a template role, duty or flow returns to custom without discarding the edit", async () => {
+    const h = await open(undefined, [], "new");
+    for (const [id, value] of [["team-member-role-0", "事实核对"], ["team-member-brief-0", "核对原始出处"], ["team-addendum", "先核对再汇总"]] as const) {
+      choose(h, "team-template", "research"); expect(h.byId("team-template").value).toBe("research");
+      h.input(id, value);
+      expect(h.byId("team-template").value).toBe("custom");
+      expect(h.byId(id).value).toBe(value);
+    }
     h.dispose();
   });
   test("saving validates before any request", async () => {
@@ -154,58 +246,90 @@ describe("团队页：新建", () => {
 });
 
 describe("团队页：已有团队", () => {
-  test("dirty blocks the run with a reason, and saving state is reflected in the head", async () => {
+  test("configuration editor has no run controls or run-history requests", async () => {
     const h = await open(undefined, [team()], TEAM);
-    expect(text(h)).toContain("可运行"); expect(text(h)).toContain("v2");
-    h.input("team-run-input", "做一次调研"); expect(h.button("运行任务").disabled).toBe(false);
-    h.input("team-name", "改名"); expect(h.button("运行任务").disabled).toBe(true); expect(text(h)).toContain("先保存再运行");
-    expect(h.page.isDirty()).toBe(true); h.dispose();
+    expect(h.page.node.querySelector("#team-run-input") === null).toBe(true);
+    expect(h.page.node.querySelectorAll("button").some((button: any) => button.textContent === "运行任务")).toBe(false);
+    expect(h.page.node.querySelectorAll("h2").some((heading: any) => heading.textContent === "最近运行")).toBe(false);
+    expect(h.calls.some((call: any) => call.path.startsWith("/api/auth/v1/personal-tasks"))).toBe(false);
+    h.dispose();
   });
-  test("a blocking check disables the run with its first message and shows next to the member; warnings are amber", async () => {
+  test("saving is single-flight and blocks leaving until the new configuration is saved", async () => {
+    const pending = deferred<unknown>();
+    const h = await open((_path, options) => options?.method === "PATCH" ? pending.promise : undefined, [team()], TEAM);
+    expect(text(h)).toContain("可运行"); expect(text(h)).toContain("v2");
+    h.input("team-name", "改名"); expect(h.page.isDirty()).toBe(true);
+    await click(h, "保存更改");
+    expect(h.page.isBusy()).toBe(true); expect(h.button("保存更改").disabled).toBe(true);
+    expect(await h.page.beforeLeave()).toBe(false);
+    await click(h, "保存更改"); expect(writes(h)).toHaveLength(1);
+    pending.resolve(team({ revision: 3, name: "改名" })); await flush();
+    expect(h.page.isBusy()).toBe(false); expect(h.page.isDirty()).toBe(false); expect(text(h)).toContain("v3");
+    expect(h.calls.some((call: any) => call.path.startsWith("/api/auth/v1/personal-tasks"))).toBe(false);
+    h.dispose();
+  });
+  test("blocking and warning checks appear beside the affected configuration fields", async () => {
     const blocked = { revision: 2, status: "blocked", blocking: [
       { code: "member_unavailable", target: { kind: "member", ref: ref("agent_r") }, message: "成员「研究」对应的 Agent 不可用" },
       { code: "coordinator_invalid", target: { kind: "field", field: "coordinator", ref: ref("agent_c") }, message: "协调者无效" }],
     warnings: [{ code: "capability_missing", target: { kind: "member", ref: ref("agent_r") }, message: "成员「研究」尚未填写能力说明" }] };
     const h = await open(path => path === checkPath(TEAM) ? blocked : undefined, [team()], TEAM);
-    h.input("team-run-input", "做一次调研");
-    expect(h.button("运行任务").disabled).toBe(true); expect(text(h)).toContain("有阻断");
-    const reason = h.page.node.querySelector(".team-run-reason"); expect(reason.textContent).toBe("成员「研究」对应的 Agent 不可用");
+    expect(text(h)).toContain("有阻断");
     const marks = h.page.node.querySelectorAll(".team-check-mark");
     expect(marks.some((m: any) => m.className.includes("blocking") && m.textContent === "成员「研究」对应的 Agent 不可用")).toBe(true);
     expect(marks.some((m: any) => m.className.includes("blocking") && m.textContent === "协调者无效")).toBe(true);
     expect(marks.some((m: any) => m.className.includes("warning") && m.textContent.includes("尚未填写能力说明"))).toBe(true);
-    // Member marks live inside the member row, not in a separate check panel.
-    expect(memberRow(h, "研究员").querySelectorAll(".team-check-mark").length).toBeGreaterThan(0);
+    expect(memberRows(h)[0].querySelectorAll(".team-check-mark").length).toBeGreaterThan(0);
     expect(h.calls.filter((c: any) => c.path === checkPath(TEAM))).toHaveLength(1);
     h.dispose();
   });
-  test("a disabled team cannot run and the reason says so", async () => {
-    const h = await open(path => path === checkPath(TEAM) ? { revision: 2, status: "disabled", blocking: [{ code: "team_disabled", target: { kind: "team" }, message: "团队已停用，启用后才能运行。" }], warnings: [] } : undefined, [team({ enabled: false })], TEAM);
-    h.input("team-run-input", "x"); expect(h.button("运行任务").disabled).toBe(true); expect(text(h)).toContain("团队已停用，启用后才能运行。"); expect(text(h)).toContain("已停用"); h.dispose();
+  test("a disabled team displays its saved status and can be enabled through configuration", async () => {
+    const h = await open((path, options) => options?.method === "PATCH" ? team({ revision: 3 }) : path === checkPath(TEAM) ? { revision: 2, status: "disabled", blocking: [{ code: "team_disabled", target: { kind: "team" }, message: "团队已停用，启用后才能运行。" }], warnings: [] } : undefined, [team({ enabled: false })], TEAM);
+    expect(text(h)).toContain("已停用"); expect(h.byId("team-enabled").checked).toBe(false);
+    h.byId("team-enabled").checked = true; h.byId("team-enabled").dispatch("change");
+    await click(h, "保存更改"); expect(writes(h)[0].options.body.enabled).toBe(true);
+    expect(h.page.isDirty()).toBe(false); h.dispose();
   });
-  test("switching members keeps each member's draft", async () => {
+  test("inline member rows keep independent roles, duties and optional settings when saved", async () => {
     const h = await open(undefined, [team({ members: [member("agent_r", "研究"), member("agent_w", "写作")] })], TEAM);
-    expect((h.byId("team-member-role") as any).value).toBe("研究");
-    h.input("team-member-role", "资深研究"); h.input("team-member-brief", "负责找证据");
-    memberRow(h, "写作员").click();
-    expect((h.byId("team-member-role") as any).value).toBe("写作");
-    h.input("team-member-brief", "负责成文"); expect(text(h)).toContain("来源：本队覆盖");
-    memberRow(h, "研究员").click();
-    expect((h.byId("team-member-role") as any).value).toBe("资深研究"); expect((h.byId("team-member-brief") as any).value).toBe("负责找证据");
-    expect(text(h)).toContain("负责成文");
+    expect(h.byId("team-member-role-0").value).toBe("研究");
+    expect(h.byId("team-member-role-1").value).toBe("写作");
+    h.input("team-member-role-0", "资深研究"); h.input("team-member-brief-0", "负责找证据");
+    h.input("team-member-when-0", "先做资料调研"); h.input("team-member-outputs-0", "证据清单"); h.input("team-member-wait-0", "90");
+    h.input("team-member-brief-1", "负责成文");
+    h.input("team-member-when-1", "证据齐备之后"); h.input("team-member-outputs-1", "报告初稿"); h.input("team-member-wait-1", "120");
+    expect(h.byId("team-member-role-0").value).toBe("资深研究");
+    expect(h.byId("team-member-brief-0").value).toBe("负责找证据");
     await click(h, "保存更改");
     const members = writes(h)[0].options.body.members;
-    expect(members.map((m: any) => [m.role, m.brief])).toEqual([["资深研究", "负责找证据"], ["写作", "负责成文"]]);
+    expect(members).toEqual([
+      { ref: ref("agent_r"), role: "资深研究", brief: "负责找证据", whenToCall: "先做资料调研", expectedOutputs: "证据清单", suggestedWaitSeconds: 90 },
+      { ref: ref("agent_w"), role: "写作", brief: "负责成文", whenToCall: "证据齐备之后", expectedOutputs: "报告初稿", suggestedWaitSeconds: 120 },
+    ]);
     h.dispose();
   });
-  test("an inherited duty reads 继承：…; the optional fields sit in a fold; managing skills links to the Agent; move and remove work", async () => {
+  test("changing a row's Agent preserves an explicitly edited role and duty", async () => {
+    const h = await open(undefined, [team()], TEAM);
+    h.input("team-member-role-0", "自定义研究"); h.input("team-member-brief-0", "核对原始出处");
+    choose(h, "team-member-agent-0", agentValue("agent_w"));
+    expect(h.byId("team-member-role-0").value).toBe("自定义研究");
+    expect(h.byId("team-member-brief-0").value).toBe("核对原始出处");
+    await click(h, "保存更改");
+    expect(writes(h)[0].options.body.members[0]).toMatchObject({ ref: ref("agent_w"), role: "自定义研究", brief: "核对原始出处" });
+    h.dispose();
+  });
+  test("member settings retain skill links, ordering and deletion without a selected-member panel", async () => {
     const h = await open(undefined, [team({ members: [member("agent_r", "研究"), member("agent_w", "写作")] })], TEAM);
-    expect(text(h)).toContain("继承：做资料调研"); expect(text(h)).toContain("继承：" + "尚未填写能力说明");
-    const fold = h.page.node.querySelector(".team-member-detail").querySelector("details");
+    expect(memberRows(h)[0].textContent).toContain("做资料调研");
+    const fold = memberRows(h)[0].querySelector("details");
+    expect(fold.querySelector("summary").textContent).toBe("更多设置");
     expect(fold.textContent).toContain("调用时机"); expect(fold.textContent).toContain("期望产出"); expect(fold.textContent).toContain("建议等待");
     expect(h.page.node.querySelectorAll("a").some((a: any) => a.getAttribute("href") === "#agents/agent_r" && a.textContent === "管理技能")).toBe(true);
-    await click(h, "下移"); expect(h.page.node.querySelectorAll(".team-member-row")[1].textContent).toContain("研究");
-    await click(h, "移除"); expect(memberRow(h, "研究员")).toBeUndefined(); expect(memberRow(h, "写作员")).toBeDefined();
+    rowButton(h, 0, "下移").click(); await flush();
+    expect(h.byId("team-member-agent-1").value).toBe(agentValue("agent_r"));
+    expect(h.byId("team-member-role-1").value).toBe("研究");
+    await deleteMember(h, 1);
+    expect(memberRows(h)).toHaveLength(1); expect(h.byId("team-member-agent-0").value).toBe(agentValue("agent_w"));
     expect(h.page.isDirty()).toBe(true); h.dispose();
   });
   test("the advanced fold summarises the effective rules and takes its ranges from /teams/limits", async () => {
@@ -233,44 +357,6 @@ describe("团队页：已有团队", () => {
     expect(text(h)).toContain("COORD TEXT"); expect(text(h)).toContain("MEMBER TEXT"); expect(text(h)).toContain("成员 研究（研究员）");
     fold.dispatch("toggle"); await flush(); expect(h.calls.filter((c: any) => c.path.includes("/preview"))).toHaveLength(1);
     h.dispose();
-  });
-  test("running posts the saved team revision with the coordinator and goes to the collaboration tab", async () => {
-    const h = await open((path, options) => path === "/api/auth/v1/personal-tasks" && options?.method === "POST" ? { request: { requestId: TASK } } : undefined, [team()], TEAM);
-    h.input("team-run-input", "  调研竞品  "); await click(h, "运行任务");
-    const post = writes(h).find((c: any) => c.path === "/api/auth/v1/personal-tasks")!;
-    expect(post.options.body).toMatchObject({ agent: { ownerAccountId: OWNER, agentId: "agent_c", revision: 3 }, input: "调研竞品", team: { teamId: TEAM, revision: 2 } });
-    expect(typeof post.options.body.idempotencyKey).toBe("string");
-    expect(h.navigations).toEqual(["#tasks/" + TASK + "/collab"]); h.dispose();
-  });
-  test("an uncertain failure keeps the idempotency key for the same submit; a refusal is shown", async () => {
-    let attempts = 0;
-    const h = await open((path, options) => { if (path === "/api/auth/v1/personal-tasks" && options?.method === "POST") { attempts++; if (attempts === 1) throw Object.assign(new Error("net"), { status: 502, code: "request_failed" }); throw Object.assign(new Error("denied"), { status: 403, code: "operator_required" }); } return undefined; }, [team()], TEAM);
-    h.input("team-run-input", "x"); await click(h, "运行任务"); expect(text(h)).toContain("任务未能创建"); await click(h, "运行任务");
-    const keys = writes(h).map((c: any) => c.options.body.idempotencyKey); expect(keys[0]).toBe(keys[1]);
-    expect(text(h)).toContain("不能创建个人任务"); expect(h.navigations).toEqual([]); h.dispose();
-  });
-  test("a stale team revision answer from the host is shown, not hidden", async () => {
-    const h = await open((path, options) => { if (path === "/api/auth/v1/personal-tasks" && options?.method === "POST") throw conflict("team_unavailable", { message: "团队已变化，请重新读取" }); return undefined; }, [team()], TEAM);
-    h.input("team-run-input", "x"); await click(h, "运行任务"); expect(text(h)).toContain("任务未能创建"); h.dispose();
-  });
-  test("recent runs list state, time, revision and a link to the collaboration tab; unknown reads 未知", async () => {
-    const run = (id: string, status: string, revision: number | null, extra: Record<string, unknown> = {}) => ({ request: { requestId: id, createdAt: Date.UTC(2026, 9, 9), ...(revision === null ? {} : { team: { ownerAccountId: OWNER, teamId: TEAM, revision, name: "PM 团队" } }) }, status, ...extra });
-    const R2 = "88888888-8888-4888-8888-888888888888";
-    const h = await open(path => path === runsPath(TEAM) ? [run(TASK, "completed", 2), run(R2, "unknown", 1), run("99999999-9999-4999-8999-999999999999", "running", null, { attention: "reply" })] : undefined, [team()], TEAM);
-    const items = h.page.node.querySelectorAll(".team-run");
-    expect(items).toHaveLength(3);
-    expect(items[0].textContent).toContain("运行已结束"); expect(items[0].textContent).toContain("v2");
-    expect(items[1].textContent).toContain("未知"); expect(items[1].textContent).toContain("v1");
-    expect(items[2].textContent).toContain("待回复"); expect(items[2].textContent).toContain("版本未记录");
-    const hrefs = items.map((item: any) => item.querySelector("a").getAttribute("href"));
-    expect(hrefs[0]).toBe("#tasks/" + TASK + "/collab");
-    items[0].querySelector("a").click(); expect(h.navigations).toEqual(["#tasks/" + TASK + "/collab"]);
-    h.dispose();
-  });
-  test("recent runs say so when empty or unreadable", async () => {
-    const empty = await open(undefined, [team()], TEAM); expect(text(empty)).toContain("还没有运行记录"); empty.dispose();
-    const bad = await open(path => { if (path === runsPath(TEAM)) throw Object.assign(new Error("x"), { status: 500, code: "request_failed" }); return undefined; }, [team()], TEAM);
-    expect(text(bad)).toContain("运行记录暂时无法读取"); bad.dispose();
   });
   test("widening the call policy asks, and a confirmed resend carries the server's keys", async () => {
     let first = true;
@@ -354,7 +440,6 @@ describe("团队模型", () => {
     expect(dutySummary({ brief: " 写报告 " }, "能力")).toBe("写报告"); expect(dutySummary({ brief: "" }, "能力")).toBe("继承：能力"); expect(dutySummary({ brief: "" }, "")).toBe("继承：尚未填写能力说明");
     expect(teamPurpose({ description: " 说明 " }, { intro: "i" })).toBe("说明"); expect(teamPurpose({ description: "" }, { tagline: "t", specialty: "s" })).toBe("t"); expect(teamPurpose({ description: "" }, undefined)).toBe("尚未填写能力说明");
     expect(confirmationText({ key: "policy~:restrictCalls", field: "policy", tier: "confirm", before: true, after: false })).toContain("限定调用");
-    expect(runLabel({ taskId: "a", state: "unavailable", attention: "reply", createdAt: 1, teamRevision: 1 })).toBe("未知");
   });
   test("teamsOfAgent and strict parse", () => {
     expect(teamsOfAgent([parseTeam(team())], "agent_r")[0]!.role).toBe("研究");
