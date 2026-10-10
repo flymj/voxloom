@@ -360,7 +360,8 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
     buttons.set(key, item); tabs.append(item);
   }
   show(order.includes(options.tab) ? options.tab : "result");
+  const sourceNote = task.attentionSource ? [note("待处理项来自成员子任务「" + task.attentionSource.agentName + "」。" + (collab ? "请在“协作”页签里处理。" : ""), "hint attention-source")] : [];
   const marked = task.rehearsal ? [note("演练任务：使用示例数据，不会连接 DWS，也不会执行任何真实操作。", "hint rehearsal-note")] : [];
   const title = el("h2", "", task.title || "（未命名任务）"); title.title = task.title;
-  return [top, title, ...marked, meta, tabs, body];
+  return [top, title, ...marked, ...sourceNote, meta, tabs, body];
 }

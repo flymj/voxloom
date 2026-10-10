@@ -29,9 +29,9 @@ const detail = {
 };
 const collabPath = (taskId: string) => "/api/auth/v1/personal-tasks/" + taskId + "/collaboration";
 
-async function open(status: string, extra: Record<string, unknown> = {}, answers: Record<string, unknown> = { [collabPath(id)]: detail }) {
+async function open(status: string, extra: Record<string, unknown> = {}, answers: Record<string, unknown> = { [collabPath(id)]: detail }, pageArgs: unknown[] = [id], hashes?: string[]) {
   const handler = async (path: string, options?: any) => {
-    if (options?.method) return undefined;
+    if (options?.method) { const value = answers[options.method + " " + path]; if (value instanceof Error) throw value; return value; }
     if (path === "/api/auth/v1/agents") return [];
     if (path === "/api/auth/v1/personal-tasks/summary") return { all: 1, attention: 0, running: 0, done: 0 };
     if (path.startsWith("/api/auth/v1/personal-tasks?")) return [task(status, extra)];
@@ -39,7 +39,8 @@ async function open(status: string, extra: Record<string, unknown> = {}, answers
     if (path === "/api/auth/v1/personal-tasks/" + id) return task(status, extra);
     throw new Error("unexpected " + path);
   };
-  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", handler, false, [id], owner);
+  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", handler, false, pageArgs, owner);
+  if (hashes) h.context.replaceSubviewHash = (hash: string) => { hashes.push(hash); };
   await h.page.refresh(); await flush();
   return h;
 }
@@ -158,5 +159,95 @@ describe("协作", () => {
     const facet = done.byId("task-filter-collab"); facet.value = "1"; facet.dispatch("change");
     expect(cls(done, "task-row")).toHaveLength(0);
     done.dispose();
+  });
+});
+
+const pending = (childRequestId: string, state: string, callId: string) => call(callId, { counterpartRequestId: childRequestId, state, targetAgentId: "member-" + state });
+const child1 = "31e72947-4cc6-4ba9-a9ee-d9f6513906ae", child2 = "32e72947-4cc6-4ba9-a9ee-d9f6513906ae", child3 = "33e72947-4cc6-4ba9-a9ee-d9f6513906ae";
+const approval = (approvalId: string, extra: Record<string, unknown> = {}) => ({ approvalId, operationId: "aaaaaaaa-0000-4000-8000-0000000000aa", requestId: child2, digest: "a".repeat(64), bindingGeneration: 1, approvalClass: "caller_exact", operationRevision: 1, createdAt: 1, revision: 7, actionId: "dws.doc.search", provider: "dws", targetSummary: "文档库", effectSummary: "搜索文档", state: "pending", expiresAt: Date.now() + 60_000, ...extra });
+const pendingDetail = { calls: [pending(child1, "input_required", callA), pending(child2, "auth_required", callB), pending(child3, "auth_required", callC)], messages: [], artifacts: [], evidence: [] };
+const childPath = (childRequestId: string, suffix = "") => "/api/auth/v1/personal-tasks/" + childRequestId + suffix;
+const childAnswers = (extra: Record<string, unknown> = {}) => ({
+  [collabPath(id)]: pendingDetail,
+  [childPath(child1)]: task("waiting_for_input", { question: "要哪个时间段？", attention: "reply" }, child1),
+  [childPath(child2)]: task("waiting_for_approval", { approvals: [approval("bbbbbbbb-1111-4000-8000-000000000001")], attention: "confirm" }, child2),
+  [childPath(child3)]: task("waiting_for_account", { attention: "account" }, child3),
+  ...extra,
+});
+const withPending = { collaboration: summary([{ callId: callA, childRequestId: child1, state: "input_required" }, { callId: callB, childRequestId: child2, state: "auth_required" }, { callId: callC, childRequestId: child3, state: "auth_required" }]) };
+const writes = (h: any) => h.calls.filter((c: any) => c.options?.method === "POST");
+
+describe("协作：深链接与子任务操作", () => {
+  test("the collab tab opens straight from the route and tab changes update the hash", async () => {
+    const hashes: string[] = [];
+    const h = await open("running", withCollab, { [collabPath(id)]: detail }, [id, "collab"], hashes);
+    expect(tab(h, "协作").className).toBe("active"); expect(cls(h, "collab-panel")).toHaveLength(1);
+    expect(h.calls.filter((c: any) => c.path.endsWith("/collaboration"))).toHaveLength(1);
+    tab(h, "执行过程").click(); tab(h, "协作").click();
+    expect(hashes).toEqual(["#tasks/" + id, "#tasks/" + id + "/collab"]);
+    h.dispose();
+  });
+  test("a route asking for collab on a task without collaboration falls back to the result tab", async () => {
+    const h = await open("completed", { result: { text: "完成", completedAt: Date.now() } }, undefined, [id, "collab"]);
+    expect(tab(h, "任务与结果").className).toBe("active"); h.dispose();
+  });
+  test("a child waiting for input shows its kind and replies through the CHILD endpoint with the child's revision", async () => {
+    const h = await open("running", withPending, childAnswers({ ["POST " + childPath(child1, "/reply")]: {} }));
+    tab(h, "协作").click(); await flush();
+    expect(cls(h, "collab-pending")).toHaveLength(3); expect(cls(h, "collab-pending")[0].textContent).toContain("待你回复");
+    const box = cls(h, "collab-pending")[0], area = box.querySelector("textarea");
+    box.querySelectorAll("button").find((b: any) => b.textContent === "回复").click(); await flush();
+    expect(writes(h)).toHaveLength(0); expect(box.textContent).toContain("请输入回复内容");
+    area.value = " 上周 "; box.querySelectorAll("button").find((b: any) => b.textContent === "回复").click(); await flush();
+    expect(writes(h).map((c: any) => [c.path, c.options.body])).toEqual([[childPath(child1, "/reply"), { expectedRevision: 5, message: "上周" }]]);
+    expect(writes(h).some((c: any) => c.path.includes(id))).toBe(false);
+    h.dispose();
+  });
+  test("a child waiting for approval decides its own approval; account waits link to the account page", async () => {
+    const approvalId = "bbbbbbbb-1111-4000-8000-000000000001";
+    const h = await open("running", withPending, childAnswers({ ["POST " + childPath(child2, "/approvals/" + approvalId)]: {} }));
+    tab(h, "协作").click(); await flush();
+    const boxes = cls(h, "collab-pending");
+    expect(boxes[1].textContent).toContain("搜索文档");
+    expect(boxes[2].querySelectorAll("a").some((a: any) => a.getAttribute("href") === "#account")).toBe(true);
+    boxes[2].querySelectorAll("a").find((a: any) => a.getAttribute("href") === "#account").click();
+    expect(h.navigations).toEqual(["#account"]);
+    boxes[1].querySelectorAll("button").find((b: any) => b.textContent === "批准").click(); await flush();
+    expect(writes(h).map((c: any) => [c.path, c.options.body])).toEqual([[childPath(child2, "/approvals/" + approvalId), { expectedRevision: 7, decision: "approve" }]]);
+    h.dispose();
+  });
+  test("reject goes to the same approvals route with the reject decision", async () => {
+    const approvalId = "bbbbbbbb-1111-4000-8000-000000000001";
+    const h = await open("running", withPending, childAnswers({ ["POST " + childPath(child2, "/approvals/" + approvalId)]: {} }));
+    tab(h, "协作").click(); await flush();
+    cls(h, "collab-pending")[1].querySelectorAll("button").find((b: any) => b.textContent === "拒绝").click(); await flush();
+    expect(writes(h)[0].options.body).toEqual({ expectedRevision: 7, decision: "reject" }); h.dispose();
+  });
+  test("取消子任务 asks, then posts to the child's cancel route", async () => {
+    const h = await open("running", withPending, childAnswers({ ["POST " + childPath(child1, "/cancel")]: {} }));
+    tab(h, "协作").click(); await flush();
+    const cancel = () => cls(h, "collab-pending")[0].querySelectorAll("button").find((b: any) => b.textContent === "取消子任务");
+    cancel().click(); await flush(); h.button("返回").click(); await flush(); expect(writes(h)).toHaveLength(0);
+    cancel().click(); await flush(); h.button("确认取消").click(); await flush();
+    expect(writes(h).map((c: any) => [c.path, c.options.body])).toEqual([[childPath(child1, "/cancel"), {}]]);
+    h.dispose();
+  });
+  test("a stale child answers 409 and the row says so without touching the root task", async () => {
+    const h = await open("running", withPending, childAnswers({ ["POST " + childPath(child1, "/reply")]: Object.assign(new Error("stale"), { status: 409, code: "revision_conflict" }) }));
+    tab(h, "协作").click(); await flush();
+    const box = cls(h, "collab-pending")[0]; box.querySelector("textarea").value = "好";
+    box.querySelectorAll("button").find((b: any) => b.textContent === "回复").click(); await flush();
+    expect(box.textContent).toContain("子任务状态已变化"); expect(writes(h).every((c: any) => c.path.startsWith(childPath(child1)))).toBe(true);
+    h.dispose();
+  });
+  test("a root task whose attention comes from a member sub-task names it", async () => {
+    const h = await open("running", { ...withPending, attention: "confirm", attentionSource: { taskId: child2, agentName: "研究员", depth: 1 } }, childAnswers());
+    expect(h.page.node.textContent).toContain("待处理项来自成员子任务「研究员」");
+    tab(h, "协作").click(); await flush();
+    expect(cls(h, "collab-attention-source")[0].textContent).toContain("研究员"); h.dispose();
+  });
+  test("rows that are not waiting, and A2A children, get no owner actions", async () => {
+    const h = await open("completed", withCollab, { [collabPath(id)]: detail });
+    tab(h, "协作").click(); await flush(); expect(cls(h, "collab-pending")).toHaveLength(0); h.dispose();
   });
 });

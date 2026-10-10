@@ -1,5 +1,6 @@
 import { el, note } from "../../ui/dom.ts";
 import { emptyServiceProfile, type AgentServiceProfile } from "./model.ts";
+import { publicCapabilitySummary } from "./capability.ts";
 
 type PortraitNode = readonly [string, Record<string, string>, readonly PortraitNode[]];
 function mascot(background: string, fur: string, accent: string, ears: "round" | "pointed"): readonly PortraitNode[] {
@@ -104,9 +105,11 @@ export function servicePortrait(preset: AgentServiceProfile["portrait"]): HTMLSp
 export function serviceProfileSummary(value: AgentServiceProfile | undefined): HTMLDivElement {
   const profile = value ?? emptyServiceProfile(), node = el("div", "service-profile-summary");
   node.append(servicePortrait(profile.portrait));
+  // The capability text (intro, else tagline, else specialty) leads, exactly as members, teams and the A2A card read it; the other fields follow without repeating it.
+  const lead = publicCapabilitySummary(profile);
   if (profile.specialty) node.append(el("h3", "", profile.specialty));
-  if (profile.tagline) node.append(note(profile.tagline));
-  if (profile.intro) node.append(note(profile.intro));
+  if (lead && lead !== profile.specialty) node.append(note(lead, "hint capability-summary"));
+  if (profile.tagline && profile.tagline !== lead) node.append(note(profile.tagline));
   if (profile.example) node.append(el("h3", "", "试试这样问"), note(profile.example));
   return node;
 }

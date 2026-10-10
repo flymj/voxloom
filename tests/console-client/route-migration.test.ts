@@ -54,6 +54,23 @@ describe("pure route contract", () => {
     expect(parseRoute("#account")).toEqual({ page: "feature", root: "account", key: "account" });
     expect(parseRoute("#tasks/" + uuid)).toEqual({ page: "task", id: uuid });
   });
+  test("team routes: list, new and one team round-trip; nested or malformed team links are not-found", () => {
+    expect(parseRoute("#teams")).toEqual({ page: "feature", root: "teams", key: "teams" });
+    expect(parseRoute("#teams/new")).toEqual({ page: "feature", root: "teams", key: "teams", id: "new" });
+    expect(parseRoute("#teams/team-1")).toEqual({ page: "feature", root: "teams", key: "teams", id: "team-1" });
+    for (const hash of ["#teams", "#teams/new", "#teams/team-1", "#teams/" + encodeURIComponent("旧 team+1")]) {
+      expect(canonicalHash(hash)).toBe(hash); expect(canonicalHash(hash, "participant")).toBe(hash);
+    }
+    for (const hash of ["#teams/a/b", "#teams/", "#teams/%", "#teams/%2f", "#teams/..", "#teams/ok?x=1", "#teams/ok\n"]) expect(parseRoute(hash)).toEqual({ page: "not-found" });
+    expect(parseRoute("#teams/team-1", "operator")).toEqual({ page: "not-found" });
+  });
+  test("a task deep link may name the collaboration tab, nothing else", () => {
+    expect(parseRoute("#tasks/" + uuid + "/collab")).toEqual({ page: "task", id: uuid, tab: "collab" });
+    expect(canonicalHash("#tasks/" + uuid + "/collab", "participant")).toBe("#tasks/" + uuid + "/collab");
+    expect(canonicalHash("#tasks/" + uuid)).toBe("#tasks/" + uuid);
+    for (const hash of ["#tasks/" + uuid + "/process", "#tasks/" + uuid + "/collab/x", "#tasks/" + uuid + "/collab?x=1", "#tasks/not-a-uuid/collab"]) expect(parseRoute(hash)).toEqual({ page: "not-found" });
+    expect(parseRoute("#tasks/" + uuid + "/collab", "operator")).toEqual({ page: "not-found" });
+  });
   test("Agent workspace routes round-trip validated encoded IDs without taking new or malformed links", () => {
     for (const id of ["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"]) {
       const hash = "#agents/" + encodeURIComponent(id);

@@ -96,3 +96,18 @@ test.each(["pzone", "workbench", "feishu"])("desk binds owned %s conversations w
   expect(h.root.textContent).not.toContain("Unavailable binding context");
   h.store.set("voxloom.console.logout-epoch", "close-desk"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" });
 });
+
+test("能力说明 sits in the common area with its audience hint; the other profile fields stay in the 服务介绍 fold", async () => {
+  const h = await desk();
+  const intro = h.document.getElementById("field-service-intro")!;
+  const chain = intro.ancestors();
+  expect(chain.some((node: any) => node.className === "agent-common-grid")).toBe(true);
+  const row = chain.find((node: any) => node.className === "field")!;
+  expect(row.textContent).toContain("能力说明"); expect(row.textContent).toContain("说明擅长什么、能完成什么、通常交付什么；成员和团队会看到");
+  expect(h.root.textContent).not.toContain("服务简介");
+  const fold = h.root.querySelectorAll("details").find(node => node.querySelector("summary")?.textContent === "服务介绍")!;
+  expect(fold.querySelectorAll("*").some(node => node.id === "field-service-intro")).toBe(false);
+  for (const id of ["field-service-specialty", "field-service-tagline", "field-service-example"]) expect(fold.querySelectorAll("*").some(node => node.id === id)).toBe(true);
+  h.input("field-service-intro", "擅长梳理需求"); expect(h.document.getElementById("field-service-intro")!.value).toBe("擅长梳理需求");
+  h.store.set("voxloom.console.logout-epoch", "close-desk"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" });
+});

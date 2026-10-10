@@ -1422,5 +1422,155 @@
    },
    "canonical": "#not-found"
   }
+ },
+ "#teams": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams"
+   },
+   "canonical": "#teams"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams"
+   },
+   "canonical": "#teams"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams"
+   },
+   "canonical": "#teams"
+  }
+ },
+ "#teams/new": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams",
+    "id": "new"
+   },
+   "canonical": "#teams/new"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams",
+    "id": "new"
+   },
+   "canonical": "#teams/new"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams",
+    "id": "new"
+   },
+   "canonical": "#teams/new"
+  }
+ },
+ "#teams/abc": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams",
+    "id": "abc"
+   },
+   "canonical": "#teams/abc"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams",
+    "id": "abc"
+   },
+   "canonical": "#teams/abc"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "teams",
+    "key": "teams",
+    "id": "abc"
+   },
+   "canonical": "#teams/abc"
+  }
+ },
+ "#teams/a/b": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
+ },
+ "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3/collab": {
+  "participant": {
+   "route": {
+    "page": "task",
+    "id": "d3995b28-41da-4277-aa4b-ae7c2d6d11c3",
+    "tab": "collab"
+   },
+   "canonical": "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3/collab"
+  },
+  "pending": {
+   "route": {
+    "page": "task",
+    "id": "d3995b28-41da-4277-aa4b-ae7c2d6d11c3",
+    "tab": "collab"
+   },
+   "canonical": "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3/collab"
+  },
+  "default": {
+   "route": {
+    "page": "task",
+    "id": "d3995b28-41da-4277-aa4b-ae7c2d6d11c3",
+    "tab": "collab"
+   },
+   "canonical": "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3/collab"
+  }
+ },
+ "#tasks/d3995b28-41da-4277-aa4b-ae7c2d6d11c3/other": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
  }
 }

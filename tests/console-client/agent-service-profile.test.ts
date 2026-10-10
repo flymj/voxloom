@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { autoRoleName, publicCapabilitySummary } from "../../src/admin/console/client/features/agents/capability.ts";
+import { publicCapabilitySummary as serverSummary, autoRoleName as serverRole } from "../../src/accounts/agent-capability.ts";
 import { agentDraft, emptyAgentDraft, parseAgent, saveAgent, validateAgentDraft } from "../../src/admin/console/client/features/agents/model.ts";
 
 const empty = { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" };
@@ -41,4 +43,11 @@ test("service profile adapter supports paragraph intro and enforces single-line 
     expect(validateAgentDraft({ ...emptyAgentDraft(), displayName: "Valid", modelId: "m", serviceProfile } as any, true)).toBeNull();
     expect(parseAgent({ ...legacy(), serviceProfile }).serviceProfile.portrait).toBe(portrait);
   }
+});
+
+test("the client capability helpers follow the server rules exactly", () => {
+  const cases = [{ intro: "  介绍 ", tagline: "标语", specialty: "方向" }, { intro: " ", tagline: "标语", specialty: "方向" }, { specialty: "方向" }, {}, { intro: null, tagline: "", specialty: "\t" }];
+  for (const item of cases) expect(publicCapabilitySummary(item)).toBe(serverSummary(item));
+  expect(publicCapabilitySummary(null)).toBe("");
+  for (const [name, taken] of [["研究员", []], ["研究员", ["研究员"]], [" 研究员 ", ["研究员", "研究员 2"]], ["x".repeat(80), ["x".repeat(60)]], ["Ab", ["aB"]]] as const) expect(autoRoleName(name, taken)).toBe(serverRole(name, taken));
 });

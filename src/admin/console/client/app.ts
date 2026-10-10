@@ -661,7 +661,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     }
     return switcher;
   }
-  function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string) {
+  function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string, taskTab?: "collab") {
     if (!pageHost) return;
     const key = value.key;
     if (key !== "agentWorkspace" && key !== "agentAssistant" && features[key].operatorOnly && !session.view().operator) {
@@ -701,7 +701,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       navigate: hash => { guard(); void navigate(hash); },
       replaceSubviewHash: hash => {
         guard();
-        if (value.key !== "personalTasks" || !/^#tasks\/[a-f0-9-]{36}$/.test(hash)) return;
+        const allowed = value.key === "personalTasks" ? /^#tasks\/[a-f0-9-]{36}(\/collab)?$/.test(hash) : value.key === "teams" && /^#teams\/[^/?#]+$/.test(hash);
+        if (!allowed) return;
         currentHash = hash; activeFeatureRoute = hash; replaceHash(hash);
       },
       openEditor: async options => {
@@ -723,7 +724,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     contextualEditor = overlay;
     let candidate: unknown, installed = false;
     try {
-      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId) : features[value.key].create(context);
+      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
       const page = candidate;
@@ -786,7 +787,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (!tasksPageActive() && value.page !== "home") void refreshAttention();
     if (!participant && !(value.page === "feature" && (value.key === "healthExceptions" || value.key === "rooms"))) void refreshRooms();
     if (value.page === "feature") { listUI = null; renderFeature(value); return; }
-    if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id); return; }
+    if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id, value.tab); return; }
     if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }
     if (activeFeature) resetFeature();
     workspaceNavigation = null;

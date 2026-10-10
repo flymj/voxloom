@@ -1,5 +1,5 @@
-import { button, el, note, tableScroll } from "../../ui/dom.ts";
-import type { TeamRecord, TrialRecord } from "./model.ts";
+import { button, el, input, note, select } from "../../ui/dom.ts";
+import type { TeamCheck, TeamRecord } from "./model.ts";
 
 export function area(id: string, value: string, rows = 2): HTMLTextAreaElement {
   const node = el("textarea"); node.id = id; node.name = id; node.value = value; node.rows = rows; return node;
@@ -18,29 +18,60 @@ export function link(text: string, hash: string, go: (hash: string) => void): HT
   node.addEventListener("click", event => { event.preventDefault(); go(hash); });
   return node;
 }
-
-export interface TeamListActions {
-  edit(team: TeamRecord): void; trial(team: TeamRecord): void; remove(team: TeamRecord): void;
-  coordinatorName(team: TeamRecord): string; go(hash: string): void;
+/** One inline check finding: blocking is red, a warning amber. The text is the server's message, never HTML. */
+export function checkMark(message: string, blocking: boolean): HTMLElement {
+  const node = el("p", "team-check-mark " + (blocking ? "blocking" : "warning"), message);
+  node.setAttribute("role", blocking ? "alert" : "note");
+  return node;
 }
-export function renderTeamList(host: HTMLElement, teams: readonly TeamRecord[], trials: Record<string, TrialRecord>, actions: TeamListActions, busy: boolean): void {
-  const panel = el("section", "panel"), title = el("div", "panel-title");
-  title.append(el("h2", "", "协作团队"), el("span", "", "一个协调 Agent 加若干角色成员；协调者只调用团队成员。"));
-  const table = el("table", "agents-table fluid"), head = el("tr");
-  for (const label of ["团队", "协调者", "成员", "状态", "上次试运行", "操作"]) head.append(el("th", "", label));
-  table.append(head);
-  for (const team of teams) {
-    const row = el("tr"), state = el("td"), run = el("td"), ops = el("td");
-    state.append(el("span", team.enabled ? "status" : "status off", team.enabled ? "已启用" : "已停用"), el("span", "tag scope", team.policy.restrictCalls ? "限定调用" : "不限定"));
-    const trial = trials[team.teamId];
-    if (trial) run.append(link(new Date(trial.at).toLocaleString("zh-CN"), "#tasks/" + trial.taskId, actions.go)); else run.append(document.createTextNode("—"));
-    const edit = button("编辑 " + team.name, () => actions.edit(team)), test = button("试运行 " + team.name, () => actions.trial(team)), del = button("删除 " + team.name, () => actions.remove(team));
-    for (const control of [edit, test, del]) control.disabled = busy;
-    ops.append(edit, test, del);
-    row.append(el("td", "", team.name), el("td", "", actions.coordinatorName(team)), el("td", "", team.members.length + " 个"), state, run, ops);
-    table.append(row);
+
+export type Readiness = TeamCheck | "loading" | "error" | undefined;
+/** Readiness of one team for list rows and the team head. A stopped team is "已停用" whatever the check says. */
+export function readinessBadge(team: Pick<TeamRecord, "enabled">, check: Readiness): HTMLElement {
+  if (!team.enabled) return el("span", "badge", "已停用");
+  if (check === undefined || check === "loading") return el("span", "badge wait", "检查中…");
+  if (check === "error") return el("span", "badge wait", "未能检查");
+  if (check.status === "blocked") return el("span", "badge blocked", "有阻断");
+  const node = el("span", "badge good", "可运行");
+  if (check.warnings.length) node.textContent = "可运行 · " + check.warnings.length + " 条提醒";
+  return node;
+}
+export type StatusFilter = "all" | "ready" | "blocked" | "disabled";
+export const statusFilters: ReadonlyArray<readonly [StatusFilter, string]> = [["all", "全部"], ["ready", "可运行"], ["blocked", "有阻断"], ["disabled", "停用"]];
+export function matchesStatus(team: Pick<TeamRecord, "enabled">, check: Readiness, filter: StatusFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "disabled") return !team.enabled;
+  if (!team.enabled || typeof check !== "object") return false;
+  return filter === "ready" ? check.status === "ready" : check.status === "blocked";
+}
+
+export interface TeamRowInfo { team: TeamRecord; coordinator: string; purpose: string; check: Readiness }
+export interface TeamListActions { open(team: TeamRecord): void; run(team: TeamRecord): void; create(): void }
+export interface ListControls { search: HTMLInputElement; filter: HTMLSelectElement; count: HTMLElement }
+export function listControls(query: string, filter: StatusFilter, changed: () => void): ListControls {
+  const search = input("team-search", query, "search"); search.placeholder = "搜索团队、协调者或说明"; search.setAttribute("aria-label", "搜索团队");
+  search.addEventListener("input", changed);
+  const status = select("team-status-filter", statusFilters.map(([key, label]) => [key, label] as const), filter); status.setAttribute("aria-label", "按状态筛选");
+  status.addEventListener("change", changed);
+  return { search, filter: status, count: el("span", "total-pill") };
+}
+/** Rows are stacked cards, not table cells: a team name and purpose stay readable at any width. */
+export function renderTeamRows(host: HTMLElement, rows: readonly TeamRowInfo[], total: number, actions: TeamListActions): void {
+  host.replaceChildren();
+  if (!total) {
+    const empty = el("div", "first-use");
+    empty.append(el("h3", "", "还没有协作团队"), note("团队让一个协调 Agent 带着几位成员，按分工协作完成任务。"), button("新建团队", actions.create, "button primary"));
+    host.append(empty); return;
   }
-  panel.append(title, tableScroll(table));
-  if (!teams.length) panel.append(note("尚无团队。点击“新建团队”，选择协调者并添加角色成员。"));
-  host.replaceChildren(panel);
+  if (!rows.length) { host.append(note("没有匹配的团队，换个关键词或状态试试。")); return; }
+  for (const { team, coordinator, purpose, check } of rows) {
+    const row = el("article", "team-row"), main = el("div", "team-row-main"), meta = el("div", "team-row-meta"), ops = el("div", "buttons");
+    row.dataset.teamId = team.teamId;
+    main.append(el("strong", "", team.name), el("p", "hint team-purpose", purpose));
+    meta.append(el("span", "", "协调者 " + coordinator), el("span", "", team.members.length + " 位成员"), readinessBadge(team, check));
+    const run = button("运行", () => actions.run(team), "button primary"), open = button("打开", () => actions.open(team));
+    run.setAttribute("aria-label", "运行 " + team.name); open.setAttribute("aria-label", "打开 " + team.name);
+    ops.append(run, open);
+    row.append(main, meta, ops); host.append(row);
+  }
 }
