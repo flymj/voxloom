@@ -143,6 +143,10 @@ function addApplicationReadPaths(allowRead: (path: string, directory?: boolean) 
     if (!isMissing(error)) throw error;
   }
   allowRead(resolve(application, "../aerie/agent-packs/aerie.coding"));
+  // Source workers import the IME dictionaries; compiled workers embed them.
+  for (const dictionary of ["pinyin", "wubi"]) {
+    allowRead(resolve(application, "../aerie/packaging", dictionary));
+  }
 }
 
 function accountFilePolicy(layout: AccountTenantLayout): string[] {

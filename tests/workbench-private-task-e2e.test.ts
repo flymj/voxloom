@@ -86,8 +86,8 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
               controller.enqueue(sse(chunk({ role: "assistant", content: part }, null)));
               await Bun.sleep(60);
             }
-            // "break": the connection dies in the middle of the answer, as a provider outage would.
-            if (step === "break") { controller.error(new Error("upstream broke")); return; }
+            // Stop the fixture server to break the socket: controller.error() becomes a clean HTTP EOF in Bun.
+            if (step === "break") { void server.stop(true); return; }
             if (name !== undefined) controller.enqueue(sse(chunk({ tool_calls: [{ index: 0, id: `call-${log.requests.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, null)));
             controller.enqueue(sse(chunk({}, name !== undefined ? "tool_calls" : "stop")));
             controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));

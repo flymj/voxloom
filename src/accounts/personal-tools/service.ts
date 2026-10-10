@@ -1401,6 +1401,7 @@ export class PersonalToolsService implements PersonalHttpService {
             modelId: tracked.privateRoute.modelId,
             providerId: tracked.privateRoute.providerId,
             model: tracked.privateRoute.model,
+            requestProfile: tracked.privateRoute.requestProfile,
           },
           apiFormat: tracked.privateRoute.apiFormat,
           entry: tracked.privateRoute.entry,

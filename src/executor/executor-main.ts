@@ -98,6 +98,7 @@ function registerPrivateModel(paths: VoxLoomPaths, runRef: string, model: Privat
     label: model.label ?? model.providerId,
     base_url: `http://127.0.0.1/u/${model.grantId}`,
     api_format: model.apiFormat,
+    request_profile: model.requestProfile ?? "standard",
   };
   catalog[modelKey] = {
     ...model.entry,

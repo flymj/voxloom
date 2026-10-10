@@ -9,7 +9,7 @@
  *
  * Handshake (server = console-server listener, client = executor):
  *   1. server -> client  challenge{nonce}            fresh random nonce per connection
- *   2. client -> server  hello{role:"executor", protocolVersion:1,
+ *   2. client -> server  hello{role:"executor", protocolVersion:2,
  *                              nonceProof: base64url(HMAC-SHA256(secret, nonce))}
  *   3. server verifies the proof with timingSafeEqual, then asks its optional
  *      `admit` hook (e.g. "one live session" -> link_busy).
@@ -29,7 +29,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 
-export const LINK_PROTOCOL_VERSION = 1;
+// v2 carries request profiles through strict model config and private dispatch schemas.
+export const LINK_PROTOCOL_VERSION = 2;
 // A full admitted body can need six JSON bytes per UTF-16 unit; leave room for its envelope.
 export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export const STREAM_WINDOW = 64;

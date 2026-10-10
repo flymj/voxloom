@@ -1,4 +1,5 @@
 import { expect, test, spyOn } from "bun:test";
+import { buildFixture } from "./helpers/isolated-build.ts";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, existsSync, renameSync } from "node:fs";
 import * as cp from "node:child_process";
 import { createHash } from "node:crypto";
@@ -173,13 +174,13 @@ export async function runCli(args:string[]) {
  return {code:failure?78:0};
 }`;
   const built = join(root, "built"), relocated = join(root, "relocated-voxloom");
-  const result = await Bun.build({ entrypoints: [join(project, "src/main.ts")], target: "bun", compile: { outfile: built },
+  const result = await buildFixture({ config: { entrypoints: [join(project, "src/main.ts")], target: "bun", compile: { outfile: built },
     define: { VOXLOOM_BINARY_MODE: JSON.stringify("compiled"), VOXLOOM_VERSION: JSON.stringify(JSON.parse(readFileSync(join(project, "package.json"), "utf8")).version),
       VOXLOOM_SOURCE_REVISION: JSON.stringify(revision(project)), VOXLOOM_SOURCE_DIRTY: String(dirty(project)),
       VOXLOOM_RUNTIME_SOURCE_REVISION: JSON.stringify(revision(runtime)), VOXLOOM_RUNTIME_SOURCE_DIRTY: String(dirty(runtime)) },
-    plugins: [{ name: "fixed-boot-parent-observation-only", setup(build) {
-      build.onLoad({ filter: /\/cli\.ts$/ }, () => ({ contents: harness, loader: "ts" }));
-    } }],
+    }, plugins: [{ name: "fixed-boot-parent-observation-only", rules: [{
+      kind: "onLoad", filter: /\/cli\.ts$/.source, result: { contents: harness, loader: "ts" },
+    }] }],
   });
   expect(result.success, result.logs.join("\n")).toBe(true); renameSync(built, relocated);
   const binarySHA256 = createHash("sha256").update(readFileSync(relocated)).digest("hex");

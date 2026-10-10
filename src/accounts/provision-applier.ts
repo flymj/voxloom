@@ -119,12 +119,14 @@ async function applyTenantProvisionsLocked(options: ProvisionApplyOptions): Prom
         base_url: proxyBase,
         api_key: proxy.token,
         api_format: provision.apiFormat,
+        request_profile: provision.requestProfile ?? "standard",
       });
       const storedProvider = Object.hasOwn(current.providers, runtimeProviderId)
         ? current.providers[runtimeProviderId] : undefined;
       current.providers[runtimeProviderId] = {
         ...(typeof storedProvider === "object" && storedProvider !== null ? storedProvider : {}),
         base_url: proxyBase,
+        request_profile: provision.requestProfile ?? "standard",
       };
       // Provider ownership is established even when some catalog rows fail.
       // A pending digest keeps those rows retryable on the next sync/restart.
@@ -441,8 +443,11 @@ async function syncProvisionModels(
     }
     // A later retry of the same catalog must not wipe capabilities probed
     // after the row first landed.
-    if (selfOwned && previous.includes(modelId) &&
-      (previousModelId(previousIds, modelId) ?? sharedModelId(runtimeProviderId, modelId)) === runtimeId) {
+    const currentModel = typeof catalogEntry === "object" && catalogEntry !== null
+      ? catalogEntry as Record<string, unknown> : {};
+    const retainedModel = selfOwned && previous.includes(modelId) &&
+      (previousModelId(previousIds, modelId) ?? sharedModelId(runtimeProviderId, modelId)) === runtimeId;
+    if (retainedModel && currentModel.api_format === provision.apiFormat) {
       models.add(modelId);
       modelIds[modelId] = runtimeId;
       continue;
@@ -452,8 +457,10 @@ async function syncProvisionModels(
         model_id: runtimeId,
         provider_id: runtimeProviderId,
         upstream_model: modelId,
-        label: `${provision.label} ${modelId}`,
-        capabilities: ["text_generation"],
+        label: retainedModel && typeof currentModel.label === "string" ? currentModel.label : `${provision.label} ${modelId}`,
+        capabilities: retainedModel && Array.isArray(currentModel.capabilities) ? currentModel.capabilities : ["text_generation"],
+        ...(retainedModel && Array.isArray(currentModel.purpose) ? { purpose: currentModel.purpose } : {}),
+        api_format: provision.apiFormat,
       });
       models.add(modelId);
       modelIds[modelId] = runtimeId;
@@ -462,6 +469,7 @@ async function syncProvisionModels(
         ...(typeof storedModel === "object" && storedModel !== null ? storedModel : {}),
         provider: runtimeProviderId,
         model: modelId,
+        api_format: provision.apiFormat,
       };
     } catch (error) {
       errors.push(`model ${runtimeId}: ${message(error)}`);

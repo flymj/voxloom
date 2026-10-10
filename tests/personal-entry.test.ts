@@ -3,8 +3,6 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
-const entry = resolve(root, "src/main.ts");
-const cli = resolve(root, "src/cli.ts");
 const executable = realpathSync(process.execPath);
 let directory: string;
 const fixtures = new Map<string, string>();
@@ -16,36 +14,13 @@ beforeAll(async () => {
   const cache = resolve(root, "node_modules/.cache");
   mkdirSync(cache, { recursive: true });
   directory = mkdtempSync(resolve(cache, "personal-entry-"));
+  const built = Bun.spawnSync([executable, resolve(root, "tests/fixtures/personal-entry-build.ts"), root, directory], {
+    cwd: root, env: { PATH: "/usr/bin:/bin", LANG: "C" },
+    stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 5000,
+  });
+  if (built.exitCode !== 0) throw new Error(`Personal entry fixture build failed: ${built.stderr.toString()}`);
   for (const behavior of ["exit", "return", "throw", "import-throw"]) {
-    const output = resolve(directory, behavior + ".js");
-    const built = await Bun.build({ entrypoints: [entry], target: "bun", define: { VOXLOOM_BINARY_MODE: '"compiled"' }, plugins: [{
-      name: "entry-import-sentinels",
-      setup(build) {
-        build.onLoad({ filter: /\/cli\.ts$/ }, args => {
-          if (args.path !== cli) return;
-          return { loader: "ts", contents: `
-            process.stdout.write("cli-imported\\n");
-            export async function runCli(args) {
-              return { code: 0, stdout: JSON.stringify(args), stderr: "" };
-            }
-          ` };
-        });
-        build.onResolve({ filter: /^@aerie\/agent-core\/process-supervision$/ }, () => ({
-          path: "supervision", namespace: "entry-fixture",
-        }));
-        build.onLoad({ filter: /.*/, namespace: "entry-fixture" }, () => ({ loader: "ts", contents: `
-          ${behavior === "import-throw" ? 'throw new Error("synthetic-private-import-error");' : 'process.stdout.write("supervision-imported\\n");'}
-          export async function runProcessSupervisionRole(role) {
-            process.stdout.write("role:" + role + "\\n");
-            ${behavior === "exit" ? "process.exit(81);" : behavior === "throw" ? 'throw new Error("synthetic-private-loader-error");' : "return false;"}
-          }
-        ` }));
-      },
-    }] });
-    expect(built.success).toBe(true);
-    expect(built.outputs.length).toBe(1);
-    await Bun.write(output, built.outputs[0]!);
-    fixtures.set(behavior, output);
+    fixtures.set(behavior, resolve(directory, behavior + ".js"));
   }
 });
 afterAll(() => { if (directory) rmSync(directory, { recursive: true, force: true }); });

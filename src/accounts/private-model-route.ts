@@ -14,10 +14,12 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { llmGateway } from "@aerie/agent-core";
 
 import { isPlatformProxyBinding, readManagedProviderProvisions } from "./provision-connection.ts";
 
 export type PrivateModelApiFormat = "openai" | "openai-responses" | "anthropic";
+type ProviderRequestProfile = llmGateway.ProviderRequestProfile;
 
 /** Non-secret description of an owner's model, as the executor needs it to build one catalog row. */
 export interface PrivateModelRoute {
@@ -31,6 +33,7 @@ export interface PrivateModelRoute {
   model: string;
   /** Effective wire format (model override, else provider default), as the owner's own Runtime resolves it. */
   apiFormat: PrivateModelApiFormat;
+  requestProfile: ProviderRequestProfile;
   /** Sanitized copy of the owner's catalog row: capabilities, compatibility, limits, label. Never a URL or secret. */
   entry: Record<string, unknown>;
 }
@@ -39,6 +42,7 @@ export interface PrivateModelRoute {
 export interface PrivateModelUpstream {
   url: string;
   apiFormat: PrivateModelApiFormat;
+  requestProfile: ProviderRequestProfile;
   /** Empty when the owner's provider needs no credential. */
   apiKey: string;
 }
@@ -143,7 +147,7 @@ export function readPrivateModelRoute(tenantRoot: string, modelId: string): Priv
   // Same checks the private proxy route repeats on every call; refusing here fails the task before it starts.
   let upstream: PrivateModelUpstream;
   try { upstream = resolvePrivateModelUpstream(route); } catch { throw new Error("personal_model_unavailable"); }
-  return { ...route, apiFormat: upstream.apiFormat, entry: sanitizedEntry(row) };
+  return { ...route, apiFormat: upstream.apiFormat, requestProfile: upstream.requestProfile, entry: sanitizedEntry(row) };
 }
 
 /**
@@ -162,6 +166,8 @@ export function resolvePrivateModelUpstream(route: Pick<PrivateModelRoute, "tena
   const base = httpUrl(provider.base_url);
   if (base === null) throw new Error("private_model_unavailable");
   const apiFormat = format(row.api_format ?? row.api_format_override) ?? format(provider.api_format) ?? "openai";
+  let requestProfile: ProviderRequestProfile;
+  try { requestProfile = llmGateway.resolveProviderRequestProfile(provider); } catch { throw new Error("private_model_unavailable"); }
   const reference = typeof provider.credential_ref === "string" ? provider.credential_ref.trim() : "";
   let apiKey = "";
   if (reference !== "") {
@@ -178,7 +184,7 @@ export function resolvePrivateModelUpstream(route: Pick<PrivateModelRoute, "tena
   const custom = apiFormat === "anthropic" ? provider.messages_endpoint : apiFormat === "openai-responses" ? provider.responses_endpoint : provider.chat_endpoint;
   const endpoint = typeof custom === "string" && custom.trim() !== "" ? custom.trim() : PRIVATE_MODEL_ROUTES[apiFormat];
   if (!endpoint.startsWith("/") || endpoint.includes("..")) throw new Error("private_model_unavailable");
-  return { url: `${baseUrl}${endpoint}`, apiFormat, apiKey };
+  return { url: `${baseUrl}${endpoint}`, apiFormat, requestProfile, apiKey };
 }
 
 /** Default completion entrypoint per format: the only route a private proxy call may use. */

@@ -165,11 +165,18 @@ describe("DWS connect", () => {
     await t.service.cancelAuth(USER, mine.sessionId);
   });
 
-  test("a1 stays unavailable", async () => {
+  test.each(["a1", "github"] as const)("unconfigured %s cannot authorize or check, but revoke remains idempotent", async (provider) => {
     const t = setup();
-    await denied(t.service.authorize(USER, "a1"), "UNAVAILABLE");
-    await denied(t.service.check(USER, "a1"), "UNAVAILABLE");
-    await denied(t.service.revoke(USER, "a1"), "UNAVAILABLE");
+    await denied(t.service.authorize(USER, provider), "UNAVAILABLE");
+    await denied(t.service.check(USER, provider), "UNAVAILABLE");
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await t.service.revoke(USER, provider)).toMatchObject({
+        provider, state: "not_connected", identity: null,
+        capabilities: (provider === "a1" ? ["a1", "acode"] : ["github"]).map(id => ({ id, ready: false, reason: "not_connected" })),
+        runtime: { ready: false, runMode: "unsandboxed", reason: `${provider}_binary_unconfigured` },
+      });
+    }
+    expect(t.calls()).toEqual([]);
   });
 
   test.each([
@@ -255,9 +262,13 @@ describe("DWS readiness", () => {
     await denied(t.service.authorize(USER, "dws"), "UNAVAILABLE");
   });
 
-  test("a1 never carries a runtime view", async () => {
+  test("all providers expose their own capabilities and configured runtime readiness", async () => {
     const t = setup();
-    expect((await t.service.accounts(USER)).find((a) => a.provider === "a1")!.runtime).toBeUndefined();
+    expect((await t.service.accounts(USER)).map(({ provider, state, capabilities, runtime }) => ({ provider, state, capabilities, runtime }))).toEqual([
+      { provider: "a1", state: "not_connected", capabilities: [{ id: "a1", ready: false, reason: "not_connected" }, { id: "acode", ready: false, reason: "not_connected" }], runtime: { ready: false, runMode: "unsandboxed", reason: "a1_binary_unconfigured" } },
+      { provider: "dws", state: "not_connected", capabilities: [{ id: "dws", ready: false, reason: "not_connected" }], runtime: { ready: true, runMode: "unsandboxed", reason: null } },
+      { provider: "github", state: "not_connected", capabilities: [{ id: "github", ready: false, reason: "not_connected" }], runtime: { ready: false, runMode: "unsandboxed", reason: "github_binary_unconfigured" } },
+    ]);
   });
 });
 

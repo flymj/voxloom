@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { llmGateway } from "@aerie/agent-core";
 
 import { MAX_REQUEST_BODY_BYTES, ensureLlmProxy, startLlmProxy, revokeLlmProxyToken } from "../src/admin/llm-proxy.ts";
 import { readProvisionsRoot, withProviderProvision, writeProvisionsRoot } from "../src/config/provisions.ts";
@@ -19,6 +20,110 @@ function fixture() {
   roots.push(root);
   return root;
 }
+
+test("standard shared providers reject stale Zen shaping before forwarding", async () => {
+  const root = fixture();
+  let forwarded = 0;
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    forwarded++;
+    return Response.json({ ok: true });
+  } });
+  servers.push(upstream);
+  writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "shared", label: "Shared", baseUrl: upstream.url.origin,
+    apiKey: "platform-key", apiFormat: "openai", models: ["free-model"], sharedModels: ["free-model"],
+  }));
+  const proxy = startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("alice");
+  for (const marker of [{ "user-agent": "opencode/old-version" }, { "x-opencode-session": "ses_0000000000000123456789abcd" }]) {
+    const response = await fetch(`${proxy.url}/p/shared/chat/completions`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...marker },
+      body: JSON.stringify({ model: "free-model", stream: true }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: { message: "model_request_profile_mismatch", type: "proxy_error" } });
+  }
+  expect(forwarded).toBe(0);
+});
+
+test("Zen shared requests preserve validated shaping headers and reject stale shaping after a Go switch", async () => {
+  const root = fixture();
+  const seen: Request[] = [];
+  const configure = (baseUrl: string) => writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "renamed", label: "Shared", baseUrl,
+    apiKey: "upstream-key", apiFormat: "openai", models: ["free-model"], sharedModels: ["free-model"],
+  }));
+  configure("https://opencode.ai/zen/v1");
+  const proxy = startLlmProxy(root, { fetchImpl: (async (input, init) => {
+    seen.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+    return Response.json({ ok: true });
+  }) as typeof fetch });
+  servers.push(proxy);
+  const headers = { authorization: `Bearer ${proxy.issueToken("alice")}`, "content-type": "application/json" };
+  const zen = { "user-agent": llmGateway.ZEN_FREE_TIER_USER_AGENT, "x-opencode-session": "ses_0000000000000123456789abcd" };
+  const post = (extra: Record<string, string>) => fetch(`${proxy.url}/p/renamed/chat/completions`, {
+    method: "POST", headers: { ...headers, ...extra }, body: JSON.stringify({ model: "free-model", stream: true }),
+  });
+  for (const extra of [{}, { "user-agent": zen["user-agent"] }, { ...zen, "x-opencode-session": "coding-session-1" }]) {
+    const denied = await post(extra);
+    expect(denied.status).toBe(409);
+  }
+  expect(seen).toHaveLength(0);
+  expect((await post({ ...zen, "x-secret": "do-not-forward" })).status).toBe(200);
+  expect(seen[0]!.url).toBe("https://opencode.ai/zen/v1/chat/completions");
+  expect(seen[0]!.headers.get("authorization")).toBe("Bearer upstream-key");
+  expect(seen[0]!.headers.get("user-agent")).toBe(zen["user-agent"]);
+  expect(seen[0]!.headers.get("x-opencode-session")).toBe(zen["x-opencode-session"]);
+  expect(seen[0]!.headers.get("x-secret")).toBeNull();
+  configure("https://opencode.ai/zen/go/v1");
+  expect((await post(zen)).status).toBe(409);
+  expect(seen).toHaveLength(1);
+  expect((await post({})).status).toBe(200);
+  expect(seen[1]!.url).toBe("https://opencode.ai/zen/go/v1/chat/completions");
+  expect(seen[1]!.headers.get("user-agent")).not.toBe(zen["user-agent"]);
+  expect(seen[1]!.headers.get("x-opencode-session")).toBeNull();
+});
+
+test("private grants capture original profile while allowing same-profile endpoint and credential rotation", async () => {
+  const root = fixture();
+  const tenantRoot = join(root, "users", "alice");
+  mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
+  const configure = (baseUrl: string, profile: string, key: string) => {
+    writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
+      providers: { owner: { base_url: baseUrl, request_profile: profile, credential_ref: "file:key", api_format: "openai" } },
+      catalog: { "owner.free": { provider: "owner", model: "free-model", api_format: "openai" } },
+    }));
+    writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ key }));
+  };
+  configure("https://opencode.ai/zen/v1", "opencode-zen", "key-one");
+  const seen: Request[] = [];
+  const proxy = startLlmProxy(root, { fetchImpl: (async (input, init) => {
+    seen.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+    return Response.json({ ok: true });
+  }) as typeof fetch });
+  servers.push(proxy);
+  const token = proxy.issueToken("agent-executor");
+  const grantId = proxy.grantPrivateModel({
+    principal: "agent-executor", route: { tenantRoot, modelId: "owner.free", providerId: "owner", model: "free-model" },
+  });
+  const post = () => fetch(`${proxy.url}/u/${grantId}/chat/completions`, {
+    method: "POST", headers: {
+      authorization: `Bearer ${token}`, "content-type": "application/json",
+      "user-agent": llmGateway.ZEN_FREE_TIER_USER_AGENT, "x-opencode-session": "ses_0000000000000123456789abcd",
+    }, body: JSON.stringify({ model: "free-model", stream: true }),
+  });
+  expect((await post()).status).toBe(200);
+  configure("https://www.opencode.ai/zen/v1", "opencode-zen", "key-two");
+  expect((await post()).status).toBe(200);
+  expect(seen.map((request) => request.headers.get("authorization"))).toEqual(["Bearer key-one", "Bearer key-two"]);
+  expect(seen[1]!.url).toBe("https://www.opencode.ai/zen/v1/chat/completions");
+  configure("https://www.opencode.ai/zen/v1", "standard", "key-two");
+  const denied = await post();
+  expect(denied.status).toBe(409);
+  expect(await denied.json()).toEqual({ error: { message: "model_request_profile_mismatch", type: "proxy_error" } });
+  expect(seen).toHaveLength(2);
+});
 
 for (const [apiFormat, route] of [
   ["openai", "/chat/completions"], ["openai-responses", "/responses"], ["anthropic", "/messages"],

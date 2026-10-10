@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
-import type { PersonalTaskPolicy } from "../src/accounts/personal-tools/model.ts";
+import type { PersonalAccountView, PersonalTaskPolicy } from "../src/accounts/personal-tools/model.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(withPolicy = false) {
@@ -37,7 +37,11 @@ async function fixture(withPolicy = false) {
 test("parent mounts cached personal reads before auth catch-all, with cookie-only authority", async () => {
   const f = await fixture();
   const accounts = await f.call(f.a, "personal-accounts"); expect(accounts.status).toBe(200);
-  expect((await accounts.json() as Array<{ state: string }>).map(x => x.state)).toEqual(["not_connected", "not_connected"]);
+  expect((await accounts.json() as PersonalAccountView[]).map(({ provider, state, capabilities }) => ({ provider, state, capabilities }))).toEqual([
+    { provider: "a1", state: "not_connected", capabilities: [{ id: "a1", ready: false, reason: "not_connected" }, { id: "acode", ready: false, reason: "not_connected" }] },
+    { provider: "dws", state: "not_connected", capabilities: [{ id: "dws", ready: false, reason: "not_connected" }] },
+    { provider: "github", state: "not_connected", capabilities: [{ id: "github", ready: false, reason: "not_connected" }] },
+  ]);
   expect(accounts.headers.get("cache-control")).toBe("no-store"); expect(accounts.headers.get("x-content-type-options")).toBe("nosniff");
   expect((await f.call(null, "personal-accounts")).status).toBe(401);
   for (const authorization of ["Bearer parent-operator-token", "Bearer chat-token", ""]) {

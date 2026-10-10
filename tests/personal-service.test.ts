@@ -61,11 +61,22 @@ test("service rejects changed admission or policy and unavailable policy before 
 
 test("disabled caller never admits and unsupported operations preserve cached states", async () => {
   const f = fixture(); const task = await f.service.createTask(A, f.input);
+  // Synthetic owned session: these checks concern an unsupported provider lifecycle,
+  // while an unknown or another caller's session is refused before provider routing.
+  const sessions = PersonalControlStore.open(f.root, { isUserEnabled: f.options.isUserEnabled });
+  let sessionId: string;
+  try { sessionId = sessions.reserveAuthSession(A, "dws", 60_000).session.sessionId; }
+  finally { sessions.close(); }
   const before = await f.service.accounts(A);
   for (const effect of [() => f.service.authorize(A, "dws"), () => f.service.check(A, "dws"), () => f.service.revoke(A, "dws"),
-    () => f.service.authSession(A, randomUUID()), () => f.service.callback(A, randomUUID(), "https://callback.invalid/"), () => f.service.cancelAuth(A, randomUUID()),
+    () => f.service.authSession(A, sessionId), () => f.service.callback(A, sessionId, "https://callback.invalid/"), () => f.service.cancelAuth(A, sessionId),
     () => f.service.resumeTask(A, task.request.requestId, 1), () => f.service.decideApproval(A, task.request.requestId, randomUUID(), 1, "approve")]) {
     await expect(effect()).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  }
+  for (const [user, id] of [[A, randomUUID()], [B, sessionId], [B, randomUUID()]] as const) {
+    await expect(f.service.authSession(user, id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(f.service.callback(user, id, "https://callback.invalid/")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(f.service.cancelAuth(user, id)).rejects.toMatchObject({ code: "NOT_FOUND" });
   }
   expect(await f.service.accounts(A)).toEqual(before);
   for (const id of [task.request.requestId, randomUUID()]) {

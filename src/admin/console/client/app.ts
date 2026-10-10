@@ -328,10 +328,12 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (route(currentHash).page === "list" && route(next).page !== "list") { returnHash = currentHash; listScroll = window.scrollY; }
   }
   function hasWorkspaceNavigationFocus() {
-    return Boolean(workspaceNavigation?.isConnected && Array.from(workspaceNavigation.querySelectorAll("button")).some(control => control === document.activeElement));
+    const navigation = workspaceNavigation ?? Array.from(pageHost?.querySelectorAll("nav") ?? []).find(control => control.getAttribute("aria-label") === "创建与配置");
+    return Boolean(navigation?.isConnected && Array.from(navigation.querySelectorAll("button")).some(control => control === document.activeElement));
   }
   function focusNavigationDestination() {
-    const selected = Array.from(workspaceNavigation?.querySelectorAll("button") ?? []).find(control => control.getAttribute("aria-current") === "page");
+    const navigation = workspaceNavigation ?? Array.from(pageHost?.querySelectorAll("nav") ?? []).find(control => control.getAttribute("aria-label") === "创建与配置");
+    const selected = Array.from(navigation?.querySelectorAll("button") ?? []).find(control => control.getAttribute("aria-current") === "page");
     const target = selected ?? pageHost?.querySelector("h1");
     if (!target?.isConnected) return;
     if (!selected) target.tabIndex = -1;
