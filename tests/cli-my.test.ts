@@ -1,0 +1,282 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import { runCli } from "../src/cli.ts";
+import { runMy } from "../src/cli/my/commands.ts";
+import { canonicalOrigin } from "../src/cli/my/session.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { Registry } from "../src/storage/registry.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
+
+async function fixture() {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-account-console-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolvePaths(join(root, "platform"));
+  const registry = Registry.open(paths.registryDb);
+  cleanups.push(() => registry.close());
+  const accounts = registry.accounts();
+  const invitation = accounts.createInvitation({ maxUses: 2 });
+  const leaves = new Map<string, { origin: string; token: string }>();
+  const stores = new Map<string, Registry>();
+  const dispatches: Array<{ owner: string; method: string; params?: Record<string, unknown> }> = [];
+  const sessions = [];
+  for (const username of ["alice", "bobby"]) {
+    const session = await accounts.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    sessions.push(session);
+    const leafPaths = resolvePaths(join(paths.root, "users", session.user.userId));
+    mkdirSync(leafPaths.root, { recursive: true });
+    writeFileSync(join(leafPaths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" }));
+    const store = Registry.open(leafPaths.registryDb);
+    stores.set(session.user.userId, store);
+    cleanups.push(() => store.close());
+    // The account worker reads its tenant owner id from the environment at start.
+    const previousAccount = process.env.VOXLOOM_ACCOUNT_ID;
+    process.env.VOXLOOM_ACCOUNT_ID = session.user.userId;
+    const leaf = await startAdminConsole({
+      paths: leafPaths, port: 0, accountWorker: true, token: `private-${username}-console-token`,
+      qcaReadiness: async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }),
+      runtimeConfig: async (method, params) => {
+        dispatches.push({ owner: session.user.userId, method, ...(params === undefined ? {} : { params }) });
+        if (method === "runtime.config.get") return { config: { providers: { self: { label: username } }, catalog: { "self:model": { provider: "self" } } } };
+        return { ok: true };
+      },
+    });
+    if (previousAccount === undefined) delete process.env.VOXLOOM_ACCOUNT_ID; else process.env.VOXLOOM_ACCOUNT_ID = previousAccount;
+    cleanups.push(() => leaf.stop());
+    leaves.set(session.user.userId, { origin: leaf.origin, token: leaf.token });
+  }
+  const pool = { ensure: async (id: string) => leaves.get(id)!, reconcile: async () => {}, close: async () => {} };
+  const parent = await startAdminConsole({ paths, port: 0, accountWorkers: pool, token: "platform-console-token" });
+  cleanups.push(() => parent.stop());
+  const [alice, bob] = sessions;
+  const call = (session: NonNullable<typeof alice>, path: string, method = "GET", body?: unknown) => fetch(parent.origin + "/api/admin/v1" + path, {
+    method, headers: { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin: parent.origin, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { parent, registry, accounts, alice: alice!, bob: bob!, stores, dispatches, call };
+}
+
+
+const PASSWORD = "Account-password-123";
+
+async function cli() {
+  const f = await fixture();
+  const cliRoot = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-my-"));
+  cleanups.push(() => rmSync(cliRoot, { recursive: true, force: true }));
+  const paths = resolvePaths(join(cliRoot, "data"));
+  const my = (args: string[], extra: { json?: boolean; stdin?: string } = {}) =>
+    runMy(args, { paths, json: extra.json ?? false, stdin: async () => extra.stdin ?? "" });
+  const login = (user = "alice") => my(["login", "--server", f.parent.origin, "--username", user, "--password-stdin"], { stdin: PASSWORD + "\n" });
+  const agent = async (name: string) => (await (await f.call(f.alice, "/agents", "POST", { displayName: name, modelId: "self:model" })).json()) as { agentId: string };
+  return { f, paths, my, login, agent };
+}
+
+test("login with --password-stdin stores a 0600 session without leaking the cookie; status and logout", async () => {
+  const { f, paths, my, login } = await cli();
+  const noSession = await my(["team", "list"]);
+  expect(noSession.code).toBe(2);
+  expect(noSession.stderr).toContain("尚未登录，请先 voxloom my login --server URL --username USER");
+
+  const rejected = await my(["login", "--server", f.parent.origin, "--username", "alice", "--password", "x"]);
+  expect(rejected.code).toBe(2);
+  const bad = await my(["login", "--server", f.parent.origin, "--username", "alice", "--password-stdin"], { stdin: "wrong-password\n" });
+  expect(bad.code).toBe(2);
+  expect(bad.stderr).toContain("用户名或密码错误");
+  const insecure = await my(["login", "--server", "http://example.com", "--username", "alice", "--password-stdin"]);
+  expect(insecure.stderr).toContain("非 loopback 地址只允许 https");
+  const noTty = await runMy(["login", "--server", f.parent.origin, "--username", "alice"], { paths, json: false, prompt: async () => null });
+  expect(noTty.stderr).toContain("需要 --password-stdin 或交互终端");
+
+  const ok = await login();
+  expect(ok.code).toBe(0);
+  expect(ok.stdout).toContain("已登录 alice @ " + f.parent.origin);
+  expect(statSync(paths.credentialsFile).mode & 0o777).toBe(0o600);
+  expect(statSync(join(paths.root, "cli-session.json")).mode & 0o777).toBe(0o600);
+  const stored = readFileSync(paths.credentialsFile, "utf8");
+  expect(stored).toContain("cli-session:");
+  const cookie = JSON.parse(Object.values(JSON.parse(stored).values as Record<string, { value: string }>)[0]!.value).secret as string;
+  expect(cookie).toHaveLength(43);
+  for (const result of [ok, await my(["status"]), await my(["status"], { json: true })]) {
+    expect(result.stdout + result.stderr).not.toContain(cookie);
+  }
+  expect((await my(["status"])).stdout).toContain("有效");
+
+  const out = await my(["logout"]);
+  expect(out.code).toBe(0);
+  expect(readFileSync(paths.credentialsFile, "utf8")).not.toContain(cookie);
+  expect((await my(["team", "list"])).stderr).toContain("尚未登录");
+  const revoked = await fetch(f.parent.origin + "/api/auth/v1/me", { headers: { cookie: `voxloom_session=${cookie}` } });
+  expect(revoked.status).toBe(401);
+});
+
+test("status reports an expired session and keeps the credential; logout with an unreachable server keeps it", async () => {
+  const { f, paths, my, login } = await cli();
+  await login();
+  const sessionsBefore = readFileSync(paths.credentialsFile, "utf8");
+  // Invalidate the CLI's own session server-side by logging out every session of the user.
+  const stored = JSON.parse(Object.values(JSON.parse(sessionsBefore).values as Record<string, { value: string }>)[0]!.value);
+  f.accounts.logout(stored.secret);
+  const status = await my(["status"]);
+  expect(status.stdout).toContain("已过期或失效");
+  expect(readFileSync(paths.credentialsFile, "utf8")).toBe(sessionsBefore);
+  const unreachable = await runMy(["logout"], { paths, json: false, fetch: async () => { throw new Error("connection refused"); } });
+  expect(unreachable.code).toBe(1);
+  expect(unreachable.stderr).toContain("注销未完成，凭据已保留");
+  expect(readFileSync(paths.credentialsFile, "utf8")).toBe(sessionsBefore);
+  // A 401 on logout means the server already dropped the session: the credential is deleted.
+  expect((await my(["logout"])).code).toBe(0);
+  expect(readFileSync(paths.credentialsFile, "utf8")).not.toContain(stored.secret);
+});
+
+test("team add, list, export, apply round-trip, dry-run, enable/disable and stale delete", async () => {
+  const { f, my, login, agent } = await cli();
+  await login();
+  const [coordinator, writer, researcher] = [await agent("协调员"), await agent("写手"), await agent("写手")];
+  const added = await my(["team", "add", "--coordinator", coordinator.agentId, "--member", writer.agentId, "--member", researcher.agentId], { json: true });
+  expect(added.stderr).toBe("");
+  expect(added.code).toBe(0);
+  const created = JSON.parse(added.stdout);
+  expect(created).toMatchObject({ name: "协调员的团队", enabled: true, revision: 1 });
+  expect(created.members.map((member: any) => member.role)).toEqual(["写手", "写手 2"]);
+  const teamId = created.teamId as string;
+
+  expect((await my(["team", "list"])).stdout).toContain(teamId);
+  expect((await my(["team", "show", "--team", teamId])).stdout).toContain("协调员的团队");
+
+  const exported = await my(["team", "export", "--team", teamId]);
+  const portable = JSON.parse(exported.stdout);
+  expect(portable).toMatchObject({ teamId, revision: 1, name: "协调员的团队" });
+  const file = join(f.parent ? realpathSync(tmpdir()) : "", `team-${crypto.randomUUID()}.json`);
+  writeFileSync(file, exported.stdout);
+  cleanups.push(() => rmSync(file, { force: true }));
+
+  // Exporting then applying unchanged is a whole-replace PATCH that succeeds; the server may bump the revision (+1 accepted).
+  const applied = await my(["team", "apply", "--file", file], { json: true });
+  expect(applied.code).toBe(0);
+  const afterApply = JSON.parse(applied.stdout);
+  expect(afterApply.revision).toBeGreaterThanOrEqual(1);
+  expect(afterApply.revision).toBeLessThanOrEqual(2);
+  expect(afterApply.members).toHaveLength(2);
+
+  const renamed = { ...portable, name: "新名字" };
+  writeFileSync(file, JSON.stringify(renamed));
+  const dry = await my(["team", "apply", "--file", file, "--dry-run"]);
+  expect(dry.code).toBe(0);
+  expect(dry.stdout).toContain("预演（未写入）");
+  expect(JSON.parse((await my(["team", "show", "--team", teamId], { json: true })).stdout).name).toBe("协调员的团队");
+
+  const disabled = await my(["team", "disable", "--team", teamId]);
+  expect(disabled.stdout).toContain("已停用");
+  expect(JSON.parse((await my(["team", "show", "--team", teamId], { json: true })).stdout).enabled).toBe(false);
+  expect((await my(["team", "enable", "--team", teamId])).stdout).toContain("已启用");
+
+  const stale = await my(["team", "delete", "--team", teamId, "--expected-revision", "1"]);
+  expect(stale.code).toBe(2);
+  expect(stale.stderr).toContain("版本冲突");
+  expect(stale.stderr).toContain("当前版本");
+  expect((await my(["team", "delete", "--team", teamId])).stdout).toContain("已删除团队");
+  expect(JSON.parse((await my(["team", "list"], { json: true })).stdout)).toEqual([]);
+});
+
+test("agent list shows capability text, agent update --ability merges the profile", async () => {
+  const { my, login, agent } = await cli();
+  await login();
+  const a = await agent("研究员");
+  const listed = await my(["agent", "list"]);
+  expect(listed.stdout).toContain("尚未填写能力说明");
+  const updated = await my(["agent", "update", "--agent", a.agentId, "--ability", "擅长检索资料"]);
+  expect(updated.stderr).toBe("");
+  expect(updated.code).toBe(0);
+  expect((await my(["agent", "list"])).stdout).toContain("擅长检索资料");
+  const shown = await my(["agent", "show", "--agent", a.agentId]);
+  expect(shown.stdout).toContain("擅长检索资料");
+  const stale = await my(["agent", "update", "--agent", a.agentId, "--ability", "x", "--expected-revision", "1"]);
+  expect(stale.stderr).toContain("版本冲突");
+  const conflicting = await my(["agent", "update", "--agent", a.agentId]);
+  expect(conflicting.code).toBe(2);
+});
+
+test("confirmation_required exits 3 with --ack keys; redirects are refused; task commands send the documented requests", async () => {
+  const { f, paths, my, login } = await cli();
+  await login();
+  const calls: Array<{ method: string; url: string; body: unknown; headers: Record<string, string> }> = [];
+  const respond = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status });
+  const fake = (handler: (method: string, path: string) => Response) => async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    calls.push({ method: String(init.method), url: url.pathname + url.search, body: init.body === undefined ? undefined : JSON.parse(String(init.body)), headers: init.headers as Record<string, string> });
+    return handler(String(init.method), url.pathname);
+  };
+  const file = join(realpathSync(tmpdir()), `team-${crypto.randomUUID()}.json`);
+  writeFileSync(file, JSON.stringify({ name: "T", coordinator: { ownerAccountId: f.alice.user.userId, agentId: "a" }, members: [] }));
+  cleanups.push(() => rmSync(file, { force: true }));
+  const items = [{ key: "members+:x", field: "members", tier: "confirm", before: null, after: "x" }, { key: "name", field: "name", tier: "direct", before: "a", after: "b" }];
+  const confirm = await runMy(["team", "apply", "--file", file], { paths, json: false, fetch: fake(() => respond(409, { code: "confirmation_required", message: "m", items })) });
+  expect(confirm.code).toBe(3);
+  expect(confirm.stderr).toContain("--ack members+:x");
+  expect(confirm.stderr).not.toContain("--ack name");
+  const acked = await runMy(["team", "apply", "--file", file, "--ack", "members+:x", "--ack", "y"], { paths, json: false, fetch: fake(() => respond(201, { revision: 1 })) });
+  expect(acked.code).toBe(0);
+  expect(calls.at(-1)!.body).toMatchObject({ acknowledged: ["members+:x", "y"] });
+  expect(calls.at(-1)!.headers).toMatchObject({ origin: f.parent.origin, "x-voxloom-account-id": f.alice.user.userId });
+
+  const redirected = await runMy(["team", "list"], { paths, json: false, fetch: async () => new Response(null, { status: 302, headers: { location: "http://evil.example/" } }) });
+  expect(redirected.stderr).toContain("服务返回了重定向，已拒绝");
+  const rejectedOrigin = await runMy(["team", "list"], { paths, json: false, fetch: fake(() => respond(403, { code: "origin_rejected", message: "x" })) });
+  expect(rejectedOrigin.stderr).toContain("canonical origin");
+
+  // Tasks: the revision is read once from GET :id when not given; the decision/reply bodies match the personal routes.
+  calls.length = 0;
+  const task = crypto.randomUUID(), approval = crypto.randomUUID();
+  const taskFetch = fake((method) => method === "GET" ? respond(200, { taskId: task, state: "running", request: { revision: 7 } }) : method === "POST" && calls.at(-1)!.url.endsWith("/cancel") ? respond(204) : respond(200, { taskId: task, state: "running", request: { revision: 8 } }));
+  const base = `/api/auth/v1/personal-tasks/${task}`;
+  expect((await runMy(["task", "show", "--task", task], { paths, json: false, fetch: taskFetch })).stdout).toContain("running");
+  await runMy(["task", "reply", "--task", task, "--input", "继续"], { paths, json: false, fetch: taskFetch });
+  expect(calls.at(-1)).toMatchObject({ method: "POST", url: `${base}/reply`, body: { expectedRevision: 7, message: "继续" } });
+  await runMy(["task", "approve", "--task", task, "--approval", approval, "--expected-revision", "9"], { paths, json: false, fetch: taskFetch });
+  expect(calls.at(-1)).toMatchObject({ method: "POST", url: `${base}/approvals/${approval}`, body: { expectedRevision: 9, decision: "approve" } });
+  await runMy(["task", "reject", "--task", task, "--approval", approval], { paths, json: false, fetch: taskFetch });
+  expect(calls.at(-1)!.body).toMatchObject({ expectedRevision: 7, decision: "reject" });
+  expect((await runMy(["task", "cancel", "--task", task], { paths, json: false, fetch: taskFetch })).code).toBe(0);
+  expect(calls.at(-1)).toMatchObject({ method: "POST", url: `${base}/cancel`, body: {} });
+  // A real service answers an unknown task with a clean error.
+  const missing = await my(["task", "show", "--task", crypto.randomUUID()]);
+  expect(missing.code).toBe(2);
+  expect(missing.stderr).not.toBe("");
+});
+
+test("credential store keeps one cli-session entry per origin and redacts the session secret", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-session-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const store = CredentialStore.open(join(root, "credentials.json"));
+  const value = JSON.stringify({ schemaVersion: 1, origin: "http://127.0.0.1:1", accountId: "a", username: "u", expiresAt: 1, secret: "s".repeat(43) });
+  expect(store.putCliSession("http://127.0.0.1:1", value)).toBe(1);
+  expect(store.putCliSession("http://127.0.0.1:1", value)).toBe(2);
+  expect(store.getCliSession("http://127.0.0.1:2")).toBeNull();
+  expect(store.listCliSessions()).toEqual([value]);
+  expect(store.redactionSecrets()).toContain("s".repeat(43));
+  expect(readFileSync(join(root, "credentials.json"), "utf8")).toContain("cli-session:");
+  store.deleteCliSession("http://127.0.0.1:1");
+  expect(store.listCliSessions()).toEqual([]);
+});
+
+test("canonical origin rules and the my entry point in runCli", async () => {
+  expect(canonicalOrigin("HTTP://127.0.0.1:47821/")).toBe("http://127.0.0.1:47821");
+  expect(canonicalOrigin("https://Voxloom.Example.com/some/path")).toBe("https://voxloom.example.com");
+  expect(() => canonicalOrigin("ftp://127.0.0.1")).toThrow();
+  expect(() => canonicalOrigin("http://voxloom.example.com")).toThrow("非 loopback 地址只允许 https");
+  expect((await runCli(["help"])).stdout).toContain("voxloom my login --server URL --username USER [--password-stdin]");
+
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-my-entry-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const result = await runCli(["--data-dir", join(root, "data"), "my", "team", "list"]);
+  expect(result.code).toBe(2);
+  expect(result.stderr).toContain("尚未登录");
+  const leaked = await runCli(["--data-dir", join(root, "data"), "my", "login", "--server", "http://127.0.0.1:1", "--username", "u", "--password", "hunter2-secret"]);
+  expect(leaked.code).toBe(2);
+  expect(leaked.stderr).not.toContain("hunter2-secret");
+});
