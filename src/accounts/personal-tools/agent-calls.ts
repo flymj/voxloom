@@ -6,6 +6,7 @@
  * Every thrown error is an AgentCallError with a fixed code: no ids or causes ever reach the model.
  */
 import { randomUUID } from "node:crypto";
+import { DEFAULT_AGENT_CALL_LIMITS, effectiveCallLimits } from "./agent-call-limits.ts";
 import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import {
   AGENT_CALL_LIMITS, AgentCallError, agentCallArgsSchemas, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
@@ -72,6 +73,8 @@ export interface AgentCallCoordinatorOptions {
   callableAgents: (userId: string, parent: AgentKey) => CallableAgent[];
   /** Team limits of a coordinator; they can only tighten the global defaults. Null/absent: global limits. */
   limitsFor?: (parent: AgentKey) => { maxChildrenPerTask: number | null; maxDepth: number | null } | null;
+  /** The administrator's global limits (settings `agentCallLimits`), read on every call so a settings change applies at once. Absent: the defaults. */
+  globalLimits?: () => { maxChildrenPerTask: number; maxDepth: number };
   startChild(input: { userId: string; parent: { requestId: string; agent: AgentKey; deadlineAt: number }; callId: string; target: AgentKey; message: string;
     /** Pre-assigned id the child task must be admitted under (so input grants exist before it runs). */ requestId: string }): Promise<{ childRequestId: string }>;
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
@@ -202,8 +205,9 @@ export class AgentCallCoordinator {
       const depth = (own?.depth ?? 0) + 1;
       const path = own !== null ? [...own.path, targetKey] : [parentKey, targetKey];
       const team = this.#o.limitsFor?.(parent.agent) ?? null;
-      if (depth > Math.min(team?.maxDepth ?? Infinity, AGENT_CALL_LIMITS.maxDepth)) fail("agent_call_depth_exceeded");
-      if (this.#guard(() => store.childCount(parent.requestId)) >= Math.min(team?.maxChildrenPerTask ?? Infinity, AGENT_CALL_LIMITS.maxChildrenPerTask)) fail("agent_call_budget_exceeded");
+      const limits = effectiveCallLimits(this.#o.globalLimits?.() ?? DEFAULT_AGENT_CALL_LIMITS, team);
+      if (depth > limits.maxDepth) fail("agent_call_depth_exceeded");
+      if (this.#guard(() => store.childCount(parent.requestId)) >= limits.maxChildrenPerTask) fail("agent_call_budget_exceeded");
       if (this.#guard(() => store.chainSize(chainId)) >= AGENT_CALL_LIMITS.maxChainTasks) fail("agent_call_budget_exceeded");
       if ((own?.path ?? [parentKey]).includes(targetKey)) fail("agent_call_cycle");
       created = this.#guard(() => store.createCall(this.#callInput(parent, target, chainId, depth, path, own?.deadlineAt ?? parent.deadlineAt(), toolCallId, remote)));

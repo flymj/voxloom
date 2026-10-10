@@ -7,6 +7,7 @@ import { tenantRegistryFile } from "../chat/directory.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { AgentTeam } from "../domain.ts";
 import { Registry } from "../storage/registry.ts";
+import { rosterSummary } from "./agent-capability.ts";
 import type { AccountStore, AgentGrantRef } from "./store.ts";
 
 export const TEAM_CACHE_TTL_MS = 5_000;
@@ -53,22 +54,28 @@ const sameRef = (a: AgentGrantRef, b: AgentGrantRef): boolean => a.ownerAccountI
 
 /**
  * Narrows what `parent` may agent_call (design §2.2). `available` is already the initiator's usable set, so a restricted
- * coordinator gets members ∩ available, annotated with their role; a member of a team that forbids member-to-member calls
- * loses that team's other members and its coordinator; anyone else is unchanged.
+ * coordinator gets members ∩ available; an unrestricted one keeps `available`. In both cases team member rows carry the
+ * team role and division of work. A member of a team that forbids member-to-member calls loses that team's other members
+ * and its coordinator; anyone else is unchanged.
  */
 export function narrowCallables<T extends { ownerAccountId: string; agentId: string; summary: string }>(
   available: T[], parent: AgentGrantRef, teams: TeamLookup,
 ): Array<T & { role?: string; whenToCall?: string; expectedOutputs?: string; suggestedWaitSeconds?: number | null }> {
   const team = teams.coordinatorTeam(parent.ownerAccountId, parent.agentId);
+  // Every team member row carries the team's division of work; the summary keeps the Agent's own capability apart from the team duty.
+  const annotate = (row: T, member: AgentTeam["members"][number]) => ({ ...row, summary: rosterSummary({ capability: row.summary, brief: member.brief }), role: member.role,
+    whenToCall: member.whenToCall, expectedOutputs: member.expectedOutputs, suggestedWaitSeconds: member.suggestedWaitSeconds });
   if (team !== null && team.policy.restrictCalls) {
     return team.members.flatMap(member => {
       const row = available.find(agent => sameRef(agent, member.ref));
-      if (row === undefined) return [];
-      return [{ ...row, summary: member.brief === "" ? member.role : `${member.role}：${member.brief}`, role: member.role, whenToCall: member.whenToCall,
-        expectedOutputs: member.expectedOutputs, suggestedWaitSeconds: member.suggestedWaitSeconds }];
+      return row === undefined ? [] : [annotate(row, member)];
     });
   }
+  const annotated = team === null ? available : available.map(row => {
+    const member = team.members.find(item => sameRef(row, item.ref));
+    return member === undefined ? row : annotate(row, member);
+  });
   const blocked = teams.memberTeams(parent).filter(item => !item.policy.allowMemberToMember);
-  if (blocked.length === 0) return available;
-  return available.filter(agent => !blocked.some(item => sameRef(agent, item.coordinator) || item.members.some(member => sameRef(agent, member.ref) && !sameRef(member.ref, parent))));
+  if (blocked.length === 0) return annotated;
+  return annotated.filter(agent => !blocked.some(item => sameRef(agent, item.coordinator) || item.members.some(member => sameRef(agent, member.ref) && !sameRef(member.ref, parent))));
 }

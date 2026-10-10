@@ -93,12 +93,14 @@ async function fixture() {
     },
   };
   let host: RuntimeHost | null = null;
+  // The administrator's global limits, injected like the Console does from settings.json; tests may change them mid-run.
+  const callLimits = { maxChildrenPerTask: 3, maxDepth: 2 };
   const teamLookup = {
     coordinatorTeam: (owner: string, agentId: string) => registry.teamsCoordinatedBy(owner, agentId).find(team => team.enabled) ?? null,
     memberTeams: (ref: { ownerAccountId: string; agentId: string }) => registry.teamsWithMember(ref).filter(team => team.enabled),
   };
   const service = new PersonalToolsService({
-    platformRoot: root, isUserEnabled: () => true,
+    platformRoot: root, isUserEnabled: () => true, callLimits: () => callLimits,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     // Team-aware exactly like the Console wiring, but reading the fixture registry instead of tenant files.
     agentCalls: { callableAgents: (_userId, parent) => narrowCallables(NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
@@ -146,7 +148,7 @@ async function fixture() {
   const makeTeam = (coordinator: Name, members: Name[], policy: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => registry.createTeam({
     name: "PM 团队", coordinator: { ownerAccountId: USER, agentId: agents[coordinator].agentId }, policy,
     members: members.map(n => ({ ref: { ownerAccountId: USER, agentId: agents[n].agentId }, role: `角色${n}`, brief: `职责${n}`, whenToCall: `何时${n}`, expectedOutputs: `产出${n}` })), ...extra } as never);
-  return { service, side, agents, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
+  return { service, side, agents, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
 }
 
 const target = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -237,6 +239,20 @@ test("4 the fourth submit is refused with agent_call_budget_exceeded", async () 
   for (const ok of results.slice(0, 3)) expect(ok).not.toMatch(/agent_call_budget_exceeded|调用次数或总预算/);
   expect(results[3]).toMatch(/agent_call_budget_exceeded|调用次数或总预算/);
   expect(f.calls(created.request.requestId)).toHaveLength(3);
+}, 60_000);
+
+test("4b the global limit comes from settings: lowering it refuses the third submit, and a later change applies at once", async () => {
+  const f = await fixture();
+  f.callLimits.maxChildrenPerTask = 2;
+  f.scripts.ALPHA = [0, 1, 2].map(i => ({ tool: "submit" as const, args: { target: target(f, "BETA"), message: `${REQ} ${i}` } }));
+  f.finals.BETA = "B-RESULT";
+  const created = await f.start("ALPHA");
+  await f.until(created.request.requestId, v => v.status === "completed");
+  const results = f.results("ALPHA");
+  expect(results).toHaveLength(3);
+  for (const ok of results.slice(0, 2)) expect(ok).not.toMatch(/agent_call_budget_exceeded|调用次数或总预算/);
+  expect(results[2]).toMatch(/agent_call_budget_exceeded|调用次数或总预算/);
+  expect(f.calls(created.request.requestId)).toHaveLength(2);
 }, 60_000);
 
 test("5 cycle: A->B->A is refused with agent_call_cycle", async () => {
@@ -398,7 +414,7 @@ test("T1 restricted coordinator: lists only members with role fields, may call a
   const [list, called, refused] = f.results("ALPHA");
   const targets = JSON.parse(list!).output.targets as Array<Record<string, unknown>>;
   expect(targets.map(t => t.name).sort()).toEqual(["BETA", "GAMMA"]);
-  expect(targets.find(t => t.name === "BETA")).toMatchObject({ role: "角色BETA", summary: "角色BETA：职责BETA", when_to_call: "何时BETA", expected_outputs: "产出BETA" });
+  expect(targets.find(t => t.name === "BETA")).toMatchObject({ role: "角色BETA", summary: "能力：BETA agent；本队职责：职责BETA", when_to_call: "何时BETA", expected_outputs: "产出BETA" });
   expect(called).toContain("B-RESULT");
   expect(refused).toContain("agent_call_not_permitted");
 }, 60_000);

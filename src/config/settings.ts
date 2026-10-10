@@ -84,6 +84,15 @@ export type SkillRootSetting = z.output<typeof skillRootSchema>;
 
 export type KnowledgeSourceSetting = z.output<typeof knowledgeSourceSchema>;
 
+const agentCallLimitsSchema = z
+  .object({
+    maxChildrenPerTask: z.number().int().min(1).max(12).default(6),
+    maxDepth: z.number().int().min(1).max(4).default(2),
+  })
+  .strict();
+
+export type AgentCallLimitsSetting = z.output<typeof agentCallLimitsSchema>;
+
 const settingsSchema = z
   .object({
     schemaVersion: z.literal(1).default(1),
@@ -149,6 +158,8 @@ const settingsSchema = z
      * enabled user but only while every multi-user gate holds (see channel-admission.ts). Read on every decision.
      */
     channelTaskAccess: z.enum(["allowlist", "bound_users"]).default("allowlist"),
+    /** Global agent_call limits (per task); a team policy can only tighten them. Hard ceilings live in agent-call-limits.ts. */
+    agentCallLimits: agentCallLimitsSchema.default({ maxChildrenPerTask: 6, maxDepth: 2 }),
   })
   .strict();
 
@@ -201,6 +212,8 @@ export function writeSettings(
     localExecution?: "allowed" | "disabled" | undefined;
     channelTaskAccess?: "allowlist" | "bound_users" | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
+    /** Partial: only the named limit changes. */
+    agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   },
 ): VoxLoomSettings {
   const current = readSettings(paths);
@@ -234,6 +247,12 @@ export function writeSettings(
   }
   if (patch.channelTaskAccess !== undefined) {
     next.channelTaskAccess = patch.channelTaskAccess;
+  }
+  if (patch.agentCallLimits !== undefined) {
+    next.agentCallLimits = {
+      ...current.agentCallLimits,
+      ...Object.fromEntries(Object.entries(patch.agentCallLimits).filter(([, value]) => value !== undefined)),
+    };
   }
   if (patch.skillRoots !== undefined) {
     // Replaces the whole list. Throws SkillRootError (code + row index) before anything is written.

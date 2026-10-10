@@ -53,6 +53,7 @@ import { TaskModeApprovals } from "../accounts/personal-tools/task-mode-approval
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
+import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../accounts/agent-capability.ts";
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
@@ -184,8 +185,12 @@ function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
   const call = workerAgentCall(workers, "POST", "/host-skills");
   return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
+const teamAcknowledgedSchema = z.array(z.string().min(1).max(200)).max(20).default([]);
+const teamCreateBodySchema = agentTeamCreateObjectSchema.extend({ acknowledged: teamAcknowledgedSchema }).strict();
+const teamDeleteSchema = z.object({ expectedRevision: z.number().int().positive() }).strict();
 const teamPatchSchema = agentTeamCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
+  acknowledged: teamAcknowledgedSchema,
   // A partial policy tightens only the named fields (the registry merges it over the stored one).
   policy: agentTeamPolicyPatchSchema.optional(),
 }).strict();
@@ -260,6 +265,11 @@ const settingsPatchSchema = z.object({
   codingBriefTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
   maxConcurrentInbox: z.number().int().min(1).max(32).optional(),
+  // Partial: only the named limit changes; the ceilings are AGENT_CALL_LIMITS.
+  agentCallLimits: z.object({
+    maxChildrenPerTask: z.number().int().min(1).max(12).optional(),
+    maxDepth: z.number().int().min(1).max(4).optional(),
+  }).strict().optional(),
   // Replaces the whole list; path rules are enforced by writeSettings (fixed error codes + row index).
   skillRoots: z.array(z.object({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/u),
@@ -759,8 +769,9 @@ export async function startAdminConsole(options: {
         } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         // agent_call may only reach the Agents the initiator can already use.
+        callLimits: () => readSettings(options.paths).agentCallLimits,
         agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
-          name: view.name.slice(0, 400), summary: (view.serviceProfile?.tagline || view.serviceProfile?.specialty || view.serviceProfile?.intro || view.name).slice(0, 400),
+          name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
           kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })), parent, teamResolver),
           // Team limits only tighten the global defaults; teamFor feeds the host-injected team section.
           limitsFor: parent => { const team = teamResolver.coordinatorTeam(parent.ownerAccountId, parent.agentId); return team === null ? null : { maxChildrenPerTask: team.policy.maxChildrenPerTask, maxDepth: team.policy.maxDepth }; },
@@ -1439,20 +1450,29 @@ async function routeRequest(
   }
   // Agent teams: in multi-account mode the gateway has already proxied these to the owner's worker (they are not root-only paths).
   if (request.method === "GET" && path === "/api/admin/v1/teams") return jsonResponse(200, admin.listTeams());
+  const dryRun = url.searchParams.get("dryRun") === "1";
   if (request.method === "POST" && path === "/api/admin/v1/teams") {
-    return jsonResponse(201, admin.createTeam(agentTeamCreateSchema.parse(await requestBody(request))));
+    const { acknowledged, ...value } = teamCreateBodySchema.parse(await requestBody(request));
+    if (dryRun) return jsonResponse(200, admin.previewTeamChange({ value }));
+    return jsonResponse(201, admin.createTeam(value, acknowledged));
   }
   const teamPreview = path.match(/^\/api\/admin\/v1\/teams\/([^/]+)\/preview$/u);
   if (teamPreview !== null && request.method === "GET") return jsonResponse(200, admin.previewTeam(decodeURIComponent(teamPreview[1]!)));
   const teamMatch = path.match(/^\/api\/admin\/v1\/teams\/([^/]+)$/u);
   if (teamMatch !== null && request.method === "GET") return jsonResponse(200, admin.team(decodeURIComponent(teamMatch[1]!)));
   if (teamMatch !== null && request.method === "PATCH") {
-    const { expectedRevision, ...rawPatch } = teamPatchSchema.parse(await requestBody(request));
+    const { expectedRevision, acknowledged, ...rawPatch } = teamPatchSchema.parse(await requestBody(request));
     const patch = Object.fromEntries(Object.entries(rawPatch).filter(([, value]) => value !== undefined)) as Partial<AgentTeamCreateInput>;
-    return jsonResponse(200, admin.updateTeam(decodeURIComponent(teamMatch[1]!), expectedRevision, patch));
+    const teamId = decodeURIComponent(teamMatch[1]!);
+    if (dryRun) return jsonResponse(200, admin.previewTeamChange({ teamId, expectedRevision, value: patch }));
+    return jsonResponse(200, admin.updateTeam(teamId, expectedRevision, patch, acknowledged));
   }
   if (teamMatch !== null && request.method === "DELETE") {
-    admin.deleteTeam(decodeURIComponent(teamMatch[1]!));
+    let body: unknown;
+    try { body = await requestBody(request); } catch { body = undefined; }
+    const parsed = teamDeleteSchema.safeParse(body);
+    if (!parsed.success) return jsonResponse(400, { code: "invalid_request", message: "删除团队需要 expectedRevision" });
+    admin.deleteTeam(decodeURIComponent(teamMatch[1]!), parsed.data.expectedRevision);
     return jsonResponse(200, { deleted: true });
   }
   if (request.method === "GET" && path === "/api/admin/v1/agents") {

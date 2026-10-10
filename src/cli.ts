@@ -114,7 +114,8 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] skill list [--agent ID] [--json]
   voxloom [--data-dir PATH] skill install SOURCE [--agent ID | --root PATH] [--name NAME] [--force] [--json]
   voxloom [--data-dir PATH] skill remove NAME [--agent ID | --root PATH] [--json]
-  voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N] [--json]
+  voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
+    [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
   voxloom [--data-dir PATH] provisions list [--json]
@@ -1556,13 +1557,31 @@ async function configCommand(
     const options = parseOptions(args.slice(1), [
       "--knowloom-mcp-url",
       "--max-concurrent-inbox",
+      "--agent-call-max-children",
+      "--agent-call-max-depth",
     ]);
     const knowloomMcpUrl = options.values.get("--knowloom-mcp-url");
     const maxConcurrentInboxText = options.values.get("--max-concurrent-inbox");
     const patch: {
       knowloomMcpUrl?: string;
       maxConcurrentInbox?: number;
+      agentCallLimits?: { maxChildrenPerTask?: number; maxDepth?: number };
     } = {};
+    const limitOption = (flag: string, label: string): number | undefined => {
+      const text = options.values.get(flag);
+      if (text === undefined) return undefined;
+      const value = Number(text);
+      if (!Number.isSafeInteger(value)) throw new Error(`${label} must be an integer`);
+      return value;
+    };
+    const maxChildren = limitOption("--agent-call-max-children", "agent call max children");
+    const maxDepth = limitOption("--agent-call-max-depth", "agent call max depth");
+    if (maxChildren !== undefined || maxDepth !== undefined) {
+      patch.agentCallLimits = {
+        ...(maxChildren === undefined ? {} : { maxChildrenPerTask: maxChildren }),
+        ...(maxDepth === undefined ? {} : { maxDepth }),
+      };
+    }
     if (knowloomMcpUrl !== undefined) patch.knowloomMcpUrl = knowloomMcpUrl;
     if (maxConcurrentInboxText !== undefined) {
       const maxConcurrentInbox = Number(maxConcurrentInboxText);
@@ -1572,7 +1591,7 @@ async function configCommand(
       patch.maxConcurrentInbox = maxConcurrentInbox;
     }
     if (Object.keys(patch).length === 0) {
-      throw new Error("config set requires --knowloom-mcp-url or --max-concurrent-inbox");
+      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --agent-call-max-children or --agent-call-max-depth");
     }
     return success(admin.updateSettings(patch), json);
   }

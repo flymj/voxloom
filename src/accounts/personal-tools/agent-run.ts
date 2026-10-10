@@ -9,7 +9,7 @@ import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { readSettings } from "../../config/settings.ts";
 import type { AgentDefinition, AgentTeam } from "../../domain.ts";
-import { AGENT_CALL_LIMITS } from "./agent-call-protocol.ts";
+import { DEFAULT_AGENT_CALL_LIMITS, effectiveCallLimits } from "./agent-call-limits.ts";
 import type { GenericRunInput } from "../../runtime/runtime-host.ts";
 import { Registry } from "../../storage/registry.ts";
 import { readManagedProviderProvisions } from "../provision-connection.ts";
@@ -37,7 +37,8 @@ export function taskDeliveryHint(source: PersonalRequestSource, destination: Res
 }
 
 /** Which side of a team this run is on; `names` maps `${ownerAccountId}/${agentId}` to a display name (absent: the id is shown). */
-export interface PersonalTeamContext { role: "coordinator" | "member"; team: AgentTeam; memberRole?: string; names?: Readonly<Record<string, string>> }
+export interface PersonalTeamContext { role: "coordinator" | "member"; team: AgentTeam; memberRole?: string; names?: Readonly<Record<string, string>>;
+  /** The administrator's global agent_call limits when the run starts; absent: the defaults. */ limits?: { maxChildrenPerTask: number; maxDepth: number } }
 
 const oneLine = (text: string): string => text.replace(/\s+/gu, " ").trim();
 
@@ -45,14 +46,13 @@ const oneLine = (text: string): string => text.replace(/\s+/gu, " ").trim();
  * The host-generated team section (design 2026-10-08 §2.2), appended to the instructions after the Agent's own text so the
  * model cannot edit it. Pure, so the Console previews exactly what a run receives.
  */
-export function renderTeamInstruction(team: AgentTeam, role: "coordinator" | "member", memberRole?: string, names: Readonly<Record<string, string>> = {}): string {
+export function renderTeamInstruction(team: AgentTeam, role: "coordinator" | "member", memberRole?: string, names: Readonly<Record<string, string>> = {}, limits: { maxChildrenPerTask: number; maxDepth: number } = DEFAULT_AGENT_CALL_LIMITS): string {
   if (role === "member") {
     const me = team.members.find(member => member.role === memberRole);
     return [`你在团队「${team.name}」中担任「${memberRole ?? ""}」${me?.brief ? `：${oneLine(me.brief)}` : "。"}`,
       team.policy.allowMemberToMember ? "完成后把结果和产物交回调用你的协调者。" : "结果和产物交回协调者，不要自行调用其他成员。"].join("\n");
   }
-  const children = Math.min(team.policy.maxChildrenPerTask ?? Infinity, AGENT_CALL_LIMITS.maxChildrenPerTask);
-  const depth = Math.min(team.policy.maxDepth ?? Infinity, AGENT_CALL_LIMITS.maxDepth);
+  const { maxChildrenPerTask: children, maxDepth: depth } = effectiveCallLimits(limits, team.policy);
   const lines = [`## 团队工作流：${team.name}`, ...(team.description ? [oneLine(team.description)] : []), "",
     `你是这个团队的协调者，${team.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
   team.members.forEach((member, index) => {
@@ -201,7 +201,7 @@ export function buildPersonalAgentRun(options: {
       requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
       instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
         ...(self === undefined ? [] : [selfContextSection(self)]),
-        ...(options.team === undefined ? [] : [renderTeamInstruction(options.team.team, options.team.role, options.team.memberRole, options.team.names)])],
+        ...(options.team === undefined ? [] : [renderTeamInstruction(options.team.team, options.team.role, options.team.memberRole, options.team.names, options.team.limits)])],
       modelId,
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,

@@ -23,3 +23,17 @@ test("explicit streaming rollback survives unrelated settings changes", () => {
   writeSettings(p, { personalRunEventStreaming: true });
   expect(readSettings(p).personalRunEventStreaming).toBe(true);
 });
+
+test("agentCallLimits defaults to 6 and 2, parses old files, and is patched partially", () => {
+  const p = paths();
+  expect(readSettings(p).agentCallLimits).toEqual({ maxChildrenPerTask: 6, maxDepth: 2 });
+  writeFileSync(join(p.root, "settings.json"), JSON.stringify({ schemaVersion: 1, webAccessEnabled: true }));
+  expect(readSettings(p).agentCallLimits).toEqual({ maxChildrenPerTask: 6, maxDepth: 2 });
+  writeSettings(p, { agentCallLimits: { maxChildrenPerTask: 9 } });
+  expect(readSettings(p).agentCallLimits).toEqual({ maxChildrenPerTask: 9, maxDepth: 2 });
+  writeSettings(p, { agentCallLimits: { maxDepth: 4 }, webAccessEnabled: false });
+  expect(readSettings(p).agentCallLimits).toEqual({ maxChildrenPerTask: 9, maxDepth: 4 });
+  expect(() => writeSettings(p, { agentCallLimits: { maxChildrenPerTask: 13 } })).toThrow();
+  expect(() => writeSettings(p, { agentCallLimits: { maxDepth: 0 } })).toThrow();
+  expect(readSettings(p).agentCallLimits).toEqual({ maxChildrenPerTask: 9, maxDepth: 4 });
+});
