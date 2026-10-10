@@ -7,9 +7,14 @@ export type ChannelRejectionCode =
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
   | "dedicated_executor_unavailable" | "dedicated_executor_unverified" | "task_mode_not_approved"
   | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported"
-  | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled";
+  | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled";
+
+/** A sender whose Agent coordinates several teams must pick one; only Console and the CLI can. */
+export const TEAM_SELECTION_REQUIRED_TEXT = "该 Agent 协调多个团队，请先在 Console 或 CLI 选择团队";
 
 const REJECTIONS: Record<ChannelRejectionCode, string> = {
+  team_selection_required: TEAM_SELECTION_REQUIRED_TEXT,
+  team_unavailable: "该 Agent 的团队当前不可用，请先在 Console 检查团队后再试。",
   workbench_identity_unavailable: "无法确认你的账号，这条私有任务没有执行。请重新登录后再试。",
   workbench_agent_not_own: "私有任务只能使用你自己的 Agent，这条消息没有执行。",
   workbench_user_disabled: "你的账号当前已停用，这条私有任务没有执行。",
@@ -95,6 +100,20 @@ export function failureText(reason: string, taskShortId: string): string {
 export function questionText(question: string): string { return `任务需要你回复：\n${question}`; }
 export function approvalNeededText(taskShortId: string): string { return `任务需要你确认一项操作，请在 Console「我的任务」处理。${WHERE(taskShortId)}`; }
 export function accountNeededText(taskShortId: string): string { return `任务需要先连接工作账号，请在 Console 完成连接后继续。${WHERE(taskShortId)}`; }
+/** Hints for a member sub-task (agent_call child) of a running task that needs the owner; `childTaskId` is the child's own id, where the action is taken. */
+export function childQuestionText(agentName: string, childTaskId: string, question: string): string {
+  return `成员子任务「${agentName}」需要你回复（子任务 ${childTaskId}）：\n${question}\n请在 Console「我的任务」打开该子任务回复。`;
+}
+export function childApprovalNeededText(agentName: string, childTaskId: string): string {
+  return `成员子任务「${agentName}」需要你确认一项操作（子任务 ${childTaskId}），请在 Console「我的任务」打开该子任务处理。`;
+}
+export function childAccountNeededText(agentName: string, childTaskId: string): string {
+  return `成员子任务「${agentName}」需要先连接工作账号（子任务 ${childTaskId}），请在 Console 完成连接后继续。`;
+}
+/** The content-free variant a group sees. */
+export function childGroupSafeText(agentName: string, childTaskId: string): string {
+  return `成员子任务「${agentName}」在等发起人处理（子任务 ${childTaskId}），请在 Console「我的任务」查看。`;
+}
 export function resultText(text: string): string { return text; }
 
 export const ROBOT_SKIPPED_TAINTED_LINE = "此会话用过个人数据，结果没有推送到机器人。";

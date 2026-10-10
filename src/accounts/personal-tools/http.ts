@@ -6,8 +6,8 @@ import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
   personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
-  personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
-  type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView,
+  personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTeamCheckSchema, personalTeamLimitsSchema, personalTeamPreviewSchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
+  type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
@@ -19,6 +19,7 @@ const TASKS = "/api/auth/v1/personal-tasks";
 const AGENTS = "/api/auth/v1/agents";
 const AGENT_GRANTS = "/api/auth/v1/agent-grants";
 const SCHEDULES = "/api/auth/v1/personal-schedules";
+const TEAMS = "/api/auth/v1/teams";
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
@@ -65,6 +66,11 @@ function failure(error: unknown): Response {
     const current = conflict;
     return Response.json({ code: "revision_conflict", message: "The schedule changed. Reload before continuing.", ...(current >= 1 ? { currentRevision: current } : {}) }, { status: 409, headers: HEADERS });
   }
+  if (ownErrorCode(error, TeamRevisionConflict.prototype) === "revision_conflict") {
+    const descriptor = Object.getOwnPropertyDescriptor(error, "currentRevision");
+    const current = descriptor && Object.hasOwn(descriptor, "value") && Number.isInteger(descriptor.value) ? Number(descriptor.value) : 0;
+    return Response.json({ code: "revision_conflict", message: "团队已变化，请刷新后重试。", ...(current >= 1 ? { currentRevision: current } : {}) }, { status: 409, headers: HEADERS });
+  }
   let code: FailureCode = "unavailable";
   try {
     // Internal errors are branded out of band: no public property/prototype can forge a code.
@@ -103,6 +109,8 @@ type Route =
   | { kind: "scheduleRuns"; id: string }
   | { kind: "agentGrants"; agentId: string }
   | { kind: "agentGrantsQuery" }
+  | { kind: "teamLimits" }
+  | { kind: "teamCheck" | "teamPreview"; id: string }
   | { kind: "scheduleAction"; id: string; action: "pause" | "resume" | "delete" }
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
   | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "taskCollaboration" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
@@ -118,6 +126,9 @@ function route(path: string, method: string): Route {
   if (path === AGENTS && method === "GET") return { kind: "agents" };
   if (path === SCHEDULES && method === "GET") return { kind: "schedules" };
   if (path === AGENT_GRANTS && method === "GET") return { kind: "agentGrantsQuery" };
+  if (path === TEAMS + "/limits" && method === "GET") return { kind: "teamLimits" };
+  const team = /^\/api\/auth\/v1\/teams\/([^/]+)\/(check|preview)$/.exec(path);
+  if (team && method === "GET") return { kind: team[2] === "check" ? "teamCheck" : "teamPreview", id: input(personalUuidSchema, team[1]) };
   const grants = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/grants$/.exec(path);
   if (grants && method === "GET") return { kind: "agentGrants", agentId: grants[1]! };
   const schedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/(runs|pause|resume|delete)$/.exec(path);
@@ -224,7 +235,8 @@ function listQuery(url: URL, selected: Route): { limit: number; filter?: Persona
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
   if (selected.kind === "taskCollaboration" || selected.kind === "taskArtifact") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
-  if (selected.kind === "agentGrantsQuery") return { limit: 20 }; // grantsRefs validates its own query.
+  if (selected.kind === "agentGrantsQuery" || selected.kind === "teamPreview") return { limit: 20 }; // grantsRefs / previewRevision validate their own query.
+  if (selected.kind === "teamLimits" || selected.kind === "teamCheck") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "taskTrace" || selected.kind === "taskEvents" || selected.kind === "scheduleRuns") return { limit: 20 };
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
@@ -244,6 +256,14 @@ function listQuery(url: URL, selected: Route): { limit: number; filter?: Persona
     } else result.filter = input(personalTaskFilterSchema, match[2]);
   }
   return result;
+}
+
+/** The preview takes exactly one `revision=N` (a positive integer in canonical spelling). */
+function previewRevision(url: URL): number {
+  if (url.hash) fail("invalid_request");
+  const match = /^revision=([1-9][0-9]{0,8})$/.exec(url.search.slice(1));
+  if (!match) fail("invalid_request");
+  return Number(match![1]);
 }
 
 /** Keeps the directory order, but the caller's own Agents come first, then truncates to the Console cap. Never fails the schema on size. */
@@ -421,7 +441,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -467,6 +487,22 @@ export class PersonalHttp {
             if (this.agentGrantsFor === null) throw new Error("grants unavailable");
             return this.agentGrantsFor(userId, refs);
           }, personalAgentGrantsQuerySchema);
+        }
+        case "teamLimits": {
+          const read = this.service.teamLimits?.bind(this.service);
+          if (read === undefined) return fail("unavailable");
+          return await reply(async () => read(), personalTeamLimitsSchema);
+        }
+        case "teamCheck": {
+          const read = this.service.checkTeam?.bind(this.service);
+          if (read === undefined) return fail("unavailable");
+          return await reply(() => read(userId, selected.id), personalTeamCheckSchema);
+        }
+        case "teamPreview": {
+          const read = this.service.previewTeam?.bind(this.service);
+          if (read === undefined) return fail("unavailable");
+          const revision = previewRevision(url);
+          return await reply(() => read(userId, selected.id, revision), personalTeamPreviewSchema);
         }
         case "schedules": return await reply(async () => ({ schedules: this.#named(this.#schedules().list(userId), userId) }), personalSchedulesSchema);
         case "scheduleRuns": {

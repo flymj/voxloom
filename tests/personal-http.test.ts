@@ -4,7 +4,7 @@ import { ACCOUNT_SCHEMA, AccountStore, type AccountSession } from "../src/accoun
 import { AccountHttp } from "../src/accounts/http.ts";
 import { PersonalControlError } from "../src/accounts/personal-tools/control-validation.ts";
 import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
-import { taskAttention, type PersonalAuthSessionView, type PersonalHttpService, type PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { taskAttention, TeamRevisionConflict, type PersonalAuthSessionView, type PersonalHttpService, type PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import type { PersonalAccountView, PersonalApprovalView } from "../src/accounts/personal-tools/model.ts";
 
 const origin = "https://console.example";
@@ -83,6 +83,17 @@ async function fixture() {
     trace: async (...args) => record("trace", args, { taskId, steps: [], nextAfter: 0, hasMore: false, total: 0 }),
     collaboration: async (...args) => record("collaboration" as keyof PersonalHttpService, args, { calls: [], messages: [], artifacts: [], evidence: [] }),
     artifactDownload: async (...args) => record("artifactDownload" as keyof PersonalHttpService, args, { name: "报告 v1.md", mediaType: "text/markdown", bytes: new TextEncoder().encode("# body") }),
+    teamLimits: () => { calls.push({ method: "teamLimits", args: [] }); return { maxChildrenPerTask: 6, maxDepth: 2, maxMembers: 12, ceilings: { maxChildrenPerTask: 12, maxDepth: 4 } }; },
+    checkTeam: async (...args) => {
+      if (args[1] === otherId) throw new PersonalControlError("NOT_FOUND", "SECRET-DETAIL");
+      return record("checkTeam", args, { revision: 2, status: "ready" as const, blocking: [],
+        warnings: [{ code: "capability_missing", target: { kind: "member" as const, ref: { ownerAccountId: bob.user.userId, agentId: "assistant" } }, message: "尚未填写能力说明" }] });
+    },
+    previewTeam: async (...args) => {
+      if (args[2] !== 2) throw new TeamRevisionConflict(2);
+      const ref = { ownerAccountId: bob.user.userId, agentId: "assistant" };
+      return record("previewTeam", args, { revision: 2, coordinator: { ref, text: "## 团队工作流\n第二行" }, members: [{ ref, role: "分析员", text: "你在团队中" }] });
+    },
     channelPublishState: async (...args) => record("channelPublishState", args, publishState),
     publishChannelResult: async (...args) => record("publishChannelResult", args, publishState),
   };
@@ -1074,4 +1085,54 @@ test("team admission failures map to fixed 409 codes and the public task request
   // A leaked snapshot field is rejected by the strict response schema, never forwarded.
   f.recorder.reply = call => call.method === "task" ? { ...f.task, request: { ...f.task.request, team: { ...team, members: [] } } } : undefined;
   expect((await response(f.http, request(f.alice, tasks + `/${taskId}`))).status).toBe(503);
+});
+
+const teams = root + "teams";
+test("team limits, check and preview are cookie-only GETs that forward the caller and parse strictly", async () => {
+  const f = await fixture();
+  const limits = await response(f.http, request(f.alice, teams + "/limits"));
+  expect(limits.status).toBe(200);
+  expect(await limits.json()).toEqual({ maxChildrenPerTask: 6, maxDepth: 2, maxMembers: 12, ceilings: { maxChildrenPerTask: 12, maxDepth: 4 } });
+  const check = await response(f.http, request(f.alice, teams + `/${taskId}/check`));
+  expect(check.status).toBe(200);
+  expect(await check.json()).toMatchObject({ revision: 2, status: "ready", blocking: [], warnings: [{ code: "capability_missing", target: { kind: "member" } }] });
+  const preview = await response(f.http, request(f.alice, teams + `/${taskId}/preview?revision=2`));
+  expect(preview.status).toBe(200);
+  expect(await preview.json()).toMatchObject({ revision: 2, coordinator: { text: "## 团队工作流\n第二行" }, members: [{ role: "分析员" }] });
+  expect(f.calls.map(call => call.method)).toEqual(["teamLimits", "checkTeam", "previewTeam"]);
+  expect(f.calls[1]!.args).toEqual([f.alice.user.userId, taskId]);
+  expect(f.calls[2]!.args).toEqual([f.alice.user.userId, taskId, 2]);
+  // Session first: nothing reaches the service without a cookie.
+  const before = f.calls.length;
+  for (const path of ["/limits", `/${taskId}/check`, `/${taskId}/preview?revision=2`]) expect((await response(f.http, request(null, teams + path))).status).toBe(401);
+  expect(f.calls.length).toBe(before);
+});
+
+test("team routes validate ids and queries: the preview needs exactly one revision, the others take no query, writes are 404", async () => {
+  const f = await fixture();
+  const cases: Array<[string, number]> = [
+    [`/${taskId}/preview`, 400], [`/${taskId}/preview?revision=0`, 400], [`/${taskId}/preview?revision=01`, 400], [`/${taskId}/preview?revision=2&x=1`, 400],
+    [`/${taskId}/preview?revision=2&revision=2`, 400], [`/${taskId}/preview?revision=2#a`, 400], ["/limits?x=1", 400], [`/${taskId}/check?x=1`, 400],
+    ["/not-a-uuid/check", 400], ["/not-a-uuid/preview?revision=2", 400], [`/${taskId}`, 404], [`/${taskId}/other`, 404],
+  ];
+  for (const [path, status] of cases) expect([path, (await response(f.http, request(f.alice, teams + path))).status]).toEqual([path, status]);
+  for (const method of ["POST", "DELETE", "PUT"]) expect((await response(f.http, request(f.alice, teams + "/limits", method, {}))).status).toBe(404);
+  expect(f.calls).toEqual([]);
+});
+
+test("an unknown team is a 404 without detail, and a stale preview revision is 409 revision_conflict carrying the current one", async () => {
+  const f = await fixture();
+  const missing = await response(f.http, request(f.alice, teams + `/${otherId}/check`));
+  expect(missing.status).toBe(404);
+  expect(await missing.text()).not.toContain("SECRET-DETAIL");
+  const stale = await response(f.http, request(f.alice, teams + `/${taskId}/preview?revision=1`));
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "revision_conflict", currentRevision: 2 });
+  // A service without the team ports answers 503 rather than inventing an answer.
+  const bare = { ...f.service }; delete bare.teamLimits; delete bare.checkTeam; delete bare.previewTeam;
+  const http = new PersonalHttp({ origin, auth: f.accountHttp, service: bare });
+  for (const path of ["/limits", `/${taskId}/check`, `/${taskId}/preview?revision=2`]) expect((await response(http, request(f.alice, teams + path))).status).toBe(503);
+  // A malformed service answer is never forwarded.
+  f.recorder.reply = () => ({ revision: 2, status: "ready", blocking: [], warnings: [], leaked: true });
+  expect((await response(f.http, request(f.alice, teams + `/${taskId}/check`))).status).toBe(503);
 });

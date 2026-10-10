@@ -67,7 +67,7 @@ async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> { const out:
 const flush = () => Bun.sleep(0);
 
 /** `connected: false` admits before any account exists, so every pin starts null. */
-function fixture(options: { connected?: boolean } = {}) {
+function fixture(options: { connected?: boolean; hooks?: { onHold?: (input: { requestId: string; kind: string }) => void; onHoldEnd?: (input: { requestId: string }) => void } } = {}) {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "personal-port-test-"))); roots.push(path);
   const store = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(store);
   if (options.connected !== false) { connect(store, "a1"); connect(store, "dws"); }
@@ -77,7 +77,7 @@ function fixture(options: { connected?: boolean } = {}) {
   const state = { now: NOW };
   const timers = manualTimers();
   const { driver, calls } = fakeDriver();
-  const parent = createPersonalParentPort({ store, driver, clock: () => state.now, schedule: timers.schedule });
+  const parent = createPersonalParentPort({ store, driver, clock: () => state.now, schedule: timers.schedule, ...(options.hooks ?? {}) } as never);
   const { admissionRef } = parent.runs.register({ userId: A, requestId: request.requestId, assignment });
   const binding = { admissionRef };
   const controller = new AbortController();
@@ -366,6 +366,18 @@ describe("parent port: account readiness", () => {
     expect((await promise).status).toBe("allow");
     expect(f.parent.waiters.pending(f.requestId)).toBeNull();
     expect((await f.port.authorize(f.binding, f.ctx("read-1"), READ, "post")).status).toBe("allow");
+  });
+  test("onHold and onHoldEnd report a hold starting and the last hold of a request ending (the agent_call child signal)", async () => {
+    const events: string[] = [];
+    const f = fixture({ connected: false, hooks: { onHold: ({ kind }) => { events.push(`hold:${kind}`); }, onHoldEnd: () => { events.push("end"); } } });
+    const promise = f.port.authorize(f.binding, f.ctx("read-1"), READ, "pre");
+    await flush();
+    expect(events).toEqual(["hold:waiting_for_account"]);
+    let request = f.store.readRequest(A, f.requestId);
+    for (const p of ["a1", "dws"] as const) { const account = connect(f.store, p); request = f.store.bindRequestAccount(A, f.requestId, request.revision, p, account.generation); }
+    f.parent.waiters.wake(f.requestId);
+    expect((await promise).status).toBe("allow");
+    expect(events).toEqual(["hold:waiting_for_account", "end"]);
   });
   test("a disconnected account holds until it is connected again and the pin is revalidated", async () => {
     const f = fixture();

@@ -11,7 +11,7 @@ import { buildTeamSnapshot } from "../src/accounts/personal-tools/team-snapshot.
 import type { AgentTeam } from "../src/domain.ts";
 import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
-import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { personalTaskSchema, type PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
@@ -373,8 +373,77 @@ function coordinatorFixture(startChild: (input: { requestId: string; callId: str
   const evidence = artifacts.publish({ userId: USER, producerRequestId: "parent-req", kind: "text", name: "evidence", mediaType: "text/plain", content: { text: "E" }, now: Date.now() });
   const submit = () => coordinator.port(parent).invoke("submit", { target: { agent_id: "child", owner_account_id: USER }, message: "m", artifacts: [evidence.revisionId] },
     { toolCallId: "tc-1", signal: new AbortController().signal, deadlineAt: null });
-  return { artifacts, store, submit, evidence };
+  return { artifacts, store, submit, evidence, coordinator, parent };
 }
+
+test("S3 attention aggregates from a waiting child onto its running root (attentionSource), the summary counts it, and it clears when answered", async () => {
+  const f = await fixture();
+  const team = f.makeTeam("ALPHA", ["BETA", "GAMMA"], {});
+  // BETA asks a question and stays parked; GAMMA keeps the root busy so the root is still running while BETA waits.
+  f.scripts.ALPHA = [
+    { tool: "submit", args: { target: target(f, "BETA"), message: REQ } },
+    { tool: "submit", args: { target: target(f, "GAMMA"), message: REQ } },
+    { tool: "wait", args: results => ({ call_id: callIdOf(results), wait_seconds: 120 }) },
+  ];
+  f.scripts.BETA = [{ tool: "ask", args: { prompt: "Which project?" } }];
+  f.hold.GAMMA = "block";
+  const created = await f.start("ALPHA", { team });
+  const aId = created.request.requestId;
+  const aggregated = await f.until(aId, v => v.attention !== null);
+  const [betaCall] = f.calls(aId);
+  const bId = betaCall!.childRequestId!;
+  expect(aggregated).toMatchObject({ status: "running", attention: "reply", attentionSource: { taskId: bId, agentName: "BETA", depth: 1 } });
+  expect(personalTaskSchema.safeParse(aggregated).success).toBe(true);
+  // Its own status never changes: only the badge is derived.
+  const child = await f.until(bId, v => v.status === "waiting_for_input");
+  expect(child.attention).toBe("reply");
+  expect(child.attentionSource).toBeUndefined();
+  // Summary and the attention filter use the aggregated value; the child stays a row of its own (root + child = 2).
+  expect((await f.service.taskSummary(USER)).attention).toBe(2);
+  expect((await f.service.tasks(USER, 10, "attention")).map(v => v.request.requestId).sort()).toEqual([aId, bId].sort());
+  expect((await f.service.tasks(USER, 10, "running")).map(v => v.request.requestId)).toContain(aId);
+  // The channel sees it through the outcome (child question included).
+  expect((await f.service.channelTaskOutcome(USER, aId)).child).toMatchObject({ taskId: bId, agentName: "BETA", depth: 1, attention: "reply", question: "Which project?" });
+  await f.service.replyTask(USER, bId, child.request.revision, "Orion");
+  await f.until(bId, v => v.status !== "waiting_for_input");
+  const cleared = await f.until(aId, v => v.attention === null);
+  expect(cleared.attentionSource).toBeUndefined();
+  expect((await f.service.channelTaskOutcome(USER, aId)).child).toBeNull();
+  await f.service.cancelTask(USER, aId);
+}, 60_000);
+
+test("S3 the task schema rejects an attention that is neither the status's own nor backed by an attentionSource", async () => {
+  const f = await fixture();
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  const done = await f.until((await f.start("ALPHA")).request.requestId, v => v.status === "completed");
+  expect(personalTaskSchema.safeParse(done).success).toBe(true);
+  expect(personalTaskSchema.safeParse({ ...done, attention: "reply" }).success).toBe(false);
+  expect(personalTaskSchema.safeParse({ ...done, attention: "reply", attentionSource: { taskId: done.request.requestId, agentName: "BETA", depth: 1 } }).success).toBe(true);
+});
+
+test("S3 a local child parked on an account or approval is auth_required with a reason for the caller, and running again when it resumes", async () => {
+  const f = coordinatorFixture(async input => ({ childRequestId: input.requestId }));
+  const submitted = await f.submit();
+  const child = f.store.listByParent(USER, "parent-req")[0]!.childRequestId!;
+  const ctx = { toolCallId: "tc-w", signal: new AbortController().signal, deadlineAt: null };
+  f.coordinator.onChildHold(child, "waiting_for_account");
+  const held = await f.coordinator.port(f.parent).invoke("get", { call_id: submitted.call_id }, ctx);
+  expect(held).toMatchObject({ state: "auth_required", reason: "等待用户连接账号" });
+  // auth_required is settled: a blocking wait returns it instead of waiting out the clock.
+  const waited = await f.coordinator.port(f.parent).invoke("wait", { call_id: submitted.call_id, wait_seconds: 30 }, ctx);
+  expect(waited).toMatchObject({ state: "auth_required" });
+  f.coordinator.onChildResumed(child);
+  expect(await f.coordinator.port(f.parent).invoke("get", { call_id: submitted.call_id }, ctx)).toMatchObject({ state: "running" });
+  f.coordinator.onChildHold(child, "waiting_for_approval");
+  expect(await f.coordinator.port(f.parent).invoke("get", { call_id: submitted.call_id }, ctx)).toMatchObject({ state: "auth_required", reason: "等待用户批准" });
+  // A question outranks nothing here: once the child is asked, resume does not overwrite input_required or a terminal state.
+  f.coordinator.onChildQuestion(child, "Which?");
+  f.coordinator.onChildResumed(child);
+  expect(f.store.listByParent(USER, "parent-req")[0]!.state).toBe("input_required");
+  f.coordinator.onChildFinal(child, "completed", "R", null);
+  f.coordinator.onChildHold(child, "waiting_for_account");
+  expect(f.store.listByParent(USER, "parent-req")[0]!.state).toBe("completed");
+}, 60_000);
 
 test("11 the input grant exists before the child is admitted, under the id the call is then bound to", async () => {
   let seen: { requestId: string; readable: boolean; bound: string | null } | null = null;

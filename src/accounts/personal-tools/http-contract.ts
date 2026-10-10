@@ -4,6 +4,7 @@ import type { MessagePart } from "./collaboration-store.ts";
 import type { SelfApprovalView } from "./self-approvals.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
+import type { TeamCheckResult } from "./team-check.ts";
 
 /** Cookie-only parent session lookup. Never bind this port to a model or worker. */
 export interface PersonalHttpAuth {
@@ -52,6 +53,11 @@ export interface PersonalTaskView {
   result: { text: string; completedAt: number } | null;
   /** What the owner must do next. Always derived from `status` with {@link taskAttention}. */
   attention: PersonalTaskAttention | null;
+  /**
+   * Present only when `attention` was aggregated from an unfinished descendant (agent_call child) because the task itself needs
+   * nothing: the first descendant, depth-first, that needs the owner. Its own status is then not an attention status.
+   */
+  attentionSource?: PersonalAttentionSource | undefined;
   /** Short display title derived from `input` with {@link taskTitle}. */
   title: string;
   /**
@@ -68,6 +74,7 @@ export interface PersonalTaskView {
   /** Agent-to-agent calls (agent_call): the call that started this task and the calls this task made. Absent when agent_call is not enabled. */
   collaboration?: PersonalCollaborationView | undefined;
 }
+export interface PersonalAttentionSource { taskId: string; agentName: string; depth: number }
 export interface PersonalCollaborationView {
   parent: { callId: string; parentRequestId: string; callerAgentId: string } | null;
   children: Array<{ callId: string; childRequestId: string | null; targetAgentId: string; targetOwnerAccountId: string; state: string; depth: number }>;
@@ -201,12 +208,33 @@ export interface PersonalHttpService {
   trace(userId: string, taskId: string, options: { after: number; limit: number }): Promise<PersonalTraceView>;
   /** Owner-only: what of a private channel task's result may still be published, and the digest of the exact text the server holds. */
   channelPublishState(userId: string, taskId: string): Promise<PersonalPublishStateView>;
+  /** Global agent_call limits, the hard ceilings and the member cap, for the team editor. Absent in fakes; the route then answers 503. */
+  teamLimits?(): PersonalTeamLimits;
+  /** Pre-flight check of one of the caller's teams (fresh read). NOT_FOUND for a team the caller does not own. Absent in fakes: 503. */
+  checkTeam?(userId: string, teamId: string): Promise<TeamCheckResult>;
+  /** The exact instruction text each role would receive at `revision`; throws {@link TeamRevisionConflict} when the team moved on. Absent in fakes: 503. */
+  previewTeam?(userId: string, teamId: string, revision: number): Promise<PersonalTeamPreview>;
   /** Owner-only collaboration detail (calls, message timeline, readable artifacts, report evidence). Absent in fakes; the route then answers 503. */
   collaboration?(userId: string, taskId: string): Promise<PersonalCollaborationDetail>;
   /** Owner-only bytes of a revision this task can read; NOT_FOUND for anything else (foreign task, unreadable revision) without telling which. */
   artifactDownload?(userId: string, taskId: string, revisionId: string): Promise<PersonalArtifactDownload>;
   /** Owner-only: publishes the server-held result text when `digest` matches it. The browser never sends the text. */
   publishChannelResult(userId: string, taskId: string, input: { target: "conversation" | "robot"; digest: string }): Promise<PersonalPublishStateView>;
+}
+
+export interface PersonalTeamLimits {
+  maxChildrenPerTask: number; maxDepth: number; maxMembers: number;
+  ceilings: { maxChildrenPerTask: number; maxDepth: number };
+}
+export interface PersonalTeamPreview {
+  revision: number;
+  coordinator: { ref: { ownerAccountId: string; agentId: string }; text: string };
+  members: Array<{ ref: { ownerAccountId: string; agentId: string }; role: string; text: string }>;
+}
+/** Thrown by `previewTeam` when the stored revision is not the requested one; the HTTP layer answers 409 revision_conflict. */
+export class TeamRevisionConflict extends Error {
+  readonly code = "revision_conflict" as const;
+  constructor(readonly currentRevision: number) { super("team revision conflict"); }
 }
 
 export interface PersonalPublishStateView {
@@ -340,6 +368,7 @@ export const personalTaskSchema = z.object({
   result: z.object({ text: z.string().min(1).max(RESULT_TEXT_MAX)
     .refine(value => value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)), completedAt: integer }).strict().nullable(),
   attention: z.enum(["reply", "confirm", "account"]).nullable(),
+  attentionSource: z.object({ taskId: personalUuidSchema, agentName: z.string().min(1).max(400), depth: positive }).strict().optional(),
   title: text(TITLE_MAX * 2),
   operations: z.array(operation).max(OPERATIONS_PER_TASK_MAX).optional(),
   rehearsal: z.literal(true).optional(),
@@ -358,7 +387,7 @@ export const personalTaskSchema = z.object({
   && (value.selfApprovals ?? []).every(item => item.requestId === value.request.requestId)
   && (value.question === null || value.status === "waiting_for_input")
   && (value.result === null || value.status === "completed")
-  && value.attention === taskAttention(value.status)) satisfies z.ZodType<PersonalTaskView>;
+  && (value.attention === taskAttention(value.status) || (value.attentionSource !== undefined && taskAttention(value.status) === null && value.attention !== null))) satisfies z.ZodType<PersonalTaskView>;
 /** One page of a task's step trace. `steps` are already bounded and masked by the trace store. */
 export interface PersonalTraceView { taskId: string; steps: TraceStep[]; nextAfter: number; hasMore: boolean; total: number }
 export const PERSONAL_TRACE_PAGE = Object.freeze({ defaultLimit: 200, maxLimit: 500 });
@@ -452,3 +481,27 @@ export const personalAgentGrantsQuerySchema = z.object({
     ownerAccountId: personalUuidSchema, agentId: text(), visible: z.boolean(), ownedByCaller: z.boolean(), groupIds: z.array(text()).max(200),
   }).strict()).max(PERSONAL_AGENT_GRANTS_MAX_REFS),
 }).strict() satisfies z.ZodType<PersonalAgentGrants>;
+
+const agentRefShape = z.object({ ownerAccountId: personalUuidSchema, agentId: text() }).strict();
+export const personalTeamLimitsSchema = z.object({
+  maxChildrenPerTask: positive, maxDepth: positive, maxMembers: positive,
+  ceilings: z.object({ maxChildrenPerTask: positive, maxDepth: positive }).strict(),
+}).strict() satisfies z.ZodType<PersonalTeamLimits>;
+const teamCheckItem = z.object({
+  code: text(64),
+  target: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("team") }).strict(),
+    z.object({ kind: z.literal("member"), ref: agentRefShape }).strict(),
+    z.object({ kind: z.literal("field"), field: text(64), ref: agentRefShape.optional() }).strict(),
+  ]),
+  message: z.string().min(1).max(1_000),
+}).strict();
+export const personalTeamCheckSchema = z.object({
+  revision: positive, status: z.enum(["ready", "blocked", "disabled"]),
+  blocking: z.array(teamCheckItem).max(100), warnings: z.array(teamCheckItem).max(100),
+}).strict() satisfies z.ZodType<TeamCheckResult>;
+export const personalTeamPreviewSchema = z.object({
+  revision: positive,
+  coordinator: z.object({ ref: agentRefShape, text: z.string().max(60_000) }).strict(),
+  members: z.array(z.object({ ref: agentRefShape, role: text(60), text: z.string().max(60_000) }).strict()).max(12),
+}).strict() satisfies z.ZodType<PersonalTeamPreview>;
