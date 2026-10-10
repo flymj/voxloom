@@ -1,8 +1,9 @@
 ---
 status: awaiting-written-spec-review
 date: 2026-10-10
-code-baseline: 3227da5
+code-baseline: c80517d (origin/main；首稿引用的 3227da5 是 GitLab 线提交，不在本线历史中)
 supersedes: 2026-10-08-agent-team-workflow-design.md 的 Console 布局、能力摘要、团队选择与成员调用语义
+revised: 2026-10-10 第二稿，按第一性原理重写 Console 与 CLI 两章，拆分后端/界面两个阶段
 ---
 
 # Agent 能力、团队分工与 Console / CLI 协作闭环
@@ -18,12 +19,20 @@ supersedes: 2026-10-08-agent-team-workflow-design.md 的 Console 布局、能力
 - Lead 负责分工、汇总和最终交付；默认集中协调，高级设置可允许成员相互调用。
 - Agent 通过宿主的 `agent_call.list` 发现可调用对象；本地子任务和外部 A2A 采用统一的选择入口。
 - 一起完善 Agent 能力说明、团队分工、调用逻辑、Console 和 CLI。
+- Console 与 CLI 均按第一性原理重做，而不是镜像现有表单与 REST 接口。
+- 第一个落地场景（§12）：用户在对话里交给 Lead 一个问题，Lead 建问题单、让成员分析并评论、让成员修复并提交、把评审/PR 链接回帖并通知用户。问题单系统由 Agent 使用的技能提供，本设计不绑定任何具体平台，只保证这条流程走得通。
 
 本稿将上述方向细化为接口与兼容行为，尚待书面设计审阅。它不代表产品代码已经修改。
 
 ## 2. 第一性原则与配置层级
 
-团队配置解决三个问题：谁协调、谁参与、各自承担什么。具体任务目标属于运行输入，不作为创建团队的必填项。
+团队的本质是一个**命名预设**：谁协调、谁参与、各自承担什么，以及（可选）按什么固定步骤协作。前三项是必答题；第四项是团队级的固定流程，不是单次任务的输入，所以放常用设置但可以不填。用户建团队的目的是运行一次任务并看到协作过程，主要动词是**运行**，配置只是为运行服务。具体任务目标属于运行输入，不作为创建团队的必填项。
+
+由此推出三条贯穿 Console 与 CLI 的规则：
+
+1. 团队页以运行为中心；组成和分工就地可改，但不是页面的主体。
+2. 技能属于 Agent，不属于团队。团队页只提供跳转，不内嵌技能管理。
+3. 检查结果是配置的派生状态，由系统自动算出并标在对应位置，不是用户要点的按钮。
 
 | 内容 | 默认呈现与行为 |
 | --- | --- |
@@ -32,13 +41,16 @@ supersedes: 2026-10-08-agent-team-workflow-design.md 的 Console 布局、能力
 | 团队名称 | 用“协调者名称的团队”预填，可直接改名 |
 | 成员角色名 | 选择成员时按 Agent 名称生成，可直接修改 |
 | 团队内职责 | 默认继承 Agent 能力说明；需要不同分工时填写覆盖说明 |
+| 协作流程 | 可选，常用设置里的一个文本框，描述团队固定步骤（例如：先建问题单，再分析评论，再修复提交，最后回帖链接）；即现有 `instructionsAddendum` |
 | 团队说明 | 可选，置于折叠的补充信息 |
 | 调用时机、期望产出、建议等待 | 成员的高级设置 |
-| 限定调用、成员互调、次数、深度、附加指令 | 团队高级设置 |
-| 技能 | 默认沿用 Agent 已有技能，按需打开技能管理 |
+| 限定调用、成员互调、次数、深度 | 团队高级设置 |
+| 技能 | 不在团队页管理；成员详情提供“管理技能”链接跳到该 Agent 页 |
 | 启停 | 保存后的状态操作，不作为新建表单的大块复选项 |
 
-默认策略保持 `restrictCalls=true`、`allowMemberToMember=false`，次数和深度继承系统上限。当前上限为每个任务 3 次子调用、深度 2 层；团队只能收紧，不能提高全局上限。
+默认策略保持 `restrictCalls=true`、`allowMemberToMember=false`，次数和深度继承系统上限。团队只能收紧，不能提高全局上限。
+
+全局上限本身要改：当前写死为每个任务 3 次子调用、深度 2 层，而且返工和追问都计入次数。§12 的参考流程最少需要分析、修复、评审、返工 4 次，3 次走不通。`AGENT_CALL_LIMITS` 改为管理员可设置的全局默认（现有本地 CLI `config` 命令族），默认子调用数提高到 6，深度保持 2；团队策略的可选范围随全局值变化，Console 下拉和 CLI 校验从服务端读取当前上限而不是写死 1–3。
 
 允许保存成员尚未完整的团队，但保存为停用状态；协调者仍须有效。成员完整后主操作为“保存并启用”。已有完整团队的主操作为“保存更改”。保存配置不启动 Agent、不消耗一次真实试运行。
 
@@ -57,13 +69,15 @@ supersedes: 2026-10-08-agent-team-workflow-design.md 的 Console 布局、能力
 
 ### 3.2 覆盖与继承
 
-- `member.role` 保持现有非空字段。初次选人时生成，随后作为团队中的稳定角色名保存；Agent 改名不会自动重命名团队角色。
+- `member.role` 保持现有非空字段。初次选人时生成，随后作为团队中的稳定角色名保存；Agent 改名不会自动重命名团队角色。`role` 同时是指令渲染中识别成员的键，因此自动生成的角色名必须在团队内唯一。
 - 自动角色名限制 60 字符；与已有角色冲突时添加确定的短标识后缀。用户手工设置的角色仍须不重复。
 - `member.brief` 为空表示“使用 Agent 能力说明”；非空表示团队职责覆盖。清空覆盖即可恢复继承。
 - 默认文本以提示/预览展示，不把继承内容偷偷写入 `brief`。每次新任务解析最新可见的公开能力，随后随本次团队快照冻结。
 - 既有非空角色与职责原样保留，空职责获得继承语义；无需更改团队成员表的非空角色约束。
 
-可调用名单同时保留能力和分工，停止用团队 brief 覆盖基础能力。使用现有工具结果字段：`summary` 以“能力：…；本队职责：…”标明两层含义，并继续提供 `role / when_to_call / expected_outputs / suggested_wait_seconds`；职责继承时不重复同一段文本。summary 按完整 Unicode 字符截断到 400 字符，为两个非重复部分各保留最多 180 字符，完整文本放在宿主注入的通讯录中。所有团队成员都获得分工注释，无论协调者是否限定调用。不增加工具结果 wire 字段，避免旧 executor 的 strict schema 拒绝新增字段。
+可调用名单同时保留能力和分工，停止用团队 brief 覆盖基础能力。使用现有工具结果字段：`summary` 以“能力：…；本队职责：…”标明两层含义，并继续提供 `role / when_to_call / expected_outputs / suggested_wait_seconds`；职责继承时只显示能力，不重复同一段文本。summary 按完整 Unicode 字符截断到 400 字符，为两个非重复部分各保留最多 180 字符，完整文本放在宿主注入的通讯录中。所有团队成员都获得分工注释，无论协调者是否限定调用。不增加工具结果 wire 字段，避免旧 executor 的 strict schema 拒绝新增字段。
+
+能力说明是自由文本，Lead 和用户没法从中确定“这个成员真的能提交代码”。对发起人**自己账号**的成员，Console 成员行、CLI `show`/`preview` 和宿主注入的通讯录额外给出结构化事实：能力类型（assistant / coding）、coding 执行器是否可用、已启用技能名。这些事实由宿主从定义读取，不进入工具结果 wire 字段。跨账号成员沿用公开目录边界（不暴露技能、模型、资源），只有文本摘要。
 
 ## 4. 团队属于一次任务的上下文
 
@@ -77,7 +91,7 @@ team?: { teamId: string; revision: number }
 
 Console 的团队运行、CLI 的 `team run` 必须传入该引用。团队 owner 来自已认证用户，不能由客户端的 owner 字段或 JSON 文件反推操作者。服务端验证团队版本、启用状态、协调者与提交的 Agent 一致，以及发起人当前可使用全部配置成员。
 
-对于历史上只提交 Agent 的入口，保留一个明确的兼容规则：若当前用户自有的该 Agent 恰好协调一个当前用户的启用团队，在 admission 时解析一次并持久化；若协调多个启用团队，返回 `team_selection_required`，不能按创建时间选第一个；确认不存在启用团队则作为普通 Agent 任务。读取失败是服务不可用，不能当作零团队后放开调用。普通成员的独立任务不会因其属于某个团队而隐式选择团队；使用他人授权的 Agent 也不隐式加载对方私有团队。跨账号成员只有在调用者自己显式选择的团队里才获得该团队上下文。
+对于历史上只提交 Agent 的入口（包括当前 Workbench 和 DingTalk 私有任务对话），保留一个明确的兼容规则。这不只是兼容：§12 的参考流程从对话开始，用户对 Lead 说话，不会先去 Console 选团队，所以这条规则是该流程的主入口。规则：若当前用户自有的该 Agent 恰好协调一个当前用户的启用团队，在 admission 时解析一次并持久化；若协调多个启用团队，返回 `team_selection_required`，不能按创建时间选第一个；确认不存在启用团队则作为普通 Agent 任务。读取失败是服务不可用，不能当作零团队后放开调用。普通成员的独立任务不会因其属于某个团队而隐式选择团队；使用他人授权的 Agent 也不隐式加载对方私有团队。跨账号成员只有在调用者自己显式选择的团队里才获得该团队上下文。
 
 同一协调者可以复用于多个团队，同一成员也可以属于多个团队。显式团队运行始终可消除歧义，不要求用户复制 Agent。
 
@@ -91,7 +105,7 @@ Console 的团队运行、CLI 的 `team run` 必须传入该引用。团队 owne
 
 `personal_requests` 增加可空 `team_context_json`，个人任务存储从当前 v16 升至 v17；fresh schema 和逐版迁移同时更新。旧行保持 SQL NULL；所有新 admission 写入版本化 envelope `{schemaVersion: 1, team: snapshot | null}`，其中 JSON 的 `team:null` 明确表示已解析的普通任务，避免以后误套团队。完整快照属于 authoritative request，公共任务视图只增加 `{ ownerAccountId, teamId, revision, name }` 摘要。非 NULL 但格式错误或版本不支持的内容明确拒绝，不能按普通任务继续。
 
-每个内部 `agent_call` 子任务继承同一快照并持久化。名单、团队指令和团队限额从该快照统一计算，停止运行中按 Agent 查询 `memberTeams()[0]` 或重新选团队。executor 只接收宿主生成的说明及既有能力绑定，不获得团队注册表或额外授权。
+每个内部 `agent_call` 子任务继承同一快照并持久化。名单、团队指令和团队限额从该快照统一计算，停止运行中按 Agent 查询 `coordinatorTeam()` / `memberTeams()` 或重新选团队。executor 只接收宿主生成的说明及既有能力绑定，不获得团队注册表或额外授权。
 
 幂等比较采用客户端原始意图（包括 teamId、revision，以及显式选择/省略团队的区别）。认证当前用户之后，先匹配已有请求，再解析新请求的团队；相同键重试返回原任务，即使团队之后修改或删除；不得先解析最新配置再把同一请求误判成新任务。复用同一键更换团队、版本或选择方式返回冲突。
 
@@ -126,15 +140,19 @@ Console 的团队运行、CLI 的 `team run` 必须传入该引用。团队 owne
 
 新增 root 侧个人账号接口，复用 cookie session、账号标记和 Origin 校验：
 
-- `GET /api/auth/v1/teams/:teamId/check`：返回结构化阻断项、提醒项和配置 revision。使用当前引用、成员可用性、能力说明、限额和用户组授权事实；检查不执行 Agent，不修改授权。
+- `GET /api/auth/v1/teams/:teamId/check`：返回结构化阻断项、提醒项和配置 revision，每项带定位（团队级 / 具体成员 ref / 具体字段）。使用当前引用、成员可用性、能力说明、限额和用户组授权事实；检查不执行 Agent，不修改授权。Console 在加载与保存后自动调用，CLI 由 `team check` 调用。
 - `GET /api/auth/v1/teams/:teamId/preview?revision=N`：与真实 admission 共用生效分工及指令 renderer。返回协调者与成员数组，每项使用完整 `{ownerAccountId, agentId}`，避免不同账号同名 agentId 冲突。
 - `GET /api/auth/v1/personal-tasks?teamId=ID`：按账号与团队读取根任务引用，排除内部成员子任务，并沿用列表分页/数量限制。
 
-协调者无效、成员不可用、无成员、团队停用和提交版本过期属于阻断。能力说明缺失、对其他用户组的授权覆盖不足、等待/运行预算可能不足属于提醒。不能在存在不可用成员时同时显示“检查通过”。多团队复用协调者只提示旧 Agent 入口需要选择，不阻断显式运行。
+协调者无效、成员不可用、无成员、团队停用和提交版本过期属于阻断。能力说明缺失、对其他用户组的授权覆盖不足、等待/运行预算可能不足属于提醒。预算提醒要具体：把协调者的单任务运行上限与各成员的建议等待（未填则取该成员自己的运行上限）之和比较，并按团队允许的子调用数估算；§12 流程里修复一步常常是最长的，提醒要指出是哪个成员撑大了预算。不能在存在不可用成员时同时显示“检查通过”。多团队复用协调者只提示旧 Agent 入口需要选择，不阻断显式运行。
 
-预览和运行基于保存版本。编辑器有未保存更改时显示“先保存再运行”，禁用对应动作；不偷偷运行上一次保存内容。运行输入保留用户文字，默认建议按任务需要选人协作，不再要求最多 12 名成员各调用一次，避免与每任务 3 次调用上限矛盾。
+预览和运行基于保存版本。页面有未保存更改时显示“先保存再运行”，禁用运行；不偷偷运行上一次保存内容。运行输入保留用户文字，默认建议按任务需要选人协作，不再要求最多 12 名成员各调用一次，避免与每任务 3 次调用上限矛盾。
 
 提交成功后返回 requestId、团队版本和任务链接；Console 打开任务“协作”页签。CLI 可以查询同一任务的状态、问题、结果与协作明细，并使用现有接口回复问题、取消任务；个人操作与自配置审批仍遵守已有审批机制。
+
+**子任务需要用户时必须能到达用户。** 参考流程里修复成员要连接代码托管账号、要用户批准 DWS 或自配置变更，这些发生在子任务，不在根任务。现有 agent_call 已有 `input_required` / `auth_required` 状态，但只回给调用它的 Agent。设计要求：根任务的“协作”页签列出每个子任务的状态、问题、待连接账号和待审批项，并提供回答、连接、批准/拒绝、取消子任务的操作，走现有子任务回复与审批接口；根任务的 attention 聚合所有后代子任务的 attention，“我的任务”的待处理筛选和计数包含它们；DingTalk / Workbench 对话里的“需要你处理”提示同样覆盖子任务。否则 Lead 只能把问题转述给用户，用户却无处操作。
+
+**评审链接。** Lead 回帖时需要一个指向本次协作记录的链接。若 Console 配置了外部可达地址，宿主在注入的团队说明里给出本次根任务“协作”页签的深链接；未配置时只给 requestId，并说明没有外部地址。PR/MR 链接由修复成员通过技能产生并经 `data` 交回，宿主不参与。
 
 最近运行依据服务端任务引用，删除 localStorage 的权威历史含义。历史只保证任务关联和版本持久；状态/结果显示以现有任务服务可确认的内容为准，服务重启后结果不可恢复时明确显示未知或不可用，不推断成功。
 
@@ -144,128 +162,190 @@ Console 的团队运行、CLI 的 `team run` 必须传入该引用。团队 owne
 
 沿用个人 Agent 工作区的 1280px 内容上限、字号、间距、表单控件及按钮位置。单一页头提供搜索、状态过滤、团队数量和“新建团队”。
 
-团队使用紧凑行展示名称、能力/用途摘要、协调者、成员数和状态；选中后看到组成、检查摘要及“编辑 / 运行任务”。删除放入次级操作。空状态提供一条明确说明和创建入口，不保留空的六列表头。
+团队使用紧凑行展示名称、能力/用途摘要、协调者、成员数、就绪状态（可运行 / 有阻断 / 停用）。行的主操作是“运行”，点击进入团队页并聚焦运行输入；次操作“打开”进入团队页。删除放入次级操作。空状态提供一条明确说明和创建入口，不保留空的六列表头。列表不再有“选中后展开详情”的中间态；详情就是团队页。
 
-### 6.2 团队编辑器
+### 6.2 团队页：一个面，三块
 
-单一标题与操作栏显示名称、保存状态、revision、返回/取消及保存动作。基本区域集中呈现协调者与成员；成员采用紧凑名单和选中成员详情，不再在八列表格里嵌入多个 textarea。
+`#teams/:id` 与 `#teams/new` 共用同一页面。单一标题与操作栏显示名称、就绪状态、revision、保存状态、返回及保存动作。页面从上到下三块：
 
-成员行显示名称、角色、职责摘要和可用状态。选择成员后展示“在本团队负责什么”，标注继承或覆盖来源；调用时机、产出格式、等待时间折叠。添加、排序、删除保留已有草稿，不因选中另一成员而丢失输入。
+**组成。** 协调者选择和成员紧凑名单并排；名单每行显示名称、角色、职责摘要、可用状态，以及该成员的检查结果标记。选中成员在旁边展开详情：“在本团队负责什么”，标注继承或覆盖来源；调用时机、产出格式、等待时间折叠；“管理技能”是一个跳到该 Agent 页的链接，不在团队页写入技能。添加、排序、删除保留已有草稿，不因选中另一成员而丢失输入。不再使用八列表格嵌多个 textarea。发起人自己的成员在行内显示结构化事实（coding、执行器、技能名，见 3.2），跨账号成员只显示文本摘要。
 
-下方“高级设置”折叠团队调用策略、附加说明、补充展示信息和技能管理；摘要显示当前有效规则。检查与运行保持为附近的明确操作，实际问题直接出现在对应字段/成员旁，不要求展开高级才能发现阻断。
+组成之下是一个可选的“协作流程”文本框（`instructionsAddendum`），描述团队的固定步骤；预填一段占位示例说明它的用途，不预填内容。
 
-技能选择使用有边界的抽屉/对话框，保留单人和批量分配。明确说明技能立即修改 Agent 自身，与保存团队是两个操作；外部/他人 Agent 不提供本地技能写入。批量追加保留已有技能，沿用同名替换确认与逐成员部分成功报告。
+**运行。** 一个输入框和一个“运行任务”按钮，位于组成之下。有未保存更改或存在阻断时禁用，并在按钮旁写明原因；原因与组成里的标记指向同一条检查项。提交后跳转任务详情的“协作”页签。新建团队在首次保存前运行块显示“保存后可运行”。
+
+**最近运行。** 按服务端团队任务引用列出根任务，显示状态、提交时间、团队版本，点击进入任务详情。状态不可确认时显示未知，不推断。
+
+团队级“高级设置”折叠在协作流程之下、运行之上：调用策略、团队说明和补充展示信息；折叠标题显示当前有效规则摘要。检查阻断项直接出现在对应字段或成员旁，不要求展开高级才能发现；没有独立的“检查”“预览”按钮。注入预览作为高级设置里的折叠项保留，便于核对协调者和成员实际收到的说明。
+
+删除的内容及理由：团队页技能抽屉、批量技能分配、同名替换确认和逐成员部分成功报告。技能的保存语义（立即修改 Agent）与团队保存语义（保存时生效）不同，混在一页会让用户误解“保存团队”的范围；Agent 页已有完整的技能管理。
 
 ### 6.3 路由与交互完整性
 
-增加 `#teams/new`、`#teams/:id` 稳定路由，Agent 的所属团队链接指向具体团队；任务详情支持地址中选择“协作”页签，返回后恢复选中的团队。
+增加 `#teams/new`、`#teams/:id` 稳定路由，Agent 的所属团队链接指向具体团队；任务详情支持地址中选择“协作”页签，返回后恢复到对应团队页。协作页签按 §5 展示子任务树与每个子任务的待处理项和操作。
 
-统一 dirty 提示与离开保护；保存和技能应用期间锁定相关表单与导航。revision 冲突保留用户草稿并提供重新读取。技能选择器单独保护未应用选择。异步读取使用团队/编辑器 request identity，旧响应不能覆盖新团队。
+统一 dirty 提示与离开保护；保存期间锁定相关表单与导航。revision 冲突保留用户草稿并提供重新读取。异步读取使用团队/编辑器 request identity，旧响应不能覆盖新团队。检查结果随保存成功一起刷新，不显示上一版本的结果。
 
-窄屏名单与详情上下排列，控件均使用现有 `.field` 样式；键盘、焦点返回、折叠状态和按钮禁用态可用。不新增重型 UI 框架。
+窄屏名单与详情上下排列，运行块保持在组成之后，控件均使用现有 `.field` 样式；键盘、焦点返回、折叠状态和按钮禁用态可用。不新增重型 UI 框架。
 
 ## 7. CLI 与个人 Console 使用同一账号
 
-### 7.1 复用现有登录
+### 7.1 第一性原理：CLI 的消费者是脚本与 Agent
 
-新增 `voxloom auth login|status|logout`，登录调用现有 `/api/auth/v1/login`，使用返回的独立 session cookie；不复制浏览器会话、不使用 operator token，不扩展现有 chat/a2a bearer key 的权限。
+`skills/voxloom/references/cli.md` 说明 VoxLoom CLI 由技能和 Agent 调用，人工交互是次要场景。由此推出：
 
-```text
-voxloom auth login --url http://127.0.0.1:47821 --username USER [--password-stdin]
-voxloom auth status [--url URL] [--json]
-voxloom auth logout [--url URL]
-```
+- 写入接口声明式：一个完整配置文件往返（导出、修改、应用），而不是逐字段、逐成员的命令。文件格式与 Console 保存的团队配置一致。
+- 所有命令支持 `--json`，错误有稳定 code；写入全部带 CAS。
+- 个人登录会话命令与本地管理员命令必须靠命令前缀区分，不靠“是否登录过”这类隐式状态切换语义。
 
-交互模式复用已有隐藏密码输入，脚本从 stdin 输入；不提供明文密码 argv 参数。复用 `CredentialStore` 的锁、原子写入、0600 文件和 0700 目录；key 为 `cli-session:<sha256(canonicalOrigin)>`，内部 value 保存 `{schemaVersion:1, origin, accountId, username, expiresAt, secret}`，secret 是 43 字符 session 值，并进入现有脱敏机制。按 Set-Cookie Max-Age 保守估计到期时间，实际有效性以服务端为准。凭据 generation 保护并发登录/注销，旧响应不能清除新会话。保存最近登录的服务地址供新增 team / personal task / auth 命令默认使用，`--url` 可显式选择已登录服务。logout 成功后才删除对应凭据；网络失败明确报告未完成，保留凭据以便重试，不声称远端会话已撤销。
+### 7.2 前缀与登录
 
-请求携带该服务的 cookie、`x-voxloom-account-id` 和匹配 Origin，沿用现有账号 worker 代理与个人 HTTP 校验。拒绝跨 origin 重定向；非 loopback 只允许 HTTPS。会话过期、账号变化、服务不可达均明确报错，不降级读本地 platform registry。不能用 `--account` 或配置文件中的 owner 冒充其它账号。
-
-本次不新增本地管理员跨租户 team 编辑入口。现有无 `--url` 的平台 Agent CLI 保持原有含义；登录个人服务后，`team` 命令默认走该服务，个人 Agent/技能操作必须明确使用服务上下文，帮助中展示区分。
-
-### 7.2 最小完整命令族
+新增顶层命令 `voxloom my ...`，表示“以登录的个人账号操作远程服务”。前缀本身要求有效会话；没有会话时所有 `my` 子命令报错并提示登录，不降级读本地 platform registry。现有无前缀的 `agent` / `skill` / `personal` 等命令保持原有本地 `--data-dir` 语义，不新增远程分支，帮助里两组分开展示。
 
 ```text
-voxloom team list|show [--team ID] [--url URL] [--json]
-voxloom team add --coordinator ID --member ID [--member ID ...] [--name NAME]
-voxloom team add --file team.json
-voxloom team update --team ID --file patch.json [--expected-revision N] [--dry-run]
-voxloom team member add --team ID --agent REF [--role NAME] [--brief TEXT]
-voxloom team member update --team ID --agent REF --file member-patch.json
-voxloom team member remove --team ID --agent REF
-voxloom team member move --team ID --agent REF --position N
-voxloom team enable|disable|delete --team ID [--expected-revision N] [--dry-run]
-voxloom team check|preview --team ID
-voxloom team run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]
-voxloom team runs --team ID
-voxloom team export --team ID
-voxloom team skills list|apply --team ID [--members ID,ID] [--file selection.json]
-voxloom personal task show|collaboration|cancel --task ID
-voxloom personal task reply --task ID --input TEXT [--expected-revision N]
+voxloom my login --server http://127.0.0.1:47821 --username USER [--password-stdin]
+voxloom my status [--json]
+voxloom my logout
 ```
 
-各命令支持 `--json` 和 `--url`；add 的快速路径使用同一默认名称、角色和职责继承规则。当前账号自己的 Agent 可以用 ID；跨账号引用使用明确 owner/id，在重名时拒绝猜测。
+登录调用现有 `/api/auth/v1/login`，使用返回的独立 session cookie；不复制浏览器会话、不使用 operator token，不扩展现有 chat/a2a bearer key 的权限。服务地址参数名为 `--server`，避免与 `update --url`、`knowledge source add --url` 的既有含义冲突。
 
-member 写操作均支持 `--expected-revision N`；move 的 position 从 1 开始，须在现有成员数范围内。member update 的 patch 只修改被明确提供的字段，不能更换成员 ref；更换 Agent 使用 remove/add。空字符串 brief 恢复继承，省略 brief 保持原值。reply 未指定任务 revision 时先读一次并传入，冲突不自动重试。
+交互模式复用已有隐藏密码输入，脚本从 stdin 输入；不提供明文密码 argv 参数。复用 `CredentialStore` 的锁、原子写入、0600 文件和 0700 目录；key 为 `cli-session:<sha256(canonicalOrigin)>`，内部 value 保存 `{schemaVersion:1, origin, accountId, username, expiresAt, secret}`，secret 是 43 字符 session 值，并进入现有脱敏机制。按 Set-Cookie Max-Age 保守估计到期时间，实际有效性以服务端为准。凭据 generation 保护并发登录/注销，旧响应不能清除新会话。保存最近登录的服务地址作为 `my` 命令默认值，`--server` 可显式选择已登录的另一服务。logout 成功后才删除对应凭据；网络失败明确报告未完成，保留凭据以便重试，不声称远端会话已撤销。
 
-导出只包含可移植团队配置，不含凭据、执行指令、技能文件或任务快照；用 `add --file` 导入。外部成员引用在目标账号再次验证；不静默删除失效成员。高级配置通过文件或明确选项设置，不要求用户在快速创建时填写完整 JSON。
+请求携带该服务的 cookie、`x-voxloom-account-id` 和匹配 Origin，沿用现有账号 worker 代理与个人 HTTP 校验。拒绝跨 origin 重定向；非 loopback 只允许 HTTPS。会话过期、账号变化、服务不可达均明确报错。不能用 `--account` 或配置文件中的 owner 冒充其它账号。本次不新增本地管理员跨租户 team 编辑入口。
 
-个人 Agent 能力编辑复用 `agent show/update --url URL`，支持 `--ability TEXT` 映射 `serviceProfile.intro`，或完整 profile 文件；`agent list --url` 同时给出自有与已授权成员的公开能力，只有自己的 Agent 可更新。省略字段保持原值，禁止能力简介更新清空其余 profile。既有本地 agent add/update 同样支持能力资料编辑，但必须保持无 --url 时的原有本地语义；个人远程 agent 操作始终显式提供 --url。远程 CLI 分支在打开本地 Registry 之前分流。
+### 7.3 最小完整命令族
 
-团队/Agent/技能写操作共享服务端校验和 CAS。用户未指定 revision 时，CLI 先读取一次并把该 revision 传给写入，不进行冲突后自动重试。批量技能逐 Agent 返回结果，不能宣称整体原子成功。任务回复/取消复用现有任务协议；取消沿用空 body，不为本任务新增 expectedRevision 约束。审批动作不自动批准。
+```text
+voxloom my team list|show [--team ID]
+voxloom my team add --coordinator ID --member ID [--member ID ...] [--name NAME]
+voxloom my team export --team ID > team.json
+voxloom my team apply --file team.json [--team ID] [--expected-revision N] [--dry-run]
+voxloom my team enable|disable|delete --team ID [--expected-revision N] [--dry-run]
+voxloom my team check|preview --team ID
+voxloom my team run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]
+voxloom my team runs --team ID
 
-更新顶层帮助、CLI 文档和 `skills/voxloom/references/cli.md`，提供从登录、快速组队到运行和查看协作的一套可直接执行示例。
+voxloom my agent list|show [--agent REF]
+voxloom my agent update --agent ID (--ability TEXT | --profile-file profile.json)
+
+voxloom my task show|collaboration|cancel --task ID
+voxloom my task reply --task ID --input TEXT [--expected-revision N]
+voxloom my task approve|reject --task ID --approval ID
+```
+
+所有命令支持 `--json` 和 `--server`。
+
+**add** 是快速路径：只给协调者和成员，使用与 Console 相同的默认名称、角色与职责继承规则；创建的团队按第 2 节规则决定启用或停用。
+
+**export / apply** 是唯一的完整修改途径。导出文件是可移植团队配置：名称、说明、协调者、成员（ref、role、brief、whenToCall、expectedOutputs、suggestedWaitSeconds）、策略、附加说明、enabled；不含凭据、执行指令、技能文件或任务快照。apply 用文件内容整体替换目标团队配置：`--team` 指定目标；省略时若文件带 teamId 则用它，否则创建新团队。成员顺序以文件顺序为准，因此不需要 `member move`。`brief` 为空字符串即继承。外部成员引用在目标账号再次验证；不静默删除失效成员。`--dry-run` 返回服务端校验结果与 before/after 差异，不写入。
+
+删除的命令及理由：`team update --file patch.json`、`team member add|update|remove|move`、`team skills list|apply`。前两组是 apply 的子集，每个都要单独定义 patch 语义和 CAS；技能按第 2 节不属于团队，由 Agent 侧命令管理。
+
+**任务命令对子任务同样有效。** `collaboration` 输出根任务下的子任务树，每项带状态、问题、待连接账号与待审批项；`reply` / `approve` / `reject` / `cancel` 接受子任务 ID，走与 Console 相同的接口。审批动作必须显式指定 `--approval ID`，不自动批准。
+
+**CAS。** 写操作共享服务端校验和 revision CAS。用户未指定 `--expected-revision` 时，CLI 先读取一次并把该 revision 传给写入，不进行冲突后自动重试。reply 未指定任务 revision 时同样先读一次。取消沿用空 body，不为本任务新增 expectedRevision 约束。审批动作不自动批准。
+
+**Agent 引用。** 当前账号自己的 Agent 用 ID；跨账号引用使用明确 `owner/id`，在重名时拒绝猜测。`my agent list` 同时给出自有与已授权成员的公开能力，只有自己的 Agent 可更新。`--ability TEXT` 映射 `serviceProfile.intro`；`--profile-file` 提供完整 profile。省略字段保持原值，禁止能力简介更新清空其余 profile。
+
+更新顶层帮助、CLI 文档和 `skills/voxloom/references/cli.md`，提供从登录、快速组队、导出修改应用、运行到查看协作的一套可直接执行示例。
 
 ## 8. 修改影响与生命周期
 
 启停和删除不删除 Agent 或其技能。删除增加 `expectedRevision` 校验，新 Console/CLI 使用同一冲突处理。未提供 revision 的旧删除请求返回可解释的校验错误，而非盲目删除。
 
+**成员普通任务的放宽。** 当前 `narrowCallables` 对一个成员的普通（非团队）任务，会套上它所在所有互调关闭团队的限制，排除这些团队的协调者和其他成员。按 4.1 规则普通成员任务不隐式归属团队后，这些限制在普通任务里消失，成员恢复为现有自有/用户组授权目录。这是放宽，升级说明必须写明；需要约束成员独立调用范围的用户应通过用户组授权，而不是依赖团队配置的副作用。
+
 保留唯一团队自动解析的兼容入口意味着团队修改可能改变旧协调 Agent 入口的可调用范围。共享操作影响预览比较当前与操作后的有效自动团队、成员范围和规则；扩大配置允许的调用范围时沿用现有 `--ack KEY` / Console 精确变更确认机制，只确认实际改变的部分。多团队歧义、切换到另一团队和恢复普通授权目录分别说明，不能一概写“恢复无限制调用”。显式团队运行不受其它团队排序影响。
 
 确认依据绑定受影响协调者的启用团队集合摘要及 before/after 规则，不能只绑定当前团队 revision。服务端在同一写事务重算；其它团队并发新增、启停、改协调者导致摘要改变时返回冲突，不接受过期确认。普通版本冲突与确认冲突均保留客户端草稿。
 
-## 9. 范围与实现触点
+## 9. 范围与两个阶段
 
-按相互依赖的切片实现：
+本稿分两个阶段，分别审阅、分别验收、分别落地。阶段二依赖阶段一的接口。
+
+**阶段一：后端。**
 
 1. 公开能力摘要及团队继承解析：`domain.ts`、公开目录、Agent 编辑器与工具 DTO。
-2. 团队任务引用、可信快照、v17 迁移、幂等、子任务继承与权限计算。
-3. root 检查/预览、任务团队过滤、删除 CAS 和操作影响预览。
-4. 紧凑团队列表/编辑器、成员详情、高级折叠、路由与协作页。
-5. 个人 CLI 登录客户端、团队/能力/技能/任务命令与文档。
+2. 团队任务引用、可信快照、v17 迁移、幂等、子任务继承与权限计算；成员普通任务放宽及其升级说明。
+3. root 检查/预览（带定位、具体预算提醒）、任务团队过滤、删除 CAS、apply 用的整体替换与 dry-run、操作影响预览。
+3a. 全局调用上限改为管理员设置并提高默认值；子任务 attention 聚合到根任务及对话提示；协作深链接注入；自有成员的结构化能力事实。
+
+**阶段二：界面。**
+
+4. 团队列表与单面团队页、成员详情、高级折叠、路由与协作页。
+5. `voxloom my` 前缀、登录客户端、team/agent/task 命令与文档。
 6. 兼容与端到端验证、生成资源及编译产物。
 
-复用已有 Registry、AdminService、PersonalAgentResolver、PersonalTaskService、SkillCatalogService 与 Runtime host capability。Flyclaw Runtime 本身不需要新团队协议；团队选择和权限保留在 VoxLoom 宿主。
+复用已有 Registry、AdminService、PersonalAgentResolver、PersonalTaskService 与 Runtime host capability。Flyclaw Runtime 本身不需要新团队协议；团队选择和权限保留在 VoxLoom 宿主。
+
+**Workbench 与 DingTalk 对话。** 参考流程从对话开始，这两个入口底层走同一个个人任务接口，因此阶段一的 team 引用和唯一团队兼容规则对它直接生效：协调者恰好协调一个启用团队时，对话里发起的任务自动带团队上下文；协调多个团队时返回 `team_selection_required`，对话显示需要在 Console 或 CLI 选择。任务结果沿发起渠道交付（对话里的答复、DingTalk 消息、Console/CLI 的任务详情），“通知用户”就是 Lead 的最终答复，不新增通知机制。在 Workbench 对话头部选择团队属于后续切片，不在本稿范围，但接口已为它准备好。
 
 不新增流程图编排、固定顺序/条件分支引擎、中央技能库、全网 A2A 自动发现或独立认证系统。不在本任务中重做 Room / Workbench / QCA 导航或启动 KnowLoom。
 
 ## 10. 验收与验证
 
-必须验证以下真实行为，而非仅对 CSS 类名断言：
+必须验证以下真实行为，而非仅对 CSS 类名断言。
 
-- 仅选协调者和成员即可保存可运行团队；名称/角色自动生成，能力继承可见；高级默认折叠，已有自定义内容不丢失。
+### 10.1 阶段一：后端
+
 - 同一 Lead 的 A/B 团队显式运行 B，只采用 B 的分工、名单和限额；同一成员跨团队不会串上下文。
 - 所有内部成员能看到清晰队友分工；互调关闭无 Agent 子调用，开启只能调队友；直接伪造非队友 ID、调用祖先、超次数/深度均拒绝。
+- 成员的普通任务不再受其所在团队的互调限制；升级说明中有这一条。
 - 在成员子任务中严格限额仍生效；授权撤回及时拒绝；外部 A2A 接收任务/产物而不获得内部宿主工具。
 - 修改团队、并发保存、重复提交、服务重启及删除后重放均不换已提交任务的团队版本，不重复创建任务。
-- 旧任务和 v16 数据可迁移；唯一协调团队兼容、多个团队明确选取、普通成员独立任务不误归属。
-- 同 agentId 的不同账号成员预览与调用不会串行；缺权限和缺能力说明的提示相互独立且准确。
-- 保存/选人/排序/技能抽屉保持草稿；离开保护、写锁、陈旧异步响应、冲突恢复及深链接正确。
-- CLI 登录账号与 Console 一致；跨账号冒充、跨 origin 凭据发送、旧 chat/a2a key 扩权均不可行；密码/cookie 不出现在输出、导出或日志。
-- CLI 从登录到创建、修改、检查、运行、回复、查看协作、停用和删除全程完成；每个写入的 CAS 与 Console 一致。
-- 在桌面和窄屏实际查看空列表、多个团队、新建、长成员名称、多成员、问题状态、高级展开及技能抽屉；页面无横向大表格或重复标题。
+- 旧任务和 v16 数据可迁移；唯一协调团队兼容、多个团队明确选取、普通成员独立任务不误归属；Workbench 对话发起的任务按同一规则得到或得不到团队上下文。
+- 同 agentId 的不同账号成员预览与调用不会串行；缺权限和缺能力说明的提示相互独立且准确；检查项带可定位到成员/字段的位置。
+- apply 整体替换、dry-run 差异、删除 CAS 与操作影响确认在服务端一致。
+- §12 参考流程端到端：用一个桩问题单技能（两个工具：建单、回帖，记录调用）和一个临时 git 仓库，对话发起任务，Lead 建单、成员分析回帖、修复成员提交、Lead 回帖链接并答复用户；全程 4 次子调用在默认上限内完成；修复成员触发的账号连接/审批出现在根任务 attention 与对话提示里，用户处理后流程继续。
+
+### 10.2 阶段二：界面
+
+- 仅选协调者和成员即可保存可运行团队；名称/角色自动生成，能力继承可见；高级默认折叠，已有自定义内容不丢失。
+- 团队页三块可用：组成就地编辑并保留草稿；运行块在未保存或有阻断时禁用并写明原因，原因与成员旁标记一致；最近运行来自服务端引用，不可确认时显示未知。
+- 没有检查、预览、技能按钮；阻断标在对应位置；“管理技能”跳到 Agent 页。
+- 离开保护、写锁、陈旧异步响应、冲突恢复及 `#teams/:id`、`#teams/new`、协作页签深链接正确。
+- 在桌面和窄屏实际查看空列表、多个团队、新建、长成员名称、多成员、问题状态、高级展开；页面无横向大表格或重复标题。
+- CLI 登录账号与 Console 一致；没有会话时所有 `my` 命令明确报错，不读本地 registry；跨账号冒充、跨 origin 凭据发送、旧 chat/a2a key 扩权均不可行；密码/cookie 不出现在输出、导出或日志。
+- CLI 从登录、快速组队、导出修改应用、检查、运行、回复、查看协作、停用到删除全程完成；export 后不改直接 apply 是无操作；每个写入的 CAS 与 Console 一致。
+- 现有无前缀的本地 `agent` / `skill` / `personal` 命令行为不变。
+- `my task collaboration` 显示子任务树与待处理项；对子任务 `reply` / `approve` / `cancel` 与 Console 操作结果一致。
 
 执行仓库默认 `bun install --frozen-lockfile`、`bun test`、`bun run typecheck`，并运行 `bun run verify` 验证编译与 compiled smoke。记录已有失败与本次新增回归，不能把不完整测试宣称通过。
 
 实现使用隔离工作区，保留当前 `src/admin/console/generated.ts` 的用户改动；生成资源使用与仓库一致的 Bun 工具链，不在主工作区覆盖它。需要落地的提交按仓库要求分别进入 alibaba/master 与 origin/main，不能合并两条不相干历史。
 
-## 11. 当前代码依据
+## 11. 当前代码依据（origin/main c80517d）
 
-- `src/domain.ts:131–146,624–695`：公开能力资料、团队字段和默认策略。
-- `src/accounts/agent-catalog.ts:22–35`、`personal-tools/agents.ts:23–38`：公开目录与自有/授权过滤。
-- `src/accounts/agent-teams.ts:39–75`：当前按 Agent 取第一个团队及成员规则的漏洞。
-- `src/accounts/personal-tools/agent-run.ts:48–73`：当前只有协调者拿到完整分工。
-- `src/accounts/personal-tools/agent-calls.ts:129–136,179–238,340–350`：工具名单、二次校验、预算/回环和本地/A2A 分流。
-- `src/accounts/personal-tools/model.ts`、`http-contract.ts:26–30`、`control-store.ts:146–178,356–366`、`service.ts:994–1065,1947–1954`：admission、持久化与团队上下文缺口。
-- `src/accounts/http.ts:98–122,162–204`、`personal-tools/http.ts:302–317`：cookie 登录、账号标记与 Origin；当前 bearer 并不具有个人管理权限。
-- `src/admin/console/client/features/teams/{model,view,index}.ts`：现有团队表单、技能、检查和试运行。
-- `src/admin/console/client/features/agents/view.ts:186–198`、`styles/layout.css:522–590`：Agent 资料字段与个人工作区视觉基线。
+- `src/domain.ts:131–157,624–683`：公开能力资料、团队字段和默认策略。
+- `src/accounts/personal-tools/agent-call-limits.ts`：全局上限 3 次 / 2 层。
+- `src/accounts/agent-catalog.ts`、`personal-tools/agents.ts`：公开目录与自有/授权过滤。
+- `src/accounts/agent-teams.ts:39–74`：`coordinatorTeam` 按创建顺序取第一个启用团队；`narrowCallables` 对成员普通任务套所有团队限制。
+- `src/accounts/personal-tools/agent-run.ts:44–72`：`renderTeamInstruction` 只有协调者拿到完整分工，成员分支只渲染自身角色。
+- `src/accounts/personal-tools/agent-calls.ts`：工具名单、二次校验、预算/回环和本地/A2A 分流。
+- `src/accounts/personal-tools/http-contract.ts:26–30`：`PersonalTaskCreateInput` 无 team 字段。
+- `src/accounts/personal-tools/control-store.ts`：当前 `user_version = 16`。
+- `src/admin/console-server.ts:762`：`narrowCallables` 的唯一接入点。
+- `src/accounts/http.ts`、`personal-tools/http.ts`：cookie 登录、账号标记与 Origin；当前 bearer 并不具有个人管理权限。
+- `src/admin/console/client/features/teams/index.ts:234`：现有八列成员表格；`core/routes.ts:147` 只有 `#teams` 一个路由。
+- `src/admin/console/client/features/agents/view.ts:186–198`、`styles/layout.css`：Agent 资料字段与个人工作区视觉基线。
+- `src/cli.ts:2543–2864`：现有顶层命令全部是本地 `--data-dir` 语义；`--url` 已用于 `update` 与 `knowledge source add`。
+- `src/secrets/credential-store.ts`：`CredentialStore`。
+
+## 12. 参考流程：问题单闭环
+
+这是第一个要走通的场景，用来检验设计是否完整。问题单系统、代码托管和评审工具都由 Agent 启用的技能提供；下表只写设计里哪一项承载哪一步。
+
+团队示例：Lead（协调者，启用问题单技能）、分析员（assistant 能力，可读仓库）、修复员（coding 能力，启用问题单与代码托管技能，有仓库工作区）。协作流程文本：先建问题单，再分析并评论，再修复提交，最后回帖链接。
+
+| 步骤 | 谁 | 设计承载 |
+| --- | --- | --- |
+| 用户在对话里描述问题 | 用户 → Lead | 对话入口；Lead 恰好协调一个启用团队，按 4.1 自动带团队上下文；多团队时返回 `team_selection_required` |
+| 建问题单 | Lead 自己 | Lead 的技能工具；问题单 ID/URL 留在 Lead 上下文 |
+| 分析并评论 | Lead → 分析员（第 1 次子调用） | `agent_call` 的 `message` 带问题单 ID；分析员的结果经 `data` 交回；由 Lead 或分析员通过技能回帖 |
+| 修复、提交 | Lead → 修复员（第 2 次子调用） | 修复员作为 coding 子任务运行；需要连接账号或审批时按 §5 到达用户；提交/MR 链接经 `data` 交回 |
+| 评审与返工 | Lead → 分析员或评审员（第 3 次）、Lead → 修复员（第 4 次） | 需要全局上限 ≥ 4，故 §2 把默认提高到 6 |
+| 回帖链接 | Lead 自己 | 技能回帖；内容含 MR 链接和（若配置了外部地址）协作页深链接 |
+| 通知用户 | Lead 的最终答复 | 沿发起渠道交付；Console “协作”页签与 `my task collaboration` 可追溯全过程 |
+
+这条流程不需要成员互调、不需要外部 A2A、不需要新工具协议。它要求的新东西只有四项：全局上限可配置且默认更高、子任务 attention 聚合到用户、协作深链接、自有成员的结构化能力事实。四项都在阶段一。
