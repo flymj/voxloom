@@ -132,7 +132,7 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
       actions.append(button("有效 Agent " + user.username, () => { void transition(() => effectiveAgents(user)); }), button("重置密码 " + user.username, () => { void transition(() => resetForm(user)); }), button((user.enabled ? "停用 " : "启用 ") + user.username, () => { void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"), (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？"); }));
       row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.enabled ? "已启用" : "已停用"), actions); table.append(row);
     }
-    accountsPanel.append(tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，请创建邀请码让用户注册。"));
+    accountsPanel.append(tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，用户可在控制台或工作台直接注册。"));
     const invitesPanel = el("section", "panel"), invitesTitle = el("div", "panel-title");
     invitesTitle.append(el("h2", "", "邀请记录")); invitesPanel.append(invitesTitle);
     const invites = el("table", "agents-table fluid"), titles = el("tr"); for (const title of ["邀请", "状态", "使用次数", "到期", "操作"]) titles.append(el("th", "", title)); invites.append(titles);

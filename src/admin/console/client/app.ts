@@ -246,13 +246,12 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const username = input("auth-username", ""); username.autocomplete = "username"; username.required = true;
     const password = input("auth-password", "", "password"); password.required = true; password.autocomplete = view.mode === "register" ? "new-password" : "current-password";
     password.minLength = view.mode === "register" ? 10 : 1;
-    const invitation = input("auth-invitation", ""); invitation.required = true; invitation.autocomplete = "off";
     const displayName = input("auth-displayName", ""); displayName.setAttribute("autocomplete", "nickname");
     const token = input("auth-token", "", "password"); token.autocomplete = "off"; token.required = true;
     if (view.mode === "operator") fields.append(field("操作者令牌", token, "仅在你明确选择此方式时使用操作者身份。"));
     else {
       fields.append(field("用户名", username), field("密码", password, view.mode === "register" ? "至少 10 个字符。" : ""));
-      if (view.mode === "register") fields.append(field("邀请码", invitation), field("显示名称（可选）", displayName));
+      if (view.mode === "register") fields.append(field("显示名称（可选）", displayName));
     }
     const submit = el("button", "button primary", view.busy ? "正在确认登录…" : view.mode === "register" ? "注册并登录" : "登录"); submit.type = "submit";
     fields.append(submit);
@@ -264,9 +263,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       event.preventDefault(); if (epoch !== generation || session.view().busy) return;
       const mode: AuthMode = view.mode;
       const values = mode === "operator" ? { mode, token: token.value } : mode === "register"
-        ? { mode, username: username.value, password: password.value, invitationCode: invitation.value, displayName: displayName.value }
+        ? { mode, username: username.value, password: password.value, displayName: displayName.value }
         : { mode, username: username.value, password: password.value };
-      password.value = ""; token.value = ""; invitation.value = "";
+      password.value = ""; token.value = "";
       void session.login(values);
     });
     const message = status(); message.textContent = view.message || (view.status === "restoring" ? "正在恢复登录…" : ""); message.hidden = !message.textContent;

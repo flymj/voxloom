@@ -43,12 +43,20 @@ async function accountError(action: () => unknown, status: number, code?: string
 
 async function registered(username = "alice") {
   const { db, store } = fixture();
-  const invitation = store.createInvitation({}, NOW);
-  const session = await store.register({ invitationCode: invitation.code, username, password: PASSWORD }, NOW);
-  return { db, store, invitation, session };
+  const session = await store.register({ username, password: PASSWORD }, NOW);
+  return { db, store, session };
 }
 
 describe("bounded account storage", () => {
+  test("registration creates an account and session without an invitation", async () => {
+    const { db, store } = fixture();
+    const session = await store.register({ username: "alice", password: PASSWORD }, NOW);
+    expect(session.user).toMatchObject({ username: "alice", displayName: "alice", enabled: true });
+    expect(store.getSession(session.sessionToken, NOW)).toEqual(session.user);
+    expect(db.query("SELECT count(*) AS count FROM account_sessions").get()).toEqual({ count: 1 });
+    expect(store.listInvitations()).toEqual([]);
+  });
+
   test("session creation clears expired sessions while preserving active sessions", async () => {
     const { db, store, session } = await registered();
     await store.login({ username: "alice", password: PASSWORD }, NOW);
@@ -139,7 +147,7 @@ describe("bounded account storage", () => {
     expect(store.getUser("missing")).toBeNull();
     expect(store.listUsers()).toEqual([session.user]);
     expect(new accounts.AccountStore(db).getSession(session.sessionToken, NOW)).toEqual(session.user);
-    expect(store.listInvitations()[0]?.uses).toBe(1);
+    expect(store.listInvitations()[0]?.uses).toBe(0);
     const row = db.query("SELECT * FROM app_users").get() as { password_hash: string; created_at: number };
     expect(row.created_at).toBe(NOW);
     expect(row.password_hash).toStartWith("$argon2id$");
@@ -156,132 +164,133 @@ describe("bounded account storage", () => {
     }
   });
 
-  test("expired, revoked, unknown and exhausted invitations do not create accounts", async () => {
-    const { store } = fixture();
+  test("legacy expired, revoked, exhausted and arbitrary invitation codes are ignored", async () => {
+    const { db, store } = fixture();
     const expired = store.createInvitation({ expiresAt: NOW + 100 }, NOW);
     const revoked = store.createInvitation({}, NOW);
     store.revokeInvitation(revoked.invitationId);
-    for (const invitationCode of [expired.code, revoked.code, "a".repeat(43)]) {
-      await accountError(() => store.register({ invitationCode, username: "alice", password: PASSWORD }, NOW + 100), 400, "INVALID_INVITATION");
+    const exhausted = store.createInvitation({}, NOW);
+    db.query("UPDATE account_invitations SET uses=max_uses WHERE invitation_id=?").run(exhausted.invitationId);
+    const before = store.listInvitations();
+    const codes = [expired.code, revoked.code, exhausted.code, "unknown-code", "", "!".repeat(128)];
+    for (const [index, invitationCode] of codes.entries()) {
+      const session = await store.register({ invitationCode, username: `legacy_${index}`, password: PASSWORD }, NOW + 100);
+      expect(store.getSession(session.sessionToken, NOW + 100)).toEqual(session.user);
     }
-    expect(store.listUsers()).toEqual([]);
-    expect(store.listInvitations().every((value) => value.uses === 0)).toBe(true);
-    const invitation = store.createInvitation({ maxUses: 2 }, NOW);
-    await store.register({ invitationCode: invitation.code, username: "alice", password: PASSWORD }, NOW);
-    await store.register({ invitationCode: invitation.code, username: "bobby", password: PASSWORD }, NOW);
-    await accountError(() => store.register({ invitationCode: invitation.code, username: "carol", password: PASSWORD }, NOW), 400, "INVALID_INVITATION");
-    expect(store.listUsers()).toHaveLength(2);
-    expect(store.listInvitations().find((value) => value.invitationId === invitation.invitationId)?.uses).toBe(2);
+    expect(store.listUsers()).toHaveLength(codes.length);
+    expect(store.listInvitations()).toEqual(before);
   });
 
-  test("concurrent registration cannot overuse a single invitation", async () => {
+  test("registration never reads or writes invitation storage", async () => {
+    const { db, store } = fixture();
+    db.exec("DROP TABLE account_invitations");
+    const session = await store.register({ invitationCode: "legacy-ignored", username: "alice", password: PASSWORD }, NOW);
+    expect(store.getSession(session.sessionToken, NOW)).toEqual(session.user);
+  });
+
+  test("concurrent registrations create independent identities and sessions without invitations", async () => {
     const { db, store } = fixture();
     const other = new accounts.AccountStore(db);
-    const invitation = store.createInvitation({}, NOW);
     const results = await Promise.allSettled([
-      store.register({ invitationCode: invitation.code, username: "alice", password: PASSWORD }, NOW),
-      other.register({ invitationCode: invitation.code, username: "bobby", password: PASSWORD }, NOW),
+      store.register({ username: "alice", password: PASSWORD }, NOW),
+      other.register({ username: "bobby", password: PASSWORD }, NOW),
     ]);
-    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-    const failed = results.find((result) => result.status === "rejected") as PromiseRejectedResult;
-    expect(failed.reason).toMatchObject({ status: 400, code: "INVALID_INVITATION" });
-    expect(store.listInvitations()[0]?.uses).toBe(1);
-    expect(store.listUsers()).toHaveLength(1);
-    expect(db.query("SELECT * FROM account_sessions").all()).toHaveLength(1);
+    expect(results.every((result) => result.status === "fulfilled")).toBe(true);
+    expect(store.listUsers()).toHaveLength(2);
+    expect(db.query("SELECT * FROM account_sessions").all()).toHaveLength(2);
+    expect(store.listInvitations()).toEqual([]);
   });
 
-  test("case-insensitive duplicate usernames roll back without consuming the invitation", async () => {
-    const { store } = await registered("Alice");
-    const invitation = store.createInvitation({}, NOW);
-    await accountError(() => store.register({ invitationCode: invitation.code, username: "ALICE", password: PASSWORD }, NOW), 409, "USERNAME_TAKEN");
-    expect(store.listInvitations().find((value) => value.invitationId === invitation.invitationId)?.uses).toBe(0);
-    const second = await store.register({ invitationCode: invitation.code, username: "bobby", password: PASSWORD }, NOW);
+  test("case-insensitive duplicate usernames leave existing identity and sessions unchanged", async () => {
+    const { db, store, session } = await registered("Alice");
+    const version = store.authorizationVersion();
+    await accountError(() => store.register({ username: "ALICE", password: PASSWORD }, NOW), 409, "USERNAME_TAKEN");
+    expect(store.listUsers()).toEqual([session.user]);
+    expect(store.getSession(session.sessionToken, NOW)).toEqual(session.user);
+    expect(db.query("SELECT * FROM account_sessions").all()).toHaveLength(1);
+    expect(store.authorizationVersion()).toBe(version);
+    const second = await store.register({ username: "bobby", password: PASSWORD }, NOW);
     expect(second.user.displayName).toBe("bobby");
     expect(store.listUsers()).toHaveLength(2);
   });
 
-  test("concurrent duplicate usernames create only one identity and consume only one invitation", async () => {
+  test("concurrent duplicate usernames create only one identity and session", async () => {
     const { db, store } = fixture();
-    const first = store.createInvitation({}, NOW);
-    const second = store.createInvitation({}, NOW);
+    const other = new accounts.AccountStore(db);
     const results = await Promise.allSettled([
-      store.register({ invitationCode: first.code, username: "Alice", password: PASSWORD }, NOW),
-      store.register({ invitationCode: second.code, username: "ALICE", password: PASSWORD }, NOW),
+      store.register({ username: "Alice", password: PASSWORD }, NOW),
+      other.register({ username: "ALICE", password: PASSWORD }, NOW),
     ]);
     expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
     expect((results.find((result) => result.status === "rejected") as PromiseRejectedResult).reason)
       .toMatchObject({ status: 409, code: "USERNAME_TAKEN" });
-    expect(store.listInvitations().reduce((sum, value) => sum + value.uses, 0)).toBe(1);
     expect(store.listUsers()).toHaveLength(1);
     expect(db.query("SELECT * FROM account_sessions").all()).toHaveLength(1);
+    expect(store.authorizationVersion()).toBe(1);
   });
 
-  test("registration rechecks revocation and expiry after asynchronous password hashing", async () => {
+  test("legacy invitation revocation or expiry during password hashing does not block registration", async () => {
     for (const change of ["revoke", "expire"]) {
       const { db, store } = fixture();
       const invitation = store.createInvitation({}, NOW);
       const pending = store.register({ invitationCode: invitation.code, username: "alice", password: PASSWORD }, NOW);
       if (change === "revoke") store.revokeInvitation(invitation.invitationId);
       else db.query("UPDATE account_invitations SET expires_at=? WHERE invitation_id=?").run(NOW, invitation.invitationId);
-      await accountError(() => pending, 400, "INVALID_INVITATION");
-      expect(store.listUsers()).toEqual([]);
+      const session = await pending;
+      expect(store.listUsers()).toEqual([session.user]);
+      expect(store.getSession(session.sessionToken, NOW)).toEqual(session.user);
       expect(store.listInvitations()[0]?.uses).toBe(0);
     }
   });
 
-  test("wall-clock expiry is rechecked when an invitation expires during password hashing", async () => {
-    const { store } = fixture();
+  test("registration timestamps identity and session at commit after password hashing", async () => {
+    const { db, store } = fixture();
     let clock = NOW;
     const dateNow = spyOn(Date, "now").mockImplementation(() => clock);
     try {
-      const invitation = store.createInvitation({ expiresAt: NOW + 100 });
-      const pending = store.register({ invitationCode: invitation.code, username: "alice", password: PASSWORD });
+      const pending = store.register({ username: "alice", password: PASSWORD });
       clock = NOW + 100;
-      await accountError(() => pending, 400, "INVALID_INVITATION");
-      expect(store.listUsers()).toEqual([]);
-      expect(store.listInvitations()[0]?.uses).toBe(0);
+      const session = await pending;
+      expect(db.query("SELECT created_at FROM app_users").get()).toEqual({ created_at: NOW + 100 });
+      expect(session.expiresAt).toBe(NOW + 100 + 14 * DAY);
+      expect(store.getSession(session.sessionToken, NOW + 100)).toEqual(session.user);
     } finally {
       dateNow.mockRestore();
     }
   });
 
-  test("session insert failure rolls back user creation and invitation usage with a safe error", async () => {
+  test("session insert failure rolls back user creation and authorization version with a safe error", async () => {
     const { db, store } = fixture();
-    const invitation = store.createInvitation({}, NOW);
     db.exec("CREATE TRIGGER reject_session BEFORE INSERT ON account_sessions BEGIN SELECT RAISE(ABORT, 'sensitive database details'); END");
-    const error = await accountError(() => store.register({ invitationCode: invitation.code, username: "alice", password: PASSWORD }, NOW), 500);
+    const error = await accountError(() => store.register({ username: "alice", password: PASSWORD }, NOW), 500);
     expect(JSON.stringify(error)).not.toContain("sensitive database details");
     expect(store.listUsers()).toEqual([]);
-    expect(store.listInvitations()[0]?.uses).toBe(0);
+    expect(db.query("SELECT * FROM account_sessions").all()).toEqual([]);
+    expect(store.authorizationVersion()).toBe(0);
   });
 
-  test("malformed registration fields are bounded and never consume invitations", async () => {
+  test("malformed registration fields are bounded and never create identities or sessions", async () => {
     const { store } = fixture();
-    const invitation = store.createInvitation({}, NOW);
-    const valid = { invitationCode: invitation.code, username: "alice", password: PASSWORD };
+    const valid = { username: "alice", password: PASSWORD };
     const badFields: Record<string, unknown>[] = [
       ...["", "ab", "a".repeat(65), "_alice", " ali", "ali ", "ali ce", "álîce", "alice\n", 123, null].map((username) => ({ username })),
       ...["", "a".repeat(9), "a".repeat(257), 123, null].map((password) => ({ password })),
       ...["", "  ", "x".repeat(121), 123, null].map((displayName) => ({ displayName })),
-      ...["", "a".repeat(42), "a".repeat(44), "!".repeat(43), 123, null].map((invitationCode) => ({ invitationCode })),
     ];
     for (const fields of badFields) {
       const error = await accountError(() => store.register({ ...valid, ...fields }, NOW), 400);
       expect(JSON.stringify(error)).not.toContain(PASSWORD);
-      expect(JSON.stringify(error)).not.toContain(invitation.code);
     }
     for (const input of [null, undefined, 12]) {
       await accountError(() => store.register(input as unknown as typeof valid, NOW), 400);
     }
-    expect(store.listInvitations()[0]?.uses).toBe(0);
     expect(store.listUsers()).toEqual([]);
   });
 
   test("boundary usernames, passwords and display names are accepted", async () => {
     const { store } = fixture();
-    const invitation = store.createInvitation({ maxUses: 2 }, NOW);
     for (const [username, password] of [["A.1", "a".repeat(10)], ["a".repeat(64), "a".repeat(256)]]) {
-      const session = await store.register({ invitationCode: invitation.code, username: username!, password: password!, displayName: "名".repeat(120) }, NOW);
+      const session = await store.register({ username: username!, password: password!, displayName: "名".repeat(120) }, NOW);
       expect((await store.login({ username: username!, password: password! }, NOW)).user).toEqual(session.user);
     }
   });

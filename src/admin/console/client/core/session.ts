@@ -19,7 +19,7 @@ export interface SessionView {
 }
 export type LoginInput =
   | { mode: "login"; username: string; password: string }
-  | { mode: "register"; username: string; password: string; invitationCode: string; displayName?: string }
+  | { mode: "register"; username: string; password: string; displayName?: string }
   | { mode: "operator"; token?: string; useSavedToken?: boolean };
 export interface SessionDependencies {
   fetch: (path: string, init: RequestInit) => Promise<Response>;
@@ -277,8 +277,8 @@ export function createSessionController(deps: SessionDependencies) {
         if (!candidate) throw new ApiError(0, "token_missing", "请提供操作者令牌，或显式选择已保存的令牌。");
       } else {
         const body = { username: input.username.trim(), password: input.password,
-          ...(input.mode === "register" ? { invitationCode: input.invitationCode.trim(), ...(input.displayName?.trim() ? { displayName: input.displayName.trim() } : {}) } : {}) };
-        if (!body.username || !body.password || (input.mode === "register" && (body.password.length < 10 || !body.invitationCode))) {
+          ...(input.mode === "register" && input.displayName?.trim() ? { displayName: input.displayName.trim() } : {}) };
+        if (!body.username || !body.password || (input.mode === "register" && body.password.length < 10)) {
           throw new ApiError(0, "INVALID_INPUT", "请检查用户名、密码及其他输入；注册密码至少需要 10 个字符。");
         }
         const response = await raw.request(`/api/auth/v1/${input.mode}`, { method: "POST", body, preserveSession: true });

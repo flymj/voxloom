@@ -174,7 +174,7 @@ export async function runCli(args:string[]) {
 }`;
   const built = join(root, "built"), relocated = join(root, "relocated-voxloom");
   const result = await Bun.build({ entrypoints: [join(project, "src/main.ts")], target: "bun", compile: { outfile: built },
-    define: { VOXLOOM_BINARY_MODE: JSON.stringify("compiled"), VOXLOOM_VERSION: JSON.stringify("0.1.3"),
+    define: { VOXLOOM_BINARY_MODE: JSON.stringify("compiled"), VOXLOOM_VERSION: JSON.stringify(JSON.parse(readFileSync(join(project, "package.json"), "utf8")).version),
       VOXLOOM_SOURCE_REVISION: JSON.stringify(revision(project)), VOXLOOM_SOURCE_DIRTY: String(dirty(project)),
       VOXLOOM_RUNTIME_SOURCE_REVISION: JSON.stringify(revision(runtime)), VOXLOOM_RUNTIME_SOURCE_DIRTY: String(dirty(runtime)) },
     plugins: [{ name: "fixed-boot-parent-observation-only", setup(build) {

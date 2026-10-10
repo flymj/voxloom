@@ -253,7 +253,7 @@ export async function probeKnowledgeSource(
     await rpc("initialize", {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: "voxloom", version: "0.1.3" },
+      clientInfo: { name: "voxloom", version: "0.1.4" },
     });
     try {
       await post({ jsonrpc: "2.0", method: "notifications/initialized" });

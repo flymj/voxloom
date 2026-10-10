@@ -16,7 +16,7 @@ function fixture() {
   db.exec(ACCOUNT_SCHEMA);
   databases.push(db);
   const store = new AccountStore(db);
-  return { store, http: new AccountHttp(store, origin) };
+  return { db, store, http: new AccountHttp(store, origin) };
 }
 
 function request(path: string, body?: unknown, cookie?: string, requestOrigin = origin) {
@@ -31,11 +31,9 @@ function request(path: string, body?: unknown, cookie?: string, requestOrigin = 
   });
 }
 
-test("invitation registration establishes an HttpOnly session without returning a token", async () => {
+test("registration without an invitation establishes an HttpOnly session without returning a token", async () => {
   const { store, http } = fixture();
-  const invitation = store.createInvitation();
   const response = (await http.handle(request("register", {
-    invitationCode: invitation.code,
     username: "alice",
     password: "Alice-password-123",
     displayName: "Alice",
@@ -53,6 +51,43 @@ test("invitation registration establishes an HttpOnly session without returning 
   const me = (await http.handle(request("me", undefined, cookie.split(";")[0])))!;
   expect(me.status).toBe(200);
   expect((await me.json() as { user: { userId: string } }).user.userId).toBe(body.user.userId);
+  expect(store.listInvitations()).toEqual([]);
+});
+
+test("HTTP registration ignores bounded legacy invitation codes regardless of their state", async () => {
+  const { db, store, http } = fixture();
+  const expired = store.createInvitation({ expiresAt: Date.now() + 60_000 });
+  db.query("UPDATE account_invitations SET expires_at=0 WHERE invitation_id=?").run(expired.invitationId);
+  const revoked = store.createInvitation(); store.revokeInvitation(revoked.invitationId);
+  const exhausted = store.createInvitation();
+  db.query("UPDATE account_invitations SET uses=max_uses WHERE invitation_id=?").run(exhausted.invitationId);
+  const before = store.listInvitations();
+  for (const [index, invitationCode] of [expired.code, revoked.code, exhausted.code, "not-a-token", "", "x".repeat(128)].entries()) {
+    const response = await http.handle(request("register", { username: `legacy_${index}`, password: "Legacy-password-123", invitationCode }));
+    expect(response?.status).toBe(201);
+    expect(http.user(request("me", undefined, response!.headers.get("set-cookie")!.split(";")[0]))?.username).toBe(`legacy_${index}`);
+  }
+  expect(store.listInvitations()).toEqual(before);
+});
+
+test("HTTP registration bounds legacy fields and rejects identity or role injection", async () => {
+  const { store, http } = fixture();
+  for (const fields of [{ invitationCode: null }, { invitationCode: 123 }, { invitationCode: "x".repeat(129) }, { userId: "victim" }, { role: "admin" }]) {
+    const response = await http.handle(request("register", { username: "alice", password: "Alice-password-123", ...fields }));
+    expect(response?.status).toBe(400);
+  }
+  expect(store.listUsers()).toEqual([]);
+});
+
+test("registration failures remain rate limited without invitations", async () => {
+  const { store, http } = fixture();
+  const statuses: number[] = [];
+  for (let index = 0; index < 12; index++) {
+    statuses.push((await http.handle(request("register", { username: "alice", password: "short" })))!.status);
+  }
+  expect(statuses.slice(0, 10)).toEqual(Array(10).fill(400));
+  expect(statuses.slice(10)).toEqual([429, 429]);
+  expect(store.listUsers()).toEqual([]);
 });
 
 test("logout revokes the cookie and old session, and credentials support a fresh login", async () => {
@@ -166,9 +201,8 @@ test("successful registration notifies afterRegister with the new user id", asyn
   const http = new AccountHttp(store, origin, {
     afterRegister: (userId) => { seen.push(userId); },
   });
-  const invitation = store.createInvitation();
   const response = await http.handle(request("register", {
-    invitationCode: invitation.code, username: "alice", password: "Alice-password-123",
+    username: "alice", password: "Alice-password-123",
   }));
   expect(response!.status).toBe(201);
   expect(seen).toEqual([store.listUsers()[0]!.userId]);
@@ -182,7 +216,7 @@ test("registration returns its session while optional knowledge provisioning is 
     afterRegister: async () => { entered.resolve(); await unavailable.promise; },
   });
   const response = http.handle(request("register", {
-    invitationCode: store.createInvitation().code, username: "alice", password: "Alice-password-123",
+    username: "alice", password: "Alice-password-123",
   }));
   await entered.promise;
   try {
@@ -199,7 +233,7 @@ test("registration survives a synchronously failing knowledge hook", async () =>
   const { store } = fixture();
   const http = new AccountHttp(store, origin, { afterRegister: () => { throw new Error("supervisor unavailable"); } });
   const response = await http.handle(request("register", {
-    invitationCode: store.createInvitation().code, username: "alice", password: "Alice-password-123",
+    username: "alice", password: "Alice-password-123",
   }));
   expect(response?.status).toBe(201);
   expect(await response!.text()).not.toContain("supervisor unavailable");
