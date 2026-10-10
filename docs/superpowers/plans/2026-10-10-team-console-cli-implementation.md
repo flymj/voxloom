@@ -1,5 +1,5 @@
 ---
-status: in-progress
+status: implemented (S1–S5 landed 2026-10-10; S6 verification done)
 date: 2026-10-10
 design: ../specs/2026-10-10-team-console-cli-capability-design.md
 code-baseline: f24ca09
@@ -93,3 +93,23 @@ Fable 负责切片定义、评审、测试与提交；Sonnet 5.5 子代理负责
 - 保留现有测试风格（`bun:test`、临时目录、in-process 服务）。新行为必须有测试。
 - 运行本片相关的测试文件与 `bun run typecheck`，在报告中给出命令与结果；不要声称未运行的测试通过。
 - 中文面向用户文案，英文代码注释；不新增依赖。
+
+## 3. 落地记录（2026-10-10）
+
+| 片 | 提交 |
+|---|---|
+| S1 | `ddb8f1f` |
+| S2 | `7a4beca` |
+| S3 | `5f9e6ad` |
+| S4 | `9206b58` |
+| S5a / S5b | `0c6412e` / `48bae6b` |
+
+S6 验证：`bun run typecheck`、`bun run console:check`、`bun run compile` 通过；受影响测试文件 330 通过。已知环境失败不变（`personal-service.test.ts` "disabled caller…"、`account-console.test.ts` "provider form opened as Alice…"、`route-migration.test.ts` 8 个 navigation convergence、`app.test.ts`）。
+
+留给后续的点：
+
+- Workbench 对话里子任务审批只发文本提示，不发可交互卡片（决策路径校验请求属于根 intake；需要 ledger 改动）。批准/拒绝在 Console 或 `my task approve|reject --task <childId>`。
+- 子任务的待处理项同时计入根任务（聚合）和子任务自己的行，“待我处理”计数会出现 2。
+- Runtime 的 no-progress 守卫（`repeated_tool_observation_after_feedback`）会在同一目标返回四次同形结果时终止运行；真实返工结果不同不会触发，但脚本化测试要交替目标。
+- `budget_tight` 提醒按成员默认运行上限求和，两名默认成员即触发；如嫌吵可改为只在显式等待时间之和超出时提醒。
+- `checkTeam` 的 `grant_gap` 只看发起人自己的用户组。
