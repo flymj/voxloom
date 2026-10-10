@@ -5,7 +5,7 @@ export function area(id: string, value: string, rows = 2): HTMLTextAreaElement {
   const node = el("textarea"); node.id = id; node.name = id; node.value = value; node.rows = rows; return node;
 }
 export function section(title: string, hint = ""): HTMLElement {
-  const node = el("section", "panel"), head = el("div", "panel-title"); head.append(el("h2", "", title));
+  const node = el("section", "panel team-panel"), head = el("div", "panel-title"); head.append(el("h2", "", title));
   if (hint) head.append(el("span", "", hint));
   node.append(head); return node;
 }
@@ -46,7 +46,7 @@ export function matchesStatus(team: Pick<TeamRecord, "enabled">, check: Readines
 }
 
 export interface TeamRowInfo { team: TeamRecord; coordinator: string; purpose: string; check: Readiness }
-export interface TeamListActions { open(team: TeamRecord): void; run(team: TeamRecord): void; create(): void }
+export interface TeamListActions { open(team: TeamRecord): void; create(): void }
 export interface ListControls { search: HTMLInputElement; filter: HTMLSelectElement; count: HTMLElement }
 export function listControls(query: string, filter: StatusFilter, changed: () => void): ListControls {
   const search = input("team-search", query, "search"); search.placeholder = "搜索团队、协调者或说明"; search.setAttribute("aria-label", "搜索团队");
@@ -69,9 +69,9 @@ export function renderTeamRows(host: HTMLElement, rows: readonly TeamRowInfo[], 
     row.dataset.teamId = team.teamId;
     main.append(el("strong", "", team.name), el("p", "hint team-purpose", purpose));
     meta.append(el("span", "", "协调者 " + coordinator), el("span", "", team.members.length + " 位成员"), readinessBadge(team, check));
-    const run = button("运行", () => actions.run(team), "button primary"), open = button("打开", () => actions.open(team));
-    run.setAttribute("aria-label", "运行 " + team.name); open.setAttribute("aria-label", "打开 " + team.name);
-    ops.append(run, open);
+    const open = button("配置", () => actions.open(team));
+    open.setAttribute("aria-label", "配置 " + team.name);
+    ops.append(open);
     row.append(main, meta, ops); host.append(row);
   }
 }

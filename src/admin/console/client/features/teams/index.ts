@@ -1,27 +1,29 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, check, el, field, input, note, select, status } from "../../ui/dom.ts";
-import { ApiError } from "../../core/errors.ts";
-import { newCommandId } from "../../core/command-id.ts";
+import { button, check, el, field, icon, input, note, select, status } from "../../ui/dom.ts";
 import { loadAgents, type AgentRecord } from "../agents/model.ts";
 import {
-  apiErrorOf, autoRoleName, ConfirmationRequired, confirmationText, deleteTeam, dutySource, dutySummary, emptyMember, emptyTeamDraft, loadCheck, loadLimits, loadPreview, loadRuns,
-  loadTeams, optionRange, publicCapabilitySummary, refKey, rulesSummary, runIsUnknown, runLabel, runTeam, saveTeam, sameItemRef, teamDraft, teamPurpose, validateTeamDraft,
-  CAPABILITY_MISSING_TEXT, type CheckItem, type TeamCheck, type TeamDraft, type TeamLimits, type TeamMember, type TeamPreview, type TeamRecord, type TeamRef, type TeamRun,
+  apiErrorOf, autoRoleName, ConfirmationRequired, confirmationText, deleteTeam, dutySource, dutySummary, emptyMember, emptyTeamDraft, loadCheck, loadLimits, loadPreview,
+  loadTeams, optionRange, publicCapabilitySummary, refKey, rulesSummary, saveTeam, sameItemRef, teamDraft, teamPurpose, validateTeamDraft,
+  CAPABILITY_MISSING_TEXT, type CheckItem, type TeamCheck, type TeamDraft, type TeamLimits, type TeamMember, type TeamPreview, type TeamRecord, type TeamRef,
 } from "./model.ts";
 import {
-  area, checkMark, collapsible, link, listControls, matchesStatus, readinessBadge, renderTeamRows, section, type Readiness, type StatusFilter, type TeamRowInfo,
+  area, checkMark, collapsible, link, listControls, matchesStatus, readinessBadge, renderTeamRows, type Readiness, type StatusFilter, type TeamRowInfo,
 } from "./view.ts";
 
 const authAgentsPath = "/api/auth/v1/agents";
 interface ForeignAgent extends TeamRef { name: string; ownerName: string; capability: string }
 type CheckSlot = { host: HTMLElement; pick: (item: CheckItem) => boolean };
 const errorText = (error: unknown): string => { const known = apiErrorOf(error); return known ? (known.message || known.code) : "操作未完成，请检查网络后重试。"; };
-/** Set by the list's 运行 button so the page it opens (a fresh mount) puts the cursor in the run box. */
-let focusRunFor: string | null = null;
+const templates = {
+  research: { members: [["资料搜集", "收集资料，整理事实与出处。"], ["研究分析", "核对证据，形成分析与结论。"]], flow: "先收集资料，再核对分析，由协调者汇总结论。" },
+  writing: { members: [["方案起草", "围绕目标起草方案，说明步骤与取舍。"], ["审阅完善", "审阅方案，补充遗漏并完善表达。"]], flow: "先形成方案初稿，再审阅完善，由协调者整合交付。" },
+} as const;
+const blankMember = () => emptyMember({ ownerAccountId: "", agentId: "" });
+const blankRow = (member: TeamMember) => !member.ref.agentId && !member.ref.ownerAccountId && ![member.role, member.brief, member.whenToCall, member.expectedOutputs].some(text => text.trim()) && member.suggestedWaitSeconds === null;
 
 /** `routeId`: undefined is the list, "new" a blank team, anything else the team with that id. */
 export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeaturePage {
-  const node = el("section", "page"), body = el("div"), message = status();
+  const node = el("section", "page teams-page"), body = el("div", "teams-body"), message = status();
   node.dataset.design = "v2";
   // Teams live in the signed-in account's own registry; an operator session has no tenant, so nothing is requested.
   const ownerId = ctx.session.operator ? "" : ctx.session.user?.userId ?? "";
@@ -31,7 +33,7 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
   const checks = new Map<string, TeamCheck | "error" | "loading">();
   const checkOf = (team: TeamRecord): Readiness => checks.get(team.teamId + "@" + team.revision);
   let query = "", statusFilter: StatusFilter = "all";
-  interface Editing { original: TeamRecord | null; draft: TeamDraft; baseline: string; selected: number }
+  interface Editing { original: TeamRecord | null; draft: TeamDraft; baseline: string; template: string }
   let editing: Editing | null = null;
   const live = () => !disposed && ctx.isCurrent();
   const dirty = () => !!editing && JSON.stringify(editing.draft) !== editing.baseline;
@@ -81,7 +83,7 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
       checks.set(key, result.revision === team.revision ? result : "error"); checksChanged();
     }, () => { if (live() && ticket === epoch) { checks.set(key, "error"); checksChanged(); } });
   }
-  function checksChanged() { if (!editing && currentId === undefined) paintRows(); else if (editing) { paintHead(); paintChecks(); updateRun(); } }
+  function checksChanged() { if (!editing && currentId === undefined) paintRows(); else if (editing) { paintHead(); paintChecks(); } }
 
   // ---------------------------------------------------------------- list
   let rowsHost = el("div", "team-rows"), controls: ReturnType<typeof listControls> | null = null;
@@ -102,14 +104,19 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
     body.replaceChildren(panel);
   }
   function renderList() {
+    body.className = "teams-body";
     rowsHost = el("div", "team-rows");
     controls = listControls(query, statusFilter, () => { if (!controls) return; query = controls.search.value; statusFilter = controls.filter.value as StatusFilter; paintRows(); });
     const head = el("header", "page-head"), title = el("div", "title-line"), tools = el("div", "buttons");
     controls.count.id = "team-count";
     title.append(el("h1", "", "协作团队"), controls.count);
-    tools.append(controls.search, controls.filter, button("重新读取", () => { if (!busy) void load().catch(() => {}); }), button("新建团队", () => ctx.navigate("#teams/new"), "button primary"));
+    tools.append(button("重新读取", () => { if (!busy) void load().catch(() => {}); }), button("新建团队", () => ctx.navigate("#teams/new"), "button primary"));
     head.append(title, tools);
-    body.replaceChildren(head, rowsHost);
+    const panel = el("section", "panel team-list-panel"), toolbar = el("div", "table-toolbar"), search = el("label", "search");
+    search.append(icon("search"), controls.search);
+    toolbar.append(search, field("状态", controls.filter));
+    panel.append(toolbar, rowsHost);
+    body.replaceChildren(head, panel);
     paintRows();
   }
   function rowInfo(team: TeamRecord): TeamRowInfo {
@@ -126,25 +133,23 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
     if (controls) controls.count.textContent = String(teams.length);
     renderTeamRows(rowsHost, rows, teams.length, {
       open: team => ctx.navigate("#teams/" + encodeURIComponent(team.teamId)),
-      run: team => { focusRunFor = team.teamId; ctx.navigate("#teams/" + encodeURIComponent(team.teamId)); },
       create: () => ctx.navigate("#teams/new"),
     });
   }
 
   // ---------------------------------------------------------------- editor
   let saveMessage = status(), headHost: HTMLElement = el("div"), checkSlots: CheckSlot[] = [], reloadButton: HTMLButtonElement | null = null;
-  let runInput = area("team-run-input", "", 3), runButton = button("运行任务", () => {}), runReason = note("", "hint team-run-reason"), runMessage = status();
-  let runsHost = el("div"), runs: TeamRun[] | "error" | null = null, preview: TeamPreview | "error" | null = null, previewHost = el("div");
-  let membersHost = el("div"), detailHost = el("div"), summaryNode = el("span"), saveButton = button("保存", () => {}, "button primary");
-  let retryRun: { signature: string; key: string } | null = null;
-  const rowLabels = new Map<number, { role: HTMLElement; duty: HTMLElement }>();
+  let preview: TeamPreview | "error" | null = null, previewHost = el("div");
+  let membersHost = el("div"), summaryNode = el("span"), saveButton = button("保存", () => {}, "button primary");
+  let templateInput: HTMLSelectElement | null = null, flowInput: HTMLTextAreaElement | null = null;
 
   function openEditor(team: TeamRecord | null) {
     const draft = team ? teamDraft(team) : emptyTeamDraft();
-    editing = { original: team, draft, baseline: JSON.stringify(draft), selected: 0 };
-    runs = null; preview = null; retryRun = null;
+    if (!team) draft.members = [blankMember(), blankMember()];
+    editing = { original: team, draft, baseline: JSON.stringify(draft), template: "custom" };
+    preview = null;
     renderEditor();
-    if (team) { ensureCheck(team); void refreshRuns(team); }
+    if (team) ensureCheck(team);
   }
   /** Check findings of the saved revision, grouped by where the editor shows them. */
   function findings(pick: (item: CheckItem) => boolean): Array<{ item: CheckItem; blocking: boolean }> {
@@ -162,39 +167,26 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
   const isField = (name: string) => (item: CheckItem) => item.target.kind === "field" && item.target.field === name;
   const isMember = (ref: TeamRef) => (item: CheckItem) => item.target.kind === "member" && sameItemRef(item.target.ref, ref);
 
-  function blockingReason(): string | null {
-    const state = editing; if (!state) return null;
-    if (!state.original) return "保存后可运行";
-    if (dirty()) return "先保存再运行";
-    const result = checkOf(state.original);
-    if (result === undefined || result === "loading") return "正在检查团队，请稍候。";
-    if (result === "error") return "团队检查未能完成，暂时不能运行。";
-    if (!state.original.enabled) return "团队已停用，启用后才能运行。";
-    if (result.blocking.length) return result.blocking[0]!.message;
-    return null;
-  }
-  function updateRun() {
-    if (!editing) return;
-    const reason = blockingReason() ?? (runInput.value.trim() ? null : "请写下要交给团队的任务。");
-    runButton.disabled = busy || reason !== null; runReason.textContent = reason ?? ""; runReason.hidden = reason === null;
-  }
   function touched() {
     if (!editing) return;
-    saveButton.disabled = busy; summaryNode.textContent = rulesSummary(editing.draft.policy, limits); updateRun();
+    saveButton.disabled = busy; summaryNode.textContent = rulesSummary(editing.draft.policy, limits);
+  }
+  function custom() {
+    if (editing) editing.template = "custom";
+    if (templateInput) templateInput.value = "custom";
+    touched();
   }
 
   function renderEditor() {
     if (!editing) return;
     const state = editing, draft = state.draft;
-    checkSlots = []; rowLabels.clear();
-    saveMessage = status(); headHost = el("header", "page-head"); membersHost = el("div"); detailHost = el("div"); previewHost = el("div"); runsHost = el("div");
-    runInput = area("team-run-input", runInput.value, 3); runInput.maxLength = 4000; runInput.placeholder = "写下要交给这个团队完成的任务";
-    runInput.addEventListener("input", () => { updateRun(); });
-    runMessage = status();
+    body.className = "teams-body teams-editor";
+    checkSlots = [];
+    saveMessage = status(); headHost = el("header", "page-head"); membersHost = el("div", "team-members"); previewHost = el("div");
     paintHead(true);
 
     // ---- 组成
-    const compose = section("组成", "一个协调者加若干成员；协调者只调用团队成员。");
+    const compose = el("section", "panel team-config-panel"), composeBody = el("div", "team-panel-body"), basics = el("div", "team-basics");
     const candidates = ownLocal().filter(agent => agent.enabled);
     const coordinator = select("team-coordinator", [["", "请选择协调者"], ...candidates.map(agent => [agent.agentId, agent.displayName] as const)], draft.coordinator?.agentId ?? "");
     const coordinatorHint = note("", "hint team-coordinator-hint");
@@ -203,24 +195,42 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
     };
     coordinator.addEventListener("change", () => {
       draft.coordinator = coordinator.value ? { ownerAccountId: ownerId, agentId: coordinator.value } : null;
-      if (draft.coordinator) { const key = refKey(draft.coordinator); draft.members = draft.members.filter(member => refKey(member.ref) !== key); state.selected = Math.min(state.selected, Math.max(0, draft.members.length - 1)); }
+      if (draft.coordinator) for (const member of draft.members) if (refKey(member.ref) === refKey(draft.coordinator)) member.ref = { ownerAccountId: "", agentId: "" };
       paintCoordinatorHint(); renderMembers(); touched();
     });
     paintCoordinatorHint();
-    compose.append(field("协调者", coordinator), coordinatorHint, slot(isField("coordinator")));
-    const layout = el("div", "team-compose");
-    layout.append(membersHost, detailHost);
-    compose.append(layout, slot(isField("members")));
+    const coordinatorField = field("协调者", coordinator);
+    coordinatorHint.id = "team-coordinator-hint"; coordinator.setAttribute("aria-describedby", coordinatorHint.id);
+    coordinatorField.append(coordinatorHint, slot(isField("coordinator")));
+    templateInput = select("team-template", [["custom", "自定义"], ["research", "研究分析"], ["writing", "方案写作"]], state.template);
+    templateInput.addEventListener("change", () => {
+      const key = templateInput!.value;
+      state.template = key;
+      if (key === "research" || key === "writing") {
+        const template = templates[key];
+        template.members.forEach(([role, brief], index) => {
+          const member = draft.members[index] ?? blankMember();
+          member.role = role; member.brief = brief; draft.members[index] = member;
+        });
+        draft.instructionsAddendum = template.flow;
+        if (flowInput) flowInput.value = template.flow;
+        renderMembers();
+      }
+      touched();
+    });
+    basics.append(field("团队名称", nameInput!), coordinatorField, field("团队模板", templateInput));
+    composeBody.append(basics, membersHost, slot(isField("members")));
 
     // ---- 协作流程
-    const flow = section("协作流程", "写给协调者的分工顺序，留空则由协调者自行安排。");
-    const addendum = area("team-addendum", draft.instructionsAddendum, 4); addendum.maxLength = 8000; addendum.placeholder = "先建问题单，再分析评论，再修复提交，最后回帖链接";
-    addendum.addEventListener("input", () => { draft.instructionsAddendum = addendum.value; touched(); });
-    flow.append(field("协作流程", addendum));
+    const addendum = area("team-addendum", draft.instructionsAddendum, 2); flowInput = addendum;
+    addendum.maxLength = 8000; addendum.placeholder = "可选：写下分工顺序，留空由协调者安排。";
+    addendum.addEventListener("input", () => { draft.instructionsAddendum = addendum.value; custom(); });
+    const flowField = field("协作流程", addendum); flowField.classList.add("team-flow-field");
+    composeBody.append(flowField);
 
     // ---- 高级设置
-    const folds = el("div", "agent-config-folds"), advanced = el("details"), summary = el("summary");
-    summaryNode = el("span", "", rulesSummary(draft.policy, limits)); summary.append("高级设置 · ", summaryNode); advanced.append(summary);
+    const advanced = el("details", "team-settings"), summary = el("summary");
+    summaryNode = el("span", "", rulesSummary(draft.policy, limits)); summary.append(el("span", "", "高级设置 · "), summaryNode); advanced.append(summary);
     const panel = el("div", "team-advanced");
     const description = area("team-description", draft.description, 2); description.maxLength = 2000; description.addEventListener("input", () => { draft.description = description.value; touched(); });
     const children = select("team-max-children", [["", "默认"], ...optionRange(limits?.maxChildrenPerTask ?? 0, draft.policy.maxChildrenPerTask).map(n => [String(n), String(n)] as const)], draft.policy.maxChildrenPerTask === null ? "" : String(draft.policy.maxChildrenPerTask));
@@ -228,11 +238,14 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
     const depth = select("team-max-depth", [["", "默认"], ...optionRange(limits?.maxDepth ?? 0, draft.policy.maxDepth).map(n => [String(n), String(n)] as const)], draft.policy.maxDepth === null ? "" : String(draft.policy.maxDepth));
     depth.addEventListener("change", () => { draft.policy.maxDepth = depth.value ? Number(depth.value) : null; touched(); });
     const limitHint = limits ? `管理员当前设置：子调用 ${limits.maxChildrenPerTask}、深度 ${limits.maxDepth}；团队只能收紧，不能放宽。` : "全局上限暂时读取失败，保存时由服务端校验。";
+    const limitFields = el("div", "team-advanced-limits");
+    const childrenField = field("每任务子调用数", children, limitHint), depthField = field("调用深度", depth);
+    childrenField.append(slot(isField("policy.maxChildrenPerTask"))); depthField.append(slot(isField("policy.maxDepth")));
+    limitFields.append(childrenField, depthField);
     panel.append(
       check("team-restrict", "限定调用：协调者只能调用团队成员", draft.policy.restrictCalls, value => { draft.policy.restrictCalls = value; touched(); }),
       check("team-member-to-member", "允许成员互相调用（默认关闭，避免绕过协调者）", draft.policy.allowMemberToMember, value => { draft.policy.allowMemberToMember = value; touched(); }),
-      field("每任务子调用数", children, limitHint), slot(isField("policy.maxChildrenPerTask")),
-      field("调用深度", depth), slot(isField("policy.maxDepth")),
+      limitFields,
       check("team-enabled", "启用团队", draft.enabled, value => { draft.enabled = value; paintHead(); touched(); }),
       field("团队说明", description, "显示在团队列表里；留空则显示协调者的能力说明。"),
     );
@@ -241,20 +254,9 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
     previewFold.addEventListener("toggle", () => { if (previewFold.open) void refreshPreview(); });
     paintPreview();
     panel.append(previewFold);
-    advanced.append(panel); folds.append(advanced);
-
-    // ---- 运行
-    const run = section("运行", "按已保存的版本运行；保存配置本身不会运行任何 Agent。");
-    runButton = button("运行任务", () => { void startRun(); }, "button primary");
-    runReason = note("", "hint team-run-reason");
-    run.append(field("任务", runInput), runButton, runReason, runMessage);
-
-    // ---- 最近运行
-    const recent = section("最近运行"); recent.append(runsHost);
-
-    body.replaceChildren(headHost, saveMessage, slot(isTeamItem), compose, flow, folds, run, recent);
-    renderMembers(); paintRuns(); touched();
-    if (state.original && focusRunFor === state.original.teamId) { focusRunFor = null; runInput.focus(); }
+    advanced.append(panel); composeBody.append(advanced); compose.append(composeBody);
+    body.replaceChildren(headHost, saveMessage, slot(isTeamItem), compose);
+    renderMembers(); touched();
   }
 
   /** Head: name, readiness, revision, save state and actions. Rebuilt on check/enable changes; the name input is kept. */
@@ -267,9 +269,8 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
       nameInput.classList.add("team-name-input");
       nameInput.addEventListener("input", () => { draft.name = nameInput!.value; touched(); });
     }
-    const title = el("div", "title-line"); title.append(nameInput);
+    const title = el("div", "title-line"); title.append(el("h1", "", saved ? saved.name : "新建团队"));
     if (saved) title.append(readinessBadge({ enabled: saved.enabled }, checkOf(saved)), el("span", "total-pill", "v" + saved.revision));
-    else title.append(el("span", "total-pill", "新建"));
     const bar = el("div", "buttons");
     reloadButton = button("重新读取最新版本", () => { void reloadCurrent(); }); reloadButton.hidden = !conflict;
     saveButton = button(saved ? "保存更改" : draft.enabled ? "保存并启用" : "保存", () => { void save(); }, "button primary");
@@ -282,87 +283,84 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
   }
   let conflict = false;
 
-  // ---- members
+  // ---- members: a row is the Agent and its team-specific duty; rare settings stay folded.
+  function memberOptions(member: TeamMember): Array<{ ref: TeamRef; label: string }> {
+    const state = editing!;
+    const taken = new Set(state.draft.members.filter(item => item !== member && item.ref.agentId).map(item => refKey(item.ref)));
+    if (state.draft.coordinator) taken.add(refKey(state.draft.coordinator));
+    const options = [
+      ...agents.filter(agent => agent.kind !== "qca").map(agent => ({ ref: { ownerAccountId: ownerId, agentId: agent.agentId }, label: agent.displayName + (agent.kind === "a2a" ? "（外部 A2A）" : "") })),
+      ...foreign.map(item => ({ ref: { ownerAccountId: item.ownerAccountId, agentId: item.agentId }, label: item.name + "（来自 " + item.ownerName + "）" })),
+    ].filter(item => !taken.has(refKey(item.ref)));
+    if (member.ref.agentId && !options.some(item => sameItemRef(item.ref, member.ref))) options.unshift({ ref: member.ref, label: nameOf(member.ref) + "（不可用）" });
+    return options;
+  }
   function renderMembers() {
     const state = editing; if (!state) return;
-    const draft = state.draft; rowLabels.clear();
-    if (state.selected >= draft.members.length) state.selected = Math.max(0, draft.members.length - 1);
-    const list = el("div", "team-member-list");
-    list.setAttribute("role", "list");
+    const draft = state.draft, table = el("div", "team-member-table"), heading = el("div", "team-members-heading");
+    heading.append(el("h3", "", "团队成员"), el("span", "hint", "选择 Agent，填写职责；留空继承其能力说明。"));
+    const columns = el("div", "team-member-columns"); columns.setAttribute("aria-hidden", "true");
+    columns.append(el("span", "", "Agent"), el("span", "", "负责什么"), el("span", "", ""));
+    table.append(columns);
     draft.members.forEach((member, index) => {
-      const rowButton = el("button", "team-member-row" + (index === state.selected ? " selected" : ""));
-      rowButton.type = "button"; rowButton.setAttribute("aria-current", String(index === state.selected)); rowButton.setAttribute("aria-label", "选择成员 " + nameOf(member.ref));
-      rowButton.addEventListener("click", () => { state.selected = index; renderMembers(); });
-      const role = el("strong", "", member.role || nameOf(member.ref)), duty = el("span", "hint", dutySummary(member, capabilityOf(member.ref)));
-      rowLabels.set(index, { role, duty });
-      const marks = slot(isMember(member.ref));
-      const wrap = el("div", "team-member-main"); wrap.append(role, el("span", "agent-sub", nameOf(member.ref) + (ownerLabel(member.ref) ? "（来自 " + ownerLabel(member.ref) + "）" : "")), duty, marks);
-      rowButton.append(wrap); list.append(rowButton);
+      const number = String(index + 1), row = el("div", "team-member-edit"), line = el("div", "team-member-line");
+      const options = memberOptions(member);
+      const agent = select("team-member-agent-" + index, [["", "选择 Agent"], ...options.map(item => [refKey(item.ref), item.label] as const)], member.ref.agentId ? refKey(member.ref) : "");
+      agent.setAttribute("aria-label", "成员 " + number + " Agent");
+      agent.addEventListener("change", () => {
+        const chosen = options.find(item => refKey(item.ref) === agent.value);
+        if (agent.value && !chosen) return;
+        member.ref = chosen ? { ...chosen.ref } : { ownerAccountId: "", agentId: "" };
+        if (chosen && !member.role.trim()) member.role = autoRoleName(nameOf(chosen.ref), draft.members.filter(item => item !== member).map(item => item.role));
+        renderMembers(); touched();
+      });
+      const brief = input("team-member-brief-" + index, member.brief); brief.maxLength = 1000;
+      brief.setAttribute("aria-label", "成员 " + number + " 负责什么");
+      brief.placeholder = member.ref.agentId ? dutySummary({ brief: "" }, capabilityOf(member.ref)) : "填写职责，留空继承 Agent 能力";
+      const role = input("team-member-role-" + index, member.role); role.maxLength = 60;
+      const source = note("", "hint team-duty-source");
+      const paintSource = () => { source.textContent = dutySource(member) === "team" ? "来源：本队覆盖" : "来源：继承能力说明（" + (member.ref.agentId ? capabilityOf(member.ref) || CAPABILITY_MISSING_TEXT : "尚未选择 Agent") + "）"; };
+      brief.addEventListener("input", () => { member.brief = brief.value; paintSource(); custom(); });
+      role.addEventListener("input", () => { member.role = role.value; custom(); });
+      paintSource();
+      const more = el("details", "team-member-extra"), summary = el("summary", "", "更多设置");
+      summary.setAttribute("aria-hidden", "true"); summary.tabIndex = -1; more.append(summary);
+      const extras = el("div", "team-member-extra-body");
+      const when = area("team-member-when-" + index, member.whenToCall, 2); when.maxLength = 1000;
+      const outputs = area("team-member-outputs-" + index, member.expectedOutputs, 2); outputs.maxLength = 1000;
+      const wait = input("team-member-wait-" + index, member.suggestedWaitSeconds === null ? "" : String(member.suggestedWaitSeconds), "number"); wait.min = "1"; wait.max = "600"; wait.step = "1";
+      when.addEventListener("input", () => { member.whenToCall = when.value; touched(); });
+      outputs.addEventListener("input", () => { member.expectedOutputs = outputs.value; touched(); });
+      wait.addEventListener("input", () => { member.suggestedWaitSeconds = wait.value === "" ? null : Number(wait.value); touched(); });
+      const ordering = el("div", "buttons");
+      const up = button("上移", () => swap(index, index - 1)), down = button("下移", () => swap(index, index + 1));
+      up.disabled = index === 0; down.disabled = index === draft.members.length - 1; ordering.append(up, down);
+      if (member.ref.ownerAccountId === ownerId && ownLocal().some(item => item.agentId === member.ref.agentId)) ordering.append(link("管理技能", "#agents/" + encodeURIComponent(member.ref.agentId), hash => ctx.navigate(hash)));
+      extras.append(field("角色名", role), source, field("调用时机", when), field("期望产出", outputs), field("建议等待（秒）", wait), ordering);
+      more.append(extras);
+      const actions = el("div", "team-member-actions"), remove = button("删除", () => { draft.members.splice(index, 1); renderMembers(); custom(); }, "button");
+      remove.setAttribute("aria-label", "删除成员 " + number);
+      const toggle = button("更多", () => { more.open = !more.open; toggle.setAttribute("aria-expanded", String(more.open)); });
+      toggle.setAttribute("aria-label", "成员 " + number + " 更多设置"); toggle.setAttribute("aria-expanded", "false");
+      more.id = "team-member-extra-" + index; toggle.setAttribute("aria-controls", more.id);
+      more.addEventListener("toggle", () => toggle.setAttribute("aria-expanded", String(more.open)));
+      actions.append(toggle, remove);
+      line.append(field("成员 " + number + " Agent", agent), field("成员 " + number + " 负责什么", brief), actions);
+      row.append(line, more, slot(isMember(member.ref))); table.append(row);
     });
-    if (!draft.members.length) list.append(note("尚无成员。先在下方选择 Agent 添加。"));
-    // Exclude the coordinator and anything already on the team; foreign Agents are those granted to this account.
-    const taken = new Set(draft.members.map(member => refKey(member.ref)));
-    if (draft.coordinator) taken.add(refKey(draft.coordinator));
-    const options: Array<{ ref: TeamRef; label: string }> = [
-      ...agents.filter(agent => agent.kind !== "qca" && !taken.has(refKey({ ownerAccountId: ownerId, agentId: agent.agentId }))).map(agent => ({ ref: { ownerAccountId: ownerId, agentId: agent.agentId }, label: agent.displayName + (agent.kind === "a2a" ? "（外部 A2A）" : "") })),
-      ...foreign.filter(item => !taken.has(refKey(item))).map(item => ({ ref: { ownerAccountId: item.ownerAccountId, agentId: item.agentId }, label: item.name + "（来自 " + item.ownerName + "）" })),
-    ];
-    const add = select("team-add-agent", [["", "选择要添加的 Agent"], ...options.map((option, index) => [String(index), option.label] as const)], "");
-    const maxMembers = limits?.maxMembers ?? 12;
-    const addButton = button("添加成员", () => {
-      const chosen = options[Number(add.value)];
-      if (add.value === "" || !chosen) return;
-      if (draft.members.length >= maxMembers) { saveMessage.textContent = `最多 ${maxMembers} 个成员。`; return; }
-      const member = emptyMember(chosen.ref);
-      member.role = autoRoleName(nameOf(chosen.ref), draft.members.map(item => item.role));
-      draft.members.push(member); state.selected = draft.members.length - 1; renderMembers(); touched();
-    });
-    const tail = el("div", "buttons"); tail.append(add, addButton);
-    membersHost.replaceChildren(list, tail);
-    renderDetail(); paintChecks();
-  }
-  function renderDetail() {
-    const state = editing; if (!state) return;
-    const member = state.draft.members[state.selected];
-    if (!member) { detailHost.replaceChildren(note("选择左侧的成员，在这里填写角色和职责。")); return; }
-    const index = state.selected, draft = state.draft, label = nameOf(member.ref), panel = el("div", "team-member-detail");
-    const refresh = () => {
-      const row = rowLabels.get(index);
-      if (row) { row.role.textContent = member.role || label; row.duty.textContent = dutySummary(member, capabilityOf(member.ref)); }
-      sourceLine.textContent = dutySource(member) === "team" ? "来源：本队覆盖" : "来源：继承能力说明（" + (capabilityOf(member.ref) || CAPABILITY_MISSING_TEXT) + "）";
-      touched();
-    };
-    const role = input("team-member-role", member.role); role.maxLength = 60; role.setAttribute("aria-label", "角色名 " + label);
-    role.addEventListener("input", () => { member.role = role.value; refresh(); });
-    const brief = area("team-member-brief", member.brief, 3); brief.maxLength = 1000; brief.placeholder = "留空则继承该 Agent 的能力说明";
-    brief.setAttribute("aria-label", "在本团队负责什么 " + label);
-    const sourceLine = note("", "hint team-duty-source");
-    brief.addEventListener("input", () => { member.brief = brief.value; refresh(); });
-    const more = el("details"), moreSummary = el("summary", "", "调用时机、期望产出与建议等待");
-    const when = area("team-member-when", member.whenToCall, 2); when.maxLength = 1000; when.addEventListener("input", () => { member.whenToCall = when.value; touched(); });
-    const outputs = area("team-member-outputs", member.expectedOutputs, 2); outputs.maxLength = 1000; outputs.addEventListener("input", () => { member.expectedOutputs = outputs.value; touched(); });
-    const wait = input("team-member-wait", member.suggestedWaitSeconds === null ? "" : String(member.suggestedWaitSeconds), "number"); wait.min = "1"; wait.max = "600"; wait.step = "1";
-    wait.addEventListener("input", () => { member.suggestedWaitSeconds = wait.value === "" ? null : Number(wait.value); touched(); });
-    more.append(moreSummary, field("调用时机", when), field("期望产出", outputs), field("建议等待（秒）", wait));
-    const head = el("div", "title-line"); head.append(el("h3", "", label));
-    const ops = el("div", "buttons");
-    const up = button("上移", () => swap(index, index - 1)), down = button("下移", () => swap(index, index + 1)), remove = button("移除", () => { draft.members.splice(index, 1); renderMembers(); touched(); }, "button danger");
-    up.disabled = index === 0; down.disabled = index === draft.members.length - 1;
-    ops.append(up, down, remove);
-    const own = member.ref.ownerAccountId === ownerId && ownLocal().some(agent => agent.agentId === member.ref.agentId);
-    if (own) ops.append(link("管理技能", "#agents/" + encodeURIComponent(member.ref.agentId), hash => ctx.navigate(hash)));
-    panel.append(head, field("角色名", role), field("在本团队负责什么", brief), sourceLine, more, slot(isMember(member.ref)), ops);
-    detailHost.replaceChildren(panel);
-    sourceLine.textContent = dutySource(member) === "team" ? "来源：本队覆盖" : "来源：继承能力说明（" + (capabilityOf(member.ref) || CAPABILITY_MISSING_TEXT) + "）";
+    const add = button("添加一行", () => { draft.members.push(blankMember()); renderMembers(); touched(); });
+    add.disabled = draft.members.length >= (limits?.maxMembers ?? 12);
+    membersHost.replaceChildren(heading, table, add);
+    paintChecks();
   }
   function swap(a: number, b: number) {
     const state = editing; if (!state) return;
     const members = state.draft.members, first = members[a], second = members[b];
     if (!first || !second) return;
-    members[a] = second; members[b] = first; state.selected = b; renderMembers(); touched();
+    members[a] = second; members[b] = first; renderMembers(); custom();
   }
 
-  // ---- preview, runs
+  // ---- preview
   async function refreshPreview() {
     const saved = editing?.original; if (!saved) return;
     if (preview && preview !== "error" && preview.revision === saved.revision) return;
@@ -382,59 +380,12 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
     previewHost.append(collapsible("协调者说明", preview.coordinator.text));
     for (const member of preview.members) previewHost.append(collapsible(`成员 ${member.role}（${nameOf(member.ref)}）`, member.text));
   }
-  async function refreshRuns(team: TeamRecord) {
-    const ticket = epoch;
-    try { const result = await loadRuns(ctx.request, team.teamId); if (!live() || ticket !== epoch || editing?.original?.teamId !== team.teamId) return; runs = result; }
-    catch { if (!live() || ticket !== epoch) return; runs = "error"; }
-    paintRuns();
-  }
-  function paintRuns() {
-    runsHost.replaceChildren();
-    if (!editing?.original) { runsHost.append(note("保存并运行后，最近 10 次运行会列在这里。")); return; }
-    if (runs === null) { runsHost.append(note("正在读取…")); return; }
-    if (runs === "error") { runsHost.append(note("运行记录暂时无法读取。")); return; }
-    if (!runs.length) { runsHost.append(note("这个团队还没有运行记录。")); return; }
-    const list = el("ul", "team-runs");
-    for (const run of runs) {
-      const item = el("li", "team-run"), badge = el("span", runIsUnknown(run) ? "badge wait" : "badge", runLabel(run));
-      if (runIsUnknown(run)) badge.title = "宿主暂时无法确认这次运行的状态，请打开任务核对。";
-      item.append(link(new Date(run.createdAt).toLocaleString("zh-CN"), "#tasks/" + run.taskId + "/collab", hash => ctx.navigate(hash)), badge,
-        el("span", "total-pill", run.teamRevision === null ? "版本未记录" : "v" + run.teamRevision));
-      list.append(item);
-    }
-    runsHost.append(list);
-  }
-
   // ---- actions
-  async function startRun() {
-    const state = editing, saved = state?.original;
-    if (!state || !saved || busy || blockingReason() !== null) return;
-    const text = runInput.value.trim();
-    if (!text) return;
-    busy = true; runMessage.textContent = "正在创建任务…"; updateRun();
-    try {
-      // The coordinator's revision moves whenever it is edited; a stale one would be refused as a conflict.
-      const fresh = await loadAgents(ctx.request);
-      const coordinator = fresh.find(agent => agent.agentId === saved.coordinator.agentId);
-      if (!coordinator || !coordinator.enabled) throw new ApiError(0, "team_coordinator_invalid", "协调者不存在或已停用，无法运行。");
-      // Keep the key after an uncertain answer: the same submit cannot create two tasks.
-      const signature = JSON.stringify([saved.teamId, saved.revision, coordinator.revision, text]);
-      if (retryRun?.signature !== signature) retryRun = { signature, key: newCommandId() };
-      const id = await runTeam(ctx.request, saved, coordinator.revision, text, retryRun.key);
-      if (!live()) return;
-      busy = false; runMessage.textContent = ""; ctx.navigate("#tasks/" + id + "/collab");
-    } catch (error) {
-      busy = false;
-      if (live()) {
-        const known = apiErrorOf(error), denied = !!known && (known.status === 401 || known.status === 403 || known.code === "operator_required");
-        runMessage.textContent = denied ? "当前帐号不能创建个人任务，请以参与者帐号登录后再运行。" : "任务未能创建：" + errorText(error);
-        updateRun();
-      }
-    }
-  }
   async function save() {
     const state = editing; if (!state || busy) return;
-    const problem = validateTeamDraft(state.draft, agents, ownerId, limits);
+    const draft = { ...state.draft, members: state.draft.members.filter(member => !blankRow(member)) };
+    const incomplete = state.draft.members.findIndex(member => !blankRow(member) && (!member.ref.agentId || !member.ref.ownerAccountId));
+    const problem = incomplete >= 0 ? "请选择第 " + (incomplete + 1) + " 行的 Agent，或删除该行。" : validateTeamDraft(draft, agents, ownerId, limits);
     saveMessage.textContent = problem ?? ""; conflict = false; if (reloadButton) reloadButton.hidden = true;
     if (problem) return;
     busy = true; saveMessage.textContent = "正在保存…"; touched();
@@ -442,7 +393,7 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
       let acknowledged: string[] = [];
       let saved: TeamRecord;
       for (;;) {
-        try { saved = await saveTeam(ctx.request, state.original, state.draft, agents, ownerId, limits, acknowledged); break; }
+        try { saved = await saveTeam(ctx.request, state.original, draft, agents, ownerId, limits, acknowledged); break; }
         catch (error) {
           if (!(error instanceof ConfirmationRequired) || !error.items.length) throw error;
           // The server decides what needs confirming; the keys it names are exactly what a confirmed resend must carry.
@@ -455,11 +406,11 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
       busy = false;
       const wasNew = !state.original;
       teams = [...teams.filter(team => team.teamId !== saved.teamId), saved];
-      editing = { original: saved, draft: teamDraft(saved), baseline: JSON.stringify(teamDraft(saved)), selected: Math.min(state.selected, Math.max(0, saved.members.length - 1)) };
-      currentId = saved.teamId; preview = null; runs = null;
+      editing = { original: saved, draft: teamDraft(saved), baseline: JSON.stringify(teamDraft(saved)), template: "custom" };
+      currentId = saved.teamId; preview = null;
       if (wasNew) ctx.replaceSubviewHash?.("#teams/" + encodeURIComponent(saved.teamId));
       nameInput = null; renderEditor(); saveMessage.textContent = "已保存。";
-      ensureCheck(saved); void refreshRuns(saved);
+      ensureCheck(saved);
     } catch (error) {
       busy = false;
       if (!live() || editing !== state) return;
