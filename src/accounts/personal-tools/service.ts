@@ -266,6 +266,11 @@ export interface PersonalToolsServiceOptions {
   collaborationLink?: (requestId: string) => string | null;
   /** The administrator's global agent_call limits, read per use; absent: {@link DEFAULT_AGENT_CALL_LIMITS}. */
   callLimits?: () => { maxChildrenPerTask: number; maxDepth: number };
+  /**
+   * Extra host-provided capability providers (default none), e.g. a stub issue tracker in tests. Each provider is exposed
+   * to the in-process RuntimeHost and its operations are granted to every personal run next to the built-in grants.
+   */
+  hostCapabilityExtensions?: ReadonlyArray<{ provider: inProcess.HostCapabilityProvider; operations: readonly string[] }>;
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
   agentCalls?: { callableAgents: (userId: string, parent: AgentCallParentIdentity) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
@@ -458,6 +463,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
+  readonly #hostCapabilityExtensions: NonNullable<PersonalToolsServiceOptions["hostCapabilityExtensions"]>;
   readonly #resolveTeam: NonNullable<PersonalToolsServiceOptions["resolveTeam"]> | null;
   readonly #collaborationLink: ((requestId: string) => string | null) | null;
   readonly #teamTools: PersonalToolsServiceOptions["teamTools"] | null;
@@ -480,6 +486,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#collaborationLink = options.collaborationLink ?? null;
     this.#teamTools = options.teamTools ?? null;
     this.#callLimits = options.callLimits ?? (() => DEFAULT_AGENT_CALL_LIMITS);
+    this.#hostCapabilityExtensions = options.hostCapabilityExtensions ?? [];
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
     this.#updateAgent = options.updateAgent;
@@ -602,7 +609,7 @@ export class PersonalToolsService implements PersonalHttpService {
             return this.#artifactPort(tracked).invoke(operation, args, context);
           },
         });
-        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider, artifactProvider] };
+        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider, artifactProvider, ...this.#hostCapabilityExtensions.map(extension => extension.provider)] };
       }
     }
   }
@@ -2122,7 +2129,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const calls = this.#agentCallBinding(tracked, input), artifacts = this.#artifactBinding(tracked, input);
     if (calls === null) return input;
     // One binding per run: same subject, grants concatenated.
-    const binding = artifacts === null ? calls : { ...calls, grants: [...calls.grants, ...artifacts.grants] };
+    const extensionGrants = this.#hostCapabilityExtensions.map(extension => ({ provider_id: extension.provider.provider_id, operations: [...extension.operations] }));
+    const binding = artifacts === null && extensionGrants.length === 0 ? calls : { ...calls, grants: [...calls.grants, ...(artifacts?.grants ?? []), ...extensionGrants] };
     return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION, ...(artifacts === null ? [] : [AGENT_ARTIFACT_INSTRUCTION])] };
   }
   readonly #artifactRuns = new WeakMap<Tracked, AgentArtifactCapabilityRun>();

@@ -398,3 +398,54 @@ test("team run, runs, check exit codes and task renderings with a fake service",
   expect(collab.stdout).toContain("等待授权");
   expect(collab.stdout).not.toContain("up");
 });
+
+test("CLI and Console hit the same server CAS: a Console save makes the CLI's stale apply/delete conflict, and vice versa", async () => {
+  const { f, my, login, agent } = await cli();
+  await login();
+  const [coordinator, writer] = [await agent("协调员"), await agent("写手")];
+  const created = JSON.parse((await my(["team", "add", "--coordinator", coordinator.agentId, "--member", writer.agentId], { json: true })).stdout);
+  const teamId = created.teamId as string;
+  expect(created.revision).toBe(1);
+  const exported = (await my(["team", "export", "--team", teamId])).stdout;
+  const file = join(realpathSync(tmpdir()), `team-${crypto.randomUUID()}.json`);
+  writeFileSync(file, exported);
+  cleanups.push(() => rmSync(file, { force: true }));
+  const current = async () => JSON.parse((await my(["team", "show", "--team", teamId], { json: true })).stdout);
+
+  // The Console save: a raw PATCH carrying expectedRevision, exactly as the page sends it.
+  const consoleSave = await f.call(f.alice, `/teams/${teamId}`, "PATCH", { expectedRevision: 1, name: "console 改名" });
+  expect(consoleSave.status).toBe(200);
+  expect((await consoleSave.json() as { revision: number }).revision).toBe(2);
+
+  // The CLI's stale apply conflicts on the same revision and changes nothing.
+  const stale = await my(["team", "apply", "--file", file, "--expected-revision", "1"]);
+  expect(stale.code).toBe(2);
+  expect(stale.stderr).toContain("版本冲突");
+  expect(stale.stderr).toContain("当前版本 2");
+  expect(await current()).toMatchObject({ name: "console 改名", revision: 2 });
+
+  // Without --expected-revision the CLI reads the current revision once and the apply goes through.
+  const applied = await my(["team", "apply", "--file", file], { json: true });
+  expect(applied.stderr).toBe("");
+  expect(applied.code).toBe(0);
+  expect(JSON.parse(applied.stdout)).toMatchObject({ revision: 3 });
+  expect(await current()).toMatchObject({ revision: 3 });
+
+  // Now the Console is the stale side.
+  const staleConsole = await f.call(f.alice, `/teams/${teamId}`, "PATCH", { expectedRevision: 2, name: "又改名" });
+  expect(staleConsole.status).toBe(409);
+  expect(await staleConsole.json()).toMatchObject({ code: "revision_conflict", currentRevision: 3 });
+
+  // Delete: the route requires a revision body; the CLI honours the same CAS.
+  const noBody = await f.call(f.alice, `/teams/${teamId}`, "DELETE");
+  expect(noBody.status).toBe(400);
+  expect(await noBody.json()).toMatchObject({ code: "invalid_request" });
+  const staleDelete = await my(["team", "delete", "--team", teamId, "--expected-revision", "2"]);
+  expect(staleDelete.code).toBe(2);
+  expect(staleDelete.stderr).toContain("版本冲突");
+  expect((await current()).revision).toBe(3);
+  const deleted = await my(["team", "delete", "--team", teamId, "--expected-revision", "3"]);
+  expect(deleted.code).toBe(0);
+  expect(deleted.stdout).toContain("已删除团队");
+  expect(JSON.parse((await my(["team", "list"], { json: true })).stdout)).toEqual([]);
+});

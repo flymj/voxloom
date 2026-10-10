@@ -103,6 +103,7 @@ Fable 负责切片定义、评审、测试与提交；Sonnet 5.5 子代理负责
 | S3 | `5f9e6ad` |
 | S4 | `9206b58` |
 | S5a / S5b | `0c6412e` / `48bae6b` |
+| S6 验收测试 | `tests/team-issue-flow.test.ts`（§12 参考流程，桩问题单/仓库能力，4 次子调用，临时 git 仓库 2 次提交）与 `tests/cli-my.test.ts` CLI↔Console CAS 一致性 |
 
 S6 验证：`bun run typecheck`、`bun run console:check`、`bun run compile` 通过；受影响测试文件 330 通过。已知环境失败不变（`personal-service.test.ts` "disabled caller…"、`account-console.test.ts` "provider form opened as Alice…"、`route-migration.test.ts` 8 个 navigation convergence、`app.test.ts`）。
 
