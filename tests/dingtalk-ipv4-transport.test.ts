@@ -8,10 +8,14 @@ import {
 } from "../src/channels/dingtalk/ipv4-transport.ts";
 
 test("rewrites the connect address to the IPv4 record while preserving Host", async () => {
-  const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+  const seen: Array<{ url: string; headers: Record<string, string>; tls?: { servername?: string } | undefined }> = [];
   const transport = createDingTalkFetch(
     (async (url: string, init: RequestInit) => {
-      seen.push({ url, headers: init.headers as Record<string, string> });
+      seen.push({
+        url,
+        headers: init.headers as Record<string, string>,
+        tls: (init as { tls?: { servername?: string } }).tls,
+      });
       return new Response("{}", { status: 200 });
     }) as typeof fetch,
     async () => "106.11.43.136",
@@ -30,6 +34,7 @@ test("rewrites the connect address to the IPv4 record while preserving Host", as
         "x-acs-dingtalk-access-token": "token",
         host: "api.dingtalk.com",
       },
+      tls: { servername: "api.dingtalk.com" },
     },
   ]);
 });

@@ -107,7 +107,13 @@ export function createDingTalkFetch(
         headers: { ...init.headers, host: hostname },
         body: init.body,
         signal,
-      });
+        // Bun >= 1.4.1 stopped using a custom Host header as the TLS server
+        // name (security hardening), which breaks certificate verification
+        // for this IP-literal URL (ERR_TLS_CERT_ALTNAME_INVALID). Pin the
+        // verification name back to the hostname; Bun <= 1.3 ignores the
+        // option and keeps verifying via the Host header, so both work.
+        tls: { servername: hostname },
+      } as Parameters<typeof fetch>[1]);
       return { status: response.status, text: () => response.text() };
     } finally {
       clearTimeout(timer);
