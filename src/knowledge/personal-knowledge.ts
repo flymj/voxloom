@@ -45,11 +45,11 @@ const rethrow = (error: unknown): never => { if (error instanceof PersonalKnowle
 const digest = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /** Filesystem generations catch an unobserved remove/restore while a request is in flight. */
-function fileVersion(path: string): string | null {
+function fileVersion(path: string, identityOnly = false): string | null {
   try {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile() || stat.isSymbolicLink()) return deny();
-    return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].map(String).join(":");
+    return (identityOnly ? [stat.dev, stat.ino] : [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size]).map(String).join(":");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -71,9 +71,11 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
   try {
     const ownerFile = tenantRegistryFile(platformPaths, agent.ownerAccountId);
     if (ownerFile === null) return deny("personal_knowledge_agent_unavailable");
+    // Registry journals also change for task/session bookkeeping. Only database
+    // replacement belongs in this filesystem fence; authorization mutations use
+    // a durable counter below, and the subject Agent has its own revision.
     const stamps = () => JSON.stringify([
-      fileVersion(platformPaths.registryDb), fileVersion(`${platformPaths.registryDb}-wal`),
-      fileVersion(ownerFile), fileVersion(`${ownerFile}-wal`),
+      fileVersion(platformPaths.registryDb, true), fileVersion(ownerFile, true),
       fileVersion(join(platformPaths.root, PROVISIONS_FILE)), fileVersion(join(platformPaths.root, KNOWLEDGE_STATE_FILE)),
     ]);
     const authority = () => {
@@ -85,6 +87,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
       try {
         if (platform === null || owner === null) return deny("personal_knowledge_agent_unavailable");
         const accounts = platform.accounts();
+        const authorizationVersion = accounts.authorizationVersion();
         if (accounts.getUser(userId)?.enabled !== true || accounts.getUser(agent.ownerAccountId)?.enabled !== true) return deny("personal_knowledge_agent_unavailable");
         if (userId !== agent.ownerAccountId && !accounts.agentsGrantedTo(userId).some(ref =>
           ref.ownerAccountId === agent.ownerAccountId && ref.agentId === agent.agentId)) return deny("personal_knowledge_agent_unavailable");
@@ -94,8 +97,9 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         const groups = new Set(accounts.groupsOf(userId).map(group => group.groupId));
         const provisions = readProvisionsRoot(platformPaths.root).knowledge.filter(entry =>
           entry.groupIds.some(id => groups.has(id)) && accounts.getUser(entry.source.accountId)?.enabled === true);
-        if (stamps() !== version) return deny();
-        return { version, provisions };
+        if (stamps() !== version || accounts.authorizationVersion() !== authorizationVersion
+          || owner.getAgent(agent.agentId)?.revision !== live.revision) return deny();
+        return { version: JSON.stringify([version, authorizationVersion, live.revision]), fileVersion: version, provisions };
       } finally { owner?.close(); platform?.close(); }
     };
     authority();
@@ -174,7 +178,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
             selected.set(binding.sourceId, { ...typed, kbIds: bindings.filter(item => item.sourceId === binding.sourceId).map(item => item.kbId) });
           }
         }
-        if (stamps() !== live.version) return deny();
+        if (stamps() !== live.fileVersion) return deny();
         return { version: live.version, sources: { self, sources: selected, version: resolved.version } };
       } catch (error) { revoked = true; return rethrow(error); }
     };

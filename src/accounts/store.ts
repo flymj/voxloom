@@ -61,6 +61,32 @@ CREATE TABLE IF NOT EXISTS account_group_agents (
   PRIMARY KEY (group_id, owner_account_id, agent_id)
 );
 CREATE INDEX IF NOT EXISTS account_group_agents_agent ON account_group_agents(owner_account_id, agent_id);
+CREATE TABLE IF NOT EXISTS account_authorization_version (
+  singleton INTEGER PRIMARY KEY NOT NULL CHECK (singleton = 1),
+  revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision BETWEEN 0 AND 9007199254740991)
+);
+INSERT OR IGNORE INTO account_authorization_version(singleton,revision) VALUES(1,0);
+-- Keep authorization changes distinct from session, invitation and unrelated
+-- Registry writes. SQL triggers cover cascades and share the caller's rollback.
+CREATE TRIGGER IF NOT EXISTS account_authorization_user_insert AFTER INSERT ON app_users
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_user_delete AFTER DELETE ON app_users
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_user_enabled AFTER UPDATE OF enabled ON app_users
+WHEN OLD.enabled IS NOT NEW.enabled
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_member_insert AFTER INSERT ON account_group_members
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_member_delete AFTER DELETE ON account_group_members
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_member_update AFTER UPDATE ON account_group_members
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_agent_insert AFTER INSERT ON account_group_agents
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_agent_delete AFTER DELETE ON account_group_agents
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS account_authorization_agent_update AFTER UPDATE ON account_group_agents
+BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
 ${DINGTALK_BINDING_SCHEMA}
 `;
 
@@ -301,6 +327,17 @@ function isUniqueViolation(error: unknown): boolean {
 export class AccountStore {
   constructor(private readonly db: Database) {}
 
+  /** Monotonic authorization fence, including remove/restore between reads. */
+  authorizationVersion(): number {
+    return guarded(() => {
+      const row = this.db.query("SELECT revision FROM account_authorization_version WHERE singleton=1").get() as { revision: unknown } | null;
+      if (typeof row?.revision !== "number" || !Number.isSafeInteger(row.revision) || row.revision < 0) {
+        throw new AccountError("ACCOUNT_OPERATION_FAILED");
+      }
+      return row.revision;
+    });
+  }
+
   dingtalkBindings(): DingTalkBindingStore {
     return new DingTalkBindingStore(this.db);
   }
@@ -468,8 +505,9 @@ export class AccountStore {
 
   /** Removes every grant of the Agent (it was deleted). Returns how many grants went. */
   removeAgentGrants(ref: AgentGrantRef): number {
-    return guarded(() => this.db.query("DELETE FROM account_group_agents WHERE owner_account_id=? AND agent_id=?")
-      .run(identifier(ref.ownerAccountId), identifier(ref.agentId)).changes);
+    // Bun's run().changes also counts the authorization trigger's writes.
+    return guarded(() => this.db.query("DELETE FROM account_group_agents WHERE owner_account_id=? AND agent_id=? RETURNING agent_id")
+      .all(identifier(ref.ownerAccountId), identifier(ref.agentId)).length);
   }
 
   groupsOf(userId: string): Array<{ groupId: string; name: string }> {
@@ -685,8 +723,8 @@ export class AccountStore {
       identifier(userId);
       if (typeof enabled !== "boolean") throw new AccountError("INVALID_INPUT");
       this.db.transaction(() => {
-        const result = this.db.query("UPDATE app_users SET enabled=? WHERE user_id=?").run(enabled ? 1 : 0, userId);
-        if (result.changes !== 1) throw new AccountError("USER_NOT_FOUND");
+        const result = this.db.query("UPDATE app_users SET enabled=? WHERE user_id=? RETURNING user_id").get(enabled ? 1 : 0, userId);
+        if (result === null) throw new AccountError("USER_NOT_FOUND");
         if (!enabled) {
           this.db.query("DELETE FROM account_sessions WHERE user_id=?").run(userId);
           this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=?").run(userId);

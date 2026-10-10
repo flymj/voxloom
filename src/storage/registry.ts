@@ -75,7 +75,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 61;
+export const REGISTRY_SCHEMA_VERSION = 62;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -3045,6 +3045,11 @@ export class Registry {
         if (current === 60) {
           // Workbench private-task messages: created by SCHEMA above (IF NOT EXISTS); nothing to rebuild or backfill.
           current = 61;
+        }
+        if (current === 61) {
+          // Account authorization fencing: SCHEMA installs the additive singleton
+          // and triggers on user/group tables, which older migrations never rebuild.
+          current = 62;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
