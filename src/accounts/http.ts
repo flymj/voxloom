@@ -9,7 +9,7 @@ const loginSchema = z.object({
   password: z.string().min(1).max(256),
 }).strict();
 const registerSchema = loginSchema.extend({
-  invitationCode: z.string().min(1).max(128),
+  invitationCode: z.string().max(128).optional(),
   displayName: z.string().trim().min(1).max(120).optional(),
 }).strict();
 
@@ -187,7 +187,6 @@ export class AccountHttp {
           ? await this.store.register({
             username: registration.username,
             password: registration.password,
-            invitationCode: registration.invitationCode,
             ...(registration.displayName === undefined ? {} : { displayName: registration.displayName }),
           })
           : await this.store.login(parsed);

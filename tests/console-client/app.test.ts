@@ -403,12 +403,14 @@ describe("real Console app bundle", () => {
     expect(h.byId("agent-search").value).toBe("Fake"); expect(h.byId("agent-kind-filter").value).toBe("local");
   });
 
-  test("registration uses native constraints and real session body", async () => {
+  test("registration needs no invitation and uses native constraints and real session body", async () => {
     const h = await harness(); h.button("注册帐号").click();
     expect((h.byId("auth-password") as any).minLength).toBe(10);
-    h.input("auth-username", "fake-registration"); h.input("auth-password", "fake-password-only"); h.input("auth-invitation", "fake-invitation"); h.input("auth-displayName", "Fake display");
+    expect(h.document.getElementById("auth-invitation")).toBeNull();
+    expect(h.root.textContent).not.toContain("邀请码");
+    h.input("auth-username", "fake-registration"); h.input("auth-password", "fake-password-only"); h.input("auth-displayName", "Fake display");
     h.byId("auth-form").dispatch("submit"); await tick();
-    expect(h.calls.find(call => call.path.endsWith("/register"))?.body).toEqual({ username: "fake-registration", password: "fake-password-only", invitationCode: "fake-invitation", displayName: "Fake display" });
+    expect(h.calls.find(call => call.path.endsWith("/register"))?.body).toEqual({ username: "fake-registration", password: "fake-password-only", displayName: "Fake display" });
   });
 
   test("logout failure hides private UI and retries only the original account", async () => {
@@ -458,12 +460,12 @@ describe("real Console app bundle", () => {
     h.button("注册帐号").click(); await tick();
     h.input("auth-username", "fake-in-progress");
     h.input("auth-password", "fake-typed-secret");
-    h.input("auth-invitation", "fake-invitation");
+    h.input("auth-displayName", "Fake in-progress display");
     h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" });
     await tick();
     expect(h.byId("auth-username").value).toBe("fake-in-progress");
     expect(h.byId("auth-password").value).toBe("fake-typed-secret");
-    expect(h.byId("auth-invitation").value).toBe("fake-invitation");
+    expect(h.byId("auth-displayName").value).toBe("Fake in-progress display");
     expect(h.calls).toEqual([]);
     // The same event path still clears the form when another window really did
     // change the saved login, so the assertions above are not vacuous.

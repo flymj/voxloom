@@ -6,7 +6,7 @@ pzone-chat 是客户端；这条路径不需要启动 PZone 服务或打开 PZon
 
 ## 开始使用
 
-1. 启动现有 VoxLoom 管理入口，配置帐号邀请码及帐号自己的模型与 Agent。
+1. 启动现有 VoxLoom 管理入口，在控制台或工作台用用户名和密码注册，再配置帐号自己的模型与 Agent。
 2. 在 Agent 表单选择聊天访问范围：`off`（默认，不公开；仅所有者登录或使用自己的
    用户 token 可用）、`registered`（任意已登录的 VoxLoom 帐号或有效用户 token
    可用）、`public`（任何人均可浏览和调用，无需提供用户 token）。提供用户 token
@@ -18,7 +18,7 @@ pzone-chat 是客户端；这条路径不需要启动 PZone 服务或打开 PZon
    管理员明确改为新 `public` 后才开放匿名调用。
 3. 启动 `voxloom --data-dir /path/to/data serve --workbench-port 8141`。
 4. 启动 `pzone-chat --backend voxloom --server http://127.0.0.1:8141`。
-5. 终端登录页按 Ctrl+R 注册（仍需邀请码），或使用帐号密码登录。
+5. 终端登录页使用帐号密码登录。控制台和工作台均可直接注册，无需邀请码。
    Ctrl+T 可以粘贴已签发的用户 token。
 
 无需鉴权的模型服务可将 Provider 的 API Key 留空，个人 Provider 和平台共享

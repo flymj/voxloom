@@ -79,7 +79,9 @@ test("chat entry keeps labelled local CSP-safe forms", () => {
   // and served-asset assertions live in tests/console-server.test.ts.
   expect(() => new Function(WORKBENCH_JS)).not.toThrow();
   const html = WORKBENCH_HTML;
-  for (const name of ["username", "password", "invitationCode", "displayName", "token"]) expect(html).toContain(`name="${name}"`);
+  for (const name of ["username", "password", "displayName", "token"]) expect(html).toContain(`name="${name}"`);
+  expect(html).not.toContain('name="invitationCode"');
+  expect(html).not.toContain("邀请码");
   expect(html).toContain('minlength="10"');
   expect(html).not.toMatch(/\son\w+=|\sstyle=|<style[\s>]|<script(?![^>]*\bsrc=)/i);
   expect(html).not.toMatch(/(?:src|href)="https?:\/\//i);
@@ -113,21 +115,36 @@ test("workbench unauthenticated first visit defaults to account login", async ()
   expect(node("#login-hint").textContent).not.toMatch(/失效|不正确/);
 });
 
-test("workbench registration posts shared auth contract without storing secrets", async () => {
+test("workbench registration needs no invitation and posts shared auth contract without storing secrets", async () => {
   const requests: Array<{ path: string; options: RequestInit }> = [];
   const { ui, node, stored, form } = harness(async (path, options) => { requests.push({ path, options }); return Response.json(path.includes("/auth/") ? { user } : baseResponse(path)); });
   expect(ui.setAuthMode).toBeFunction(); ui.setAuthMode("register");
   expect(node("#registration-fields").disabled).toBe(false);
   expect(node("#operator-fields").disabled).toBe(true);
   expect(node("#login-password").minLength).toBe(10);
-  node("#login-form").values = form("auth", { username: " alice ", password: "private-password", invitationCode: " invite " }).values;
+  expect(node("#register-toggle").textContent).not.toContain("邀请码");
+  node("#login-form").values = form("auth", { username: " alice ", password: "private-password", displayName: " Alice " }).values;
   await node("#login-form").listeners.get("submit")({ preventDefault() {} });
   expect(requests[0]?.path).toBe("/api/auth/v1/register");
-  expect(JSON.parse(String(requests[0]?.options.body))).toEqual({ username: "alice", password: "private-password", invitationCode: "invite" });
+  expect(JSON.parse(String(requests[0]?.options.body))).toEqual({ username: "alice", password: "private-password", displayName: "Alice" });
+  expect(requests[0]?.options.credentials).toBe("same-origin");
   expect(requests.every(request => !(request.options.headers as any).Authorization)).toBe(true);
   expect(ui.state.user).toEqual(user);
   expect(node("#login-password").value).toBe("");
   expect(stored.size).toBe(0);
+});
+
+test("workbench registration omits blank display name and keeps the ten-character password minimum", async () => {
+  const requests: Array<{ path: string; options: RequestInit }> = [];
+  const { ui, node, form } = harness(async (path, options) => { requests.push({ path, options }); return Response.json(path.includes("/auth/") ? { user } : baseResponse(path)); });
+  ui.setAuthMode("register");
+  node("#login-form").values = form("auth", { username: "alice", password: "123456789", displayName: " " }).values;
+  await node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  expect(requests).toEqual([]); expect(node("#login-hint").textContent).toContain("10");
+  node("#login-form").values = form("auth", { username: "alice", password: "1234567890", displayName: " " }).values;
+  await node("#login-form").listeners.get("submit")({ preventDefault() {} });
+  expect(JSON.parse(String(requests[0]?.options.body))).toEqual({ username: "alice", password: "1234567890" });
+  expect(ui.state.user).toEqual(user);
 });
 
 test("workbench logout immediately purges secrets and invalidates cookie even for operator", async () => {

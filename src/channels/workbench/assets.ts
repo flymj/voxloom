@@ -27,16 +27,15 @@ export const WORKBENCH_HTML = `<!doctype html>
         <label><span>用户名</span><input id="login-username" name="username" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
         <label><span>密码</span><input id="login-password" name="password" type="password" required minlength="10" autocomplete="current-password"></label>
         <fieldset id="registration-fields" hidden disabled>
-          <label><span>邀请码</span><input name="invitationCode" required autocomplete="off" spellcheck="false"></label>
           <label><span>显示名称（可选）</span><input name="displayName" autocomplete="nickname"></label>
-          <p class="hint">密码至少 10 个字符。邀请码由管理员提供。</p>
+          <p class="hint">密码至少 10 个字符。</p>
         </fieldset>
       </fieldset>
       <fieldset id="operator-fields" hidden disabled>
         <label><span>操作者访问令牌</span><input id="login-token" name="token" type="password" required autocomplete="off" spellcheck="false" placeholder="voxloom…"></label>
       </fieldset>
       <button type="submit" id="login-submit">登录</button>
-      <button type="button" class="quiet-btn" id="register-toggle">有邀请码？注册帐号</button>
+      <button type="button" class="quiet-btn" id="register-toggle">注册帐号</button>
       <button type="button" class="quiet-btn" id="operator-toggle">使用操作者令牌</button>
     </form>
   </div>
@@ -396,7 +395,7 @@ function setAuthMode(mode) {
   document.querySelector("#login-title").textContent = operator ? "操作者工作台" : register ? "注册个人空间" : "登录个人空间";
   document.querySelector("#login-submit").textContent = operator ? "进入工作台" : register ? "注册并进入" : "登录";
   document.querySelector("#register-toggle").hidden = operator;
-  document.querySelector("#register-toggle").textContent = register ? "已有帐号？登录" : "有邀请码？注册帐号";
+  document.querySelector("#register-toggle").textContent = register ? "已有帐号？登录" : "注册帐号";
   document.querySelector("#operator-toggle").textContent = operator ? "返回帐号登录" : "使用操作者令牌";
   const password = document.querySelector("#login-password");
   password.minLength = register ? 10 : 1;
@@ -493,7 +492,7 @@ async function api(path, options) {
     throw new ApiError(409, message);
   }
   if (!response.ok) {
-    const message = ({ USERNAME_TAKEN: "用户名已被使用，请换一个", INVALID_INVITATION: "邀请码无效、已到期或已用尽，请联系管理员", INVALID_CREDENTIALS: "用户名或密码不正确", INVALID_INPUT: "请检查输入：用户名需为 3–64 位字母、数字、下划线、点或连字符，密码需为 10–256 个字符" })[payload.code];
+    const message = ({ USERNAME_TAKEN: "用户名已被使用，请换一个", INVALID_CREDENTIALS: "用户名或密码不正确", INVALID_INPUT: "请检查输入：用户名需为 3–64 位字母、数字、下划线、点或连字符，密码需为 10–256 个字符" })[payload.code];
     throw new ApiError(response.status, message || payload.message || "请求失败");
   }
   return payload;
@@ -501,7 +500,6 @@ async function api(path, options) {
 function authenticationBody(values, mode) {
   const body = { username: String(values.get("username") || "").trim(), password: String(values.get("password") || "") };
   if (mode === "register") {
-    body.invitationCode = String(values.get("invitationCode") || "").trim();
     const displayName = String(values.get("displayName") || "").trim();
     if (displayName) body.displayName = displayName;
   }

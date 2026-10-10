@@ -170,17 +170,29 @@ describe("verified identity and secret-free view", () => {
     h.transport(async () => Response.json(operator)); await h.login({ mode: "login", username: "alice", password: "password" });
     expect(h.view().status).toBe("signed_out"); expect(h.s.writes).toEqual([]);
   });
-  test("register trims non-password fields, binds returned user id, and omits null displayName", async () => {
+  test("register needs no invitation, trims non-password fields, and binds returned user id", async () => {
     const h = await harness();
     h.transport(async path => Response.json(path.endsWith("/register") ? { user } : { operator: false, user: { ...user, displayName: null, token: secret } }));
-    await h.login({ mode: "register", username: " alice ", password: " password-secret ", invitationCode: " invitation-secret ", displayName: " Alice " });
+    await h.login({ mode: "register", username: " alice ", password: " password-secret ", displayName: " Alice " });
     expect(h.calls.map(c => c.path)).toEqual(["/api/auth/v1/register", "/api/admin/v1/session"]);
-    expect(JSON.parse(h.calls[0]!.init.body as string)).toEqual({ username: "alice", password: " password-secret ", invitationCode: "invitation-secret", displayName: "Alice" });
+    expect(JSON.parse(h.calls[0]!.init.body as string)).toEqual({ username: "alice", password: " password-secret ", displayName: "Alice" });
+    expect(h.calls[0]!.init.credentials).toBe("same-origin");
+    expect(new Headers(h.calls[0]!.init.headers).has("authorization")).toBe(false);
     expect(new Headers(h.calls[1]!.init.headers).get("x-voxloom-account-id")).toBe(user.userId);
     expect(h.view().user).toEqual({ userId: user.userId, username: user.username, enabled: true });
     const publicData = JSON.stringify(h.views) + JSON.stringify([...h.s.data]);
-    for (const value of [secret, "password-secret", "invitation-secret"]) expect(publicData).not.toContain(value);
+    for (const value of [secret, "password-secret"]) expect(publicData).not.toContain(value);
     expect(Object.isFrozen(h.view())).toBe(true); expect(Object.isFrozen(h.view().user)).toBe(true);
+  });
+  test("register omits a blank optional display name and keeps the ten-character password minimum", async () => {
+    const h = await harness();
+    h.transport(async path => Response.json(path.endsWith("/register") ? { user } : account));
+    await h.login({ mode: "register", username: "alice", password: "123456789", displayName: " " });
+    expect(h.calls).toEqual([]); expect(h.view().status).toBe("signed_out");
+    expect(h.view().message).toContain("10");
+    await h.login({ mode: "register", username: "alice", password: "1234567890", displayName: " " });
+    expect(JSON.parse(h.calls[0]!.init.body as string)).toEqual({ username: "alice", password: "1234567890" });
+    expect(h.view().status).toBe("ready");
   });
   for (const shape of ["nested", "direct"] as const) test(`auth ${shape} userId rejects switched bootstrap account`, async () => {
     const h = await harness(); h.transport(async path => Response.json(path.endsWith("/login") ? shape === "nested" ? { user } : { userId: user.userId } : { operator: false, user: { ...user, userId: "other" } }));

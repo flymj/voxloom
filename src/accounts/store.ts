@@ -519,7 +519,8 @@ export class AccountStore {
   }
 
   async register(input: {
-    invitationCode: string;
+    /** Accepted for older callers; registration no longer uses invitations. */
+    invitationCode?: string;
     username: string;
     password: string;
     displayName?: string;
@@ -530,24 +531,16 @@ export class AccountStore {
       if (!isObject(input) || !validUsername(input.username) || !validPassword(input.password)) {
         throw new AccountError("INVALID_INPUT");
       }
-      if (!validToken(input.invitationCode)) throw new AccountError("INVALID_INVITATION");
       const username = input.username.toLowerCase();
       const displayName = input.displayName === undefined ? username : input.displayName;
       if (typeof displayName !== "string" || displayName.length > 120 || displayName.trim().length === 0) {
         throw new AccountError("INVALID_INPUT");
       }
-      const codeDigest = digest(input.invitationCode);
       const passwordHash = await Bun.password.hash(input.password, PASSWORD_OPTIONS);
-      // No await inside the transaction: all authorization checks and writes are atomic.
+      // No await inside the transaction: identity and session writes are atomic.
       return this.db.transaction(() => {
         // Explicit times are fixed test clocks; production must re-read time after hashing.
         const committedAt = timestamp(now === undefined ? Date.now() : now);
-        const invitation = this.db.query(
-          `SELECT ${INVITATION_COLUMNS} FROM account_invitations WHERE code_digest=?`,
-        ).get(codeDigest) as InvitationRow | null;
-        if (invitation === null || invitation.revoked !== 0 || invitation.expires_at <= committedAt || invitation.uses >= invitation.max_uses) {
-          throw new AccountError("INVALID_INVITATION");
-        }
         if (this.db.query("SELECT user_id FROM app_users WHERE username=?").get(username) !== null) {
           throw new AccountError("USERNAME_TAKEN");
         }
@@ -555,7 +548,6 @@ export class AccountStore {
         this.db.query(
           "INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES(?,?,?,?,1,?)",
         ).run(user.userId, user.username, user.displayName, passwordHash, committedAt);
-        this.db.query("UPDATE account_invitations SET uses=uses+1 WHERE invitation_id=?").run(invitation.invitation_id);
         return this.#createSession(user, committedAt);
       }).immediate();
     } catch (error) {

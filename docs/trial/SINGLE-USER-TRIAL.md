@@ -145,7 +145,7 @@ voxloom --data-dir "$HOME/.voxloom" provisions list
 没有时用 `voxloom --data-dir "$HOME/.voxloom" provisions add-provider --provider ID --label TEXT --base-url URL --api-key KEY --models ID,ID`，再 `voxloom --data-dir "$HOME/.voxloom" provisions share --provider ID`，然后重启 Console。
 - `voxloom trial check` 里的「共享模型」一项会给出已下发的模型数和提供方数（不显示密钥）。
 
-个人任务页面要用「帐号登录」，不能用操作者令牌（平台模式会提示「平台模式不能读取个人任务，请使用个人账号登录。」）。还没有个人账号时：在操作者模式的「帐号与邀请」点「创建邀请码」，然后退出，用「注册帐号」注册自己的账号。还需要有一个对你的用户组开放的助手（Agent），否则首页提示「你的用户组还没有可以使用的助手」。
+个人任务页面要用「帐号登录」，不能用操作者令牌（平台模式会提示「平台模式不能读取个人任务，请使用个人账号登录。」）。还没有个人账号时：退出操作者模式，在控制台或工作台用「注册帐号」填写用户名和密码即可，不需要邀请码。还需要有一个对你的用户组开放的助手（Agent），否则首页提示「你的用户组还没有可以使用的助手」。
 
 ## 5. 预检：voxloom trial check
 

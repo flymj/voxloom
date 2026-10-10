@@ -19,7 +19,7 @@ function packageJsonVersion(): string {
   } catch {
     // Compiled binaries stamp VOXLOOM_VERSION; this is the source fallback.
   }
-  return "0.1.3";
+  return "0.1.4";
 }
 
 export const BUILD_INFO = Object.freeze({
