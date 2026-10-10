@@ -34,6 +34,20 @@ const submit = (h: any) => h.button("开始任务");
 const type = (h: any, value: string) => h.input("home-input", value);
 const cls = (h: any, name: string) => h.page.node.querySelectorAll("." + name);
 
+describe("capability summary", () => {
+  test("the card summary is intro, else tagline, else specialty, like members and teams read it", async () => {
+    const { h } = await open({ agents: [
+      agent("i", { serviceProfile: profile({ intro: "介绍文字", tagline: "标语" }) }),
+      agent("t", { serviceProfile: profile({ intro: "", tagline: "只有标语" }) }),
+      agent("s", { serviceProfile: profile({ intro: "", tagline: "", specialty: "只有方向" }) }),
+    ] });
+    const intros = cls(h, "pick-intro").map((n: any) => n.textContent);
+    // The specialty already labels the card, so a specialty-only summary is not repeated under it.
+    expect(intros).toEqual(["介绍文字", "只有标语"]);
+    h.dispose();
+  });
+});
+
 describe("assistant picker", () => {
   test("renders the agents as radio cards with portrait, specialty, intro and example", async () => {
     const { h } = await open();

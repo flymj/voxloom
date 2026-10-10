@@ -75,11 +75,11 @@ export type WorkspaceRoot = keyof typeof workspaceRoutes;
 export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot];
-export type FeatureRoute = WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams" }
+export type FeatureRoute = WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
   | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string }
   | { page: "feature"; root: "agents"; key: "agentAssistant"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
-  | FeatureRoute | { page: "task"; id: string } | { page: "home" } | { page: "not-found" };
+  | FeatureRoute | { page: "task"; id: string; tab?: "collab" } | { page: "home" } | { page: "not-found" };
 /**
  * Who is reading the hash. `operator` keeps the original table. `participant`
  * adds the home landing and the short `#tasks` form for personal tasks.
@@ -145,6 +145,12 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
   if (hash === "#agents/new") return { page: "new" };
   if (hash === "#account") return { page: "feature", root: "account", key: "account" };
   if (hash === "#teams") return { page: "feature", root: "teams", key: "teams" };
+  // "new" is reserved: team ids are generated UUIDs, never the literal word.
+  const team = /^#teams\/([^/?#]+)$/.exec(hash);
+  if (team) {
+    const id = identifier(team[1]!);
+    return id === null ? notFound() : { page: "feature", root: "teams", key: "teams", id };
+  }
   const selected = /^#agents\?selected=([^&#]*)$/.exec(hash);
   if (selected) {
     const id = identifier(selected[1]!, true);
@@ -177,6 +183,8 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
   }
   const task = /^#tasks\/([^/?#]+)$/.exec(hash);
   if (task && privateTaskId.test(task[1]!)) return { page: "task", id: task[1]! };
+  const collab = /^#tasks\/([^/?#]+)\/collab$/.exec(hash);
+  if (collab && privateTaskId.test(collab[1]!)) return { page: "task", id: collab[1]!, tab: "collab" };
   return notFound();
 }
 export const agentListHash = (id: string | null): string => "#agents" + (id ? "?selected=" + encodeURIComponent(id) : "");
@@ -197,8 +205,8 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
     case "feature": if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : root === "supply" || root === "rooms" ? "#" + root : `#${root}/${route.view}`; }
-      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? "#teams" : route.root === "agents" ? (route.key === "agentAssistant" ? agentAssistantHash(route.id) : agentWorkspaceHash(route.id)) : `#${route.root}/${"view" in route ? route.view : ""}`;
-    case "task": return "#tasks/" + route.id;
+      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? (route.key === "agentAssistant" ? agentAssistantHash(route.id) : agentWorkspaceHash(route.id)) : `#${route.root}/${"view" in route ? route.view : ""}`;
+    case "task": return "#tasks/" + route.id + (route.tab === "collab" ? "/collab" : "");
     case "not-found": return "#not-found";
   }
 }

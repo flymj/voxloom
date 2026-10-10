@@ -98,7 +98,32 @@ function prettyJson(value: unknown): string {
   return json.length > JSON_VIEW_MAX ? json.slice(0, JSON_VIEW_MAX) + "\n…（已截断）" : json;
 }
 
+/** What the owner may still do on a child task, read from GET /personal-tasks/<child> (lenient: only the fields actions need). */
+export interface ChildPending {
+  revision: number; status: string; question: string | null;
+  approvals: Array<{ approvalId: string; revision: number; summary: string }>;
+}
+export function childPending(value: unknown): ChildPending {
+  const dto = record(value), request = record(dto.request);
+  const decided = (rows: unknown, summary: (row: Record<string, unknown>) => string) => (Array.isArray(rows) ? rows : []).flatMap(item => {
+    const row = record(item);
+    return row.state === "pending" ? [{ approvalId: uuid(row.approvalId), revision: integer(row.revision, 1), summary: summary(row) }] : [];
+  });
+  const plain = decided(dto.approvals, row => shown(row.effectSummary ?? row.targetSummary ?? "", 300) || "待确认的操作");
+  const own = decided(dto.selfApprovals, row => "修改自己的配置或技能（" + (Array.isArray(row.items) ? row.items.length : 0) + " 项）");
+  return { revision: integer(request.revision), status: shown(dto.status, 64),
+    question: typeof dto.question === "string" ? shown(dto.question, 6000) : null, approvals: [...plain, ...own] };
+}
+
 export interface CollaborationOptions {
+  /** Request against one child task of this task (path suffix after `/personal-tasks/<child>`); owner-scoped by the server. */
+  childRequest?(childId: string, suffix: string, init?: { method: "POST"; body: unknown }): Promise<unknown>;
+  /** Asks before an irreversible child action; absent means proceed. */
+  confirm?(title: string, text: string): Promise<boolean>;
+  /** Called after a child action succeeded so the page can re-read the task; absent: the panel reloads itself. */
+  onChanged?(): void;
+  /** Set on a root task whose attention comes from an unfinished descendant. */
+  attentionSource?: { taskId: string; agentName: string } | null;
   /** True while the task may still change: the panel then follows the server (the page rebuilds the panel once the task ends). */
   live: boolean; alive(): boolean; followMs?: number;
   /** Another task's collaboration detail (for expanding a local child call); rejects when it cannot be read. */
@@ -119,7 +144,9 @@ export interface CollaborationPanel {
 export function collaborationPanel(load: () => Promise<unknown>, options: CollaborationOptions): CollaborationPanel {
   const node = el("section", "process-section collab-panel"), status = el("p", "hint collab-status", "尚未读取");
   const tree = el("section", "collab-section collab-tree"), timeline = el("section", "collab-section collab-timeline"), list = el("section", "collab-section collab-artifacts"), proof = el("section", "collab-section collab-evidence");
-  node.append(el("h3", "", "协作"), note("这件任务与其他 Agent 之间的调用、往来消息、产物和报告证据。仅本人可见。"), status, tree, timeline, list, proof);
+  node.append(el("h3", "", "协作"), note("这件任务与其他 Agent 之间的调用、往来消息、产物和报告证据。仅本人可见。"));
+  if (options.attentionSource) node.append(note("待处理项来自成员子任务「" + options.attentionSource.agentName + "」，请在下方对应调用里处理。", "hint collab-attention-source"));
+  node.append(status, tree, timeline, list, proof);
   let started = false, busy = false, follow = options.live, signature = "", detail: CollabDetail | null = null, pending: string | null = null;
   const rows = new Map<string, HTMLElement>();
   const expanded = new Map<string, HTMLElement>();
@@ -139,6 +166,75 @@ export function collaborationPanel(load: () => Promise<unknown>, options: Collab
     if (!known) { const chip = el("span", "chip unavailable", label + " · 不可访问"); return chip; }
     const chip = button(label, () => reveal(revisionId), "chip"); return chip;
   };
+  /** Inline owner actions on a child waiting for the owner. Every request targets the CHILD task id, never the root. */
+  function childActions(call: CollabCall, childId: string): HTMLElement {
+    const box = el("div", "collab-pending"), line = el("p", "hint collab-pending-status");
+    const request = options.childRequest!;
+    const waiting = call.state === "input_required";
+    box.append(el("strong", "", waiting ? "待你回复" : "待你授权或确认"), line);
+    const done = () => { if (options.onChanged) options.onChanged(); else { signature = ""; void refresh(); } };
+    const fail = (error: unknown) => {
+      const status = (error as { status?: unknown } | null)?.status;
+      line.textContent = status === 409 ? "子任务状态已变化，请重新读取后再处理。" : status === 404 ? "未找到该子任务或无法访问。" : "操作未完成，请重新读取并核对状态。";
+    };
+    const controls = new Set<HTMLButtonElement | HTMLTextAreaElement>();
+    const run = async (action: () => Promise<unknown>) => {
+      if (!options.alive()) return;
+      for (const control of controls) control.disabled = true;
+      line.textContent = "正在提交…";
+      try { await action(); if (options.alive()) { line.textContent = "已提交，正在刷新。"; done(); } }
+      catch (error) { if (options.alive()) { fail(error); for (const control of controls) control.disabled = false; } }
+    };
+    const track = <T extends HTMLButtonElement | HTMLTextAreaElement>(control: T): T => { controls.add(control); return control; };
+    const rowsHost = el("div", "collab-pending-body");
+    if (waiting) {
+      const reply = track(el("textarea")) as HTMLTextAreaElement;
+      reply.rows = 3; reply.maxLength = 4000; reply.setAttribute("aria-label", "回复 " + nameOf(call)); reply.name = "child-reply-" + short(childId); reply.id = "child-reply-" + short(childId);
+      const send = track(button("回复", () => {
+        const answer = reply.value.trim();
+        if (!answer) { line.textContent = "请输入回复内容。"; return; }
+        void run(async () => {
+          const view = childPending(await request(childId, ""));
+          await request(childId, "/reply", { method: "POST", body: { expectedRevision: view.revision, message: answer } });
+        });
+      }, "button primary"));
+      rowsHost.append(reply, send);
+    } else {
+      const reload = (): void => {
+        line.textContent = "正在读取待处理项…";
+        void request(childId, "").then(raw => {
+          if (!options.alive()) return;
+          const view = childPending(raw);
+          rowsHost.replaceChildren(); line.textContent = "";
+          for (const approval of view.approvals) {
+            const item = el("div", "collab-approval");
+            item.append(el("span", "", approval.summary));
+            for (const [label, decision, tone] of [["批准", "approve", "button primary"], ["拒绝", "reject", "button danger"]] as const) {
+              item.append(track(button(label, () => { void run(async () => {
+                const fresh = childPending(await request(childId, "")), target = fresh.approvals.find(row => row.approvalId === approval.approvalId);
+                if (!target) throw Object.assign(new Error("stale"), { status: 409 });
+                await request(childId, "/approvals/" + approval.approvalId, { method: "POST", body: { expectedRevision: target.revision, decision } });
+              }); }, tone)));
+            }
+            rowsHost.append(item);
+          }
+          if (view.status === "waiting_for_account") {
+            const go = el("a", "", "去「我的账号」连接") as HTMLAnchorElement; go.setAttribute("href", "#account");
+            go.addEventListener("click", (event: Event) => { event.preventDefault(); options.go("#account"); });
+            rowsHost.append(go);
+          } else if (!view.approvals.length) line.textContent = "暂时没有可处理的授权项，可稍后重新读取。";
+        }, () => { if (options.alive()) line.textContent = "子任务待处理项读取失败，请重试。"; });
+      };
+      reload();
+    }
+    box.append(rowsHost);
+    const cancel = track(button("取消子任务", () => { void (async () => {
+      if (options.confirm && !await options.confirm("取消子任务", "取消后该子任务不再继续，已进行的操作不会自动撤回。确认取消？")) return;
+      await run(() => request(childId, "/cancel", { method: "POST", body: {} }));
+    })(); }, "button small"));
+    box.append(cancel);
+    return box;
+  }
   function callRows(parent: HTMLElement, calls: CollabCall[], level: number): void {
     const ul = el("ul", "collab-calls");
     for (const call of calls) {
@@ -152,6 +248,9 @@ export function collaborationPanel(load: () => Promise<unknown>, options: Collab
       if (call.remoteTaskId) facts.push("远端任务 " + call.remoteTaskId);
       if (call.externalRefs > 0) facts.push(`外部引用 ${call.externalRefs} 项`);
       li.append(head, el("div", "collab-call-facts", facts.join(" · ")));
+      if (call.direction === "child" && call.childKind === "personal" && call.counterpartRequestId !== null && (call.state === "input_required" || call.state === "auth_required") && options.childRequest) {
+        li.append(childActions(call, call.counterpartRequestId));
+      }
       if (call.counterpartRequestId !== null && call.childKind === "personal") {
         const id = call.counterpartRequestId, row = el("div", "buttons");
         const link = el("a", "", call.direction === "parent" ? "打开上游任务" : "打开子任务") as HTMLAnchorElement;

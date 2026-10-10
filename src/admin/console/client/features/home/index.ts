@@ -2,6 +2,7 @@ import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, field, note, status } from "../../ui/dom.ts";
 import { newCommandId } from "../../core/command-id.ts";
 import { servicePortrait } from "../agents/service-profile.ts";
+import { publicCapabilitySummary } from "../agents/capability.ts";
 import { scrub, uuid } from "../personal-account/metadata.ts";
 import { taskList, taskRehearsalMode, type TaskView } from "../personal-tasks/model.ts";
 import { rehearsalBadge, rehearsalBanner } from "../personal-tasks/rehearsal.ts";
@@ -74,7 +75,8 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
     const name = el("span", "pick-name"); name.append(el("strong", "", agent.name));
     if (profile?.specialty) name.append(el("span", "agent-specialty", profile.specialty));
     copy.append(name);
-    if (profile?.intro) copy.append(el("p", "pick-intro", profile.intro));
+    const summary = publicCapabilitySummary(profile);
+    if (summary && summary !== profile?.specialty) copy.append(el("p", "pick-intro", summary));
     row.append(copy); return row;
   }
   /** Outside the radio's label, so the example does not join the radio's accessible name. */

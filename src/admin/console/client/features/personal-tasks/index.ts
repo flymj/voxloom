@@ -19,13 +19,13 @@ const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents", 
 const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number; source: string; agent: string; initiator: string; collab: string } = { owner: undefined, filter: "all", query: "", limit: pageSize, source: "", agent: "", initiator: "", collab: "" };
 const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
 
-export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): FeaturePage {
+export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, initialTab?: "collab"): FeaturePage {
   const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status(), mode = el("div", "rehearsal-slot");
   node.dataset.design = "v2";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
   if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; memory.limit = pageSize; memory.source = memory.agent = memory.initiator = memory.collab = ""; }
   let disposed = false, loading = false, acting = false, selecting = false, epoch = 0, renderEpoch = 0;
-  let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = "result";
+  let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = initialTab ?? "result";
   let names = new Map<string, string>(), namesLoaded = false;
   let schedules: ScheduleItem[] | null = null, schedulesFailed = false, openSchedule: { id: string | null; runs: ScheduleRun[] | null } = { id: null, runs: null };
   let rowsBox: HTMLElement | null = null, foot: HTMLElement | null = null, detailBox: HTMLElement | null = null, shownDetail: string | null = null;
@@ -226,8 +226,17 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string): F
     }, agentName: (ownerAccountId: string, agentId: string) => names.get(agentKey({ ownerAccountId, agentId })),
       // A plain cookie-authenticated GET: the server answers with Content-Disposition: attachment.
       downloadHref: (revisionId: string) => base + "/" + traceId + "/artifacts/" + uuid(revisionId),
-      go: (hash: string) => { if (current() && !loading) ctx.navigate(hash); } };
-    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; }, actions, interactive: !selecting, trace, events, publish, collaboration }));
+      go: (hash: string) => { if (current() && !loading) ctx.navigate(hash); },
+      // Child actions address the CHILD task id; the root id is never used for them.
+      childRequest: async (childId: string, suffix: string, init?: { method: "POST"; body: unknown }) => {
+        if (!current() || !alive()) throw new Error("Collaboration view closed");
+        const path = base + "/" + uuid(childId) + suffix;
+        return init ? await ctx.request(path, init) : await ctx.request(path);
+      },
+      confirm: async (title: string, text: string) => await ctx.dialogs.ask(title, text, [["cancel", "返回"], ["yes", "确认取消"]] as const, "cancel") === "yes",
+      onChanged: () => { if (current() && alive()) void refresh("已提交，已刷新。"); },
+      attentionSource: task.attentionSource };
+    detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; ctx.replaceSubviewHash?.("#tasks/" + traceId + (next === "collab" ? "/collab" : "")); }, actions, interactive: !selecting, trace, events, publish, collaboration }));
   }
   function render() {
     scrub(content); content.replaceChildren(); rowsBox = foot = detailBox = null; shownDetail = null;

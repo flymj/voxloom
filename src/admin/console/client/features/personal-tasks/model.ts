@@ -22,6 +22,8 @@ export interface TaskView {
   result: { text: string; completedAt: number } | null;
   /** What the owner must do next, from the server; mirrors the status. */
   attention: "reply" | "confirm" | "account" | null;
+  /** Set when `attention` was aggregated from an unfinished member sub-task instead of this task itself. */
+  attentionSource: { taskId: string; agentName: string } | null;
   /** Short display title derived from the request. */
   title: string;
   /** A rehearsal task (演练): durable on the server, so still true after the mode is turned off. Absent reads as false. */
@@ -82,10 +84,12 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   if (question !== null && state !== "waiting_for_input") throw new Error("Invalid task");
   // Absent fields (an older server) read as null / the first input line.
   const attention = dto.attention === null || dto.attention === undefined ? null : oneOf(dto.attention, ["reply", "confirm", "account"] as const);
+  const rawSource = dto.attentionSource === null || dto.attentionSource === undefined ? null : record(dto.attentionSource);
+  const attentionSource = rawSource === null ? null : { taskId: uuid(rawSource.taskId), agentName: text(rawSource.agentName, 400) };
   const rawResult = dto.result === null || dto.result === undefined ? null : record(dto.result);
   const result = rawResult === null ? null : { text: prose(rawResult.text, 20_000), completedAt: integer(rawResult.completedAt) };
   if (result !== null && state !== "completed") throw new Error("Invalid task");
-  return { id, owner: userId, question, result, ...collaborationSummary(dto.collaboration), attention, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals, selfApprovals };
+  return { id, owner: userId, question, result, ...collaborationSummary(dto.collaboration), attention, attentionSource, operations, rehearsal: rehearsalFlag(dto.rehearsal), title: dto.title === undefined ? (input.split(/\r?\n/).find(line => line.trim()) ?? "").trim().slice(0, 80) : text(dto.title, 160), input, source: sourceProvider, agent: agentRef, state, createdAt: integer(request.createdAt), revision: integer(request.revision, 1), revokedAt: nullableInteger(request.revokedAt), pins, approvals, selfApprovals };
 }
 const callStateNames = ["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"] as const;
 function collaborationSummary(value: unknown): { collaboration: TaskView["collaboration"]; collaborating: boolean } {

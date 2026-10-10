@@ -1,7 +1,7 @@
 import { integer, record, text, uuid } from "../personal-account/metadata.ts";
 
 export const portraits = ["engineering", "project", "research", "panda", "fox", "cat", "robot"] as const;
-export interface HomeProfile { portrait: typeof portraits[number] | null; specialty: string; intro: string; example: string }
+export interface HomeProfile { portrait: typeof portraits[number] | null; specialty: string; tagline: string; intro: string; example: string }
 export interface HomeAgent { ownerAccountId: string; agentId: string; revision: number; name: string; profile: HomeProfile | null; key: string }
 
 const plain = (value: unknown, maximum: number): string => {
@@ -23,8 +23,8 @@ export function homeAgents(value: unknown): HomeAgent[] {
       const raw = record(row.serviceProfile);
       const portrait = (portraits as readonly unknown[]).includes(raw.portrait) ? raw.portrait as HomeProfile["portrait"] : null;
       const specialty = plain(raw.specialty, 80), intro = plain(raw.intro, 1000), example = plain(raw.example, 500);
-      plain(raw.tagline, 200);
-      profile = portrait || specialty || intro || example ? { portrait, specialty, intro, example } : null;
+      const tagline = plain(raw.tagline, 200);
+      profile = portrait || specialty || tagline || intro || example ? { portrait, specialty, tagline, intro, example } : null;
     }
     return { ownerAccountId, agentId, revision: integer(row.revision), name: text(row.name, 200), profile, key };
   });

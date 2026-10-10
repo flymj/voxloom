@@ -1,12 +1,10 @@
 import { ApiError } from "../../core/errors.ts";
 import type { ApiOptions } from "../../core/api.ts";
-import { parseCatalog } from "../extensions/model.ts";
-import { parseApply, selectionIssues, selectionValue, type AgentSkillApplyResult, type SkillSelectionDraft } from "../extensions/picker-model.ts";
 import type { AgentRecord } from "../agents/model.ts";
+import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../agents/capability.ts";
 
-/** Mirrors AGENT_CALL_LIMITS: a team can only tighten the global call graph. */
-export const teamLimits = { maxChildrenPerTask: 3, maxDepth: 2, maxMembers: 12 } as const;
-export const defaultTrialInput = "请用本团队完成一次演练：说明你将如何分工，并向每个成员发起一次最小调用。";
+export { autoRoleName, publicCapabilitySummary, CAPABILITY_MISSING_TEXT } from "../agents/capability.ts";
+const limitsPath = "/api/auth/v1/teams/limits", personalTasksPath = "/api/auth/v1/personal-tasks";
 
 export type TeamRequest = (path: string, options?: ApiOptions) => Promise<unknown>;
 export interface TeamRef { ownerAccountId: string; agentId: string }
@@ -69,30 +67,120 @@ export function teamsOfAgent(teams: readonly TeamRecord[], agentId: string): Arr
   return out;
 }
 
-/** Whole seconds budget: the coordinator must outlive the children it waits on. */
-export function runtimeWarning(coordinator: AgentRecord | undefined, members: readonly TeamMember[], agents: readonly AgentRecord[], ownerId: string): string {
-  if (!coordinator) return "";
-  const limit = coordinator.limits.maxTaskRuntimeSeconds;
-  if (limit === null) return "";
-  const sum = members.reduce((total, member) => {
-    const agent = member.ref.ownerAccountId === ownerId ? agents.find(item => item.agentId === member.ref.agentId) : undefined;
-    return total + (agent?.limits.maxTaskRuntimeSeconds ?? 0);
-  }, 0);
-  if (sum > 0 && limit < sum) return `协调者单任务上限 ${limit} 秒低于成员上限之和 ${sum} 秒，多级调用可能先于子任务超时`;
-  if (limit < 600) return `协调者单任务上限 ${limit} 秒低于 600 秒，多级调用可能先于子任务超时`;
-  return "";
+
+// ------------------------------------------------------------------ server-provided limits
+/** Read from GET /api/auth/v1/teams/limits; never hardcoded because the administrator can change the global settings. */
+export interface TeamLimits { maxChildrenPerTask: number; maxDepth: number; maxMembers: number; ceilings: { maxChildrenPerTask: number; maxDepth: number } }
+export function parseLimits(value: unknown): TeamLimits {
+  if (!object(value) || !object(value.ceilings)) throw invalid();
+  const pick = (source: Record<string, unknown>, key: string): number => { const n = source[key]; if (!Number.isSafeInteger(n) || (n as number) < 1) throw invalid(); return n as number; };
+  return { maxChildrenPerTask: pick(value, "maxChildrenPerTask"), maxDepth: pick(value, "maxDepth"), maxMembers: pick(value, "maxMembers"),
+    ceilings: { maxChildrenPerTask: pick(value.ceilings, "maxChildrenPerTask"), maxDepth: pick(value.ceilings, "maxDepth") } };
+}
+export async function loadLimits(request: TeamRequest): Promise<TeamLimits> { return parseLimits(await request(limitsPath)); }
+/** 1..max(setting, current value): a stored value above the setting stays selectable so the draft shows what is saved. */
+export function optionRange(setting: number, current: number | null): number[] {
+  const top = Math.max(setting, current ?? 0);
+  return Array.from({ length: top }, (_unused, index) => index + 1);
 }
 
-export function validateTeamDraft(draft: TeamDraft, agents: readonly AgentRecord[], ownerId: string): string | null {
+// ------------------------------------------------------------------ check, preview, runs
+export type CheckTarget = { kind: "team" } | { kind: "member"; ref: TeamRef } | { kind: "field"; field: string; ref?: TeamRef };
+export interface CheckItem { code: string; target: CheckTarget; message: string }
+export interface TeamCheck { revision: number; status: "ready" | "blocked" | "disabled"; blocking: CheckItem[]; warnings: CheckItem[] }
+function parseCheckItem(value: unknown): CheckItem {
+  if (!object(value) || typeof value.code !== "string" || typeof value.message !== "string" || !object(value.target)) throw invalid();
+  const target = value.target;
+  if (target.kind === "team") return { code: value.code, message: value.message, target: { kind: "team" } };
+  if (target.kind === "member") return { code: value.code, message: value.message, target: { kind: "member", ref: parseRef(target.ref) } };
+  if (target.kind === "field" && typeof target.field === "string") return { code: value.code, message: value.message, target: target.ref === undefined ? { kind: "field", field: target.field } : { kind: "field", field: target.field, ref: parseRef(target.ref) } };
+  throw invalid();
+}
+export function parseCheck(value: unknown): TeamCheck {
+  if (!object(value) || !Number.isSafeInteger(value.revision) || !Array.isArray(value.blocking) || !Array.isArray(value.warnings)
+    || (value.status !== "ready" && value.status !== "blocked" && value.status !== "disabled")) throw invalid();
+  return { revision: value.revision as number, status: value.status, blocking: value.blocking.map(parseCheckItem), warnings: value.warnings.map(parseCheckItem) };
+}
+export async function loadCheck(request: TeamRequest, teamId: string): Promise<TeamCheck> { return parseCheck(await request("/api/auth/v1/teams/" + encodeURIComponent(teamId) + "/check")); }
+export const checkKey = (check: TeamCheck | { revision: number }, teamId: string): string => teamId + "@" + check.revision;
+export const sameItemRef = (a: TeamRef | undefined, b: TeamRef): boolean => a !== undefined && refKey(a) === refKey(b);
+
+export interface TeamPreview { revision: number; coordinator: { ref: TeamRef; text: string }; members: Array<{ ref: TeamRef; role: string; text: string }> }
+export async function loadPreview(request: TeamRequest, teamId: string, revision: number): Promise<TeamPreview> {
+  const payload = await request("/api/auth/v1/teams/" + encodeURIComponent(teamId) + "/preview?revision=" + revision);
+  if (!object(payload) || !Number.isSafeInteger(payload.revision) || !object(payload.coordinator) || typeof payload.coordinator.text !== "string" || !Array.isArray(payload.members)) throw invalid();
+  return {
+    revision: payload.revision as number, coordinator: { ref: parseRef(payload.coordinator.ref), text: payload.coordinator.text },
+    members: payload.members.map(item => { if (!object(item) || typeof item.role !== "string" || typeof item.text !== "string") throw invalid(); return { ref: parseRef(item.ref), role: item.role, text: item.text }; }),
+  };
+}
+
+export interface TeamRun { taskId: string; state: string; attention: string | null; createdAt: number; teamRevision: number | null }
+export async function loadRuns(request: TeamRequest, teamId: string): Promise<TeamRun[]> {
+  const payload = await request(personalTasksPath + "?teamId=" + encodeURIComponent(teamId) + "&limit=10");
+  if (!Array.isArray(payload)) throw invalid();
+  return payload.slice(0, 10).map(item => {
+    if (!object(item) || !object(item.request) || typeof item.request.requestId !== "string" || typeof item.status !== "string" || !Number.isFinite(item.request.createdAt)) throw invalid();
+    const team = item.request.team;
+    return { taskId: item.request.requestId, state: item.status, attention: typeof item.attention === "string" ? item.attention : null, createdAt: item.request.createdAt as number,
+      teamRevision: object(team) && Number.isSafeInteger(team.revision) ? team.revision as number : null };
+  });
+}
+const stateLabels: Record<string, string> = {
+  waiting_for_account: "待授权", waiting_for_approval: "待确认", waiting_for_input: "待回复", queued: "进行中", running: "进行中",
+  completed: "运行已结束", failed: "已停止", cancelled: "已停止", unknown: "未知", unavailable: "未知",
+};
+export const runIsUnknown = (run: TeamRun): boolean => run.state === "unknown" || run.state === "unavailable";
+/** "未知" for states the host cannot vouch for, so a run is never presented as finished or failed on a guess. */
+export function runLabel(run: TeamRun): string {
+  if (runIsUnknown(run)) return "未知";
+  const attention = run.attention === "reply" ? "待回复" : run.attention === "confirm" ? "待确认" : run.attention === "account" ? "待授权" : undefined;
+  return attention ?? stateLabels[run.state] ?? "未知";
+}
+
+/** Start a run of the SAVED revision; the host refuses a stale revision instead of running an older team. */
+export async function runTeam(request: TeamRequest, team: TeamRecord, coordinatorRevision: number, input: string, idempotencyKey: string): Promise<string> {
+  const value = await request(personalTasksPath, { method: "POST", body: {
+    agent: { ownerAccountId: team.coordinator.ownerAccountId, agentId: team.coordinator.agentId, revision: coordinatorRevision },
+    input, idempotencyKey, team: { teamId: team.teamId, revision: team.revision },
+  } });
+  const id = (value as { request?: { requestId?: unknown } } | null)?.request?.requestId;
+  if (typeof id !== "string" || !id) throw new ApiError(502, "invalid_response", "任务创建结果格式异常，请到“我的任务”核对。");
+  return id;
+}
+
+// ------------------------------------------------------------------ summaries
+export interface MemberAgentInfo { name: string; capability: string; local: boolean }
+/** What the member row says about the duty: the team-specific brief, else the inherited capability. */
+export function dutySummary(member: Pick<TeamMember, "brief">, capability: string): string {
+  const brief = member.brief.trim();
+  if (brief) return brief;
+  return "继承：" + (capability || CAPABILITY_MISSING_TEXT);
+}
+export const dutySource = (member: Pick<TeamMember, "brief">): "team" | "inherited" => member.brief.trim() ? "team" : "inherited";
+/** The list row's purpose line: the team description, else the coordinator's capability. */
+export function teamPurpose(team: Pick<TeamDraft, "description">, coordinatorProfile: Parameters<typeof publicCapabilitySummary>[0]): string {
+  return team.description.trim() || publicCapabilitySummary(coordinatorProfile) || CAPABILITY_MISSING_TEXT;
+}
+/** Collapsed summary of the advanced fold: the rules that currently apply. */
+export function rulesSummary(policy: TeamPolicy, limits: TeamLimits | null): string {
+  const onOff = (value: boolean) => (value ? "开" : "关");
+  const children = policy.maxChildrenPerTask ?? limits?.maxChildrenPerTask, depth = policy.maxDepth ?? limits?.maxDepth;
+  const custom = policy.maxChildrenPerTask !== null || policy.maxDepth !== null;
+  const calls = children === undefined || depth === undefined ? "子调用 默认 / 深度 默认" : `子调用 ${children} / 深度 ${depth}${custom ? "" : "（默认）"}`;
+  return `限定调用 ${onOff(policy.restrictCalls)} · 成员互调 ${onOff(policy.allowMemberToMember)} · ${calls}`;
+}
+
+export function validateTeamDraft(draft: TeamDraft, agents: readonly AgentRecord[], ownerId: string, limits: TeamLimits | null = null): string | null {
   const name = draft.name.trim();
   if (name.length < 1 || name.length > 120) return "请填写团队名称（最多 120 个字符）。";
   if (draft.description.length > 2000) return "说明最多 2000 个字符。";
-  if (draft.instructionsAddendum.length > 8000) return "附加说明最多 8000 个字符。";
+  if (draft.instructionsAddendum.length > 8000) return "协作流程最多 8000 个字符。";
   if (!draft.coordinator) return "请选择协调者。";
-  const coordinator = draft.coordinator;
+  const coordinator = draft.coordinator, maxMembers = limits?.maxMembers ?? 12;
   const agent = coordinator.ownerAccountId === ownerId ? agents.find(item => item.agentId === coordinator.agentId) : undefined;
   if (!agent || agent.kind !== "local" || !agent.enabled) return "协调者必须是本帐号已启用的本地 Agent。";
-  if (draft.members.length < 1 || draft.members.length > teamLimits.maxMembers) return "团队需要 1 到 12 个角色成员。";
+  if (draft.members.length < 1 || draft.members.length > maxMembers) return `团队需要 1 到 ${maxMembers} 个角色成员。`;
   const refs = new Set<string>(), roles = new Set<string>();
   for (const member of draft.members) {
     const key = refKey(member.ref), role = member.role.trim();
@@ -102,19 +190,20 @@ export function validateTeamDraft(draft: TeamDraft, agents: readonly AgentRecord
     if (role.length < 1 || role.length > 60) return "每个成员都需要角色名（最多 60 个字符）。";
     if (roles.has(role.toLowerCase())) return "角色名不能重复：" + role + "。";
     roles.add(role.toLowerCase());
-    for (const text of [member.brief, member.whenToCall, member.expectedOutputs]) if (text.length > 1000) return "角色“" + role + "”的职责、调用时机或期望产出超过 1000 个字符。";
+    for (const text of [member.brief, member.whenToCall, member.expectedOutputs]) if (text.length > 1000) return "角色“" + role + "”的本队职责、调用时机或期望产出超过 1000 个字符。";
     if (member.suggestedWaitSeconds !== null && (!Number.isSafeInteger(member.suggestedWaitSeconds) || member.suggestedWaitSeconds < 1 || member.suggestedWaitSeconds > 600)) return "角色“" + role + "”的建议等待须为 1–600 秒。";
     if (member.ref.ownerAccountId === ownerId) {
       const found = agents.find(item => item.agentId === member.ref.agentId);
       if (!found || found.kind === "qca") return "角色“" + role + "”的 Agent 不存在或不能作为成员。";
     }
   }
-  const { maxChildrenPerTask, maxDepth } = draft.policy;
-  if (maxChildrenPerTask !== null && (!Number.isSafeInteger(maxChildrenPerTask) || maxChildrenPerTask < 1 || maxChildrenPerTask > teamLimits.maxChildrenPerTask)) return "每任务子调用数须为 1–3 或使用默认。";
-  if (maxDepth !== null && (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > teamLimits.maxDepth)) return "调用深度须为 1–2 或使用默认。";
+  const { maxChildrenPerTask, maxDepth } = draft.policy, ceilings = limits?.ceilings;
+  if (maxChildrenPerTask !== null && (!Number.isSafeInteger(maxChildrenPerTask) || maxChildrenPerTask < 1 || (ceilings && maxChildrenPerTask > ceilings.maxChildrenPerTask))) return `每任务子调用数须在 1–${ceilings?.maxChildrenPerTask ?? "上限"} 之间，或使用默认。`;
+  if (maxDepth !== null && (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || (ceilings && maxDepth > ceilings.maxDepth))) return `调用深度须在 1–${ceilings?.maxDepth ?? "上限"} 之间，或使用默认。`;
   return null;
 }
 
+// ------------------------------------------------------------------ save / delete
 const saveMessages: Record<string, string> = {
   revision_conflict: "团队已被其他人修改，请重新读取最新版本后再保存（当前草稿不会被覆盖）。",
   team_coordinator_invalid: "协调者必须是本帐号已启用的本地 Agent。",
@@ -127,113 +216,34 @@ export function teamBody(draft: TeamDraft): Record<string, unknown> {
     policy: { ...draft.policy }, instructionsAddendum: draft.instructionsAddendum,
   };
 }
-export async function saveTeam(request: TeamRequest, original: TeamRecord | null, draft: TeamDraft, agents: readonly AgentRecord[], ownerId: string): Promise<TeamRecord> {
-  const error = validateTeamDraft(draft, agents, ownerId);
+/** A change the server wants confirmed before it widens who may call whom; `key` is what `acknowledged` must carry. */
+export interface ConfirmationItem { key: string; field: string; tier: string; before: unknown; after: unknown }
+export class ConfirmationRequired extends Error {
+  constructor(readonly items: ConfirmationItem[]) { super("confirmation_required"); this.name = "ConfirmationRequired"; }
+}
+export function confirmationItems(value: unknown): ConfirmationItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(item => object(item) && typeof item.key === "string" && item.tier === "confirm" ? [{ key: item.key, field: typeof item.field === "string" ? item.field : item.key, tier: "confirm", before: item.before, after: item.after }] : []);
+}
+const ruleText: Record<string, (item: ConfirmationItem) => string> = {
+  "policy~:restrictCalls": item => item.after === false ? "取消“限定调用”：协调者将可以调用团队成员以外的 Agent。" : "开启“限定调用”。",
+  "policy~:allowMemberToMember": item => item.after === true ? "开启“成员互调”：成员之间可以互相调用，不再必须经过协调者。" : "关闭“成员互调”。",
+};
+export const confirmationText = (item: ConfirmationItem): string => ruleText[item.key]?.(item) ?? `${item.field} 将变更，需要你确认。`;
+
+export async function saveTeam(request: TeamRequest, original: TeamRecord | null, draft: TeamDraft, agents: readonly AgentRecord[], ownerId: string, limits: TeamLimits | null = null, acknowledged: readonly string[] = []): Promise<TeamRecord> {
+  const error = validateTeamDraft(draft, agents, ownerId, limits);
   if (error) throw new ApiError(0, "invalid_request", error);
   try {
-    const body = teamBody(draft);
+    const body = { ...teamBody(draft), ...(acknowledged.length ? { acknowledged: [...acknowledged] } : {}) };
     const payload = original === null ? await request("/teams", { method: "POST", body })
       : await request("/teams/" + encodeURIComponent(original.teamId), { method: "PATCH", body: { expectedRevision: original.revision, ...body } });
     return parseTeam(payload);
   } catch (cause) {
-    const known = apiErrorOf(cause);
+    const known = apiErrorOf(cause) as (ReturnType<typeof apiErrorOf> & { extra?: Record<string, unknown> }) | null;
+    if (known?.code === "confirmation_required") throw new ConfirmationRequired(confirmationItems(known.extra?.items));
     if (known && saveMessages[known.code]) throw new ApiError(known.status, known.code, saveMessages[known.code]!, known.details);
     throw cause;
   }
 }
 export async function deleteTeam(request: TeamRequest, team: TeamRecord): Promise<void> { await request("/teams/" + encodeURIComponent(team.teamId), { method: "DELETE", body: { expectedRevision: team.revision } }); }
-
-export interface TeamPreview { coordinator: string; members: Record<string, string> }
-export async function loadPreview(request: TeamRequest, teamId: string): Promise<TeamPreview> {
-  const payload = await request("/teams/" + encodeURIComponent(teamId) + "/preview");
-  if (!object(payload) || typeof payload.coordinator !== "string" || !object(payload.members)) throw invalid();
-  const members: Record<string, string> = {};
-  for (const [key, value] of Object.entries(payload.members)) { if (typeof value !== "string") throw invalid(); members[key] = value; }
-  return { coordinator: payload.coordinator, members };
-}
-
-/** Skill names currently selected on an own Agent, for the member table summary. */
-export async function loadSkillNames(request: TeamRequest, agentId: string): Promise<string[]> {
-  return parseCatalog(await request("/agents/" + encodeURIComponent(agentId) + "/skills")).selected.map(skill => skill.name);
-}
-
-/**
- * Apply a picker draft to ONE Agent through the same endpoint the Agent editor uses. Installed packages are read first so a
- * same-name/different-digest replacement is confirmed explicitly, never silently overwritten.
- */
-export async function applySkillsToAgent(request: TeamRequest, agent: { agentId: string; revision: number }, draft: SkillSelectionDraft, confirmReplace: (names: string[]) => Promise<boolean>): Promise<AgentSkillApplyResult> {
-  const issue = selectionIssues(draft)[0];
-  if (issue) throw new ApiError(0, "invalid_request", issue);
-  const base = "/agents/" + encodeURIComponent(agent.agentId), value = selectionValue(draft);
-  let replaceNames: string[] = [];
-  if (value.sources.length) {
-    const installed = parseCatalog(await request(base + "/skills")).skills;
-    replaceNames = [...new Set(draft.sources.filter(source => installed.some(skill => skill.name === source.name && skill.digest !== source.digest)).map(source => source.name))];
-    if (replaceNames.length && !await confirmReplace([...replaceNames])) throw new ApiError(0, "cancelled", "未确认替换已安装技能，已取消。");
-  }
-  const result = parseApply(await request(base + "/skills/apply", { method: "POST", body: { expectedRevision: agent.revision, sources: value.sources, retained: value.retained, ...(replaceNames.length ? { replaceNames } : {}) } }));
-  if (result.agentId !== agent.agentId || result.revision <= agent.revision) throw new ApiError(502, "invalid_response", "技能应用结果格式异常，请重新读取。");
-  return result;
-}
-
-export interface GrantGap { groupId: string; groupName: string; member: string; memberKey: string }
-export interface GrantFacts {
-  groups: Array<{ groupId: string; name: string }>;
-  grants: Array<{ ownerAccountId: string; agentId: string; visible: boolean; ownedByCaller: boolean; groupIds: string[] }>;
-}
-/** Strict read of GET /api/auth/v1/agent-grants; anything off-shape is rejected rather than half-trusted. */
-export function parseGrantFacts(value: unknown): GrantFacts {
-  const bad = () => new ApiError(502, "invalid_response", "授权检查结果格式异常，请重试。");
-  if (!object(value) || !Array.isArray(value.groups) || !Array.isArray(value.grants)) throw bad();
-  const groups = value.groups.map(item => { if (!object(item) || typeof item.groupId !== "string" || typeof item.name !== "string") throw bad(); return { groupId: item.groupId, name: item.name }; });
-  const grants = value.grants.map(item => {
-    if (!object(item) || typeof item.ownerAccountId !== "string" || typeof item.agentId !== "string" || typeof item.visible !== "boolean" || typeof item.ownedByCaller !== "boolean"
-      || !Array.isArray(item.groupIds) || item.groupIds.some(id => typeof id !== "string")) throw bad();
-    return { ownerAccountId: item.ownerAccountId, agentId: item.agentId, visible: item.visible, ownedByCaller: item.ownedByCaller, groupIds: item.groupIds as string[] };
-  });
-  return { groups, grants };
-}
-export function grantsPath(refs: readonly TeamRef[]): string {
-  // Slash escaped, comma kept raw: the server splits on commas first.
-  return "/api/auth/v1/agent-grants?agents=" + refs.map(ref => encodeURIComponent(ref.ownerAccountId + "/" + ref.agentId)).join(",");
-}
-/**
- * The caller's groups that may use the coordinator must also reach every member they do not own. Only the caller's own groups are
- * considered: for a foreign Agent the server reports nothing about other groups, so a wider scope would invent gaps.
- * Members the caller cannot use at all are reported separately (no group can be judged for them).
- */
-export function grantGaps(team: Pick<TeamDraft, "coordinator" | "members">, facts: GrantFacts, names: (ref: TeamRef) => string): { gaps: GrantGap[]; unusable: string[] } {
-  if (!team.coordinator) return { gaps: [], unusable: [] };
-  const find = (ref: TeamRef) => facts.grants.find(item => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId);
-  const coordinator = find(team.coordinator), gaps: GrantGap[] = [], unusable: string[] = [];
-  const members = team.members.map(member => ({ ref: member.ref, fact: find(member.ref) }));
-  for (const { ref, fact } of members) if (!fact?.visible) unusable.push(names(ref));
-  for (const group of facts.groups) {
-    if (!coordinator?.groupIds.includes(group.groupId)) continue;
-    for (const { ref, fact } of members) {
-      if (!fact?.visible || fact.ownedByCaller || fact.groupIds.includes(group.groupId)) continue;
-      gaps.push({ groupId: group.groupId, groupName: group.name, member: names(ref), memberKey: refKey(ref) });
-    }
-  }
-  return { gaps, unusable };
-}
-
-const trialKey = (ownerId: string) => "voxloom.console.team-trials." + ownerId;
-export interface TrialRecord { taskId: string; at: number }
-// Typed structurally: the server tsconfig has no DOM lib, and only these two members are used.
-type KeyValueStore = { getItem(key: string): string | null; setItem(key: string, value: string): void };
-// `window` is the bundle's free identifier (the test harness passes its own as a parameter, the browser has the global); declared
-// here because tests import this module under the server tsconfig, which has no DOM lib.
-declare const window: { localStorage?: KeyValueStore } | undefined;
-function storage(): KeyValueStore | null { try { return typeof window !== "undefined" && window.localStorage ? window.localStorage : null; } catch { return null; } }
-export function readTrials(ownerId: string): Record<string, TrialRecord> {
-  try {
-    const raw = storage()?.getItem(trialKey(ownerId)); if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw), out: Record<string, TrialRecord> = {};
-    if (object(parsed)) for (const [id, value] of Object.entries(parsed)) if (object(value) && typeof value.taskId === "string" && typeof value.at === "number") out[id] = { taskId: value.taskId, at: value.at };
-    return out;
-  } catch { return {}; }
-}
-export function rememberTrial(ownerId: string, teamId: string, record: TrialRecord): void {
-  try { const all = readTrials(ownerId); all[teamId] = record; storage()?.setItem(trialKey(ownerId), JSON.stringify(all)); } catch { /* A per-viewer convenience; never blocks the trial. */ }
-}

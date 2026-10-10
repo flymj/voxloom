@@ -185,17 +185,21 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const profile = sectionNodes.get("profile")!, portraitPreview = el("div");
   const portrait = select("field-service-portrait", [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]], (draft.serviceProfile ?? emptyServiceProfile()).portrait);
   const profileControls = new Map<keyof typeof serviceProfileLimits, HTMLInputElement | HTMLTextAreaElement>();
+  let introRow: HTMLElement | null = null;
   const renderPortrait = () => portraitPreview.replaceChildren(servicePortrait((draft.serviceProfile ?? emptyServiceProfile()).portrait));
   portrait.addEventListener("change", () => {
     if (!["engineering", "project", "research", "panda", "fox", "cat", "robot"].includes(portrait.value)) return;
     change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), portrait: portrait.value as "engineering" | "project" | "research" | "panda" | "fox" | "cat" | "robot" } }); renderPortrait();
   });
   profile.append(field("服务头像", portrait), portraitPreview, note("服务介绍展示给可访问此 Agent 的使用者；请勿填写内部指令或秘密。"));
-  for (const [key, label] of [["specialty", "擅长方向"], ["tagline", "一句话介绍"], ["intro", "服务简介"], ["example", "示例提问"]] as const) {
+  for (const [key, label] of [["specialty", "擅长方向"], ["tagline", "一句话介绍"], ["intro", "能力说明"], ["example", "示例提问"]] as const) {
     const control = key === "intro" ? el("textarea") : input("field-service-" + key, "");
     control.id = "field-service-" + key; control.value = (draft.serviceProfile ?? emptyServiceProfile())[key]; control.maxLength = serviceProfileLimits[key];
     control.addEventListener("input", () => change({ serviceProfile: { ...(draft.serviceProfile ?? emptyServiceProfile()), [key]: control.value } }));
-    profileControls.set(key, control); profile.append(field(label, control, `最多 ${serviceProfileLimits[key]} 个字符，仅限纯文本${key === "intro" ? "，可分段" : "，请保持单行"}。`));
+    profileControls.set(key, control);
+    const row = field(label, control, key === "intro" ? `说明擅长什么、能完成什么、通常交付什么；成员和团队会看到（最多 ${serviceProfileLimits[key]} 个字符，纯文本，可分段）。` : `最多 ${serviceProfileLimits[key]} 个字符，仅限纯文本，请保持单行。`);
+    if (key === "intro") introRow = row;
+    profile.append(row);
   }
   renderPortrait();
   const name = input("field-displayName", draft.displayName); name.required = true; name.maxLength = 120;
@@ -466,7 +470,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
         teamList.replaceChildren();
         if (!found.length) { teamList.textContent = "未加入任何团队"; return; }
         found.forEach((item, index) => {
-          const anchor = el("a", "", item.team.name + "（" + item.role + "）"); anchor.setAttribute("href", "#teams");
+          const anchor = el("a", "", item.team.name + "（" + item.role + "）"); anchor.setAttribute("href", "#teams/" + encodeURIComponent(item.team.teamId));
           if (index) teamList.append(document.createTextNode("、"));
           teamList.append(anchor);
         });
@@ -486,6 +490,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     capabilityTitle.remove();
     // The reload is a header action in the desk, not a row of its own above the form.
     tools.prepend(reload);
+    // 能力说明 is what members and teams read about this Agent, so it sits with the basics; the other profile fields stay folded.
+    if (introRow) basic.append(introRow);
     const common = el("div", "agent-common-grid");
     for (const key of ["basic", "model", "resources"]) {
       const section = sectionNodes.get(key)!; section.hidden = false; common.append(section);
