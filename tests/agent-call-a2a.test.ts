@@ -437,7 +437,7 @@ function coordinatorOver(describe: () => Record<string, unknown>, outboundFiles?
     artifacts: { canRead: () => true, describe: () => describe() as never, grant: () => undefined, revokeGrant: () => 0, listHandedTo: () => [], listByProducer: () => [],
       readText: () => ({ record: {} as never, text: "t" }), readJson: () => ({ record: {} as never, data: {} }), readBytes: () => ({ record: {} as never, bytes: new Uint8Array() }) },
   });
-  const parent = { userId: USER, requestId: "req", agent: { ownerAccountId: USER, agentId: "a" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true };
+  const parent = { userId: USER, requestId: "req", agent: { ownerAccountId: USER, agentId: "a" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true, team: null, role: null };
   const invoke = (revisions: string[]) => coordinator.port(parent).invoke("submit", { target: { agent_id: "r", owner_account_id: USER }, message: "m", artifacts: revisions },
     { toolCallId: "t1", signal: new AbortController().signal, deadlineAt: null });
   return { invoke, sent };

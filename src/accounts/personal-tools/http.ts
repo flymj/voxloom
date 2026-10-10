@@ -35,6 +35,8 @@ const FAILURES = {
   NOT_FOUND: [404, "Personal control resource not found."],
   CONFLICT: [409, "Personal control operation conflicts with current state."],
   UNAVAILABLE: [503, "Personal control operation unavailable."],
+  team_selection_required: [409, "该 Agent 协调多个团队，请选择一个团队运行。"],
+  team_unavailable: [409, "所选团队当前不可用，请刷新后重试。"],
 } as const;
 type FailureCode = keyof typeof FAILURES;
 const httpFailureCodes = new WeakMap<object, FailureCode>();
@@ -76,6 +78,8 @@ function failure(error: unknown): Response {
         case "NOT_FOUND": code = "NOT_FOUND"; break;
         case "CONFLICT": code = "CONFLICT"; break;
         case "UNAVAILABLE": code = "UNAVAILABLE"; break;
+        case "team_selection_required": code = "team_selection_required"; break;
+        case "team_unavailable": code = "team_unavailable"; break;
       }
     }
   } catch { code = "unavailable"; }
@@ -215,8 +219,8 @@ function grantsRefs(url: URL): Array<{ ownerAccountId: string; agentId: string }
   });
 }
 
-/** Only the task list takes a query: `limit` (1-100) and `filter`, each at most once, in canonical spelling. */
-function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter } {
+/** Only the task list takes a query: `limit` (1-100), `filter` and `teamId` (at most 128 id characters), each at most once, in canonical spelling. */
+function listQuery(url: URL, selected: Route): { limit: number; filter?: PersonalTaskFilter; teamId?: string } {
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
   if (selected.kind === "taskCollaboration" || selected.kind === "taskArtifact") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
@@ -225,15 +229,18 @@ function listQuery(url: URL, selected: Route): { limit: number; filter?: Persona
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
   if (selected.kind !== "tasks") fail("invalid_request");
-  const result: { limit: number; filter?: PersonalTaskFilter } = { limit: 20 };
+  const result: { limit: number; filter?: PersonalTaskFilter; teamId?: string } = { limit: 20 };
   const seen = new Set<string>();
   for (const part of url.search.slice(1).split("&")) {
-    const match = /^(limit|filter)=([A-Za-z0-9]+)$/.exec(part);
+    const match = /^(limit|filter|teamId)=([A-Za-z0-9_-]+)$/.exec(part);
     if (!match || seen.has(match[1]!)) fail("invalid_request");
     seen.add(match[1]!);
     if (match[1] === "limit") {
       if (!/^([1-9][0-9]?|100)$/.test(match[2]!)) fail("invalid_request");
       result.limit = Number(match[2]);
+    } else if (match[1] === "teamId") {
+      if (match[2]!.length > 128) fail("invalid_request");
+      result.teamId = match[2]!;
     } else result.filter = input(personalTaskFilterSchema, match[2]);
   }
   return result;
@@ -418,7 +425,7 @@ export class PersonalHttp {
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
-      const { limit, filter } = listQuery(url, selected);
+      const { limit, filter, teamId } = listQuery(url, selected);
       const body = request.method === "GET" ? undefined : await this.#body(request, selected, userId);
       const taskSchema = personalTaskSchema.refine(value => value.request.userId === userId
         && (!("id" in selected) || value.request.requestId === selected.id));
@@ -444,7 +451,7 @@ export class PersonalHttp {
           const data = input(personalTaskCreateSchema, body);
           return await reply(() => this.service.createTask(userId, data), taskSchema, 201);
         }
-        case "tasks": return await reply(() => filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
+        case "tasks": return await reply(() => teamId !== undefined ? this.service.tasks(userId, limit, filter, teamId) : filter === undefined ? this.service.tasks(userId, limit) : this.service.tasks(userId, limit, filter), z.array(taskSchema).max(limit));
         case "taskSummary": return await reply(() => this.service.taskSummary(userId), personalTaskSummarySchema);
         case "agents": return await reply(async () => { if (this.agents === null) throw new Error("agents unavailable"); return cappedAgents(this.agents(userId), userId); }, personalAgentsSchema);
         case "agentGrants": return await reply(async () => {

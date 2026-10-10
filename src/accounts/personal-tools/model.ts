@@ -126,6 +126,8 @@ export interface PersonalAdmissionInput {
   policy: PersonalTaskPolicy;
   /** Caller scoped, independently of the global source+Agent deduplication key. */
   idempotencyKey: string;
+  /** The explicit team the caller asked for; omitted is a different intent from naming one (it takes part in idempotency). */
+  team?: { teamId: string; revision: number };
 }
 export interface PersonalAccountPin {
   provider: PersonalProvider;
@@ -145,6 +147,12 @@ export interface PersonalTaskRequest {
   createdAt: number;
   revision: number;
   revokedAt: number | null;
+  /** Public summary of the team this task runs under; the full snapshot never leaves the parent. */
+  team?: { ownerAccountId: string; teamId: string; revision: number; name: string } | undefined;
+}
+/** Store-side request: adds the raw team-context envelope (NULL for pre-v17 rows). Never serialize it. */
+export interface PersonalAdmittedRequest extends PersonalTaskRequest {
+  teamContext: string | null;
 }
 /** Parent-captured assignment; tuple equality alone is NOT proof of IPC provenance. */
 export interface PersonalRuntimeAssignment {
@@ -164,7 +172,7 @@ export interface PersonalRuntimeConnectionScope {
   readonly assignment: Readonly<PersonalRuntimeAssignment>;
 }
 /** Trusted-parent-only view. Never serialize as public intake metadata. */
-export interface PersonalAuthoritativeRequest extends PersonalTaskRequest {
+export interface PersonalAuthoritativeRequest extends PersonalAdmittedRequest {
   input: string;
   runtimeAssignment: PersonalRuntimeAssignment | null;
 }

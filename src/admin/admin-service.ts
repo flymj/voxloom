@@ -24,6 +24,8 @@ import {
 } from "./agent-assistant.ts";
 import type { AgentAssistantPort } from "./agent-assistant-port.ts";
 import { renderTeamInstruction } from "../accounts/personal-tools/agent-run.ts";
+import { buildTeamSnapshot } from "../accounts/personal-tools/team-snapshot.ts";
+import { publicCapabilitySummary } from "../accounts/agent-capability.ts";
 import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
@@ -566,13 +568,16 @@ export class AdminService {
   /** The exact team text a run would receive (coordinator and each member), for the Console preview. */
   previewTeam(teamId: string): { coordinator: string; members: Record<string, string> } {
     const team = this.team(teamId);
-    const names: Record<string, string> = {};
-    for (const ref of [team.coordinator, ...team.members.map(member => member.ref)]) {
-      if (ref.ownerAccountId === this.#ownerAccountId) names[`${ref.ownerAccountId}/${ref.agentId}`] = this.#registry.getAgent(ref.agentId)?.displayName ?? ref.agentId;
-    }
+    // Own Agents are read from this account's registry; other accounts' members show only their id (the root preview has the full directory).
+    const snapshot = buildTeamSnapshot(team, ref => {
+      const own = ref.ownerAccountId === this.#ownerAccountId ? this.#registry.getAgent(ref.agentId) : null;
+      return own === null ? { agentRevision: 1, name: ref.agentId, capability: "" }
+        : { agentRevision: own.revision, name: own.displayName, capability: publicCapabilitySummary(own.serviceProfile) };
+    });
+    const render = (role: "coordinator" | "member", self: { ownerAccountId: string; agentId: string }) => renderTeamInstruction({ snapshot, role, self });
     return {
-      coordinator: renderTeamInstruction(team, "coordinator", undefined, names),
-      members: Object.fromEntries(team.members.map(member => [member.ref.agentId, renderTeamInstruction(team, "member", member.role, names)])),
+      coordinator: render("coordinator", team.coordinator),
+      members: Object.fromEntries(team.members.map(member => [member.ref.agentId, render("member", member.ref)])),
     };
   }
 

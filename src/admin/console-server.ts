@@ -70,6 +70,7 @@ import { collectPlatformHealth, type PersonalHealthPort } from "./platform-healt
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
+import { resolveAdmissionTeam } from "../accounts/personal-tools/team-admission.ts";
 import { readSettings } from "../config/settings.ts";
 import { SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
@@ -770,20 +771,20 @@ export async function startAdminConsole(options: {
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         // agent_call may only reach the Agents the initiator can already use.
         callLimits: () => readSettings(options.paths).agentCallLimits,
+        // The task's frozen team (resolved at admission) narrows what its Agents may call; the initiator's usable set is read live.
+        resolveTeam: (userId, agent, ref) => resolveAdmissionTeam({
+          teamsOfFresh: owner => teamResolver.teamsOfFresh(owner),
+          coordinatedEnabledTeams: (owner, agentId) => teamResolver.coordinatedEnabledTeams(owner, agentId),
+          usableAgents: id => resolver.list(id),
+          factsOf: view => {
+            const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 });
+            return definition === null ? undefined : { capabilities: [...definition.capabilityPacks], skills: definition.skills.map(skill => skill.name) };
+          },
+        }, userId, agent, ref),
+        collaborationLink: requestId => publicOrigin === null ? null : `${publicOrigin}/#tasks/${requestId}/collab`,
         agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
           name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
-          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })), parent, teamResolver),
-          // Team limits only tighten the global defaults; teamFor feeds the host-injected team section.
-          limitsFor: parent => { const team = teamResolver.coordinatorTeam(parent.ownerAccountId, parent.agentId); return team === null ? null : { maxChildrenPerTask: team.policy.maxChildrenPerTask, maxDepth: team.policy.maxDepth }; },
-          teamFor: parent => {
-            const coordinated = teamResolver.coordinatorTeam(parent.ownerAccountId, parent.agentId);
-            const member = coordinated === null ? teamResolver.memberTeams(parent)[0] : undefined;
-            const team = coordinated ?? member;
-            if (team === undefined) return null;
-            const names = Object.fromEntries(team.members.map(item => [`${item.ref.ownerAccountId}/${item.ref.agentId}`, agentCatalog.get(item.ref)?.name ?? item.ref.agentId]));
-            return coordinated !== null ? { role: "coordinator" as const, team, names }
-              : { role: "member" as const, team, memberRole: team.members.find(item => item.ref.ownerAccountId === parent.ownerAccountId && item.ref.agentId === parent.agentId)?.role ?? "", names };
-          },
+          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })), { ref: parent.agent, team: parent.team, role: parent.role }),
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.
           a2a: { publicOrigin: publicOrigin ?? null, token: (owner, agentId) => {

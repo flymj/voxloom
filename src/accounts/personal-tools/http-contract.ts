@@ -27,6 +27,8 @@ export interface PersonalTaskCreateInput {
   agent: PersonalRequestAgent;
   input: string;
   idempotencyKey: string;
+  /** Run under this team revision (the Agent must be its coordinator). Omitted: a lone coordinated team is resolved by the host. */
+  team?: { teamId: string; revision: number } | undefined;
 }
 
 /** Parent-private owner API, NOT a shared/model DTO. No Runtime result contract yet. */
@@ -187,7 +189,7 @@ export interface PersonalHttpService {
   cancelAuth(userId: string, sessionId: string): Promise<void>;
   createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView>;
   /** `filter` is passed only when the browser asked for one. The service filters the caller's recent tasks, then applies `limit`. */
-  tasks(userId: string, limit: number, filter?: PersonalTaskFilter): Promise<PersonalTaskView[]>;
+  tasks(userId: string, limit: number, filter?: PersonalTaskFilter, teamId?: string): Promise<PersonalTaskView[]>;
   /** Counts over the caller's most recent {@link SUMMARY_SCAN_LIMIT} tasks. */
   taskSummary(userId: string): Promise<PersonalTaskSummary>;
   task(userId: string, taskId: string): Promise<PersonalTaskView>;
@@ -228,7 +230,8 @@ const taskInput = z.string().min(1).max(65_536).refine(value => value.trim().len
   && value.isWellFormed() && Buffer.byteLength(value, "utf8") <= 65_536
   && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value));
 const agent = z.object({ ownerAccountId: personalUuidSchema, agentId: text(), revision: integer }).strict();
-export const personalTaskCreateSchema = z.object({ agent, input: taskInput, idempotencyKey: text() }).strict() satisfies z.ZodType<PersonalTaskCreateInput>;
+const teamRef = z.object({ teamId: text(128), revision: positive }).strict();
+export const personalTaskCreateSchema = z.object({ agent, input: taskInput, idempotencyKey: text(), team: teamRef.optional() }).strict() satisfies z.ZodType<PersonalTaskCreateInput>;
 export const personalEmptySchema = z.object({}).strict();
 export const personalCallbackSchema = z.object({ callbackUrl: z.string().max(8192).refine(value => !value.includes("\0")) }).strict();
 export const personalResumeSchema = z.object({ expectedRevision: positive }).strict();
@@ -291,6 +294,7 @@ const taskRequest = z.object({
   inputDigest: digest,
   accountPins: z.array(pin).max(2).refine(value => new Set(value.map(item => item.provider)).size === value.length),
   audience: z.literal("private"), createdAt: integer, revision: positive, revokedAt: integer.nullable(),
+  team: z.object({ ownerAccountId: personalUuidSchema, teamId: text(128), revision: positive, name: text(120) }).strict().optional(),
 }).strict() satisfies z.ZodType<PersonalTaskRequest>;
 const selfApproval = z.object({
   approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.enum(["agent_config", "agent_skills"]),

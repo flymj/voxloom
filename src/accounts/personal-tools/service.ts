@@ -39,7 +39,7 @@ import {
 import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
 import type { PrivateModelRoute } from "../private-model-route.ts";
 import type {
-  PersonalAccountView, PersonalProvider, PersonalRequestAgent, PersonalRequestSource, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
+  PersonalAccountView, PersonalAdmittedRequest, PersonalProvider, PersonalRequestAgent, PersonalRequestSource, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
 } from "./model.ts";
 import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
 import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
@@ -57,7 +57,9 @@ import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-pro
 import { A2aCallAdapter } from "./a2a-client.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
-import { AgentCallCoordinator, type CallableAgent } from "./agent-calls.ts";
+import { AgentCallError } from "./agent-call-protocol.ts";
+import { AgentCallCoordinator, type AgentCallParentIdentity, type CallableAgent } from "./agent-calls.ts";
+import { parseTeamContext, roleOf, serializeTeamContext, teamSummary, type TeamContextEnvelope, type TeamSnapshot } from "./team-snapshot.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
 import { AgentArtifactError } from "./agent-artifact-protocol.ts";
@@ -195,6 +197,8 @@ interface Tracked {
   streamLost: boolean;
   finishing: Promise<void> | null;
   replies: number;
+  /** The team-context envelope of the admitted request; null for a pre-v17 row (or before `#start` read it). */
+  teamEnvelope: TeamContextEnvelope | null;
   /** Rehearsal only: the dispatch asked for write capability, which is only valid while the boundary stays verified. */
   rehearsalWrite: boolean;
   /** Executor mode, channel tasks: the opaque private-session key sent with the first dispatch only. Never traced. */
@@ -242,14 +246,19 @@ export interface PersonalToolsServiceOptions {
   invokeAgentSkills?: InvokeAgentSkills;
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
+  /**
+   * Resolves the team of a NEW request at admission (design 2026-10-10 §4.1), synchronously and from a fresh read: the explicit
+   * `team` reference, or (omitted) the initiator's lone enabled team coordinated by `agent`, or null for an ordinary task.
+   * Throws PersonalControlError `team_selection_required` / `team_unavailable`; never returns null for an explicit reference.
+   * Absent: every task is ordinary and an explicit team is refused as unavailable.
+   */
+  resolveTeam?: (userId: string, agent: PersonalRequestAgent, team: { teamId: string; revision: number } | undefined) => TeamSnapshot | null;
+  /** Link to a task's collaboration page for the host-generated team instructions; absent or null: no link line. */
+  collaborationLink?: (requestId: string) => string | null;
   /** The administrator's global agent_call limits, read per use; absent: {@link DEFAULT_AGENT_CALL_LIMITS}. */
   callLimits?: () => { maxChildrenPerTask: number; maxDepth: number };
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
-  agentCalls?: { callableAgents: (userId: string, parent: { ownerAccountId: string; agentId: string }) => Array<CallableAgent>;
-    /** Team limits of a coordinator (only ever tighten the global defaults); absent: global limits. */
-    limitsFor?: (parent: { ownerAccountId: string; agentId: string }) => { maxChildrenPerTask: number | null; maxDepth: number | null } | null;
-    /** The team context injected into this Agent's instructions (coordinator or member); absent/null: none. Host-side, the model cannot alter it. */
-    teamFor?: (parent: { ownerAccountId: string; agentId: string }) => PersonalTeamContext | null;
+  agentCalls?: { callableAgents: (userId: string, parent: AgentCallParentIdentity) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
     a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; allowInsecureLoopback?: boolean; /** Polling cadence override (tests). */ pollMs?: number;
       /** Explicitly configured public origin of this deployment; files for remote Agents go out as download links on it, else inline (<= 8 MiB). */
@@ -437,7 +446,8 @@ export class PersonalToolsService implements PersonalHttpService {
   #channelPublisher: ChannelPublisherPort | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
-  readonly #teamFor: ((parent: { ownerAccountId: string; agentId: string }) => PersonalTeamContext | null) | null;
+  readonly #resolveTeam: NonNullable<PersonalToolsServiceOptions["resolveTeam"]> | null;
+  readonly #collaborationLink: ((requestId: string) => string | null) | null;
   readonly #a2a: A2aCallAdapter | null = null;
   readonly #artifacts: ArtifactStore | null = null;
   readonly #artifactService: AgentArtifactService | null = null;
@@ -453,7 +463,8 @@ export class PersonalToolsService implements PersonalHttpService {
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
     this.#traces = traces;
     this.#isUserEnabled = options.isUserEnabled;
-    this.#teamFor = options.agentCalls?.teamFor ?? null;
+    this.#resolveTeam = options.resolveTeam ?? null;
+    this.#collaborationLink = options.collaborationLink ?? null;
     this.#callLimits = options.callLimits ?? (() => DEFAULT_AGENT_CALL_LIMITS);
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
@@ -523,19 +534,21 @@ export class PersonalToolsService implements PersonalHttpService {
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
       if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
       this.#agentCalls = new AgentCallCoordinator({
-        store: this.#store.collaboration(), callableAgents: callable, globalLimits: this.#callLimits, ...(options.agentCalls.limitsFor === undefined ? {} : { limitsFor: options.agentCalls.limitsFor }), ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
+        store: this.#store.collaboration(), callableAgents: callable, globalLimits: this.#callLimits, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
           issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
         startChild: async ({ userId, parent, callId, target, message, requestId }) => {
-          const entry = callable(userId, parent.agent).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
+          const entry = callable(userId, parent).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
           if (entry === undefined) return fail("NOT_FOUND");
           // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
+          // The child inherits the parent's stored envelope verbatim: no re-resolution, so the team cannot change mid-chain.
+          const teamContext = guarded(() => this.#store.authoritativeRequest(userId, parent.requestId)).teamContext ?? serializeTeamContext(null);
           const view = await this.#admitAndStart(userId, { agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision }, input: message, idempotencyKey: callId },
             data => {
               const policy = this.#resolveAgent(userId, data.agent);
               if (policy === null) fail("UNAVAILABLE");
               return { policy, source: { provider: "agent", connectionScope: `agent:${parent.requestId}`, conversationId: parent.requestId, messageId: callId } };
-            }, undefined, undefined, undefined, { deadlineCapAt: parent.deadlineAt, requestId });
+            }, undefined, undefined, undefined, { deadlineCapAt: parent.deadlineAt, requestId, teamContext });
           // Admitted but not started (gate closed, preparation refused): nothing will ever answer the call.
           if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") return fail("UNAVAILABLE");
           return { childRequestId: view.request.requestId };
@@ -997,7 +1010,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number; requestId?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number; requestId?: string; teamContext?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1011,8 +1024,10 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!parsed.success) fail("INVALID_INPUT");
       const data = parsed.data;
       const { policy, source } = choose(data);
-      const request = this.#store.admitRequest(userId, { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source },
-        undefined, options?.requestId === undefined ? undefined : { requestId: options.requestId });
+      const admission = { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source, ...(data.team === undefined ? {} : { team: data.team }) };
+      // Match first, resolve second: a replay returns the original task with its original team even if the team changed since.
+      const request = this.#store.findAdmitted(userId, admission) ?? this.#store.admitRequest(userId, admission,
+        undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }), teamContext: options?.teamContext ?? this.#teamContextFor(userId, data) });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
       if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
@@ -1027,7 +1042,21 @@ export class PersonalToolsService implements PersonalHttpService {
     return view;
   }
 
-  #start(userId: string, request: PersonalTaskRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number }): void {
+  /** The envelope of a new request: the resolved team snapshot or the explicit "ordinary task" marker. Never downgrades an explicit team. */
+  #teamContextFor(userId: string, data: PersonalTaskCreateInput): string {
+    const resolve = this.#resolveTeam;
+    if (resolve === null) {
+      if (data.team !== undefined) throw new PersonalControlError("team_unavailable", "team resolution is not configured");
+      return serializeTeamContext(null);
+    }
+    let team: TeamSnapshot | null;
+    try { team = resolve(userId, data.agent, data.team); }
+    catch (error) { throw error instanceof PersonalControlError ? error : new PersonalControlError("team_unavailable", "team lookup failed"); }
+    if (team === null && data.team !== undefined) throw new PersonalControlError("team_unavailable", "the requested team did not resolve");
+    try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
+  }
+
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -1060,16 +1089,24 @@ export class PersonalToolsService implements PersonalHttpService {
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, projector: new RunTraceProjector(this.#traceMasks),
       deadlineCapAt: options?.deadlineCapAt ?? null,
-      runRound: 0, producer: null, sink: null,
+      runRound: 0, producer: null, sink: null, teamEnvelope: null,
     };
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
     let input: GenericRunInput;
     try {
-      // A failing team lookup must never block the run: the Agent then simply runs without the team section.
+      // The team comes only from the envelope stored at admission. A malformed one fails the run (UNAVAILABLE); a pre-v17 NULL runs
+      // as before but gets no team section and no agent_call (it is not proof of an ordinary task).
+      tracked.teamEnvelope = parseTeamContext(request.teamContext);
       let teamContext: PersonalTeamContext | null = null;
-      try { teamContext = this.#teamFor?.({ ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }) ?? null; } catch { teamContext = null; }
-      if (teamContext !== null) { try { teamContext = { ...teamContext, limits: this.#callLimits() }; } catch { /* defaults apply */ } }
+      const snapshot = tracked.teamEnvelope?.team ?? null;
+      if (snapshot !== null) {
+        let limits: PersonalTeamContext["limits"];
+        try { limits = this.#callLimits(); } catch { /* defaults apply */ }
+        let deepLink: string | null = null;
+        try { deepLink = this.#collaborationLink?.(request.requestId) ?? null; } catch { /* the link is optional */ }
+        teamContext = { snapshot, role: roleOf(snapshot, request.agent), self: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }, ...(limits === undefined ? {} : { limits }), deepLink };
+      }
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
         agent: request.agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
@@ -1649,7 +1686,11 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** `detail` adds the owner-only operation summaries; list and summary reads never carry them. */
   #view(userId: string, taskId: string, detail = true): PersonalTaskView {
-    const { input, runtimeAssignment: _assignment, ...request } = this.#store.authoritativeRequest(userId, taskId);
+    const { input, runtimeAssignment: _assignment, teamContext, ...stored } = this.#store.authoritativeRequest(userId, taskId);
+    let team: ReturnType<typeof teamSummary> | undefined;
+    // A malformed envelope never hides the task: its history stays readable and only the summary is left out.
+    try { const snapshot = parseTeamContext(teamContext)?.team; if (snapshot) team = teamSummary(snapshot); } catch { /* summary omitted */ }
+    const request: PersonalTaskRequest = { ...stored, ...(team === undefined ? {} : { team }) };
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
     const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
@@ -1681,9 +1722,9 @@ export class PersonalToolsService implements PersonalHttpService {
       })),
     };
   }
-  async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all"): Promise<PersonalTaskView[]> {
+  async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all", teamId?: string): Promise<PersonalTaskView[]> {
     // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
-    const requests = this.#store.listRequests(userId, filter === "all" ? limit : SUMMARY_SCAN_LIMIT);
+    const requests = this.#store.listRequests(userId, filter === "all" ? limit : SUMMARY_SCAN_LIMIT, teamId === undefined ? undefined : { teamId });
     const views = requests.map(request => this.#view(userId, request.requestId, false));
     return filter === "all" ? views : views.filter(view => taskMatchesFilter(view.status, filter)).slice(0, limit);
   }
@@ -1781,7 +1822,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const policy = this.#resolveAgent(userId, request.agent); // Agent revision must still be the admitted one.
       if (policy === null) fail("UNAVAILABLE");
       if (policy.revision !== request.policy.revision) fail("CONFLICT");
-      let current = request;
+      let current: PersonalTaskRequest = request;
       let changed = false;
       for (const pin of request.accountPins) {
         const account = this.#store.accounts(userId).find((a) => a.provider === pin.provider);
@@ -1953,8 +1994,12 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The port one tracked parent hands to the executor (or the in-process capability) for agent_call. */
   #agentCallPort(tracked: Tracked, request?: PersonalTaskRequest) {
     const agent = request?.agent ?? this.#store.readRequest(tracked.userId, tracked.requestId).agent;
+    // No proof of the task's team context (a pre-v17 row): Agent calls are refused rather than falling into the ordinary directory.
+    if (tracked.teamEnvelope === null) return { invoke: async () => { throw new AgentCallError("agent_call_unavailable"); } };
+    const key = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
+    const team = tracked.teamEnvelope.team;
     return this.#agentCalls!.port({
-      userId: tracked.userId, requestId: tracked.requestId, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId },
+      userId: tracked.userId, requestId: tracked.requestId, agent: key, team, role: team === null ? null : roleOf(team, key),
       deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
       isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
     });

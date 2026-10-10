@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PersonalControlError, PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlError, PersonalControlStore, SCHEMA_V16 } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalAdmissionInput, PersonalProvider } from "../src/accounts/personal-tools/model.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
@@ -136,7 +136,7 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
   });
 
-  test.each([1, 2, 3, 17, 18])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([1, 2, 3, 18, 19])("refuses schema version %s without clobbering the database", async (version) => {
     const { store, path } = fixture(); store.close();
     const dbPath = join(path, "control/personal-tools.sqlite");
     const db = new Database(dbPath);
@@ -171,13 +171,13 @@ describe("private SQLite control store", () => {
         FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id));
       INSERT INTO personal_approvals SELECT * FROM old_approvals; DROP TABLE old_approvals;
       CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
-      DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; PRAGMA user_version=4; COMMIT;`);
+      DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4; COMMIT;`);
     expect(() => db.exec("UPDATE personal_approvals SET state='rejected'")).toThrow();
     db.close();
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
     const check = new Database(dbPath);
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 17 });
       expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
       expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
@@ -190,6 +190,64 @@ describe("private SQLite control store", () => {
     reopened.close(); stores.pop();
     const again = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(again);
     expect(again.approvalForOperation(A, bound.requestId, operation.operationId)?.state).toBe("rejected");
+  });
+
+  test("a v16 database migrates to v17: old rows keep a NULL team context, new rows always carry an envelope", () => {
+    const path = root();
+    mkdirSync(join(path, "control"), { mode: 0o700 });
+    const dbPath = join(path, "control", "personal-tools.sqlite");
+    const raw = new Database(dbPath);
+    raw.exec(SCHEMA_V16); chmodSync(dbPath, 0o600);
+    expect(raw.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+    expect(raw.query("SELECT name FROM pragma_table_info('personal_requests') WHERE name='team_context_json'").all()).toEqual([]);
+    const oldId = "33333333-3333-4333-8333-333333333333";
+    raw.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at)
+      VALUES('${oldId}',?,'sk','old-key','{}','{"provider":"web","connectionScope":"s","conversationId":"c","messageId":"m"}','{"ownerAccountId":"${A}","agentId":"assistant","revision":3}','hello','d','{"revision":0,"catalogRevision":1,"actionIds":["a1.workitem.get"]}',1,?)`).run(A, NOW);
+    raw.close();
+    const store = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(store);
+    expect(store.authoritativeRequest(A, oldId).teamContext).toBeNull();
+    const fresh = store.admitRequest(A, input({ idempotencyKey: "new-key" }), NOW);
+    expect(fresh.teamContext).toBe('{"schemaVersion":1,"team":null}');
+    store.close(); stores.pop();
+    const after = new Database(dbPath);
+    try {
+      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 17 });
+      expect(after.query("SELECT request_id,team_context_json FROM personal_requests ORDER BY request_id").all())
+        .toEqual([{ request_id: fresh.requestId, team_context_json: '{"schemaVersion":1,"team":null}' }, { request_id: oldId, team_context_json: null }].sort((a, b) => a.request_id.localeCompare(b.request_id)));
+    } finally { after.close(); }
+    // The fresh v17 schema has the same column.
+    const { path: freshPath } = fixture();
+    const check = new Database(join(freshPath, "control/personal-tools.sqlite"));
+    try { expect(check.query("SELECT name FROM pragma_table_info('personal_requests') WHERE name='team_context_json'").all()).toEqual([{ name: "team_context_json" }]); } finally { check.close(); }
+  });
+
+  test("team context: stored with the admission, kept on replay, findAdmitted matches without inserting, teamId lists roots only", () => {
+    const { store } = fixture();
+    const envelope = (id: string) => JSON.stringify({ schemaVersion: 1, team: { teamId: id } });
+    const first = input({ idempotencyKey: "k1", team: { teamId: "team-1", revision: 2 } });
+    expect(store.findAdmitted(A, first)).toBeNull();
+    const a = store.admitRequest(A, first, NOW, { teamContext: envelope("team-1") });
+    expect(a.teamContext).toBe(envelope("team-1"));
+    // Replay with a different envelope keeps the original; the lazy form is not evaluated on a match.
+    let evaluated = false;
+    expect(store.admitRequest(A, first, NOW, { teamContext: () => { evaluated = true; return envelope("other"); } }).teamContext).toBe(envelope("team-1"));
+    expect(evaluated).toBe(false);
+    expect(store.findAdmitted(A, first)?.requestId).toBe(a.requestId);
+    // Same key, other team / revision / explicit-vs-omitted: CONFLICT.
+    for (const changed of [{ team: { teamId: "team-2", revision: 2 } }, { team: { teamId: "team-1", revision: 3 } }]) {
+      safeError(() => store.findAdmitted(A, { ...first, ...changed }), 409);
+      safeError(() => store.admitRequest(A, { ...first, ...changed }, NOW), 409);
+    }
+    const { team: _omitted, ...withoutTeam } = first;
+    safeError(() => store.findAdmitted(A, withoutTeam), 409);
+    const plain = store.admitRequest(A, input({ idempotencyKey: "k2" }), NOW);
+    const child = store.admitRequest(A, input({ idempotencyKey: "k3", source: { provider: "agent", connectionScope: `agent:${a.requestId}`, conversationId: a.requestId, messageId: "m" } }), NOW, { teamContext: envelope("team-1") });
+    const other = store.admitRequest(A, input({ idempotencyKey: "k4" }), NOW, { teamContext: envelope("team-2") });
+    expect(store.listRequests(A, 10, { teamId: "team-1" }).map(r => r.requestId)).toEqual([a.requestId]);
+    expect(store.listRequests(A, 10, { teamId: "team-2" }).map(r => r.requestId)).toEqual([other.requestId]);
+    expect(store.listRequests(A, 10, { teamId: "none" })).toEqual([]);
+    expect(store.listRequests(A, 10).map(r => r.requestId).sort()).toEqual([a.requestId, plain.requestId, child.requestId, other.requestId].sort());
+    expect(store.listRequests(B, 10, { teamId: "team-1" })).toEqual([]);
   });
 
   test.each(["sentinel", "sqlitex"])("does not initialize an unversioned nonempty database containing %s", async (table) => {
@@ -206,7 +264,7 @@ describe("private SQLite control store", () => {
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 17 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {

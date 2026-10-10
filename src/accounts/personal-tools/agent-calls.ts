@@ -13,6 +13,8 @@ import {
   type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus,
 } from "./agent-call-protocol.ts";
 import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
+import type { TeamRole, TeamSnapshot } from "./team-snapshot.ts";
+import { memberOf } from "./team-snapshot.ts";
 import { PersonalCollaborationError, type AgentCallRecord, type MessagePart, type PersonalCollaborationStore } from "./collaboration-store.ts";
 
 export interface CallableAgent {
@@ -69,13 +71,11 @@ export interface AgentCallOutboundFiles {
 
 export interface AgentCallCoordinatorOptions {
   store: PersonalCollaborationStore;
-  /** `parent` is the calling Agent, so a team can narrow the set; a one-argument function (no team awareness) is fine. */
-  callableAgents: (userId: string, parent: AgentKey) => CallableAgent[];
-  /** Team limits of a coordinator; they can only tighten the global defaults. Null/absent: global limits. */
-  limitsFor?: (parent: AgentKey) => { maxChildrenPerTask: number | null; maxDepth: number | null } | null;
+  /** `parent` carries the calling Agent plus the task's frozen team and role, so the team can narrow the set; a function that ignores them is fine. */
+  callableAgents: (userId: string, parent: AgentCallParentIdentity) => CallableAgent[];
   /** The administrator's global limits (settings `agentCallLimits`), read on every call so a settings change applies at once. Absent: the defaults. */
   globalLimits?: () => { maxChildrenPerTask: number; maxDepth: number };
-  startChild(input: { userId: string; parent: { requestId: string; agent: AgentKey; deadlineAt: number }; callId: string; target: AgentKey; message: string;
+  startChild(input: { userId: string; parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number }; callId: string; target: AgentKey; message: string;
     /** Pre-assigned id the child task must be admitted under (so input grants exist before it runs). */ requestId: string }): Promise<{ childRequestId: string }>;
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
   cancelChild(userId: string, childRequestId: string): Promise<void>;
@@ -84,9 +84,16 @@ export interface AgentCallCoordinatorOptions {
   outboundFiles?: AgentCallOutboundFiles;
   now?: () => number;
 }
-export interface AgentCallParent {
-  userId: string; requestId: string; agent: AgentKey;
+/** Who is calling and under which team: the identity every directory decision is made from. `role` is null exactly when `team` is. */
+export interface AgentCallParentIdentity { agent: AgentKey; team: TeamSnapshot | null; role: TeamRole | null }
+export interface AgentCallParent extends AgentCallParentIdentity {
+  userId: string; requestId: string;
   deadlineAt: () => number; runRound: () => number; isLive: () => boolean;
+}
+/** The member entry of the frozen team that this directory row stands for, when the row's current revision no longer matches it. */
+function changedMember(team: TeamSnapshot | null, agent: CallableAgent): boolean {
+  const member = team === null ? undefined : memberOf(team, agent);
+  return member !== undefined && member.agentRevision !== agent.revision;
 }
 type EarlyEvent = { kind: "question"; question: string } | { kind: "final"; final: "completed" | "failed" | "cancelled"; resultText: string | null; reason: string | null };
 
@@ -131,7 +138,8 @@ export class AgentCallCoordinator {
     switch (operation) {
       case "list": {
         const self = keyOf(parent.agent);
-        const targets = this.#o.callableAgents(parent.userId, parent.agent).filter(agent => keyOf(agent) !== self)
+        // Members whose configuration changed since the task started are not listed (the call itself says why).
+        const targets = this.#callable(parent).filter(agent => keyOf(agent) !== self && !changedMember(parent.team, agent))
           .map(agent => ({ agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), summary: agent.summary.slice(0, 400), max_task_runtime_seconds: agent.maxTaskRuntimeSeconds,
             ...(agent.role === undefined ? {} : { role: agent.role.slice(0, 60) }), ...(agent.whenToCall ? { when_to_call: agent.whenToCall.slice(0, 1000) } : {}),
             ...(agent.expectedOutputs ? { expected_outputs: agent.expectedOutputs.slice(0, 1000) } : {}), ...(agent.suggestedWaitSeconds ? { suggested_wait_seconds: agent.suggestedWaitSeconds } : {}) }));
@@ -204,8 +212,7 @@ export class AgentCallCoordinator {
       const chainId = own?.chainId ?? parent.requestId;
       const depth = (own?.depth ?? 0) + 1;
       const path = own !== null ? [...own.path, targetKey] : [parentKey, targetKey];
-      const team = this.#o.limitsFor?.(parent.agent) ?? null;
-      const limits = effectiveCallLimits(this.#o.globalLimits?.() ?? DEFAULT_AGENT_CALL_LIMITS, team);
+      const limits = effectiveCallLimits(this.#o.globalLimits?.() ?? DEFAULT_AGENT_CALL_LIMITS, parent.team?.policy ?? null);
       if (depth > limits.maxDepth) fail("agent_call_depth_exceeded");
       if (this.#guard(() => store.childCount(parent.requestId)) >= limits.maxChildrenPerTask) fail("agent_call_budget_exceeded");
       if (this.#guard(() => store.chainSize(chainId)) >= AGENT_CALL_LIMITS.maxChainTasks) fail("agent_call_budget_exceeded");
@@ -236,7 +243,7 @@ export class AgentCallCoordinator {
       const childRequestId = randomUUID();
       grantedFor = childRequestId;
       this.#grantInput(revisions, childRequestId, record.callId);
-      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, deadlineAt }, callId: record.callId, target, message, requestId: childRequestId });
+      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, team: parent.team, role: parent.role, deadlineAt }, callId: record.callId, target, message, requestId: childRequestId });
       if (child.childRequestId !== childRequestId) throw new Error("child_request_id_mismatch");
       this.#guard(() => { store.bindChild(record.callId, child.childRequestId, this.#now()); store.transition(record.callId, "running", { now: this.#now() }); });
       this.#replayEarly(record.callId, child.childRequestId);
@@ -341,17 +348,25 @@ export class AgentCallCoordinator {
       callerAgentId: parent.agent.agentId, target, chainId, depth, path, deadlineAt, now: this.#now(), ...(remote ? { childKind: "a2a" as const } : {}) };
   }
 
+  /** The set this parent may call right now. A member without member-to-member permission and a temporary collaborator get none: the roster in their instructions is not a grant. */
+  #callable(parent: AgentCallParent): CallableAgent[] {
+    if (parent.role === "collaborator" || (parent.role === "member" && parent.team?.policy.allowMemberToMember === false)) return [];
+    return this.#o.callableAgents(parent.userId, { agent: parent.agent, team: parent.team, role: parent.role });
+  }
+
   #resolveTarget(parent: AgentCallParent, target: { agent_id: string; owner_account_id?: string }): CallableAgent {
     const userId = parent.userId;
-    const matches = this.#o.callableAgents(userId, parent.agent).filter(agent => agent.agentId === target.agent_id
+    const matches = this.#callable(parent).filter(agent => agent.agentId === target.agent_id
       && (target.owner_account_id === undefined || agent.ownerAccountId === target.owner_account_id));
     if (matches.length === 0) return fail("agent_call_not_permitted");
+    let found: CallableAgent;
     if (matches.length > 1) {
       const mine = matches.filter(agent => agent.ownerAccountId === userId);
       if (mine.length !== 1) return fail("agent_call_invalid_input");
-      return mine[0]!;
-    }
-    return matches[0]!;
+      found = mine[0]!;
+    } else found = matches[0]!;
+    if (changedMember(parent.team, found)) return fail("agent_call_target_changed");
+    return found;
   }
 
   // ------------------------------------------------------------------ wait / cancel
