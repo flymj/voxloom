@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { narrowCallables, TeamResolver, TEAM_CACHE_TTL_MS } from "../src/accounts/agent-teams.ts";
 import { renderTeamInstruction } from "../src/accounts/personal-tools/agent-run.ts";
+import { buildTeamSnapshot, roleOf, type TeamSnapshot } from "../src/accounts/personal-tools/team-snapshot.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { agentTeamCreateSchema } from "../src/domain.ts";
 import { Registry, RevisionConflictError, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
@@ -99,43 +100,117 @@ test("TeamResolver: first enabled coordinated team, member lookup, 5 s cache, fa
   expect(resolver.memberTeams({ ownerAccountId: user, agentId: "a" })).toEqual([]);
 });
 
-test("narrowCallables and renderTeamInstruction are pure over the team", () => {
+/** A frozen snapshot of `team` with deterministic names/capabilities, like the Console builds at admission. */
+const snapshotOf = (team: Parameters<typeof buildTeamSnapshot>[0], names: Record<string, string> = {}): TeamSnapshot =>
+  buildTeamSnapshot(team, r => ({ agentRevision: 1, name: names[r.agentId] ?? r.agentId, capability: `${r.agentId}能力` }));
+const parentOf = (snapshot: TeamSnapshot, agentId: string) => ({ ref: ref(agentId), team: snapshot, role: roleOf(snapshot, ref(agentId)) });
+
+test("narrowCallables and renderTeamInstruction are pure over the snapshot", () => {
   const registry = open(join(tmp("voxloom-teams-pure-"), "registry.sqlite"));
   const team = registry.createTeam({ name: "PM", description: "d", coordinator: ref("c"), members: [member("a", "研究"), member("b", "写作")], policy: { maxChildrenPerTask: 2 }, instructionsAddendum: "ADD\n多行" });
-  const lookup = { coordinatorTeam: (o: string, a: string) => registry.teamsCoordinatedBy(o, a)[0] ?? null, memberTeams: (r: { ownerAccountId: string; agentId: string }) => registry.teamsWithMember(r) };
+  const snapshot = snapshotOf(team, { a: "小研" });
   const all = ["a", "b", "c", "z"].map(agentId => ({ ownerAccountId: U1, agentId, summary: agentId }));
-  expect(narrowCallables(all, ref("c"), lookup).map(x => x.agentId)).toEqual(["a", "b"]); // members ∩ available
-  expect(narrowCallables(all.filter(x => x.agentId !== "b"), ref("c"), lookup).map(x => x.agentId)).toEqual(["a"]);
-  expect(narrowCallables(all, ref("a"), lookup).map(x => x.agentId)).toEqual(["a", "z"]); // other members and the coordinator are hidden
-  expect(narrowCallables(all, ref("z"), lookup)).toEqual(all);
-  const text = renderTeamInstruction(team, "coordinator", undefined, { [`${U1}/a`]: "小研" });
+  expect(narrowCallables(all, parentOf(snapshot, "c")).map(x => x.agentId)).toEqual(["a", "b"]); // members ∩ available
+  expect(narrowCallables(all.filter(x => x.agentId !== "b"), parentOf(snapshot, "c")).map(x => x.agentId)).toEqual(["a"]);
+  // Member-to-member is off: a member gets nothing, and so does a temporary collaborator.
+  expect(narrowCallables(all, parentOf(snapshot, "a"))).toEqual([]);
+  expect(narrowCallables(all, parentOf(snapshot, "z"))).toEqual([]);
+  // No team at all: the set is unchanged.
+  expect(narrowCallables(all, { ref: ref("z"), team: null, role: null })).toEqual(all);
+  const text = renderTeamInstruction({ snapshot, role: "coordinator", self: ref("c") });
   for (const needle of ["团队工作流：PM", "角色「研究」", "小研", "角色「写作」", "data", "artifacts", "handoff", "最多 2 次子调用", "深度最多 2 层", "ADD\n多行"]) expect(text).toContain(needle);
-  expect(renderTeamInstruction(team, "member", "研究")).toBe("你在团队「PM」中担任「研究」：研究职责\n结果和产物交回协调者，不要自行调用其他成员。");
+  expect(text).not.toContain("本次协作记录");
+  expect(renderTeamInstruction({ snapshot, role: "coordinator", self: ref("c"), deepLink: "https://vox.example/#tasks/t1/collab" })).toContain("本次协作记录：https://vox.example/#tasks/t1/collab");
+});
+
+test("member instructions carry the full roster, the member's own role, the hand-back rule and the member-to-member rule", () => {
+  const registry = open(join(tmp("voxloom-teams-member-"), "registry.sqlite"));
+  const team = registry.createTeam({ name: "PM", coordinator: ref("c"), members: [member("a", "研究"), { ...member("b", "写作"), brief: "" }] });
+  const snapshot = snapshotOf(team, { a: "小研", b: "小写", c: "老大" });
+  const text = renderTeamInstruction({ snapshot, role: "member", self: ref("a") });
+  expect(text).toContain("你在团队「PM」中担任「研究」：研究职责");
+  expect(text).toContain("你的角色：成员「研究」");
+  for (const needle of ["协调者：老大", "角色「研究」（你）：小研", "角色「写作」：小写", "职责：b能力" /* an inherited duty shows the capability */, "交回调用你的 Agent", "不要自行调用其他成员"]) expect(text).toContain(needle);
+  const allowed = snapshotOf(registry.updateTeam(team.teamId, 1, { policy: { allowMemberToMember: true } }), { a: "小研" });
+  const allowedText = renderTeamInstruction({ snapshot: allowed, role: "member", self: ref("a") });
+  expect(allowedText).toContain("可以用 agent_call 调用上面的其他团队成员");
+  expect(allowedText).not.toContain("不要自行调用其他成员");
+  const collaborator = renderTeamInstruction({ snapshot, role: "collaborator", self: ref("z") });
+  expect(collaborator).toContain("临时协作");
+  expect(collaborator).toContain("团队「PM」");
+  expect(collaborator).toContain("不要调用其他 Agent");
 });
 
 test("narrowCallables: roster summary keeps capability and team duty apart, both coordinator branches annotate members", () => {
   const registry = open(join(tmp("voxloom-teams-roster-"), "registry.sqlite"));
   const inherit = { ...member("a", "研究"), brief: "" };
   const team = registry.createTeam({ name: "PM", coordinator: ref("c"), members: [inherit, member("b", "写作")] });
-  const lookup = { coordinatorTeam: (o: string, a: string) => registry.teamsCoordinatedBy(o, a)[0] ?? null, memberTeams: (r: { ownerAccountId: string; agentId: string }) => registry.teamsWithMember(r) };
   const all = ["a", "b", "z"].map(agentId => ({ ownerAccountId: U1, agentId, summary: `${agentId}能力` }));
-  const restricted = narrowCallables(all, ref("c"), lookup);
+  const restricted = narrowCallables(all, parentOf(snapshotOf(team), "c"));
   expect(restricted.map(x => [x.agentId, x.summary, x.role])).toEqual([["a", "能力：a能力", "研究"], ["b", "能力：b能力；本队职责：写作职责", "写作"]]);
-  registry.updateTeam(team.teamId, 1, { policy: { restrictCalls: false } });
-  const open_ = narrowCallables(all, ref("c"), lookup);
+  const unrestricted = snapshotOf(registry.updateTeam(team.teamId, 1, { policy: { restrictCalls: false } }));
+  const open_ = narrowCallables(all, parentOf(unrestricted, "c"));
   expect(open_.map(x => x.agentId)).toEqual(["a", "b", "z"]);
   expect(open_[1]).toMatchObject({ summary: "能力：b能力；本队职责：写作职责", role: "写作", whenToCall: "", suggestedWaitSeconds: null });
   expect(open_[2]).toEqual(all[2]!); // a non-member row is untouched
   const long = [{ ownerAccountId: U1, agentId: "b", summary: "长".repeat(500) }];
-  const [row] = narrowCallables(long, ref("c"), lookup);
+  const [row] = narrowCallables(long, parentOf(unrestricted, "c"));
   expect(Array.from(row!.summary).length).toBeLessThanOrEqual(400);
+});
+
+test("member-to-member on: a member gets the other members, never itself, the coordinator or outsiders", () => {
+  const registry = open(join(tmp("voxloom-teams-m2m-"), "registry.sqlite"));
+  const team = registry.createTeam({ name: "PM", coordinator: ref("c"), members: [member("a", "研究"), member("b", "写作")], policy: { allowMemberToMember: true } });
+  const snapshot = snapshotOf(team);
+  const all = ["a", "b", "c", "z"].map(agentId => ({ ownerAccountId: U1, agentId, summary: agentId }));
+  expect(narrowCallables(all, parentOf(snapshot, "a")).map(x => x.agentId)).toEqual(["b"]);
+  expect(narrowCallables(all.filter(x => x.agentId !== "b"), parentOf(snapshot, "a"))).toEqual([]); // intersected with the usable set
+});
+
+test("a member's ordinary task (no team) sees the full directory: membership no longer restricts it (design §8)", () => {
+  const registry = open(join(tmp("voxloom-teams-loosen-"), "registry.sqlite"));
+  registry.createTeam({ name: "PM", coordinator: ref("c"), members: [member("a", "研究"), member("b", "写作")] }); // member-to-member off
+  const all = ["a", "b", "c", "z"].map(agentId => ({ ownerAccountId: U1, agentId, summary: agentId }));
+  expect(narrowCallables(all, { ref: ref("a"), team: null, role: null })).toEqual(all);
 });
 
 test("renderTeamInstruction prints the effective limits: min(team, global, ceiling)", () => {
   const registry = open(join(tmp("voxloom-teams-limits-"), "registry.sqlite"));
   const team = registry.createTeam({ name: "PM", coordinator: ref("c"), members: [member("a", "研究")], policy: { maxChildrenPerTask: 5 } });
-  const text = renderTeamInstruction(team, "coordinator", undefined, {}, { maxChildrenPerTask: 8, maxDepth: 3 });
+  const snapshot = snapshotOf(team);
+  const text = renderTeamInstruction({ snapshot, role: "coordinator", self: ref("c"), limits: { maxChildrenPerTask: 8, maxDepth: 3 } });
   expect(text).toContain("最多 5 次子调用");
   expect(text).toContain("深度最多 3 层");
-  expect(renderTeamInstruction(team, "coordinator")).toContain("深度最多 2 层"); // defaults
+  expect(renderTeamInstruction({ snapshot, role: "coordinator", self: ref("c") })).toContain("深度最多 2 层"); // defaults
+});
+
+test("TeamResolver.teamsOfFresh bypasses the cache and throws on a failed read; coordinatedEnabledTeams lists every enabled coordinated team", async () => {
+  const root = tmp("voxloom-teams-fresh-");
+  const paths = resolvePaths(root);
+  const platform = open(paths.registryDb);
+  const accounts = platform.accounts();
+  const user = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username: "bob", password: "Password-123456" })).user.userId;
+  const resolver = new TeamResolver(paths, accounts, () => 1_000_000);
+  // No tenant registry: nothing to read is "no teams", an unknown / disabled owner is a failure.
+  expect(resolver.teamsOfFresh(user)).toEqual([]);
+  expect(() => resolver.teamsOfFresh("99999999-9999-4999-8999-999999999999")).toThrow();
+  mkdirSync(join(root, "users", user), { recursive: true });
+  const tenant = open(join(root, "users", user, "registry.sqlite"));
+  const coordinator = { ownerAccountId: user, agentId: "c" };
+  const one = tenant.createTeam({ name: "One", coordinator, members: [] });
+  expect(resolver.coordinatedEnabledTeams(user, "c").map(t => t.teamId)).toEqual([one.teamId]);
+  const two = tenant.createTeam({ name: "Two", coordinator, members: [] });
+  tenant.createTeam({ name: "Off", enabled: false, coordinator, members: [] });
+  tenant.createTeam({ name: "Other", coordinator: { ownerAccountId: user, agentId: "x" }, members: [] });
+  // The cached view still has one team, the fresh read sees both enabled ones.
+  expect(resolver.teamsOf(user).length).toBeGreaterThan(0);
+  expect(resolver.coordinatedEnabledTeams(user, "c").map(t => t.teamId)).toEqual([one.teamId, two.teamId]);
+  // An unreadable registry is a thrown failure (never "no teams"), while the cached lookup degrades to nothing.
+  const other = (await accounts.register({ invitationCode: accounts.createInvitation({ maxUses: 9 }).code, username: "carol", password: "Password-123456" })).user.userId;
+  mkdirSync(join(root, "users", other), { recursive: true });
+  writeFileSync(join(root, "users", other, "registry.sqlite"), "this is not a sqlite database");
+  expect(() => resolver.teamsOfFresh(other)).toThrow();
+  expect(resolver.teamsOf(other)).toEqual([]);
+  accounts.setUserEnabled(user, false);
+  expect(() => resolver.teamsOfFresh(user)).toThrow();
 });

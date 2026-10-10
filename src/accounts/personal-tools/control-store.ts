@@ -17,7 +17,7 @@ import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccou
   type PersonalOperationInput, type PersonalOperationView, type PersonalProvider, type PersonalRequestAgent,
   type PersonalRequestSource, type PersonalRevoke, type PersonalRuntimeAssignment, type PersonalTaskPolicy,
   type PersonalRuntimeClaim, type PersonalRuntimeConnectionScope, type PersonalRuntimeFence, type PersonalRuntimeLogicalIds,
-  type PersonalTaskRequest } from "./model.ts";
+  type PersonalAdmittedRequest } from "./model.ts";
 import { PersonalControlError, catalogAction, fail, fields, guarded, integer, next, provider, PROVIDERS, text,
   unavailableCapabilities, uuid, validateAdmission, validateCapabilities, validateIdentity,
   validateOperation, validateRuntime, type FrozenAction } from "./control-validation.ts";
@@ -362,8 +362,14 @@ const MIGRATE_V15_TO_V16 = `${HANDOFF_V16_SCHEMA}
 PRAGMA user_version = 16;
 `;
 // A fresh store takes the final CHECK directly instead of replaying the rebuild.
-const SCHEMA = SCHEMA_V15.replace("source IN ('producer','call_input','call_result','manual')", "source IN ('producer','call_input','call_result','manual','handoff')")
+/** The v16 schema (a fresh store at the time), exported for migration tests only. */
+export const SCHEMA_V16 = SCHEMA_V15.replace("source IN ('producer','call_input','call_result','manual')", "source IN ('producer','call_input','call_result','manual','handoff')")
   .replace("PRAGMA user_version = 15;", "PRAGMA user_version = 16;");
+/** v16 -> v17: the versioned team-context envelope of a request (design 2026-10-10 §4.2). Old rows keep SQL NULL: never backfilled. */
+const MIGRATE_V16_TO_V17 = `ALTER TABLE personal_requests ADD COLUMN team_context_json TEXT;
+PRAGMA user_version = 17;`;
+const NO_TEAM_ENVELOPE = '{"schemaVersion":1,"team":null}';
+const SCHEMA = SCHEMA_V16.replace("PRAGMA user_version = 16;", MIGRATE_V16_TO_V17);
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -419,6 +425,7 @@ interface RequestRow {
   request_id: string; user_id: string; source_key: string; idempotency_key: string; admission_json: string;
   source_json: string; agent_json: string; input: string; input_digest: string; policy_json: string; catalog_revision: number;
   created_at: number; revision: number; revoked_at: number | null; runtime_json: string | null; runtime_run_id: string | null;
+  team_context_json: string | null;
 }
 interface PinRow { request_id: string; user_id: string; provider: PersonalProvider; generation: number | null; identity_json: string | null; }
 interface OperationRow {
@@ -528,7 +535,7 @@ export class PersonalControlStore {
         const database = db;
         database.transaction(() => {
           const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16) fail("UNAVAILABLE");
+          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17) fail("UNAVAILABLE");
           if (version === 4) database.exec(MIGRATE_V4_TO_V5);
           if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
           if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -541,6 +548,7 @@ export class PersonalControlStore {
           if (version >= 4 && version <= 13) database.exec(MIGRATE_V13_TO_V14);
           if (version >= 4 && version <= 14) database.exec(MIGRATE_V14_TO_V15);
           if (version >= 4 && version <= 15) database.exec(MIGRATE_V15_TO_V16);
+          if (version >= 4 && version <= 16) database.exec(MIGRATE_V16_TO_V17);
           if (version === 0) {
             if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
             database.exec(SCHEMA);
@@ -586,7 +594,7 @@ export class PersonalControlStore {
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
         if (version === 4 || version === 5 || version === 6 || version === 7 || version === 8) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 16) fail("UNAVAILABLE");
+        if (version !== 17) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -699,8 +707,8 @@ export class PersonalControlStore {
     if (!pin) fail("CONFLICT");
     return pin;
   }
-  #requestView(row: RequestRow): PersonalTaskRequest {
-    return { requestId: row.request_id, userId: row.user_id, source: JSON.parse(row.source_json) as PersonalRequestSource,
+  #requestView(row: RequestRow): PersonalAdmittedRequest {
+    return { teamContext: row.team_context_json, requestId: row.request_id, userId: row.user_id, source: JSON.parse(row.source_json) as PersonalRequestSource,
       agent: JSON.parse(row.agent_json) as PersonalRequestAgent, policy: JSON.parse(row.policy_json) as PersonalTaskPolicy,
       inputDigest: row.input_digest, accountPins: this.#pins(row.request_id).map(pinView), audience: "private",
       createdAt: row.created_at, revision: row.revision, revokedAt: row.revoked_at };
@@ -1343,20 +1351,35 @@ export class PersonalControlStore {
     });
   }
 
-  /** Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string }): PersonalTaskRequest {
+  /** The stored row an admission matches (same source+Agent or caller key), CONFLICT when it matches with a different intent; null when new. */
+  #matchAdmitted(userId: string, value: ReturnType<typeof validateAdmission>): PersonalAdmittedRequest | null {
+    const matches = this.#db.query<RequestRow, [string, string, string]>(
+      "SELECT * FROM personal_requests WHERE source_key=? OR (user_id=? AND idempotency_key=?)",
+    ).all(value.sourceKey, userId, value.idempotencyKey);
+    if (!matches.length) return null;
+    const row = matches[0]!;
+    if (matches.length !== 1 || row.user_id !== userId || row.admission_json !== value.admission) fail("CONFLICT");
+    return this.#requestView(row);
+  }
+  /** Idempotent lookup without insert: lets the service match first and resolve a new request's team second. */
+  findAdmitted(userId: string, input: PersonalAdmissionInput): PersonalAdmittedRequest | null {
+    return this.#decision(userId, undefined, () => this.#matchAdmitted(userId, validateAdmission(input)));
+  }
+
+  /**
+   * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
+   * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
+   */
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null) }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       const value = validateAdmission(input);
-      const matches = this.#db.query<RequestRow, [string, string, string]>(
-        "SELECT * FROM personal_requests WHERE source_key=? OR (user_id=? AND idempotency_key=?)",
-      ).all(value.sourceKey, userId, value.idempotencyKey);
-      if (matches.length) {
-        const row = matches[0]!;
-        if (matches.length !== 1 || row.user_id !== userId || row.admission_json !== value.admission) fail("CONFLICT");
-        return this.#requestView(row);
-      }
+      const existing = this.#matchAdmitted(userId, value);
+      if (existing !== null) return existing;
       // The source decides the mode, and only a store opened in the same mode may admit it.
       if (isRehearsalSource(value.source) !== this.#rehearsal) fail("INVALID_INPUT");
+      const teamContextOption = options?.teamContext;
+      // New rows always carry an envelope; no team given means "resolved: an ordinary task", never SQL NULL (that is for pre-v17 rows).
+      const teamContext = (typeof teamContextOption === "function" ? teamContextOption() : teamContextOption) ?? NO_TEAM_ENVELOPE;
       const descriptors = value.policy.actionIds.map(catalogAction);
       const providers = [...new Set(descriptors.map((d) => d.provider))].sort();
       const accounts = providers.map((p) => this.#ensureAccount(userId, p));
@@ -1366,9 +1389,9 @@ export class PersonalControlStore {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) fail("INVALID_INPUT");
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
-        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
+        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(value.source),
-          JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time);
+          JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext);
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
         this.#db.query("INSERT INTO personal_request_accounts(request_id,user_id,provider,generation,identity_json) VALUES(?,?,?,?,?)")
@@ -1379,12 +1402,19 @@ export class PersonalControlStore {
       return this.#requestView(this.#request(userId, requestId));
     });
   }
-  readRequest(userId: string, requestId: string): PersonalTaskRequest {
+  readRequest(userId: string, requestId: string): PersonalAdmittedRequest {
     return this.#decision(userId, undefined, () => this.#requestView(this.#request(userId, requestId)));
   }
-  listRequests(userId: string, limit: number): PersonalTaskRequest[] {
+  /** Newest first. `teamId` keeps only root tasks of that team (agent-sourced children of a team run are not listed on their own). */
+  listRequests(userId: string, limit: number, filter?: { teamId?: string }): PersonalAdmittedRequest[] {
     return this.#decision(userId, undefined, () => {
       integer(limit, 1); if (limit > 100) fail("INVALID_INPUT");
+      if (filter?.teamId !== undefined) {
+        const teamId = text(filter.teamId, 128);
+        return this.#db.query<RequestRow, [string, string, number]>(`SELECT * FROM personal_requests WHERE user_id=?
+          AND json_extract(team_context_json,'$.team.teamId')=? AND COALESCE(json_extract(source_json,'$.provider'),'')<>'agent'
+          ORDER BY created_at DESC,request_id ASC LIMIT ?`).all(userId, teamId, limit).map((row) => this.#requestView(row));
+      }
       return this.#db.query<RequestRow, [string, number]>("SELECT * FROM personal_requests WHERE user_id=? ORDER BY created_at DESC,request_id ASC LIMIT ?")
         .all(userId, limit).map((row) => this.#requestView(row));
     });
@@ -1445,7 +1475,7 @@ export class PersonalControlStore {
    * Parent captures the actual connection object, NEVER a browser/worker JSON object. First bound
    * logical IDs are immutable. Capture survives COMMIT uncertainty and cannot switch connections.
    */
-  bindReservedRuntime(handle: PersonalRuntimeClaim, connection: object, logical: PersonalRuntimeLogicalIds, now?: number): PersonalTaskRequest {
+  bindReservedRuntime(handle: PersonalRuntimeClaim, connection: object, logical: PersonalRuntimeLogicalIds, now?: number): PersonalAdmittedRequest {
     const owner = this.#runtimeOwner(handle);
     return this.#decision(owner.userId, now, () => {
       if (!connection || typeof connection !== "object" || isProxy(connection)) fail("INVALID_INPUT");
@@ -1537,7 +1567,7 @@ export class PersonalControlStore {
       this.#moveRuntime(slot, claim, "closed", time);
     });
   }
-  revokeRequest(userId: string, requestId: string, now?: number): PersonalTaskRequest {
+  revokeRequest(userId: string, requestId: string, now?: number): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       const row = this.#request(userId, requestId);
       if (row.revoked_at !== null) return this.#requestView(row);
@@ -1559,7 +1589,7 @@ export class PersonalControlStore {
   clearOpenApprovals(userId: string, requestId: string): void {
     this.#cleanupDecision(userId, undefined, () => { this.#request(userId, requestId); this.#clearApprovals(requestId); });
   }
-  #updatePin(userId: string, requestId: string, expectedRevision: number, p: PersonalProvider, generation: number, revalidate: boolean): PersonalTaskRequest {
+  #updatePin(userId: string, requestId: string, expectedRevision: number, p: PersonalProvider, generation: number, revalidate: boolean): PersonalAdmittedRequest {
     integer(expectedRevision); provider(p); integer(generation, 1);
     const row = this.#request(userId, requestId); this.#live(row);
     // A rehearsal row never holds a real account pin, whatever mode this store is in: pinning would make it a live row.
@@ -1586,11 +1616,11 @@ export class PersonalControlStore {
     return this.#requestView(this.#request(userId, requestId));
   }
   /** First null pin only; atomically makes waiting operations eligible for current-account checks. */
-  bindRequestAccount(userId: string, requestId: string, expectedRequestRevision: number, p: PersonalProvider, generation: number): PersonalTaskRequest {
+  bindRequestAccount(userId: string, requestId: string, expectedRequestRevision: number, p: PersonalProvider, generation: number): PersonalAdmittedRequest {
     return this.#decision(userId, undefined, () => this.#updatePin(userId, requestId, expectedRequestRevision, p, generation, false));
   }
   /** Same subject+organization only. Released operations and consumed approvals are never repinned. */
-  revalidateRequestAccount(userId: string, requestId: string, expectedRequestRevision: number, p: PersonalProvider, generation: number): PersonalTaskRequest {
+  revalidateRequestAccount(userId: string, requestId: string, expectedRequestRevision: number, p: PersonalProvider, generation: number): PersonalAdmittedRequest {
     return this.#decision(userId, undefined, () => this.#updatePin(userId, requestId, expectedRequestRevision, p, generation, true));
   }
 

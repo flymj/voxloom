@@ -8,7 +8,9 @@ import { dirname, join } from "node:path";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { readSettings } from "../../config/settings.ts";
-import type { AgentDefinition, AgentTeam } from "../../domain.ts";
+import type { AgentDefinition } from "../../domain.ts";
+import { CAPABILITY_MISSING_TEXT } from "../agent-capability.ts";
+import type { TeamRole, TeamSnapshot, TeamSnapshotMember } from "./team-snapshot.ts";
 import { DEFAULT_AGENT_CALL_LIMITS, effectiveCallLimits } from "./agent-call-limits.ts";
 import type { GenericRunInput } from "../../runtime/runtime-host.ts";
 import { Registry } from "../../storage/registry.ts";
@@ -36,29 +38,51 @@ export function taskDeliveryHint(source: PersonalRequestSource, destination: Res
   return `Task return context: source=${source.provider}. The host automatically returns public progress, questions and the final response to this task's originating conversation or web task page. The executor's local channel/provisions configuration does not describe this return route. Do not search machines, files or webhooks to reply to the current conversation. ${route} A generated answer is not proof of delivery; only a host delivery receipt proves an extra copy was sent. Distinguish successful actions, failed or pending actions, and answers awaiting clarification. For remote execution, call machines.list and use its exact targetId and configVersion; display names are not IDs. A target lookup failure is not evidence of SSH authentication or network failure.`;
 }
 
-/** Which side of a team this run is on; `names` maps `${ownerAccountId}/${agentId}` to a display name (absent: the id is shown). */
-export interface PersonalTeamContext { role: "coordinator" | "member"; team: AgentTeam; memberRole?: string; names?: Readonly<Record<string, string>>;
-  /** The administrator's global agent_call limits when the run starts; absent: the defaults. */ limits?: { maxChildrenPerTask: number; maxDepth: number } }
+/** The frozen team snapshot of this task and this Agent's side of it; everything the instruction section needs. */
+export interface PersonalTeamContext {
+  snapshot: TeamSnapshot; role: TeamRole; self: { ownerAccountId: string; agentId: string };
+  /** The administrator's global agent_call limits when the run starts; absent: the defaults. */ limits?: { maxChildrenPerTask: number; maxDepth: number };
+  /** Link to the task's collaboration page, when the deployment has a canonical public origin. */ deepLink?: string | null;
+}
 
 const oneLine = (text: string): string => text.replace(/\s+/gu, " ").trim();
+const refKey = (ref: { ownerAccountId: string; agentId: string }): string => `${ref.ownerAccountId}/${ref.agentId}`;
+const identity = (name: string, ref: { ownerAccountId: string; agentId: string }): string => `${name}（agent_id=${ref.agentId}，owner_account_id=${ref.ownerAccountId}）`;
+const factsLine = (member: TeamSnapshotMember): string | null => member.facts === undefined ? null
+  : `能力类型：${member.facts.capabilities.join("、") || "（无）"}；已启用技能：${member.facts.skills.join("、") || "（无）"}`;
 
 /**
- * The host-generated team section (design 2026-10-08 §2.2), appended to the instructions after the Agent's own text so the
- * model cannot edit it. Pure, so the Console previews exactly what a run receives.
+ * The host-generated team section (design 2026-10-10 §4.3), appended to the instructions after the Agent's own text so the
+ * model cannot edit it. Pure, so the Console previews exactly what a run receives. The roster here is information; what the
+ * Agent can actually call is whatever agent_call.list returns.
  */
-export function renderTeamInstruction(team: AgentTeam, role: "coordinator" | "member", memberRole?: string, names: Readonly<Record<string, string>> = {}, limits: { maxChildrenPerTask: number; maxDepth: number } = DEFAULT_AGENT_CALL_LIMITS): string {
-  if (role === "member") {
-    const me = team.members.find(member => member.role === memberRole);
-    return [`你在团队「${team.name}」中担任「${memberRole ?? ""}」${me?.brief ? `：${oneLine(me.brief)}` : "。"}`,
-      team.policy.allowMemberToMember ? "完成后把结果和产物交回调用你的协调者。" : "结果和产物交回协调者，不要自行调用其他成员。"].join("\n");
+export function renderTeamInstruction(context: PersonalTeamContext): string {
+  const { snapshot, role } = context;
+  const link = context.deepLink ? [`本次协作记录：${context.deepLink}`] : [];
+  if (role === "collaborator") {
+    return [`你是为团队「${snapshot.name}」临时协作的 Agent。完成交给你的子任务，把结果和产物交回调用你的 Agent；不要调用其他 Agent。`, ...link].join("\n");
   }
-  const { maxChildrenPerTask: children, maxDepth: depth } = effectiveCallLimits(limits, team.policy);
-  const lines = [`## 团队工作流：${team.name}`, ...(team.description ? [oneLine(team.description)] : []), "",
-    `你是这个团队的协调者，${team.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
-  team.members.forEach((member, index) => {
-    const name = names[`${member.ref.ownerAccountId}/${member.ref.agentId}`] ?? member.ref.agentId;
-    lines.push(`${index + 1}. 角色「${member.role}」 Agent：${name}（agent_id=${member.ref.agentId}，owner_account_id=${member.ref.ownerAccountId}）`,
-      `   职责：${oneLine(member.brief) || "（未填写）"}`, `   何时调用：${oneLine(member.whenToCall) || "（未填写）"}`, `   期望产出：${oneLine(member.expectedOutputs) || "（未填写）"}`,
+  if (role === "member") {
+    const me = snapshot.members.find(member => refKey(member.ref) === refKey(context.self));
+    const lines = [`## 团队协作：${snapshot.name}`, `你在团队「${snapshot.name}」中担任「${me?.role ?? ""}」${me ? `：${oneLine(me.effectiveBrief)}` : "。"}`,
+      `你的角色：成员「${me?.role ?? ""}」。`, "", "团队通讯录：",
+      `- 协调者：${identity(snapshot.coordinator.name, snapshot.coordinator.ref)}；能力：${oneLine(snapshot.coordinator.capability) || CAPABILITY_MISSING_TEXT}`];
+    for (const member of snapshot.members) {
+      lines.push(`- 角色「${member.role}」${refKey(member.ref) === refKey(context.self) ? "（你）" : ""}：${identity(member.name, member.ref)}；职责：${oneLine(member.effectiveBrief)}`);
+    }
+    lines.push("", "结果和产物交回调用你的 Agent（协调者对最终任务负责）。",
+      snapshot.policy.allowMemberToMember
+        ? "互调规则：需要时可以用 agent_call 调用上面的其他团队成员协助，但不要调用协调者，也不要调用团队以外的 Agent；完成后把结果交回调用你的 Agent。"
+        : "互调规则：不要自行调用其他成员；需要其他成员协助时，在结果里说明，由协调者安排。", ...link);
+    return lines.join("\n");
+  }
+  const { maxChildrenPerTask: children, maxDepth: depth } = effectiveCallLimits(context.limits ?? DEFAULT_AGENT_CALL_LIMITS, snapshot.policy);
+  const lines = [`## 团队工作流：${snapshot.name}`, "",
+    `你是这个团队的协调者，${snapshot.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
+  snapshot.members.forEach((member, index) => {
+    lines.push(`${index + 1}. 角色「${member.role}」 Agent：${identity(member.name, member.ref)}`,
+      `   职责：${oneLine(member.effectiveBrief)}`, ...(factsLine(member) === null ? [] : [`   ${factsLine(member)}`]),
+      `   何时调用：${oneLine(member.whenToCall) || "（未填写）"}`, `   期望产出：${oneLine(member.expectedOutputs) || "（未填写）"}`,
       `   建议等待：${member.suggestedWaitSeconds === null ? "按 agent_call.list 给出的 max_task_runtime_seconds 自行设定" : `${member.suggestedWaitSeconds} 秒`}`);
   });
   lines.push("", "调用约定：",
@@ -67,7 +91,8 @@ export function renderTeamInstruction(team: AgentTeam, role: "coordinator" | "me
     "- 需要把某个成员的产物转交给另一个成员（handoff），把它的 revision id 放进下一次调用的 artifacts，并在 message 里说明用途。",
     "- 成员返回 input_required 时先用 agent_call.send_input 回答，答不了再问用户；不要把同一件事重复提交。",
     `- 本团队限额：每个任务最多 ${children} 次子调用，调用深度最多 ${depth} 层。`);
-  if (team.instructionsAddendum.trim() !== "") lines.push("", "团队补充说明：", team.instructionsAddendum);
+  if (snapshot.instructionsAddendum.trim() !== "") lines.push("", "团队补充说明：", snapshot.instructionsAddendum);
+  lines.push(...(link.length === 0 ? [] : ["", ...link]));
   return lines.join("\n");
 }
 
@@ -201,7 +226,7 @@ export function buildPersonalAgentRun(options: {
       requestedCapabilities: options.executorVerified === true ? ["read", "write"] : ["read"],
       instructions: [definition.instructions, PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
         ...(self === undefined ? [] : [selfContextSection(self)]),
-        ...(options.team === undefined ? [] : [renderTeamInstruction(options.team.team, options.team.role, options.team.memberRole, options.team.names, options.team.limits)])],
+        ...(options.team === undefined ? [] : [renderTeamInstruction(options.team)])],
       modelId,
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,

@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { llmGateway } from "@aerie/agent-core";
 import { narrowCallables } from "../src/accounts/agent-teams.ts";
+import { PersonalControlError } from "../src/accounts/personal-tools/control-store.ts";
+import { buildTeamSnapshot } from "../src/accounts/personal-tools/team-snapshot.ts";
+import type { AgentTeam } from "../src/domain.ts";
 import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
@@ -13,7 +16,8 @@ import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts"
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
+import { Database } from "bun:sqlite";
 
 const USER = "11111111-1111-4111-8111-111111111111";
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -95,23 +99,28 @@ async function fixture() {
   let host: RuntimeHost | null = null;
   // The administrator's global limits, injected like the Console does from settings.json; tests may change them mid-run.
   const callLimits = { maxChildrenPerTask: 3, maxDepth: 2 };
-  const teamLookup = {
-    coordinatorTeam: (owner: string, agentId: string) => registry.teamsCoordinatedBy(owner, agentId).find(team => team.enabled) ?? null,
-    memberTeams: (ref: { ownerAccountId: string; agentId: string }) => registry.teamsWithMember(ref).filter(team => team.enabled),
-  };
+  // Mirrors the Console wiring: the explicit team reference, or the lone enabled team the Agent coordinates, is frozen at admission.
+  const snapshotOf = (team: AgentTeam) => buildTeamSnapshot(team, ref => {
+    const name = NAMES.find(n => agents[n].agentId === ref.agentId);
+    return name === undefined ? null : { agentRevision: agents[name].revision, name, capability: `${name} agent` };
+  });
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true, callLimits: () => callLimits,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
-    // Team-aware exactly like the Console wiring, but reading the fixture registry instead of tenant files.
+    resolveTeam: (_userId, agent, ref) => {
+      if (ref !== undefined) {
+        const team = registry.getTeam(ref.teamId);
+        if (team === null || !team.enabled || team.revision !== ref.revision || team.coordinator.agentId !== agent.agentId) throw new PersonalControlError("team_unavailable");
+        return snapshotOf(team);
+      }
+      const coordinated = registry.teamsCoordinatedBy(USER, agent.agentId).filter(team => team.enabled);
+      if (coordinated.length > 1) throw new PersonalControlError("team_selection_required");
+      return coordinated[0] === undefined ? null : snapshotOf(coordinated[0]);
+    },
+    collaborationLink: id => `https://vox.example/#tasks/${id}/collab`,
     agentCalls: { callableAgents: (_userId, parent) => narrowCallables(NAMES.filter(n => !callable.excluded.has(n)).map(n => ({
-      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })), parent, teamLookup),
-      limitsFor: parent => { const team = teamLookup.coordinatorTeam(parent.ownerAccountId, parent.agentId); return team === null ? null : { maxChildrenPerTask: team.policy.maxChildrenPerTask, maxDepth: team.policy.maxDepth }; },
-      teamFor: parent => {
-        const coordinated = teamLookup.coordinatorTeam(parent.ownerAccountId, parent.agentId);
-        if (coordinated !== null) return { role: "coordinator", team: coordinated };
-        const member = teamLookup.memberTeams(parent)[0];
-        return member === undefined ? null : { role: "member", team: member, memberRole: member.members.find(m => m.ref.agentId === parent.agentId)?.role ?? "" };
-      } },
+      ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })),
+      { ref: parent.agent, team: parent.team, role: parent.role }) },
     execution: {
       paths,
       inProcessForTests: { runtime: async () => ({
@@ -129,8 +138,10 @@ async function fixture() {
     generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => { for (const n of NAMES) released.add(n); }, () => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
-  const start = (name: Name) => service.createTask(USER, { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision },
-    input: `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID() });
+  /** `team` runs the task under that team revision (explicit reference); omitted lets the host resolve a lone coordinated team. */
+  const start = (name: Name, options: { team?: AgentTeam } = {}) => service.createTask(USER, { agent: { ownerAccountId: USER, agentId: agents[name].agentId, revision: agents[name].revision },
+    input: `Task for ${name.toLowerCase()}`, idempotencyKey: randomUUID(),
+    ...(options.team === undefined ? {} : { team: { teamId: options.team.teamId, revision: options.team.revision } }) });
   const until = async (id: string, pick: (view: PersonalTaskView) => boolean): Promise<PersonalTaskView> => {
     for (let i = 0; i < 1200; i += 1) { const view = await service.task(USER, id); if (pick(view)) return view; await Bun.sleep(25); }
     throw new Error("timeout: " + (await service.task(USER, id)).status);
@@ -148,7 +159,7 @@ async function fixture() {
   const makeTeam = (coordinator: Name, members: Name[], policy: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => registry.createTeam({
     name: "PM 团队", coordinator: { ownerAccountId: USER, agentId: agents[coordinator].agentId }, policy,
     members: members.map(n => ({ ref: { ownerAccountId: USER, agentId: agents[n].agentId }, role: `角色${n}`, brief: `职责${n}`, whenToCall: `何时${n}`, expectedOutputs: `产出${n}` })), ...extra } as never);
-  return { service, side, agents, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
+  return { root, service, side, agents, callLimits, makeTeam, scripts, finals, hold, released, callable, requests, start, until, untilCall, results, calls };
 }
 
 const target = (f: Awaited<ReturnType<typeof fixture>>, name: Name) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -195,7 +206,7 @@ test("2 replaying the same tool call id starts one child; a different id with th
     replyChild: async () => undefined, cancelChild: async () => undefined,
   });
   const port = coordinator.port({ userId: USER, requestId: "parent-1", agent: { ownerAccountId: USER, agentId: "agent-a" },
-    deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true });
+    deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true, team: null, role: null });
   const context = (toolCallId: string) => ({ toolCallId, signal: new AbortController().signal, deadlineAt: null });
   const args = { target: { agent_id: "agent-b", owner_account_id: USER }, message: REQ };
   const first = await port.invoke("submit", args, context("tool-1"));
@@ -358,7 +369,7 @@ function coordinatorFixture(startChild: (input: { requestId: string; callId: str
     store, callableAgents: () => [{ ownerAccountId: USER, agentId: "child", revision: 1, name: "child", summary: "", maxTaskRuntimeSeconds: 300 }],
     startChild: input => startChild(input), replyChild: async () => undefined, cancelChild: async () => undefined, artifacts,
   });
-  const parent = { userId: USER, requestId: "parent-req", agent: { ownerAccountId: USER, agentId: "parent" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true };
+  const parent = { userId: USER, requestId: "parent-req", agent: { ownerAccountId: USER, agentId: "parent" }, deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true, team: null, role: null };
   const evidence = artifacts.publish({ userId: USER, producerRequestId: "parent-req", kind: "text", name: "evidence", mediaType: "text/plain", content: { text: "E" }, now: Date.now() });
   const submit = () => coordinator.port(parent).invoke("submit", { target: { agent_id: "child", owner_account_id: USER }, message: "m", artifacts: [evidence.revisionId] },
     { toolCallId: "tc-1", signal: new AbortController().signal, deadlineAt: null });
@@ -402,14 +413,16 @@ test("12 a child that fails to start leaves no grant behind, and a child admitte
 
 test("T1 restricted coordinator: lists only members with role fields, may call a member, is refused a non-member", async () => {
   const f = await fixture();
-  f.makeTeam("ALPHA", ["BETA", "GAMMA"], { restrictCalls: true });
+  const team = f.makeTeam("ALPHA", ["BETA", "GAMMA"], { restrictCalls: true });
   f.scripts.ALPHA = [
     { tool: "list", args: {} },
     { tool: "call", args: { target: target(f, "BETA"), message: REQ } },
     { tool: "call", args: { target: target(f, "DELTA"), message: REQ } },
   ];
   f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT";
-  const aId = (await f.start("ALPHA")).request.requestId;
+  const started = await f.start("ALPHA", { team });
+  expect(started.request.team).toEqual({ ownerAccountId: USER, teamId: team.teamId, revision: team.revision, name: "PM 团队" });
+  const aId = started.request.requestId;
   await f.until(aId, v => v.status === "completed");
   const [list, called, refused] = f.results("ALPHA");
   const targets = JSON.parse(list!).output.targets as Array<Record<string, unknown>>;
@@ -417,6 +430,17 @@ test("T1 restricted coordinator: lists only members with role fields, may call a
   expect(targets.find(t => t.name === "BETA")).toMatchObject({ role: "角色BETA", summary: "能力：BETA agent；本队职责：职责BETA", when_to_call: "何时BETA", expected_outputs: "产出BETA" });
   expect(called).toContain("B-RESULT");
   expect(refused).toContain("agent_call_not_permitted");
+}, 60_000);
+
+test("T1 the lone enabled team an Agent coordinates is resolved when the request names none; the task then runs under it", async () => {
+  const f = await fixture();
+  const team = f.makeTeam("ALPHA", ["BETA"], { restrictCalls: true });
+  f.scripts.ALPHA = [{ tool: "list", args: {} }];
+  const started = await f.start("ALPHA");
+  expect(started.request.team).toMatchObject({ teamId: team.teamId, revision: team.revision });
+  await f.until(started.request.requestId, v => v.status === "completed");
+  const targets = JSON.parse(f.results("ALPHA")[0]!).output.targets as Array<{ name: string }>;
+  expect(targets.map(t => t.name)).toEqual(["BETA"]);
 }, 60_000);
 
 test("T1 a non-coordinator Agent keeps the full set and gets no role fields", async () => {
@@ -430,44 +454,167 @@ test("T1 a non-coordinator Agent keeps the full set and gets no role fields", as
   expect(targets.every(t => t.role === undefined)).toBe(true);
 }, 60_000);
 
-test("T1 member-to-member is refused unless the team allows it; the coordinator stays hidden from members too", async () => {
+test("T1 a member's ordinary task (no team) sees the full directory: membership no longer restricts it", async () => {
   const f = await fixture();
   f.makeTeam("ALPHA", ["BETA", "GAMMA"], { allowMemberToMember: false });
+  f.scripts.BETA = [{ tool: "list", args: {} }, { tool: "call", args: { target: target(f, "DELTA"), message: REQ } }];
+  f.finals.DELTA = "D-RESULT";
+  const started = await f.start("BETA");
+  expect(started.request.team).toBeUndefined(); // BETA coordinates nothing: an ordinary task
+  await f.until(started.request.requestId, v => v.status === "completed");
+  const [list, called] = f.results("BETA");
+  expect((JSON.parse(list!).output.targets as Array<{ name: string }>).map(t => t.name).sort()).toEqual(["ALPHA", "DELTA", "GAMMA"]);
+  expect(called).toContain("D-RESULT");
+}, 60_000);
+
+test("T1 member-to-member off: a member's list is empty and every call is refused, whatever the target", async () => {
+  const f = await fixture();
+  const team = f.makeTeam("ALPHA", ["BETA", "GAMMA"], { allowMemberToMember: false });
   f.scripts.BETA = [{ tool: "list", args: {} }, { tool: "call", args: { target: target(f, "GAMMA"), message: REQ } }, { tool: "call", args: { target: target(f, "DELTA"), message: REQ } }];
   f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
-  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-DONE"; f.finals.DELTA = "D-RESULT";
-  const aId = (await f.start("ALPHA")).request.requestId;
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-DONE";
+  const aId = (await f.start("ALPHA", { team })).request.requestId;
   await f.until(aId, v => v.status === "completed");
   const [list, gamma, delta] = f.results("BETA");
-  expect((JSON.parse(list!).output.targets as Array<{ name: string }>).map(t => t.name)).toEqual(["DELTA"]);
+  expect(JSON.parse(list!).output.targets).toEqual([]);
   expect(gamma).toContain("agent_call_not_permitted");
-  expect(delta).toContain("D-RESULT");
+  expect(delta).toContain("agent_call_not_permitted");
+  expect(f.requests.get("DELTA")).toBeUndefined();
+}, 60_000);
+
+test("T1 member-to-member on: a member lists and calls the other members only, and the child inherits the team", async () => {
+  const f = await fixture();
+  const team = f.makeTeam("ALPHA", ["BETA", "GAMMA"], { allowMemberToMember: true });
+  f.scripts.BETA = [{ tool: "list", args: {} }, { tool: "call", args: { target: target(f, "GAMMA"), message: REQ } }, { tool: "call", args: { target: target(f, "DELTA"), message: REQ } }];
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-DONE"; f.finals.GAMMA = "G-RESULT";
+  const aId = (await f.start("ALPHA", { team })).request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  const [list, gamma, delta] = f.results("BETA");
+  expect((JSON.parse(list!).output.targets as Array<{ name: string }>).map(t => t.name)).toEqual(["GAMMA"]);
+  expect(gamma).toContain("G-RESULT");
+  expect(delta).toContain("agent_call_not_permitted");
+  // Both internal children carry the same frozen team (inherited, not re-resolved).
+  const [ab] = f.calls(aId);
+  const [bg] = f.calls(ab!.childRequestId!);
+  expect((await f.service.task(USER, ab!.childRequestId!)).request.team).toMatchObject({ teamId: team.teamId, revision: team.revision });
+  expect((await f.service.task(USER, bg!.childRequestId!)).request.team).toMatchObject({ teamId: team.teamId, revision: team.revision });
+}, 60_000);
+
+test("T1 a non-member the coordinator calls (unrestricted team) is a temporary collaborator: no agent_call of its own", async () => {
+  const f = await fixture();
+  const team = f.makeTeam("ALPHA", ["BETA"], { restrictCalls: false });
+  f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "DELTA"), message: REQ } }];
+  f.scripts.DELTA = [{ tool: "list", args: {} }, { tool: "call", args: { target: target(f, "GAMMA"), message: REQ } }];
+  f.finals.ALPHA = "A-DONE"; f.finals.DELTA = "D-DONE";
+  const aId = (await f.start("ALPHA", { team })).request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  const [list, refused] = f.results("DELTA");
+  expect(JSON.parse(list!).output.targets).toEqual([]);
+  expect(refused).toContain("agent_call_not_permitted");
+  const instructions = JSON.stringify(f.requests.get("DELTA")![0]!.messages);
+  expect(instructions).toContain("临时协作");
+  expect(instructions).not.toContain("团队工作流");
+}, 60_000);
+
+test("T1 a member whose configuration changed after admission is not listed and cannot be called: agent_call_target_changed", async () => {
+  const f = await fixture();
+  const team = f.makeTeam("ALPHA", ["BETA", "GAMMA"], { restrictCalls: true });
+  f.hold.ALPHA = 400; // the model answers after the definition changed below
+  f.scripts.ALPHA = [{ tool: "list", args: {} }, { tool: "call", args: { target: target(f, "BETA"), message: REQ } }, { tool: "call", args: { target: target(f, "GAMMA"), message: REQ } }];
+  f.finals.GAMMA = "G-RESULT";
+  const aId = (await f.start("ALPHA", { team })).request.requestId;
+  f.agents.BETA.revision += 1; // the live directory now reports BETA's new revision; the frozen team still names the old one
+  await f.until(aId, v => v.status === "completed");
+  const [list, changed, ok] = f.results("ALPHA");
+  expect((JSON.parse(list!).output.targets as Array<{ name: string }>).map(t => t.name)).toEqual(["GAMMA"]);
+  expect(changed).toMatch(/agent_call_target_changed|成员配置已更新/);
+  expect(ok).toContain("G-RESULT");
 }, 60_000);
 
 test("T1 team maxChildrenPerTask tightens the budget: the second child is agent_call_budget_exceeded", async () => {
   const f = await fixture();
-  f.makeTeam("ALPHA", ["BETA", "GAMMA"], { maxChildrenPerTask: 1 });
+  const team = f.makeTeam("ALPHA", ["BETA", "GAMMA"], { maxChildrenPerTask: 1 });
   f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }, { tool: "call", args: { target: target(f, "GAMMA"), message: REQ } }];
   f.finals.BETA = "B-RESULT";
-  const aId = (await f.start("ALPHA")).request.requestId;
+  const aId = (await f.start("ALPHA", { team })).request.requestId;
   await f.until(aId, v => v.status === "completed");
   const [first, second] = f.results("ALPHA");
   expect(first).toContain("B-RESULT");
   expect(second).toContain("agent_call_budget_exceeded");
 }, 60_000);
 
-test("T1 the coordinator's run input carries the rendered team section; a member's carries its role note", async () => {
+// Targets alternate on purpose: the Runtime ends a run that repeats the same tool observation three times (repeated_tool_observation_after_feedback),
+// which has nothing to do with the call limits.
+test("T1 four successful calls under a global limit of 6 all go through and the root task completes", async () => {
   const f = await fixture();
-  f.makeTeam("ALPHA", ["BETA"], {}, { instructionsAddendum: "ADDENDUM-VERBATIM" });
+  f.callLimits.maxChildrenPerTask = 6;
+  const team = f.makeTeam("ALPHA", ["BETA", "GAMMA"], { restrictCalls: true });
+  f.scripts.ALPHA = [0, 1, 2, 3].map(i => ({ tool: "call" as const, args: { target: target(f, i % 2 === 0 ? "BETA" : "GAMMA"), message: `${REQ} ${i}` } }));
+  f.finals.ALPHA = "A-DONE"; f.finals.BETA = "B-RESULT"; f.finals.GAMMA = "G-RESULT";
+  const aId = (await f.start("ALPHA", { team })).request.requestId;
+  const done = await f.until(aId, v => v.status === "completed" || v.status === "failed");
+  expect(done.status).toBe("completed");
+  expect(f.results("ALPHA")).toHaveLength(4);
+  for (const result of f.results("ALPHA")) expect(result).toMatch(/B-RESULT|G-RESULT/);
+  expect(f.calls(aId).map(c => c.state)).toEqual(["completed", "completed", "completed", "completed"]);
+}, 90_000);
+
+test("T1 the coordinator's run input carries the rendered team section; a member's carries the roster and its role note", async () => {
+  const f = await fixture();
+  const team = f.makeTeam("ALPHA", ["BETA"], {}, { instructionsAddendum: "ADDENDUM-VERBATIM" });
   f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
-  const aId = (await f.start("ALPHA")).request.requestId;
+  const started = await f.start("ALPHA", { team });
+  const aId = started.request.requestId;
   await f.until(aId, v => v.status === "completed");
   const coordinator = JSON.stringify(f.requests.get("ALPHA")![0]!.messages);
   expect(coordinator).toContain("团队工作流：PM 团队");
   expect(coordinator).toContain("角色「角色BETA」");
   expect(coordinator).toContain("ADDENDUM-VERBATIM");
+  expect(coordinator).toContain(`本次协作记录：https://vox.example/#tasks/${aId}/collab`);
   const member = JSON.stringify(f.requests.get("BETA")![0]!.messages);
   expect(member).toContain("你在团队「PM 团队」中担任「角色BETA」：职责BETA");
+  expect(member).toContain("协调者：ALPHA");
   expect(member).toContain("不要自行调用其他成员");
-  expect(JSON.stringify(f.requests.get("BETA")![0]!.messages)).not.toContain("团队工作流");
+  expect(member).not.toContain("团队工作流");
+}, 60_000);
+
+test("T1 AgentCallCoordinator: a temporary collaborator gets no targets and every call is refused, without consulting the directory", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-collab-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
+  let consulted = 0;
+  const coordinator = new AgentCallCoordinator({
+    store: control.collaboration(), callableAgents: () => { consulted += 1; return [{ ownerAccountId: USER, agentId: "b", revision: 1, name: "B", summary: "", maxTaskRuntimeSeconds: 300 }]; },
+    startChild: async () => ({ childRequestId: randomUUID() }), replyChild: async () => undefined, cancelChild: async () => undefined,
+  });
+  const team = buildTeamSnapshot({ teamId: randomUUID(), name: "T", description: "", enabled: true, coordinator: { ownerAccountId: USER, agentId: "lead" }, members: [], policy: { restrictCalls: true, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: false },
+    instructionsAddendum: "", revision: 1, createdAt: 0, updatedAt: 0 }, ref => ({ agentRevision: 1, name: ref.agentId, capability: "" }));
+  const port = coordinator.port({ userId: USER, requestId: "p", agent: { ownerAccountId: USER, agentId: "z" }, team, role: "collaborator",
+    deadlineAt: () => Date.now() + 60_000, runRound: () => 1, isLive: () => true });
+  const context = { toolCallId: "t", signal: new AbortController().signal, deadlineAt: null };
+  expect(await port.invoke("list", {}, context)).toEqual({ targets: [] });
+  await expect(port.invoke("submit", { target: { agent_id: "b", owner_account_id: USER }, message: REQ }, context)).rejects.toMatchObject({ code: "agent_call_not_permitted" });
+  expect(consulted).toBe(0);
+});
+
+test("T1 a pre-v17 request (NULL team context) runs but cannot use agent_call: it is not an ordinary task", async () => {
+  const f = await fixture();
+  const key = randomUUID();
+  const agent = { ownerAccountId: USER, agentId: f.agents.ALPHA.agentId, revision: f.agents.ALPHA.revision };
+  // Admit the row exactly as the service would, then strip the envelope the way an old store left it.
+  const legacy = f.side.admitRequest(USER, { agent, input: "Task for alpha", idempotencyKey: key, policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] },
+    source: { provider: "web", connectionScope: `web:${USER}`, conversationId: USER, messageId: createHash("sha256").update(key).digest("hex") } });
+  const raw = new Database(join(f.root, "control/personal-tools.sqlite"));
+  try { raw.exec(`UPDATE personal_requests SET team_context_json=NULL WHERE request_id='${legacy.requestId}'`); } finally { raw.close(); }
+  f.scripts.ALPHA = [{ tool: "list", args: {} }, { tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
+  const replayed = await f.service.createTask(USER, { agent, input: "Task for alpha", idempotencyKey: key });
+  expect(replayed.request.requestId).toBe(legacy.requestId);
+  expect(replayed.request.team).toBeUndefined();
+  await f.until(legacy.requestId, v => v.status === "completed");
+  const [list, call] = f.results("ALPHA");
+  expect(list).toMatch(/agent_call_unavailable|不能调用其他 Agent/);
+  expect(call).toMatch(/agent_call_unavailable|不能调用其他 Agent/);
+  expect(f.calls(legacy.requestId)).toEqual([]);
+  expect(f.requests.get("BETA")).toBeUndefined();
 }, 60_000);

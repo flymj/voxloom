@@ -10,13 +10,17 @@ const ERRORS = {
   NOT_FOUND: { status: 404, message: "Personal control resource not found." },
   CONFLICT: { status: 409, message: "Personal control operation conflicts with current state." },
   UNAVAILABLE: { status: 503, message: "Personal control operation unavailable." },
+  /** The Agent coordinates several enabled teams and the request named none (design 2026-10-10 §4.1). */
+  team_selection_required: { status: 409, message: "The Agent coordinates several teams; choose one." },
+  /** The named team (or the team lookup itself) cannot be used now; never downgraded to an ordinary task. */
+  team_unavailable: { status: 409, message: "The team is unavailable." },
 } as const;
 /** Never expose SQL, identifiers, filesystem paths or callback errors. */
 export class PersonalControlError extends Error {
   readonly status: number;
   readonly code: keyof typeof ERRORS;
-  constructor(code: keyof typeof ERRORS) {
-    super(ERRORS[code].message);
+  constructor(code: keyof typeof ERRORS, detail?: string) {
+    super(detail ?? ERRORS[code].message);
     this.name = "PersonalControlError";
     this.code = code;
     this.status = ERRORS[code].status;
@@ -110,7 +114,8 @@ export function unavailableCapabilities(p: PersonalProvider, reason: string): Pe
   return capabilityIds(p).map((id) => ({ id, ready: false, reason }));
 }
 export function validateAdmission(value: unknown) {
-  const obj = fields(value, ["source", "agent", "input", "policy", "idempotencyKey"]);
+  const hasTeam = value !== null && typeof value === "object" && Object.hasOwn(value, "team");
+  const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
   const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId"]);
   if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a") fail("INVALID_INPUT");
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
@@ -124,7 +129,13 @@ export function validateAdmission(value: unknown) {
   const policy = { revision: integer(policyObj.revision), catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds };
   if (typeof obj.input !== "string" || !obj.input.trim() || !obj.input.isWellFormed()
     || Buffer.byteLength(obj.input, "utf8") > 65_536 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(obj.input)) fail("INVALID_INPUT");
-  const validated = { source, agent, input: obj.input, policy, idempotencyKey: text(obj.idempotencyKey) };
+  // The explicit team reference is part of the immutable intent: omitted and explicit (or a different revision) never match on replay.
+  let team: { teamId: string; revision: number } | undefined;
+  if (hasTeam) {
+    const t = fields(obj.team, ["teamId", "revision"]);
+    team = { teamId: text(t.teamId, 128), revision: integer(t.revision, 1) };
+  }
+  const validated = { source, agent, input: obj.input, policy, idempotencyKey: text(obj.idempotencyKey), ...(team === undefined ? {} : { team }) };
   return { ...validated, digest: createHash("sha256").update(obj.input, "utf8").digest("hex"), admission: JSON.stringify(validated),
     // Exclude Agent revision: source redelivery under a revised Agent must conflict.
     sourceKey: JSON.stringify([source.provider, source.connectionScope, source.conversationId, source.messageId, agent.ownerAccountId, agent.agentId]) };

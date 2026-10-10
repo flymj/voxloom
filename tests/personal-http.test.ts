@@ -148,6 +148,8 @@ test("routes every typed internal operation exactly once, using only cookie iden
     [tasks + "?filter=attention", "GET", undefined, "tasks", [20, "attention"], 200],
     [tasks + "?filter=all&limit=5", "GET", undefined, "tasks", [5, "all"], 200],
     [tasks + "?limit=5&filter=done", "GET", undefined, "tasks", [5, "done"], 200],
+    [tasks + "?teamId=0d6f1c6e-1111-4222-8333-444444444444", "GET", undefined, "tasks", [20, undefined, "0d6f1c6e-1111-4222-8333-444444444444"], 200],
+    [tasks + "?filter=done&teamId=team_1&limit=7", "GET", undefined, "tasks", [7, "done", "team_1"], 200],
     [tasks + "/summary", "GET", undefined, "taskSummary", [], 200],
     [tasks + `/${taskId}`, "GET", undefined, "task", [taskId], 200],
     [tasks + `/${taskId}/resume`, "POST", { expectedRevision: 3 }, "resumeTask", [taskId, 3], 200],
@@ -1036,4 +1038,40 @@ test("schedules: POST needs the exact Origin and the account marker; nothing cha
 test("schedules: without a schedules port the routes answer 503", async () => {
   const f = await fixture();
   expect((await response(f.http, request(f.alice, schedules))).status).toBe(503);
+});
+
+test("task list accepts one teamId (at most 128 id characters); the create body takes a strict team reference", async () => {
+  const f = await fixture();
+  for (const query of ["?teamId=", "?teamId=a&teamId=b", "?teamId=bad%20id", "?teamId=" + "a".repeat(129), "?teamID=x", "?teamId=a/b"]) {
+    expect((await response(f.http, request(f.alice, tasks + query))).status).toBe(400);
+  }
+  expect((await response(f.http, request(f.alice, tasks + "?teamId=" + "a".repeat(128)))).status).toBe(200);
+  const body = input(f.bob.user.userId);
+  const team = { teamId: "0d6f1c6e-1111-4222-8333-444444444444", revision: 3 };
+  const before = f.calls.length;
+  expect((await response(f.http, request(f.alice, tasks, "POST", { ...body, team }))).status).toBe(201);
+  expect(f.calls.slice(before)).toEqual([{ method: "createTask", args: [f.alice.user.userId, { ...body, team }] }]);
+  for (const bad of [{ ...team, extra: 1 }, { teamId: team.teamId }, { ...team, revision: 0 }, { ...team, teamId: "" }, "team"]) {
+    expect((await response(f.http, request(f.alice, tasks, "POST", { ...body, team: bad }))).status).toBe(400);
+  }
+});
+
+test("team admission failures map to fixed 409 codes and the public task request may carry the team summary only", async () => {
+  const f = await fixture();
+  for (const code of ["team_selection_required", "team_unavailable"] as const) {
+    f.recorder.reply = call => { if (call.method === "createTask") throw new PersonalControlError(code, "SECRET-DETAIL /home/x"); return undefined; };
+    const result = await response(f.http, request(f.alice, tasks, "POST", input(f.bob.user.userId)));
+    expect(result.status).toBe(409);
+    const text = await result.text();
+    expect(JSON.parse(text).code).toBe(code);
+    expect(text).not.toContain("SECRET-DETAIL");
+  }
+  const team = { ownerAccountId: f.alice.user.userId, teamId: "t-1", revision: 2, name: "PM" };
+  f.recorder.reply = call => call.method === "task" ? { ...f.task, request: { ...f.task.request, team } } : undefined;
+  const ok = await response(f.http, request(f.alice, tasks + `/${taskId}`));
+  expect(ok.status).toBe(200);
+  expect((await ok.json() as { request: { team: unknown } }).request.team).toEqual(team);
+  // A leaked snapshot field is rejected by the strict response schema, never forwarded.
+  f.recorder.reply = call => call.method === "task" ? { ...f.task, request: { ...f.task.request, team: { ...team, members: [] } } } : undefined;
+  expect((await response(f.http, request(f.alice, tasks + `/${taskId}`))).status).toBe(503);
 });

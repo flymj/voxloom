@@ -128,6 +128,8 @@ async function fixture(options: { scripts: Partial<Record<Name, Script>>; finals
   let host: RuntimeHost | null = null;
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
+    // The scenario was written against the former default of 3 child calls per task; pin it so the budget case stays meaningful.
+    callLimits: () => ({ maxChildrenPerTask: 3, maxDepth: 2 }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     agentCalls: { callableAgents: () => NAMES.map(n => ({ ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: DISPLAY[n], summary: SUMMARY[n], maxTaskRuntimeSeconds: 300 })) },
     execution: {
