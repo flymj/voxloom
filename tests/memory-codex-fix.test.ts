@@ -15,7 +15,7 @@ import { ForegroundMemoryInjection, MEMORY_SECTIONS_SLOT, planForegroundMemory }
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 import type { CodingTaskRecord } from "../src/coding/task-model.ts";
 import type { WorkspaceStore } from "../src/workspaces/workspace-store.ts";
-import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { disposeDispatchFixtures, makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
 /**
  * Regressions for the Codex implementation review of W0–M6
@@ -58,7 +58,10 @@ function workspaceDump(store: WorkspaceStore): string {
 // Digest tests pin the wall clock to the scenario's day (lifecycle writes read it).
 let clock: ReturnType<typeof spyOn> | undefined;
 function pinClock() { clock = spyOn(Date, "now").mockImplementation(() => at); }
-afterEach(() => { clock?.mockRestore(); clock = undefined; });
+afterEach(async () => {
+  try { await disposeDispatchFixtures(); }
+  finally { clock?.mockRestore(); clock = undefined; }
+});
 
 // ---- B1: forget while the digest send is in flight ----
 
