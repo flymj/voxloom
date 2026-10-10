@@ -8,7 +8,7 @@ import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentDefinition } from "../../domain.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { accountNeededText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, PENDING_BINDING_TEXT, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, PENDING_BINDING_TEXT, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { PersonalControlError } from "./control-store.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
@@ -100,7 +100,7 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string> }
 /** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
 interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
 const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
@@ -306,7 +306,9 @@ export class ChannelTaskCoordinator {
       requestId = view.request.requestId;
     } catch (error) {
       const code = error instanceof PersonalControlError ? error.code : null;
-      return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : "service_unavailable");
+      // An Agent that coordinates several teams cannot be started without a choice, and chat has no way to make it.
+      return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : code === "team_selection_required" ? "team_selection_required"
+        : code === "team_unavailable" ? "team_unavailable" : "service_unavailable");
     }
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId: who.userId, requestId });
     this.#step(who.userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
@@ -325,7 +327,7 @@ export class ChannelTaskCoordinator {
     if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), ...this.#modeFor(intake, userId, requestId) });
   }
 
   /**
@@ -438,6 +440,7 @@ export class ChannelTaskCoordinator {
     }
     // A workbench conversation shows the running state and the approval cards; checked on every pass, not only on a change.
     if (w.intake.provider === "workbench") await this.#workbenchLive(w, outcome.status);
+    if (outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
       return false;
@@ -558,6 +561,35 @@ export class ChannelTaskCoordinator {
     if (terminal && this.#preview(w)) this.#closePreview(w.streamId);
     w.last = status;
     return terminal;
+  }
+
+  /**
+   * A member sub-task (agent_call child) of a running task needs the owner: tell the sender once per (child task, kind). The text
+   * names the sub-task and carries its id, because the owner acts on the child itself (reply, approve or reject there). Always a
+   * text delivery, in every mode and also for Workbench: its interactive approval cards are keyed to the root task's intake and
+   * decision path, so a child approval is announced as a notice and decided in the Console.
+   */
+  #childHint(w: Watch, child: NonNullable<Awaited<ReturnType<ChannelTaskCoordinatorPorts["tasks"]["channelTaskOutcome"]>>["child"]>, usedPersonalData: boolean): void {
+    const what: DeliveryContentKind = child.attention === "reply" ? "question" : child.attention === "confirm" ? "approval_needed" : "account_needed";
+    const dedupeKey = `child:${child.taskId}:${what}`;
+    if (w.childHinted.has(dedupeKey)) return;
+    const text = child.attention === "reply" ? childQuestionText(child.agentName, child.taskId, child.question ?? "（对方没有给出问题内容）")
+      : child.attention === "confirm" ? childApprovalNeededText(child.agentName, child.taskId) : childAccountNeededText(child.agentName, child.taskId);
+    const tainted = usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId) || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
+    const decided = deliveryPlanWithRobot({ conversationKind: w.intake.conversationKind, kind: what, tainted, recipientAddressable: w.intake.sender.subjectKind === "staff",
+      content: { text, safeText: childGroupSafeText(child.agentName, child.taskId) } });
+    try {
+      for (const p of [...decided.plans].reverse()) {
+        const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: what as DeliveryKind,
+          audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
+        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: what as DeliveryKind });
+      }
+      w.childHinted.add(dedupeKey);
+      this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: what, child_task_id: child.taskId, target_kind: "child_hint" });
+    } catch (error) {
+      // Queued before a restart: the stored delivery stands; anything else is retried on the next pass.
+      if (error instanceof ChannelLedgerError && error.code === "CONFLICT") w.childHinted.add(dedupeKey);
+    }
   }
 
   // ---- B1. workbench: the live answer preview ----

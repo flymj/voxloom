@@ -436,6 +436,27 @@ export class AgentCallCoordinator {
     this.#applyQuestion(record, question);
   }
 
+  /**
+   * A local child is parked on a user-only step (connecting an account, approving an operation). The calling model sees it as
+   * `auth_required` with a short reason instead of an endless `running`; `onChildResumed` puts it back. Only live, unsettled
+   * calls move: a question, a terminal state or an unbound child is left alone.
+   */
+  onChildHold(childRequestId: string, kind: "waiting_for_account" | "waiting_for_approval"): void {
+    const record = this.#o.store.findByChild(childRequestId);
+    if (record === null || record.childKind === "a2a" || (record.state !== "running" && record.state !== "submitted")) return;
+    try { this.#o.store.transition(record.callId, "auth_required", { now: this.#now(), reason: kind === "waiting_for_approval" ? "等待用户批准" : "等待用户连接账号" }); }
+    catch (error) { if (!(error instanceof PersonalCollaborationError)) throw error; }
+    this.#wake(record.callId);
+  }
+
+  onChildResumed(childRequestId: string): void {
+    const record = this.#o.store.findByChild(childRequestId);
+    if (record === null || record.childKind === "a2a" || record.state !== "auth_required") return;
+    try { this.#o.store.transition(record.callId, "running", { now: this.#now() }); }
+    catch (error) { if (!(error instanceof PersonalCollaborationError)) throw error; }
+    this.#wake(record.callId);
+  }
+
   onChildFinal(childRequestId: string, final: "completed" | "failed" | "cancelled", resultText: string | null, reason: string | null): void {
     const record = this.#o.store.findByChild(childRequestId);
     if (record === null) { this.#stash(childRequestId, { kind: "final", final, resultText, reason }); return; }

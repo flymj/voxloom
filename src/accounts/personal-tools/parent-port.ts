@@ -49,6 +49,8 @@ export interface PersonalParentPortOptions {
   rehearsal?: boolean;
   /** Observation only (the step trace): an authorization of this request started waiting. Throwing changes nothing. */
   onHold?: (input: { requestId: string; kind: PersonalWaitKind }) => void;
+  /** Observation only: the last held authorization of this request ended (woken, rejected, aborted or expired). Throwing changes nothing. */
+  onHoldEnd?: (input: { requestId: string }) => void;
 }
 
 type Hold = { type: "wake" } | { type: "reject"; code: string } | { type: "abort" } | { type: "deadline" };
@@ -119,6 +121,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
         done = true;
         const set = held.get(requestId);
         set?.delete(waiter); if (set && set.size === 0) held.delete(requestId);
+        if (!held.has(requestId)) { try { options.onHoldEnd?.({ requestId }); } catch { /* observation only */ } }
         signal.removeEventListener("abort", onAbort);
         for (const cancel of cancels) cancel();
         resolve(result);

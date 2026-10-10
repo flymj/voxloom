@@ -70,7 +70,7 @@ import { collectPlatformHealth, type PersonalHealthPort } from "./platform-healt
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
-import { resolveAdmissionTeam } from "../accounts/personal-tools/team-admission.ts";
+import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { readSettings } from "../config/settings.ts";
 import { SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
@@ -746,6 +746,15 @@ export async function startAdminConsole(options: {
       const machines = machineDirectory = new AccountMachineDirectory(options.paths, userId => registry.accounts().getUser(userId)?.enabled === true);
       if (rehearsal.warning !== null) console.warn(`VoxLoom ${rehearsal.warning}`);
       if (rehearsal.enabled) console.warn("VoxLoom 个人任务演练模式已开启：不连接 DWS，不执行任何真实个人操作。");
+      const teamAdmission: TeamAdmissionDeps = {
+        teamsOfFresh: owner => teamResolver.teamsOfFresh(owner),
+        coordinatedEnabledTeams: (owner, agentId) => teamResolver.coordinatedEnabledTeams(owner, agentId),
+        usableAgents: id => resolver.list(id),
+        factsOf: view => {
+          const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 });
+          return definition === null ? undefined : { capabilities: [...definition.capabilityPacks], skills: definition.skills.map(skill => skill.name) };
+        },
+      };
       personalService = new PersonalToolsService({
         rehearsal: rehearsal.enabled,
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
@@ -772,15 +781,9 @@ export async function startAdminConsole(options: {
         // agent_call may only reach the Agents the initiator can already use.
         callLimits: () => readSettings(options.paths).agentCallLimits,
         // The task's frozen team (resolved at admission) narrows what its Agents may call; the initiator's usable set is read live.
-        resolveTeam: (userId, agent, ref) => resolveAdmissionTeam({
-          teamsOfFresh: owner => teamResolver.teamsOfFresh(owner),
-          coordinatedEnabledTeams: (owner, agentId) => teamResolver.coordinatedEnabledTeams(owner, agentId),
-          usableAgents: id => resolver.list(id),
-          factsOf: view => {
-            const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 });
-            return definition === null ? undefined : { capabilities: [...definition.capabilityPacks], skills: definition.skills.map(skill => skill.name) };
-          },
-        }, userId, agent, ref),
+        resolveTeam: (userId, agent, ref) => resolveAdmissionTeam(teamAdmission, userId, agent, ref),
+        // Check / preview / limits routes read through the very same deps, so a preview is the text the run would receive.
+        teamTools: { admission: teamAdmission, grantsFor: (userId, refs) => resolver.grantsFor(userId, refs) },
         collaborationLink: requestId => publicOrigin === null ? null : `${publicOrigin}/#tasks/${requestId}/collab`,
         agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
           name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),

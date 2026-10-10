@@ -9,6 +9,7 @@ import { join } from "node:path";
 import type { llmGateway } from "@aerie/agent-core";
 import { ChannelTaskCoordinator, deliveryPlan, type ChannelTaskCoordinatorPorts } from "../src/accounts/personal-tools/channel-coordinator.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ChannelSender, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { PersonalControlError } from "../src/accounts/personal-tools/control-validation.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
@@ -616,6 +617,57 @@ test("approval / account waits answer a normal message with the matching notice 
     expect(f.bodyOf(id, "rejected")).toBe(text);
   }
   f.release();
+}, 60_000);
+
+test("a member sub-task that needs the owner is announced once per (child task, kind), names the sub-task and carries its id; a group sees only the safe text", async () => {
+  const f = await fixture({ "MARK-C": "hold" });
+  const w = watched(f);
+  const CHILD = "cccccccc-1111-4222-8333-444444444444";
+  let child: { taskId: string; agentName: string; depth: number; attention: "reply" | "confirm" | "account"; question: string | null } | null = null;
+  const tasks = { ...w.tasks, channelTaskOutcome: async (u: string, id: string) => ({ ...(await w.tasks.channelTaskOutcome(u, id)), child }) };
+  const c = fresh(f.ports({ tasks }));
+  const direct = f.submit("MARK-C");
+  const group = f.submit("MARK-C TAINT", { ...GROUP, sender: ID2 }); // tainted: a group only ever sees the safe text
+  for (let i = 0; i < 3; i += 1) { await c.tick(); await Bun.sleep(25); }
+  expect(f.deliveries(direct).filter(d => d.dedupeKey.startsWith("child:"))).toEqual([]);
+  child = { taskId: CHILD, agentName: "分析员", depth: 1, attention: "reply", question: "哪个项目？" };
+  await f.pump(c, () => f.deliveries(direct).some(d => d.dedupeKey === `child:${CHILD}:question`));
+  expect(f.deliveries(direct).find(d => d.dedupeKey === `child:${CHILD}:question`)).toMatchObject({ kind: "question" });
+  const text = f.bodyOf(direct, `child:${CHILD}:question`);
+  expect(text).toContain("成员子任务「分析员」");
+  expect(text).toContain(CHILD);
+  expect(text).toContain("哪个项目？");
+  // The same child and kind is never announced twice, however many passes run; another kind is a new hint.
+  for (let i = 0; i < 3; i += 1) await c.tick();
+  expect(f.deliveries(direct).filter(d => d.dedupeKey.startsWith(`child:${CHILD}:question`))).toHaveLength(1);
+  child = { ...child, attention: "confirm", question: null };
+  await f.pump(c, () => f.deliveries(direct).some(d => d.dedupeKey === `child:${CHILD}:approval_needed`));
+  expect(f.bodyOf(direct, `child:${CHILD}:approval_needed`)).toMatch(/成员子任务「分析员」需要你确认一项操作（子任务 cccccccc-/);
+  child = { ...child, attention: "account" };
+  await f.pump(c, () => f.deliveries(direct).some(d => d.dedupeKey === `child:${CHILD}:account_needed`));
+  expect(f.bodyOf(direct, `child:${CHILD}:account_needed`)).toContain("连接工作账号");
+  // The group conversation: the model's question text never goes to the group.
+  await f.pump(c, () => f.deliveries(group).some(d => d.dedupeKey.startsWith(`child:${CHILD}:question`)));
+  const keys = f.deliveries(group).filter(d => d.dedupeKey.startsWith(`child:${CHILD}:question`)).map(d => d.dedupeKey);
+  const bodies = Object.fromEntries(keys.map(key => [key, f.bodyOf(group, key)]));
+  expect(bodies[`child:${CHILD}:question`]).toContain("成员子任务「分析员」");
+  expect(bodies[`child:${CHILD}:question`]).not.toContain("哪个项目？");
+  expect(Object.values(bodies).some(body => body.includes("哪个项目？"))).toBe(true); // the private copy to the addressable sender
+  child = null;
+  f.release();
+}, 60_000);
+
+test("an Agent that coordinates several teams is refused in chat with the selection notice, not a generic service error", async () => {
+  const f = await fixture();
+  const w = watched(f);
+  const refuse = (code: "team_selection_required" | "team_unavailable") => ({ ...w.tasks, admitChannelTask: async () => { throw new PersonalControlError(code); } });
+  for (const [code, text] of [["team_selection_required", "该 Agent 协调多个团队，请先在 Console 或 CLI 选择团队"], ["team_unavailable", "该 Agent 的团队当前不可用，请先在 Console 检查团队后再试。"]] as const) {
+    const c = fresh(f.ports({ tasks: refuse(code) }));
+    const id = f.submit("hello " + code);
+    await f.pump(c, settled(f, id));
+    expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: code });
+    expect(f.bodyOf(id, "rejected")).toBe(text);
+  }
 }, 60_000);
 
 test("replyChannelTask reads the revision itself; another user gets NOT_FOUND", async () => {

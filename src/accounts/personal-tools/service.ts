@@ -13,8 +13,12 @@ import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
-import { DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
-import { buildPersonalAgentRun, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
+import type { AgentTeam } from "../../domain.ts";
+import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
+import { isTerminalCallState } from "./agent-call-protocol.ts";
+import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
+import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
+import { buildPersonalAgentRun, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
@@ -33,7 +37,7 @@ import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
-  type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView,
+  type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView, type PersonalAgentGrants, type PersonalAgentView, type PersonalTeamLimits, type PersonalTeamPreview, PERSONAL_AGENT_GRANTS_MAX_REFS, TeamRevisionConflict,
   type PersonalPublishStateView, type PersonalTraceView, type PersonalCollaborationDetail, type PersonalArtifactDownload,
 } from "./http-contract.ts";
 import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
@@ -59,7 +63,7 @@ import { A2aCallAdapter } from "./a2a-client.ts";
 const RECONCILE_BOUND_MS = 30_000;
 import { AgentCallError } from "./agent-call-protocol.ts";
 import { AgentCallCoordinator, type AgentCallParentIdentity, type CallableAgent } from "./agent-calls.ts";
-import { parseTeamContext, roleOf, serializeTeamContext, teamSummary, type TeamContextEnvelope, type TeamSnapshot } from "./team-snapshot.ts";
+import { memberOf, parseTeamContext, roleOf, serializeTeamContext, teamSummary, type TeamContextEnvelope, type TeamRole, type TeamSnapshot } from "./team-snapshot.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
 import { AgentArtifactError } from "./agent-artifact-protocol.ts";
@@ -253,6 +257,11 @@ export interface PersonalToolsServiceOptions {
    * Absent: every task is ordinary and an explicit team is refused as unavailable.
    */
   resolveTeam?: (userId: string, agent: PersonalRequestAgent, team: { teamId: string; revision: number } | undefined) => TeamSnapshot | null;
+  /**
+   * Fresh reads behind the team check and preview routes (root only): the same admission deps `resolveTeam` is built from, so the
+   * preview equals the run, plus the grant facts of the Console's /agent-grants. Absent: both routes are unavailable.
+   */
+  teamTools?: { admission: TeamAdmissionDeps; grantsFor: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants };
   /** Link to a task's collaboration page for the host-generated team instructions; absent or null: no link line. */
   collaborationLink?: (requestId: string) => string | null;
   /** The administrator's global agent_call limits, read per use; absent: {@link DEFAULT_AGENT_CALL_LIMITS}. */
@@ -404,6 +413,9 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
  * decisions. Everything the model can reach goes through the parent port; this class never exposes
  * a ref, digest, binding or credential in a view or an error.
  */
+/** The descendant (agent_call child) behind a running task's aggregated attention, as a channel needs it. */
+export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
+
 export class PersonalToolsService implements PersonalHttpService {
   readonly #store: PersonalControlStore;
   readonly #resolveAgent: PersonalToolsServiceOptions["resolveAgent"];
@@ -448,6 +460,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
   readonly #resolveTeam: NonNullable<PersonalToolsServiceOptions["resolveTeam"]> | null;
   readonly #collaborationLink: ((requestId: string) => string | null) | null;
+  readonly #teamTools: PersonalToolsServiceOptions["teamTools"] | null;
   readonly #a2a: A2aCallAdapter | null = null;
   readonly #artifacts: ArtifactStore | null = null;
   readonly #artifactService: AgentArtifactService | null = null;
@@ -465,6 +478,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#isUserEnabled = options.isUserEnabled;
     this.#resolveTeam = options.resolveTeam ?? null;
     this.#collaborationLink = options.collaborationLink ?? null;
+    this.#teamTools = options.teamTools ?? null;
     this.#callLimits = options.callLimits ?? (() => DEFAULT_AGENT_CALL_LIMITS);
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
@@ -514,7 +528,10 @@ export class PersonalToolsService implements PersonalHttpService {
           const tracked = this.#tracked.get(requestId);
           if (tracked) this.#note(tracked, kind === "waiting_for_approval" ? "task.waiting_for_approval" : "task.waiting_for_account",
             kind === "waiting_for_approval" ? "等待你确认一项操作" : "等待连接工作账号", undefined, "warn");
-        } });
+          // A child of an agent_call tells its calling model (auth_required); ignored for tasks that are not children.
+          try { this.#agentCalls?.onChildHold(requestId, kind); } catch { /* observation only */ }
+        },
+        onHoldEnd: ({ requestId }) => { try { this.#agentCalls?.onChildResumed(requestId); } catch { /* observation only */ } } });
       const port = this.#tracedPort(parent.port);
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = port;
       if (this.#inProcess !== null) this.#hostOptions = { personalExecution: port, generalPersonalTools: (run) => this.#hook(run) };
@@ -981,7 +998,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
-  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null }> {
+  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null }> {
     const view = this.#view(userId, taskId, false);
     // Durable: true as soon as the first operation was released, whatever the task's fate afterwards.
     const usedPersonalData = guarded(() => this.#store.countReleasedOperations(userId, taskId)) > 0;
@@ -1005,7 +1022,14 @@ export class PersonalToolsService implements PersonalHttpService {
         }
       } catch { /* the reason is best effort */ }
     }
-    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal };
+    // A running root whose unfinished member sub-task needs the owner: the channel tells the sender once per child and kind.
+    let child: ChannelChildAttention | null = null;
+    if (view.attention !== null && view.attentionSource !== undefined) {
+      let question: string | null = null;
+      try { question = this.#view(userId, view.attentionSource.taskId, false, false).question; } catch { /* the question is optional */ }
+      child = { ...view.attentionSource, attention: view.attention, question };
+    }
+    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal, child };
   }
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
@@ -1685,7 +1709,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** `detail` adds the owner-only operation summaries; list and summary reads never carry them. */
-  #view(userId: string, taskId: string, detail = true): PersonalTaskView {
+  #view(userId: string, taskId: string, detail = true, aggregate = true): PersonalTaskView {
     const { input, runtimeAssignment: _assignment, teamContext, ...stored } = this.#store.authoritativeRequest(userId, taskId);
     let team: ReturnType<typeof teamSummary> | undefined;
     // A malformed envelope never hides the task: its history stays readable and only the summary is left out.
@@ -1701,11 +1725,43 @@ export class PersonalToolsService implements PersonalHttpService {
       if (text !== null) result = { text, completedAt: this.#runEventLog.terminal(taskId)?.at ?? 0 };
     }
     const selfApprovals = detail ? this.#selfApprovals.list(userId, taskId) : [];
+    // A running task whose own status needs nothing but whose unfinished agent_call child does surfaces that need (design §5).
+    let attention = taskAttention(status);
+    let attentionSource: PersonalTaskView["attentionSource"];
+    if (aggregate && attention === null && (status === "running" || status === "queued") && this.#agentCalls !== null) {
+      let snapshot: TeamSnapshot | null = null;
+      try { snapshot = parseTeamContext(teamContext)?.team ?? null; } catch { /* names fall back to ids */ }
+      const found = this.#descendantAttention(userId, taskId, snapshot, new Set([taskId]));
+      if (found !== null) { attention = found.attention; attentionSource = found.source; }
+    }
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
-      attention: taskAttention(status), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
+      attention, ...(attentionSource === undefined ? {} : { attentionSource }), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
       ...(selfApprovals.length === 0 ? {} : { selfApprovals }),
       ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}),
       ...(this.#agentCalls === null ? {} : { collaboration: this.#collaborationView(userId, taskId) }) };
+  }
+  /**
+   * The first descendant, depth-first in call order, whose own status needs the owner. Only bound local children are visited
+   * (an A2A child has no task of ours to act on) and settled calls are skipped. Child views are read without aggregation, so the
+   * walk is linear in the subtree.
+   */
+  #descendantAttention(userId: string, taskId: string, snapshot: TeamSnapshot | null, seen: Set<string>): { attention: NonNullable<PersonalTaskView["attention"]>; source: NonNullable<PersonalTaskView["attentionSource"]> } | null {
+    for (const call of this.#store.collaboration().listByParent(userId, taskId)) {
+      const childId = call.childRequestId;
+      if (childId === null || seen.has(childId) || isTerminalCallState(call.state)) continue;
+      seen.add(childId);
+      let child: PersonalTaskView;
+      try { child = this.#view(userId, childId, false, false); } catch { continue; }
+      const attention = taskAttention(child.status);
+      if (attention !== null) {
+        const ref = { ownerAccountId: call.targetOwnerAccountId, agentId: call.targetAgentId };
+        const name = snapshot === null ? null : memberOf(snapshot, ref)?.name ?? (roleOf(snapshot, ref) === "coordinator" ? snapshot.coordinator.name : null);
+        return { attention, source: { taskId: childId, agentName: name !== null && name !== "" ? name : call.targetAgentId, depth: call.depth } };
+      }
+      const deeper = this.#descendantAttention(userId, childId, snapshot, seen);
+      if (deeper !== null) return deeper;
+    }
+    return null;
   }
   /** Calls this task made and the call that made it, from the durable collaboration store. */
   #collaborationView(userId: string, taskId: string): NonNullable<PersonalTaskView["collaboration"]> {
@@ -1726,20 +1782,67 @@ export class PersonalToolsService implements PersonalHttpService {
     // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
     const requests = this.#store.listRequests(userId, filter === "all" ? limit : SUMMARY_SCAN_LIMIT, teamId === undefined ? undefined : { teamId });
     const views = requests.map(request => this.#view(userId, request.requestId, false));
-    return filter === "all" ? views : views.filter(view => taskMatchesFilter(view.status, filter)).slice(0, limit);
+    // The attention filter and the summary use the aggregated value of a root. Child rows (source.provider "agent") stay listed
+    // with their own attention, so one pending child question shows on the root AND on its own row: the list is left unchanged
+    // on purpose, because the child row is where the owner acts and hiding it would break the per-row actions.
+    return filter === "all" ? views : views.filter(view => filter === "attention" ? view.attention !== null : taskMatchesFilter(view.status, filter)).slice(0, limit);
   }
   /** Counts over the caller's newest SUMMARY_SCAN_LIMIT tasks, so `all` never exceeds that. */
   async taskSummary(userId: string): Promise<PersonalTaskSummary> {
     const counts: PersonalTaskSummary = { all: 0, attention: 0, running: 0, done: 0 };
     for (const request of this.#store.listRequests(userId, SUMMARY_SCAN_LIMIT)) {
-      const { status } = this.#view(userId, request.requestId, false);
+      const { status, attention } = this.#view(userId, request.requestId, false);
       counts.all += 1;
-      for (const key of ["attention", "running", "done"] as const) if (taskMatchesFilter(status, key)) counts[key] += 1;
+      if (attention !== null) counts.attention += 1;
+      for (const key of ["running", "done"] as const) if (taskMatchesFilter(status, key)) counts[key] += 1;
     }
     if (this.#rehearsal) counts.rehearsal = true;
     return counts;
   }
   async task(userId: string, taskId: string): Promise<PersonalTaskView> { return this.#view(userId, taskId); }
+
+  // ------------------------------------------------------------------ team limits, check and preview (root routes)
+
+  teamLimits(): PersonalTeamLimits {
+    let global: { maxChildrenPerTask: number; maxDepth: number } = DEFAULT_AGENT_CALL_LIMITS;
+    try { global = this.#callLimits(); } catch { /* defaults apply */ }
+    return { ...global, maxMembers: 12, ceilings: { maxChildrenPerTask: AGENT_CALL_LIMITS.maxChildrenPerTask, maxDepth: AGENT_CALL_LIMITS.maxDepth } };
+  }
+  /** One fresh read of the caller's teams; a failed read is UNAVAILABLE, an unknown or foreign id NOT_FOUND. */
+  #ownTeam(tools: NonNullable<PersonalToolsServiceOptions["teamTools"]>, userId: string, teamId: string): { team: AgentTeam; teams: AgentTeam[] } {
+    let teams: AgentTeam[];
+    try { teams = tools.admission.teamsOfFresh(userId); } catch { return fail("UNAVAILABLE"); }
+    const team = teams.find(item => item.teamId === teamId && item.coordinator.ownerAccountId === userId);
+    return team === undefined ? fail("NOT_FOUND") : { team, teams };
+  }
+  async checkTeam(userId: string, teamId: string): Promise<TeamCheckResult> {
+    const tools = this.#teamTools ?? fail("UNAVAILABLE");
+    const { team, teams } = this.#ownTeam(tools, userId, teamId);
+    let usable: PersonalAgentView[], grants: PersonalAgentGrants;
+    try {
+      usable = tools.admission.usableAgents(userId);
+      grants = tools.grantsFor(userId, [team.coordinator, ...team.members.map(member => member.ref)].slice(0, PERSONAL_AGENT_GRANTS_MAX_REFS));
+    } catch { return fail("UNAVAILABLE"); }
+    let globalLimits = DEFAULT_AGENT_CALL_LIMITS as { maxChildrenPerTask: number; maxDepth: number };
+    try { globalLimits = this.#callLimits(); } catch { /* defaults apply */ }
+    return checkTeamFacts({ userId, team, teams, usable, globalLimits, grants });
+  }
+  async previewTeam(userId: string, teamId: string, revision: number): Promise<PersonalTeamPreview> {
+    const tools = this.#teamTools ?? fail("UNAVAILABLE");
+    const { team } = this.#ownTeam(tools, userId, teamId);
+    if (team.revision !== revision) throw new TeamRevisionConflict(team.revision);
+    // The same builder admission uses, so the preview is the text the run would receive. A member that cannot be used is team_unavailable.
+    const snapshot = resolveAdmissionTeam(tools.admission, userId, team.coordinator, { teamId, revision });
+    if (snapshot === null) return fail("UNAVAILABLE");
+    let limits = DEFAULT_AGENT_CALL_LIMITS as { maxChildrenPerTask: number; maxDepth: number };
+    try { limits = this.#callLimits(); } catch { /* defaults apply */ }
+    const render = (role: TeamRole, self: { ownerAccountId: string; agentId: string }): string => renderTeamInstruction({ snapshot, role, self, limits });
+    return {
+      revision: snapshot.revision,
+      coordinator: { ref: { ...snapshot.coordinator.ref }, text: render("coordinator", snapshot.coordinator.ref) },
+      members: snapshot.members.map(member => ({ ref: { ...member.ref }, role: member.role, text: render("member", member.ref) })),
+    };
+  }
 
   /**
    * Owner-only collaboration detail: both directions of this task's calls, their message timeline, the revisions this task can read and the
