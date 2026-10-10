@@ -1,3 +1,4 @@
+import { readMaskedSecret } from "./cli/prompt.ts";
 import {
   mkdirSync,
   readFileSync,
@@ -175,6 +176,11 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
   voxloom [--data-dir PATH] trial check [--shell-env] [--json]  # read-only single-user trial preflight (uses the Console's own config; --shell-env forces the shell env); exit 0 only when ready
+  voxloom my login --server URL --username USER [--password-stdin]  # "my" = signed-in personal commands against a running service (separate from the local --data-dir admin commands); the session cookie is stored under the data dir
+  voxloom my status|logout [--server URL] [--json]
+  voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
+  voxloom my agent list|show --agent ID|update --agent ID (--ability TEXT | --profile-file FILE) [--expected-revision N]
+  voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
   voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
   voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes and deliveries, never message text or ids
@@ -459,41 +465,6 @@ async function updateCommand(args: readonly string[], json: boolean): Promise<Cl
 
 function notFound(label: string): never {
   throw new Error(`${label} not found`);
-}
-
-async function readMaskedSecret(prompt: string): Promise<string | null> {
-  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function") return null;
-  process.stderr.write(prompt);
-  return await new Promise<string>((resolve, reject) => {
-    const bytes: string[] = [];
-    const cleanup = () => {
-      process.stdin.off("data", onData);
-      process.stdin.setRawMode(false);
-      process.stdin.pause();
-      process.stderr.write("\n");
-    };
-    const onData = (chunk: Buffer | string) => {
-      const text = String(chunk);
-      for (const character of text) {
-        if (character === "\r" || character === "\n") {
-          cleanup();
-          resolve(bytes.join(""));
-          return;
-        }
-        if (character === "\u0003") {
-          cleanup();
-          reject(new Error("secret input cancelled"));
-          return;
-        }
-        if (character === "\u007f" || character === "\b") bytes.pop();
-        else if (character >= " ") bytes.push(character);
-      }
-    };
-    process.stdin.setRawMode(true);
-    process.stdin.setEncoding("utf8");
-    process.stdin.resume();
-    process.stdin.on("data", onData);
-  });
 }
 
 function channelProviderOption(options: ParsedOptions): Provider {
@@ -2552,7 +2523,7 @@ export async function runCli(
   argv: readonly string[],
   seams: { announcementDraft?: AnnouncementDraftPort } = {},
 ): Promise<CliResult> {
-  const knownSecrets = collectCliSecrets(argv, ["--api-key"]);
+  const knownSecrets = collectCliSecrets(argv, ["--api-key", "--password"]);
   try {
     const invocation = parseInvocation(argv);
     const [command, ...args] = invocation.command;
@@ -2672,6 +2643,11 @@ export async function runCli(
       });
       const rendered = success(invocation.json ? report : renderPersonalRecover(report), invocation.json);
       return report.ok || report.code === "nothing_to_recover" ? rendered : { ...rendered, code: 1 };
+    }
+    if (command === "my") {
+      // Signed-in personal commands: talk to a running service, keep the session under the data dir. Creates the root itself (0700).
+      const { runMy } = await import("./cli/my/commands.ts");
+      return runMy(args, { paths: invocation.paths, json: invocation.json });
     }
     mkdirSync(invocation.paths.root, { recursive: true });
     if (command === "serve" || command === "app") {

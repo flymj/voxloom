@@ -8,6 +8,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 
 export interface CredentialValue {
@@ -92,6 +93,14 @@ function a2aRef(ref: string): string {
     throw new Error("a2a token ref is invalid");
   }
   return `a2a:${ref}`;
+}
+
+const CLI_SESSION_PREFIX = "cli-session:";
+
+/** Key family for `voxloom my` sessions: one entry per canonical service origin. */
+function cliSessionRef(origin: string): string {
+  if (origin.trim() === "" || origin.length > 512) throw new Error("cli session origin is invalid");
+  return `${CLI_SESSION_PREFIX}${createHash("sha256").update(origin).digest("hex")}`;
 }
 
 export class CredentialStore {
@@ -225,6 +234,40 @@ export class CredentialStore {
       delete document.values[key];
       this.writeDocument(document);
     });
+  }
+
+  /** `voxloom my` session JSON (secret = session cookie value) under `cli-session:<sha256(origin)>`; returns the generation. */
+  putCliSession(origin: string, value: string): number {
+    const key = cliSessionRef(origin);
+    if (value.trim() === "" || value.length > 16_384) throw new Error("cli session is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  getCliSession(origin: string): string | null {
+    return this.read().values[cliSessionRef(origin)]?.value ?? null;
+  }
+
+  deleteCliSession(origin: string): void {
+    const key = cliSessionRef(origin);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** Raw JSON values of every stored CLI session (callers parse and validate). */
+  listCliSessions(): string[] {
+    return Object.entries(this.read().values)
+      .filter(([key]) => key.startsWith(CLI_SESSION_PREFIX))
+      .map(([, item]) => item.value);
   }
 
   private writeDocument(document: CredentialDocument): void {
