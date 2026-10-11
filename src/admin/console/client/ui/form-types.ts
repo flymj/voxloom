@@ -2,7 +2,7 @@
 // importing the browser renderer (or its DOM types) into server-side tests.
 export type FormValues = Record<string, string | boolean>;
 export interface FormField {
-  key: string; label: string; kind?: "text" | "password" | "url" | "number" | "textarea" | "select" | "checkbox" | "datetime-local" | "time";
+  key: string; label: string; kind?: "text" | "password" | "url" | "number" | "textarea" | "select" | "multiselect" | "checkbox" | "datetime-local" | "time";
   required?: boolean; disabled?: boolean; hint?: string; options?: Array<[string, string]>;
   min?: string; max?: string; step?: string;
   /* Fields sharing a section render as one dense block instead of one stacked

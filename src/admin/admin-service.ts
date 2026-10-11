@@ -2529,7 +2529,7 @@ export class AdminService {
       provider_id: input.providerId,
       upstream_model: input.upstreamModel,
       label: input.label,
-      capabilities: input.capabilities ?? ["text_generation"],
+      capabilities: input.capabilities ?? ["text_generation", "streaming", "tool_use"],
       ...(input.apiFormat ? { api_format: input.apiFormat } : {}),
     });
   }

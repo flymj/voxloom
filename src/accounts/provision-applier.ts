@@ -458,7 +458,7 @@ async function syncProvisionModels(
         provider_id: runtimeProviderId,
         upstream_model: modelId,
         label: retainedModel && typeof currentModel.label === "string" ? currentModel.label : `${provision.label} ${modelId}`,
-        capabilities: retainedModel && Array.isArray(currentModel.capabilities) ? currentModel.capabilities : ["text_generation"],
+        capabilities: retainedModel && Array.isArray(currentModel.capabilities) ? currentModel.capabilities : ["text_generation", "streaming", "tool_use"],
         ...(retainedModel && Array.isArray(currentModel.purpose) ? { purpose: currentModel.purpose } : {}),
         api_format: provision.apiFormat,
       });
