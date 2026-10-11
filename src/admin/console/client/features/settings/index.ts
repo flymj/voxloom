@@ -1,10 +1,11 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, check, el, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
+import { createSecondaryPanel } from "../../ui/secondary-panel.ts";
 import { ApiError } from "../../core/errors.ts";
 
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
-type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean };
+type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean; capability_checks: RecordValue };
 type RecordValue = Record<string, unknown>;
 type Category = "models" | "settings";
 type ImportModel = { modelId: string; upstreamModel: string; label: string };
@@ -13,6 +14,13 @@ const record = (value: unknown): RecordValue => typeof value === "object" && val
 const string = (value: unknown) => typeof value === "string" ? value : "";
 const strings = (value: unknown) => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 const text = (v: FormValues, key: string) => String(v[key] ?? "").trim();
+type TestState = "untested" | "passed" | "failed";
+const capabilityLabels: Record<string, string> = { text_generation: "文本", streaming: "流式", tool_use: "工具", parallel_tools: "并行工具", reasoning: "推理", image_input: "图片输入", image_generation: "图片生成", audio_input: "音频输入", audio_output: "音频输出", pdf_input: "PDF", structured_output: "结构化输出" };
+function checkedState(checks: RecordValue): TestState {
+  if (Object.values(checks).includes("failed")) return "failed";
+  if (["connectivity", "streaming", "tool_call"].every(key => checks[key] === "passed")) return "passed";
+  return Object.values(checks).some(value => value === "passed") ? "failed" : "untested";
+}
 const formats: Array<[string, string]> = [["openai", "OpenAI 兼容"], ["openai-responses", "OpenAI Responses"], ["anthropic", "Anthropic"]];
 function endpoint(value: unknown) {
   const raw = string(value); if (!raw) return "";
@@ -23,6 +31,9 @@ function endpoint(value: unknown) {
 export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), tabs = el("div", "table-toolbar"), content = el("div"), editor = el("div"), report = el("section", "panel"), message = status();
   node.dataset.design = "v2";
+  const testPanel = createSecondaryPanel({ title: "模型测试" });
+  const testResults = new Map<string, TestState>();
+  let testingModel: string | undefined;
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "设置"));
   titleWrap.append(titleLine, note("模型目录与高级运行参数；凭据只写不回显。个人身份与授权请前往我的账号。"));
@@ -34,7 +45,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {};
   let form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
-  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; node.replaceChildren(); }
+  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; testResults.clear(); node.replaceChildren(); }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator) { dispose(); return false; }
@@ -44,7 +55,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   function guard(epoch?: number) { ctx.guard(); if (!current() || (epoch !== undefined && epoch !== editorEpoch)) throw new DOMException("页面已失效", "AbortError"); }
   function clearForm() { editorEpoch++; form?.dispose(); form = undefined; editor.replaceChildren(); }
   function clearReport() {
-    reportEpoch++;
+    reportEpoch++; testPanel.close();
     if (importPlan) { importPlan.token = ""; importPlan.used = true; importPlan.selected.clear(); importPlan.controls.disabled = true; }
     importPlan = undefined; report.replaceChildren(); report.hidden = true;
   }
@@ -86,7 +97,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       if (!current() || ticket !== loadEpoch || target !== category) return;
       if (target === "models") {
         providers = Object.fromEntries(Object.entries(record(data.providers)).map(([id, value]) => { const p = record(value); return [id, { label: string(p.label), base_url: p.shared === true ? "" : string(p.base_url), api_format: string(p.api_format), credential_status: string(p.credential_status), shared: p.shared === true }]; }));
-        catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
+        catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), capability_checks: record(m.capability_checks), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
       } else {
         // Authenticated URLs are write-only drafts, never retained in page state.
         settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs };
@@ -254,20 +265,23 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     }
   }
   function showReport(title: string, result: unknown, kind: "test" | "discover") {
-    clearReport(); report.hidden = false; report.append(el("h2", "", title)); const data = record(result);
+    clearReport(); const output = kind === "test" ? el("div") : report;
+    if (kind === "test") { testPanel.open(node); testPanel.fill([output], [button("关闭结果", () => testPanel.close())]); }
+    else report.hidden = false;
+    output.append(el("h2", "", title)); const data = record(result);
     if (kind === "test") {
-      const outcome = string(data.status), labels: Record<string, string> = { ok: "通过", partial: "部分通过", failed: "失败" };
-      report.append(note("探测状态：" + (labels[outcome] ?? "未知") + " · " + (labels[outcome] ? outcome : "unknown")), note("编程就绪：" + (data.coding_ready === true ? "是" : "否")), note("能力：" + (strings(data.capabilities).join("、") || "无")));
+      const outcome = string(data.status), labels: Record<string, string> = { ok: checkedState(record(data.checks)) === "failed" ? "失败（部分能力未通过）" : "通过", partial: "失败（部分能力未通过）", failed: "失败" };
+      output.append(note("探测状态：" + (labels[outcome] ?? "未知") + " · " + (labels[outcome] ? outcome : "unknown")), note("编程就绪：" + (data.coding_ready === true ? "是" : "否")), note("能力：" + (strings(data.capabilities).join("、") || "无")));
       const checks = record(data.checks), names = [["connectivity", "连接"], ["streaming", "流式输出"], ["tool_call", "工具调用"], ["parallel_tools", "并行工具"]] as const;
-      for (const [key, label] of names) { const value = string(checks[key]); report.append(note(label + "：" + (["passed", "failed", "not_tested"].includes(value) ? value : "未知"))); }
-      report.append(el("pre", "mono", string(data.sample).slice(0, 500)));
+      for (const [key, label] of names) { const value = string(checks[key]); output.append(note(label + "：" + (["passed", "failed", "not_tested"].includes(value) ? ({ passed: "通过", failed: "失败", not_tested: "未测试" }[value]) : "未知"))); }
+      output.append(el("pre", "mono", string(data.sample).slice(0, 500)));
     } else {
       const rows = Array.isArray(data.models) ? data.models.map(record) : [];
-      report.append(note("发现 " + rows.length + " 个模型"));
-      for (const row of rows) report.append(note((string(row.label) || string(row.upstream_model)) + " · " + string(row.upstream_model), "mono"));
-      if (!rows.length) report.append(note("服务未返回模型条目。"));
+      output.append(note("发现 " + rows.length + " 个模型"));
+      for (const row of rows) output.append(note((string(row.label) || string(row.upstream_model)) + " · " + string(row.upstream_model), "mono"));
+      if (!rows.length) output.append(note("服务未返回模型条目。"));
     }
-    report.append(button("关闭结果", clearReport));
+    if (kind !== "test") output.append(button("关闭结果", clearReport));
   }
   async function modelAction(kind: "provider" | "model", id: string, action: "delete" | "discover" | "import" | "test") {
     if (kind === "provider" ? providers[id]?.shared : catalog[id]?.shared && action !== "test") return;
@@ -276,14 +290,23 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       try {
         if (action === "import") { await importProvider(id, epoch); return; }
         const impact = action === "test" ? `确认测试模型 ${id}？此操作会实际调用模型，可能产生费用，并更新探测能力。` : action === "delete" ? `删除${kind === "provider" ? "供应商" : "模型"} ${id}？${kind === "provider" ? "名下模型和凭据将一并移除。" : "将从目录移除，影响引用此模型的 Agent。"}` : undefined;
-        const response = await write("/models/" + (kind === "provider" ? "providers/" : "") + encodeURIComponent(id) + "/" + action, {}, "POST", epoch, impact);
+        if (action === "test") {
+          if (!await confirm(impact!)) return;
+          guard(epoch); testingModel = id; render(); testPanel.open(node);
+          testPanel.fill([note(id, "mono"), note("测试中…", "status")], [button("关闭结果", () => testPanel.close())]);
+        }
+        const response = await write("/models/" + (kind === "provider" ? "providers/" : "") + encodeURIComponent(id) + "/" + action, {}, "POST", epoch, action === "test" ? undefined : impact);
         guard(epoch); received = true;
+        if (action === "test") { const result = record(response); testResults.set(id, result.status === "ok" && checkedState(record(result.checks)) !== "failed" ? "passed" : "failed"); }
         if (action !== "delete") showReport((action === "test" ? "测试结果 · " : "发现结果 · ") + id, response, action);
         if (action !== "discover") await load(false);
         guard(epoch); render();
         if (action === "delete") message.textContent = "已删除。";
-      } catch (error) { if (current()) message.textContent = error instanceof ApiError ? error.message : received ? "操作已返回，但重新读取失败；请核对已有结果，不要重复执行。" : "操作未完成，请重新读取并核对状态。"; }
-      finally { acting = false; }
+      } catch (error) { if (current()) {
+        message.textContent = error instanceof ApiError ? error.message : received ? "操作已返回，但重新读取失败；请核对已有结果，不要重复执行。" : "操作未完成，请重新读取并核对状态。";
+        if (action === "test" && testingModel && !received) { testPanel.fill([note(id, "mono"), note("测试结果未确认，请重新读取核对；不会自动重试。", "status error")], [button("关闭结果", () => testPanel.close())]); }
+      } }
+      finally { acting = false; testingModel = undefined; if (current()) render(); }
     });
   }
   async function clearSetting() {
@@ -312,10 +335,15 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         row.append(el("td", "", (p.label || id) + " · " + id), el("td", "mono", p.shared ? "平台共享 · 地址由平台管理" : (endpoint(p.base_url) || "默认地址") + " · " + (p.api_format || "openai")), el("td", "", p.shared ? "平台共享凭据" : p.credential_status === "available" ? "凭据已配置" : p.credential_status === "missing" ? "凭据缺失" : "未设置 API Key"), actions); table.append(row);
       }
       content.append(tableScroll(table)); if (!Object.keys(providers).length) content.append(note("尚无供应商，请先添加。")); content.append(sectionHeading("模型目录"));
-      const modelTable = el("table", "agents-table fluid"), titles = el("tr"); for (const label of ["模型", "供应商 / 上游", "能力", "操作"]) titles.append(el("th", "", label)); modelTable.append(titles);
+      const modelTable = el("table", "agents-table fluid model-table"), titles = el("tr"); for (const label of ["模型", "供应商 / 上游", "能力", "测试状态", "操作"]) titles.append(el("th", "", label)); modelTable.append(titles);
       for (const [id, m] of Object.entries(catalog)) {
         const row = el("tr"), actions = el("td", "model-actions"); row.dataset.modelId = id; if (!m.shared) actions.append(button("编辑", () => { void transition(() => modelForm(id)); })); actions.append(button("测试", () => { void modelAction("model", id, "test"); })); if (!m.shared) actions.append(button("删除", () => { void modelAction("model", id, "delete"); }));
-        row.append(el("td", "", (m.label || m.model || id) + " · " + id), el("td", "mono", m.provider + " / " + m.model + (m.shared ? " · 平台共享（仅可测试）" : "")), el("td", "", (m.coding_ready ? "编程就绪 · " : "") + (m.capabilities ?? []).join("、")), actions); modelTable.append(row);
+        const name = el("td", "model-name", m.label || m.model || id); name.title = id;
+        const upstream = el("td", "mono", m.provider + " / " + m.model); upstream.title = m.provider + " / " + m.model + (m.shared ? " · 平台共享（仅可测试）" : "");
+        const capabilities = el("td", "model-capabilities", (m.capabilities ?? []).map(key => capabilityLabels[key] || key).join("、")); capabilities.title = (m.capabilities ?? []).join("、");
+        const state = testResults.get(id) ?? checkedState(m.capability_checks), stateCell = el("td");
+        stateCell.append(el("span", "model-test-state " + state, testingModel === id ? "测试中…" : { untested: "— 未测试", passed: "✓ 通过", failed: "✕ 失败" }[state]));
+        row.append(name, upstream, capabilities, stateCell, actions); modelTable.append(row);
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
