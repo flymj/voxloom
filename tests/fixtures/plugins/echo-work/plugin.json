@@ -1,0 +1,31 @@
+{
+  "id": "echo-work",
+  "version": "1.0.0",
+  "hostApiVersion": 1,
+  "display": {
+    "name": "Echo Work fixture",
+    "description": "Local synthetic authentication and command fixture; assemble before installation",
+    "icon": "code"
+  },
+  "configFields": [
+    { "key": "fixtureOwner", "label": "Synthetic fixture identity (non-secret)", "type": "text", "required": true }
+  ],
+  "auth": {
+    "adapter": "auth/adapter.js",
+    "kinds": ["device_code"],
+    "allowedAuthorizationOrigins": ["https://echo-work.invalid"]
+  },
+  "capabilities": ["echo-work.commands"],
+  "skills": [
+    { "name": "usage", "description": "Use the local Echo Work fixture", "entry": "skills/usage/SKILL.md", "resources": [] }
+  ],
+  "scripts": [],
+  "commands": [
+    { "alias": "echo-work", "adapter": "commands/adapter.js", "executable": "runtime", "platforms": ["darwin", "linux", "win32"] }
+  ],
+  "dependencies": [
+    { "id": "runtime", "source": "deployment", "verification": "sha256", "executable": true },
+    { "id": "cli-code", "source": "deployment", "verification": "sha256", "executable": false }
+  ],
+  "credentialFormat": "echo-work-v1"
+}
