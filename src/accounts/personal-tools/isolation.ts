@@ -197,7 +197,7 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
   for (const dir of loaders) { canonical(dir, "directory"); if (overlaps(dir, input.temporaryRoot)) invalid(); }
   const auth = input.kind === "credential-cli" ? input.authRoot : undefined;
   if (auth !== undefined) {
-    if (!/\/[A-Za-z0-9_-]{1,128}\/(a1|dws)\/generation-[1-9][0-9]{0,14}$/.test(auth)) invalid();
+    if (!/\/[A-Za-z0-9_-]{1,128}\/[a-z][a-z0-9-]{0,63}\/generation-[1-9][0-9]{0,14}$/.test(auth)) invalid();
     canonical(auth, "directory", true);
     checkedTree(auth, true);
     if (overlaps(auth, input.temporaryRoot) || readonly.some((path) => overlaps(path, auth))) invalid();

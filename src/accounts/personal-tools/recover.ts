@@ -1,3 +1,4 @@
+import { pluginIdSchema } from '../../plugins/model.ts';
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -33,10 +34,10 @@ export interface PersonalRecoverDeps {
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MESSAGES: Record<PersonalRecoverCode, string> = {
-  recovered: "claim released and candidate state cleaned up",
+  recovered: "claim released and local candidate credentials cleaned up; provider authorization was not revoked",
   would_recover: "dry run: claim would be released and candidate state cleaned up; nothing changed",
   nothing_to_recover: "no occupied provider claim",
-  invalid_input: "invalid user id or provider (only dws is supported)",
+  invalid_input: "invalid user id or plugin id",
   not_admin: "must run as the admin uid that owns the platform root",
   console_running: "the control store is busy; stop the console first",
   evidence_mismatch: "recorded processes do not match the evidence; refusing",
@@ -70,7 +71,7 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
   deps: PersonalRecoverDeps = {}): PersonalRecoverReport {
   const { userId, provider, dryRun } = input;
   const shown = UUID.test(userId) ? userId : "invalid";
-  if (!UUID.test(userId) || provider !== "dws") return report("invalid_input", shown, provider === "dws" ? provider : "invalid", dryRun);
+  if (!UUID.test(userId) || !pluginIdSchema.safeParse(provider).success) return report("invalid_input", shown, pluginIdSchema.safeParse(provider).success ? provider : "invalid", dryRun);
   let root: string;
   try {
     root = realpathSync(input.root);
@@ -87,7 +88,7 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
   let store: PersonalControlStore | undefined;
   try {
     store = dryRun ? PersonalControlStore.openReadOnly(root) : PersonalControlStore.open(root, { isUserEnabled: () => true });
-    const plan = store.inspectProviderClaim(userId, "dws");
+    const plan = store.inspectProviderClaim(userId, provider);
     if (!plan) return report("nothing_to_recover", userId, provider, dryRun);
     let bootTimeMs: number;
     try { bootTimeMs = (deps.bootTimeMs ?? readBootTimeMs)(); } catch { return report("boot_time_unavailable", userId, provider, dryRun); }
@@ -103,15 +104,15 @@ export function runPersonalRecover(input: { root: string; userId: string; provid
     } catch { return report("process_not_verified_gone", userId, provider, dryRun); }
     const evidence: PersonalRecoveryEvidence = { ticket: plan.ticket, bootTimeMs, bootId: (deps.bootId ?? readBootId)(), processes };
     if (dryRun) {
-      const dry = store.dryRunRecoverProviderClaim(userId, "dws", evidence);
+      const dry = store.dryRunRecoverProviderClaim(userId, provider, evidence);
       return report("would_recover", userId, provider, true,
         { intentsClosed: dry.intentsClosed, generationsRemoved: dry.generations.length, sessionsExpiredOnOpen: dry.sessionsExpiredOnOpen });
     }
-    const result = store.recoverProviderClaim(userId, "dws", evidence);
+    const result = store.recoverProviderClaim(userId, provider, evidence);
     // Only candidate generations; the active generation directory is never named here.
     const dirs = createPersonalCredentialDirs(root); let removed = 0; let cleanupFailed = false;
     for (const generation of result.generations) {
-      try { if (dirs.removeGenerationDir(userId, "dws", generation)) removed += 1; } catch { cleanupFailed = true; }
+      try { if (dirs.removeGenerationDir(userId, provider, generation)) removed += 1; store.releaseBindingPluginResources(userId,provider,generation); } catch { cleanupFailed = true; }
     }
     return report("recovered", userId, provider, false, { intentsClosed: result.intentsClosed, generationsRemoved: removed, cleanupFailed });
   } catch (error) {

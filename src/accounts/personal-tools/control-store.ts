@@ -692,8 +692,6 @@ export class PersonalControlStore {
     return new PluginInstallationStore(this.#db, this.plugins(), this.#isUserEnabled);
   }
   #captureClaim(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, maintenance=false): PluginClaimCapture | null {
-    // Explicit DWS migration seam. Task 5 removes this after builtin bootstrap and cleanup backfill.
-    if (p === "dws" && !this.plugins().active(p)) return null;
     const installation = this.installations().get(userId,p);
     const captured = new PluginRegistry(this.plugins()).capture(p);
     if (purpose === "health" && (maintenance || !installation.installed || !captured?.commandsReady)) {
@@ -719,7 +717,7 @@ export class PersonalControlStore {
   }
   #capturedAuthority(owner: ClaimOwner): void {
     const capture = this.#captured(owner);
-    if (!capture) { if (owner.provider !== "dws") fail("CONFLICT"); return; }
+    if (!capture) fail("CONFLICT");
     if (!capture.commandsReady) fail("CONFLICT");
     if (capture.grantGeneration !== null) this.installations().assertGrant(owner.userId,owner.provider,capture.grantGeneration);
     else if (owner.purpose !== "health") fail("CONFLICT");
@@ -728,10 +726,19 @@ export class PersonalControlStore {
     const owner=this.#claimOwner(handle);
     this.#decision(owner.userId,undefined,()=>{this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());});
   }
+  /** Trusted command preparation fence, tied to the already captured claim; grants no new authority. */
+  assertPluginLaunch(handle:PersonalProviderClaim,userId:string,pluginId:string,generation:number,purpose:'auth'|'health'|'disconnect'|'command'):void {
+    const owner=this.#claimOwner(handle);
+    this.#decision(owner.userId,undefined,()=>{
+      if(owner.userId!==userId||owner.provider!==pluginId||purpose==='disconnect'||owner.purpose!==(purpose==='command'?'operation':purpose))fail('CONFLICT');
+      this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());
+      if(purpose==='auth'){const claim=this.#claim(owner);if(!claim.attempt_id)fail('CONFLICT');this.#candidate(owner,claim.attempt_id,generation);}
+      else this.#binding(userId,pluginId,generation);
+    });
+  }
   #capabilityIds(owner: ClaimOwner): readonly string[] {
     const capture=this.#captured(owner);
     if(capture) return capture.capabilities;
-    if(owner.provider === "dws") return legacyCapabilityIds("dws");
     fail("CONFLICT");
   }
   bindingPluginResources(userId:string,p:PersonalProvider,generation:number): PluginClaimCapture | null {
@@ -740,6 +747,11 @@ export class PersonalControlStore {
       const row=this.#db.query<{capture_json:string},[string,string,number]>("SELECT capture_json FROM personal_plugin_binding_resources WHERE user_id=? AND plugin_id=? AND generation=?").get(userId,p,generation);
       return row?JSON.parse(row.capture_json):null;
     });
+  }
+  /** Host bootstrap inventory: active bindings and unpublished candidates; no credential content. */
+  legacyPluginGenerations():Array<{userId:string;pluginId:string;generation:number}> {
+    const rows=this.#db.query<{user_id:string;provider:string;counter:number;generation:number;candidate_generation:number|null},[]>("SELECT user_id,provider,counter,CASE WHEN state='connected' AND identity_json IS NOT NULL THEN generation ELSE 0 END AS generation,candidate_generation FROM personal_accounts").all();
+    return rows.flatMap(row=>[...new Set([row.generation,row.candidate_generation].filter((g):g is number=>g!==null&&g>0))].map(generation=>({userId:row.user_id,pluginId:row.provider,generation})));
   }
   /** Trusted bootstrap seam; exact legacy resource selection must be supplied, never inferred. */
   retainBindingPluginResources(userId:string,p:PersonalProvider,generation:number,capture:PluginClaimCapture):void {

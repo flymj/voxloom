@@ -571,3 +571,9 @@ describe("runtime fixed loader inventory", () => {
     expect(readdirSync(f.temporaryRoot)).toEqual([]);
   });
 });
+
+test('credential isolation accepts a valid fourth plugin generation without widening roots',()=>{
+ const f=fixture(),authRoot=directory(join(f.root,'personal-auth',ACCOUNT,'fourth','generation-1'));
+ const plan=isolation.preparePersonalIsolation({...f.input,kind:'credential-cli',authRoot});
+ expect(plan.command[2]).toContain(`(subpath "${authRoot}")`);expect(plan.command[2]).not.toContain(`(subpath "${f.authRoot}")`);
+});

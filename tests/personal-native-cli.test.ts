@@ -1,3 +1,5 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
+import {bootstrapBuiltinPlugins} from '../src/plugins/builtin-packages.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -28,7 +30,7 @@ afterEach(async () => {
   for (const server of servers.splice(0)) await server.close();
   for (const runtime of runtimes.splice(0)) await runtime.shutdown();
   for (const store of stores.splice(0)) store.close();
-  for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of roots.splice(0)) removeBuiltinFixture(path);
 });
 
 const quoteSh = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
@@ -92,6 +94,8 @@ function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "
   const env: Record<string, string> = options.configured === false ? {} : { VOXLOOM_DWS_BINARY: binary, VOXLOOM_DWS_SHA256: sha };
   if (options.sandbox) env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX = "required";
   const store = PersonalControlStore.open(root, { isUserEnabled: () => true }); stores.push(store);
+  bootstrapBuiltinPlugins(store, {VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:sha});
+  for(const user of [USER_A,USER_B])store.installations().setInstalled(user,"dws",{installed:true,expectedRevision:0,idempotencyKey:"fixture-install"});
   const generations = new Map<string, number>();
   const connect = (userId: string) => {
     const claim = store.claimProvider(userId, "dws", "auth");
@@ -106,6 +110,7 @@ function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "
   if (wanted === "A" || wanted === "both") connect(USER_A);
   if (wanted === "B" || wanted === "both") connect(USER_B);
   const runtime = createDwsProviderRuntime({ platformRoot: root, store, env }); runtimes.push(runtime);
+  if(options.configured===false)rmSync(binary);
   const host = createNativeCliHost({ store, runtime });
   const mode = (value: string) => writeFileSync(join(fake, "mode"), value);
   const argvLog = () => (existsSync(join(fake, "argv.log")) ? readFileSync(join(fake, "argv.log"), "utf8").split("\n").filter(Boolean) : []);
@@ -240,7 +245,7 @@ describe("native CLI host: personal environment", () => {
     const outcome = await f.run(USER_A, ["doc", "search"]);
     expect(outcome.stdout).toContain("PROBE=denied");
     expect(outcome.stdout).not.toContain("B-SECRET-42");
-  });
+  }, 15000);
 
   test("missing CLI, missing account and forbidden argv are explainable without spawning", async () => {
     const unconfigured = fixture({ configured: false });

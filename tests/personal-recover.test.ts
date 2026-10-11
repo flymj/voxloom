@@ -1,3 +1,4 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -21,7 +22,7 @@ const open = (path: string) => { const s = PersonalControlStore.open(path, { isU
 const admin = () => process.geteuid!();
 afterEach(() => {
   for (const s of stores.splice(0)) try { s.close(); } catch { /* closed */ }
-  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+  for (const r of roots.splice(0)) removeBuiltinFixture(r);
 });
 
 /** Connected generation 1, then a live auth session whose process was started and never closed, then a crash. */
@@ -29,7 +30,7 @@ function crashed() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-recover-"))); roots.push(root);
   const dirs = createPersonalCredentialDirs(root);
   const first = open(root);
-  const c = first.claimProvider(A, "dws", "auth", NOW);
+  installBuiltinFixture(first,A,"dws");  const c = first.claimProvider(A, "dws", "auth", NOW);
   first.beginCandidate(c, "first", NOW);
   first.activateCandidate(c, "first", 1, identity, capabilities, NOW);
   first.releaseClaim(c);
@@ -132,7 +133,7 @@ describe("operator recovery of an occupied provider claim", () => {
     const { root, store } = crashed();
     store.close(); stores.pop();
     expect(runPersonalRecover({ root, userId: B, provider: "dws", dryRun: false }, deps())).toMatchObject({ ok: false, code: "nothing_to_recover" });
-    expect(runPersonalRecover({ root, userId: A, provider: "a1", dryRun: false }, deps()).code).toBe("invalid_input");
+    expect(runPersonalRecover({ root, userId: A, provider: "a1", dryRun: false }, deps()).code).toBe("nothing_to_recover");
     expect(runPersonalRecover({ root, userId: "not-a-uuid", provider: "dws", dryRun: false }, deps()).code).toBe("invalid_input");
     expect(recover(root).code).toBe("recovered");
     expect(recover(root).code).toBe("nothing_to_recover");
@@ -149,7 +150,7 @@ describe("operator recovery of an occupied provider claim", () => {
     expect((await runCli(["--data-dir", root, "personal", "recover", "--provider", "dws"])).code).toBe(2);
     expect((await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "dws", "--bogus"])).code).toBe(2);
     expect((await runCli(["--data-dir", root, "personal", "nope"])).code).toBe(2);
-    expect((await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "a1"])).code).toBe(1);
+    expect((await runCli(["--data-dir", root, "personal", "recover", "--user", A, "--provider", "a1"])).code).toBe(0);
   });
 });
 

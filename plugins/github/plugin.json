@@ -1,6 +1,6 @@
 {
   "id": "github",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "hostApiVersion": 1,
   "display": {
     "name": "GitHub",
@@ -20,9 +20,26 @@
   "capabilities": [
     "github"
   ],
-  "skills": [],
+  "skills": [
+    {
+      "name": "usage",
+      "description": "Use the connected GitHub account",
+      "entry": "skills/usage/SKILL.md",
+      "resources": []
+    }
+  ],
   "scripts": [],
-  "commands": [],
+  "commands": [
+    {
+      "alias": "gh",
+      "adapter": "commands/adapter.ts",
+      "executable": "cli",
+      "platforms": [
+        "darwin",
+        "linux"
+      ]
+    }
+  ],
   "dependencies": [
     {
       "id": "cli",

@@ -1,3 +1,4 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -26,7 +27,7 @@ function script(root: string, body = "#!/bin/sh\necho hi\n", mode = 0o755, name 
 afterEach(async () => {
   for (const rt of runtimes.splice(0)) await rt.shutdown();
   for (const store of stores.splice(0)) store.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeBuiltinFixture(root);
 });
 
 describe("DWS binary verification", () => {
@@ -303,6 +304,7 @@ describe("fake DWS binary through the production PersonalProcessHost", () => {
     const env = { VOXLOOM_DWS_BINARY: path, VOXLOOM_DWS_SHA256: sha(body) };
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true }); stores.push(store);
     const rt = createDwsProviderRuntime({ platformRoot: root, store, env, platform: "linux" }); runtimes.push(rt);
+    installBuiltinFixture(store,USER,"dws");
     const claim = store.claimProvider(USER, "dws", "auth");
     const { generation } = store.beginCandidate(claim, "fake-dws-run");
     const intent = store.armCandidate(claim, "fake-dws-run", generation);
@@ -337,6 +339,7 @@ describe("fake DWS binary through the production PersonalProcessHost", () => {
     const root = tmp();
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true }); stores.push(store);
     const rt = createDwsProviderRuntime({ platformRoot: root, store, env: {}, platform: "linux" }); runtimes.push(rt);
+    installBuiltinFixture(store,USER,"dws");
     const claim = store.claimProvider(USER, "dws", "auth");
     const { generation } = store.beginCandidate(claim, "not-ready-run");
     const intent = store.armCandidate(claim, "not-ready-run", generation);

@@ -1,5 +1,7 @@
+import {stageBuiltinPlugins} from '../src/plugins/builtin-packages.ts';
+import {removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { realpathSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { skillSystem } from "@aerie/agent-core";
 import { join } from "node:path";
@@ -79,7 +81,7 @@ test("Runtime strict discovery accepts the builtin packages and their references
   expect(existsSync(join(self.path, "references", "receipts.md"))).toBe(true);
   const accounts = discovered.find(skill => skill.qualified_skill_id === "voxloom-connected-accounts")!;
   for (const name of ["a1", "dws", "github"]) {
-    expect(existsSync(join(accounts.path, "references", `${name}.md`))).toBe(true);
+    expect(existsSync(join(accounts.path, "references", `${name}.md`))).toBe(false);
   }
 });
 
@@ -111,8 +113,7 @@ test("embedded reads accept only exact allowlisted package and document names", 
   }
   for (const path of ["references/a1.md", "references/dws.md", "references/github.md"]) {
     const document = builtins.readBuiltinSkill("voxloom-connected-accounts", path);
-    expect(document).not.toBeNull();
-    expect(document).toBe(readFileSync(join(import.meta.dir, "../skills/voxloom-connected-accounts", path), "utf8"));
+    expect(document).toBeNull();
   }
   for (const name of ["unknown", "__proto__", "../voxloom-self-management", "/voxloom-self-management", "voxloom-product-guide/"]) {
     expect(builtins.readBuiltinSkill(name)).toBeNull();
@@ -126,18 +127,14 @@ test("embedded reads accept only exact allowlisted package and document names", 
   expect(builtins.readBuiltinSkill("voxloom-connected-accounts", "references/receipts.md")).toBeNull();
 });
 
-test("provider discovery descriptors resolve embedded documentation in an empty data root", () => {
-  const dataRoot = root();
-  const roots = hostSkillScopeRoots(dataRoot);
-  const discovered = skillSystem.listExternalSkillsStrict(roots, { requiredManifestRoots: roots });
-  for (const descriptor of CONNECTED_ACCOUNT_SKILLS) {
-    const skill = discovered.find(skill => skill.qualified_skill_id === descriptor.builtinSkill);
-    expect(skill).toBeDefined();
-    const document = builtins.readBuiltinSkill(descriptor.builtinSkill, descriptor.referencePath);
-    expect(document).not.toBeNull();
-    expect(readFileSync(join(skill!.path, descriptor.referencePath), "utf8")).toBe(document!);
-  }
-  expect(existsSync(join(dataRoot, "provider-skills"))).toBe(false);
+test("provider usage documents live in immutable packages in an empty data root", () => {
+  const dataRoot=root();
+  try{for(const pkg of stageBuiltinPlugins(realpathSync(dataRoot))){
+    const usage=pkg.definition.skills.find(skill=>skill.name==='usage')!;
+    expect(readFileSync(join(pkg.root,usage.entry),'utf8')).toContain('name: usage');
+    expect(builtins.readBuiltinSkill('voxloom-connected-accounts',`references/${pkg.ref.pluginId}.md`)).toBeNull();
+  }expect(existsSync(join(dataRoot,'provider-skills'))).toBe(false);}
+  finally{removeBuiltinFixture(join(dataRoot,'plugins'));}
 });
 
 test("materialized builtins stay outside the user Agent Skill store and cannot replace its selections", () => {

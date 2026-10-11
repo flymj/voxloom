@@ -1,3 +1,4 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 // V4: end-to-end qualification of personal task start, confirm and resume.
 // Real in-process RuntimeHost + PersonalToolsService + real control store; only the model and the driver are fakes.
 import { afterEach, expect, test } from "bun:test";
@@ -48,7 +49,7 @@ const SHAPE = /admissionRef|proofDigest|credential|vox-inprocess|runtimeAssignme
 
 async function fixture(options: { scripts: Record<string, Step[]>; finals?: Record<string, string>; connect?: Array<[PersonalProvider, string]>; driver?: "fake" | "default" }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-task-flow-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief." });
@@ -129,7 +130,7 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
   cleanups.push(() => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const connect = (provider: PersonalProvider, user = A) => {
-    const claim = side.claimProvider(user, provider, "auth");
+    installBuiltinFixture(side,user,provider);    const claim = side.claimProvider(user, provider, "auth");
     const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
     side.activateCandidate(claim, attempt, candidate.generation, identity,
       (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })));
@@ -609,5 +610,5 @@ test("21 trace: a failed personal operation and the approval around it are recor
   await f.until(id, (v) => v.status === "completed" || v.status === "failed");
   const steps = await traceOf(f, id);
   inOrder(kinds(steps), ["task.waiting_for_approval", "approval.approved", "authorize.allow", "operation.started", "operation.failed", "task.finished"]);
-  expect(steps.find((step) => step.kind === "operation.failed")).toMatchObject({ level: "error", detail: { action: "dws.todo.self.create", error_code: "personal_provider_unavailable" } });
+  expect(steps.find((step) => step.kind === "operation.failed")).toMatchObject({ level: "error", detail: { action: "dws.todo.self.create", error_code: "dws_not_ready" } });
 }, 60_000);

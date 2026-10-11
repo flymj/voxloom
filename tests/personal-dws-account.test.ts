@@ -1,3 +1,5 @@
+import {removeBuiltinFixture} from './helpers/plugin-builtins.ts';
+import {PersonalControlStore} from '../src/accounts/personal-tools/control-store.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -84,6 +86,8 @@ function setup(options: { configured?: boolean; lifetimeMs?: number; mutate?: (s
     platformRoot: root, isUserEnabled: () => true, resolveAgent: () => null,
     dws: { create: (store) => createDwsProviderRuntime({ platformRoot: root, store, env }), ...(options.lifetimeMs ? { lifetimeMs: options.lifetimeMs } : {}) },
   });
+  const grants=PersonalControlStore.open(root,{isUserEnabled:()=>true});
+  for(const user of [USER,OTHER])for(const plugin of ['a1','github','dws'])grants.installations().setInstalled(user,plugin,{installed:true,expectedRevision:0,idempotencyKey:'fixture-install'});grants.close();
   services.push(service);
   const mode = (name: string, value: string) => writeFileSync(join(fake, name), value);
   const calls = () => (existsSync(join(fake, "calls.log")) ? readFileSync(join(fake, "calls.log"), "utf8").split("\n").filter(Boolean) : []);
@@ -112,7 +116,7 @@ async function denied(promise: Promise<unknown>, code: PersonalControlError["cod
 }
 afterEach(async () => {
   for (const service of services.splice(0)) { await service.drain(); service.close(); }
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeBuiltinFixture(root);
 });
 
 describe("DWS connect", () => {
@@ -168,7 +172,7 @@ describe("DWS connect", () => {
   test.each(["a1", "github"] as const)("unconfigured %s cannot authorize or check, but revoke remains idempotent", async (provider) => {
     const t = setup();
     await denied(t.service.authorize(USER, provider), "UNAVAILABLE");
-    await denied(t.service.check(USER, provider), "UNAVAILABLE");
+    await denied(t.service.check(USER, provider), "CONFLICT");
     for (let retry = 0; retry < 2; retry++) {
       expect(await t.service.revoke(USER, provider)).toMatchObject({
         provider, state: "not_connected", identity: null,
@@ -252,7 +256,7 @@ describe("DWS readiness", () => {
     const t = setup({ configured: false });
     expect(await dws(t.service)).toMatchObject({ state: "not_connected", runtime: { runMode: "unsandboxed", ready: false, reason: "dws_binary_unconfigured" } });
     await denied(t.service.authorize(USER, "dws"), "UNAVAILABLE");
-    await denied(t.service.check(USER, "dws"), "UNAVAILABLE");
+    await denied(t.service.check(USER, "dws"), "CONFLICT");
     expect(existsSync(join(t.root, "personal-auth"))).toBe(false);
   });
 
@@ -332,4 +336,12 @@ describe("DWS revoke", () => {
     const t = setup();
     expect(await t.service.revoke(USER, "dws")).toMatchObject({ state: "not_connected" });
   });
+});
+
+test('a corrupt retained adapter still permits local revoke through the service facade',async()=>{
+ const t=setup();expect((await connect(t)).status).toBe('connected');
+ const store=PersonalControlStore.open(t.root,{isUserEnabled:()=>true});
+ const active=store.plugins().active('dws')!,pkg=store.plugins().version({pluginId:'dws',version:active.version!,digest:active.digest!}).pkg;store.close();
+ const adapter=join(pkg.root,pkg.definition.auth!.adapter);chmodSync(adapter,0o600);writeFileSync(adapter,'corrupt synthetic adapter');
+ expect(await t.service.revoke(USER,'dws')).toMatchObject({state:'not_connected',identity:null});expect(existsSync(t.genDir(USER,1))).toBe(false);
 });

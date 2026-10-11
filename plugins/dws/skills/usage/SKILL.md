@@ -1,8 +1,13 @@
+---
+name: usage
+description: Use this plugin through its connected personal account.
+---
+
 # 钉钉 DWS
 
 提供方为 `dws`，账号能力为 `dws`，原生命令为 `dws`。当前账号连接和运行入口以宿主快照、实际工具和回执为准。
 
-完整 DWS 提供方技能包可在未登录时阅读；按任务加载其中的技能：
+管理员已导入并准入的 DWS 补充资料可在未登录时阅读；按任务加载插件中对应的 Skill（名称加 `dws:` 前缀）：
 
 | 需求 | Skill |
 | --- | --- |
@@ -25,4 +30,4 @@
 
 若只有旧版 `personal_tools` 入口，以实际目录为准：现有动作可能包含 `dws.doc.search`、`dws.doc.fetch`、`dws.todo.self.create`。读取其输入 schema 和 readiness；写操作遵守本轮宿主确认机制，不以读到了完整 DWS 文档代替授权。
 
-账号未连接或已过期时，引导用户在「我的账号」连接或更新钉钉账号；不在任务中发起登录或传入 `--profile`、`--config`。命令安全规则与回退语义见主说明。
+账号未连接或已过期时，引导用户在「我的账号」连接或更新钉钉账号；不在任务中发起登录或传入 `--profile`、`--config`。执行入口不可用时，报告原因，不自行寻找 PATH 中的替代程序。

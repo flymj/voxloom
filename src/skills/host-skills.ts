@@ -12,9 +12,6 @@ import productText from "../../skills/voxloom-product-guide/SKILL.md" with { typ
 import configurationText from "../../skills/voxloom-product-guide/references/configuration.md" with { type: "text" };
 import schedulesText from "../../skills/voxloom-product-guide/references/schedules.md" with { type: "text" };
 import accountsText from "../../skills/voxloom-connected-accounts/SKILL.md" with { type: "text" };
-import accountsDwsText from "../../skills/voxloom-connected-accounts/references/dws.md" with { type: "text" };
-import accountsA1Text from "../../skills/voxloom-connected-accounts/references/a1.md" with { type: "text" };
-import accountsGithubText from "../../skills/voxloom-connected-accounts/references/github.md" with { type: "text" };
 
 export const HOST_SKILL_NAME = "voxloom-self-management";
 export interface HostSkillFile { path: string; content: string }
@@ -22,7 +19,7 @@ export interface HostSkillFile { path: string; content: string }
 const BUILTINS = [
   { name: HOST_SKILL_NAME, files: [{ path: "SKILL.md", content: skillText }, { path: "references/receipts.md", content: receiptsText }] },
   { name: "voxloom-product-guide", files: [{ path: "SKILL.md", content: productText }, { path: "references/configuration.md", content: configurationText }, { path: "references/schedules.md", content: schedulesText }] },
-  { name: "voxloom-connected-accounts", files: [{ path: "SKILL.md", content: accountsText }, { path: "references/dws.md", content: accountsDwsText }, { path: "references/a1.md", content: accountsA1Text }, { path: "references/github.md", content: accountsGithubText }] },
+  { name: "voxloom-connected-accounts", files: [{ path: "SKILL.md", content: accountsText }] },
 ] as const;
 
 const BUILTIN_INDEX = Object.freeze(BUILTINS.map(skill => {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
@@ -217,4 +217,74 @@ export async function stagePluginPackage(sourceDir: string, packagesRoot: string
     }
     await rm(temporary, { recursive: true, force: true });
   }
+}
+
+/** Prebuilt trusted bytes use the exact directory inventory, digest and verifier used by directory install. */
+export interface EmbeddedPluginPackage {
+    files: Record<string, {
+        text: string;
+        executable: boolean;
+    }>;
+}
+export function stageEmbeddedPluginPackageSync(asset: EmbeddedPluginPackage, packagesRoot: string): StoredPluginPackage {
+    const content: Snapshot = { entries: [{ path: '', kind: 'directory', mode: 0o555 }], files: new Map() };
+    const directories = new Set<string>(['']);
+    for (const [path, file] of Object.entries(asset.files)) {
+        pluginRelativePathSchema.parse(path);
+        content.files.set(path, Buffer.from(file.text));
+        content.entries.push({ path, kind: 'file', mode: file.executable ? 0o555 : 0o444, sha256: sha256(file.text) });
+        const parts = path.split('/');
+        for (let i = 1; i < parts.length; i++)
+            directories.add(parts.slice(0, i).join('/'));
+    }
+    for (const path of [...directories].filter(Boolean))
+        content.entries.push({ path, kind: 'directory', mode: 0o555 });
+    content.entries.sort(comparePaths);
+    const definition = definitionFrom(content), digest = digestOf(content.entries);
+    mkdirSync(packagesRoot, { recursive: true });
+    if (realpathSync(packagesRoot) !== resolve(packagesRoot))
+        throw Error('Plugin store contains links');
+    const parent = join(packagesRoot, definition.id);
+    mkdirSync(parent, { recursive: true });
+    if (realpathSync(parent) !== parent)
+        throw Error('Plugin parent contains links');
+    const destination = join(parent, definition.version), pkg = { ref: { pluginId: definition.id, version: definition.version, digest }, definition, root: join(destination, digest) };
+    const existing = () => { if (realpathSync(destination) !== destination || readdirSync(destination).length !== 1 || readdirSync(destination)[0] !== digest)
+        throw Error('Plugin version already contains a different or invalid digest'); verifyPluginPackageSync(pkg); return pkg; };
+    if (existsSync(destination))
+        return existing();
+    const temporary = mkdtempSync(join(parent, '.stage-')), root = join(temporary, digest);
+    try {
+        mkdirSync(root);
+        for (const path of [...directories].filter(Boolean).sort())
+            mkdirSync(join(root, path), { recursive: true });
+        for (const entry of content.entries)
+            if (entry.kind === 'file') {
+                writeFileSync(join(root, entry.path), content.files.get(entry.path)!, { flag: 'wx', mode: entry.mode });
+                chmodSync(join(root, entry.path), entry.mode);
+            }
+        writeFileSync(join(root, PLUGIN_INVENTORY_FILE), JSON.stringify({ format: 1, entries: content.entries }), { flag: 'wx', mode: 0o444 });
+        chmodSync(join(root, PLUGIN_INVENTORY_FILE), 0o444);
+        for (const path of [...directories].sort().reverse())
+            chmodSync(join(root, path), 0o555);
+        verifyPluginPackageSync({ ...pkg, root });
+        chmodSync(temporary, 0o555);
+        try {
+            renameSync(temporary, destination);
+        }
+        catch (e) {
+            if (!existsSync(destination))
+                throw e;
+        }
+        return existing();
+    }
+    finally {
+        if (existsSync(temporary)) {
+            chmodSync(temporary, 0o700);
+            for (const path of directories)
+                if (existsSync(join(root, path)))
+                    chmodSync(join(root, path), 0o700);
+            rmSync(temporary, { recursive: true, force: true });
+        }
+    }
 }

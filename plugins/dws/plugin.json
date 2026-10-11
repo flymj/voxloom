@@ -1,0 +1,52 @@
+{
+  "id": "dws",
+  "version": "0.1.0",
+  "hostApiVersion": 1,
+  "display": {
+    "name": "DingTalk DWS",
+    "description": "Connect a personal account",
+    "icon": "code"
+  },
+  "configFields": [],
+  "auth": {
+    "adapter": "auth/adapter.ts",
+    "allowedAuthorizationOrigins": [
+      "https://login.dingtalk.com"
+    ],
+    "kinds": [
+      "device_code"
+    ]
+  },
+  "capabilities": [
+    "dws"
+  ],
+  "skills": [
+    {
+      "name": "usage",
+      "description": "Use the connected DingTalk DWS account",
+      "entry": "skills/usage/SKILL.md",
+      "resources": []
+    }
+  ],
+  "scripts": [],
+  "commands": [
+    {
+      "alias": "dws",
+      "adapter": "commands/adapter.ts",
+      "executable": "cli",
+      "platforms": [
+        "darwin",
+        "linux"
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "cli",
+      "source": "deployment",
+      "executable": true,
+      "verification": "sha256"
+    }
+  ],
+  "credentialFormat": "dws-v1"
+}

@@ -821,6 +821,9 @@ export async function startAdminConsole(options: {
           return policy;
         },
       });
+      for (const result of personalService.pluginBootstrapStatus()) {
+        if (result.reason !== null) console.warn(`VoxLoom plugin ${result.pluginId}: ${result.reason}`);
+      }
       bindParentLinkRunEventsSink(personalService);
       accountContext.healthPersonal = { waitingForAccount: () => personalService!.waitingForAccount(), activeAuthProviders: (userId, at) => personalService!.activeAuthProviders(userId, at) };
       if (!rehearsal.enabled) {

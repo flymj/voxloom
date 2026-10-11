@@ -1,0 +1,37 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { stageEmbeddedPluginPackageSync, type EmbeddedPluginPackage } from '../src/plugins/package-store.ts';
+import type { PluginPackageRef } from '../src/plugins/model.ts';
+/** Build package-local entrypoints into standalone Bun modules; no runtime source-tree imports. */
+export async function compileBuiltinAssets(sourceRoot: string): Promise<EmbeddedPluginPackage[]> {
+    const assets: EmbeddedPluginPackage[] = [];
+    for (const id of ['a1', 'github', 'dws']) {
+        const root = join(sourceRoot, id), definition = JSON.parse(readFileSync(join(root, 'plugin.json'), 'utf8'));
+        const files: EmbeddedPluginPackage['files'] = {};
+        for (const entry of [definition.auth, ...definition.commands]) {
+            const source = entry.adapter, target = source.replace(/\.ts$/, '.js');
+            const result = await Bun.build({ entrypoints: [join(root, source)], root: sourceRoot, target: 'bun', format: 'esm', minify: true });
+            if (!result.success || result.outputs.length !== 1)
+                throw Error('Plugin adapter build failed');
+            files[target] = { text: await result.outputs[0]!.text(), executable: false };
+            entry.adapter = target;
+        }
+        for (const skill of definition.skills)
+            for (const path of [skill.entry, ...skill.resources])
+                files[path] = { text: readFileSync(join(root, path), 'utf8'), executable: false };
+        files['plugin.json'] = { text: JSON.stringify(definition, null, 2) + '\n', executable: false };
+        assets.push({ files });
+    }
+    return assets;
+}
+export async function buildPluginPackages(sourceRoot: string, outputRoot: string): Promise<PluginPackageRef[]> { return (await compileBuiltinAssets(sourceRoot)).map(asset => stageEmbeddedPluginPackageSync(asset, outputRoot).ref); }
+if (import.meta.main) {
+    const [source, output, embedded] = process.argv.slice(2);
+    if (!source || !output)
+        throw Error('Expected source and output directories');
+    const assets = await compileBuiltinAssets(resolve(source));
+    const refs = assets.map(asset => stageEmbeddedPluginPackageSync(asset, resolve(output)).ref);
+    if (embedded)
+        writeFileSync(embedded, JSON.stringify(assets) + '\n');
+    console.log(JSON.stringify(refs));
+}

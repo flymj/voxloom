@@ -1,3 +1,4 @@
+import { PluginCommandHost } from './command-host.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -26,7 +27,10 @@ export interface PluginLaunchRequest {
 export interface PluginAccountHostOptions {
     dirs: PersonalCredentialDirs;
     processHost: PersonalProcessHost;
-    prepare(request: PluginLaunchRequest): {
+    commandHost?: PluginCommandHost;
+    lifetimeMs?: number;
+    abortOperations?:(userId:string,pluginId:string)=>Promise<void>;
+    prepare?(request: PluginLaunchRequest): {
         command: string[];
         environment: Record<string, string>;
         cwd: string;
@@ -94,7 +98,7 @@ export class PluginAccountHost {
         if (old)
             return this.session(user, old.sessionId);
         const previous = this.store.accounts(user).find(a => a.provider === pluginId)?.generation ?? 0;
-        const { session, claim } = this.store.reserveAuthSession(user, pluginId, 900000);
+        const { session, claim } = this.store.reserveAuthSession(user, pluginId, Math.min(900000,this.options.lifetimeMs ?? 900000));
         const capture = this.store.claimPluginResources(claim);
         if (!capture)
             fail('UNAVAILABLE');
@@ -213,7 +217,7 @@ export class PluginAccountHost {
         const timer = this.#watch(run);
         try {
             const pkg = await this.#untilStopped(run,this.#load(run));
-            this.options.dirs.createGenerationDir(run.user,run.pluginId,run.generation);
+            try{this.options.dirs.createGenerationDir(run.user,run.pluginId,run.generation);}catch(error){if((error as NodeJS.ErrnoException).code==='EEXIST')throw Error(failureCode(run.pluginId,'credential_dir_exists'));throw error;}
             run.allocated = true;
             this.options.dirs.ensureGenerationDir(run.user, run.pluginId, run.generation);
             const identity = await this.#untilStopped(run,run.adapter!.login(this.#context(run, pkg, run)));
@@ -358,8 +362,13 @@ export class PluginAccountHost {
         this.#assert(run);
         if (!Array.isArray(argv) || argv.length > 1024 || argv.some(v => typeof v !== 'string' || v.includes('\0') || v.length > 16384))
             fail('INVALID_INPUT');
+        if(this.options.commandHost){
+            const launch=await this.options.commandHost.prepare({userId:run.user,pluginId:run.pluginId,generation:run.generation,claim:run.claim,selection:run.capture.selection,config:{...run.capture.config},identity:('sessionId' in run)?null:this.store.accounts(run.user).find(a=>a.provider===run.pluginId)?.identity??null,purpose:('sessionId' in run)?'auth':'health',signal:run.controller.signal,deadline:run.deadline,argv});
+            try {const result=await this.options.commandHost.runPrepared(launch,()=>{this.#assert(run);return run.arm();},onOutput);if(result.cleanup!=='confirmed'){run.pending=true;throw Error(`${run.pluginId}_cleanup_pending`);}return result;}
+            catch(error){run.pending=this.store.inspectProviderClaim(run.user,run.pluginId)?.intents.length!==0;throw error;}
+        }
         const dependencies = this.#registry.resolveDependencies(run.capture.selection);
-        const prepared = this.options.prepare({ userId: run.user, pluginId: run.pluginId, generation: run.generation, config: { ...run.capture.config }, selection: run.capture.selection, dependencies, argv });
+        const prepared = this.options.prepare!({ userId: run.user, pluginId: run.pluginId, generation: run.generation, config: { ...run.capture.config }, selection: run.capture.selection, dependencies, argv });
         const intent = run.arm();
         try {
             let result = await this.options.processHost.run({ intent, runId: `plugin-${randomUUID()}-${++run.sequence}`, signal: run.controller.signal, deadlineAt: run.deadline, prepared, ...(onOutput ? { onOutput } : {}) });
@@ -434,7 +443,7 @@ export class PluginAccountHost {
         const controller = new AbortController();
         const deadline = Date.now() + 60000;
         const job = (async () => {
-            await Promise.all([run?.done, check?.done]);
+            await Promise.all([run?.done, check?.done,this.options.abortOperations?.(user,p)]);
             if (this.store.hasUnreleasedProviderClaim(user, p))
                 fail('CONFLICT');
             this.store.assertPluginRevoke(user, p, fence.generation);
