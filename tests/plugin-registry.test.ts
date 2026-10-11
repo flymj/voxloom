@@ -227,3 +227,14 @@ test("GC refuses an enclosing transaction that could restore released references
   expect(await result).toEqual({ok:false});
   expect(await registry.resolve(pkg.ref)).toEqual(pkg);
 });
+test("disabling saved-only versions preserves no selection and allows first activation with another credential format", async () => {
+  const {root, registry} = fixture();
+  const v1 = await registry.installDirectory(writePluginPackage(root, {id:"example"}));
+  const source = writePluginPackage(root, {id:"example", version:"2.0.0"});
+  change(source, {credentialFormat:"v2"});
+  const v2 = await registry.installDirectory(source);
+
+  expect(registry.disable("example", 0)).toMatchObject({ref:v1.ref, enabled:false, revision:1});
+  expect(registry.store.active("example")).toMatchObject({version:null, digest:null, enabled:0, revision:1});
+  expect(await registry.activate(v2.ref, 1)).toMatchObject({ref:v2.ref, enabled:true, revision:2});
+});
