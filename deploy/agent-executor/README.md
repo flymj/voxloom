@@ -325,3 +325,32 @@ entry cannot start tasks (`personal_dedicated_executor_required`), and an invali
    verified only when its own report is valid AND every pool entry's executor uid differs from every other
    entry's, from the shared executor's report uid and from the admin uid. The installed-unit digest comparison
    of the shared report is not applied to dedicated reports.
+
+## Explicit shared-user deployment
+
+When an administrator deliberately runs the Console and executor under the same OS
+user, multiple product accounts can use their own installed plugins by setting the
+following **on the Console service**, in addition to the link directory, group GID
+and secret file above:
+
+```sh
+VOXLOOM_EXECUTOR_MODE=local
+VOXLOOM_NATIVE_CLI_MULTI_USER=1
+```
+
+Set `VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1` on the executor service. Both can be
+ordinary user services; this mode does not require root, a new OS user or Docker.
+Keep the link directory private (0750) and the registration secret private (0600).
+Global plugin dependencies still require verified executable bindings and explicit
+activation; users install plugins and authorize their own accounts separately.
+The parent selects credentials from the tracked task owner and captured account
+generation, never from a model-supplied user ID. Untracked runs remain refused.
+
+This mode provides **no OS-user isolation** between product accounts. Use it only
+for a trusted shared-user deployment. The multi-user flag does not enable native
+CLI access for dedicated targets or isolated executor mode. Without the flag,
+the existing single enabled account pin remains in effect. To revert, remove the
+flag and restart the Console; stop the local executor if reverting its deployment.
+Future container deployments can keep an administrative account inside the
+container and run users' execution under distinct system accounts. That requires
+a separate execution boundary and is not provided by this local-mode flag.

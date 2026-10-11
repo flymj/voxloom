@@ -801,7 +801,9 @@ export async function startAdminConsole(options: {
             }
             return credentials.getA2aToken(ref);
           } } },
-        // The native CLI bridge shares one host UID: pin it to the sole enabled account, refuse every other shape.
+        // Shared-UID multi-user operation requires an explicit trusted deployment opt-in.
+        nativeCliMultiUser: process.env.VOXLOOM_NATIVE_CLI_MULTI_USER === "1",
+        // Otherwise preserve the sole enabled account pin.
         nativeCliOwner: () => {
           const enabled = registry.accounts().listUsers().filter(user => user.enabled);
           return enabled.length === 1 ? enabled[0]!.userId : null;

@@ -311,6 +311,9 @@ export interface PersonalToolsServiceOptions {
    * The VOXLOOM_NATIVE_CLI_USER_ID override wins for operators who start the parent by hand.
    */
   nativeCliOwner?: string | null | (() => string | null);
+  /** Explicit trusted shared-UID deployment opt-in. Credentials remain scoped to each tracked run owner;
+   * this provides no OS isolation and never enables dedicated or isolated executors. */
+  nativeCliMultiUser?: boolean;
   /**
    * Rehearsal mode (演练模式), read ONCE here and never again. The host resolves `VOXLOOM_PERSONAL_REHEARSAL` (see
    * resolvePersonalRehearsal) and passes the result. When true:
@@ -475,6 +478,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
+  readonly #nativeCliMultiUser: boolean;
   readonly #nativeCli: { execute(input: { userId: string; cli: string; bindingId?: string; preparation?: {sessionId:string;preparationId:string}; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
@@ -522,6 +526,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
+    this.#nativeCliMultiUser = options.nativeCliMultiUser === true;
     let dwsDriver: PersonalActionDriver | null = null;
     // Deterministic assets, admission and historical cleanup backfill complete before any lifecycle exists.
     if(!this.#rehearsal){
@@ -857,12 +862,13 @@ export class PersonalToolsService implements PersonalHttpService {
     return { dedicated: target.dedicated, live, boundaryVerified: this.#executor?.mode === "local" && !target.dedicated ? false : await this.#executionTrusted(target) };
   }
   /**
-   * The native CLI bridge serves only the captured shared local target, a configured host and the pinned caller.
+   * The native CLI bridge serves only the captured shared local target and a configured host.
+   * Shared multi-user deployment must be explicitly enabled by the trusted parent; otherwise the caller is pinned.
    * A dedicated target never gets access to the parent's native credentials, even when the fallback mode is local.
    * The same check controls dispatch guidance, legacy wrapper policy and every later native call.
    */
   #nativeBridgeRefusal(userId: string, target: ExecTarget | null): "native_cli_requires_single_user_local_mode" | "native_cli_unconfigured" | null {
-    if (target === null || target.dedicated || this.#executor?.mode !== "local" || this.#ownerPin() !== userId) {
+    if (target === null || target.dedicated || this.#executor?.mode !== "local" || (!this.#nativeCliMultiUser && this.#ownerPin() !== userId)) {
       return "native_cli_requires_single_user_local_mode";
     }
     return this.#nativeCli === null ? "native_cli_unconfigured" : null;
