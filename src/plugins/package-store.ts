@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import { parsePluginDefinition } from "./manifest.ts";
-import { PLUGIN_INVENTORY_FILE, pluginDigestSchema, pluginRelativePathSchema, storedPluginPackageSchema, type PluginDefinition, type StoredPluginPackage } from "./model.ts";
+import { PLUGIN_INVENTORY_FILE, pluginDigestSchema, pluginRelativePathSchema, storedPluginPackageSchema, type PluginDefinition, type PluginPackageRef, type StoredPluginPackage } from "./model.ts";
 
 const fileEntrySchema = z.object({ path: pluginRelativePathSchema, kind: z.literal("file"), mode: z.union([z.literal(0o444), z.literal(0o555)]), sha256: pluginDigestSchema }).strict();
 const directoryEntrySchema = z.object({ path: z.union([z.literal(""), pluginRelativePathSchema]), kind: z.literal("directory"), mode: z.literal(0o555) }).strict();
@@ -102,6 +102,55 @@ async function loadPackage(root: string, expectedDigest: string): Promise<Stored
   return { ref: { pluginId: definition.id, version: definition.version, digest: expectedDigest }, definition, root: canonical };
 }
 
+/** Same inventory/manifest contract for synchronous SQLite critical sections (retain, activation, GC fencing). */
+export function verifyPluginPackageSync(pkg: StoredPluginPackage): void {
+  const expected = storedPluginPackageSchema.parse(pkg);
+  const root = expected.root;
+  if (realpathSync(root) !== resolve(root) || !lstatSync(root).isDirectory()) throw new Error("Stored plugin root contains links");
+  const read = (path: string): {bytes: Buffer; mode: number} => {
+    const full = join(root, path); const before = lstatSync(full);
+    if (!before.isFile() || before.nlink !== 1 || realpathSync(full) !== full) throw new Error(`Invalid plugin resource: ${path}`);
+    const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino) throw new Error(`Plugin resource changed: ${path}`);
+      const bytes = readFileSync(fd); const after = fstatSync(fd); const current = lstatSync(full);
+      if (after.size !== bytes.length || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs
+        || current.dev !== opened.dev || current.ino !== opened.ino || !current.isFile() || current.nlink !== 1
+        || realpathSync(full) !== full) throw new Error(`Plugin resource changed: ${path}`);
+      return {bytes, mode: opened.mode & 0o7777};
+    } finally {closeSync(fd);}
+  };
+  const metadata = read(PLUGIN_INVENTORY_FILE);
+  if (metadata.mode !== 0o444) throw new Error("Stored plugin inventory mode changed");
+  const inventory = inventorySchema.parse(JSON.parse(metadata.bytes.toString("utf8")));
+  if (digestOf(inventory.entries) !== expected.ref.digest) throw new Error("Plugin inventory digest mismatch");
+  const content: Snapshot = {entries: [], files: new Map()};
+  const walk = (path: string): void => {
+    const full = join(root,path); const stat = lstatSync(full);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(full) !== full || (stat.mode & 0o7777) !== 0o555) throw new Error(`Stored plugin directory changed: ${path}`);
+    content.entries.push({path, kind:"directory", mode:0o555});
+    for (const name of readdirSync(full).sort()) {
+      const child = path ? `${path}/${name}` : name;
+      if (child === PLUGIN_INVENTORY_FILE) continue;
+      pluginRelativePathSchema.parse(child);
+      const stat = lstatSync(join(root,child));
+      if (stat.isDirectory() && !stat.isSymbolicLink()) walk(child);
+      else {
+        const {bytes,mode} = read(child); const intendedMode = mode & 0o111 ? 0o555 : 0o444;
+        if (mode !== intendedMode) throw new Error(`Stored plugin resource mode changed: ${child}`);
+        content.entries.push({path:child,kind:"file",mode:intendedMode,sha256:sha256(bytes)}); content.files.set(child,bytes);
+      }
+    }
+  };
+  walk(""); content.entries.sort(comparePaths);
+  if (JSON.stringify(content.entries) !== JSON.stringify(inventory.entries)) throw new Error("Plugin resource inventory mismatch");
+  const definition = definitionFrom(content);
+  if (definition.id !== expected.ref.pluginId || definition.version !== expected.ref.version || JSON.stringify(definition) !== JSON.stringify(expected.definition)) {
+    throw new Error("Plugin package reference or definition mismatch");
+  }
+}
+
 export async function verifyPluginPackage(pkg: StoredPluginPackage): Promise<void> {
   const expected = storedPluginPackageSchema.parse(pkg);
   const actual = await loadPackage(expected.root, expected.ref.digest);
@@ -111,11 +160,13 @@ export async function verifyPluginPackage(pkg: StoredPluginPackage): Promise<voi
 }
 
 /** Publish a fully verified copy by one rename; an existing version is never replaced. */
-export async function stagePluginPackage(sourceDir: string, packagesRoot: string): Promise<StoredPluginPackage> {
+export async function stagePluginPackage(sourceDir: string, packagesRoot: string, validateIdentity?: (ref: PluginPackageRef) => void): Promise<StoredPluginPackage> {
   const source = await directoryRoot(sourceDir);
   if (within(source, resolve(packagesRoot))) throw new Error("Plugin store cannot be inside its source package");
   const content = await snapshot(source, false);
   const definition = definitionFrom(content); const digest = digestOf(content.entries);
+  // The registry can reject a historical ID/version rewrite before publishing any assets.
+  validateIdentity?.({pluginId: definition.id, version: definition.version, digest});
   await mkdir(packagesRoot, { recursive: true }); const packages = await directoryRoot(packagesRoot);
   if (within(source, packages)) throw new Error("Plugin store cannot be inside its source package");
   const parent = join(packages, definition.id); await mkdir(parent, { recursive: true });

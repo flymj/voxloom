@@ -4,7 +4,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, 
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { stagePluginPackage, verifyPluginPackage } from "../src/plugins/package-store.ts";
+import { stagePluginPackage, verifyPluginPackage, verifyPluginPackageSync } from "../src/plugins/package-store.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
 
 const roots: string[] = [];
@@ -28,6 +28,7 @@ test("copying does not execute adapter; input mutation cannot alter stored bytes
   expect(stored.ref.digest).toMatch(/^[a-f0-9]{64}$/);
   expect(statSync(join(stored.root, "plugin.json")).mode & 0o222).toBe(0);
   await verifyPluginPackage(stored);
+  verifyPluginPackageSync(stored);
 });
 
 test("publishes packages at the ID/version/digest root used by consumers", async () => {
@@ -38,6 +39,7 @@ test("publishes packages at the ID/version/digest root used by consumers", async
   expect(readdirSync(versionRoot)).toEqual([stored.ref.digest]);
   expect(existsSync(join(versionRoot, stored.ref.digest, "plugin.json"))).toBe(true);
   await verifyPluginPackage(stored);
+  verifyPluginPackageSync(stored);
 });
 
 test.each(["skills/guide/SKILL.md", "skills/guide/references/api.md", "scripts/run.js", "plugin.json"])("digest covers bytes of %s", async path => {
@@ -113,6 +115,7 @@ test.each(["content", "manifest", "mode", "extra-file", "extra-directory", "remo
   if (kind === "definition") stored.definition.display.name = "Tampered view";
   if (kind === "ref") stored.ref.pluginId = "another";
   await expect(verifyPluginPackage(stored)).rejects.toThrow();
+  expect(() => verifyPluginPackageSync(stored)).toThrow();
 });
 
 test("failed staging leaves no partial saved package", async () => {

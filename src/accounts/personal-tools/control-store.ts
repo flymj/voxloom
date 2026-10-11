@@ -1,4 +1,7 @@
 import { Database } from "bun:sqlite";
+import { PLUGIN_REGISTRY_SCHEMA, PluginRegistryStore } from "../../plugins/registry-store.ts";
+import { PluginRegistry } from "../../plugins/registry.ts";
+import { PluginReferences } from "../../plugins/references.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { isAsyncFunction, isProxy } from "node:util/types";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
@@ -128,8 +131,8 @@ function storagePath(platformRoot: string, readOnly = false): string {
   return path;
 }
 
-// Current schema is v6. Only the exact v4 -> v5 approvals rebuild and the additive v5 -> v6 auth-session table below are
-// migrated; v1/v2/v3 and unknown versions are never dropped or silently reinterpreted.
+// Migrations preserve prior rows from v4 onward; v1/v2/v3 and unknown versions are never
+// dropped or silently reinterpreted. Plugin registration is additive in v18.
 const SCHEMA_V8 = `
 CREATE TABLE personal_accounts (
   user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws','github')),
@@ -369,7 +372,11 @@ export const SCHEMA_V16 = SCHEMA_V15.replace("source IN ('producer','call_input'
 const MIGRATE_V16_TO_V17 = `ALTER TABLE personal_requests ADD COLUMN team_context_json TEXT;
 PRAGMA user_version = 17;`;
 const NO_TEAM_ENVELOPE = '{"schemaVersion":1,"team":null}';
-const SCHEMA = SCHEMA_V16.replace("PRAGMA user_version = 16;", MIGRATE_V16_TO_V17);
+const MIGRATE_V17_TO_V18 = `${PLUGIN_REGISTRY_SCHEMA}\nPRAGMA user_version = 18;`;
+/** Prior/current schemas exported for additive migration tests only. */
+export const SCHEMA_V17 = SCHEMA_V16.replace("PRAGMA user_version = 16;", MIGRATE_V16_TO_V17);
+export const SCHEMA_V18 = SCHEMA_V17.replace("PRAGMA user_version = 17;", MIGRATE_V17_TO_V18);
+const SCHEMA = SCHEMA_V18;
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -488,6 +495,56 @@ function samePrincipal(a: string | null, b: string | null): boolean {
   return first.subjectId === second.subjectId && first.organizationId === second.organizationId;
 }
 
+/** Shared secure opening/migrations; only service startup fences sessions from a previous parent. */
+function openControlDatabase(platformRoot: string, expireAuth: boolean): Database {
+  const path = storagePath(platformRoot);
+  let db: Database | undefined;
+  try {
+    db = new Database(path, { strict: true });
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
+    const database = db;
+    database.transaction(() => {
+      const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18) fail("UNAVAILABLE");
+      if (version === 4) database.exec(MIGRATE_V4_TO_V5);
+      if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
+      if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
+      if (version >= 4 && version <= 7) database.exec(MIGRATE_V7_TO_V8);
+      if (version >= 4 && version <= 8) database.exec(MIGRATE_V8_TO_V9);
+      if (version >= 4 && version <= 9) database.exec(MIGRATE_V9_TO_V10);
+      if (version >= 4 && version <= 10) database.exec(MIGRATE_V10_TO_V11);
+      if (version >= 4 && version <= 11) database.exec(MIGRATE_V11_TO_V12);
+      if (version >= 4 && version <= 12) database.exec(MIGRATE_V12_TO_V13);
+      if (version >= 4 && version <= 13) database.exec(MIGRATE_V13_TO_V14);
+      if (version >= 4 && version <= 14) database.exec(MIGRATE_V14_TO_V15);
+      if (version >= 4 && version <= 15) database.exec(MIGRATE_V15_TO_V16);
+      if (version >= 4 && version <= 16) database.exec(MIGRATE_V16_TO_V17);
+      if (version >= 4 && version <= 17) database.exec(MIGRATE_V17_TO_V18);
+      if (version === 0) {
+        if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
+        database.exec(SCHEMA);
+      }
+      // No adoption: a session still marked active belongs to a previous parent process. Its claim
+      // stays occupied (nothing proves its processes closed); only the presentable state is fenced.
+      if (expireAuth) database.exec("UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE status='active'");
+    }).immediate();
+    // Change journaling only after rejecting unsupported databases without rewriting them.
+    database.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
+    return database;
+  } catch (error) {
+    try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
+    throw error;
+  }
+}
+
+/** Administrator handle has no personal account or process methods; opening never expires live auth. */
+export function openPluginAdminStore(platformRoot: string): {registry: PluginRegistry; references: PluginReferences; close(): void} {
+  const db=openControlDatabase(platformRoot,false);
+  const store=new PluginRegistryStore(platformRoot,db);
+  return {registry:new PluginRegistry(store),references:new PluginReferences(store),close:()=>db.close()};
+}
+
 /**
  * Trusted-parent-only store, never constructed by a tenant worker or from request data. Path checks
  * are defense in depth, not protection against same-UID/in-process adversaries. All decisions use
@@ -504,7 +561,7 @@ export class PersonalControlStore {
   readonly #claims = new WeakMap<PersonalProviderClaim, ClaimOwner>();
   readonly #intents = new WeakMap<PersonalProcessIntent, IntentOwner>();
   readonly #runtimeClaims = new WeakMap<PersonalRuntimeClaim, RuntimeOwner>();
-  private constructor(db: Database, isUserEnabled: (userId: string) => boolean, readOnly = false, rehearsal = false) {
+  private constructor(db: Database, isUserEnabled: (userId: string) => boolean, readOnly = false, rehearsal = false, private readonly platformRoot = "") {
     this.#db = db; this.#isUserEnabled = isUserEnabled; this.#readOnly = readOnly; this.#rehearsal = rehearsal;
   }
   readonly #readOnly: boolean;
@@ -517,6 +574,7 @@ export class PersonalControlStore {
   readonly #rehearsal: boolean;
   readonly #db: Database;
   #schedules: PersonalScheduleStore | null = null;
+  #plugins: PluginRegistryStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
   #a2aInbound: A2aInboundStore | null = null;
   #a2aArtifactLinks: A2aArtifactLinkStore | null = null;
@@ -527,49 +585,12 @@ export class PersonalControlStore {
       const rehearsal = options !== null && typeof options === "object" && Object.hasOwn(options, "rehearsal");
       const opts = fields(options, rehearsal ? ["isUserEnabled", "rehearsal"] : ["isUserEnabled"]);
       if (typeof opts.isUserEnabled !== "function" || (rehearsal && opts.rehearsal !== true)) fail("INVALID_INPUT");
-      const path = storagePath(platformRoot);
-      let db: Database | undefined;
-      try {
-        db = new Database(path, { strict: true });
-        db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;");
-        const database = db;
-        database.transaction(() => {
-          const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-          if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17) fail("UNAVAILABLE");
-          if (version === 4) database.exec(MIGRATE_V4_TO_V5);
-          if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
-          if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
-          if (version >= 4 && version <= 7) database.exec(MIGRATE_V7_TO_V8);
-          if (version >= 4 && version <= 8) database.exec(MIGRATE_V8_TO_V9);
-          if (version >= 4 && version <= 9) database.exec(MIGRATE_V9_TO_V10);
-          if (version >= 4 && version <= 10) database.exec(MIGRATE_V10_TO_V11);
-          if (version >= 4 && version <= 11) database.exec(MIGRATE_V11_TO_V12);
-          if (version >= 4 && version <= 12) database.exec(MIGRATE_V12_TO_V13);
-          if (version >= 4 && version <= 13) database.exec(MIGRATE_V13_TO_V14);
-          if (version >= 4 && version <= 14) database.exec(MIGRATE_V14_TO_V15);
-          if (version >= 4 && version <= 15) database.exec(MIGRATE_V15_TO_V16);
-          if (version >= 4 && version <= 16) database.exec(MIGRATE_V16_TO_V17);
-          if (version === 0) {
-            if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
-            database.exec(SCHEMA);
-          }
-          // No adoption: a session still marked active belongs to a previous parent process. Its claim
-          // stays occupied (nothing proves its processes closed); only the presentable state is fenced.
-          database.exec("UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE status='active'");
-        }).immediate();
-        // Change journaling only after rejecting unsupported databases without rewriting them.
-        database.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
-        for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
-        return new PersonalControlStore(database, opts.isUserEnabled.bind(options) as (userId: string) => boolean, false, rehearsal);
-      } catch (error) {
-        try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
-        throw error;
-      }
+      return new PersonalControlStore(openControlDatabase(platformRoot,true), opts.isUserEnabled.bind(options) as (userId: string) => boolean, false, rehearsal, platformRoot);
     });
   }
   /**
    * Strictly read-only handle for `personal recover --dry-run`: no migration, no session expiry, no write, no file created.
-   * Only a rollback-journal (DELETE mode, which `open` always leaves behind) schema-7 database with no `-wal`/`-journal` is read:
+   * Only a rollback-journal (DELETE mode, which `open` always leaves behind) current-schema database with no `-wal`/`-journal` is read:
    * in that mode a read-only connection creates and modifies no file at all. A WAL-mode header or a `-wal`/`-shm`/`-journal` sidecar
    * means SQLite would have to create `-shm`/`-wal` or roll a hot journal back, so such a store is refused untouched
    * (STORE_NEEDS_MIGRATION: let a normal open recover it). A rollback `-journal` alone (a writer is mid-transaction) is STORE_BUSY. An older schema is refused the same way and never migrated.
@@ -592,9 +613,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version === 4 || version === 5 || version === 6 || version === 7 || version === 8) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 18) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 17) fail("UNAVAILABLE");
+        if (version !== 18) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -606,6 +627,13 @@ export class PersonalControlStore {
   activeAuthProviders(userId: string, now: number): ReadonlySet<string> {
     return guarded(() => new Set(this.#db.query<{ provider: string }, [string, number]>(
       "SELECT DISTINCT provider FROM personal_auth_sessions WHERE user_id=? AND status='active' AND deadline>?").all(uuid(userId), integer(now)).map(row => row.provider)));
+  }
+  /** Focused host-only plugin persistence, sharing the run/auth/account transaction connection. */
+  plugins(): PluginRegistryStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#plugins ??= new PluginRegistryStore(this.platformRoot,this.#db);
+    });
   }
   /** Personal schedules share this database; every method of the returned store is scoped by user id. */
   schedules(): PersonalScheduleStore {
