@@ -22,10 +22,10 @@
 | 5 DWS 与三个 builtin 包 | 已完成，独立审阅与修复复核通过；88 项相关测试通过 |
 | 6 运行快照 | 已完成，独立审阅与 3 处问题的修复复核通过；专项与真实执行器连接测试通过 |
 | 13 Runtime 命令路径 | 独立审阅通过；干净依赖 1009 个文件一致，实际宿主端口已验证；完整测试 8514 通过、3 失败，保留该不确定性 |
-| 7 执行器资源与命令传输 | 完整接线已提交，真实 Runtime、第四插件命令、暂停回复与生命周期专项通过；独立审阅中 |
-| 8 common 与执行权限 | 接口与实施准备完成，待第 7 步审阅通过后接入 |
-| 9 市场 API 与兼容 | 独立 API 已审阅，生产接线准备完成；实际接入待第 8 步 |
-| 10 紧凑市场界面 | 页面已审阅，42 项测试与构建通过；新版多行保存、冲突草稿和桌面/窄屏已实测，真实后端联调待第 9 步 |
+| 7 执行器资源与命令传输 | 已完成，独立审阅与权限修复复核通过；70 项相关测试通过 |
+| 8 common 与执行权限 | 正在实现；已确认资料读取、当前权限和无需登录插件的接入方式 |
+| 9 市场 API 与兼容 | 已审阅的 API 已合入；生产服务接线准备完成，待第 8 步 |
+| 10 紧凑市场界面 | 已审阅的页面已合入，42 项测试与构建通过；多行保存、冲突草稿和桌面/窄屏已实测，真实后端联调待第 9 步 |
 | 11 编译交付与完整验收 | 管理员与隐藏产品说明已合入并审阅，12 项说明测试通过；完整验收待接线完成 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
@@ -283,9 +283,9 @@
 - PreparedProcessIntent 的私有记录保存可信 context/prefix/digest 并纳入 fingerprint，反序列化严格保留；每次实际 spawn 前以同一可信 context 重新核对当前 host port 和冻结绑定，失效/变化直接拒绝，不重写 prepared PATH。旧 bound checkpoint 没有当前 host authority 不能降级；reopen 借用当前 context 的 port，丢弃旧 host 的缓存 callback。
 - 初版只承诺 run_command 与继承环境的子/后台进程；独立 session-only PTY 不增添运行授权协议。`flyclaw.coding.v3` 与现有 strict submit/tool/PTY DTO 不扩大。
 
-- [ ] **Step 1 — RED。** 两个真实临时 executable 目录使用同名 alias；交叉 argv/shell、sync/async/background，观察输出与环境；验证模型 PATH（含空）、prepare 后 ambient 改动、run/client/session 错配、host binding 变更/撤销、审批后失效、恢复和无 port 兼容。拒绝场景观测零 spawn/零 ambient 执行。
-- [ ] **Step 2 — 实现端口。** 公开 API 经 runtime context、advance 和 governed assembly 传到同一个 prepare/prelaunch 校验链，避免各 spawn 分支重复造规则。不得通过 node_modules 私改、private monkeypatch 或模型参数代替端口。
-- [ ] **Step 3 — GREEN。** 运行覆盖新增路径与恢复的 TypeScript tests、`bun run typecheck`；按 Runtime AGENTS.md 运行 frozen install、完整 bun test 和有 Aerie 时的 `bun run verify:contracts`，现有失败独立留证。无源码目录仍可运行的最终闭环由 Task11 复核。
+- [x] **Step 1 — RED。** 两个真实临时 executable 目录使用同名 alias；交叉 argv/shell、sync/async/background，观察输出与环境；验证模型 PATH（含空）、prepare 后 ambient 改动、run/client/session 错配、host binding 变更/撤销、审批后失效、恢复和无 port 兼容。拒绝场景观测零 spawn/零 ambient 执行。
+- [x] **Step 2 — 实现端口。** 公开 API 经 runtime context、advance 和 governed assembly 传到同一个 prepare/prelaunch 校验链，避免各 spawn 分支重复造规则。不得通过 node_modules 私改、private monkeypatch 或模型参数代替端口。
+- [x] **Step 3 — GREEN。** 运行覆盖新增路径与恢复的 TypeScript tests、`bun run typecheck`；按 Runtime AGENTS.md 运行 frozen install、完整 bun test 和有 Aerie 时的 `bun run verify:contracts`，现有失败独立留证。无源码目录仍可运行的最终闭环由 Task11 复核。
 - [ ] **Step 4 — 提交并独立审阅。** 在独立 `codex/` 分支提交 Runtime 改动并记录准确 base/head；审阅后刷新/核对 VoxLoom 已安装 Runtime 内容与干净源码完全一致。既有 file 依赖不固定 gitSHA，不能仅凭版本号宣称支持；Task7 校验实际 handle 的 capability。最终两仓库分别按各自 AGENTS.md 双远端提交，保留不同历史，不提前发布过渡态。
 
 ## Task 7: 执行器协商、资源准备与通用传输
@@ -304,18 +304,18 @@
 - `PluginCommandRequest = { runRef: string; bindingId: string; argv: string[] }`；`plugins.execute` 返回现有 `NativeCliWireResult`。不允许 request 携带 userId、pluginId、路径、二进制或版本。argv 和输出沿用现有上限。
 - 任务 6 entry 的 `preparation` 固定为 `PluginPreparationReceipt|null`；命令就绪由父宿主综合 bridge、依赖、账户与此 receipt 判定，不由执行器的文件存在直接授权。
 
-- [ ] **Step 1 — 写失败测试。** `only unknown method selects legacy protocol`、`digest mismatch never advertises docs`、`plugin refusal never falls through`、`namespace collision is explicit`：
+- [x] **Step 1 — 写失败测试。** `only unknown method selects legacy protocol`、`digest mismatch never advertises docs`、`plugin refusal never falls through`、`namespace collision is explicit`：
   ```ts
   expect(preparation.documentsReady).toBe(false);
   expect(ambientCliSpawnCount).toBe(0);
   expect(legacyDispatch).not.toHaveProperty("pluginSnapshot");
   expect(preparedSkillIds).toContain("github:usage");
   ```
-- [ ] **Step 2 — 验证红灯。** `bun test tests/executor-plugins.test.ts`。
-- [ ] **Step 3 — 实现资料准备。** 复用现有 link 的方法注册/错误约定；只 `link_method_unknown` 视为旧版本，不将 timeout、拒绝、缺文件视为兼容。验证传输大小、每文件 digest、精确文件集合与相对路径，写入执行器自己的内容地址目录后返回 receipt；父宿主保存 receipt 后才投影资料。运行分发只发送协商过的字段；新旧 schema 分开解析。
-- [ ] **Step 4 — 实现命令转发。** 为该运行声明的 aliases 建独立 shim，不占用所有运行共用的三个固定入口；alias 在可信 run snapshot 中解析到 bindingId。继承 cwd/runRef 与真实 link 归属核验。新插件拒绝、卸载、资源缺失、未知绑定均是终止错误；不复用会触发 ambient PATH 的 `personal_binding_invalid` 语义。严格旧 builtin 路由保留，但仍经过任务 8 的安装授权检查。
-- [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/executor-link-server.test.ts tests/executor-process.test.ts tests/personal-native-cli-e2e.test.ts`；覆盖旧 schema 拒绝额外字段、断链不重放、脚本/正文缺失、越界资源、用户 Skill 重名和各运行 alias 隔离。
-- [ ] **Step 6 — 提交本任务。** 暂存本任务文件和变更块；提交 `feat(executor): negotiate plugin resources and bound commands`。
+- [x] **Step 2 — 验证红灯。** `bun test tests/executor-plugins.test.ts`。
+- [x] **Step 3 — 实现资料准备。** 复用现有 link 的方法注册/错误约定；只 `link_method_unknown` 视为旧版本，不将 timeout、拒绝、缺文件视为兼容。验证传输大小、每文件 digest、精确文件集合与相对路径，写入执行器自己的内容地址目录后返回 receipt；父宿主保存 receipt 后才投影资料。运行分发只发送协商过的字段；新旧 schema 分开解析。
+- [x] **Step 4 — 实现命令转发。** 为该运行声明的 aliases 建独立 shim，不占用所有运行共用的三个固定入口；alias 在可信 run snapshot 中解析到 bindingId。继承 cwd/runRef 与真实 link 归属核验。新插件拒绝、卸载、资源缺失、未知绑定均是终止错误；不复用会触发 ambient PATH 的 `personal_binding_invalid` 语义。严格旧 builtin 路由保留，但仍经过任务 8 的安装授权检查。
+- [x] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/executor-link-server.test.ts tests/executor-process.test.ts tests/personal-native-cli-e2e.test.ts`；覆盖旧 schema 拒绝额外字段、断链不重放、脚本/正文缺失、越界资源、用户 Skill 重名和各运行 alias 隔离。
+- [x] **Step 6 — 提交本任务。** 暂存本任务文件和变更块；提交 `feat(executor): negotiate plugin resources and bound commands`。
 
 ## Task 8: common 自动发现与每条执行路径的授权
 
