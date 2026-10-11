@@ -926,7 +926,7 @@ export async function startAdminConsole(options: {
           return knowledge?.reconcile();
         },
       });
-      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!,
+      accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
@@ -1065,6 +1065,8 @@ function personalDispatchLink(link: ExecutorLinkServer | null): PersonalExecutor
   if (link === null) return null;
   return {
     isLive: () => link.isLive(),
+    pluginSupport: () => link.pluginSupport(),
+    probePluginSupport: () => link.probePluginSupport(),
     dispatchRun: (dispatch) => link.dispatchRun({ ...dispatch, input: stampPersonalRunRound(dispatch.input) }),
     resumeRun: (runRef, input, deadlineAt) => link.resumeRun(runRef, stampPersonalRunRound(input), deadlineAt),
     runStatus: (runRef) => link.runStatus(runRef),

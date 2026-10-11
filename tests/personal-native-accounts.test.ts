@@ -223,7 +223,7 @@ test("bound a1 executes native commands in each user's generation and returns co
       expect(f.store.hasUnreleasedProviderClaim(user, "a1")).toBe(false);
     }
     expect(await execute(users[0]!, ["fail"])).toMatchObject({ status: "failed", returncode: 23, stderr: "workitem_not_found: fixture-123\n" });
-    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ status: "failed", reason: "native_cli_unconfigured" });
+    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ status: "failed", reason: "plugin_command_refused" });
     expect(await execute(users[0]!, ["--profile=someone-else", "inspect"])).toMatchObject({ reason: "native_cli_arg_forbidden" });
   } finally { await f.runtime.shutdown(); await dws.shutdown(); }
 });
@@ -252,7 +252,7 @@ test("bound GitHub runs arbitrary native gh commands with isolated credentials a
       expect(f.store.hasUnreleasedProviderClaim(user, "github")).toBe(false);
     }
     expect(await execute(users[0]!, ["fail"])).toMatchObject({ status: "failed", returncode: 4, stderr: "GraphQL: Could not resolve repository fixture/missing\n" });
-    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ reason: "native_cli_unconfigured" });
+    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ reason: "plugin_command_refused" });
     expect(await execute(users[0]!, ["auth", "token"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
     expect(await execute(users[0]!, ["auth", "status", "--show-token"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
     expect(await execute(users[0]!, ["auth", "switch", "--user", "another"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
