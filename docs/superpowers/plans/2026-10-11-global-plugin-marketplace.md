@@ -20,12 +20,12 @@
 | 12 部署依赖与说明准入 | 已完成，独立审阅通过 |
 | 4 统一认证与 a1/GitHub | 已完成，独立审阅通过；488 项测试通过，修复后的 40 项针对性测试通过 |
 | 5 DWS 与三个 builtin 包 | 已完成，独立审阅与修复复核通过；88 项相关测试通过 |
-| 6 运行快照 | 实施中：固定运行版本、安装授权与账号代次，接入原生命令生命周期 |
+| 6 运行快照 | 实现已提交，相关快照、定时、子任务与终态测试通过；独立审阅中 |
 | 13 Runtime 命令路径 | 实现已提交且独立审阅通过；85 项专项测试通过，完整测试 8514 通过、3 失败；待任务 6 后接入干净依赖，保留完整测试的不确定性 |
-| 7 执行器资源与命令传输 | 已完成接口准备，待前置任务集成 |
+| 7 执行器资源与命令传输 | 资料传输与 Skill 投影并行实现，22 项专项测试已通过；完整接线待运行快照与 Runtime 集成 |
 | 8 common 与执行权限 | 已完成入口梳理，待实施 |
-| 9 市场 API | 独立工作区并行实现目录、安装、配置和认证接口；生产接线等待任务 8 |
-| 10 紧凑市场界面 | 界面已提交，独立审阅与两轮修复复核通过；桌面与窄屏检查完成，真实联调等待任务 9 |
+| 9 市场 API 与兼容 | 独立 API 已提交；多行配置修复后 82 项相关测试通过，待复核；生产接线待第 8 步 |
+| 10 紧凑市场界面 | 页面与布局已审阅；多行配置修复后 42 项测试与构建通过，正在复核；真实后端联调待第 9 步 |
 | 11 编译交付与完整验收 | 待端到端接线完成 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
@@ -248,7 +248,7 @@
 **Files:** Create `src/accounts/personal-tools/plugin-snapshots.ts`; Modify `src/plugins/references.ts`, `src/accounts/personal-tools/control-store.ts`, `service.ts`, `native-cli-host.ts`, `src/automation/scheduler.ts`; Test `tests/plugin-snapshots.test.ts`, `tests/plugin-retention.test.ts`, `tests/personal-schedule-store.test.ts`, `tests/personal-schedule-host.test.ts`.
 
 **Interfaces:**
-- `RunPluginSnapshot = { runId: string; initiatorUserId: string; entries: RunPluginEntry[] }`；entry 含 `ref: PluginPackageRef, dependencyBindingRef: PluginDependencyBindingRef|null, installationGrantGeneration: number, config, accountGeneration: number|null, skillIds: PluginSkillId[], commandBindings, preparation`，不得保存凭据内容。`commandBindings` 为 `{ id: string; alias: string }[]`；preparation 为任务 1 的 `PluginPreparationReceipt|null`，任务 7 准备前为空；config 使用任务 3 的配置类型。
+- `RunPluginSnapshot = { runId: string; initiatorUserId: string; entries: RunPluginEntry[] }`；entry 含 `ref: PluginPackageRef, dependencyBindingRef: PluginDependencyBindingRef|null, installationGrantGeneration: number, config, accountGeneration: number|null, skillIds: PluginSkillId[], commandBindings, preparation`，不得保存凭据内容。`commandBindings` 为 `{ id: string; alias: string }[]`；id 是首次 capture 时由宿主为每个 alias 生成并持久保存的 UUID，不是清单字段；同 run 幂等保持、新 run 重新生成，仅在已认证运行快照内解析，不能独立授予权限；preparation 为任务 1 的 `PluginPreparationReceipt|null`，任务 7 准备前为空；config 使用任务 3 的配置类型。
 - `PluginSnapshotStore.capture(runId: string, initiatorUserId: string): RunPluginSnapshot`；`get(runId: string): RunPluginSnapshot|null`；`assertGrant(runId: string, pluginId: PluginId): RunPluginEntry`；`release(runId: string): void`。capture 在一个事务里选择当前明确准入说明的包版本、依赖绑定（或显式 null）、个人安装代次、配置及账号 generation，保存快照和 run 包/绑定引用；只有当前执行已启用且固定依赖验证通过时才生成可用 commandBindings。缺 CLI 的说明快照不会在之后补发命令/当前绑定；同 runId 幂等但不同用户拒绝。
 - runId 使用稳定 personal requestId；新 admission 留明确可捕获来源，旧无 snapshot 行不能在恢复时获得授权。snapshot 保留 released tombstone，防止 release 后以同 runId 重建授权；accountGeneration（包括 null）、命令集合和资料选择不随 resume/status 改写。
 - 当前 native exec 也必须持久关联消费者：provider claim 增加 consumer_request_id 与精确 runtime ticket，intent 增加不可变 consumer_request_id；不复用 operation 专属复合外键。host-only run scope 由 service 的真实 tracked runtime claim/connection 提供，claim/armExec/armOperation/start/readAuthority 在同库事务核验同一 run、捕获账号/安装代次及固定资源。模型、wire、runTag 不能选择 requestId 或资源。Task6 先接通已有 native 路径；Task8 通用路由复用它。
