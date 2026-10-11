@@ -37,6 +37,7 @@ import { ChannelLedgerError, ChannelTaskLedger } from "../accounts/personal-tool
 import { readSettings } from "../config/settings.ts";
 import { Registry } from "../storage/registry.ts";
 import { resolvePaths } from "../config/paths.ts";
+import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
 
 export type TrialStatus = "ok" | "fail" | "warn" | "skip";
 export interface TrialItem { id: string; title: string; status: TrialStatus; detail: string; fix: string }
@@ -581,6 +582,21 @@ function checkRunMode(root: string, deps: TrialDeps): TrialItem {
     : item("dws_run_mode", title, "ok", "未沙箱（默认）：DWS 以你的用户权限运行，只适合单用户试用。");
 }
 
+function checkWorkspaceWrite(root: string, deps: TrialDeps): TrialItem {
+  const title = "Agent 工作目录写入";
+  try {
+    const decision = workspaceWriteDecision(resolvePaths(root, {}), deps.env);
+    if (decision.sandbox === "active") return item("workspace_write", title, "ok", "沙箱已启用：Agent 工作目录按配置可写，命令环境不含密钥。");
+    if (decision.override) {
+      return item("workspace_write", title, "warn", "已确认无沙箱写入：Agent 命令以当前系统账号权限运行，可访问该账号能访问的一切。",
+        "只适合单用户试用；多人使用请启用账号沙箱，或执行 voxloom config set --workspace-write-without-sandbox false 关闭。");
+    }
+    return item("workspace_write", title, "skip", "未启用沙箱、未确认无沙箱写入：工作目录只读。", "");
+  } catch {
+    return item("workspace_write", title, "skip", "无法读取设置：工作目录按只读处理。", "");
+  }
+}
+
 // ------------------------------------------------------------------ model, account, gate
 
 function checkModel(root: string): TrialItem {
@@ -749,6 +765,7 @@ export async function runTrialCheck(root: string, overrides: Partial<TrialDeps> 
   items.push(binary.item);
   items.push(await checkDwsVersion(binary.path, deps));
   items.push(checkRunMode(root, deps));
+  items.push(checkWorkspaceWrite(root, deps));
   items.push(checkModel(root));
   items.push(checkAccount(root, deps));
   items.push(...checkChannelTasks(root, deps));

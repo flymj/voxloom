@@ -20,6 +20,6 @@
 - `schedule.create` 使用 `displayName`、`message`、`schedule` 和可选 `delivery`。默认投递原会话；也可 `{kind:"robot",robot:已绑定机器人名称或ID}`，只允许宿主列出的目标。此处不用个人任务的 `destination` 参数。
 - 工具有 `list/create/update/pause/resume/delete/run_now/history`；控制操作使用 `routineId`、`expectedRevision`，不是个人计划的 snake_case 参数。
 - 所有变更都需发起人在原会话进行系统确认。返回 `needs_confirmation` 只表示提案待确认，系统会发送完整任务、时间、目标和确认码；不能说已经创建、修改或执行。
-- 定时执行只读，不得创建任务或修改 Agent 配置。`list/history` 是分页结果；遵循 `nextOffset`、`nextTargetOffset`，按 job 查询全文时遵循 `nextResultOffset`，不能将截断预览当作全文。
+- 定时执行默认只读；仅当管理员为该计划打开工作目录写入开关时，才可在 Agent 工作目录内修改文件。不得创建任务或修改 Agent 配置。`list/history` 是分页结果；遵循 `nextOffset`、`nextTargetOffset`，按 job 查询全文时遵循 `nextResultOffset`，不能将截断预览当作全文。
 
 这类计划保留在 Console 的会话推送计划入口；不会自动转换为个人任务计划。若用户要求当前工具不支持的投递方式，说明限制，不自行换一套工具或承诺投递成功。

@@ -53,6 +53,7 @@ import {
 } from "./ime/builtin-ime.ts";
 import type { PrivateTaskDecisionInput, PrivateTaskDecisionRefusal } from "../../accounts/private-task-channel.ts";
 import { WorkbenchPrivateTasks } from "./private-task.ts";
+import { workbenchWorkspaceView, type WorkbenchWorkspaceView } from "./workspace-view.ts";
 import {
   parseWorkbenchAgentId,
   WORKBENCH_CONTENT_KEY,
@@ -1014,6 +1015,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       taskMode: "conversation" | "private_task";
       installationRevision: number | null;
       lastMessage: { text: string; direction: string; occurredAt: number } | null;
+      workspace: WorkbenchWorkspaceView;
     }>;
     teams: WorkbenchSessionTeam[];
   } {
@@ -1039,6 +1041,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           taskMode: summary.taskMode,
           installationRevision: summary.installationRevision,
           lastMessage: summary.lastMessage,
+          workspace: workbenchWorkspaceView(registry, this.#paths, agent,
+            registry.findInstallation("workbench", connectionId, summary.conversationId)),
         };
       }),
       teams: this.#sessionTeams(connectionId),
@@ -1054,6 +1058,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     busy: WorkbenchLiveState["busy"];
     task: WorkbenchLiveState["task"];
     stream: WorkbenchLiveState["stream"];
+    workspace: WorkbenchWorkspaceView;
   } {
     const registry = this.#registry;
     if (registry === undefined) throw new Error("workbench registry is unavailable");
@@ -1093,6 +1098,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       messages: this.#messages(connectionId, conversationId),
       taskMode: installation.taskMode,
       installationRevision: installation.revision,
+      workspace: workbenchWorkspaceView(registry, this.#paths, agent, installation),
       ...this.#live(connectionId, conversationId),
     };
   }

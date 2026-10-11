@@ -1,5 +1,6 @@
 import { fetchDirectLoopback } from "@aerie/agent-core";
 import { isLoopbackMcpUrl } from "./endpoint.ts";
+import { sealedSecret } from "../config/shell-secrets.ts";
 
 const SUPERVISE_TOKEN_HEADER = "X-KnowLoom-Supervise-Token";
 const TIMEOUT_MS = 5_000;
@@ -12,7 +13,7 @@ function warn(message: string): void {
 
 function superviseConfig(): { origin: string; token: string } | null {
   const raw = (process.env.VOXLOOM_KNOWLOOM_SUPERVISE_URL ?? "").trim();
-  const token = (process.env.VOXLOOM_KNOWLOOM_SUPERVISE_TOKEN ?? "").trim();
+  const token = (sealedSecret("VOXLOOM_KNOWLOOM_SUPERVISE_TOKEN") ?? "").trim();
   if (raw === "" || token === "") return null;
   let url: URL;
   try {

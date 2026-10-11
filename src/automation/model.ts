@@ -91,12 +91,15 @@ export const routineCreateSchema = z
     schedule: routineScheduleInputSchema.optional(),
     owner: routineOwnerSchema.optional(),
     delivery: routineDeliverySchema.optional(),
+    // Allow the run to write the Agent's working directories (default off).
+    workspaceWrite: z.boolean().default(false),
   })
   .strict();
 
 export type ExecutionNodeCreate = z.output<typeof executionNodeCreateSchema>;
 export type WorkspacePoolCreate = z.output<typeof workspacePoolCreateSchema>;
 export type RoutineCreate = z.output<typeof routineCreateSchema>;
+export type RoutineCreateInput = z.input<typeof routineCreateSchema>;
 
 export interface ExecutionNode extends ExecutionNodeCreate {
   nodeId: string;
@@ -127,6 +130,7 @@ export interface Routine {
   schedule: RoutineSchedule | null;
   owner: RoutineOwner;
   delivery: RoutineDelivery;
+  workspaceWrite: boolean;
   deletedAt: number | null;
 }
 

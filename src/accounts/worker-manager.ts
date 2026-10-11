@@ -19,6 +19,7 @@ import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
 import { platformSharedSkillRoots, sharedSkillRootsSnapshot } from "./shared-skill-roots.ts";
 import {
+  accountSandboxEnabled,
   accountWorkerCommand,
   accountWorkerEnvironment,
   prepareAccountTenant,
@@ -392,6 +393,8 @@ export class AccountWorkerManager implements AccountWorkerPool {
       if (this.#chatOnly) environment.VOXLOOM_CHAT_WORKER = "1";
       // A worker is never more permissive than this process.
       if (this.#localExecutionDisabled) environment[LOCAL_EXECUTION_ENV] = "disabled";
+      // Tells the worker its filesystem is confined (agent workspace write gate).
+      if (accountSandboxEnabled()) environment.VOXLOOM_ACCOUNT_SANDBOX_ACTIVE = "1";
       const proxy = ensureLlmProxy(this.#proxyRoot);
       environment[LLM_PROXY_ENVIRONMENT.url] = proxy.url;
       environment[LLM_PROXY_ENVIRONMENT.token] = proxy.issueToken(worker.userId);

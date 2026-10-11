@@ -2,6 +2,9 @@ import { mkdirSync } from "node:fs";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSettings } from "../config/settings.ts";
+import { AUTHORIZED_CODING_AUTONOMY } from "../coding/autonomy-policy.ts";
+import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, type AgentWorkspaceRunScope } from "../workspaces/agent-workspaces.ts";
+import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
 import type {
   GenericRunInput,
@@ -207,6 +210,24 @@ export class AutomationScheduler {
       if (routine.owner.kind === "conversation" && (source === null || !source.enabled || source.agentId !== job.agentId)) {
         throw new Error("the schedule creator's conversation authorization is no longer active");
       }
+      // The routine is read live: jobs do not snapshot the write switch.
+      let writeScope: AgentWorkspaceRunScope | null = null;
+      let writeNote: string | null = null;
+      if (routine.workspaceWrite) {
+        if (!agent.capabilityPacks.includes("coding")) {
+          writeNote = "Agent 没有 coding 能力";
+        } else {
+          try {
+            const decision = workspaceWriteDecision(this.#paths);
+            ensureAgentWorkspaces(this.#paths, agent);
+            const scope = agentWorkspaceRunScope(this.#paths, agent, decision);
+            if (scope.requestedCapabilities.includes("write")) writeScope = scope;
+            else writeNote = decision.reason;
+          } catch (error) {
+            writeNote = error instanceof Error ? error.message : String(error);
+          }
+        }
+      }
       const result = await this.#runtime.run({
         // Reclaiming an expired lease retains its allocation: the Runtime
         // request is replayed, not executed again in a new workspace. An
@@ -214,7 +235,7 @@ export class AutomationScheduler {
         correlationId: `${job.jobId}:${allocationId}`,
         sessionScopeId: `automation:${job.routineId}:${job.jobId}:${allocationId}`,
         workspaceId: allocationId,
-        workspaceRoot: allocationPath,
+        ...(writeScope === null ? { workspaceRoot: allocationPath } : {}),
         instructionRevision: agent.revision,
         agentId: agent.agentId,
         ...(source === null ? {} : { knowledgeInstallationId: source.installationId }),
@@ -223,10 +244,21 @@ export class AutomationScheduler {
           ...(source === null ? {} : { installationId: source.installationId }),
         },
         skills: agent.skills,
-        requestedCapabilities: ["read"],
-        instructions: [
+        ...(writeScope === null ? { requestedCapabilities: ["read"] as const } : {
+          requestedCapabilities: ["read", "write"] as const,
+          repositoryRoot: writeScope.repositoryRoot,
+          defaultRepositoryId: writeScope.defaultRepositoryId,
+          repositories: writeScope.repositories,
+        }),
+        instructions: writeScope === null ? [
           agent.instructions,
           "This is a scheduled background routine. Complete one bounded read-only run and return a concise final result. Do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
+          ...(writeNote === null ? [] : [`定时任务的工作目录写入未生效：${writeNote}`]),
+        ] : [
+          agent.instructions,
+          "This is a scheduled background routine. Complete one bounded run and return a concise final result. You may read and modify files only inside the Agent working directories listed below; do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
+          agentWorkspaceInstruction(writeScope),
+          AUTHORIZED_CODING_AUTONOMY,
         ],
         modelId: agent.modelId,
         thinkingEffort: agent.thinkingEffort,

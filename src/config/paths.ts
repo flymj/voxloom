@@ -8,6 +8,7 @@ export interface VoxLoomPaths {
   runtimeDataDir: string;
   runtimePackDir: string;
   workspacesDir: string;
+  agentHomesDir: string;
   resourceWorkspacesDir: string;
   receiptsDir: string;
   codingExecutor: "aerie" | "runtime";
@@ -38,6 +39,7 @@ export function resolvePaths(
     runtimeDataDir: join(root, "runtime"),
     runtimePackDir: join(root, "runtime-pack"),
     workspacesDir: join(root, "workspaces"),
+    agentHomesDir: join(root, "agent-homes"),
     resourceWorkspacesDir: join(root, "resource-workspaces"),
     receiptsDir: join(root, "receipts"),
     codingExecutor: rawExecutor,

@@ -50,6 +50,15 @@ import {
   extractAcks,
   previewOf,
 } from "./agent-config-cli.ts";
+import {
+  agentWorkspaceCommand,
+  parseBooleanOption,
+  parseWorkspaceDirsJson,
+  singleConfirmation,
+  WORKSPACE_WITHOUT_SANDBOX_ACK,
+  WORKSPACE_WRITE_ACK,
+} from "./agent-workspace-cli.ts";
+import { workspaceSandboxState, workspaceWriteDecision } from "./workspaces/write-isolation.ts";
 import { parseRepositoryBindings } from "./admin/repository-bindings.ts";
 import { startAdminConsole } from "./admin/console-server.ts";
 import { connectCommand, CONNECT_HELP, parseApiFormat } from "./connect-cli.ts";
@@ -108,10 +117,16 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
   voxloom [--data-dir PATH] agent revision ID REV [--json]  # the stored definition of one revision
   voxloom [--data-dir PATH] agent restore ID REV [--expected-revision N] [--ack KEY ...] [--json]  # restore a revision's configuration as a new revision; same --ack rule (preview + exit 3 when confirmation is missing); kind/qca/a2a connection/enabled are never restored and are listed as skipped
+  voxloom [--data-dir PATH] agent workspace list --agent ID [--json]  # the Agent's working directories: label, path, configured->effective access, default, whether created, plus the sandbox state and why writes are or are not in effect
+  voxloom [--data-dir PATH] agent workspace add --agent ID --path PATH [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]  # adding a directory needs --ack workspaceDirectories+:PATH; without it a preview is printed, nothing is written, exit 3; the directory is created if missing
+  voxloom [--data-dir PATH] agent workspace set --agent ID (--path PATH | --home) [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]  # widening read_only to read_write or making a directory the default needs --ack workspaceDirectories~:PATH|home (preview + exit 3 otherwise); narrowing is direct; --home edits the automatic default working directory
+  voxloom [--data-dir PATH] agent workspace remove --agent ID --path PATH --expected-revision N [--json]  # direct (no ack); the directory itself is left on disk
+  voxloom [--data-dir PATH] agent add|update ... [--workspace-dirs JSON]  # full replacement; JSON is an array of {kind?,path?,access?,isDefault?}; update uses the same --ack rule as agent workspace
   voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
   voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] workspace-pool add|list|show|configure|enable|disable [options] [--json]
   voxloom [--data-dir PATH] routine add|list|show|update|enable|disable|run-now [options] [--json]
+  voxloom [--data-dir PATH] routine add|update ... [--workspace-write true|false] [--ack workspaceWrite]  # default false (read-only run); true lets the run modify the Agent's read_write working directories and needs --ack workspaceWrite (preview on stderr, nothing written, exit 3 otherwise)
   voxloom [--data-dir PATH] job list|show|plan|cancel|retry [options] [--json]
   voxloom [--data-dir PATH] lease list [--job ID] [--json]
   voxloom [--data-dir PATH] skill-root list|add|sync|refresh [options] [--json]
@@ -120,6 +135,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] skill remove NAME [--agent ID | --root PATH] [--json]
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
   voxloom [--data-dir PATH] integrations show|set [--brave-api-key-stdin | --exa-api-key-stdin | --qca-token-stdin] [--qca-endpoint URL] [--json]  # per-account search/QCA keys (secret read from stdin, never shown); the account worker restarts on change
+  voxloom [--data-dir PATH] config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]  # allow Agent working-directory writes without the OS sandbox (commands then run with this system account's permissions); enabling needs --ack workspace-write-without-sandbox (risk printed, exit 3 otherwise), disabling is direct; config show reports the setting and workspaceSandbox
   voxloom [--data-dir PATH] config set --web-access true|false  # account-wide VoxLoom Web (web_search/web_fetch) switch; each conversation also needs "installation web-access"; restart the service (or account worker) to apply
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
@@ -265,6 +281,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--max-task-runtime-seconds",
   "--max-child-runtime-seconds",
   "--max-tool-calls",
+  "--workspace-dirs",
 ] as const;
 
 // A value rather than a bare flag, so `agent update` can tell "leave it alone"
@@ -555,6 +572,8 @@ async function agentCommand(
     if (dreamTime !== undefined) input.dreamTime = dreamTime;
     if (discloseKnowledgeSources !== undefined) input.discloseKnowledgeSources = discloseKnowledgeSources;
     if (discloseCodePaths !== undefined) input.discloseCodePaths = discloseCodePaths;
+    const workspaceDirs = options.values.get("--workspace-dirs");
+    if (workspaceDirs !== undefined) input.workspaceDirectories = parseWorkspaceDirsJson(workspaceDirs);
     return success(
       admin.createAgent(input),
       json,
@@ -566,10 +585,14 @@ async function agentCommand(
   }
   if (action === "show") {
     const options = parseOptions(args.slice(1), ["--agent"]);
+    const agentId = required(options, "--agent");
     return success(
-      admin.agent(required(options, "--agent")),
+      { ...admin.agent(agentId), workspaceStatus: admin.agentWorkspaceStatus(agentId) },
       json,
     );
+  }
+  if (action === "workspace") {
+    return agentWorkspaceCommand(admin, args.slice(1), json);
   }
   if (action === "revisions" || action === "revision" || action === "restore") {
     return agentRevisionCommand(admin, action, args.slice(1), json);
@@ -612,6 +635,8 @@ async function agentCommand(
     if (dreamTime !== undefined) patch.dreamTime = dreamTime;
     if (discloseKnowledgeSources !== undefined) patch.discloseKnowledgeSources = discloseKnowledgeSources;
     if (discloseCodePaths !== undefined) patch.discloseCodePaths = discloseCodePaths;
+    const workspaceDirs = options.values.get("--workspace-dirs");
+    if (workspaceDirs !== undefined) patch.workspaceDirectories = parseWorkspaceDirsJson(workspaceDirs);
     const agentId = required(options, "--agent");
     const dryRun = options.flags.has("--dry-run");
     if (dryRun && !options.values.has("--expected-revision")) {
@@ -1292,6 +1317,29 @@ async function workspacePoolCommand(
   throw new Error("unknown workspace pool command");
 }
 
+/** Enabling the routine write switch needs --ack workspaceWrite; returns the exit-3 preview, or null to proceed. */
+function routineWorkspaceWriteGate(
+  requested: boolean | undefined,
+  currentlyOn: boolean,
+  acks: readonly string[],
+  json: boolean,
+): CliResult | null {
+  const unknown = acks.filter((key) => key !== WORKSPACE_WRITE_ACK);
+  if (unknown.length > 0) {
+    throw new Error(`--ack ${unknown.join(", ")} does not match a confirm-tier change in this request; acknowledge each key explicitly (no blanket ack)`);
+  }
+  if (acks.length > 0 && requested !== true) {
+    throw new Error(`--ack ${WORKSPACE_WRITE_ACK} only applies together with --workspace-write true`);
+  }
+  if (requested !== true || currentlyOn || acks.includes(WORKSPACE_WRITE_ACK)) return null;
+  return singleConfirmation(
+    WORKSPACE_WRITE_ACK,
+    "定时任务将获得 Agent 工作目录写权限：每次运行都可在该 Agent 配置为读写的工作目录内修改文件、运行命令（仍受沙箱/无沙箱写入设置约束）。",
+    "same command",
+    json,
+  );
+}
+
 async function routineCommand(
   admin: AdminService,
   args: readonly string[],
@@ -1299,16 +1347,22 @@ async function routineCommand(
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "add") {
-    const options = parseOptions(args.slice(1), [
+    const { rest: addArgs, acks } = extractAcks(args.slice(1));
+    const options = parseOptions(addArgs, [
       "--name",
       "--agent",
       "--message",
       "--every-seconds",
       "--workspace-pool",
       "--first-run-at",
+      "--workspace-write",
     ]);
+    const workspaceWrite = parseBooleanOption(options.values.get("--workspace-write"), "--workspace-write");
+    const blocked = routineWorkspaceWriteGate(workspaceWrite, false, acks, json);
+    if (blocked !== null) return blocked;
     return success(
       admin.createRoutine({
+        ...(workspaceWrite === undefined ? {} : { workspaceWrite }),
         displayName: required(options, "--name"),
         agentId: required(options, "--agent"),
         message: required(options, "--message"),
@@ -1329,9 +1383,11 @@ async function routineCommand(
     return success(admin.routine(required(options, "--routine")), json);
   }
   if (action === "update") {
+    const { rest: updateArgs, acks } = extractAcks(args.slice(1));
     const options = parseOptions(
-      args.slice(1),
+      updateArgs,
       [
+        "--workspace-write",
         "--routine",
         "--name",
         "--agent",
@@ -1351,11 +1407,15 @@ async function routineCommand(
     }
     const routineId = required(options, "--routine");
     const current = admin.routine(routineId);
+    const workspaceWrite = parseBooleanOption(options.values.get("--workspace-write"), "--workspace-write");
+    const blocked = routineWorkspaceWriteGate(workspaceWrite, current.workspaceWrite === true, acks, json);
+    if (blocked !== null) return blocked;
     return success(
       admin.updateRoutine(
         routineId,
         integer(options, "--expected-revision")!,
         {
+          ...(workspaceWrite === undefined ? {} : { workspaceWrite }),
           displayName: options.values.get("--name") ?? current.displayName,
           agentId: options.values.get("--agent") ?? current.agentId,
           message: options.values.get("--message") ?? current.message,
@@ -1560,6 +1620,7 @@ async function integrationsCommand(
 }
 
 async function configCommand(
+  paths: VoxLoomPaths,
   admin: AdminService,
   args: readonly string[],
   json: boolean,
@@ -1567,10 +1628,12 @@ async function configCommand(
   const action = args[0] ?? "";
   if (action === "show") {
     parseOptions(args.slice(1), []);
-    return success(admin.settings(), json);
+    return success({ ...admin.settings(), workspaceSandbox: workspaceSandboxState() }, json);
   }
   if (action === "set") {
-    const options = parseOptions(args.slice(1), [
+    const { rest: setArgs, acks } = extractAcks(args.slice(1));
+    const options = parseOptions(setArgs, [
+      "--workspace-write-without-sandbox",
       "--knowloom-mcp-url",
       "--max-concurrent-inbox",
       "--agent-call-max-children",
@@ -1583,6 +1646,7 @@ async function configCommand(
       knowloomMcpUrl?: string;
       maxConcurrentInbox?: number;
       webAccessEnabled?: boolean;
+      workspaceWriteWithoutSandbox?: boolean;
       agentCallLimits?: { maxChildrenPerTask?: number; maxDepth?: number };
     } = {};
     const limitOption = (flag: string, label: string): number | undefined => {
@@ -1613,8 +1677,23 @@ async function configCommand(
       }
       patch.maxConcurrentInbox = maxConcurrentInbox;
     }
+    const withoutSandbox = parseBooleanOption(options.values.get("--workspace-write-without-sandbox"), "--workspace-write-without-sandbox");
+    if (withoutSandbox !== undefined) patch.workspaceWriteWithoutSandbox = withoutSandbox;
+    const unknownAcks = acks.filter((key) => key !== WORKSPACE_WITHOUT_SANDBOX_ACK);
+    if (unknownAcks.length > 0) {
+      throw new Error(`--ack ${unknownAcks.join(", ")} does not match a confirm-tier change in this request; acknowledge each key explicitly (no blanket ack)`);
+    }
+    if (withoutSandbox === true && !acks.includes(WORKSPACE_WITHOUT_SANDBOX_ACK)) {
+      const decision = workspaceWriteDecision(paths);
+      return singleConfirmation(
+        WORKSPACE_WITHOUT_SANDBOX_ACK,
+        `${decision.reason}。允许后，Agent 命令将以当前系统账号权限运行，可访问该账号能访问的一切。`,
+        "same command",
+        json,
+      );
+    }
     if (Object.keys(patch).length === 0) {
-      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --agent-call-max-children or --agent-call-max-depth");
+      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --workspace-write-without-sandbox, --agent-call-max-children or --agent-call-max-depth");
     }
     return success(admin.updateSettings(patch), json);
   }
@@ -2877,7 +2956,7 @@ export async function runCli(
         return await integrationsCommand(admin, args, invocation.json);
       }
       if (command === "config") {
-        return await configCommand(admin, args, invocation.json);
+        return await configCommand(invocation.paths, admin, args, invocation.json);
       }
       if (command === "channel") {
         return await channelCommand(

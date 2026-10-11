@@ -899,7 +899,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       embeddedBinding = createAgentWorkspace(bindingContext, snapshot.objectId, true);
     }
     editorUI = createAgentEditor(snapshot, models, modelMessage, {
-      compact: audience === "participant", ...(embeddedBinding ? { bindings: embeddedBinding } : {}),
+      compact: audience === "participant", workspaceStatus: () => records.find(item => item.agentId === snapshot.objectId)?.workspaceStatus, ...(embeddedBinding ? { bindings: embeddedBinding } : {}),
       skills: { isCurrent: live, guard, request: async (path, options) => {
         guard(); const result = await request(path, options); guard(); return result;
       } },

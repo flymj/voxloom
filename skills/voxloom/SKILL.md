@@ -40,10 +40,13 @@ DingTalk recovery, and the current command groups.
   explicitly, inspect the frozen Markdown and recipients, then require the
   operator's explicit confirmation before queueing delivery. Retry only a
   named dead-letter target so already delivered conversations are not repeated.
-- Register only explicitly authorized workspace roots. Automatic allocation
+- Register only explicitly authorized workspace roots. Each Agent also has a
+  default working directory of its own (`agent workspace list`). Automatic allocation
   must remain beneath an enabled Workspace Pool; never scan a machine for
   writable directories.
-- A Routine currently runs one bounded, read-only `assistant` Agent job. Do not
+- A Routine currently runs one bounded, read-only `assistant` Agent job
+  (unless its workspace-write switch is on, in which case it may write only the
+  Agent's working directories). Do not
   present it as authority for coding or external side effects.
 - Use `voxloom serve` for an always-on Channel and scheduler host. Use
   `voxloom tick --until-idle` for cron, systemd timer, or manually awakened

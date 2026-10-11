@@ -954,6 +954,7 @@ export class AppHost {
       }
       dispatcher = new Dispatcher({
         localExecutionDisabled,
+        paths,
         ...(channelLedger === null ? {} : {
           privateTaskIntake: { port: createLedgerIntakePort(channelLedger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
         }),

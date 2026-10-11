@@ -91,7 +91,9 @@ import {
   PublicPathPolicy,
   safeAllowedPathLiterals,
 } from "../presentation/public-path-policy.ts";
-import { machinePathRoots } from "../config/paths.ts";
+import { machinePathRoots, type VoxLoomPaths } from "../config/paths.ts";
+import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, type AgentWorkspaceRunScope } from "../workspaces/agent-workspaces.ts";
+import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
 import {
   publicReplyText,
   StreamDelivery,
@@ -185,6 +187,8 @@ export interface DispatcherDependencies {
   codingExecutorKind?: CodingTaskRecord["executorKind"];
   /** Multi-user mode: conversation runs are read-only and local coding tasks are refused. */
   localExecutionDisabled?: boolean;
+  /** Data-root paths; enables the default Agent working directories for unbound conversations. */
+  paths?: VoxLoomPaths;
   codingExecutorIdentity?: string;
   codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
   codingBriefTimeoutMs?: number;
@@ -300,6 +304,8 @@ export class Dispatcher {
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
   readonly #localExecutionDisabled: boolean;
+  readonly #paths: VoxLoomPaths | undefined;
+  readonly #workspaceWarned = new Set<string>();
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
   readonly #foregroundLanes = new Map<string, Promise<void>>();
@@ -333,6 +339,7 @@ export class Dispatcher {
     this.#onRuntimeStarted = dependencies.onRuntimeStarted;
     this.#privateTaskIntake = dependencies.privateTaskIntake;
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
+    this.#paths = dependencies.paths;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
@@ -373,7 +380,10 @@ export class Dispatcher {
                   }),
             },
             dependencies.qcaDelegateProbe,
-            { localExecutionDisabled: dependencies.localExecutionDisabled === true },
+            {
+              localExecutionDisabled: dependencies.localExecutionDisabled === true,
+              agentWorkspaces: dependencies.paths !== undefined,
+            },
           );
   }
 
@@ -1205,6 +1215,24 @@ export class Dispatcher {
             ? codingWorkspace.rootPath
             : null,
         });
+        // Unbound conversation with a coding Agent: its configured working directories are the run scope.
+        let agentWorkspaceScope: AgentWorkspaceRunScope | null = null;
+        if (
+          this.#paths !== undefined && codingWorkspace === null && installation.repositoryBindings.length === 0 &&
+          event.provider !== "chat" && agent.kind === "local" && agent.capabilityPacks.includes("coding") &&
+          !this.#localExecutionDisabled
+        ) {
+          try {
+            const decision = workspaceWriteDecision(this.#paths);
+            ensureAgentWorkspaces(this.#paths, agent);
+            agentWorkspaceScope = agentWorkspaceRunScope(this.#paths, agent, decision);
+          } catch (error) {
+            if (!this.#workspaceWarned.has(agent.agentId)) {
+              this.#workspaceWarned.add(agent.agentId);
+              console.warn(`agent workspace directories unavailable for ${agent.agentId}: ${errorText(error).slice(0, 200)}`);
+            }
+          }
+        }
         if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const savedFiles = workspace === undefined ? null : readInboundFiles(workspace.paths.root, inbox.inboxId);
         let result: Awaited<ReturnType<RuntimePort["run"]>> | undefined;
@@ -1259,8 +1287,12 @@ export class Dispatcher {
                 },
                 // A push-intent turn carries no Agent Skills, knowledge bases or web access.
                 skills: chatPushIntent === null ? agent.skills : [],
-                requestedCapabilities: authority.requestedCapabilities,
-                ...(authority.repositoryRoot === undefined
+                requestedCapabilities: agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
+                ...(agentWorkspaceScope !== null ? {
+                  repositoryRoot: agentWorkspaceScope.repositoryRoot,
+                  defaultRepositoryId: agentWorkspaceScope.defaultRepositoryId,
+                  repositories: agentWorkspaceScope.repositories,
+                } : authority.repositoryRoot === undefined
                   ? {}
                   : { repositoryRoot: authority.repositoryRoot }),
                 ...(authority.repositoryRoot !== undefined && codingWorkspace !== null &&
@@ -1271,6 +1303,7 @@ export class Dispatcher {
                 instructions:
                   [
                     agent.instructions,
+                    ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
                     ...this.#workbenchInstructions(event, agent),
                     ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
                     ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
@@ -1278,7 +1311,8 @@ export class Dispatcher {
                     ...(unansweredInstruction === null ? [] : [unansweredInstruction]),
                     ...(foreground.memory === null ? [] : [MEMORY_SECTIONS_SLOT]),
                     ...(foreground.memberSettings === null ? [] : [foreground.memberSettings]),
-                    ...(authority.repositoryRoot === undefined ? [] : [AUTHORIZED_CODING_AUTONOMY]),
+                    ...(authority.repositoryRoot === undefined &&
+                      !(agentWorkspaceScope?.requestedCapabilities.includes("write") ?? false) ? [] : [AUTHORIZED_CODING_AUTONOMY]),
                     ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
                       ? ["本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。"]
                       : []),

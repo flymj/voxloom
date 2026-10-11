@@ -7,6 +7,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Agent working directories: every Agent gets an auto-created default read-write directory (`agent-homes/<id>`) plus configurable extra directories (read/write or read-only, one default); unbound conversations with a coding Agent run against them, routines get an opt-in write switch, Console/Workbench show them, and the agent shell no longer inherits host secrets. CLI: `voxloom agent workspace list|add|set|remove`, `agent add|update --workspace-dirs JSON`, `routine add|update --workspace-write true|false` (needs `--ack workspaceWrite`) and `config set --workspace-write-without-sandbox true|false` (needs `--ack workspace-write-without-sandbox`) follow the preview, `--ack`, exit 3 rule of `agent update`; `agent show` gains `workspaceStatus` and `config show` gains `workspaceSandbox`. `voxloom trial check` adds the `workspace_write` item after `dws_run_mode`.
+
 ## 0.1.4 - 2026-10-11
 
 - Account registration no longer requires an invitation. Console and Workbench ask only for a username, password and optional display name; legacy clients may still send an invitation code, which is ignored. Existing password validation, session isolation and registration rate limits remain in effect.

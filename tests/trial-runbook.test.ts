@@ -104,7 +104,7 @@ describe("single-user trial runbook stays in sync with the code", () => {
     // The trial item ids in the table are exactly the ones check.ts defines.
     const check = read("src/trial/check.ts");
     for (const id of ["executor_code", "executor_unit", "executor_console_config", "executor_link_dir", "executor_secret",
-      "executor_session", "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "model_provisions", "dws_account", "personal_gate"]) {
+      "executor_session", "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "workspace_write", "model_provisions", "dws_account", "personal_gate"]) {
       expect(runbook.includes(`\`${id}\``)).toBe(true);
       expect(check.includes(`"${id}"`)).toBe(true);
     }

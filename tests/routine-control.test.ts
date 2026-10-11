@@ -476,3 +476,24 @@ test("confirmation sanitizes secrets and paths without truncating task", () => {
   expect(text).not.toContain(f.root);
   expect(text).toContain(pending.confirmCode);
 });
+
+test("workspaceWrite defaults off, round-trips through the operator service and is refused to conversation actors", () => {
+  const f = fixture();
+  const plain = f.service.create(operator, f.input);
+  expect(plain.workspaceWrite).toBe(false);
+  const enabled = f.service.create(operator, { ...f.input, workspaceWrite: true });
+  expect(enabled.workspaceWrite).toBe(true);
+  expect(f.registry.getRoutine(enabled.routineId)!.workspaceWrite).toBe(true);
+  const patched = f.service.update(operator, plain.routineId, plain.revision, { workspaceWrite: true });
+  expect(patched.workspaceWrite).toBe(true);
+  expect(f.service.update(operator, patched.routineId, patched.revision, { message: "还是总结" }).workspaceWrite).toBe(true);
+  const off = f.service.update(operator, patched.routineId, patched.revision + 1, { workspaceWrite: false });
+  expect(off.workspaceWrite).toBe(false);
+  expect(f.registry.listRoutines({ summary: true }).every(item => typeof item.workspaceWrite === "boolean")).toBe(true);
+  expect(() => f.service.create(f.actor, { ...f.input, workspaceWrite: true })).toThrow();
+  const own = f.service.create(f.actor, f.input);
+  expect(own.workspaceWrite).toBe(false);
+  expect(() => f.service.update(f.actor, own.routineId, own.revision, { workspaceWrite: true })).toThrow();
+  // The conversational schedule tool never carries the field.
+  expect(() => f.broker.invoke(f.context("ww"), "create", { ...f.proposal, workspaceWrite: true } as never)).toThrow();
+});

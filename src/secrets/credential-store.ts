@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
+import { sealedSecret } from "../config/shell-secrets.ts";
 
 export interface CredentialValue {
   value: string;
@@ -331,38 +332,38 @@ function structuredSecretFields(value: string): string[] {
 }
 
 export function readInjectedDingTalkSecret(): string | null {
-  const value = process.env.VOXLOOM_DINGTALK_CLIENT_SECRET?.trim();
+  const value = sealedSecret("VOXLOOM_DINGTALK_CLIENT_SECRET")?.trim();
   return value ? value : null;
 }
 
 export function readInjectedFeishuSecret(): string | null {
-  const value = process.env.VOXLOOM_FEISHU_CLIENT_SECRET?.trim();
+  const value = sealedSecret("VOXLOOM_FEISHU_CLIENT_SECRET")?.trim();
   return value ? value : null;
 }
 
 export function readInjectedPzoneToken(): string | null {
-  const value = process.env.VOXLOOM_PZONE_BOT_TOKEN?.trim();
+  const value = sealedSecret("VOXLOOM_PZONE_BOT_TOKEN")?.trim();
   return value ? value : null;
 }
 
 export function readInjectedQcaPat(
   environment: Readonly<Record<string, string | undefined>> = process.env,
 ): string | null {
-  const value = environment.VOXLOOM_QCA_PAT?.trim();
+  const value = sealedSecret("VOXLOOM_QCA_PAT", environment)?.trim();
   return value ? value : null;
 }
 
 export function readInjectedBraveApiKey(
   environment: Readonly<Record<string, string | undefined>> = process.env,
 ): string | null {
-  const value = environment.VOXLOOM_BRAVE_API_KEY?.trim();
+  const value = sealedSecret("VOXLOOM_BRAVE_API_KEY", environment)?.trim();
   return value ? value : null;
 }
 
 export function readInjectedExaApiKey(
   environment: Readonly<Record<string, string | undefined>> = process.env,
 ): string | null {
-  const value = environment.VOXLOOM_EXA_API_KEY?.trim();
+  const value = sealedSecret("VOXLOOM_EXA_API_KEY", environment)?.trim();
   return value ? value : null;
 }
 

@@ -69,6 +69,7 @@ patch 可用字段（${ASSISTANT_FIELDS.join("、")}）：
 - codingExecutionMode: "background"|"foreground"
 - discloseKnowledgeSources / discloseCodePaths / a2aPublished: boolean
 - pzoneAccess: "off"|"registered"|"public"
+- workspaceDirectories: [{kind: "home"|"path", path: 绝对路径（home 为空字符串）, access: "read_write"|"read_only", isDefault: boolean}]，完整的目标列表，最多 16 项，必须保留一个 home 项且恰有一个默认目录；新增目录或放宽为读写需用户确认
 
 不能通过这里修改（${FORBIDDEN_AGENT_FIELDS.join("、")}）：Agent 类型（kind）、QCA 标识、A2A 连接地址与认证、A2A 令牌、启用/停用。用户需要时请告诉他到现有的 Agent 编辑器里修改，不要放进 patch。
 

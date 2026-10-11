@@ -494,3 +494,32 @@ describe("运行设置与 Skill 目录管理分离", () => {
   });
 });
 
+
+describe("无沙箱写入工作目录开关", () => {
+  const patches = (h: any) => h.calls.filter((c: any) => c.options?.method === "PATCH").map((c: any) => c.options.body);
+  let enabled = false;
+  const handler = (p: string, o: any) => {
+    if (p === "/settings" && o?.method === "PATCH") { if ("workspaceWriteWithoutSandbox" in o.body) enabled = o.body.workspaceWriteWithoutSandbox; return {}; }
+    if (p === "/settings") return { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, workspaceWriteWithoutSandbox: enabled, workspaceSandbox: "available" };
+    return undefined;
+  };
+  test("enabling asks for confirmation first and cancelling sends nothing", async () => {
+    enabled = false; const h = await harness(handler);
+    await h.page.refresh(); await click(h, "运行设置");
+    expect(h.page.node.textContent).toContain("无沙箱时允许写入 Agent 工作目录"); expect(h.page.node.textContent).toContain("沙箱：可用未启用");
+    const box = h.byId("setting-workspace-write"); expect(box.checked).toBe(false);
+    box.checked = true; box.dispatch("change"); await flush();
+    expect(h.document.body.querySelector("dialog")!.textContent).toContain("Agent 命令将以当前系统账号权限运行，可访问该账号能访问的一切。确认启用？");
+    expect(patches(h)).toEqual([]); await click(h, "取消");
+    expect(patches(h)).toEqual([]); expect(h.byId("setting-workspace-write").checked).toBe(false); h.dispose();
+  });
+  test("confirming sends the PATCH and disabling needs no confirmation", async () => {
+    enabled = false; const h = await harness(handler);
+    await h.page.refresh(); await click(h, "运行设置");
+    let box = h.byId("setting-workspace-write"); box.checked = true; box.dispatch("change"); await flush(); await confirm(h); await flush();
+    expect(patches(h)).toEqual([{ workspaceWriteWithoutSandbox: true }]); expect(h.byId("setting-workspace-write").checked).toBe(true);
+    box = h.byId("setting-workspace-write"); box.checked = false; box.dispatch("change"); await flush();
+    expect(h.document.body.querySelector("dialog")).toBeNull();
+    expect(patches(h)).toEqual([{ workspaceWriteWithoutSandbox: true }, { workspaceWriteWithoutSandbox: false }]); h.dispose();
+  });
+});

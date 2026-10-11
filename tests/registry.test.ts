@@ -183,6 +183,45 @@ describe("registry", () => {
     expect(upgraded.accounts().issueAccessToken("u1", "https://o.test", Date.now(), { scope: "a2a", agents: [{ ownerAccountId: "u1", agentId: "x" }] }).scope).toBe("a2a");
   });
 
+  test("round-trips workspace directories and routine workspaceWrite, and migrates v62 rows", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v62-workspaces-"));
+    roots.push(root);
+    const path = join(root, "registry.sqlite");
+    const first = Registry.open(path);
+    const plain = first.createAgent({ displayName: "Plain", modelId: "fixture:model" });
+    expect(plain.workspaceDirectories).toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
+    const created = first.createAgent({
+      displayName: "Dirs", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"],
+      workspaceDirectories: [{ kind: "path", path: "/srv/repo/", access: "read_only" }],
+    });
+    expect(created.workspaceDirectories).toEqual([
+      { kind: "home", path: "", access: "read_write", isDefault: true },
+      { kind: "path", path: "/srv/repo", access: "read_only", isDefault: false },
+    ]);
+    const updated = first.updateAgent(created.agentId, 1, {
+      workspaceDirectories: [{ kind: "path", path: "/srv/repo", access: "read_write", isDefault: true }],
+    });
+    expect(updated.workspaceDirectories.map(item => [item.kind, item.isDefault])).toEqual([["home", false], ["path", true]]);
+    expect(first.getAgentRevision(created.agentId, 1)?.workspaceDirectories[1]).toMatchObject({ access: "read_only" });
+    expect(() => first.updateAgent(created.agentId, 2, {
+      workspaceDirectories: [{ kind: "path", path: "relative" }],
+    })).toThrow();
+    first.close();
+    const legacy = new Database(path, { strict: true });
+    for (const table of ["agents", "agent_revisions"]) legacy.exec(`ALTER TABLE ${table} DROP COLUMN workspace_directories_json;`);
+    legacy.exec("ALTER TABLE routines DROP COLUMN workspace_write; UPDATE schema_meta SET version=62 WHERE singleton=1;");
+    legacy.close();
+    const upgraded = Registry.open(path);
+    registries.push(upgraded);
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    expect(upgraded.getAgent(created.agentId)?.workspaceDirectories)
+      .toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
+    expect(upgraded.getAgentRevision(created.agentId, 1)?.workspaceDirectories)
+      .toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
+    const column = (upgraded.chatDatabase().query("SELECT workspace_directories_json AS value FROM agents LIMIT 1").get() as { value: string }).value;
+    expect(column).toBe("[]");
+  });
+
   test("migrates v41 thinking effort columns with null defaults and stable continuity", () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-registry-v41-thinking-"));
     roots.push(root);

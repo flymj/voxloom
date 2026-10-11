@@ -45,6 +45,7 @@ export const WORKBENCH_HTML = `<!doctype html>
       <div class="thread-list" id="thread-list"></div>
       <div class="rail-foot">
         <div class="plugin-row" id="plugin-row"><span class="plug" aria-hidden="true">⌁</span><span>插件</span></div>
+        <div class="workspace-row" id="workspace-row" hidden></div>
         <div class="who"><span class="avatar local" aria-hidden="true">我</span><span id="who-name">个人空间</span></div>
       </div>
     </aside>
@@ -157,6 +158,8 @@ body { background: var(--bg); }
 .badge.is-off { background: #3a2a1f; color: #e0b48a; }
 .rail-heading { margin: .7rem .4rem .2rem; font-size: .7rem; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
 .rail-foot { border-top: 1px solid var(--line); padding: .85rem; display: grid; gap: .75rem; }
+.workspace-row { color: var(--muted); font-size: .8rem; line-height: 1.4; overflow-wrap: anywhere; }
+.workspace-row[hidden] { display: none; }
 .plugin-row, .who { display: flex; gap: .7rem; align-items: center; color: var(--muted); font-size: .9rem; }
 .plug { width: 2.1rem; height: 2.1rem; display: grid; place-items: center; border-radius: .7rem; background: #222; color: var(--ink); }
 .stage { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; min-height: 0; background: var(--bg); }
@@ -334,6 +337,7 @@ const stageAvatar = document.querySelector("#stage-avatar");
 const stageHead = document.querySelector("#stage-head");
 const stageStatus = document.querySelector("#stage-status");
 const pluginRow = document.querySelector("#plugin-row");
+const workspaceRow = document.querySelector("#workspace-row");
 const teamChips = document.querySelector("#team-chips");
 const shell = document.querySelector("#shell");
 
@@ -710,6 +714,17 @@ function renderThreads() {
   threadList.innerHTML = teamHtml.join("") +
     (teamHtml.length && agentHtml.length ? '<h3 class="rail-heading">Agents</h3>' : "") + agentHtml.join("");
 }
+function workspaceLine(agent) {
+  const ws = agent && agent.workspace;
+  if (!ws) return "";
+  if (ws.source === "none") return "工作目录 · 无（Agent 没有 coding 能力）";
+  const parts = (ws.directories || []).map(function(item) {
+    return item.label + "（" + (item.access === "read_write" ? "读写" : "只读") + (item.isDefault ? "，默认" : "") + "）";
+  });
+  let line = "工作目录 · " + (parts.join(" · ") || "无");
+  if (ws.source === "agent" && !ws.writeAllowed && ws.reason) line += " · " + ws.reason;
+  return line;
+}
 function renderTranscript() {
   const agent = selectedAgent();
   renderIdentity();
@@ -723,6 +738,7 @@ function renderTranscript() {
     send.disabled = true;
     transcript.innerHTML = '<p class="empty-copy">从左侧选择一个 Agent，开始对话。同事之间可以 @转交。通过管理控制台管理模型、Agents、渠道与知识库。</p>';
     pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件</span>';
+    workspaceRow.hidden = true;
     if (teamChips) teamChips.innerHTML = "";
     return;
   }
@@ -746,6 +762,9 @@ function renderTranscript() {
     return value === "coding" ? "编程" : "问答";
   }).join(" · ") || "问答";
   pluginRow.innerHTML = '<span class="plug" aria-hidden="true">⌁</span><span>插件 · ' + esc(packs) + '</span>';
+  const wsLine = workspaceLine(agent);
+  workspaceRow.innerHTML = esc(wsLine);
+  workspaceRow.hidden = !wsLine;
   if (teamChips) {
     teamChips.innerHTML = mates.map(function(item) {
       return '<button type="button" class="team-chip" data-mention="' + esc(item.displayName) + '">@' +
@@ -998,6 +1017,7 @@ async function openAgent(agentId, teamId) {
     agent.installationId = opened.installationId;
     agent.taskMode = opened.taskMode || "conversation";
     agent.installationRevision = opened.installationRevision;
+    if (opened.workspace) agent.workspace = opened.workspace;
   }
   shell.classList.remove("threads-open");
   document.querySelector("#toggle-threads").setAttribute("aria-expanded", "false");

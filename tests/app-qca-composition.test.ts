@@ -119,6 +119,7 @@ function agent(overriding: {
     a2aAuth: "none" as const,
     a2aSkills: [],
     a2aPublished: false,
+    workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
     thinkingEffort: null,
     capabilityPacks: overriding.capabilityPacks ?? ["assistant"],
     codingExecutionMode: "background",

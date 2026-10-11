@@ -2,6 +2,7 @@ import { z } from "zod";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 import { parseKbRef } from "./knowledge/kb-ref.ts";
 import { AGENT_CALL_LIMITS } from "./accounts/personal-tools/agent-call-limits.ts";
+import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories } from "./workspaces/agent-workspace-directories.ts";
 
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
@@ -146,6 +147,32 @@ export const DEFAULT_AGENT_SERVICE_PROFILE: AgentServiceProfile = {
   portrait: "engineering", specialty: "", tagline: "", intro: "", example: "",
 };
 
+export const agentWorkspaceAccessSchema = z.enum(["read_write", "read_only"]);
+export type AgentWorkspaceAccess = z.infer<typeof agentWorkspaceAccessSchema>;
+
+export const agentWorkspaceDirectorySchema = z.object({
+  kind: z.enum(["home", "path"]).default("path"),
+  // "" for kind=home (resolved from the data root); absolute path for kind=path.
+  path: z.string().trim().max(1024).default(""),
+  access: agentWorkspaceAccessSchema.default("read_write"),
+  isDefault: z.boolean().default(false),
+}).strict();
+export type AgentWorkspaceDirectory = z.infer<typeof agentWorkspaceDirectorySchema>;
+
+export const DEFAULT_AGENT_WORKSPACE_DIRECTORIES: AgentWorkspaceDirectory[] =
+  [{ kind: "home", path: "", access: "read_write", isDefault: true }];
+
+export const agentWorkspaceDirectoriesSchema = z.array(agentWorkspaceDirectorySchema)
+  .max(16).default([]).transform((list, ctx): AgentWorkspaceDirectory[] => {
+    try {
+      return normalizeAgentWorkspaceDirectories(list);
+    } catch (error) {
+      if (!(error instanceof AgentWorkspaceError)) throw error;
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: error.message });
+      return z.NEVER;
+    }
+  });
+
 export const agentCreateObjectSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
@@ -178,6 +205,8 @@ export const agentCreateObjectSchema = z
     // Inbound A2A: publish a local Agent behind the A2A server (per-Agent Agent Card).
     a2aPublished: z.boolean().default(false),
     skills: agentSkillsSchema,
+    // Agent home plus configured working directories (normalized: home first, exactly one default).
+    workspaceDirectories: agentWorkspaceDirectoriesSchema,
   })
   .strict();
 

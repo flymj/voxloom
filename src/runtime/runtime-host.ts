@@ -17,6 +17,7 @@ import {
 
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { provisionModelProviderConnection } from "../accounts/provision-connection.ts";
+import { sealShellSecrets, unsealShellSecrets } from "../config/shell-secrets.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import { RuntimeTelemetry } from "../telemetry/runtime-telemetry.ts";
 import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
@@ -830,6 +831,9 @@ export class RuntimeHost implements CodingRuntimePort {
       if (options.personalExecution !== undefined) runtimeOptions.personalExecution = options.personalExecution;
       if (options.generalPersonalTools !== undefined) runtimeOptions.generalPersonalTools = options.generalPersonalTools;
       if(options.hostProcessPath!==undefined)runtimeOptions.hostProcessPath=options.hostProcessPath;
+      // Runtime-managed commands inherit process.env: host-only secrets move
+      // into a private map first (host readers use sealedSecret).
+      sealShellSecrets();
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
       const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
@@ -887,6 +891,7 @@ export class RuntimeHost implements CodingRuntimePort {
       }
     } catch (error) {
       activeHost = false;
+      unsealShellSecrets();
       if (previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
       else process.env[PACK_ROOTS_ENV] = previousPackRoots;
       throw error;
@@ -1779,6 +1784,7 @@ export class RuntimeHost implements CodingRuntimePort {
       this.#chatCompletionDb?.close();
       this.#chatCompletionDb = null;
       activeHost = false;
+      unsealShellSecrets();
       if (this.#previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
       else process.env[PACK_ROOTS_ENV] = this.#previousPackRoots;
     }
