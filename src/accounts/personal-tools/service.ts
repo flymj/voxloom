@@ -1,3 +1,5 @@
+import { bootstrapBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
+import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createNativeAccountRuntime } from "./native-account-runtime.ts";
@@ -454,6 +456,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
+  readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
   readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1" | "gh"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string }): Promise<NativeCliOutcome> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
@@ -503,24 +506,17 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#execution = options.execution ?? null;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
     let dwsDriver: PersonalActionDriver | null = null;
-    // Rehearsal never constructs the DWS runtime: no binary check, no credential directory, no driver.
-    if (options.dws && !this.#rehearsal) {
-      try {
-        const runtime = options.dws.create(this.#store);
-        const inflight = new DwsInflightRegistry();
-        this.#dws = new DwsAccountLifecycle({ store: this.#store, runtime, inflight,
-          ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
-        // The action driver shares the account lifecycle's store and runtime: one claim slot, one readiness view.
-        dwsDriver = createDwsActionDriver({ store: this.#store, runtime, inflight });
-        // Native CLIs run in the same credential environment under the same lifecycle.
-        this.#nativeCli = createNativeCliHost({ store: this.#store, runtime, inflight, a1: () => this.#nativeAccounts.get("a1")?.runtime, github: () => this.#nativeAccounts.get("github")?.runtime,
-          ...(options.dws.lifetimeMs !== undefined ? { lifetimeMs: options.dws.lifetimeMs } : {}) });
-      } catch (error) { this.#store.close(); throw error; }
-    }
-    if (options.dws && !this.#rehearsal) {
-      for (const provider of ["a1", "github"] as const) {
-        this.#nativeAccounts.set(provider, new NativeAccountLifecycle(this.#store, createNativeAccountRuntime({ platformRoot: options.platformRoot, store: this.#store, provider })));
-      }
+    // Deterministic assets, admission and historical cleanup backfill complete before any lifecycle exists.
+    if(!this.#rehearsal){
+      try{
+        const runtime=options.dws?.create(this.#store)??createDwsProviderRuntime({platformRoot:options.platformRoot,store:this.#store});
+        this.#pluginBootstrap = bootstrapBuiltinPlugins(this.#store,process.env,{dws:runtime.verifyBinary()});
+        const inflight=new DwsInflightRegistry();
+        this.#dws=new DwsAccountLifecycle({store:this.#store,runtime,inflight,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
+        dwsDriver=createDwsActionDriver({store:this.#store,runtime,inflight});
+        for(const provider of ['a1','github'] as const)this.#nativeAccounts.set(provider,new NativeAccountLifecycle(this.#store,createNativeAccountRuntime({platformRoot:options.platformRoot,store:this.#store,provider}),inflight));
+        this.#nativeCli=createNativeCliHost({store:this.#store,runtime,inflight,a1:()=>this.#nativeAccounts.get('a1')?.runtime,github:()=>this.#nativeAccounts.get('github')?.runtime,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
+      }catch(error){this.#store.close();throw error;}
     }
     this.#inProcess = this.#execution?.inProcessForTests ?? null;
     this.#executor = this.#execution?.executor ?? null;
@@ -839,6 +835,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (native) return { ...account, runtime: native.runtimeView() };
     return account.provider === "dws" && this.#dws ? { ...account, runtime: this.#dws.runtimeView() } : account;
   }
+  pluginBootstrapStatus(): BuiltinBootstrapResult[] { return this.#pluginBootstrap.map(result => ({ ...result })); }
   async accounts(userId: string): Promise<PersonalAccountView[]> {
     const accounts = this.#store.accounts(userId).map((account) => this.#withRuntime(account))
       .map((account) => this.#rehearsal ? { ...account, rehearsal: true as const } : account);

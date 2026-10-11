@@ -1,6 +1,6 @@
 {
   "id": "a1",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "hostApiVersion": 1,
   "display": {
     "name": "A1",
@@ -21,9 +21,26 @@
     "a1",
     "acode"
   ],
-  "skills": [],
+  "skills": [
+    {
+      "name": "usage",
+      "description": "Use the connected A1 account",
+      "entry": "skills/usage/SKILL.md",
+      "resources": []
+    }
+  ],
   "scripts": [],
-  "commands": [],
+  "commands": [
+    {
+      "alias": "a1",
+      "adapter": "commands/adapter.ts",
+      "executable": "cli",
+      "platforms": [
+        "darwin",
+        "linux"
+      ]
+    }
+  ],
   "dependencies": [
     {
       "id": "cli",

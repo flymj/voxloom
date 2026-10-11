@@ -1,3 +1,4 @@
+import {bootstrapBuiltinPlugins} from '../src/plugins/builtin-packages.ts';
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,9 +52,9 @@ async function nativeFixture(provider: "a1" | "github", script: string) {
     [`VOXLOOM_${prefix}_BINARY`]: binary, [`VOXLOOM_${prefix}_SHA256`]: createHash("sha256").update(readFileSync(binary)).digest("hex"),
   } });
   const registry = new PluginRegistry(store.plugins());
-  const pkg=await registry.installDirectory(new URL(`../plugins/${provider}`,import.meta.url).pathname);
-  registry.bind(pkg.ref,{cli:{source:"external",path:binary,sha256:createHash("sha256").update(readFileSync(binary)).digest("hex"),executable:true,platform:process.platform,arch:process.arch}},0);
-  await registry.activate(pkg.ref,0);
+  bootstrapBuiltinPlugins(store,{}, {[provider]:runtime.binary()});
+  const selected=registry.capture(provider)!;const pkg=await registry.resolve(selected.selection.ref);
+
   const install=(user:string)=>store.installations().setInstalled(user,provider,{installed:true,expectedRevision:0,idempotencyKey:randomUUID()});
   const lifecycle = new NativeAccountLifecycle(store, runtime);
   return { root, store, lifecycle, runtime, install };
@@ -209,7 +210,7 @@ test("bound a1 executes native commands in each user's generation and returns co
   for (const [index, user] of users.entries()) {
     f.install(user);const claim = f.store.claimProvider(user, "a1", "auth");
     const attempt = randomUUID(), candidate = f.store.beginCandidate(claim, attempt);
-    f.runtime.environment(user, candidate.generation);
+    const paths=f.runtime.dirs.ensureGenerationDir(user,"a1",candidate.generation);mkdirSync(join(paths.dir,"a1"),{mode:0o700});
     writeFileSync(join(f.runtime.dirs.root, user, "a1", `generation-${candidate.generation}`, "a1", "marker"), `user-${index}`, { mode: 0o600 });
     f.store.activateCandidate(claim, attempt, candidate.generation, { subjectId: `subject-${index}`, displayName: "Fixture", organizationId: null }, [{ id: "a1", ready: true, reason: null }, { id: "acode", ready: true, reason: null }]);
     f.store.releaseClaim(claim);
@@ -238,7 +239,7 @@ test("bound GitHub runs arbitrary native gh commands with isolated credentials a
   for (const [index, user] of users.entries()) {
     f.install(user);const claim = f.store.claimProvider(user, "github", "auth");
     const attempt = randomUUID(), candidate = f.store.beginCandidate(claim, attempt);
-    const environment = f.runtime.environment(user, candidate.generation);
+    const environment = {XDG_CONFIG_HOME:f.runtime.dirs.ensureGenerationDir(user,"github",candidate.generation).config};
     writeFileSync(join(environment.XDG_CONFIG_HOME, "hosts.yml"), `github.com:\n  oauth_token: fake-github-secret-${index}\n  users:\n    fixture:\n      oauth_token: fake-github-secret-${index}\n`, { mode: 0o600 });
     f.store.activateCandidate(claim, attempt, candidate.generation, { subjectId: `github-${index}`, displayName: "Fixture", organizationId: null }, [{ id: "github", ready: true, reason: null }]);
     f.store.releaseClaim(claim);
@@ -256,7 +257,7 @@ test("bound GitHub runs arbitrary native gh commands with isolated credentials a
     expect(await execute(users[0]!, ["auth", "switch", "--user", "another"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
     for (const argv of [["auth", "status", "--show-token=true"], ["auth", "status", "-at"]]) expect(await execute(users[0]!, argv)).toMatchObject({ reason: "github_auth_managed_in_accounts" });
     expect(await execute(users[0]!, ["alias", "set", "reveal", "auth token"])).toMatchObject({ reason: "github_host_extension_unavailable" });
-    const environment = f.runtime.environment(users[0]!, 1);
+    const environment = {XDG_CONFIG_HOME:f.runtime.dirs.ensureGenerationDir(users[0]!,"github",1).config};
     writeFileSync(join(environment.XDG_CONFIG_HOME, "config.yml"), "aliases:\n  reveal: auth token\n  issue mine: auth logout\n", { mode: 0o600 });
     expect(await execute(users[0]!, ["reveal"])).toMatchObject({ reason: "github_host_extension_unavailable" });
     expect(await execute(users[0]!, ["issue", "mine"])).toMatchObject({ reason: "github_host_extension_unavailable" });

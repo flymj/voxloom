@@ -22,7 +22,7 @@ export interface DwsReadinessOptions {
  * unavailable/invalid sandbox setting the reported mode is the stricter "sandboxed".
  */
 export function dwsReadiness(options: DwsReadinessOptions): DwsReadiness {
-  const env = options.env ?? process.env;
+  const env = {...(options.env ?? process.env)};
   const platform = options.platform ?? process.platform;
   const mode = resolveProviderRunMode(env, platform);
   const runMode: ProviderRunMode = mode === "unsandboxed" ? "unsandboxed" : "sandboxed";
@@ -44,6 +44,7 @@ export interface DwsProviderRuntimeOptions extends DwsReadinessOptions {
 }
 export interface DwsProviderRuntime {
   readonly host: PersonalProcessHost;
+  readonly capturedHost?: PersonalProcessHost;
   readonly dirs: PersonalCredentialDirs;
   readiness(): DwsReadiness;
   /** Synchronously throws Error(reason code) unless DWS is ready. */
@@ -56,7 +57,7 @@ export interface DwsProviderRuntime {
 export function createDwsProviderRuntime(options: DwsProviderRuntimeOptions): DwsProviderRuntime {
   const { platformRoot, store } = options;
   assertPersonalPlatformStorageRoot(platformRoot);
-  const env = options.env ?? process.env;
+  const env = {...(options.env ?? process.env)};
   const dirs = createPersonalCredentialDirs(platformRoot);
   const readiness = () => dwsReadiness({ platformRoot, env, ...(options.platform ? { platform: options.platform } : {}) });
   const assertReady = () => {
@@ -79,7 +80,8 @@ export function createDwsProviderRuntime(options: DwsProviderRuntimeOptions): Dw
       processGroupId: (id) => runtimeProcessGroupId(owned, id),
     };
   }
-  const host = new PersonalProcessHost({ store, assertReady, ...(supervisor ? { supervisor } : {}) });
-  return { host, dirs, readiness, assertReady, verifyBinary: () => verifyDwsBinary({ env }),
+  const capturedHost = new PersonalProcessHost({ store, assertReady: () => { dirs.assertRootValid(); const mode=resolveProviderRunMode(env,options.platform??process.platform);if(typeof mode==="object")throw Error(mode.notReady); }, ...(supervisor ? { supervisor } : {}) });
+  const host=new PersonalProcessHost({store,assertReady,...(supervisor?{supervisor}:{})});
+  return { host, capturedHost, dirs, readiness, assertReady, verifyBinary: () => verifyDwsBinary({ env }),
     shutdown: async () => { await service?.shutdown(); } };
 }

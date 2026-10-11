@@ -1,0 +1,278 @@
+import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { isAbsolute, join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { agentRun } from '@aerie/agent-core';
+import type { PersonalControlStore } from '../accounts/personal-tools/control-store.ts';
+import { createPersonalCredentialDirs, type PersonalCredentialDirs } from '../accounts/personal-tools/credential-dirs.ts';
+import { getPersonalIsolationCapabilities, preparePersonalIsolation, type PreparedPersonalIsolation } from '../accounts/personal-tools/isolation.ts';
+import type { PersonalExternalIdentity, PersonalProcessIntent, PersonalProviderClaim } from '../accounts/personal-tools/model.ts';
+import { PersonalProcessHost, PersonalProcessHostError, type PersonalProcessOutcome } from '../accounts/personal-tools/process-host.ts';
+import { runtimeProcessGroupId } from '../accounts/personal-tools/process-evidence.ts';
+import { joinedArgvBytes, nativeCliArgTooLong, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES } from '../executor/native-cli-contract.ts';
+import type { ResolvedPluginDependency } from './dependencies.ts';
+import type { PluginResourceSelection } from './model.ts';
+import { PluginRegistry } from './registry.ts';
+export type PluginLaunchPurpose = 'auth' | 'health' | 'disconnect' | 'command';
+export type PluginIsolationPolicy = 'unsandboxed' | 'seatbelt';
+export interface PluginLaunchScope {
+    readonly purpose: PluginLaunchPurpose;
+    readonly isolation: PluginIsolationPolicy;
+    readonly credentialRoot: string;
+    readonly temporaryRoot: string | null;
+    prepare(input: {
+        readonly dependencyId: string;
+        readonly argv: readonly string[];
+        readonly environment: Readonly<Record<string, string>>;
+        readonly cwd: string;
+    }): PreparedPersonalIsolation;
+}
+export interface PluginCommandContext {
+    readonly identity: PersonalExternalIdentity | null;
+    readonly credentialGeneration: number;
+    readonly dependencies: Readonly<Record<string, ResolvedPluginDependency>>;
+    readonly config: Readonly<Record<string, string | boolean>>;
+    readonly signal: AbortSignal;
+    readonly deadline: number;
+    readonly launchScope: PluginLaunchScope;
+}
+export interface PluginCommandLaunch {
+    prepared: PreparedPersonalIsolation;
+    deadlineAt: number;
+    cleanup(): void | Promise<void>;
+    credentialMasks: readonly string[];
+    refreshCredentialMasks?(): readonly string[];
+}
+export interface PluginCommandAdapter {
+    prepare(ctx: PluginCommandContext, argv: readonly string[]): Promise<PluginCommandLaunch>;
+}
+export interface PluginCommandRequest {
+    userId: string;
+    pluginId: string;
+    generation: number;
+    claim: PersonalProviderClaim;
+    selection: PluginResourceSelection;
+    config: Record<string, string | boolean>;
+    identity: PersonalExternalIdentity | null;
+    purpose: PluginLaunchPurpose;
+    signal: AbortSignal;
+    deadline: number;
+    argv: readonly string[];
+    alias?: string;
+}
+interface IssuedLaunch {
+    prepared: PreparedPersonalIsolation;
+    deadlineAt: number;
+    credentialMasks: readonly string[];
+    refreshCredentialMasks: () => readonly string[];
+    cleanup(): Promise<void>;
+}
+interface PrivateLaunch {
+    request: PluginCommandRequest;
+    policy: PluginIsolationPolicy;
+    prepared: PreparedPersonalIsolation;
+    deadline: number;
+    cleanup(): Promise<void>;
+    armed: boolean;
+    consumed: boolean;
+    intent?: PersonalProcessIntent;
+    result?: PersonalProcessOutcome;
+}
+function validArgv(argv: readonly string[]) { if (!Array.isArray(argv) || argv.length > NATIVE_CLI_MAX_ARGV_COUNT || argv.some(a => typeof a !== 'string' || nativeCliArgTooLong(a) || /[\x00-\x1f\x7f]/.test(a)) || joinedArgvBytes(argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES)
+    throw Error('native_cli_arg_forbidden'); }
+function within(root: string, path: string) { const rel = relative(root, path); return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'); }
+function privatePath(root: string, path: string) { if (!isAbsolute(path) || !within(root, path) || realpathSync(path) !== path)
+    throw Error('plugin_launch_path_invalid'); let current = root; for (const part of ['', ...relative(root, path).split('/').filter(Boolean)]) {
+    current = join(current, part);
+    const s = lstatSync(current);
+    if (!s.isDirectory() || s.isSymbolicLink() || s.uid !== process.getuid?.() || (s.mode & 0o777) !== 0o700)
+        throw Error('plugin_launch_path_invalid');
+} }
+/** Internal composition only: callers supply an existing captured claim and trusted arm operation.
+ * No public execute API or independent authorization path is provided here. */
+export class PluginCommandHost {
+    readonly dirs: PersonalCredentialDirs;
+    readonly #registry: PluginRegistry;
+    readonly #issued = new WeakMap<object, PrivateLaunch>();
+    readonly #hosts = new Map<PluginIsolationPolicy, PersonalProcessHost>();
+    #service: agentRun.ProcessControlService | undefined;
+    constructor(readonly store: PersonalControlStore, readonly options: {
+        dirs?: PersonalCredentialDirs;
+        policy?: (pluginId: string) => PluginIsolationPolicy;
+        processHost?: PersonalProcessHost;
+        processHosts?: Partial<Record<PluginIsolationPolicy, PersonalProcessHost>>;
+    } = {}) {
+        this.dirs = options.dirs ?? createPersonalCredentialDirs(store.plugins().platformRoot);
+        this.#registry = new PluginRegistry(store.plugins());
+    }
+    #assert(request: PluginCommandRequest) { if (request.signal.aborted || Date.now() >= request.deadline)
+        throw Error('plugin_launch_cancelled'); this.store.assertPluginLaunch(request.claim, request.userId, request.pluginId, request.generation, request.purpose); const capture = this.store.claimPluginResources(request.claim); if (!capture?.commandsReady || JSON.stringify(capture.selection) !== JSON.stringify(request.selection))
+        throw Error('plugin_launch_refused'); }
+    #host(policy: PluginIsolationPolicy) {
+        const override = this.options.processHosts?.[policy] ?? this.options.processHost;
+        if (override)
+            return override;
+        let host = this.#hosts.get(policy);
+        if (host)
+            return host;
+        let supervisor;
+        if (policy === 'unsandboxed') {
+            const owned = this.#service ??= new agentRun.ProcessControlService();
+            supervisor = { start: (s: Parameters<agentRun.ProcessControlService['start']>[0]) => owned.start(s), wait: (id: string, w: Parameters<agentRun.ProcessControlService['wait']>[1]) => owned.wait(id, w), terminate: (id: string, run: string) => owned.terminate(id, run), processGroupId: (id: string) => runtimeProcessGroupId(owned, id) };
+        }
+        host = new PersonalProcessHost({ store: this.store, assertReady: () => { this.dirs.assertRootValid(); if (policy === 'seatbelt' && !getPersonalIsolationCapabilities().backendAvailable)
+                throw Error('plugin_sandbox_unavailable'); }, ...(supervisor ? { supervisor } : {}) });
+        this.#hosts.set(policy, host);
+        return host;
+    }
+    async prepare(request: PluginCommandRequest): Promise<IssuedLaunch> {
+        this.#assert(request);
+        validArgv(request.argv);
+        const pkg = await this.#registry.resolve(request.selection.ref);
+        this.#assert(request);
+        const entry = request.alias ? pkg.definition.commands.find(c => c.alias === request.alias) : pkg.definition.commands[0];
+        if (!entry)
+            throw Error('plugin_command_unavailable');
+        const policy = this.options.policy?.(request.pluginId) ?? 'unsandboxed';
+        if (policy !== 'unsandboxed' && policy !== 'seatbelt')
+            throw Error('plugin_isolation_invalid');
+        if (policy === 'seatbelt' && (process.platform !== 'darwin' || !getPersonalIsolationCapabilities().backendAvailable))
+            throw Error('plugin_sandbox_unavailable');
+        const dependencies = this.#registry.resolveDependencies(request.selection);
+        const root = join(this.dirs.root, request.userId, request.pluginId, `generation-${request.generation}`);
+        try {
+            privatePath(root, root);
+        }
+        catch {
+            throw Error('plugin_credentials_missing');
+        }
+        const temporaryRoot = policy === 'seatbelt' ? mkdtempSync(join(this.dirs.ensureInvocationRoot(), 'plugin-')) : null;
+        const plans = new Map<PreparedPersonalIsolation, {
+            snapshot: PreparedPersonalIsolation;
+            serialized: string;
+        }>();
+        let open = true;
+        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose, isolation: policy, credentialRoot: root, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
+                if (!open)
+                    throw Error('plugin_scope_closed');
+                this.#assert(request);
+                validArgv(input.argv);
+                if (input.dependencyId !== entry.executable)
+                    throw Error('plugin_dependency_forbidden');
+                const dependency = this.#registry.resolveDependencies(request.selection)[input.dependencyId];
+                if (!dependency?.executable)
+                    throw Error('plugin_dependency_unavailable');
+                if (!(within(root, input.cwd) || (temporaryRoot && within(temporaryRoot, input.cwd))))
+                    throw Error('plugin_launch_path_invalid');
+                privatePath(within(root, input.cwd) ? root : temporaryRoot!, input.cwd);
+                const environment: Record<string, string> = {};
+                if (Object.keys(input.environment).length > 128)
+                    throw Error('plugin_environment_invalid');
+                for (const [key, value] of Object.entries(input.environment)) {
+                    if (!/^[A-Z][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || value.length > 16384 || /[\x00\r\n]/.test(value) || /^(?:DYLD_|LD_|NODE_OPTIONS$|BUN_OPTIONS$)/.test(key))
+                        throw Error('plugin_environment_invalid');
+                    environment[key] = value;
+                }
+                for (const [key, value] of Object.entries(environment))
+                    if (['HOME', 'TMPDIR'].includes(key) || key.startsWith('XDG_') || /(?:_DIR|_ROOT|_HOME)$/.test(key)) {
+                        if (!within(root, value) && !(temporaryRoot && within(temporaryRoot, value)))
+                            throw Error('plugin_environment_path_invalid');
+                    }
+                let prepared: PreparedPersonalIsolation;
+                if (policy === 'seatbelt') {
+                    const isolated = preparePersonalIsolation({ kind: 'credential-cli', authRoot: root, executable: dependency.path, argv: input.argv, temporaryRoot: temporaryRoot!, codeReadPaths: Object.values(dependencies).filter(d => !d.executable).map(d => d.path) });
+                    prepared = { ...isolated, environment: { ...environment, ...isolated.environment } };
+                }
+                else
+                    prepared = { command: [dependency.path, ...input.argv], environment, cwd: input.cwd };
+                const snapshot = { command: [...prepared.command], environment: { ...prepared.environment }, cwd: prepared.cwd };
+                plans.set(prepared, { snapshot, serialized: JSON.stringify(prepared) });
+                return prepared;
+            } });
+        try {
+            const module = await import(pathToFileURL(join(pkg.root, entry.adapter)).href);
+            this.#assert(request);
+            if (typeof module.createCommandAdapter !== 'function')
+                throw Error('plugin_command_adapter_invalid');
+            const adapter = module.createCommandAdapter() as PluginCommandAdapter;
+            const context = Object.freeze({ identity: request.identity ? Object.freeze({ ...request.identity }) : null, credentialGeneration: request.generation, dependencies: Object.freeze(Object.fromEntries(Object.entries(dependencies).map(([k, v]) => [k, Object.freeze({ ...v })]))), config: Object.freeze({ ...request.config }), signal: request.signal, deadline: request.deadline, launchScope: scope });
+            const launch = await adapter.prepare(context, Object.freeze([...request.argv]));
+            this.#assert(request);
+            const plan = plans.get(launch.prepared);
+            if (!plan || JSON.stringify(launch.prepared) !== plan.serialized)
+                throw Error('plugin_launch_plan_invalid');
+            if (!Number.isFinite(launch.deadlineAt) || launch.deadlineAt > request.deadline || launch.deadlineAt <= Date.now() || typeof launch.cleanup !== 'function' || !Array.isArray(launch.credentialMasks) || launch.credentialMasks.some(s => typeof s !== 'string'))
+                throw Error('plugin_launch_invalid');
+            const hook = launch.cleanup.bind(launch), refresh = launch.refreshCredentialMasks?.bind(launch);
+            let cleaned = false;
+            const cleanup = async () => { if (cleaned)
+                return; await hook(); if (temporaryRoot)
+                rmSync(temporaryRoot, { recursive: true, force: true }); cleaned = true; };
+            const issued = { prepared: plan.snapshot, deadlineAt: launch.deadlineAt, credentialMasks: Object.freeze([...launch.credentialMasks]), refreshCredentialMasks: () => refresh?.() ?? [], cleanup: async () => { const state = this.#issued.get(issued)!; if (state.armed)
+                    throw Error('plugin_cleanup_requires_closure'); await cleanup(); } };
+            this.#issued.set(issued, { request, policy, prepared: structuredClone(plan.snapshot), deadline: launch.deadlineAt, cleanup, armed: false, consumed: false });
+            return issued;
+        }
+        catch (e) {
+            if (temporaryRoot)
+                rmSync(temporaryRoot, { recursive: true, force: true });
+            throw e;
+        }
+        finally {
+            open = false;
+        }
+    }
+    async runPrepared(launch: IssuedLaunch, arm: () => PersonalProcessIntent, onOutput?: (stream: 'stdout' | 'stderr', chunk: string) => void, outputLimitBytes?: number): Promise<PersonalProcessOutcome> {
+        const state = this.#issued.get(launch);
+        if (!state || state.consumed)
+            throw Error('plugin_launch_invalid');
+        state.consumed = true;
+        let intent: PersonalProcessIntent;
+        try {
+            this.#assert(state.request);
+            this.#registry.resolveDependencies(state.request.selection);
+            intent = arm();
+            state.intent = intent;
+            state.armed = true;
+        }
+        catch (e) {
+            await state.cleanup();
+            throw e;
+        }
+        const host = this.#host(state.policy);
+        try {
+            let result = await host.run({ intent, runId: `plugin-${randomUUID()}`, signal: state.request.signal, deadlineAt: state.deadline, prepared: state.prepared, ...(onOutput ? { onOutput } : {}), ...(outputLimitBytes === undefined ? {} : { outputLimitBytes }) });
+            if (result.cleanup !== 'confirmed')
+                result = await host.reconcile(intent);
+            if (result.cleanup === 'confirmed') {
+                await state.cleanup();
+                state.armed = false;
+            }
+            state.result = result;
+            return result;
+        }
+        catch (e) {
+            if (e instanceof PersonalProcessHostError && ['INVALID_INPUT', 'NOT_READY', 'CANCELLED', 'START_DENIED'].includes(e.code)) {
+                this.store.acknowledgeClaimClosed(intent);
+                await state.cleanup();
+                state.armed = false;
+            }
+            throw e;
+        }
+    }
+    async reconcilePrepared(launch: IssuedLaunch): Promise<PersonalProcessOutcome> {
+        const state = this.#issued.get(launch);
+        if (!state?.intent)
+            throw Error('plugin_launch_invalid');
+        if (!state.armed && state.result?.cleanup === 'confirmed')
+            return state.result;
+        const result = await this.#host(state.policy).reconcile(state.intent);
+        if (result.cleanup === 'confirmed') {
+            await state.cleanup();
+            state.armed = false;
+        }
+        state.result = result;
+        return result;
+    }
+    async shutdown() { await this.#service?.shutdown(); }
+}

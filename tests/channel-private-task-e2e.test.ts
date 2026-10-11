@@ -1,3 +1,4 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 // C12: DingTalk private-task mode end to end. REAL: Dispatcher, ledger, ChannelTaskCoordinator, PrivateTaskDeliveryPump,
 // PersonalToolsService and the REAL agent-executor child process. Fakes: the DingTalk channel adapter (records sends),
 // the upstream model behind the real LLM proxy, the provider action driver and the identity table.
@@ -112,7 +113,7 @@ async function harness(scripts: Record<string, Step[]>) {
     while (!server!.isLive()) { if (Date.now() > end) throw new Error("executor did not connect: " + stderr.text.slice(0, 300)); await Bun.sleep(25); }
   })();
   const connectFor = (user: string, provider: PersonalProvider) => {
-    const claim = side.claimProvider(user, provider, "auth");
+    installBuiltinFixture(side,user,provider);    const claim = side.claimProvider(user, provider, "auth");
     const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
     side.activateCandidate(claim, attempt, candidate.generation, identity, [{ id: "dws", ready: true, reason: null }]);
     side.releaseClaim(claim);

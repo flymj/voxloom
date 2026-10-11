@@ -1,3 +1,4 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 // E4: personal tasks routed through the agent executor.
 // REAL pieces: PersonalToolsService + PersonalControlStore + parent port + executor link server + LLM proxy, and the
 // REAL `voxloom agent-executor` child process (same uid, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1). Only the upstream model
@@ -195,7 +196,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
 
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const connect = (provider: PersonalProvider) => {
-    const claim = side.claimProvider(userId, provider, "auth");
+    installBuiltinFixture(side,userId,provider);    const claim = side.claimProvider(userId, provider, "auth");
     const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
     side.activateCandidate(claim, attempt, candidate.generation, identity,
       (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })));
@@ -275,7 +276,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const f = await fixture({ scripts: { "MARK-SELF": [{ tool: "named", match: /agent_self.*describe/u, args: () => ({}) }] } });
     const otherOwner = "22222222-2222-4222-8222-222222222222";
     // The shared Agent owner's account must not be the task initiator's account snapshot.
-    const ownerClaim = f.side.claimProvider(otherOwner, "github", "auth");
+    installBuiltinFixture(f.side,otherOwner,"github");    const ownerClaim = f.side.claimProvider(otherOwner, "github", "auth");
     const ownerAttempt = randomUUID(), ownerCandidate = f.side.beginCandidate(ownerClaim, ownerAttempt);
     f.side.activateCandidate(ownerClaim, ownerAttempt, ownerCandidate.generation, { subjectId: "OWNER-SECRET", displayName: "OWNER-SECRET", organizationId: null }, [{ id: "github", ready: true, reason: null }]);
     f.side.releaseClaim(ownerClaim);
@@ -780,9 +781,9 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const wrongPin = await parked("NATIVE-GATE-WRONG", randomUUID());
     expect(await wrongPin.call(wrongPin.runRef)).toMatchObject({ status: "failed", reason: "native_cli_requires_single_user_local_mode" });
     await wrongPin.release();
-    // The pinned owner passes the gate; this fixture wires no native host, so the refusal names that instead.
+    // The pinned owner reaches the builtin host; this synthetic binding has no credential directory.
     const pinned = await parked("NATIVE-GATE-PINNED", A);
-    expect(await pinned.call(pinned.runRef)).toMatchObject({ status: "failed", reason: "native_cli_unconfigured" });
+    expect(await pinned.call(pinned.runRef)).toMatchObject({ status: "failed", reason: "plugin_credentials_missing" });
     // An unknown run never reaches the gate at all.
     await expect(pinned.call("run-absent")).rejects.toThrow("personal_binding_invalid");
     await pinned.release();
@@ -842,7 +843,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const runRef = f.calls.runRefs[0]!;
     expect(await call(runRef)).toMatchObject({ status: "failed", reason: "native_cli_requires_single_user_local_mode" });
     pin = A;
-    expect(await call(runRef)).toMatchObject({ status: "failed", reason: "native_cli_unconfigured" });
+    expect(await call(runRef)).toMatchObject({ status: "failed", reason: "plugin_credentials_missing" });
     f.proxy.stop();
   }, 180_000);
 

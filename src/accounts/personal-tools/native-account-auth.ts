@@ -1,3 +1,6 @@
+import { PluginRegistry } from '../../plugins/registry.ts';
+import { PluginCommandHost } from '../../plugins/command-host.ts';
+import type { DwsInflightRegistry } from './dws-inflight.ts';
 import { PluginAccountHost } from '../../plugins/account-host.ts';
 import type { PluginAuthSessionView } from '../../plugins/auth-contract.ts';
 import { parseA1Identity } from '../../../plugins/a1/auth/adapter.ts';
@@ -16,11 +19,11 @@ function legacy(view: PluginAuthSessionView): PersonalAuthSessionView {
 /** Thin legacy HTTP/service facade. Package bootstrap and personal installation are required. */
 export class NativeAccountLifecycle {
     readonly host: PluginAccountHost;
-    constructor(readonly store: PersonalControlStore, readonly runtime: NativeAccountRuntime) {
-        this.host = new PluginAccountHost(store, { dirs: runtime.dirs, processHost: runtime.host, prepare: request => runtime.prepareCaptured(request), shutdown: () => runtime.shutdown() });
+    constructor(readonly store: PersonalControlStore, readonly runtime: NativeAccountRuntime,inflight?:DwsInflightRegistry) {
+        this.host = new PluginAccountHost(store, { dirs: runtime.dirs, processHost: runtime.host, commandHost: new PluginCommandHost(store,{dirs:runtime.dirs,processHost:runtime.host,policy:()=>runtime.policy()}), abortOperations:(u,p)=>inflight?.abortAndWait(u,p)??Promise.resolve(), shutdown: () => runtime.shutdown() });
     }
     get provider() { return this.runtime.provider; }
-    runtimeView() { return this.runtime.readiness(); }
+    runtimeView() { const old=this.runtime.readiness();let capture;try{capture=new PluginRegistry(this.store.plugins()).capture(this.provider);}catch{return {...old,ready:false,reason:"plugin_package_unavailable"};}const blocked=old.reason?.includes('sandbox')||old.reason?.includes('credential_root');return {...old,ready:!blocked&&capture?.commandsReady===true,reason:blocked?old.reason:capture?.commandsReady?null:old.reason??`${this.provider}_not_ready`}; }
     async authorize(user: string) { return legacy(await this.host.authorize(user, this.provider)); }
     authSession(user: string, id: string) { const view = this.host.session(user, id); if (view.pluginId !== this.provider)
         fail('NOT_FOUND'); return legacy(view); }

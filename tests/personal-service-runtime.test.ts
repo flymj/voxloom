@@ -1,3 +1,4 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 // V3: PersonalToolsService + real in-process RuntimeHost + scripted model gateway + fake driver.
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -38,7 +39,7 @@ const schemaName = (schema: unknown): string => { const s = schema as { function
 
 async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-service-runtime-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief." });
@@ -78,7 +79,7 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
   // Test-only account activation through a second connection to the same private control database.
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const connect = (provider: PersonalProvider, user = A) => {
-    const claim = side.claimProvider(user, provider, "auth");
+    installBuiltinFixture(side,user,provider);    const claim = side.claimProvider(user, provider, "auth");
     const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
     side.activateCandidate(claim, attempt, candidate.generation, identity,
       (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })));

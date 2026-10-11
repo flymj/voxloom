@@ -1,3 +1,4 @@
+import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -19,11 +20,11 @@ const roots: string[] = [];
 const stores: PersonalControlStore[] = [];
 afterEach(() => {
   for (const store of stores.splice(0)) store.close();
-  for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of roots.splice(0)) removeBuiltinFixture(path);
 });
 
 function connect(store: PersonalControlStore, p: PersonalProvider, user = A) {
-  const claim = store.claimProvider(user, p, "auth", NOW);
+  installBuiltinFixture(store,user,p);  const claim = store.claimProvider(user, p, "auth", NOW);
   const attempt = randomUUID(); const candidate = store.beginCandidate(claim, attempt, NOW);
   const account = store.activateCandidate(claim, attempt, candidate.generation, identity,
     (p === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })), NOW);
