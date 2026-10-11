@@ -99,3 +99,30 @@ for (const action of ["检查连接", "取消授权"] as const) test(`${action} 
     h.context.dialogs.ask = async () => "leave"; expect(await h.page.beforeLeave()).toBe(true); expect(draft.value).toBe(""); expect(h.page.isDirty()).toBe(false);
   } finally { h.dispose(); }
 });
+test("held catalog schema changes scrub removed and retyped controls, preserve compatible drafts and save current keys", async () => {
+  const held = deferred<any>(), waiting = deferred<void>(); let server = plugin(); server.account = connected(); server.installation.config = {tenant: "saved", keep: "original", toggle: "old text"}; server.configFields = [{type: "text", key: "tenant", label: "Tenant", required: false}, {type: "text", key: "keep", label: "Keep", required: false}, {type: "text", key: "toggle", label: "Toggle", required: false}]; let catalogs = 0;
+  const writes: any[] = []; const h = await featureHarness(modulePath, "createPersonalResourcesPage", async (path, options) => {
+    if (path === catalogPath) { if (++catalogs === 2) { waiting.resolve(); return held.promise; } return [server]; }
+    if (path.endsWith("/check")) return server.account;
+    if (path.endsWith("/config")) { writes.push(options.body); server = {...server, installation: {...server.installation, revision: server.installation.revision + 1, config: options.body.config}}; return server; }
+    throw new Error("unexpected request");
+  }, false, [{view: "manage", pluginId: "fourth"}]);
+  try { await h.page.refresh(); const removed = h.input("plugin-config-tenant", "private removed draft"), retyped = h.input("plugin-config-toggle", "old type draft"); (removed as any).defaultValue = "private default"; h.input("plugin-config-keep", "compatible draft"); h.button("检查连接").click(); await waiting.promise;
+    server = {...server, installation: {...server.installation, config: {region: "cn", keep: "server", toggle: true}}, configFields: [{type: "text", key: "region", label: "Region", required: false}, {type: "text", key: "keep", label: "Keep", required: false}, {type: "boolean", key: "toggle", label: "Toggle", required: false}]}; held.resolve([server]); await flush();
+    expect(h.page.node.querySelector("#plugin-config-tenant")).toBeNull(); expect(removed.value).toBe(""); expect((removed as any).defaultValue).toBe(""); expect(retyped.value).toBe(""); expect(h.byId("plugin-config-region").value).toBe("cn"); expect(h.byId("plugin-config-keep").value).toBe("compatible draft"); expect(h.byId("plugin-config-toggle").checked).toBe(true); expect(h.page.isDirty()).toBe(true);
+    expect(() => h.button("保存配置").click()).not.toThrow(); await flush(); expect(writes).toHaveLength(1); expect(writes[0].config).toEqual({region: "cn", keep: "compatible draft", toggle: true}); expect(server.installation.config).toEqual({region: "cn", keep: "compatible draft", toggle: true});
+  } finally { h.dispose(); }
+});
+test("held newer catalog does not advance draft CAS; conflict keeps draft and explicit reload establishes new base", async () => {
+  const held = deferred<any>(), waiting = deferred<void>(); let server = plugin(); server.account = connected(); server.installation.config = {tenant: "saved-at-one"}; server.configFields = [{type: "text", key: "tenant", label: "Tenant", required: false}]; let catalogs = 0; const writes: any[] = [];
+  const h = await featureHarness(modulePath, "createPersonalResourcesPage", async (path, options) => {
+    if (path === catalogPath) { if (++catalogs === 2) { waiting.resolve(); return held.promise; } return [server]; }
+    if (path.endsWith("/check")) return server.account;
+    if (path.endsWith("/config")) { writes.push(options.body); if (options.body.expectedRevision !== server.installation.revision) throw {status: 409}; server = {...server, installation: {...server.installation, revision: server.installation.revision + 1, config: options.body.config}}; return server; }
+    throw new Error("unexpected request");
+  }, false, [{view: "manage", pluginId: "fourth"}]);
+  try { await h.page.refresh(); const draft = h.input("plugin-config-tenant", "draft-at-one"); h.button("检查连接").click(); await waiting.promise; server = {...server, installation: {...server.installation, revision: 2, config: {tenant: "other-tab-at-two"}}}; held.resolve([server]); await flush();
+    expect(draft.value).toBe("draft-at-one"); expect(() => h.button("保存配置").click()).not.toThrow(); await flush(); expect(writes).toHaveLength(1); expect(writes[0].expectedRevision).toBe(1); expect(server.installation.config).toEqual({tenant: "other-tab-at-two"}); expect(h.byId("plugin-config-tenant")).toBe(draft); expect(draft.value).toBe("draft-at-one"); expect(h.page.isDirty()).toBe(true); expect(h.page.node.textContent).toContain("配置已在其他窗口更新");
+    h.button("放弃修改并重新载入").click(); await flush(); expect(draft.value).toBe(""); expect(h.byId("plugin-config-tenant").value).toBe("other-tab-at-two"); expect(h.page.isDirty()).toBe(false); h.input("plugin-config-tenant", "deliberate-new-edit"); h.button("保存配置").click(); await flush(); expect(writes).toHaveLength(2); expect(writes[1].expectedRevision).toBe(2); expect(server.installation.config).toEqual({tenant: "deliberate-new-edit"}); expect(h.page.isDirty()).toBe(false);
+  } finally { h.dispose(); }
+});
