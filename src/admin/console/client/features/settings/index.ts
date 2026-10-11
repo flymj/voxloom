@@ -268,7 +268,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     clearReport(); const output = kind === "test" ? el("div") : report;
     if (kind === "test") { testPanel.open(node); testPanel.fill([output], [button("关闭结果", () => testPanel.close())]); }
     else report.hidden = false;
-    output.append(el("h2", "", title)); const data = record(result);
+    output.append(el("h2", "", title)); const data = record(kind === "test" ? record(result).test ?? result : result);
     if (kind === "test") {
       const outcome = string(data.status), labels: Record<string, string> = { ok: checkedState(record(data.checks)) === "failed" ? "失败（部分能力未通过）" : "通过", partial: "失败（部分能力未通过）", failed: "失败" };
       output.append(note("探测状态：" + (labels[outcome] ?? "未知") + " · " + (labels[outcome] ? outcome : "unknown")), note("编程就绪：" + (data.coding_ready === true ? "是" : "否")), note("能力：" + (strings(data.capabilities).join("、") || "无")));
@@ -299,7 +299,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         // Probes are independent: a failed call must not lock configuration writes or other models.
         const response = action === "test" ? await ctx.request(path, { method: "POST", body: {} }) : await write(path, {}, "POST", epoch, impact);
         guard(epoch); received = true;
-        if (action === "test") { const result = record(response); testResults.set(id, result.status === "ok" && checkedState(record(result.checks)) !== "failed" ? "passed" : "failed"); }
+        if (action === "test") { const result = record(record(response).test ?? response); testResults.set(id, result.status === "ok" && checkedState(record(result.checks)) !== "failed" ? "passed" : "failed"); }
         if (action !== "delete") showReport((action === "test" ? "测试结果 · " : "发现结果 · ") + id, response, action);
         if (action !== "discover") await load(false);
         guard(epoch); render();

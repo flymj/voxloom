@@ -79,6 +79,12 @@ describe("正式设置页", () => {
     await click(h, "关闭结果"); await click(h, "测试模型 private:m"); await confirm(h);
     expect(writes(h)).toHaveLength(3); expect(h.page.node.querySelector("dialog")?.textContent).toContain("second model works"); h.dispose();
   });
+  test("probe reads the actual Runtime test envelope", async () => {
+    const h = await harness(p => p.endsWith("/test") ? { test: { status: "ok", checks: { connectivity: "passed", streaming: "passed", tool_call: "passed" }, sample: "runtime pong" } } : undefined);
+    await h.page.refresh(); await click(h, "测试模型 private:m"); await confirm(h);
+    expect(h.page.node.querySelector("dialog")?.textContent).toContain("runtime pong");
+    expect(h.page.node.querySelectorAll("tr").find((n: any) => n.dataset.modelId === "private:m")?.textContent).toContain("✓ 通过"); h.dispose();
+  });
   test("model capabilities can be selected and cleared in the dropdown", async () => {
     const h = await harness(); await h.page.refresh(); await click(h, "编辑模型 private:m");
     expect(h.byId("model-capabilities-tool_use").checked).toBe(true);
