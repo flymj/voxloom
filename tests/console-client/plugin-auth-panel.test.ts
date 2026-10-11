@@ -126,3 +126,28 @@ test("held newer catalog does not advance draft CAS; conflict keeps draft and ex
     h.button("放弃修改并重新载入").click(); await flush(); expect(draft.value).toBe(""); expect(h.byId("plugin-config-tenant").value).toBe("other-tab-at-two"); expect(h.page.isDirty()).toBe(false); h.input("plugin-config-tenant", "deliberate-new-edit"); h.button("保存配置").click(); await flush(); expect(writes).toHaveLength(2); expect(writes[1].expectedRevision).toBe(2); expect(server.installation.config).toEqual({tenant: "deliberate-new-edit"}); expect(h.page.isDirty()).toBe(false);
   } finally { h.dispose(); }
 });
+
+test("multiline text config renders compact editors and saves unchanged defaults and saved CRLF verbatim", async () => {
+  const item = plugin(); item.installation.config = {saved: "saved\r\n\tsecond\rthird"};
+  item.configFields = [{type: "text", key: "notes", label: "Notes\nDetails", required: false, default: "first\n\tsecond"}, {type: "text", key: "saved", label: "Saved", required: false, default: "unused"}];
+  const h = await panel(async () => item, item);
+  // Native textarea.value normalizes CRLF/CR to LF. Model that boundary so an
+  // unchanged save must use the original source rather than the DOM value.
+  const createElement = h.document.createElement;
+  h.document.createElement = (tag: string) => {
+    const node = createElement(tag);
+    if (tag === "textarea") { let value = ""; Object.defineProperty(node, "value", {get: () => value, set: (next: string) => { value = next.replace(/\r\n?/g, "\n"); }}); }
+    return node;
+  };
+  try {
+    await h.page.refresh(); const notes = h.byId("plugin-config-notes"), saved = h.byId("plugin-config-saved");
+    expect(notes.tagName).toBe("TEXTAREA"); expect(notes.getAttribute("rows")).toBe("2"); expect(notes.getAttribute("maxlength")).toBe("4096");
+    expect(notes.value).toBe("first\n\tsecond"); expect(saved.value).toBe("saved\n\tsecond\nthird"); expect(h.page.isDirty()).toBe(false);
+    h.button("保存配置").click(); expect(notes.disabled).toBe(true); await flush();
+    expect(h.calls.filter(c => c.path.endsWith("/config"))).toHaveLength(1);
+    expect(h.calls.find(c => c.path.endsWith("/config"))?.options.body).toEqual({expectedRevision: 1, config: {notes: "first\n\tsecond", saved: "saved\r\n\tsecond\rthird"}});
+    const edited = h.input("plugin-config-notes", "edited\n\tvalue"); expect(h.page.isDirty()).toBe(true);
+    h.button("保存配置").click(); await flush(); expect(h.calls.filter(c => c.path.endsWith("/config"))[1]?.options.body.config.notes).toBe("edited\n\tvalue");
+    expect(edited.value).toBe("");
+  } finally { h.dispose(); }
+});

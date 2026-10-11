@@ -17,3 +17,35 @@ test("auth parser rejects foreign sessions, invalid step IDs, unsafe links and p
   for (const bad of [{...item, pluginId: "other"}, {...item, privateRoot: "/secret"}, {...item, step: {...item.step, id: "fourth"}}, {...item, step: {...item.step, revision: 0}}, {...item, step: {...item.step, userCode: "x".repeat(257)}}, {...item, errorCode: "/secret"}]) expect(() => parsePluginSession(bad, "fourth")).toThrow();
   expect(() => parsePluginSession(item, "fourth", "bbbbbbbb-1111-4222-8333-444444444444")).toThrow();
 });
+
+test("ordinary catalog text preserves multiline content without identity filtering", () => {
+  const item = plugin(), value = " first\nsecond\r\n\tthird ";
+  item.display.name = value; item.display.description = value;
+  item.configFields = [{type: "text", key: "notes", label: value, required: false, default: value}, {type: "select", key: "choice", label: value, required: false, options: [{value, label: value}], default: value}];
+  item.installation.config = {notes: value, choice: value, empty: ""};
+  expect(parsePluginCatalog([item])[0]).toEqual(item);
+  item.display.description = "literal\u0000metadata";
+  expect(parsePluginCatalog([item])[0]?.display.description).toBe("literal\u0000metadata");
+  item.account = connected(); item.account.identity.displayName = "identity\nname";
+  expect(() => parsePluginCatalog([item])).toThrow();
+  const auth = session(); auth.step.userCode = "CODE\n123";
+  expect(() => parsePluginSession(auth, "fourth")).toThrow();
+});
+test("ordinary text boundaries apply independently to metadata defaults select values and config", () => {
+  const setters = [
+    (item: any, value: unknown) => { item.display.name = value; },
+    (item: any, value: unknown) => { item.display.description = value; },
+    (item: any, value: unknown) => { item.configFields = [{type: "text", key: "notes", label: value, required: false}]; },
+    (item: any, value: unknown) => { item.configFields = [{type: "text", key: "notes", label: "Notes", required: false, default: value}]; },
+    (item: any, value: unknown) => { item.configFields = [{type: "select", key: "choice", label: "Choice", required: false, options: [{value, label: "Choice"}], default: value}]; },
+    (item: any, value: unknown) => { item.configFields = [{type: "select", key: "choice", label: "Choice", required: false, options: [{value: "choice", label: value}]}]; },
+    (item: any, value: unknown) => { item.installation.config = {notes: value}; },
+  ];
+  for (const set of setters) {
+    const item = plugin(); set(item, "x".repeat(4095) + "\n"); expect(() => parsePluginCatalog([item])).not.toThrow();
+    for (const bad of ["x".repeat(4097), 42, null]) { set(item, bad); expect(() => parsePluginCatalog([item])).toThrow(); }
+  }
+  const item = plugin(); item.configFields = [{type: "text", key: "notes", label: "Notes", required: false, default: ""}];
+  expect(parsePluginCatalog([item])[0]?.configFields[0]?.default).toBe("");
+  item.display.name = " \n\t"; expect(() => parsePluginCatalog([item])).toThrow();
+});
