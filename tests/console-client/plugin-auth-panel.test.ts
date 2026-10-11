@@ -82,3 +82,20 @@ test("optional unselected select is omitted from the full replacement config", a
   const item = plugin(); item.configFields = [{type: "select", key: "region", label: "Region", required: false, options: [{value: "cn", label: "China"}]}];
   const h = await panel(async () => item, item); await h.page.refresh(); h.button("保存配置").click(); await flush(); expect(h.calls.find(c => c.path.endsWith("/config"))?.options.body.config).toEqual({}); h.dispose();
 });
+test("held poll new step preserves configuration draft and dirty state while scrubbing callback", async () => {
+  const held = deferred<any>(), polling = deferred<void>(); const item = plugin(); item.activeAuthSessionId = sessionId; item.installation.config = {tenant: "saved"}; item.configFields = [{type: "text", key: "tenant", label: "Tenant", required: false}];
+  const first = session(); first.step = {kind: "browser_authorization", id: stepId, revision: 1, expiresAt: first.expiresAt, authorizationUrl: "https://example.com/first", acceptsCallback: true};
+  const next = structuredClone(first); next.step.revision = 2; next.step.authorizationUrl = "https://example.com/second"; let reads = 0;
+  const h = await panel(async () => { if (++reads === 1) return first; polling.resolve(); return held.promise; }, item);
+  try { await h.page.refresh(); const draft = h.input("plugin-config-tenant", "unsaved-value"), callback = h.input("plugin-auth-input", "private callback"); (callback as any).defaultValue = "private default"; await polling.promise; held.resolve(next); await flush();
+    expect(h.byId("plugin-config-tenant")).toBe(draft); expect(draft.value).toBe("unsaved-value"); expect(h.page.isDirty()).toBe(true); expect(callback.value).toBe(""); expect((callback as any).defaultValue).toBe(""); expect(h.page.node.querySelector("a").getAttribute("href")).toBe("https://example.com/second");
+    h.context.dialogs.ask = async () => "stay"; expect(await h.page.beforeLeave()).toBe(false); expect(draft.value).toBe("unsaved-value"); h.dispose(); expect(draft.value).toBe("");
+  } finally { h.dispose(); }
+});
+for (const action of ["检查连接", "取消授权"] as const) test(`${action} preserves unsaved config until explicit discard`, async () => {
+  const item = plugin(); item.activeAuthSessionId = sessionId; item.account = connected(); item.installation.config = {tenant: "saved"}; item.configFields = [{type: "text", key: "tenant", label: "Tenant", required: false}];
+  const h = await panel(async (path, options) => { if (path.endsWith("/check")) return item.account; if (options.method === "DELETE") { item.activeAuthSessionId = null; return undefined; } return session(); }, item);
+  try { await h.page.refresh(); const draft = h.input("plugin-config-tenant", "unsaved-value"); h.button(action).click(); await flush(); expect(h.byId("plugin-config-tenant")).toBe(draft); expect(draft.value).toBe("unsaved-value"); expect(h.page.isDirty()).toBe(true);
+    h.context.dialogs.ask = async () => "leave"; expect(await h.page.beforeLeave()).toBe(true); expect(draft.value).toBe(""); expect(h.page.isDirty()).toBe(false);
+  } finally { h.dispose(); }
+});
