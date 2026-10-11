@@ -107,6 +107,7 @@ export function parseNativeCliRouteRequest(line: string): NativeCliRouteRequest 
   try { value = JSON.parse(line); } catch { return null; }
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
+  if(Object.keys(record).sort().join(",")!=="argv,cli,runRef")return null;
   const { runRef, cli, argv } = record;
   if (typeof runRef !== "string" || !NATIVE_CLI_RUN_REF.test(runRef)) return null;
   if (!isNativeCliName(cli)) return null;

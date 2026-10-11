@@ -343,3 +343,18 @@ describe("personal native CLI e2e", () => {
     expect(cleaning.stderr).toContain("native_cli_cleanup_pending");
   });
 });
+
+test("per-run plugin aliases isolate bindings from cwd and never replay ambient CLI on refusal",async()=>{
+ const processModule=await import("../src/executor/native-cli-process.ts");
+ const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-shim-")));roots.push(root);
+ const ambient=join(root,"ambient");mkdirSync(ambient);writeFileSync(join(ambient,"fourth"),"#!/bin/sh\necho AMBIENT-MUST-NOT-RUN\n",{mode:0o755});
+ const seen:any[]=[];let revoked=false;
+ const wiring=setupExecutorNativeCli({executorRoot:root,hasRun:()=>true,route:async()=>{throw Error("legacy_must_not_run");},pluginRoute:async(request:any)=>{seen.push(request);return revoked?{status:"failed",stdout:"",stderr:"",returncode:null,truncated:false,reason:"native_cli_unconfigured"}:{status:"completed",stdout:request.bindingId,stderr:"",returncode:0,truncated:false,reason:null};}} as any);closers.push(wiring);
+ const create=(runRef:string)=>processModule.materializePluginCliBin({executorRoot:root,socketPath:wiring.socketPath,bun:process.execPath,runRef,bindings:[{id:`binding-${runRef}`,alias:"fourth"}]});
+ const a=create("a"),b=create("b");
+ async function invoke(dir:string){const child=Bun.spawn(["/bin/sh","-c","fourth read"],{cwd:"/private/tmp",env:{...process.env,PATH:`${dir}:${ambient}:/usr/bin:/bin`},stdout:"pipe",stderr:"pipe"});return {code:await child.exited,out:await new Response(child.stdout).text(),err:await new Response(child.stderr).text()};}
+ const both=await Promise.all([invoke(a.prependPath[0]),invoke(b.prependPath[0])]);expect(both.map(r=>r.out)).toEqual(["binding-a","binding-b"]);expect(seen.map(r=>r.runRef).sort()).toEqual(["a","b"]);
+ revoked=true;const refusal=await invoke(a.prependPath[0]);expect(refusal.code).not.toBe(0);expect(refusal.out).toBe("");expect(refusal.err).not.toContain("fell_through");
+ await wiring.close();const disconnected=await invoke(b.prependPath[0]);expect(disconnected.code).not.toBe(0);expect(disconnected.out).toBe("");
+ chmodSync(a.prependPath[0],0o700);chmodSync(b.prependPath[0],0o700);
+});

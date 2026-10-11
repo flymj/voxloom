@@ -130,3 +130,8 @@ export async function preparePluginResources(input: {root:string;preparationId:s
   const catalog=preflightPluginSkillScope(projectionRoot,input.selectedRoots??[],projection.skillIds);
   return {preparationId:request.preparationId,projectionRoot,catalog,packages:packages.map(p=>({ref:p.ref,resourcesDigest:p.resourcesDigest,root:join(destination,"packages",p.ref.pluginId)})),receipts:packages.map(p=>({ref:p.ref,resourcesDigest:p.resourcesDigest,documentsReady:true,reason:null} satisfies PluginPreparationReceipt))};
 }
+
+/** Host-only preparation view; the authenticated executor keeps roots and original declarations off wire. */
+export type PreparedPluginRunResources = Awaited<ReturnType<typeof preparePluginResources>> & {
+  transfers: readonly PluginResourceTransfer[];
+};

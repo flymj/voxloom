@@ -587,3 +587,11 @@ test("native execution refuses refreshed account generation and preserves a capt
  const frozen=empty.store.snapshots().get(nullRequest);expect(frozen?.entries[0]?.accountGeneration).toBeNull();empty.connect(USER_A);
  expect(await empty.run(USER_A,["doc","search"],{runScope:nullScope})).toMatchObject({status:"failed",reason:"dws_account_missing"});expect(empty.store.snapshots().get(nullRequest)).toEqual(frozen);
 });
+
+test("generic command binding cannot select a captured alias with a foreign binding ID",async()=>{
+ const f=fixture(),runScope=pluginRunScope(f.store,USER_A);
+ const input={userId:USER_A,cli:"dws",bindingId:"foreign-binding",argv:["doc","search"],signal:new AbortController().signal,deadlineAt:Date.now()+8000,runTag:"plugin-bound",runScope};
+ const refused=await f.host.execute(input as any);expect(refused.status).toBe("failed");expect(f.argvLog()).toEqual([]);
+ const owner=f.store.assertRuntimeConnection(runScope.runtimeClaim,runScope.connection),entry=f.store.snapshots().get(owner.requestId)!.entries.find(e=>e.ref.pluginId==="dws")!;
+ const result=await f.host.execute({...input,bindingId:entry.commandBindings[0]!.id});expect(result.status).toBe("completed");expect(f.argvLog().length).toBe(1);
+});

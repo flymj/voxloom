@@ -10,7 +10,9 @@ export type { NativeCliName, NativeCliStatus };
 export type NativeCliOutcome = NativeCliWireResult;
 export interface NativeCliExecInput {
     userId: string;
-    cli: NativeCliName;
+    cli: string;
+    /** Trusted parent-resolved ID; absent only for the legacy builtin facade. */
+    bindingId?: string;
     /** Model/general-exec argv WITHOUT the CLI name; the host prepends its own identity selector. */
     argv: readonly string[];
     signal: AbortSignal;
@@ -63,7 +65,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
     const hosts = new Map<string, PluginCommandHost>();
     const pending=new Map<PersonalProviderClaim,{host:PluginCommandHost;launch:Awaited<ReturnType<PluginCommandHost['prepare']>>}>();
     return { async execute(input) {
-            if (!validArgv(input.argv))
+            if (!validArgv(input.argv) && !(input.bindingId!==undefined && input.argv.length===0))
                 return refused('native_cli_arg_forbidden');
             if (input.signal.aborted)
                 return { status: 'cancelled', stdout: '', stderr: '', returncode: null, truncated: false, reason: null };
@@ -72,8 +74,8 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
             catch {return refused('native_cli_run_unknown');}
             if(scope.userId!==input.userId)return refused('native_cli_run_unknown');
             const snapshot=store.snapshots().get(scope.requestId);
-            const entry=snapshot?.entries.find(e=>e.commandBindings.some(c=>c.alias===input.cli));
-            if(!entry)return refused('native_cli_unconfigured');
+            const entry=snapshot?.entries.find(e=>e.commandBindings.some(c=>c.alias===input.cli && (input.bindingId===undefined || c.id===input.bindingId)));
+            if(!entry)return refused(input.bindingId===undefined?'native_cli_unconfigured':'plugin_command_refused');
             const provider=entry.ref.pluginId;
             const account=store.accounts(input.userId).find(a=>a.provider===provider);
             if(account?.state!=='connected'||!account.identity||account.generation!==entry.accountGeneration)return refused(`${provider}_account_missing`);

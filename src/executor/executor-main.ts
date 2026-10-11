@@ -1,3 +1,8 @@
+import { preparePluginResources, validatePluginPreparationReceipts, type PreparedPluginRunResources } from "./plugin-resources.ts";
+import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandResultSchema, type PluginRunSnapshot } from "./plugin-contract.ts";
+import { pluginDispatchParamsSchema } from "./link-server.ts";
+import { MAX_FRAME_BYTES } from "./link-protocol.ts";
+import { materializePluginCliBin } from "./native-cli-process.ts";
 /**
  * `voxloom agent-executor --data-dir <executorRoot> --link <socketPath> --secret-file <path>`
  *
@@ -43,7 +48,7 @@ import { RuntimeHost, type GenericRunInput, type RuntimeRunResult } from "../run
 import { DURABLE_SESSION_PREFIX, ExecutorSessionStore } from "./session-store.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
-import type { z } from "zod";
+import { z } from "zod";
 import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
 import { bindRuntimeProxyEnvironment, startModelRelay, type ModelRelay } from "./model-connection.ts";
 import { createPortProxy } from "./port-proxy.ts";
@@ -200,6 +205,11 @@ interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRe
   /** Captured from authenticated dispatch, never accepted from run/resume input. */
   knowledge: PersonalKnowledgeGrant | null;
   /** Parent-gated native CLI guidance; null while the parent bridge is unavailable. */
+  pluginSnapshot: PluginRunSnapshot | null;
+  pluginResources: PreparedPluginRunResources | null;
+  pluginBin: ReturnType<typeof materializePluginCliBin> | null;
+  pluginIdentity: {runId:string;clientRequestId:string;sessionId:string} | null;
+  pluginResourceDigest: string | null;
   nativeCliGuidance: string | null;
   /** True once the current execution ended in a non-waiting state (or died): the session key is free again. */
   final: boolean;
@@ -231,7 +241,7 @@ export async function awaitExecutorExecution(
   return settled;
 }
 
-const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "knowledgeInstallationId"] as const;
+const FORBIDDEN_INPUT = ["pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "knowledgeInstallationId"] as const;
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
 /** Leave room for the old 1 MiB link envelope, including escaped text and other final fields. */
@@ -265,6 +275,18 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     let channel: LinkChannel | null = null;
     const runs = new Map<string, RunRecord>();
     const byClient = new Map<string, RunRecord>();
+    const revokedPluginClients = new Set<string>();
+    const preparations = new Map<string, PreparedPluginRunResources>();
+    const hostProcessPath = {forRun(context:{runId:string;clientRequestId:string;sessionId:string}) {
+      const record=byClient.get(context.clientRequestId);
+      if(!record) {if(revokedPluginClients.has(context.clientRequestId))throw Error("plugin_command_refused");return null;}
+      if(record.pluginSnapshot===null)return null;
+      if(channel===null || channel.isClosed || record.final || record.cancelled || record.deadlineAt<=Date.now())throw Error("plugin_command_refused");
+      if(record.runtimeRunId!==null && record.runtimeRunId!==context.runId)throw Error("plugin_command_refused");
+      if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==context.runId || record.pluginIdentity.clientRequestId!==context.clientRequestId || record.pluginIdentity.sessionId!==context.sessionId))throw Error("plugin_command_refused");
+      record.pluginIdentity??={...context};record.runtimeRunId??=context.runId;
+      record.pluginBin!.verify();return {prependPath:record.pluginBin!.prependPath,bindingDigest:record.pluginBin!.bindingDigest};
+    }};
 
     // ---- step trace (debugging only): the executor's own root never appears in a step, and an older parent without
     // `run.trace` turns sending off for the session.
@@ -385,11 +407,19 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
     nativeCli = setupExecutorNativeCli({
       executorRoot: paths.root,
+      pluginRoute: async (request,signal)=>{
+        const run=runs.get(request.runRef);
+        if(channel===null||channel.isClosed||!run||run.final||run.cancelled||run.deadlineAt<=Date.now()||
+          !run.pluginSnapshot?.some(e=>e.preparation?.documentsReady&&e.commandBindings.some(b=>b.id===request.bindingId)))throw Error("plugin_command_refused");
+        run.pluginBin!.verify();
+        return pluginCommandResultSchema.parse(await channel.call(PARENT_METHODS.pluginExecute,request,{result:pluginCommandResultSchema,signal,deadlineAt:run.deadlineAt}));
+      },
       hasRun: (runRef: string) => nativeRun(runRef) !== undefined,
       route: async (request: NativeCliRouteRequest, signal: AbortSignal) => {
         if (channel === null || channel.isClosed) throw new Error("native_cli_link_closed");
         const run = nativeRun(request.runRef);
         if (!run) throw new Error("native_cli_run_unknown");
+        if(run.pluginSnapshot!==null)throw Error("plugin_command_refused");
         return linkSchemas.nativeCliResult.parse(await channel.call(PARENT_METHODS.nativeCli, { ...request, runRef: run.runRef }, { result: linkSchemas.nativeCliResult, signal }));
       },
     });
@@ -405,6 +435,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       for (const key of FORBIDDEN_INPUT) delete input[key];
       if (typeof input.correlationId !== "string" || input.correlationId === "" || typeof input.modelId !== "string" || typeof input.message !== "string") {
         throw new Error("run_failed");
+      }
+      if(record.pluginResources!==null) {
+        input.pluginResources=record.pluginResources;
+        const aliases=record.pluginSnapshot!.flatMap(e=>e.commandBindings.map(b=>b.alias));
+        if(aliases.length)input.instructions=[...(Array.isArray(input.instructions)?input.instructions:[]),`Prepared plugin command aliases for this run: ${aliases.join(", ")}. Use these through the command tool; host authorization is checked on every invocation.`];
       }
       if (record.knowledge === null) {
         if (input.knowloomKbs !== undefined && (!Array.isArray(input.knowloomKbs) || input.knowloomKbs.length > 0)) throw new Error("run_failed");
@@ -504,7 +539,12 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const started = Promise.withResolvers<string>();
       if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
       const execution = runtime.run(input, {
-        onStarted: async ({ runtimeRunId }) => {
+        onStarted: async ({ runtimeRunId, runtimeSessionId, pluginResourceDigest }) => {
+          if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==runtimeRunId || record.pluginIdentity.sessionId!==runtimeSessionId)) throw Error("run_failed");
+          if(record.pluginResources!==null) {
+            if(!pluginResourceDigest || (record.pluginResourceDigest!==null&&record.pluginResourceDigest!==pluginResourceDigest))throw Error("run_failed");
+            record.pluginResourceDigest=pluginResourceDigest;
+          }
           if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
           record.runtimeRunId = runtimeRunId;
           started.resolve(runtimeRunId);
@@ -513,8 +553,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
       });
       let rejected = false;
+      let startFailure = "run_failed";
       // The trace reaches the parent before the result does: `run.await` answers only after this settles.
       const settled: Promise<Settled> = execution.then(async (result) => {
+        // Revoke before any producer/trace drain; waiting executions retain the same binding.
+        record.final=result.waitingForInput!==true && !result.status.startsWith("waiting_");
         await events.flush();
         if (!events.legacyParent && (result.resultText?.length ?? 0) > MAX_RESULT_TEXT) events.markLost();
         const waiting = result.waitingForInput === true ? result.waitingStatus ?? "waiting" : null;
@@ -528,6 +571,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
       }, async (error) => {
         rejected = true;
+        if(error instanceof Error && error.message === "plugin_skill_conflict") startFailure = "plugin_namespace_conflict";
         record.final = true;
         if (record.knowledge !== null) await runtime.releaseExternalKnowledge(record.knowledge.serverId);
         await events.flush();
@@ -535,14 +579,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         return { ok: false as const };
       });
       record.current = settled;record.currentVersion=version;
-      void settled.then((value) => { if (!value.ok) started.reject(new Error("run_failed")); });
+      void settled.then((value) => { if (!value.ok) started.reject(new Error(startFailure)); });
       started.promise.catch(() => {});
       let runtimeRunId: string;
       try { runtimeRunId = await bounded(started.promise, RUNTIME_START_WAIT_MS); }
       catch {
         // A rejected run has already said why; only a run that is still pending here actually timed out.
         if (!rejected) await traceFailure(record, "executor.run.start_failed", `Runtime 未能在 ${RUNTIME_START_WAIT_MS / 1000} 秒内开始运行`);
-        throw new Error("run_failed");
+        throw new Error(startFailure);
       }
       await Promise.race([record.hookSeen.promise, settled, sleep(HOOK_WAIT_MS)]);
       return { runtimeRunId, taskId: record.taskId ?? runtimeRunId };
@@ -560,7 +604,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         unregisterPrivateModel(paths, record.runRef);
       }
       if (runs.get(record.runRef) === record) runs.delete(record.runRef);
-      for (const id of record.clientRequestIds) if (byClient.get(id) === record) byClient.delete(id);
+      for (const id of record.clientRequestIds) if (byClient.get(id) === record) { if(record.pluginSnapshot!==null)revokedPluginClients.add(id); byClient.delete(id); }
     };
     const pruneSoon = (record: RunRecord): void => {
       const timer = setTimeout(() => prune(record), FINAL_RUN_GRACE_MS);
@@ -583,13 +627,28 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     // ---- link
     const lost = Promise.withResolvers<"lost">();
     const handlers = bunLinkSocketHandlers((transport) => {
-      const created = new LinkChannel({ side: "client", secret, transport, onClose: () => { lost.resolve("lost"); } });
+      const created = new LinkChannel({ side: "client", secret, transport, maxQueuedWriteBytes:MAX_FRAME_BYTES+4, onClose: () => { lost.resolve("lost"); } });
       const codes = [...EXECUTOR_HANDLER_CODES];
       created.register(EXECUTOR_METHODS.eventSupport, {
         params: linkSchemas.empty, result: linkSchemas.eventSupport, codes: [], handler: () => ({ supported: true as const }),
       });
+      created.register(EXECUTOR_METHODS.pluginSupport, {
+        params:pluginSupportParamsSchema,result:pluginSupportResultSchema,codes:["plugin_unsupported"],
+        async handler(){if(!(await runtimeFor()).pluginCommandsSupported)throw Error("plugin_unsupported");return {resourceProtocol:1 as const,commandProtocol:1 as const};},
+      });
+      created.register(EXECUTOR_METHODS.pluginPrepare, {
+        params:pluginPrepareParamsSchema,result:pluginPrepareResultSchema,codes:["plugin_preparation_invalid","plugin_namespace_conflict"],
+        async handler(p,ctx){
+          try {
+            if(!(await runtimeFor()).pluginCommandsSupported || preparations.has(p.preparationId) || preparations.size>=128)throw Error("plugin_preparation_invalid");
+            const result=await preparePluginResources({root:join(paths.root,"plugin-resources"),preparationId:p.preparationId,packages:p.packages});
+            if(ctx.signal.aborted || created.isClosed)throw Error("plugin_preparation_invalid");
+            preparations.set(p.preparationId,{...result,transfers:p.packages});return result.receipts;
+          }catch(error){throw Error(error instanceof Error&&error.message==="plugin_skill_conflict"?"plugin_namespace_conflict":"plugin_preparation_invalid");}
+        },
+      });
       created.register(EXECUTOR_METHODS.dispatch, {
-        params: linkSchemas.dispatchParams, result: linkSchemas.dispatched, codes,
+        params: z.union([linkSchemas.dispatchParams,pluginDispatchParamsSchema]), result: linkSchemas.dispatched, codes,
         async handler(p) {
           if (runs.has(p.runRef)) throw new Error("run_failed");
           const sessionKey = p.session?.key ?? null;
@@ -603,8 +662,21 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             await tracer.flush();
             throw new Error("run_failed");
           }
+          let pluginResources:PreparedPluginRunResources|null=null;
+          let pluginSnapshot:PluginRunSnapshot|null=null;
+          if("pluginPreparationId" in p) {
+            if(p.personal===null)throw Error("run_failed");
+            pluginResources=preparations.get(p.pluginPreparationId)??null;
+            if(pluginResources===null)throw Error("run_failed");
+            const entries=p.pluginSnapshot;
+            if(entries.length!==pluginResources.transfers.length || entries.some(e=>!pluginResources!.transfers.some(t=>JSON.stringify(t.ref)===JSON.stringify(e.ref)&&JSON.stringify([...t.skillIds].sort())===JSON.stringify([...e.skillIds].sort()))))throw Error("run_failed");
+            validatePluginPreparationReceipts(pluginResources.transfers,entries.map(e=>e.preparation));
+            if(entries.some(e=>!e.preparation?.documentsReady))throw Error("run_failed");
+            pluginSnapshot=entries;
+          }
           const now = Date.now();
           const record: RunRecord = {
+            pluginSnapshot,pluginResources,pluginBin:null,pluginIdentity:null,pluginResourceDigest:null,
             runRef: p.runRef, kind: p.personal === null ? "general" : "personal",
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
@@ -614,6 +686,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
             selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, skillsEnabled: p.skills === true && p.personal !== null,
           };
+          if(pluginSnapshot!==null) {
+            record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli!.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});
+            preparations.delete((p as {pluginPreparationId:string}).pluginPreparationId);
+          }
           runs.set(p.runRef, record);
           try {
             if (record.privateModel !== null) {
@@ -700,7 +776,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
         paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "executor-sessions.json")), personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider], hostSkillManagement: skillsPort,
+        hostCapabilities: [machineProvider, selfProvider, agentCallProvider, agentArtifactProvider], hostSkillManagement: skillsPort, hostProcessPath,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

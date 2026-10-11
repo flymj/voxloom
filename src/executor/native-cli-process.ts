@@ -1,4 +1,6 @@
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { pluginCommandRequestSchema, type PluginCommandRequest } from "./plugin-contract.ts";
+import { chmodSync, mkdirSync, mkdtempSync, lstatSync, realpathSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -12,6 +14,7 @@ export type { NativeCliName, NativeCliRouteRequest, NativeCliStatus, NativeCliWi
 
 export interface NativeCliSocketServerOptions {
   socketPath: string;
+  pluginRoute?(request:PluginCommandRequest,signal:AbortSignal):Promise<NativeCliWireResult>;
   /** Test override for the pre-request idle reclaim; Bun's Socket.timeout is seconds-valued. */
   idleTimeoutSeconds?: number;
   hasRun(runRef: string): boolean;
@@ -72,6 +75,17 @@ export function startNativeCliSocketServer(options: NativeCliSocketServerOptions
           const line = state.buffer.slice(0, index);
           state.buffer = "";
           state.phase = "routing";
+          let plugin: PluginCommandRequest | null = null;
+          try { const parsed=pluginCommandRequestSchema.safeParse(JSON.parse(line)); if(parsed.success) plugin=parsed.data; } catch {}
+          if(plugin!==null) {
+            if(!options.pluginRoute) return respond(socket,{error:"plugin_command_refused"});
+            socket.timeout(NATIVE_CLI_SOCKET_ROUTE_TIMEOUT_SECONDS);
+            void options.pluginRoute(plugin,state.controller.signal).then(
+              result=>{try{respond(socket,{result});}catch{}},
+              ()=>{try{respond(socket,{error:"plugin_command_refused"});}catch{}},
+            );
+            return;
+          }
           const request = parseNativeCliRouteRequest(line);
           if (request === null) return respond(socket, { error: "native_cli_invalid_request" });
           if (!options.hasRun(request.runRef)) return respond(socket, { error: "native_cli_run_unknown" });
@@ -120,6 +134,7 @@ export function materializeNativeCliBin(input: { executorRoot: string; socketPat
 }
 
 export interface ExecutorNativeCliWiringOptions {
+  pluginRoute?(request:PluginCommandRequest,signal:AbortSignal):Promise<NativeCliWireResult>;
   executorRoot: string;
   idleTimeoutSeconds?: number;
   hasRun(runRef: string): boolean;
@@ -140,7 +155,7 @@ export interface ExecutorNativeCliWiring {
 export function setupExecutorNativeCli(options: ExecutorNativeCliWiringOptions): ExecutorNativeCliWiring {
   const socketPath = join(options.executorRoot, "native-cli.sock");
   try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
-  const server = startNativeCliSocketServer({ socketPath, ...(options.idleTimeoutSeconds === undefined ? {} : { idleTimeoutSeconds: options.idleTimeoutSeconds }), hasRun: options.hasRun, route: options.route });
+  const server = startNativeCliSocketServer({ socketPath, ...(options.idleTimeoutSeconds === undefined ? {} : { idleTimeoutSeconds: options.idleTimeoutSeconds }), hasRun: options.hasRun, route: options.route, ...(options.pluginRoute===undefined?{}:{pluginRoute:options.pluginRoute}) });
   const binDir = materializeNativeCliBin({ executorRoot: options.executorRoot, socketPath, bun: process.execPath });
   const previous = process.env.PATH ?? "";
   process.env.PATH = previous === "" ? binDir : `${binDir}:${previous}`;
@@ -152,4 +167,36 @@ export function setupExecutorNativeCli(options: ExecutorNativeCliWiringOptions):
       await server.close();
     },
   };
+}
+
+/** Never replaced or deleted on run retirement: stale children must continue hitting a refusing shim. */
+export function materializePluginCliBin(input:{executorRoot:string;socketPath:string;bun:string;runRef:string;bindings:readonly {id:string;alias:string}[]}) {
+  pluginCommandRequestSchema.parse({runRef:input.runRef,bindingId:"validation",argv:[]});
+  const aliases=new Set<string>();
+  for(const binding of input.bindings) {
+    pluginCommandRequestSchema.parse({runRef:input.runRef,bindingId:binding.id,argv:[]});
+    if(!/^[a-z][a-z0-9-]{0,63}$/.test(binding.alias) || aliases.has(binding.alias)) throw Error("plugin_alias_conflict");
+    aliases.add(binding.alias);
+  }
+  const root=realpathSync(input.executorRoot), parent=join(root,"plugin-command-bins");
+  mkdirSync(parent,{recursive:true,mode:0o700});
+  if(lstatSync(parent).isSymbolicLink() || realpathSync(parent)!==parent || lstatSync(parent).uid!==process.getuid!()) throw Error("plugin_command_refused");
+  const dir=mkdtempSync(join(parent,`${input.runRef}-`));
+  const quote=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
+  const source=fileURLToPath(new URL("../main.ts",import.meta.url));
+  const compiled=!input.bun.endsWith("/bun")&&!input.bun.endsWith("/bun.exe");
+  const invocation=[input.bun,...(compiled?[]:[source]),NATIVE_CLI_FORWARDER_FLAG].map(quote).join(" ");
+  const files=new Map<string,string>();
+  for(const binding of [...input.bindings].sort((a,b)=>a.alias.localeCompare(b.alias))) {
+    const content=`#!/bin/sh\nexec ${invocation} --cli ${quote(binding.alias)} --socket ${quote(input.socketPath)} --plugin-run-ref ${quote(input.runRef)} --binding-id ${quote(binding.id)} -- "$@"\n`;
+    files.set(binding.alias,content);writeFileSync(join(dir,binding.alias),content,{flag:"wx",mode:0o555});chmodSync(join(dir,binding.alias),0o555);
+  }
+  chmodSync(dir,0o555);
+  const bindingDigest="sha256:"+createHash("sha256").update(JSON.stringify({runRef:input.runRef,socket:input.socketPath,files:[...files]})).digest("hex");
+  const verify=()=>{
+    const st=lstatSync(dir);
+    if(st.isSymbolicLink()||!st.isDirectory()||st.uid!==process.getuid!()||(st.mode&0o777)!==0o555||realpathSync(dir)!==dir||readdirSync(dir).length!==files.size)throw Error("plugin_command_refused");
+    for(const [name,content] of files){const path=join(dir,name),f=lstatSync(path);if(!f.isFile()||f.isSymbolicLink()||f.nlink!==1||f.uid!==st.uid||(f.mode&0o777)!==0o555||f.size!==Buffer.byteLength(content)||readFileSync(path,"utf8")!==content)throw Error("plugin_command_refused");}
+  };
+  verify();return {prependPath:[dir] as readonly [string],bindingDigest,verify};
 }

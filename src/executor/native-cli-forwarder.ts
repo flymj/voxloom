@@ -1,3 +1,4 @@
+import { pluginCommandRequestSchema, pluginCommandResultSchema } from "./plugin-contract.ts";
 import { closeSync, openSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
 import {
   NATIVE_CLI_CANCELLED_MARKER, NATIVE_CLI_CLEANUP_PENDING_MARKER, NATIVE_CLI_FALLTHROUGH_ERRORS,
@@ -47,6 +48,8 @@ function outcomeMarker(result: NativeCliWireResult): string | null {
 }
 
 const argv = process.argv.slice(process.argv[2] === NATIVE_CLI_FORWARDER_FLAG ? 3 : 2);
+let pluginRunRef: string | null = null;
+let bindingId: string | null = null;
 let cli: string | null = null;
 let socket: string | null = null;
 let binDir: string | null = null;
@@ -54,15 +57,20 @@ const rest: string[] = [];
 for (let index = 0; index < argv.length; index += 1) {
   const arg = argv[index]!;
   if (arg === "--") { rest.push(...argv.slice(index + 1)); break; }
+  if (arg === "--plugin-run-ref") { pluginRunRef = argv[++index] ?? null; continue; }
+  if (arg === "--binding-id") { bindingId = argv[++index] ?? null; continue; }
   if (arg === "--cli") { cli = argv[++index] ?? null; continue; }
   if (arg === "--socket") { socket = argv[++index] ?? null; continue; }
   if (arg === "--bin") { binDir = argv[++index] ?? null; continue; }
   rest.push(arg);
 }
-if (!isNativeCliName(cli) || socket === null) fail("native_cli_forwarder_args_invalid", 64);
+const pluginMode=pluginRunRef!==null || bindingId!==null;
+if ((!pluginMode && !isNativeCliName(cli)) || (pluginMode && (cli===null || !/^[a-z][a-z0-9-]{0,63}$/.test(cli))) || socket === null) fail("native_cli_forwarder_args_invalid",64);
 const match = RUN_REF_FROM_CWD.exec(process.cwd());
-if (match === null) fail("native_cli_run_unknown", 4);
-const request = { runRef: match[1]!, cli, argv: rest };
+if (!pluginMode && match === null) fail("native_cli_run_unknown",4);
+const parsedPlugin=pluginMode?pluginCommandRequestSchema.safeParse({runRef:pluginRunRef,bindingId,argv:rest}):null;
+if(parsedPlugin!==null&&!parsedPlugin.success)fail("plugin_command_refused",5);
+const request=parsedPlugin?.success?parsedPlugin.data:{runRef:match![1]!,cli,argv:rest};
 // A replay child re-entering the shim means a PATH loop: stop instead of spawning forever.
 if (process.env[NATIVE_CLI_FALLTHROUGH_GUARD_ENV] === "1") fail("native_cli_fallthrough_loop", 127);
 
@@ -119,6 +127,7 @@ async function fallThrough(reason: string): Promise<boolean> {
 /** Begin one PATH replay; when no real CLI exists the refusal stays visible with a shell-style 127. */
 function beginFallThrough(note: string, exitCode: number): void {
   if (settled || fallingThrough) return;
+  if(pluginMode){settle("plugin_command_refused",5);activeConn?.end();return;}
   fallingThrough = true;
   if (rest.some(arg => NATIVE_CLI_FORBIDDEN_ARG.has(arg.split("=", 1)[0]!))) { settle("native_cli_arg_forbidden", 5); return; }
   activeConn?.end();
@@ -159,8 +168,9 @@ Bun.connect<NativeCliPumpState>({
         settle(error, error === "native_cli_run_unknown" ? 4 : 5); conn.end(); return;
       }
       const result = message.result;
+      if(pluginMode && !pluginCommandResultSchema.safeParse(result).success){settle("plugin_command_refused",5);conn.end();return;}
       if (result === undefined || !(NATIVE_CLI_STATUSES as readonly string[]).includes(result.status)) { settle("native_cli_transport_invalid", 5); conn.end(); return; }
-      if (result.status === "failed" && result.returncode === null && isNativeCliDeploymentGapReason(result.reason ?? "")) {
+      if (!pluginMode && result.status === "failed" && result.returncode === null && isNativeCliDeploymentGapReason(result.reason ?? "")) {
         beginFallThrough(result.reason ?? "native_cli_unconfigured", 1);
         return;
       }

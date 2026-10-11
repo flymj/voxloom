@@ -27,6 +27,7 @@ import {
   STREAM_WINDOW,
   computeNonceProof,
   encodeMessage,
+  encodeMessageWithSizeError,
   isLinkErrorCode,
   verifyNonceProof,
   type LinkErrorCode,
@@ -63,6 +64,8 @@ export interface StreamMethodDefinition<P, E> {
 }
 
 export interface CallOptions {
+  /** Local fixed-code size refusal before any bytes are queued; ordinary callers keep protocol errors. */
+  oversizeErrorCode?: string;
   deadlineAt?: number | null;
   signal?: AbortSignal;
   /** Optional caller-side validation of the remote value / events. */
@@ -396,9 +399,9 @@ export class LinkChannel {
 
   private dispatchCall(out: Outgoing, method: string, params: unknown, options: CallOptions): void {
     try {
-      this.send({ type: "call", id: out.id, method, params, deadlineAt: options.deadlineAt ?? null });
-    } catch {
-      this.endOutgoing(out, { abortRemote: false, error: "link_protocol_error" });
+      this.send({ type: "call", id: out.id, method, params, deadlineAt: options.deadlineAt ?? null }, options.oversizeErrorCode);
+    } catch (error) {
+      this.endOutgoing(out, { abortRemote: false, error: error instanceof LinkError && error.code === options.oversizeErrorCode ? error.code : "link_protocol_error" });
     }
   }
 
@@ -507,8 +510,8 @@ export class LinkChannel {
 
   // ------------------------------------------------------------ writing
 
-  private send(message: LinkMessage): void {
-    const bytes = encodeMessage(message);
+  private send(message: LinkMessage, oversizeErrorCode?: string): void {
+    const bytes = oversizeErrorCode===undefined?encodeMessage(message):encodeMessageWithSizeError(message,oversizeErrorCode);
     if (this.isClosedFlag) return;
     this.writeQueue.push(bytes);
     this.queuedBytes += bytes.length;

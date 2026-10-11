@@ -115,7 +115,11 @@ const encoder = new TextEncoder();
 const strictDecoder = new TextDecoder("utf-8", { fatal: true });
 
 /** Validate and frame one message. Throws LinkProtocolError when invalid or oversize. */
-export function encodeMessage(message: LinkMessage): Uint8Array {
+export function encodeMessage(message: LinkMessage): Uint8Array { return encodeMessageWithSizeError(message); }
+
+/** Explicit opt-in keeps encodeMessage usable unchanged as an array callback. */
+export function encodeMessageWithSizeError(message: LinkMessage, oversizeErrorCode?: string): Uint8Array {
+  if (oversizeErrorCode !== undefined && (!CODE_PATTERN.test(oversizeErrorCode) || oversizeErrorCode.startsWith("link_"))) throw new LinkProtocolError();
   let body: Uint8Array;
   try {
     const checked = linkMessageSchema.parse(message);
@@ -125,7 +129,8 @@ export function encodeMessage(message: LinkMessage): Uint8Array {
   } catch {
     throw new LinkProtocolError();
   }
-  if (body.length === 0 || body.length > MAX_FRAME_BYTES) throw new LinkProtocolError();
+  if (body.length === 0) throw new LinkProtocolError();
+  if (body.length > MAX_FRAME_BYTES) throw oversizeErrorCode === undefined ? new LinkProtocolError() : new LinkError(oversizeErrorCode);
   const out = new Uint8Array(4 + body.length);
   new DataView(out.buffer).setUint32(0, body.length, false);
   out.set(body, 4);

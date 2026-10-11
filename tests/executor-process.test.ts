@@ -469,3 +469,15 @@ describe("agent-executor startup refusals", () => {
     expect(r.err).toContain("executor_args_invalid");
   }, 60_000);
 });
+
+test("real executor negotiates prepared plugins and forwards a captured fourth alias from run_command",async()=>{
+ const command:Step={tool:"named",name:"bash",args:{argv:["fourth","read"],purpose:"Verify plugin route",environment:{PATH:""}}};
+ const f=await fixture({script:[command,{tool:"ask",args:{prompt:"Continue?"}},command]});
+ const input=f.input({requestedCapabilities:["read","write"],pluginResources:{projectionRoot:"/forged"},hostProcessPath:{prependPath:["/forged"]}});
+ const {pluginResourcesDigest}=await import("../src/executor/plugin-resources.ts");const declaration={skills:[],scripts:[]};const ref={pluginId:"fourth",version:"1.0.0",digest:"c".repeat(64)};
+ const transfer={ref,declaration,files:[],skillIds:[],resourcesDigest:pluginResourcesDigest(declaration,[])};const saved:any[]=[],executed:any[]=[];
+ const started=await f.server.dispatchRun({input,personal:f.personal(),plugins:{snapshot:[{ref,skillIds:[],commandBindings:[{id:"captured-fourth",alias:"fourth"}],preparation:null}],packages:[transfer],prepared:fact=>{saved.push(fact);},execute:async(bindingId,argv)=>{executed.push({bindingId,argv});return {status:"completed",stdout:"fourth-through-parent",stderr:"",returncode:0,truncated:false,reason:null};}}});
+ expect(saved).toHaveLength(1);expect((await finalOf(f,started.runRef)).waitingStatus).toBe("waiting_user");
+ const resumed=await f.server.resumeRun(started.runRef,{...input,correlationId:`${String(input.correlationId)}:reply:1`,message:"Continue",allowQuestionReply:true});expect(resumed.runtimeRunId).toBe(started.runtimeRunId);
+ const result=await finalOf(f,started.runRef);expect(result.status).toBe("completed");expect(executed).toEqual([{bindingId:"captured-fourth",argv:["read"]},{bindingId:"captured-fourth",argv:["read"]}]);expect(JSON.stringify(f.llm.log.bodies)).toContain("fourth-through-parent");
+},60000);
