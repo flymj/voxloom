@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -27,6 +27,16 @@ test("copying does not execute adapter; input mutation cannot alter stored bytes
   expect(stored.ref).toMatchObject({ pluginId: "example", version: "1.0.0" });
   expect(stored.ref.digest).toMatch(/^[a-f0-9]{64}$/);
   expect(statSync(join(stored.root, "plugin.json")).mode & 0o222).toBe(0);
+  await verifyPluginPackage(stored);
+});
+
+test("publishes packages at the ID/version/digest root used by consumers", async () => {
+  const root = temporary(); const packages = join(root, "packages");
+  const stored = await stagePluginPackage(writePluginPackage(root, { id: "example" }), packages);
+  const versionRoot = join(realpathSync(packages), "example", "1.0.0");
+  expect(stored.root).toBe(join(versionRoot, stored.ref.digest));
+  expect(readdirSync(versionRoot)).toEqual([stored.ref.digest]);
+  expect(existsSync(join(versionRoot, stored.ref.digest, "plugin.json"))).toBe(true);
   await verifyPluginPackage(stored);
 });
 
@@ -120,7 +130,10 @@ test("concurrent different contents cannot publish the same ID and version", asy
   const results = await Promise.allSettled([stagePluginPackage(first, packages), stagePluginPackage(second, packages)]);
   expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
   expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
-  for (const result of results) if (result.status === "fulfilled") await verifyPluginPackage(result.value);
+  for (const result of results) if (result.status === "fulfilled") {
+    await verifyPluginPackage(result.value);
+    expect(readdirSync(join(packages, "example", "1.0.0"))).toEqual([result.value.ref.digest]);
+  }
   expect(readdirSync(join(packages, "example"))).toEqual(["1.0.0"]);
 });
 
@@ -128,6 +141,7 @@ test("concurrent identical installs converge on the same verified package", asyn
   const root = temporary(); const packages = join(root, "packages"); const source = writePluginPackage(root, { id: "example" });
   const [first, second] = await Promise.all([stagePluginPackage(source, packages), stagePluginPackage(source, packages)]);
   expect(first).toEqual(second); await verifyPluginPackage(first);
+  expect(readdirSync(join(packages, "example", "1.0.0"))).toEqual([first.ref.digest]);
   expect(readdirSync(join(packages, "example"))).toEqual(["1.0.0"]);
 });
 

@@ -122,7 +122,10 @@ export async function stagePluginPackage(sourceDir: string, packagesRoot: string
   if (await directoryRoot(parent) !== parent) throw new Error("Plugin version parent contains links");
   const destination = join(parent, definition.version);
   async function existing(): Promise<StoredPluginPackage> {
-    const pkg = await loadPackage(destination, digest);
+    if (await directoryRoot(destination) !== destination) throw new Error("Plugin version contains links");
+    const digests = await readdir(destination);
+    if (digests.length !== 1 || digests[0] !== digest) throw new Error("Plugin version already contains a different or invalid digest");
+    const pkg = await loadPackage(join(destination, digest), digest);
     if (pkg.ref.pluginId !== definition.id || pkg.ref.version !== definition.version) throw new Error("Stored plugin identity mismatch");
     return pkg;
   }
@@ -132,16 +135,20 @@ export async function stagePluginPackage(sourceDir: string, packagesRoot: string
   if (destinationExists) return existing();
   // Same-parent rename also works for read-only directories on macOS.
   const temporary = await mkdtemp(join(parent, ".stage-"));
+  const temporaryRoot = join(temporary, digest);
   try {
-    for (const entry of content.entries) if (entry.kind === "directory" && entry.path) await mkdir(join(temporary, entry.path), { recursive: true });
+    await mkdir(temporaryRoot);
+    for (const entry of content.entries) if (entry.kind === "directory" && entry.path) await mkdir(join(temporaryRoot, entry.path), { recursive: true });
     for (const entry of content.entries) if (entry.kind === "file") {
-      await writeFile(join(temporary, entry.path), content.files.get(entry.path)!, { flag: "wx", mode: entry.mode });
-      await chmod(join(temporary, entry.path), entry.mode);
+      await writeFile(join(temporaryRoot, entry.path), content.files.get(entry.path)!, { flag: "wx", mode: entry.mode });
+      await chmod(join(temporaryRoot, entry.path), entry.mode);
     }
-    await writeFile(join(temporary, PLUGIN_INVENTORY_FILE), JSON.stringify({ format: 1, entries: content.entries }), { flag: "wx", mode: 0o444 });
-    await chmod(join(temporary, PLUGIN_INVENTORY_FILE), 0o444);
-    for (const entry of [...content.entries].reverse()) if (entry.kind === "directory") await chmod(join(temporary, entry.path), 0o555);
-    await loadPackage(temporary, digest);
+    await writeFile(join(temporaryRoot, PLUGIN_INVENTORY_FILE), JSON.stringify({ format: 1, entries: content.entries }), { flag: "wx", mode: 0o444 });
+    await chmod(join(temporaryRoot, PLUGIN_INVENTORY_FILE), 0o444);
+    for (const entry of [...content.entries].reverse()) if (entry.kind === "directory") await chmod(join(temporaryRoot, entry.path), 0o555);
+    await loadPackage(temporaryRoot, digest);
+    // Publish the entire version container so distinct digests cannot race into one version.
+    await chmod(temporary, 0o555);
     try { await rename(temporary, destination); }
     catch (error) {
       // macOS reports EACCES when the concurrent winner's directory is read-only.
@@ -153,8 +160,9 @@ export async function stagePluginPackage(sourceDir: string, packagesRoot: string
     return await existing();
   } finally {
     // Read-only staged directories need their owner write bit restored before cleanup.
+    await chmod(temporary, 0o755).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
     for (const entry of content.entries) if (entry.kind === "directory") {
-      await chmod(join(temporary, entry.path), 0o755).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
+      await chmod(join(temporaryRoot, entry.path), 0o755).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
     }
     await rm(temporary, { recursive: true, force: true });
   }
