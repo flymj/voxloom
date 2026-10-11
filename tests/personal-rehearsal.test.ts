@@ -2,6 +2,7 @@
 // REAL: PersonalToolsService + PersonalControlStore + parent port + executor link server + LLM proxy + `voxloom agent-executor`.
 // FAKE: only the upstream model. No personal account is connected anywhere in this file, no driver is injected, and a
 // fake DWS binary plus a factory spy prove the DWS side is never touched.
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -30,10 +31,12 @@ const WRITE_NOTICE = "演练：未执行任何真实操作";
 const cleanups: Array<() => void | Promise<void>> = [];
 let hostStarts: ReturnType<typeof spyOn> | null = null;
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } }
+  const errors: unknown[] = [];
+  for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch (error) { errors.push(error); } }
   hostStarts?.mockRestore(); hostStarts = null;
+  if (errors.length) throw new AggregateError(errors, "fixture cleanup failed");
 });
-const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 
 type Step = { tool: "personal" | "ask"; args: Record<string, unknown> };
 const SEARCH: Step = { tool: "personal", args: { actionId: "dws.doc.search", arguments: { query: "roadmap" } } };
@@ -110,14 +113,14 @@ async function fixture(options: { scripts?: Record<string, Step[]>; spawn?: bool
   });
   const service = new PersonalToolsService(wiring(options.rehearsal !== false) as never);
   let current = service;
-  cleanups.push(() => current.close());
+
 
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const executorRoot = tmp("exe-root-"); chmodSync(executorRoot, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, `${SECRET}\n`, { mode: 0o600 });
   server = await startPersonalExecutorLink({ config: { linkDir, linkGroupGid: GID, secretFile }, callbacks: service.executorCallbacks()!, platformRoot: root });
   expect(server).not.toBeNull();
-  cleanups.push(() => server!.stop());
+  cleanups.push(() => server?.stop());
 
   const stderr = { text: "" };
   const spawnExecutor = async () => {
@@ -141,7 +144,25 @@ async function fixture(options: { scripts?: Record<string, Step[]>; spawn?: bool
     }
   };
   /** Close the service and reopen the same store, optionally in the other mode (the executor link is not re-attached). */
-  const reopen = (rehearsal: boolean) => {
+  const settleRuns = async () => {
+    for (const task of await current.tasks(A, 100)) {
+      if (!terminal(task)) await current.cancelTask(A, task.request.requestId);
+    }
+    const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
+    try {
+      const end = Date.now() + 10_000;
+      while ((db.query("SELECT count(*) AS count FROM personal_runtime_slots WHERE phase <> 'closed'").get() as { count: number }).count !== 0) {
+        if (Date.now() > end) throw new Error("rehearsal fixture runtime closure not observed");
+        await Bun.sleep(10);
+      }
+    } finally { db.close(); }
+    await current.drain();
+  };
+  cleanups.push(async () => { await settleRuns(); current.close(); });
+  const reopen = async (rehearsal: boolean) => {
+    await settleRuns();
+    await server!.stop();
+    server = null;
     current.close();
     current = new PersonalToolsService(wiring(rehearsal) as never);
     return current;
@@ -283,7 +304,7 @@ describe("rehearsal over the real executor child", () => {
     const id = (await f.service.createTask(A, body)).request.requestId;
     const waiting = await f.until(id, waitingApproval);
     const approval = waiting.approvals[0]!;
-    const real = f.reopen(false);
+    const real = await f.reopen(false);
     const view = await real.task(A, id);
     expect(view.rehearsal).toBe(true);
     expect((await real.tasks(A, 10)).find((t) => t.request.requestId === id)!.rehearsal).toBe(true);
@@ -303,7 +324,7 @@ describe("rehearsal over the real executor child", () => {
     expect(created.rehearsal).toBeUndefined(); // absent (not false): real-mode views are unchanged
     expect(created.request.source.connectionScope.startsWith("rehearsal:")).toBe(false);
     const id = created.request.requestId;
-    const rehearsing = f.reopen(true);
+    const rehearsing = await f.reopen(true);
     const view = await rehearsing.task(A, id);
     expect(view.rehearsal).toBeUndefined();
     await expect(rehearsing.resumeTask(A, id, view.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
@@ -327,6 +348,7 @@ describe("rehearsal over the real executor child", () => {
     const waiting = await f.until(id, waitingApproval); // running, parked on approval: tracked and not final
     // A real connected account appears in the same database (second connection, as other suites do).
     const side = PersonalControlStore.open(f.root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+    installAccountTestPlugin(side, A, "dws");
     const claim = side.claimProvider(A, "dws", "auth", Date.now());
     const attempt = randomUUID();
     const { generation } = side.beginCandidate(claim, attempt, Date.now());

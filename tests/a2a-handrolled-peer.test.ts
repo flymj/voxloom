@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // S4-C: interoperability without the SDK on the PEER side.
 //  (a) outbound: a hand-rolled A2A 1.0 server (raw JSON-RPC on Bun.serve, manual SSE) is a callable `a2a` target of a scripted local Agent;
 //  (b) inbound: a hand-rolled client (raw fetch + a tiny SSE parser) drives our A2aInboundServer.
@@ -165,7 +166,7 @@ const MARK = "AGENT-ALPHA-MARK";
 
 async function outboundFixture(options: { remotes: CallableAgent[]; token?: () => string | null; publicOrigin?: string | null }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "a2a-handrolled-out-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const created = registry.createAgent({ displayName: "Alpha", modelId: "fixture:model", instructions: `Be brief. ${MARK}` });
@@ -354,7 +355,7 @@ const FINAL = "Final answer for the client.";
 
 async function inboundFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "a2a-handrolled-in-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief. SECRET-INSTRUCTIONS" });

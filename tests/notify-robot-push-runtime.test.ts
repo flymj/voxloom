@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -86,7 +87,7 @@ test("robot_push is bound only to human-triggered runs of Agents with robot bind
     const queued = registry.announcements().list().filter((item) => item.origin === "agent_request");
     expect(queued).toEqual([expect.objectContaining({ status: "queued", title: "构建完成", agentId: bound.agentId })]);
     expect(queued[0]!.request).toMatchObject({ senderId: "member", intentAnchor: "robot_name" });
-  } finally { await host.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
+  } finally { await host.close(); registry.close(); removeAccountTestRoot(root); }
 }, 60_000);
 
 test("console registration and binding reach the Agent tool and durable robot delivery", async () => {
@@ -181,7 +182,7 @@ test("console registration and binding reach the Agent tool and durable robot de
     await scheduler?.stop();
     await runtime?.close();
     await consoleHost?.stop();
-    workspaces.close(); registry.close(); rmSync(root, { recursive: true, force: true });
+    workspaces.close(); registry.close(); removeAccountTestRoot(root);
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
   }

@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +22,7 @@ async function until(predicate: () => boolean): Promise<void> {
 
 async function fixture(kind: "console" | "workbench", workerFailure = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-knowledge-lifecycle-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());

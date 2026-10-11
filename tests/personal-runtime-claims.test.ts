@@ -26,10 +26,12 @@ function admit(store: PersonalControlStore, user = A) {
     policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.todo.self.create", "a1.workitem.get"] }, idempotencyKey: randomUUID(),
   }, NOW);
 }
-function fixture() {
+function fixture(connected = false) {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "personal-runtime-claims-"))); roots.push(path);
   let enabled = true;
-  const store = open(path, () => enabled);installAccountTestPlugin(store,A,"a1"); const request = admit(store);
+  const store = open(path, () => enabled);installAccountTestPlugin(store,A,"a1"); installAccountTestPlugin(store,A,"dws");
+  if (connected) connect(store);
+  const request = admit(store);
   return { store, path, request, disable: () => { enabled = false; } };
 }
 function inspect<T>(path: string, fn: (db: Database) => T): T {
@@ -54,8 +56,7 @@ function bind(store: PersonalControlStore, requestId: string, ids = logical) {
   return { claim, connection, request, assignment: scope.assignment };
 }
 function connectedTask() {
-  const f = fixture(); const generation = connect(f.store);
-  f.store.bindRequestAccount(A, f.request.requestId, f.request.revision, "dws", generation);
+  const f = fixture(true);
   return { ...f, ...bind(f.store, f.request.requestId) };
 }
 function connect(store: PersonalControlStore, who = identity, ready = true) {
@@ -381,9 +382,9 @@ describe("verified Runtime closure and same-logical-run recovery", () => {
     store.acknowledgeClaimClosed(authIntent); store.cancelCandidate(auth, "other-auth", candidate.generation, NOW); store.releaseClaim(auth);
   });
 
-  test("recovery never cancels closed intent history or a provider claim reused by another task", () => {
+  test("recovery preserves closed intent history and a fresh provider claim for another task", () => {
     const f = connectedTask(); const { store, path } = f;
-    const provider = store.claimProvider(A, "dws", "operation", NOW);
+    let provider = store.claimProvider(A, "dws", "operation", NOW);
     const arm = (task: ReturnType<typeof bind>, callId: string) => {
       const op = store.registerOperation(A, task.request.requestId, task.assignment, { ...write, callId }, NOW);
       const review = store.createApproval(A, task.request.requestId, op.operationId, task.assignment, NOW);
@@ -392,6 +393,8 @@ describe("verified Runtime closure and same-logical-run recovery", () => {
     };
     const first = arm(f, "first"); store.startClaimedProcess(first, randomUUID, NOW); store.acknowledgeClaimClosed(first);
     const nextTask = bind(store, admit(store).requestId, { runtimeRunId: "other-runtime", executionRunId: "other-execution" });
+    store.releaseClaim(provider);
+    provider = store.claimProvider(A, "dws", "operation", NOW);
     const second = arm(nextTask, "second");
     const before = inspect(path, (db) => JSON.stringify(db.query("SELECT * FROM personal_process_intents").all()));
     recover(f); store.acknowledgeRuntimeClosed(f.claim);
@@ -429,7 +432,7 @@ describe("verified Runtime closure and same-logical-run recovery", () => {
     const f = bind(store, request.requestId);
     expect(store.assertRuntimeConnection(f.claim, f.connection).assignment).toEqual(f.assignment);
     denied(() => store.registerOperation(A, request.requestId, f.assignment, write, NOW));
-    expect(store.registerOperation(A, request.requestId, f.assignment, { callId: "a1", actionId: "a1.workitem.get", arguments: { id: "WI-1" } }, NOW).bindingGeneration).toBeNull();
+    denied(() => store.registerOperation(A, request.requestId, f.assignment, { callId: "a1", actionId: "a1.workitem.get", arguments: { id: "WI-1" } }, NOW));
   });
 
   test("pre-ACK start uncertainty requires original owner's explicit positive cleanup, never boot adoption", () => {
@@ -447,7 +450,7 @@ describe("verified Runtime closure and same-logical-run recovery", () => {
 });
 
 describe("read-only historical operation replay", () => {
-  test("same-principal explicit revalidation permits disclosure, never an old execution or new attempt", () => {
+  test("same-generation recovery permits disclosure; reauthentication cannot replace the captured account", () => {
     const f = connectedTask(); const { operation } = releasedWrite(f);
     recover(f); f.store.acknowledgeRuntimeClosed(f.claim);
     const other = open(f.path); const next = bind(other, f.request.requestId);
@@ -457,7 +460,7 @@ describe("read-only historical operation replay", () => {
     const generation = connect(other, { ...identity, displayName: "Renamed" });
     denied(replay);
     other.revalidateRequestAccount(A, f.request.requestId, other.readRequest(A, f.request.requestId).revision, "dws", generation);
-    expect(replay().operationId).toBe(operation.operationId);
+    denied(replay);
     denied(() => other.assertOperationActive(A, f.request.requestId, operation.operationId, next.assignment));
     const provider = other.claimProvider(A, "dws", "operation", NOW);
     denied(() => other.armOperation(provider, f.request.requestId, operation.operationId, next.assignment, 2, null, NOW));

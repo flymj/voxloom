@@ -34,7 +34,7 @@ test("a parent provider bundle never claims that a separate executor has the sam
   seedDefaultProviderSkills(f.paths.root);
   const options = { paths: f.paths, requestId: "account-docs", correlationId: "corr-1", agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision }, message: "hello",
     self: { userId: OWNER, machinesAvailable: false } };
-  expect(buildPersonalAgentRun(options).self!.defaultProviderSkills).toBe(true);
+  expect(buildPersonalAgentRun(options).self!.defaultProviderSkills).toBeNull();
   const external = buildPersonalAgentRun({ ...options, adminWorkspace: false });
   expect(external.self!.defaultProviderSkills).toBeNull();
   expect(external.input.instructions.join("\n")).not.toContain("默认提供：DWS/a1");

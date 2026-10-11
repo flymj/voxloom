@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
 import { decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -25,7 +26,7 @@ const stop = (delta: string): llmGateway.ModelStreamEvent[] => [{ kind: "model.c
 
 async function fixture(scripts: Record<string, Step> = {}, finals: Record<string, string> = {}, clock?: { t: number }, vision = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "channel-coordinator-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const bundle = defaultProviderBundleDir(root);
   for (const name of DEFAULT_PROVIDER_SKILL_NAMES) {

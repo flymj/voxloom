@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // D6: DWS account connect -> private read -> confirmed write -> task view, end to end.
 // REAL: PersonalToolsService + control store + DWS lifecycle/driver + process host, the executor link server, the real
 // `voxloom agent-executor` child (with the D5 Runtime) and the real LLM proxy. FAKE: the upstream model (scripted) and
@@ -27,8 +28,10 @@ const MARKER = "UNIQUE-MARKER-7f3a91c2";
 const GID = process.getgid!();
 const REPO = join(import.meta.dir, "..");
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
-const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+afterEach(async () => { const errors: unknown[] = [];
+  for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch (error) { errors.push(error); } }
+  if (errors.length) throw new AggregateError(errors, "fixture cleanup failed"); });
+const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 
 /** FAKE DWS 1.0.62. Modes (login/profile/self) come from files next to it; every call is logged as "<argv>|<config dir>". */
 function fakeScript(dir: string): string {
@@ -174,6 +177,10 @@ async function fixture(scripts: Record<string, Step[]> = {}) {
   while (!server!.isLive()) { if (Date.now() > end) throw new Error("executor did not connect: " + stderr.text.slice(0, 300)); await Bun.sleep(25); }
 
   const connect = async () => {
+    const plugin = (await service.plugins().catalog(A)).find(item => item.id === "dws")!;
+    if (!plugin.installation.installed) await service.plugins().setInstalled(A, "dws", {
+      installed: true, expectedRevision: plugin.installation.revision, idempotencyKey: randomUUID(),
+    });
     const started = await service.authorize(A, "dws");
     const waiting = await until(() => service.authSession(A, started.sessionId), (v) => v.status === "awaiting_user" || TERMINAL.has(v.status), "device prompt");
     const done = await until(() => service.authSession(A, started.sessionId), (v) => TERMINAL.has(v.status), "session end");
@@ -285,8 +292,9 @@ describe("DWS flow over the executor link (fake DWS binary, real executor child)
     await f.service.replyTask(A, id, parked.request.revision, "go");
     const after = await f.waitTask(id, ended);
     expect(f.dws.calls().length).toBe(before);
-    // The readiness gate stops the call before the driver: the task waits for the account, nothing ran.
-    expect(after.status).toBe("waiting_for_account");
+    // The captured account is revoked: authorization refuses before the driver.
+    expect(after.status).toBe("completed");
+    expect(JSON.stringify(await f.service.trace(A, id, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
     expect(after.operations).toEqual([]);
     expect(JSON.stringify(after)).not.toContain(MARKER);
   }, 240_000);
@@ -302,8 +310,9 @@ describe("DWS flow over the executor link (fake DWS binary, real executor child)
     await f.service.replyTask(A, id, parked.request.revision, "go");
     const after = await f.waitTask(id, ended);
     expect(f.dws.calls().length).toBe(before);
-    // The driver re-verifies the hash on every call: the operation fails safely and the model gets no result.
-    expect(after.operations!.map((o) => [o.actionId, o.outcome, o.result])).toEqual([["dws.doc.search", "failed", null]]);
+    // Captured dependency verification refuses the call before an operation can be created.
+    expect(after.operations).toEqual([]);
+    expect(JSON.stringify(await f.service.trace(A, id, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
     expect((await f.account()).runtime).toMatchObject({ ready: false });
     expect(JSON.stringify(after)).not.toContain(MARKER);
   }, 240_000);
@@ -326,6 +335,9 @@ describe("DWS connect negatives (service only)", () => {
     ["identity mismatch", ["self", "mismatch"], "dws_identity_mismatch"],
   ] as const)("%s fails the session and leaves no account", async (_name, mode, code) => {
     const t = lite([mode[0], mode[1]]);
+    const plugin = (await t.service.plugins().catalog(A)).find(item => item.id === "dws")!;
+    await t.service.plugins().setInstalled(A, "dws", { installed: true,
+      expectedRevision: plugin.installation.revision, idempotencyKey: randomUUID() });
     const started = await t.service.authorize(A, "dws");
     const failed = await until(() => t.service.authSession(A, started.sessionId), (v) => TERMINAL.has(v.status), "session end");
     expect(failed).toMatchObject({ status: "failed", errorCode: code, step: null });

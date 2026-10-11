@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // Team resolution at admission (design 2026-10-10 §4.1/§4.2): in-process PersonalToolsService (no Runtime needed, tasks are only
 // admitted) with the real resolveAdmissionTeam over in-memory team and directory fakes.
 import { afterEach, expect, test } from "bun:test";
@@ -32,7 +33,7 @@ const team = (name: string, patch: Partial<AgentTeam> = {}): AgentTeam => ({
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-team-admission-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const env = { teams: [] as AgentTeam[], usable: [view(A, "lead"), view(A, "analyst"), view(B, "shared"), view(A, "other")], readFails: false, freshReads: 0 };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
@@ -181,7 +182,7 @@ test("the task list can be filtered to the root tasks of one team", async () => 
 
 test("without a resolver every task is ordinary and an explicit team is refused as unavailable", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-team-admission-none-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const service = new PersonalToolsService({ platformRoot: root, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
   cleanups.push(() => service.close());
   const input = { agent: { ownerAccountId: A, agentId: "lead", revision: 1 }, input: "x", idempotencyKey: randomUUID() };

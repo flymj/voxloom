@@ -29,6 +29,7 @@ function fixture() {
   roots.push(root);
   let enabled = true;
   const store = open(root, () => enabled);
+  installAccountTestPlugin(store, USER, "dws");
   const claim = store.claimProvider(USER, "dws", "auth");
   const { generation } = store.beginCandidate(claim, RUN);
   const intent = store.armCandidate(claim, RUN, generation);

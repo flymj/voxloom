@@ -293,7 +293,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const section = (f.calls.dispatch[0]!.instructions as string[]).find(row => row.startsWith("本轮账号与服务\n"));
     expect(section).toBeDefined();
     const snapshot = JSON.parse(section!.split("\n")[1]!);
-    expect(snapshot.services.find((row: { provider: string }) => row.provider === "github").connection).toBe("not_connected");
+    expect(snapshot.services.find((row: { provider: string }) => row.provider === "github")).toBeUndefined();
     expect(snapshot.services.find((row: { provider: string }) => row.provider === "dws")).toMatchObject({ connection: "connected", native_cli: null, personal_actions: ["dws.doc.search", "dws.todo.self.create"] });
     expect(results).not.toContain(otherOwner);
     expect(f.upstream.log.toolNames.has("NO_MATCH:agent_self.*describe")).toBe(false);
@@ -306,7 +306,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
       SEARCH,
     ] } });
     const task = await f.service.createTask(A, f.input("ACCOUNT-REVOKE"));
-    const parked = await f.until(task.request.requestId, view => view.status === "waiting_for_account");
+    const done = await f.until(task.request.requestId, view => view.status === "completed");
     const readResult = (text: string): { output: { connected_accounts: { services: Array<{ provider: string; connection: string; personal_actions: string[] }> } } } => {
       let value: unknown = text;
       for (let i = 0; i < 3 && typeof value === "string"; i += 1) value = JSON.parse(value);
@@ -315,9 +315,11 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const before = readResult(f.upstream.log.toolResults[0]!).output.connected_accounts.services.find(row => row.provider === "dws")!;
     const after = readResult(f.upstream.log.toolResults[1]!).output.connected_accounts.services.find(row => row.provider === "dws")!;
     expect(before).toMatchObject({ connection: "connected", personal_actions: ["dws.doc.search", "dws.todo.self.create"] });
-    expect(after).toMatchObject({ connection: "revoking", personal_actions: [] });
+    expect(after).toMatchObject({ connection: "not_connected", personal_actions: [] });
     expect(f.driverCalls).toEqual([]);
-    expect(parked.status).toBe("waiting_for_account");
+    expect(done.status).toBe("completed");
+    expect((await f.service.trace(A, task.request.requestId, { after: 0, limit: 500 })).steps)
+      .toContainEqual(expect.objectContaining({ kind: "authorize.deny", detail: expect.objectContaining({ code: "personal_authority_changed" }) }));
   }, 120_000);
   test("host_skills.list reaches the owner's worker through the real executor with parent-derived identity; a forged binding is ignored", async () => {
     const forwarded: unknown[] = [];
@@ -638,16 +640,19 @@ describe("personal tasks over the executor link (real executor child)", () => {
     noInProcessRuntime();
   }, 180_000);
 
-  test("account not connected: waiting_for_account, then connect + resume completes (readiness reaches the right task)", async () => {
+  test("an absent account stays denied for the captured run; a fresh admission after connection succeeds", async () => {
     const f = await fixture({ scripts: { "MARK-5": [SEARCH] }, connect: [] });
     const created = await f.service.createTask(A, f.input("MARK-5"));
     const id = created.request.requestId;
-    await f.until(id, (v) => v.status === "waiting_for_account");
+    await f.until(id, (v) => v.status === "completed");
     expect(f.driverCalls).toHaveLength(0);
+    expect((await f.service.trace(A, id, { after: 0, limit: 500 })).steps)
+      .toContainEqual(expect.objectContaining({ kind: "authorize.deny", detail: expect.objectContaining({ code: "personal_authority_changed" }) }));
     f.connect("dws");
     const current = await f.service.task(A, id);
-    await f.service.resumeTask(A, id, current.request.revision);
-    await f.until(id, (v) => v.status === "completed");
+    await expect(f.service.resumeTask(A, id, current.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+    const fresh = await f.service.createTask(A, f.input("MARK-5"));
+    await f.until(fresh.request.requestId, (v) => v.status === "completed");
     expect(f.driverCalls).toHaveLength(1);
     noInProcessRuntime();
   }, 180_000);

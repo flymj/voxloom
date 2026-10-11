@@ -163,7 +163,13 @@ export async function completeBuiltinChat(options: BuiltinChatOptions): Promise<
     if (options.cancelled() || options.signal?.aborted) return null;
     const emit = (delta: string) => { if (delta && !options.cancelled() && !options.signal?.aborted) options.onDelta(delta); };
     const gate = answerGate(emit);
-    const answer = await options.complete({ systemPrompt: context.join("\n\n"), round, onDelta: gate.delta });
+    let answer: string;
+    try {
+      answer = await options.complete({ systemPrompt: context.join("\n\n"), round, onDelta: gate.delta });
+    } catch (error) {
+      if (options.cancelled() || options.signal?.aborted) return null;
+      throw error;
+    }
     if (options.cancelled() || options.signal?.aborted) return null;
     if (gate.finish(answer) === "answer") return answer;
     if (round === MAX_LOAD_ROUNDS) { emit(EXHAUSTED); return EXHAUSTED; }

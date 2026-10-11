@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +17,7 @@ async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "voxloom-kadmin-"));
   const paths = resolvePaths(root);
   const registry = Registry.open(join(root, "registry.db"));
-  cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { registry.close(); removeAccountTestRoot(root); });
   const accounts = registry.accounts();
   const source = (await accounts.register({ invitationCode: accounts.createInvitation().code, username: "source", password: "Password-123456" })).user.userId;
   const group = accounts.createGroup({ name: "G" });
@@ -69,7 +70,7 @@ test("console: bearer reaches knowledge routes, session cookie is refused", asyn
   const root = mkdtempSync(join(tmpdir(), "voxloom-kconsole-"));
   const paths = resolvePaths(root);
   const server = await startAdminConsole({ paths, port: 0, token: "operator-fixture-token" });
-  cleanups.push(async () => { await server.stop(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(async () => { await server.stop(); removeAccountTestRoot(root); });
   const bearer = { authorization: "Bearer operator-fixture-token", origin: server.origin, "content-type": "application/json" };
   const provisions = await fetch(`${server.origin}/api/admin/v1/provisions`, { headers: bearer });
   expect(provisions.status).toBe(200);

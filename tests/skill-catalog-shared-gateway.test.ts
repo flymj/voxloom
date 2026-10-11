@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +14,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 async function fixture() {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "vox-shared-gateway-")));
-  cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(base));
   const paths = resolvePaths(join(base, "platform"), {});
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });

@@ -45,7 +45,7 @@ test('frozen legacy evidence migrates once, preserves rows and skips zero placeh
         handles.push(reopened);
         expect(reopened.installations().get(A, 'github').installed).toBe(false);
     }
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 });
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 23 });
 });
 test('fourth and removed IDs allow retained storage and safe directory cleanup', () => {
     const { root, db } = fixture();
@@ -84,16 +84,22 @@ function populateBranches(db: Database) {
     db.query("INSERT INTO personal_request_accounts VALUES ('empty-req',?,'github',NULL,NULL)").run(B);
 }
 const preserved = ['personal_accounts', 'personal_requests', 'personal_request_accounts', 'personal_request_actions', 'personal_operations', 'personal_approvals', 'personal_provider_fences', 'personal_provider_claims', 'personal_process_intents', 'personal_auth_sessions'];
-function snapshots(db: Database) {
-    return Object.fromEntries(preserved.map(table => [table, db.query(`SELECT * FROM ${table}`).all()]));
+function snapshots(db: Database, columns = Object.fromEntries(preserved.map(table => [table,
+    db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name)]))) {
+    return Object.fromEntries(preserved.map(table => [table, db.query(`SELECT ${columns[table]!.join(',')} FROM ${table}`).all()]));
 }
 test('all FK branches, cleanup evidence and pre-expiry backfill survive administrative and startup open', () => {
     const { root, db } = fixture();
     populateBranches(db);
     const before = snapshots(db);
+    const columns = Object.fromEntries(preserved.map(table => [table,
+        db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name)]));
     const admin = openPluginAdminStore(root);
     handles.push(admin);
-    expect(snapshots(db)).toEqual(before);
+    expect(snapshots(db, columns)).toEqual(before);
+    expect(db.query('SELECT DISTINCT plugin_capture_eligible FROM personal_requests').all()).toEqual([{ plugin_capture_eligible: 0 }]);
+    expect(db.query('SELECT DISTINCT consumer_request_id,consumer_runtime_ticket FROM personal_provider_claims').all()).toEqual([{ consumer_request_id: null, consumer_runtime_ticket: null }]);
+    expect(db.query('SELECT DISTINCT consumer_request_id FROM personal_process_intents').all()).toEqual([{ consumer_request_id: null }]);
     expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
     const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(store);
@@ -129,7 +135,7 @@ test('read projections and actual admission-created placeholders never become in
     store.admitRequest(B, { source: { provider: 'web', connectionScope: 'scope', conversationId: 'conversation', messageId: 'message' }, agent: { ownerAccountId: B, agentId: 'agent', revision: 1 }, input: 'read', policy: { revision: 1, catalogRevision: 1, actionIds: ['dws.doc.search'] }, idempotencyKey: 'request' });
     expect(db.query('SELECT counter,generation FROM personal_accounts WHERE user_id=?').get(B)).toEqual({ counter: 0, generation: 0 });
     // Return only additive v18 state to exercise real persisted admission artifacts in migration.
-    db.exec('DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; ALTER TABLE plugin_active DROP COLUMN documents_admitted; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; PRAGMA user_version=18');
+    db.exec('DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; ALTER TABLE plugin_active DROP COLUMN documents_admitted; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; PRAGMA user_version=18');
     const reopened = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(reopened);
     expect(reopened.installations().listInstalled(A)).toEqual([]);

@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // S6: the reference team flow end to end (design section 12). Real RuntimeHost, PersonalToolsService, control store and a real git repo;
 // only the model is scripted, and the issue tracker / repository are stub host capability providers registered by this test.
 import { afterEach, expect, test } from "bun:test";
@@ -43,7 +44,7 @@ const git = (repo: string, ...args: string[]) => {
 
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "team-issue-flow-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const repo = join(root, "repo");
   mkdirSync(repo);
   git(repo, "init", "-q");

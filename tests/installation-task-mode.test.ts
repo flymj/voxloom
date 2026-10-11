@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -11,11 +12,11 @@ import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 
-const cleanups: Array<() => void> = [];
-afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "vox-task-mode-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
   const workspaces = new WorkspaceManager(paths.workspacesDir);
@@ -88,7 +89,7 @@ test("continuity snapshot carries task mode and tolerates a registry without the
 test("task mode is writable only through the administrator console route", async () => {
   const f = bound(); const id = f.installation.installationId;
   const host = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "task-mode-token-0123456789" });
-  cleanups.push(() => { void host.stop(); });
+  cleanups.push(() => host.stop());
   const post = (headers: Record<string, string>, body: unknown) => fetch(`${host.origin}/api/admin/v1/installations/${id}/task-mode`, {
     method: "POST", headers: { origin: host.origin, "content-type": "application/json", ...headers }, body: JSON.stringify(body),
   });

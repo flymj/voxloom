@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(withPolicy = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-account-console-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root, {}); const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
   const a = await accounts.register({ username: "alice", password: "Account-password-123", invitationCode: invitation.code });
@@ -50,6 +51,10 @@ test("parent mounts cached personal reads before auth catch-all, with cookie-onl
   expect(await (await f.call(f.a, "personal-tasks")).json()).toEqual([]);
   expect((await f.call(f.a, "personal-tasks", "POST", f.input, { origin: "https://foreign.invalid" })).status).toBe(403);
   expect((await f.call(f.a, "personal-tasks", "POST", f.input, { "x-voxloom-account-id": f.b.user.userId })).status).toBe(409);
+  const catalog = await (await f.call(f.a, "plugins")).json() as Array<{ id: string; installation: { revision: number } }>;
+  const dws = catalog.find(item => item.id === "dws")!;
+  expect((await f.call(f.a, "plugins/dws/installation", "PUT", { installed: true,
+    expectedRevision: dws.installation.revision, idempotencyKey: randomUUID() })).status).toBe(200);
   expect((await f.call(f.a, "personal-accounts/dws/authorize", "POST", {})).status).toBe(503);
   f.accounts.logout(f.a.sessionToken); expect((await f.call(f.a, "personal-accounts")).status).toBe(401);
   f.registry.chatDatabase().query("UPDATE account_sessions SET expires_at=0 WHERE user_id=?").run(f.b.user.userId);
@@ -104,7 +109,7 @@ test("parent uses current private Agent access, exact revision and explicit host
 });
 
 test("accountWorker leaf never mounts personal controller or creates private control database", async () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-leaf-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-leaf-"))); cleanups.push(() => removeAccountTestRoot(root));
   const host = await startAdminConsole({ paths: resolvePaths(root, {}), port: 0, accountWorker: true, token: "leaf-private-token", personalTaskPolicy: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) });
   cleanups.push(() => host.stop());
   const response = await fetch(host.origin + "/api/auth/v1/personal-accounts", { headers: { authorization: "Bearer leaf-private-token" } });
@@ -146,7 +151,7 @@ test("unsupported private schema startup closes listener and permits subsequent 
   let db = new Database(path); db.exec("PRAGMA user_version=3"); db.close();
   const options = { paths: f.paths, port, token: "parent-operator-token", accountWorkers: { ensure: async () => { throw new Error("unused"); }, reconcile: async () => {}, close: async () => {} } };
   await expect(startAdminConsole(options)).rejects.toMatchObject({ code: "UNAVAILABLE" });
-  db = new Database(path); expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 3 }); db.exec("DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4"); db.close();
+  db = new Database(path); expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 3 }); db.exec("DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4"); db.close();
   const restarted = await startAdminConsole(options); cleanups.push(() => restarted.stop());
   const response = await fetch(restarted.origin + "/api/auth/v1/personal-accounts", { headers: { cookie: `voxloom_session=${f.a.sessionToken}` } });
   expect(response.status).toBe(200);

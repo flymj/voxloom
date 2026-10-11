@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // M4: multi-user acceptance for DingTalk private tasks in `bound_users` mode. REAL: Dispatcher, ledger, ChannelTaskCoordinator with the
 // REAL decideChannelAdmission, PrivateTaskDeliveryPump, PersonalToolsService, and one REAL agent-executor child per bound user
 // (wired through `execution.executor.dedicated(userId)`). Fakes: the DingTalk adapter, the upstream model (scripted by a marker), the
@@ -35,7 +36,7 @@ const UPSTREAM_KEY = "sk-live-UPSTREAM-KEY-multiuser-9f8e7d6c5b4a39281716";
 // Suite-level cleanup: the harness (and its executor children) is shared by every scenario below.
 const cleanups: Array<() => void | Promise<void>> = [];
 afterAll(async () => { for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
-const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 // Each personal session gets its own directory under `workspaces/personal` inside the executor that runs it.
 const listing = (dir: string): string[] => { try { return readdirSync(join(dir, "workspaces", "personal")).map(String).sort(); } catch { return []; } };
 
@@ -126,6 +127,7 @@ async function buildHarness() {
   };
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const connectFor = (userId: string) => {
+    installAccountTestPlugin(side, userId, "dws");
     const claim = side.claimProvider(userId, "dws", "auth");
     const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
     side.activateCandidate(claim, attempt, candidate.generation, { subjectId: `person-${userId}`, organizationId: "org", displayName: userId }, [{ id: "dws", ready: true, reason: null }]);

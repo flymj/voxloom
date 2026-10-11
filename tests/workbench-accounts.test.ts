@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -425,7 +425,7 @@ test("shutdown bounds a stuck child pool and removes the public listener immedia
 
 for (const accountWorker of [false, true]) {
   test(`AppHost forwards paths, closes its pool and honors accountWorker=${accountWorker}`, async () => {
-    const root = mkdtempSync(join(tmpdir(), "voxloom-workbench-app-"));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-workbench-app-")));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const paths = resolvePaths(root, { VOXLOOM_CODING_EXECUTOR: "runtime" });
     const reconcile = spyOn(AccountWorkerManager.prototype, "reconcile");

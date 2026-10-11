@@ -87,6 +87,7 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
   };
   let host: RuntimeHost | null = null;
   const runInputs: Array<{ requestedCapabilities: unknown; correlationId: string; sessionScopeId: string; message: string }> = [];
+  const runtimeObservations = { resolutions: 0, active: 0, statusWhileActive: 0 };
   const runResults: string[] = []; // runtimeRunId of every RuntimeHost.run
   const hookResults: Array<{ runId: string; result: { binding: { admissionRef: string }; deadlineAt: number } | null; at: number }> = [];
   const service = new PersonalToolsService({
@@ -95,14 +96,16 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
     execution: {
       paths,
       // Observation only: the input is forwarded untouched.
-      inProcessForTests: { runtime: async () => ({
+      inProcessForTests: { runtime: async () => { runtimeObservations.resolutions++; return ({
         run: async (...a: Parameters<RuntimeHost["run"]>) => {
           runInputs.push({ requestedCapabilities: a[0].requestedCapabilities, correlationId: a[0].correlationId, sessionScopeId: a[0].sessionScopeId, message: a[0].message });
-          const result = await host!.run(...a); runResults.push(result.runtimeRunId); return result;
+          runtimeObservations.active++;
+          try { const result = await host!.run(...a); runResults.push(result.runtimeRunId); return result; }
+          finally { runtimeObservations.active--; }
         },
-        runStatus: (id: string) => host!.runStatus(id),
+        runStatus: (id: string) => { if (runtimeObservations.active) runtimeObservations.statusWhileActive++; return host!.runStatus(id); },
         cancelCodingTask: (...a: Parameters<RuntimeHost["cancelCodingTask"]>) => host!.cancelCodingTask(...a),
-      }) as never },
+      }) as never; } },
       ...(options.driver === "default" ? {} : { driver: fake }),
       loadAgent: (_paths, ref) => registry.getAgent(ref.agentId),
     },
@@ -150,7 +153,7 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
     expect(text).not.toMatch(SHAPE);
     for (const secret of captured) expect(text).not.toContain(secret);
   };
-  return { service, root, side, requests, driverCalls, runInputs, runResults, hookResults, captured, connect, input, until, modelResults, clean };
+  return { runtimeObservations, service, root, side, requests, driverCalls, runInputs, runResults, hookResults, captured, connect, input, until, modelResults, clean };
 }
 
 const waitingApproval = (v: PersonalTaskView) => v.status === "waiting_for_approval" && v.approvals.length === 1;
@@ -222,16 +225,18 @@ test("4 cancel while waiting: cancelled, zero driver calls, nothing left waiting
   f.clean(done, after);
 }, 60_000);
 
-test("5 account not connected: waiting_for_account, then activate + resume proceeds to completed", async () => {
+test("5 absent account denies the captured run; activation permits a fresh admission", async () => {
   const f = await fixture({ scripts: { "MARK-5": [SEARCH] }, connect: [] });
   const created = await f.service.createTask(A, f.input("MARK-5"));
   const id = created.request.requestId;
-  const waiting = await f.until(id, (v) => v.status === "waiting_for_account");
+  const waiting = await f.until(id, (v) => v.status === "completed");
+  expect(JSON.stringify(await f.service.trace(A, id, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
   expect(f.driverCalls).toHaveLength(0);
   f.connect("dws");
   const current = await f.service.task(A, id);
-  await f.service.resumeTask(A, id, current.request.revision);
-  const done = await f.until(id, (v) => v.status === "completed");
+  await expect(f.service.resumeTask(A, id, current.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+  const fresh = await f.service.createTask(A, f.input("MARK-5"));
+  const done = await f.until(fresh.request.requestId, (v) => v.status === "completed");
   expect(f.driverCalls).toHaveLength(1);
   f.clean(waiting, done, f.modelResults("MARK-5"));
 }, 60_000);
@@ -402,7 +407,10 @@ test("11 cancel while waiting for input: cancelled, binding ended, slot fenced, 
   const after = await f.until(id, (v) => v.status === "cancelled");
   expect(after.approvals).toEqual([]);
   expect(after.question).toBeNull(); // cleared on finish
+  await f.until(id, () => f.side.runtimeSlotPhase(A, id) === "closed");
   expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+  expect(f.runtimeObservations).toEqual({ resolutions: 1, active: 0, statusWhileActive: 0 });
+  expect(f.side.snapshots().get(id)).toBeNull();
   await expect(f.service.replyTask(A, id, after.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
   await expect(f.service.replyTask(A, id, waiting.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
   expect(f.runResults).toHaveLength(1);
@@ -459,9 +467,10 @@ test("14 attention follows the status: reply, confirm, account, otherwise null",
   expect((await f.until(approve.request.requestId, waitingApproval)).attention).toBe("confirm");
   await f.service.cancelTask(A, approve.request.requestId);
   expect((await f.until(approve.request.requestId, (v) => v.status === "cancelled")).attention).toBeNull();
-  // disconnect is not available to the test; a fresh user without a connection waits for the account
+  // An uncaptured account is denied in this run; no pending account action is offered.
   const other = await f.service.createTask(B, f.input("MARK-C14", B));
-  expect((await f.until(other.request.requestId, (v) => v.status === "waiting_for_account", B)).attention).toBe("account");
+  expect((await f.until(other.request.requestId, (v) => v.status === "completed", B)).attention).toBeNull();
+  expect(JSON.stringify(await f.service.trace(B, other.request.requestId, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
   const statuses: PersonalTaskView["status"][] = ["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"];
   expect(statuses.map(taskAttention)).toEqual(["account", "confirm", "reply", null, null, null, null, null, null, null]);
   expect(statuses.map((s) => (["attention", "running", "done"] as const).filter((x) => taskMatchesFilter(s, x)))).toEqual([

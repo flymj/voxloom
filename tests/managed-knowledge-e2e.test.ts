@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -146,7 +147,7 @@ async function fixture() {
   cleanup.push(() => keys.forEach((key, i) => { if (saved[i] === undefined) delete process.env[key]; else process.env[key] = saved[i]; }));
   try {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-managed-e2e-")));
-    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    cleanup.push(() => removeAccountTestRoot(root));
     const paths = resolvePaths(join(root, "platform"), {});
     const registry = Registry.open(paths.registryDb); cleanup.push(() => registry.close());
     const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });

@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { agentRun } from "@aerie/agent-core";
@@ -30,7 +31,7 @@ afterEach(async () => {
   for (const k of killers.splice(0)) try { k(); } catch { /* gone */ }
   for (const rt of runtimes.splice(0)) await rt.shutdown();
   for (const s of stores.splice(0)) try { s.close(); } catch { /* closed */ }
-  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+  for (const r of roots.splice(0)) removeAccountTestRoot(r);
 });
 const rows = <T>(root: string, sql: string) => { const db = new Database(dbFile(root)); try { return db.query(sql).all() as T[]; } finally { db.close(); } };
 type Row = { os_pgid: number | null; os_start_fingerprint: string | null; os_boot_id: string | null; os_boot_time_ms: number | null; phase: string; supervisor_handle: string | null };
@@ -39,6 +40,7 @@ const evidenceRow = (root: string) => rows<Row>(root, "SELECT * FROM personal_pr
 /** Occupied claim with a spawned intent that recorded the given (synthetic) evidence, then a crash (store closed unacknowledged). */
 function crashed(evidence: PersonalProcessEvidence | null) {
   const root = tmp(); const store = open(root);
+  installAccountTestPlugin(store, A, "dws");
   const claim = store.claimProvider(A, "dws", "auth", NOW);
   const { generation } = store.beginCandidate(claim, "attempt-1", NOW);
   const intent = store.armCandidate(claim, "attempt-1", generation, NOW);
@@ -54,11 +56,11 @@ const recover = (root: string, d = deps(), dryRun = false) => runPersonalRecover
 const busy = (root: string) => { const s = open(root); try { s.claimProvider(A, "dws", "auth", NOW + 10); return false; } catch { return true; } finally { s.close(); stores.pop(); } };
 
 describe("schema v9", () => {
-  test("fresh database is v9 with nullable evidence columns", () => {
+  test("fresh database is v23 with nullable evidence columns", () => {
     const root = tmp(); open(root).accounts(A);
     const db = new Database(dbFile(root));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
       const columns = (db.query("PRAGMA table_info(personal_process_intents)").all() as Array<{ name: string; notnull: number }>);
       for (const name of ["os_pgid", "os_start_fingerprint", "os_boot_id", "os_boot_time_ms"]) expect(columns.find((c) => c.name === name)?.notnull).toBe(0);
     } finally { db.close(); }
@@ -67,11 +69,11 @@ describe("schema v9", () => {
   test("migrates an actual v6 database keeping rows, evidence NULL for old intents", () => {
     const { root } = crashed(synthetic());
     const db = new Database(dbFile(root));
-    db.exec("DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint;"
+    db.exec("DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint;"
       + "ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=6;");
     db.close();
     const migrated = open(root);
-    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 21 }]);
+    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 23 }]);
     expect(evidenceRow(root)).toMatchObject({ phase: "spawned", supervisor_handle: "supervisor-handle-0001", os_pgid: null, os_start_fingerprint: null, os_boot_id: null, os_boot_time_ms: null });
     expect(rows(root, "PRAGMA foreign_key_check")).toEqual([]);
     migrated.close(); stores.pop();
@@ -81,7 +83,7 @@ describe("schema v9", () => {
     expect(recover(root, deps({ bootTimeMs: () => LATER_BOOT })).code).toBe("recovered");
   });
 
-  test.each([22, 23, 99])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([24, 25, 99])("refuses schema version %s without clobbering the database", async (version) => {
     const { root } = crashed(null);
     const db = new Database(dbFile(root)); db.exec(`PRAGMA user_version=${version}`); db.close();
     const before = await Bun.file(dbFile(root)).bytes();
@@ -200,7 +202,8 @@ describe("real processes", () => {
     const store = open(root);
     const rt = createDwsProviderRuntime({ platformRoot: root, store, env: { VOXLOOM_DWS_BINARY: path, VOXLOOM_DWS_SHA256: sha(body) }, platform: "linux" });
     runtimes.push(rt);
-    const claim = store.claimProvider(A, "dws", "auth");
+    installAccountTestPlugin(store, A, "dws");
+  const claim = store.claimProvider(A, "dws", "auth");
     const { generation } = store.beginCandidate(claim, "fake-run");
     const intent = store.armCandidate(claim, "fake-run", generation);
     const dir = rt.dirs.ensureGenerationDir(A, "dws", generation);
@@ -228,7 +231,8 @@ describe("real processes", () => {
     const supervisor = { start: (o: Parameters<typeof service.start>[0]) => service.start(o), wait: () => new Promise<never>(() => {}),
       terminate: () => undefined, processGroupId: (id: string) => runtimeProcessGroupId(service, id) };
     const store = open(root);
-    const claim = store.claimProvider(A, "dws", "auth");
+    installAccountTestPlugin(store, A, "dws");
+  const claim = store.claimProvider(A, "dws", "auth");
     const { generation } = store.beginCandidate(claim, "crash-run");
     const intent = store.armCandidate(claim, "crash-run", generation);
     const host = new PersonalProcessHost({ store, supervisor, assertReady: () => {} });

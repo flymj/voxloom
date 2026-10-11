@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // S4-C: the PM-driven hang diagnosis from the A2A collaboration design §1, entirely local and in-process.
 // Four Agents (PM, Diag, Collect, Report), real RuntimeHost + PersonalToolsService + control store + artifact store; only the model is scripted.
 // Each scripted model picks agent_call.* / agent_artifacts.* by name from request.tool_schemas, one step per tool result seen so far.
@@ -85,7 +86,7 @@ const NOT_PERMITTED = /agent_artifact_not_permitted|没有权限/;
 // ---------------------------------------------------------------- fixture
 async function fixture(options: { scripts: Partial<Record<Name, Script>>; finals: Partial<Record<Name, Final>> }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "a2a-pm-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agents = {} as Record<Name, { agentId: string; revision: number }>;

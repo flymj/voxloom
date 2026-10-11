@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { plugin } from "./support/plugin-fixtures.ts";
 import { featureHarness, deferred, flush } from "./support/feature-harness.ts";
 import { harness, tick } from "./support/app-harness.ts";
 import { parseRoute, canonicalHash } from "../../src/admin/console/client/core/routes.ts";
@@ -59,16 +60,18 @@ test("late Key issuance and retained stale buttons cannot act after account swit
   expect(h.page.node.textContent).toBe(""); expect(h.page.node.querySelectorAll("input")).toHaveLength(0); expect(h.calls.filter(c => c.options?.method)).toHaveLength(1); expect(await h.page.beforeLeave()).toBe(true); h.dispose();
 });
 
-test("work accounts show real cached identity with unavailable commands and scrub retained rows", async () => {
-  const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => accounts());
-  await h.page.refresh(); expect(h.page.node.textContent).toContain("未连接"); expect(h.page.node.textContent).toContain("Work person"); expect(h.page.node.textContent).toContain("acode");
-  expect(h.page.node.querySelectorAll("button").filter((b: any) => /连接|检查/.test(b.textContent)).every((b: any) => b.disabled)).toBe(true);
+test("installed plugin list shows cached identity without issuing account commands and scrubs retained rows", async () => {
+  const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => accounts().map(account => ({...plugin(account.provider), account})));
+  await h.page.refresh(); expect(h.page.node.textContent).toContain("已安装"); expect(h.page.node.textContent).toContain("Work person");
+  expect(h.page.node.querySelectorAll(".plugin-row")).toHaveLength(2);
+  expect(h.calls.map(c => c.path)).toEqual(["/api/auth/v1/plugins"]);
+  expect(h.calls.some(c => c.options?.method)).toBe(false);
   const retained = h.page.node.querySelectorAll("*"); h.dispose(); expect(retained.every((n: any) => !n.textContent.includes("Work person"))).toBe(true);
 });
 
 for (const feature of [["personal-account/access-keys", "createAccessKeys"], ["personal-account/working-accounts", "createWorkingAccounts"], ["personal-tasks/index", "createPersonalTasksPage"]]) test(`operator ${feature[0]} makes no personal requests`, async () => {
   const h = await featureHarness("./features/" + feature[0] + ".ts", feature[1]!, async () => { throw new Error("must not call"); }, true);
-  await h.page.refresh(); expect(h.calls).toEqual([]); expect(h.page.node.textContent).toContain("平台模式"); h.dispose();
+  await h.page.refresh(); expect(h.calls).toEqual([]); if (feature[0] === "personal-account/working-accounts") expect(h.page.node.textContent).toBe(""); else expect(h.page.node.textContent).toContain("平台模式"); h.dispose();
 });
 
 async function tasksHarness(reply: (p: string) => Promise<unknown>, id?: string) {
@@ -130,8 +133,10 @@ test("task approval target/effect and selected external identity stay read-only 
 
 for (const status of ["not_connected", "connected", "expired", "revoking", "unsupported"]) test(`cached work account ${status} is not inferred from capability readiness`, async () => {
   const value = accounts(); value[0]!.state = status;
-  const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => value); await h.page.refresh();
-  expect(h.page.node.querySelectorAll(".account-state")[0]?.textContent).toContain(({ not_connected: "未连接", connected: "已连接", expired: "已过期", revoking: "撤销中", unsupported: "暂不支持" } as any)[status]); expect(h.calls).toHaveLength(1); h.dispose();
+  const h = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", async () => value.map(account => ({...plugin(account.provider), account}))); await h.page.refresh();
+  h.page.node.querySelectorAll(".plugin-row")[0].querySelector("button").click(); await flush();
+  expect(h.page.node.querySelector(".plugin-account-summary")?.textContent).toContain(({ not_connected: "尚未连接", connected: "已连接", expired: "账号已过期", revoking: "正在断开", unsupported: "暂不支持" } as any)[status]);
+  expect(h.calls.every(c => c.path === "/api/auth/v1/plugins" && !c.options?.method)).toBe(true); h.dispose();
 });
 
 for (const invalidation of ["operator", "dispose"]) test(`late owner task detail is scrubbed on ${invalidation}`, async () => {

@@ -67,7 +67,7 @@ test("isolated chat consumes embedded documents without tools or leaking its req
   }
 }, 15_000);
 
-test("isolated chat can read connected-account docs while its provider remains tool-free", async () => {
+test("isolated chat reads common account docs but refuses uninstalled provider docs while remaining tool-free", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-builtin-account-chat-")));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
@@ -80,8 +80,8 @@ test("isolated chat can read connected-account docs while its provider remains t
     }] })]);
     const system = body.messages[0]!.content;
     const loaded = system.includes('<builtin_document skill="voxloom-connected-accounts" path="SKILL.md">')
-      && system.includes('<builtin_document skill="voxloom-connected-accounts" path="references/github.md">')
-      && system.includes("gh ");
+      && !system.includes('<builtin_document skill="voxloom-connected-accounts" path="references/github.md">')
+      && system.includes("The requested builtin document is unavailable.");
     return streamed([loaded ? "账号指南已读取，仅提供说明。" : "账号说明未到达模型"]);
   } });
   let host: RuntimeHost | undefined;

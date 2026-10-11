@@ -198,6 +198,9 @@ interface Tracked {
   executionAttempted?: boolean;
   /** Original owner only; retained after business retirement until positive closure and reference release. */
   ownerLink?: PersonalExecutorLink;
+  /** Test-only in-process owner and exact execution settlement, never a newly resolved host. */
+  ownerRuntime?: PersonalRuntimePort;
+  inProcessExecution?: { settledParked: boolean };
   cleanupObservation?: Promise<void>;
   /** `#finish` ran: slot, approvals and maps are released. */
   retired: boolean;
@@ -1302,7 +1305,9 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** TEST ONLY path. Null: the request was revoked before a run could start. */
   async #runInProcess(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
-    const runtime = await this.#inProcess!.runtime();
+    const execution = { settledParked: false };
+    tracked.inProcessExecution = execution;
+    const runtime = tracked.ownerRuntime ??= await this.#inProcess!.runtime();
     if (this.#revoked(tracked)) return null;
     const request = this.#store.readRequest(tracked.userId, tracked.requestId);
     const captured=this.#store.snapshots().get(tracked.requestId);
@@ -1326,6 +1331,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
     }, onOutput: async (event) => { this.#pushOutput(tracked, event); await this.#drainProducer(tracked); },
       onEvent: (event) => { this.#noteSteps(tracked, tracked.projector.push(event)); this.#pushEnvelope(tracked, event); void this.#drainProducer(tracked); } });
+    execution.settledParked = result.waitingForInput === true && result.runtimeRunId === tracked.runtimeRunId;
     if(!result.waitingForInput && ["completed","failed","cancelled","partial","timeout"].includes(result.status)){tracked.runtimeClosureProven=true;this.#fenceTracked(tracked);}
     this.#noteSteps(tracked, tracked.projector.flush());
     await this.#drainProducer(tracked);
@@ -1761,7 +1767,25 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Cleanup-only observation through the original owner. A cached wait/error is never closure. */
   #observeRuntimeClosure(tracked:Tracked):void {
-    if(tracked.cleanupObservation || !tracked.ownerLink || tracked.runRef===null)return;
+    if(tracked.cleanupObservation)return;
+    if (tracked.ownerRuntime) {
+      const runtime = tracked.ownerRuntime, execution = tracked.inProcessExecution, runId = tracked.runtimeRunId;
+      if (!execution?.settledParked || runId === null || tracked.final === null || (!tracked.retired && !this.#revoked(tracked))) return;
+      tracked.cleanupObservation = (async () => {
+        try {
+          const status = await runtime.runStatus(runId);
+          if (tracked.ownerRuntime === runtime && tracked.inProcessExecution === execution && execution.settledParked
+            && tracked.runtimeRunId === runId && tracked.final !== null && (tracked.retired || this.#revoked(tracked))
+            && ["completed", "failed", "cancelled", "partial", "timeout"].includes(status)) {
+            tracked.runtimeClosureProven = true;
+            this.#retryCleanup(tracked);
+          }
+        } catch { /* Unknown status retains the original owner and resource references. */ }
+        finally { delete tracked.cleanupObservation; }
+      })();
+      return;
+    }
+    if(!tracked.ownerLink || tracked.runRef===null)return;
     const link=tracked.ownerLink,runRef=tracked.runRef;
     tracked.cleanupObservation=(async()=>{
       try{
@@ -1804,7 +1828,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       if (this.#inProcess !== null) {
         if (tracked.runtimeRunId === null) return;
-        await (await this.#inProcess.runtime()).cancelCodingTask({ runtimeRunId: tracked.runtimeRunId, operationId: `personal-cancel:${tracked.requestId}` });
+        await tracked.ownerRuntime?.cancelCodingTask({ runtimeRunId: tracked.runtimeRunId, operationId: `personal-cancel:${tracked.requestId}` });
       } else {
         if (tracked.runRef === null) return;
         await tracked.ownerLink?.cancelRun(tracked.runRef);

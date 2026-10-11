@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,7 +19,7 @@ afterEach(async () => {
 });
 
 function temporaryRoot() {
-  const root = mkdtempSync(join(tmpdir(), "voxloom-workbench-origin-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-workbench-origin-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }

@@ -1,3 +1,5 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { bootstrapBuiltinPlugins } from "../src/plugins/builtin-packages.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -25,7 +27,7 @@ const runtimes: Array<{ shutdown(): Promise<void> }> = [];
 afterEach(async () => {
   for (const runtime of runtimes.splice(0)) await runtime.shutdown();
   for (const store of stores.splice(0)) store.close();
-  for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of roots.splice(0)) removeAccountTestRoot(path);
 });
 
 /** FAKE DWS. Mode comes from the `mode` file next to it; every call's argv is appended to argv.log. */
@@ -67,6 +69,8 @@ function fixture(options: { configured?: boolean; lifetimeMs?: { read?: number; 
   const sha = createHash("sha256").update(fakeScript(fake)).digest("hex");
   const env: Record<string, string> = options.configured === false ? {} : { VOXLOOM_DWS_BINARY: binary, VOXLOOM_DWS_SHA256: sha };
   const store = PersonalControlStore.open(root, { isUserEnabled: () => true }); stores.push(store);
+  bootstrapBuiltinPlugins(store, { VOXLOOM_DWS_BINARY: binary, VOXLOOM_DWS_SHA256: sha });
+  store.installations().setInstalled(USER, "dws", { installed: true, expectedRevision: 0, idempotencyKey: randomUUID() });
   // Connected DWS account at generation G with an identity, and its credential directory.
   const claim = store.claimProvider(USER, "dws", "auth");
   const attempt = randomUUID(); const candidate = store.beginCandidate(claim, attempt);

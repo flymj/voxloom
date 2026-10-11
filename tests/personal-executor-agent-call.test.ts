@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // H6: agent_call and agent_artifacts through the REAL `voxloom agent-executor` child (same uid, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK=1).
 // REAL pieces: PersonalToolsService (with agentCalls/agentArtifacts) + PersonalControlStore + parent port + executor link server + LLM proxy
 // and the executor child with its embedded Runtime. Only the upstream model (behind the real proxy) is scripted.
@@ -37,7 +38,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } }
   hostStarts?.mockRestore(); hostStarts = null;
 });
-const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 
 const AGENT_NAMES = ["ALPHA", "BETA"] as const;
 type AgentName = (typeof AGENT_NAMES)[number];
@@ -150,6 +151,7 @@ async function fixture() {
   }
 
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  installAccountTestPlugin(side, USER, "dws");
   const claim = side.claimProvider(USER, "dws", "auth");
   const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
   side.activateCandidate(claim, attempt, candidate.generation, identity, [{ id: "dws", ready: true, reason: null }]);

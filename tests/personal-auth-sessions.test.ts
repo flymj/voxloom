@@ -20,7 +20,10 @@ function open(path: string, enabled = () => true) {
 }
 function fixture() {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "personal-auth-sessions-"))); roots.push(path);
-  return { path, store: open(path) };
+  const store = open(path);
+  installAccountTestPlugin(store, A, "dws");
+  installAccountTestPlugin(store, B, "dws");
+  return { path, store };
 }
 const dbFile = (path: string) => join(path, "control/personal-tools.sqlite");
 function denied(fn: () => unknown, code: PersonalControlError["code"] = "CONFLICT") {
@@ -42,11 +45,11 @@ function connect(store: PersonalControlStore) {
 }
 
 describe("auth session fence schema", () => {
-  test("fresh database is v9 with the session table and no output-shaped columns", () => {
+  test("fresh database is v23 with the session table and no output-shaped columns", () => {
     const { path, store } = fixture(); store.accounts(A);
     const db = new Database(dbFile(path));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
       const columns = (db.query("PRAGMA table_info(personal_auth_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
       expect(columns).toEqual(expect.arrayContaining(["session_id", "user_id", "provider", "attempt_id", "generation", "ticket", "status", "deadline", "revision"]));
       expect(columns.filter((c) => /url|challenge|output|stderr|stdout|token|secret/.test(c))).toEqual([]);
@@ -58,17 +61,19 @@ describe("auth session fence schema", () => {
     const generation = connect(store);
     store.close(); stores.pop();
     const db = new Database(dbFile(path));
-    db.exec("DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=5;");
+    db.exec("DROP TRIGGER personal_capture_eligibility_immutable; DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind; DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert; DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer; ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible; ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id; ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket; ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id; DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=5;");
     db.close();
     const reopened = open(path);
     const check = new Database(dbFile(path));
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_auth_sessions'").all()).toHaveLength(1);
       expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { check.close(); }
     const dws = reopened.accounts(A).find((a) => a.provider === "dws")!;
     expect(dws).toMatchObject({ state: "connected", generation, identity });
+    // Restore deployment after the synthetic downgrade removed its registry tables.
+    installAccountTestPlugin(reopened, A, "dws");
     // The migrated database is usable and reopening is idempotent.
     expect(reopened.reserveAuthSession(A, "dws", 60_000, NOW).session.status).toBe("active");
   });

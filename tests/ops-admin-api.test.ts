@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -30,7 +31,7 @@ function profile(targetId = "host-a") {
 }
 function root() {
   const value = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-ops-api-")));
-  cleanup.push(() => rmSync(value, { recursive: true, force: true }));
+  cleanup.push(() => removeAccountTestRoot(value));
   return value;
 }
 type Call = (path: string, method?: string, body?: unknown, headers?: Record<string, string | null>) => Promise<Response>;

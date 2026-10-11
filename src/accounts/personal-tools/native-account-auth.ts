@@ -3,14 +3,10 @@ import { PluginCommandHost } from '../../plugins/command-host.ts';
 import type { DwsInflightRegistry } from './dws-inflight.ts';
 import { PluginAccountHost } from '../../plugins/account-host.ts';
 import type { PluginAuthSessionView } from '../../plugins/auth-contract.ts';
-import { parseA1Identity } from '../../../plugins/a1/auth/adapter.ts';
-import { parseGithubIdentity, parseGithubCode } from '../../../plugins/github/auth/adapter.ts';
 import type { PersonalControlStore } from './control-store.ts';
 import { fail } from './control-validation.ts';
 import type { PersonalAuthSessionView } from './http-contract.ts';
 import type { NativeAccountProvider, NativeAccountRuntime } from './native-account-runtime.ts';
-export function parseNativeIdentity(provider: NativeAccountProvider, output: string) { return provider === 'a1' ? parseA1Identity(output) : parseGithubIdentity(output); }
-export function parseGithubPrompt(output: string): PersonalAuthSessionView['step'] { const code = parseGithubCode(output); return code ? { kind: 'github_device', verificationUrl: 'https://github.com/login/device', userCode: code } : null; }
 function legacy(view: PluginAuthSessionView): PersonalAuthSessionView {
     const step = view.step;
     return { sessionId: view.sessionId, provider: view.pluginId, expiresAt: view.expiresAt, errorCode: view.errorCode, status: view.status,

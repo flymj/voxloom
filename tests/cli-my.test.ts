@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await s
 
 async function fixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-account-console-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
@@ -67,7 +68,7 @@ const PASSWORD = "Account-password-123";
 async function cli() {
   const f = await fixture();
   const cliRoot = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-my-"));
-  cleanups.push(() => rmSync(cliRoot, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(cliRoot));
   const paths = resolvePaths(join(cliRoot, "data"));
   const my = (args: string[], extra: { json?: boolean; stdin?: string } = {}) =>
     runMy(args, { paths, json: extra.json ?? false, stdin: async () => extra.stdin ?? "" });
@@ -251,7 +252,7 @@ test("confirmation_required exits 3 with --ack keys; redirects are refused; task
 
 test("credential store keeps one cli-session entry per origin and redacts the session secret", () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-session-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const store = CredentialStore.open(join(root, "credentials.json"));
   const value = JSON.stringify({ schemaVersion: 1, origin: "http://127.0.0.1:1", accountId: "a", username: "u", expiresAt: 1, secret: "s".repeat(43) });
   expect(store.putCliSession("http://127.0.0.1:1", value)).toBe(1);
@@ -272,7 +273,7 @@ test("canonical origin rules and the my entry point in runCli", async () => {
   expect((await runCli(["help"])).stdout).toContain("voxloom my login --server URL --username USER [--password-stdin]");
 
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-cli-my-entry-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const result = await runCli(["--data-dir", join(root, "data"), "my", "team", "list"]);
   expect(result.code).toBe(2);
   expect(result.stderr).toContain("尚未登录");

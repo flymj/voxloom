@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "../helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { cp, mkdir, writeFile } from "node:fs/promises";
@@ -25,7 +26,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 async function fixture(noLocalModels = false) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-ui-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-ui-"))); cleanups.push(() => removeAccountTestRoot(root));
   const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, qcaReadiness: async () => qcaReady, runtimeConfig: async method => method === "runtime.config.get"
     ? { config: { providers: {}, catalog: noLocalModels ? {} : { "fixture:model": { provider: "fixture", model: "model" } } } }
     : method === "runtime.config.coding_models" ? { models: [] } : { ok: true } });
@@ -190,7 +191,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
       await cp(resolve(import.meta.dir, "../../src/admin/console/client"), client, { recursive: true });
       await writeFile(join(client, "entry.ts"), 'import { createAgentEditor } from "./features/agents/view.ts"; Object.assign(window, { createAgentEditor });');
       return (await buildConsoleBundle(root)).js;
-    } finally { rmSync(root, { recursive: true, force: true }); }
+    } finally { removeAccountTestRoot(root); }
   })();
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new TestNode(tag.toUpperCase(), document);

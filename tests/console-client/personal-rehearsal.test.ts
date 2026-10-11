@@ -113,18 +113,18 @@ describe("我的账号", () => {
     const h = await featureHarness("./features/personal-account/resources.ts", "createPersonalResourcesPage", async (path) => {
       if (path === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: true, braveApiKeyConfigured: false };
       if (path === "/api/auth/v1/tokens") return { tokens: [] };
-      if (path === "/api/auth/v1/personal-accounts") return ["a1", "dws"].map(p => account(p, rehearsal ? { rehearsal: true } : {}));
+      if (path === "/api/auth/v1/plugins") return [];
       if (path === "/api/auth/v1/dingtalk") return { challenge: null, bindings: [] };
       throw new Error("Unexpected request " + path);
     }, false);
     await h.page.refresh(); await flush();
     return h;
   }
-  test("rehearsal: banner plus the explanation that DWS needs no connection, and no connect button", async () => {
+  test("the resources page uses the plugin marketplace and does not infer rehearsal from legacy account rows", async () => {
     const h = await page(true);
-    expect(cls(h, "rehearsal-banner")).toHaveLength(1);
-    expect(text(h)).toContain(BANNER);
-    expect(text(h)).toContain("演练模式下无需连接 DWS");
+    expect(cls(h, "rehearsal-banner")).toHaveLength(0);
+    expect(text(h)).toContain("插件市场");
+    expect(text(h)).not.toContain("演练模式下无需连接 DWS");
     expect(h.page.node.querySelectorAll("button").some((b: any) => /连接/.test(b.textContent) && !/重新读取/.test(b.textContent))).toBe(false);
   });
   test("not rehearsal: no banner and the page is as before", async () => {

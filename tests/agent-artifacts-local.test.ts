@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // S4-F: agent_artifacts end to end (parent side) on the agent_call fixture. Real in-process RuntimeHost + PersonalToolsService + real control store; only the model is scripted.
 // The fake model picks the agent_call.* tool from request.tool_schemas, one scripted step per tool result seen so far.
 import { afterEach, expect, test } from "bun:test";
@@ -43,7 +44,7 @@ const callIdOf = (results: string[]): string => {
 
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-local-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agents = {} as Record<Name, { agentId: string; revision: number }>;

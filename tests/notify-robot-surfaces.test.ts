@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,7 +22,7 @@ const stops: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   for (const stop of stops.splice(0)) await stop();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeAccountTestRoot(root);
   delete process.env.VOXLOOM_ROBOT_WEBHOOK;
   delete process.env.VOXLOOM_ROBOT_SECRET;
 });

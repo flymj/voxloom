@@ -242,3 +242,34 @@ test("an overlong ambiguous prefix is suppressed with a bounded failure", async 
     } })).toBe("请重试");
   expect(deltas).toEqual(["请重试"]);
 });
+
+test.each(["predicate", "signal"] as const)("completion rejection after trusted %s cancellation returns null after settlement", async (kind) => {
+  let cancelled = false;
+  const controller = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const deltas: string[] = [];
+  let settled = false;
+  const result = completeBuiltinChat({ systemPrompt: "Agent", skills, cancelled: () => cancelled,
+    signal: controller.signal, read: () => null, onDelta: delta => { deltas.push(delta); },
+    complete: async ({ onDelta }) => {
+      entered.resolve(); await release.promise;
+      onDelta("late output"); throw new Error("provider cancelled");
+    },
+  }).finally(() => { settled = true; });
+  await entered.promise;
+  if (kind === "predicate") cancelled = true; else controller.abort();
+  await Promise.resolve();
+  expect(settled).toBe(false);
+  release.resolve();
+  expect(await result).toBeNull();
+  expect(deltas).toEqual([]);
+});
+
+test("ordinary provider errors still reject Chat completion", async () => {
+  const error = new Error("provider failure");
+  await expect(completeBuiltinChat({ systemPrompt: "Agent", skills, cancelled: () => false,
+    signal: new AbortController().signal, read: () => null, onDelta: () => {},
+    complete: async () => { throw error; },
+  })).rejects.toBe(error);
+});

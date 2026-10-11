@@ -187,16 +187,15 @@ describe("authorization seam", () => {
     expect(() => rehearsalInReal.admit()).toThrow();
   });
 
-  test("the port flag alone is not enough: a normal store plus rehearsal port still waits for an account on a real request", async () => {
+  test("the port flag alone cannot bypass an absent captured account on a real request", async () => {
     const s = setup({ storeRehearsal: false, portRehearsal: true, source: "real" });
     const f = wire(s, true);
     let settled = false;
     const pre = f.port.authorize(f.binding, f.ctx("x1"), READ, "pre").then((d) => { settled = true; return d; });
     await flush(); await flush();
-    expect(settled).toBe(false);
-    expect(f.parent.waiters.pending(f.requestId)).toBe("waiting_for_account");
-    f.parent.waiters.rejectAll(f.requestId, "personal_request_revoked");
-    expect(await pre).toEqual({ status: "deny", code: "personal_request_revoked" });
+    expect(settled).toBe(true);
+    expect(f.parent.waiters.pending(f.requestId)).toBeNull();
+    expect(await pre).toEqual({ status: "deny", code: "personal_authority_changed" });
     expect(f.spied).toHaveLength(0);
   });
 
