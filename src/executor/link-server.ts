@@ -776,6 +776,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       async handler(p, ctx) {
         const entry = lookup(session, p.runRef);
         if (!entry || entry.refused || entry.bound === null) throw new Error("personal_binding_invalid");
+        // A plugin-aware run must use its captured binding route, even if the executor calls the old RPC.
+        if (entry.plugins !== null) throw new Error("personal_native_cli_failed");
         if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new Error("personal_native_cli_failed");
         if (options.nativeCli === undefined) throw new Error("personal_native_cli_failed");
         try {
