@@ -3,6 +3,7 @@ import type { PluginAuthSessionView } from '../../plugins/auth-contract.ts';
 import { parseA1Identity } from '../../../plugins/a1/auth/adapter.ts';
 import { parseGithubIdentity, parseGithubCode } from '../../../plugins/github/auth/adapter.ts';
 import type { PersonalControlStore } from './control-store.ts';
+import { fail } from './control-validation.ts';
 import type { PersonalAuthSessionView } from './http-contract.ts';
 import type { NativeAccountProvider, NativeAccountRuntime } from './native-account-runtime.ts';
 export function parseNativeIdentity(provider: NativeAccountProvider, output: string) { return provider === 'a1' ? parseA1Identity(output) : parseGithubIdentity(output); }
@@ -22,9 +23,9 @@ export class NativeAccountLifecycle {
     runtimeView() { return this.runtime.readiness(); }
     async authorize(user: string) { return legacy(await this.host.authorize(user, this.provider)); }
     authSession(user: string, id: string) { const view = this.host.session(user, id); if (view.pluginId !== this.provider)
-        throw Error('Not found'); return legacy(view); }
+        fail('NOT_FOUND'); return legacy(view); }
     async callback(user: string, id: string, value: string) { const view = this.host.session(user, id); if (view.pluginId !== this.provider || !view.step)
-        throw Error('Conflict'); await this.host.submitInput(user, id, view.step.id, view.step.revision, value); await this.host.joinInputCompletion(user, id); return this.authSession(user, id); }
+        fail('CONFLICT'); await this.host.submitInput(user, id, view.step.id, view.step.revision, value); await this.host.joinInputCompletion(user, id); return this.authSession(user, id); }
     async cancelAuth(user: string, id: string) { this.authSession(user, id); await this.host.cancel(user, id); }
     check(user: string) { return this.host.check(user, this.provider); }
     revoke(user: string) { return this.host.revoke(user, this.provider); }

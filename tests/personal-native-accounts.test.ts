@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, readdirSync, rmSync, statSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { PersonalControlError, PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
 import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/credential-dirs.ts";
 
@@ -137,13 +137,31 @@ test("a1 callback is owner-bound, once-only, and cancellation closes the native 
     await expect(f.lifecycle.callback(user, session.sessionId, `${redirect}?state=wrong&code=fixture-code`)).rejects.toThrow();
     expect(calls).toBe(0);
     await f.lifecycle.callback(user, session.sessionId, callback);
-    await expect(f.lifecycle.callback(user, session.sessionId, callback)).rejects.toThrow();
+    const replay = f.lifecycle.callback(user, session.sessionId, callback);
+    await expect(replay).rejects.toBeInstanceOf(PersonalControlError);
+    await expect(replay).rejects.toMatchObject({ code: "CONFLICT" });
     expect(calls).toBe(1);
     await f.lifecycle.cancelAuth(user, session.sessionId);
     expect(f.store.hasUnreleasedProviderClaim(user, "a1")).toBe(false);
     expect(f.lifecycle.authSession(user, session.sessionId).status).toBe("cancelled");
     await expect(f.lifecycle.callback(user, session.sessionId, callback)).rejects.toThrow();
   } finally { server.stop(true); await f.lifecycle.drain(); }
+});
+test("native facade rejects another provider's session with typed control errors", async () => {
+  const f = await nativeFixture("github", "exit 0\n");
+  const runtime = createNativeAccountRuntime({ platformRoot: f.root, store: f.store, provider: "a1", env: {} });
+  const a1 = new NativeAccountLifecycle(f.store, runtime);
+  try {
+    const user = randomUUID(); f.install(user);
+    const { session } = f.store.reserveAuthSession(user, "github", 60_000);
+    let error: unknown;
+    try { a1.authSession(user, session.sessionId); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(PersonalControlError);
+    expect(error).toMatchObject({ code: "NOT_FOUND" });
+    const callback = a1.callback(user, session.sessionId, "unused");
+    await expect(callback).rejects.toBeInstanceOf(PersonalControlError);
+    await expect(callback).rejects.toMatchObject({ code: "CONFLICT" });
+  } finally { await a1.drain(); await f.lifecycle.drain(); }
 });
 test("expired a1 authorization cannot forward a callback", async () => {
   const query = new URLSearchParams({ client_id: "fixture", code_challenge: "a".repeat(43), code_challenge_method: "S256", redirect_uri: "http://127.0.0.1:12345/callback", response_type: "code", scope: "fixture", state: "fixture-state" });
