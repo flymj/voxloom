@@ -21,12 +21,12 @@
 | 4 统一认证与 a1/GitHub | 已完成，独立审阅通过；488 项测试通过，修复后的 40 项针对性测试通过 |
 | 5 DWS 与三个 builtin 包 | 已完成，独立审阅与修复复核通过；88 项相关测试通过 |
 | 6 运行快照 | 已完成，独立审阅与 3 处问题的修复复核通过；专项与真实执行器连接测试通过 |
-| 13 Runtime 命令路径 | 实现已提交且独立审阅通过；85 项专项测试通过，完整测试 8514 通过、3 失败；已接入干净依赖且 1009 个包文件一致，待实际宿主接线验证；保留完整测试的不确定性 |
-| 7 执行器资源与命令传输 | 资料传输与 Skill 投影已提交并通过独立审阅，23 项测试通过；资料模块已合入，前置依赖已就绪；正在实施完整接线 |
-| 8 common 与执行权限 | 已完成入口梳理，待实施 |
-| 9 市场 API 与兼容 | 独立 API 及多行配置修复已通过审阅，82 项相关测试通过；生产接线待第 8 步 |
-| 10 紧凑市场界面 | 页面、布局与多行配置修复已通过审阅，42 项测试与构建通过；真实后端联调待第 9 步 |
-| 11 编译交付与完整验收 | 待端到端接线完成 |
+| 13 Runtime 命令路径 | 独立审阅通过；干净依赖 1009 个文件一致，实际宿主端口已验证；完整测试 8514 通过、3 失败，保留该不确定性 |
+| 7 执行器资源与命令传输 | 完整接线已提交，真实 Runtime、第四插件命令、暂停回复与生命周期专项通过；独立审阅中 |
+| 8 common 与执行权限 | 接口与实施准备完成，待第 7 步审阅通过后接入 |
+| 9 市场 API 与兼容 | 独立 API 已审阅，生产接线准备完成；实际接入待第 8 步 |
+| 10 紧凑市场界面 | 页面已审阅，42 项测试与构建通过；新版多行保存、冲突草稿和桌面/窄屏已实测，真实后端联调待第 9 步 |
+| 11 编译交付与完整验收 | 管理员与隐藏产品说明已合入并审阅，12 项说明测试通过；完整验收待接线完成 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
 
@@ -338,8 +338,9 @@
   ```
 - [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-runtime-awareness.test.ts`。
 - [ ] **Step 3 — 替换资料供给。** Runtime coding 的全量 `#defaultProviderSkillRoots()` 注入改为本轮安装范围；Chat 的 `completeBuiltinChat` 同时提供 core builtin 和受限插件读取；现有 Agent 自选 Skills 列表不写入插件。保留 `pluginId:skillName` 的来源映射，不能用未限定名称静默替换。匿名普通对话无个人插件状态，Aerie/远端未确认资料时明确不可读/不可执行，不声称本机目录已部署。
-- Chat 的插件正文读取采用有界异步 reader 并传递取消；agent-run/self-context 的状态来自本轮快照，不再根据全局目录存在推断。guest 路径保留 core builtin 且无个人插件状态。固定群资源与发起人个人授权分开。除 nativeCli 外，旧 voxloom.personal-actions 的授权、执行、pre/post/replay、进程内和 HTTP 路径均在 hold/operation/driver 前验证同一捕获权限；不新增另一套业务动作目录。
+- Chat 的插件正文读取采用有界异步 reader 并传递取消；每篇正文最多 256 KiB、当前对话累计 512 KiB，超限显示不可用而非截断；保留既有四篇、两轮及请求边界。可信 prepared 资料映射通过 host-only 上下文供 reader 使用，不新增 wire 路径或当前注册表回退。agent-run/self-context 的状态来自本轮快照，不再根据全局目录存在推断。guest 路径保留 core builtin 且无个人插件状态。固定群资源与发起人个人授权分开。除 nativeCli 外，旧 voxloom.personal-actions 的授权、执行、pre/post/replay、进程内和 HTTP 路径均在 hold/operation/driver 前验证同一捕获权限；不新增另一套业务动作目录。
 - [ ] **Step 4 — 接通调用并封闭兼容入口。** 父宿主解析 bindingId，核对 snapshot 的安装代次、账号 generation/身份、固定资产、当前权限和 `#nativeBridgeRefusal` 后才 claim/arm/spawn。`personal.nativeCli`、`personal.authorize`、`personal.execute` 及旧 HTTP 入口全部通过同一核验；旧运行无可证明安装授权则拒绝，不临时捕获新授权。状态刷新只更新状态，不补发命令。授权失败不走 PATH；已启动命令取消返回真实的 cancelled/cleanup_pending。
+- 依据设计 §13，旧执行器只保留已证明兼容的原有 builtin 路由；无需其无法提供的新通用准备回执，但仍核验捕获的安装代次、账号、固定资产、bridge、consumer 和原操作授权。通用插件路径始终要求协商和当前准备，不允许调用方选择兼容分支或回退任意插件。HTTP 验证覆盖现有任务 resume/reply/approval 的下游共同权限门槛，不创建不存在的 business execute HTTP 端点。
 - 无认证验收使用一个真实 registry/install/snapshot 和固定本机执行路径的 `auth: null` 命令包：无已连接账号且捕获代次保持 null 时监督执行成功；arm 前卸载零 spawn，重装不能恢复旧授权，确认关闭后清理 workspace/claim/引用。对照验证需要认证但原先捕获 null 的包在后来登录后仍拒绝，证明不是绕过账号检查。
 - [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/connected-account-awareness.test.ts tests/agent-awareness.test.ts tests/runtime-builtin-chat-protocol.test.ts tests/personal-native-cli.test.ts tests/personal-default-provider-skills.test.ts tests/host-skills-bundle.test.ts`；分别验证卸载、重装、断开、账户换代、全局升级、共享所有者不同、core builtin 仍可用。
 - [ ] **Step 6 — 提交本任务。** 暂存本任务文件/变更块；提交 `feat(plugins): supply common skills and enforce run grants`。
@@ -398,7 +399,7 @@
 
 ## Task 11: 第四插件闭环、编译交付与完整验收
 
-**Files:** Create `tests/fixtures/plugins/echo-work/plugin.json`, `auth/adapter.ts`, `commands/adapter.ts`, `skills/usage/SKILL.md`, `cli/echo-work.ts`（均位于该 fixture 包下）, `tests/plugin-marketplace-e2e.test.ts`, `tests/plugin-compiled.test.ts`, `docs/plugins/README.md`; Modify `scripts/build-plugin-packages.ts`, `scripts/build.ts`, `scripts/smoke-compiled.ts`, `skills/voxloom-product-guide/references/configuration.md`; Test 全套仓库测试。
+**Files:** Create `tests/fixtures/plugins/echo-work/plugin.json`, `auth/adapter.ts`, `commands/adapter.ts`, `skills/usage/SKILL.md`, `cli/echo-work.ts`（均位于该 fixture 包下）, `tests/plugin-marketplace-e2e.test.ts`, `tests/plugin-compiled.test.ts`, `docs/plugins/README.md`; Modify `scripts/build-plugin-packages.ts`, `scripts/build.ts`, `scripts/smoke-compiled.ts`, `skills/voxloom-product-guide/references/configuration.md`、`skills/voxloom-product-guide/SKILL.md`（纠正旧固定三插件摘要）; Test 全套仓库测试。
 
 **Interfaces:** 复用任务 1–10 的包、CLI、HTTP、认证、resource preparation 与 command binding；测试包使用 ID `echo-work`、alias `echo-work`、Skill `echo-work:usage`。模拟认证不访问外网、不读真实账号；初版命令 `whoami` / `echo`，第二版本增加 `summarize`，宿主源码不随新子命令变化。
 
