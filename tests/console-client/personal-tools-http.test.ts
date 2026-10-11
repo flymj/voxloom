@@ -1,16 +1,23 @@
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdminConsole } from "../../src/admin/console-server.ts";
 import { resolvePaths } from "../../src/config/paths.ts";
 import { Registry } from "../../src/storage/registry.ts";
+import { PersonalControlStore } from "../../src/accounts/personal-tools/control-store.ts";
+import type { PluginCatalogItem } from "../../src/accounts/personal-tools/plugin-http-contract.ts";
+import type { PluginAuthSessionView } from "../../src/plugins/auth-contract.ts";
+import { PluginRegistry } from "../../src/plugins/registry.ts";
+import { pathToFileURL } from "node:url";
+import { writePluginPackage } from "../helpers/plugin-package.ts";
+import { removeAccountTestRoot } from "../helpers/plugin-account.ts";
 import { featureHarness } from "./support/feature-harness.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-client-http-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-client-http-"))); cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root, {}), registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
   const alice = await accounts.register({ username: "alice", password: "Temporary-account-password", invitationCode: invitation.code });
@@ -18,10 +25,11 @@ async function fixture() {
   const tenantRoot = join(root, "users", alice.user.userId); mkdirSync(tenantRoot, { recursive: true, mode: 0o700 });
   const tenant = Registry.open(join(tenantRoot, "registry.sqlite")); cleanups.push(() => tenant.close());
   const agent = tenant.createAgent({ displayName: "Personal assistant", modelId: "local:model", pzoneAccess: "off" });
-  const host = await startAdminConsole({ paths, port: 0, token: "temporary-test-operator", personalTaskPolicy: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), accountWorkers: { ensure: async () => { throw new Error("Personal calls must stay in parent"); }, reconcile: async () => {}, close: async () => {} } }); cleanups.push(() => host.stop());
-  const call = (session: typeof alice, path: string, options?: any) => fetch(host.origin + path, { method: options?.method || "GET", headers: { cookie: "voxloom_session=" + session.sessionToken, "x-voxloom-account-id": session.user.userId, origin: host.origin, "content-type": "application/json" }, ...(options?.body === undefined ? {} : { body: JSON.stringify(options.body) }) });
+  let workerCalls = 0;
+  const host = await startAdminConsole({ paths, port: 0, token: "temporary-test-operator", personalRehearsal: false, personalTaskPolicy: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), accountWorkers: { ensure: async () => { workerCalls++; throw new Error("Personal calls must stay in parent"); }, reconcile: async () => {}, close: async () => {} } }); cleanups.push(() => host.stop());
+  const call = (session: typeof alice, path: string, options?: any) => fetch(host.origin + path, { method: options?.method || "GET", headers: { cookie: "voxloom_session=" + session.sessionToken, "x-voxloom-account-id": session.user.userId, origin: host.origin, "content-type": "application/json", ...options?.headers }, ...(options?.body === undefined ? {} : { body: JSON.stringify(options.body) }) });
   const request = (session: typeof alice) => async (path: string, options?: any) => { const reply = await call(session, path, options); if (!reply.ok) throw new Error("Private HTTP request rejected"); return reply.status === 204 ? undefined : await reply.json(); };
-  return { accounts, alice, bob, host, agent, call, request };
+  return { root, accounts, alice, bob, host, agent, call, request, workerCalls: () => workerCalls };
 }
 async function until(check: () => boolean) { for (let i = 0; i < 200; i++) { if (check()) return; await Bun.sleep(5); } throw new Error("Client event did not settle"); }
 test("bundled Key buttons issue/read/verify/revoke through real parent HTTP and clear retained one-time control", async () => {
@@ -45,4 +53,241 @@ test("bundled private list/detail reload real persisted owner request while fore
   }
   const foreign = await f.call(f.bob, path + "/" + id), missing = await f.call(f.bob, path + "/" + randomUUID()); expect(foreign.status).toBe(404); expect(missing.status).toBe(404); expect(await foreign.json()).toEqual(await missing.json());
   const work = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", f.request(f.alice), false, [], f.alice.user.userId); await work.page.refresh(); expect(work.page.node.querySelectorAll(".account-row")).toHaveLength(2); expect(work.page.node.textContent).toContain("未连接"); expect(work.calls.every(c => !c.options?.method)).toBe(true); work.dispose();
+});
+
+/** Real parent composition; the package adapter has local input only and never starts a process or network login. */
+async function marketplaceFixture() {
+  const keys = ["VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_REHEARSAL"] as const;
+  const previous = keys.map(key => process.env[key]);
+  for (const key of keys) delete process.env[key];
+  cleanups.push(() => keys.forEach((key, index) => {
+    const value = previous[index];
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }));
+  const f = await fixture();
+  const store = PersonalControlStore.open(f.root, { isUserEnabled: user => f.accounts.getUser(user)?.enabled === true });
+  cleanups.push(() => store.close());
+  const plugins = new PluginRegistry(store.plugins());
+  async function add(pluginId: string, version = "1.0.0") {
+    const device = pluginId === "github";
+    const adapter = `
+export let loginCount = 0;
+const identity = { subjectId: 'local-fixture', displayName: 'Local fixture', organizationId: null };
+export function createAuthAdapter() { return {
+  async login(ctx) {
+    loginCount++;
+    const step = ctx.publishStep(${device
+      ? "{ kind: 'device_code', verificationUrl: 'https://github.com/login/device', userCode: 'ABCD-EFGH', expiresAt: ctx.deadline }"
+      : "{ kind: 'browser_authorization', authorizationUrl: 'https://example.com/local-auth', acceptsCallback: true, expiresAt: ctx.deadline }"});
+    await ctx.consumeInput(step.id, step.revision, value => { if (value !== 'local-confirm') throw Error('Invalid local input'); });
+    await ctx.credentials.writeText('identity.txt', 'local-fixture');
+    return identity;
+  },
+  async check(ctx) {
+    if (await ctx.credentials.readText('identity.txt') !== 'local-fixture') throw Error('Missing local identity');
+    return { status: 'verified', identity, capabilities: [{ id: '${pluginId}', ready: true, reason: null }] };
+  },
+  async disconnect() { return { providerRevoked: false }; }
+}; }
+`;
+    const source = writePluginPackage(f.root, { id: pluginId, version, files: { "auth/adapter.ts": adapter } });
+    const manifest = join(source, "plugin.json"), definition = JSON.parse(readFileSync(manifest, "utf8"));
+    definition.display = { name: `${pluginId} ${version}`, description: "Local package\nSecond paragraph", icon: "package" };
+    definition.configFields = [{ key: "notes", type: "text", label: "Notes", required: false, default: "first\nsecond\tcolumn\r\nlast" }];
+    definition.capabilities = [pluginId];
+    definition.auth = { adapter: "auth/adapter.ts", kinds: [device ? "device_code" : "browser_authorization"], allowedAuthorizationOrigins: [device ? "https://github.com" : "https://example.com"] };
+    const active = store.plugins().active(pluginId);
+    if (active?.version && active.digest) {
+      definition.credentialFormat = store.plugins().version({ pluginId, version: active.version, digest: active.digest }).pkg.definition.credentialFormat;
+    }
+    writeFileSync(manifest, JSON.stringify(definition));
+    const pkg = await plugins.installDirectory(source);
+    await plugins.activate(pkg.ref, active?.revision ?? 0);
+    const module = await import(pathToFileURL(join(pkg.root, "auth/adapter.ts")).href) as { loginCount: number };
+    return { pkg, loginCount: () => module.loginCount };
+  }
+  const fourth = await add("fourth");
+  return { ...f, store, plugins, add, fourth };
+}
+type MarketplaceFixture = Awaited<ReturnType<typeof marketplaceFixture>>;
+type OwnerSession = MarketplaceFixture["alice"];
+const PLUGINS = "/api/auth/v1/plugins";
+const PLUGIN_SESSIONS = "/api/auth/v1/plugin-auth-sessions";
+async function catalog(f: MarketplaceFixture, owner = f.alice): Promise<PluginCatalogItem[]> {
+  const response = await f.call(owner, PLUGINS);
+  // The expected-red checkpoint must fail here on missing production composition, not in fixture setup.
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  return await response.json() as PluginCatalogItem[];
+}
+async function install(f: MarketplaceFixture, pluginId = "fourth", input = { installed: true, expectedRevision: 0, idempotencyKey: randomUUID() }) {
+  return f.call(f.alice, `${PLUGINS}/${pluginId}/installation`, { method: "PUT", body: input });
+}
+async function authView(f: MarketplaceFixture, sessionId: string, matches: (view: PluginAuthSessionView) => boolean, owner: OwnerSession = f.alice) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const response = await f.call(owner, `${PLUGIN_SESSIONS}/${sessionId}`);
+    expect(response.status).toBe(200);
+    const view = await response.json() as PluginAuthSessionView;
+    if (matches(view)) return view;
+    await Bun.sleep(5);
+  }
+  throw new Error("Local authentication did not settle");
+}
+async function startFourth(f: MarketplaceFixture) {
+  expect((await install(f)).status).toBe(200);
+  const response = await f.call(f.alice, `${PLUGINS}/fourth/auth`, { method: "POST", body: {} });
+  expect(response.status).toBe(201);
+  const started = await response.json() as PluginAuthSessionView;
+  return authView(f, started.sessionId, view => view.status === "awaiting_user" && view.step !== null);
+}
+async function completeFourth(f: MarketplaceFixture) {
+  const view = await startFourth(f);
+  expect((await f.call(f.alice, `${PLUGIN_SESSIONS}/${view.sessionId}/input`, {
+    method: "POST", body: { stepId: view.step!.id, expectedRevision: view.step!.revision, value: "local-confirm" },
+  })).status).toBe(200);
+  return authView(f, view.sessionId, value => value.status === "connected");
+}
+
+test("mounted marketplace authenticates fourth package without a DWS binary and keeps legacy account projection bounded", async () => {
+  const f = await marketplaceFixture();
+  expect(process.env.VOXLOOM_DWS_BINARY).toBeUndefined();
+  const before = await catalog(f);
+  expect(before.map(item => item.id).sort()).toEqual(["a1", "dws", "fourth", "github"]);
+  expect(before.find(item => item.id === "fourth")).toMatchObject({ account: null, activeAuthSessionId: null });
+  expect((await f.call(f.alice, `${PLUGINS}/fourth/auth`, { method: "POST", body: {} })).status).toBe(409);
+  expect(f.fourth.loginCount()).toBe(0);
+  await completeFourth(f);
+  expect(f.fourth.loginCount()).toBe(1);
+  const item = (await catalog(f)).find(value => value.id === "fourth")!;
+  expect(item.account).toMatchObject({ provider: "fourth", state: "connected", identity: { subjectId: "local-fixture" } });
+  expect(item.availability.execution.supported).toBe(false); // No executor; parent account authentication remains usable.
+  expect(item.availability.execution.reason).toMatch(/^[a-z][a-z0-9_]{0,63}$/);
+  expect((await f.call(f.alice, `${PLUGINS}/fourth/check`, { method: "POST", body: {} })).status).toBe(200);
+  const legacy = await f.call(f.alice, "/api/auth/v1/personal-accounts");
+  expect(legacy.status).toBe(200);
+  expect((await legacy.json() as Array<{ provider: string }>).map(account => account.provider).sort()).toEqual(["a1", "dws", "github"]);
+  expect(JSON.stringify(await catalog(f))).not.toContain(f.root);
+  expect(f.workerCalls()).toBe(0);
+});
+
+test("mounted marketplace guards cookie owners and preserves installation CAS replay without starting authentication", async () => {
+  const f = await marketplaceFixture();
+  await catalog(f);
+  const body = { installed: true, expectedRevision: 0, idempotencyKey: randomUUID() };
+  expect((await f.call(f.alice, `${PLUGINS}/fourth/installation`, { method: "PUT", body: { ...body, userId: f.bob.user.userId } })).status).toBe(400);
+  for (const [headers, status] of [
+    [{ origin: "https://foreign.example" }, 403],
+    [{ "x-voxloom-account-id": f.bob.user.userId }, 409],
+    [{ authorization: "Bearer temporary-test-operator" }, 401],
+  ] as const) {
+    expect((await f.call(f.alice, `${PLUGINS}/fourth/installation`, { method: "PUT", body, headers })).status).toBe(status);
+  }
+  expect(f.store.installations().get(f.alice.user.userId, "fourth").revision).toBe(0);
+  const first = await install(f, "fourth", body);
+  expect(first.status).toBe(200);
+  const installed = await first.json() as PluginCatalogItem;
+  expect(installed.installation).toMatchObject({ installed: true, revision: 1 });
+  expect(installed.activeAuthSessionId).toBeNull();
+  expect(f.fourth.loginCount()).toBe(0);
+  expect((await install(f, "fourth", { ...body, idempotencyKey: randomUUID() })).status).toBe(409);
+  expect((await install(f, "fourth", { installed: false, expectedRevision: 1, idempotencyKey: randomUUID() })).status).toBe(200);
+  const replay = await install(f, "fourth", body);
+  expect(replay.status).toBe(200);
+  expect((await replay.json() as PluginCatalogItem).installation).toEqual(installed.installation);
+  expect((await catalog(f)).find(item => item.id === "fourth")!.installation.installed).toBe(false);
+  expect((await catalog(f, f.bob)).find(item => item.id === "fourth")!.installation).toMatchObject({ installed: false, revision: 0 });
+  expect(f.fourth.loginCount()).toBe(0);
+  expect(f.workerCalls()).toBe(0);
+});
+
+test("mounted marketplace resumes one owned session, rejects stale input and never restarts cancelled or expired auth", async () => {
+  const f = await marketplaceFixture();
+  await catalog(f);
+  const started = await startFourth(f);
+  for (let reopen = 0; reopen < 2; reopen++) {
+    const item = (await catalog(f)).find(value => value.id === "fourth")!;
+    expect(item.activeAuthSessionId).toBe(started.sessionId);
+    expect(JSON.stringify(item)).not.toContain("https://example.com/local-auth");
+    expect((await authView(f, item.activeAuthSessionId!, () => true)).step).toEqual(started.step);
+  }
+  expect(f.fourth.loginCount()).toBe(1);
+  expect((await catalog(f, f.bob)).find(item => item.id === "fourth")!.activeAuthSessionId).toBeNull();
+  for (const [method, suffix, body] of [["GET", "", undefined], ["DELETE", "", undefined], ["POST", "/input", { stepId: started.step!.id, expectedRevision: started.step!.revision, value: "local-confirm" }]] as const) {
+    const foreign = await f.call(f.bob, `${PLUGIN_SESSIONS}/${started.sessionId}${suffix}`, { method, body });
+    const missing = await f.call(f.bob, `${PLUGIN_SESSIONS}/${randomUUID()}${suffix}`, { method, body });
+    expect(foreign.status).toBe(404);
+    expect(missing.status).toBe(404);
+    expect(await foreign.json()).toEqual(await missing.json());
+  }
+  expect((await f.call(f.alice, `/api/auth/v1/personal-auth-sessions/${started.sessionId}`)).status).toBe(404);
+  expect((await f.call(f.alice, `${PLUGIN_SESSIONS}/${started.sessionId}/input`, { method: "POST", body: {
+    stepId: started.step!.id, expectedRevision: started.step!.revision + 1, value: "local-confirm",
+  } })).status).toBe(409);
+  expect((await f.call(f.alice, `${PLUGIN_SESSIONS}/${started.sessionId}`, { method: "DELETE" })).status).toBe(204);
+  await authView(f, started.sessionId, view => view.status === "cancelled");
+  expect((await catalog(f)).find(item => item.id === "fourth")!.activeAuthSessionId).toBeNull();
+  expect(f.fourth.loginCount()).toBe(1);
+  const response = await f.call(f.alice, `${PLUGINS}/fourth/auth`, { method: "POST", body: {} });
+  expect(response.status).toBe(201);
+  const next = await response.json() as PluginAuthSessionView;
+  await authView(f, next.sessionId, view => view.step !== null);
+  f.store.readAuthSession(f.alice.user.userId, next.sessionId, Date.now() + 1_000_000);
+  await authView(f, next.sessionId, view => view.status === "expired");
+  expect((await catalog(f)).find(item => item.id === "fourth")!.activeAuthSessionId).toBeNull();
+  expect(f.fourth.loginCount()).toBe(2);
+  expect(f.workerCalls()).toBe(0);
+});
+
+test("mounted legacy and generic builtin URLs share the same host session and enforce installed ownership", async () => {
+  const f = await marketplaceFixture();
+  const github = await f.add("github", "9.0.0");
+  await catalog(f);
+  expect((await f.call(f.alice, "/api/auth/v1/personal-accounts/github/authorize", { method: "POST", body: {} })).status).toBe(409);
+  expect(f.store.installations().get(f.alice.user.userId, "github").installed).toBe(false);
+  expect((await install(f, "github")).status).toBe(200);
+  const oldStart = await f.call(f.alice, "/api/auth/v1/personal-accounts/github/authorize", { method: "POST", body: {} });
+  expect(oldStart.status).toBe(201);
+  const oldSession = await oldStart.json() as { sessionId: string };
+  const generic = await authView(f, oldSession.sessionId, view => view.step !== null);
+  const legacy = await f.call(f.alice, `/api/auth/v1/personal-auth-sessions/${oldSession.sessionId}`);
+  expect(legacy.status).toBe(200);
+  expect(await legacy.json()).toMatchObject({ sessionId: generic.sessionId, provider: "github", status: generic.status, step: { kind: "github_device", userCode: "ABCD-EFGH" } });
+  expect(github.loginCount()).toBe(1);
+  for (const prefix of [PLUGIN_SESSIONS, "/api/auth/v1/personal-auth-sessions"]) {
+    expect((await f.call(f.bob, `${prefix}/${generic.sessionId}`)).status).toBe(404);
+  }
+  expect((await f.call(f.alice, `${PLUGIN_SESSIONS}/${generic.sessionId}`, { method: "DELETE" })).status).toBe(204);
+  expect(await (await f.call(f.alice, `/api/auth/v1/personal-auth-sessions/${generic.sessionId}`)).json()).toMatchObject({ status: "cancelled" });
+  const newStart = await f.call(f.alice, `${PLUGINS}/github/auth`, { method: "POST", body: {} });
+  expect(newStart.status).toBe(201);
+  const next = await newStart.json() as PluginAuthSessionView;
+  await authView(f, next.sessionId, view => view.step !== null);
+  expect((await f.call(f.alice, `/api/auth/v1/personal-auth-sessions/${next.sessionId}`, { method: "DELETE" })).status).toBe(204);
+  await authView(f, next.sessionId, view => view.status === "cancelled");
+  expect(github.loginCount()).toBe(2);
+  expect(f.workerCalls()).toBe(0);
+});
+
+test("mounted marketplace retains exact removed binding metadata and permits check and revoke after uninstall", async () => {
+  const f = await marketplaceFixture();
+  await catalog(f);
+  await completeFourth(f);
+  const notes = "  first\nsecond\tcolumn\r\nlast\u0085value  ";
+  const configured = await f.call(f.alice, `${PLUGINS}/fourth/config`, { method: "PUT", body: { config: { notes }, expectedRevision: 1 } });
+  expect(configured.status).toBe(200);
+  expect((await configured.json() as PluginCatalogItem).installation.config.notes).toBe(notes);
+  await f.add("fourth", "2.0.0");
+  expect((await install(f, "fourth", { installed: false, expectedRevision: 2, idempotencyKey: randomUUID() })).status).toBe(200);
+  f.plugins.remove("fourth", f.store.plugins().active("fourth")!.revision);
+  const retained = (await catalog(f)).find(item => item.id === "fourth")!;
+  expect(retained).toMatchObject({ display: { name: "fourth 1.0.0", description: "Local package\nSecond paragraph" }, availability: { global: "removed" }, account: { state: "connected" } });
+  expect(retained.installation.config.notes).toBe(notes);
+  expect((await catalog(f, f.bob)).some(item => item.id === "fourth")).toBe(false);
+  const checked = await f.call(f.alice, `${PLUGINS}/fourth/check`, { method: "POST", body: {} });
+  expect(checked.status).toBe(200);
+  expect(await checked.json()).toMatchObject({ provider: "fourth", state: "connected" });
+  expect((await f.call(f.alice, `${PLUGINS}/fourth/account`, { method: "DELETE" })).status).toBe(200);
+  expect(f.store.accounts(f.alice.user.userId).find(account => account.provider === "fourth")!.state).toBe("not_connected");
+  expect(f.store.bindingPluginResources(f.alice.user.userId, "fourth", retained.account!.generation)).toBeNull();
+  expect(f.workerCalls()).toBe(0);
 });
