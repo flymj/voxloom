@@ -192,5 +192,5 @@ test("private provider alias survives the proxy chain and maps a returned read c
   const toolCall = events.find((event) => event.kind === "model.tool.request.completed")!;
   expect(toolCall.payload.name).toBe("read");
   expect(exposure.resolve_runtime_name(String(toolCall.payload.name), { model_request_id: "request-chain" })).toBe("read_file");
-  expect((fixture.seen[0]!.body.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name)).toEqual(["read"]);
+  expect((fixture.seen[0]!.body.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name)).toEqual(["read", "bash"]);
 });
