@@ -295,7 +295,9 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
           guard(epoch); testingModel = id; render(); testPanel.open(node);
           testPanel.fill([note(id, "mono"), note("测试中…", "status")], [button("关闭结果", () => testPanel.close())]);
         }
-        const response = await write("/models/" + (kind === "provider" ? "providers/" : "") + encodeURIComponent(id) + "/" + action, {}, "POST", epoch, action === "test" ? undefined : impact);
+        const path = "/models/" + (kind === "provider" ? "providers/" : "") + encodeURIComponent(id) + "/" + action;
+        // Probes are independent: a failed call must not lock configuration writes or other models.
+        const response = action === "test" ? await ctx.request(path, { method: "POST", body: {} }) : await write(path, {}, "POST", epoch, impact);
         guard(epoch); received = true;
         if (action === "test") { const result = record(response); testResults.set(id, result.status === "ok" && checkedState(record(result.checks)) !== "failed" ? "passed" : "failed"); }
         if (action !== "delete") showReport((action === "test" ? "测试结果 · " : "发现结果 · ") + id, response, action);
