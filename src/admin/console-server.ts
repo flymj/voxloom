@@ -66,7 +66,7 @@ import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coord
 import { createChannelGuestAnswer } from "../accounts/personal-tools/channel-guest.ts";
 import { createChannelGuestCompletion } from "../accounts/personal-tools/channel-guest-completion.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
-import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
+import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import { collectPlatformRooms } from "./platform-rooms.ts";
 import { collectPlatformHealth, type PersonalHealthPort } from "./platform-health.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
@@ -773,6 +773,15 @@ export async function startAdminConsole(options: {
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths,
           knowledge: input => preparePersonalKnowledge({ ...input, platformPaths: options.paths,
+            platformChannel: () => {
+              if (input.source.provider !== "dingtalk") return null;
+              const intake = channelLedger?.findKnowledgeIntake(input.source, input.agent);
+              if (!intake || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID || intake.agentOwnerId !== PLATFORM_OWNER_ACCOUNT_ID || intake.sender.subjectKind === "account") return null;
+              const connection = registry.getConnection(intake.connectionId);
+              if (!connection?.enabled || connection.clientId !== intake.sender.clientId || (intake.ingressRobotCode && intake.ingressRobotCode !== connection.robotCode)) return null;
+              const bound = registry.accounts().dingtalkBindings().resolve({ clientId: intake.sender.clientId, corpId: intake.sender.corpId, subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId });
+              return bound?.userId === input.userId ? intake : null;
+            },
             entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],
           }), executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),

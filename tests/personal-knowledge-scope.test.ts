@@ -57,7 +57,7 @@ async function fixture(kbs = ["manual"]) {
     const lease = await preparePersonalKnowledge({ platformPaths: paths, userId, agent, requestedKbIds, isLive: () => live, beforeAccess });
     cleanups.push(() => lease.close()); return lease;
   };
-  return { root, paths, ownerPaths, callerPaths, accounts, registry, owner, caller, agent, group, ownerServer, callerServer, endpoint, share, prepare, accessed: () => accessed, stop: () => { live = false; } };
+  return { root, paths, platform, ownerPaths, callerPaths, accounts, registry, owner, caller, agent, group, ownerServer, callerServer, endpoint, share, prepare, accessed: () => accessed, stop: () => { live = false; } };
 }
 async function rpc(grant: PersonalKnowledgeGrant, name = "list_kbs", args: Record<string, unknown> = { response_format: "json" }) {
   const response = await fetch(grant.url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
@@ -193,4 +193,26 @@ test("revoking only the Agent-use grant leaves KB provision intact but retires t
   f.accounts.setGroupAgents(f.group.groupId, []);
   expect((await document(lease.grant, "p:docs/manual")).error).toBeDefined();
   await expect(f.prepare()).rejects.toThrow("personal_knowledge_agent_unavailable");
+});
+
+
+test.each(["direct", "group"] as const)("platform %s knowledge is scoped to the active installation and revokes on unbind", async conversationKind => {
+  const f = await fixture();
+  const platformId = "00000000-0000-4000-8000-000000000000";
+  writeSettings(f.paths, { knowloomMcpUrl: "" });
+  f.endpoint(f.root, f.ownerServer.url, ownerToken);
+  const agent = f.platform.createAgent({ displayName: "Platform helper", modelId: "local:model", knowloomKbs: ["manual"] });
+  f.platform.createConnection({ connectionId: "platform-bot", displayName: "Bot", clientId: "app", robotCode: "robot", secretRef: "test", secretGeneration: 1 });
+  f.platform.discover({ provider: "dingtalk", connectionId: "platform-bot", conversationId: "chat", conversationKind, displayName: "Chat", seenAt: 1 });
+  const installation = f.platform.bindGroup("platform-bot", "chat", agent.agentId, null);
+  const input = { platformPaths: f.paths, userId: f.caller, agent: { ownerAccountId: platformId, agentId: agent.agentId, revision: agent.revision }, requestedKbIds: ["manual"], isLive: () => true, beforeAccess: () => {},
+    platformChannel: () => ({ installationId: installation.installationId, connectionId: "platform-bot", conversationId: "chat" }) };
+  const lease = await preparePersonalKnowledge(input); cleanups.push(() => lease.close());
+  const result = await rpc(lease.grant); expect(result).toHaveProperty("result");
+  expect(rows(result).map(row => row.kb_id)).toEqual(["manual"]);
+  expect((await document(lease.grant, "other")).error).toBeDefined();
+  await expect(preparePersonalKnowledge({ ...input, platformChannel: undefined })).rejects.toThrow("personal_knowledge_agent_unavailable");
+  await expect(preparePersonalKnowledge({ ...input, requestedKbIds: ["other"] })).rejects.toThrow("personal_knowledge_binding_changed");
+  f.platform.unbindInstallation(installation.installationId, installation.revision);
+  expect((await rpc(lease.grant)).error).toBeDefined();
 });
