@@ -40,7 +40,7 @@ export class PluginReferences {
       const resources=this.store.retainedResources(),missing:PluginResourceSelection[]=[],seen=new Set<string>();
       const registry=new PluginRegistry(this.store);
       for(const {selection} of resources){const key=JSON.stringify(selection);if(seen.has(key))continue;seen.add(key);
-        try{this.store.assertAvailable(this.store.version(selection.ref));if(selection.dependencyBindingRef!==null)registry.resolveDependencies(selection);}
+        try{this.store.assertAvailable(this.store.version(selection.ref));registry.resolveDependencies(selection);}
         catch{missing.push(selection);}
       }
       return {missing,retained:resources.length};

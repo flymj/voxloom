@@ -12,13 +12,15 @@ import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-bu
 const A="11111111-1111-4111-8111-111111111111";
 const roots:string[]=[],stores:PersonalControlStore[]=[];
 function open(root:string){const s=PersonalControlStore.open(root,{isUserEnabled:()=>true});stores.push(s);return s;}
-function fixture(){
+function fixture(documentOnly=false){
  const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-retention-")));roots.push(root);let enabled=true;const store=PersonalControlStore.open(root,{isUserEnabled:()=>enabled});stores.push(store);installBuiltinFixture(store,A,"a1");
  const auth=store.claimProvider(A,"a1","auth"),candidate=store.beginCandidate(auth,"auth");store.activateCandidate(auth,"auth",candidate.generation,{subjectId:"alice",organizationId:null,displayName:"Alice"},[{id:"a1",ready:true,reason:null},{id:"acode",ready:true,reason:null}]);store.releaseClaim(auth);
+ if(documentOnly)writeFileSync(join(root,"synthetic-plugin-cli"),"changed bytes");
  const request=store.admitRequest(A,{source:{provider:"web",connectionScope:"web",conversationId:"c",messageId:randomUUID()},agent:{ownerAccountId:A,agentId:"a",revision:1},input:"task",policy:{revision:1,catalogRevision:1,actionIds:["a1.workitem.get"]},idempotencyKey:randomUUID()});
  const runtimeClaim=store.reserveRuntimeStart(A,request.requestId,request.revision),connection={};store.startReservedRuntime(runtimeClaim,randomUUID);store.bindReservedRuntime(runtimeClaim,connection,{runtimeRunId:randomUUID(),executionRunId:randomUUID()});
  const scope={runtimeClaim,connection};
- const claim=store.claimProvider(A,"a1","operation",undefined,scope);
+ if(documentOnly)writeFileSync(join(root,"synthetic-plugin-cli"),"#!/bin/sh\nexit 0\n");
+ const claim=documentOnly?store.claimProvider(A,"a1","operation"):store.claimProvider(A,"a1","operation",undefined,scope);
  const fence=()=>store.beginRuntimeRecovery(A,request.requestId,1,store.readRequest(A,request.requestId).revision);
  return {root,store,request,scope,claim,fence,generation:candidate.generation,disable:()=>{enabled=false;}};
 }
@@ -85,4 +87,20 @@ test("legacy operation claim binds once to exact request/runtime and keeps the o
  const intent=f.store.armOperation(claim,f.request.requestId,operation.operationId,assignment,operation.revision,null);
  const db=new Database(join(f.root,"control/personal-tools.sqlite"));try{expect(db.query("SELECT request_id,operation_id,consumer_request_id FROM personal_process_intents WHERE operation_id=?").get(operation.operationId)).toEqual({request_id:f.request.requestId,operation_id:operation.operationId,consumer_request_id:f.request.requestId});}finally{db.close();}
  expect(f.store.readClaimAuthority(intent)).toBe("allowed");f.store.fenceRuntimeConsumers(f.scope.runtimeClaim);expect(f.store.readClaimAuthority(intent)).toBe("cancel");
+});
+
+
+test("repairing exact external bytes cannot grant commands absent at admission",()=>{
+ const f=fixture(true),snapshot=f.store.snapshots().get(f.request.requestId)!,entry=snapshot.entries.find(e=>e.ref.pluginId==="a1")!;
+ expect(entry.commandBindings).toEqual([]);
+ const selection={ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef};
+ writeFileSync(join(f.root,"synthetic-plugin-cli"),"#!/bin/sh\nexit 0\n");
+ expect(new PluginRegistry(f.store.plugins()).capture("a1")).toMatchObject({selection,commandsReady:true});
+ expect(f.store.claimPluginResources(f.claim)?.selection).toEqual(selection);
+ const assignment=f.store.assertRuntimeConnection(f.scope.runtimeClaim,f.scope.connection).assignment;
+ const operation=f.store.registerOperation(A,f.request.requestId,assignment,{callId:"read",actionId:"a1.workitem.get",arguments:{id:"WI-1"}});
+ expect(()=>f.store.armOperation(f.claim,f.request.requestId,operation.operationId,assignment,operation.revision,null)).toThrow();
+ expect(()=>f.store.armExec(f.claim,f.generation,f.scope)).toThrow();
+ expect(f.store.snapshots().capture(f.request.requestId,A)).toEqual(snapshot);
+ f.store.releaseClaim(f.claim);expect(()=>f.store.claimProvider(A,"a1","operation",undefined,f.scope)).toThrow();
 });

@@ -1075,7 +1075,7 @@ export class PersonalControlStore {
     if(runtimeTicket!==undefined && runtime.ticket!==runtimeTicket || processGeneration!==undefined && assignment.processGeneration!==processGeneration)fail("CONFLICT");
     if(claim.consumer_request_id!==null && (claim.consumer_request_id!==requestId || claim.consumer_runtime_ticket!==runtime.ticket))fail("CONFLICT");
     const entry=this.snapshots().assertGrant(requestId,owner.provider), capture=this.#captured(owner);
-    if(entry.accountGeneration===null || entry.accountGeneration!==claim.generation || !capture || capture.grantGeneration!==entry.installationGrantGeneration
+    if(entry.commandBindings.length===0 || entry.accountGeneration===null || entry.accountGeneration!==claim.generation || !capture || capture.grantGeneration!==entry.installationGrantGeneration
       || JSON.stringify(capture.selection)!==JSON.stringify({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef})
       || JSON.stringify(capture.config)!==JSON.stringify(entry.config))fail("CONFLICT");
     new PluginRegistry(this.plugins()).resolveDependencies(capture.selection);

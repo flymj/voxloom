@@ -190,6 +190,9 @@ interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRe
   taskId: string | null;
   hookSeen: PromiseWithResolvers<void>;
   current: Promise<Settled> | null;
+  /** Execution changes before preparation awaits; currentVersion stamps the promise it produced. */
+  executionVersion: number;
+  currentVersion: number;
   policy: GeneralPersonalToolsRequest["policy"] | null;
   privateModel: PrivateModelWire | null;
   /** Durable private session key (personal runs only); set by the dispatch, never by run input. */
@@ -202,6 +205,30 @@ interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRe
   final: boolean;
   /** Step trace pushed to the parent for the owner's debugging view; observation only. */
   tracer: RunTracer;
+}
+
+/** Existing run.await cleanup seam: settled original execution plus terminal Runtime status.
+ * A cancellation response or a status observed across a resume is never sufficient. */
+export async function awaitExecutorExecution(
+  record:Pick<RunRecord,"current"|"executionVersion"|"currentVersion"|"cancelled"|"runtimeRunId"|"final">,
+  runStatus:(runtimeRunId:string)=>Promise<string>,
+):Promise<Extract<Settled,{ok:true}>&{closureStatus?:string}> {
+  const current=record.current,version=record.executionVersion,runId=record.runtimeRunId;
+  const sameExecution=()=>record.current===current && record.executionVersion===version && record.currentVersion===version && record.runtimeRunId===runId;
+  if(current===null || !sameExecution())throw new Error("run_unknown");
+  const settled=await current;
+  if(!sameExecution() || !settled.ok)throw new Error("run_failed");
+  const result=settled.result;
+  if(record.cancelled && runId!==null && (result.waitingForInput===true || result.waitingStatus || result.status.startsWith("waiting_"))){
+    let status:string|undefined;
+    try{status=await runStatus(runId);}catch{/* Missing/failed status is ambiguous, never proof. */}
+    if(!sameExecution() || !record.cancelled)throw new Error("run_failed");
+    if(status!==undefined && ["completed","failed","cancelled","partial","timeout"].includes(status)){
+      record.final=true;
+      return {...settled,closureStatus:status};
+    }
+  }
+  return settled;
 }
 
 const FORBIDDEN_INPUT = ["workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "knowledgeInstallationId"] as const;
@@ -440,6 +467,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     const execute = async (record: RunRecord, raw: Record<string, unknown>): Promise<{ runtimeRunId: string; taskId: string }> => {
+      if(record.cancelled)throw new Error("run_failed");
+      const version=++record.executionVersion;
       let runtime: RuntimeHost;
       try { runtime = await runtimeFor(); }
       catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
@@ -473,6 +502,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         },
       });
       const started = Promise.withResolvers<string>();
+      if(record.cancelled || record.executionVersion!==version)throw new Error("run_failed");
       const execution = runtime.run(input, {
         onStarted: async ({ runtimeRunId }) => {
           if (record.runtimeRunId !== null && record.runtimeRunId !== runtimeRunId) { started.reject(new Error("run_failed")); throw new Error("run_failed"); }
@@ -504,7 +534,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
         return { ok: false as const };
       });
-      record.current = settled;
+      record.current = settled;record.currentVersion=version;
       void settled.then((value) => { if (!value.ok) started.reject(new Error("run_failed")); });
       started.promise.catch(() => {});
       let runtimeRunId: string;
@@ -578,7 +608,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             runRef: p.runRef, kind: p.personal === null ? "general" : "personal",
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? now, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
-            hookSeen: Promise.withResolvers<void>(), current: null, policy: null,
+            hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
             privateModel: p.privateModel ?? null, sessionKey, knowledge, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
@@ -603,6 +633,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.resumeParams, result: linkSchemas.dispatched, codes,
         async handler(p) {
           const record = find(p.runRef);
+          if(record.cancelled)throw new Error("run_failed");
           // The deadline is per execution: keep the dispatched duration, restarted at the reply.
           if (record.personal !== null) record.deadlineAt = Date.now() + record.personal.durationMs;
           return await execute(record, p.input);
@@ -634,18 +665,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         params: linkSchemas.runRefParams, result: linkSchemas.final, codes,
         async handler(p) {
           const record = find(p.runRef);
-          if (record.current === null) throw new Error("run_unknown");
-          const settled = await record.current;
-          if (!settled.ok) throw new Error("run_failed");
-          const { result } = settled;
-          const resultText = settled.legacyParent ? legacyResultText(result.resultText)
+          const settled = await awaitExecutorExecution(record,async id=>(await runtimeFor()).runStatus(id));
+          const { result,closureStatus } = settled;
+          const resultText = closureStatus!==undefined ? undefined : settled.legacyParent ? legacyResultText(result.resultText)
             : (result.resultText?.length ?? 0) <= MAX_RESULT_TEXT ? result.resultText : undefined;
           // Parked on a question (or any wait) the run lives on and will be resumed; anything else is final.
-          if (!(result.waitingForInput === true || result.waitingStatus || result.status.startsWith("waiting_"))) pruneSoon(record);
+          if (closureStatus!==undefined || !(result.waitingForInput === true || result.waitingStatus || result.status.startsWith("waiting_"))) pruneSoon(record);
           return {
-            status: result.status,
+            status: closureStatus??result.status,
             ...(settled.eventDelivery === undefined ? {} : { eventDelivery: settled.eventDelivery }),
-            ...(result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),
+            ...(closureStatus===undefined && result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),
             ...(resultText ? { resultText } : {}),
           };
         },
