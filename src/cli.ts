@@ -1628,6 +1628,7 @@ async function configCommand(
       "--max-concurrent-inbox",
       "--agent-call-max-children",
       "--agent-call-max-depth",
+      "--web-access",
     ]);
     const knowloomMcpUrl = options.values.get("--knowloom-mcp-url");
     const maxConcurrentInboxText = options.values.get("--max-concurrent-inbox");
@@ -1654,6 +1655,11 @@ async function configCommand(
       };
     }
     if (knowloomMcpUrl !== undefined) patch.knowloomMcpUrl = knowloomMcpUrl;
+    const webAccess = options.values.get("--web-access");
+    if (webAccess !== undefined) {
+      if (webAccess !== "true" && webAccess !== "false") throw new Error("--web-access must be true or false");
+      patch.webAccessEnabled = webAccess === "true";
+    }
     if (maxConcurrentInboxText !== undefined) {
       const maxConcurrentInbox = Number(maxConcurrentInboxText);
       if (!Number.isSafeInteger(maxConcurrentInbox)) {
@@ -2118,6 +2124,25 @@ async function installationCommand(
       expectedRevision,
     );
     return success(result, json);
+  }
+  if (action === "web-access") {
+    const options = parseOptions(args.slice(1), [
+      "--installation",
+      "--enabled",
+      "--expected-revision",
+    ]);
+    const enabled = required(options, "--enabled");
+    if (enabled !== "true" && enabled !== "false") {
+      throw new Error("--enabled must be true or false");
+    }
+    return success(
+      admin.setInstallationWebAccess(
+        required(options, "--installation"),
+        enabled === "true",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
   }
   if (action === "rebind") {
     const options = parseOptions(
