@@ -702,7 +702,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       navigate: hash => { guard(); void navigate(hash); },
       replaceSubviewHash: hash => {
         guard();
-        const allowed = value.key === "personalTasks" ? /^#tasks\/[a-f0-9-]{36}(\/collab)?$/.test(hash) : value.key === "teams" && /^#teams\/[^/?#]+$/.test(hash);
+        const allowed = value.key === "personalTasks" ? /^#tasks\/[a-f0-9-]{36}(\/collab)?$/.test(hash) : value.key === "workAccounts" ? /^#personal\/accounts(?:\/marketplace|\/plugins\/[a-z][a-z0-9-]{0,63})?$/.test(hash) : value.key === "teams" && /^#teams\/[^/?#]+$/.test(hash);
         if (!allowed) return;
         currentHash = hash; activeFeatureRoute = hash; replaceHash(hash);
       },
@@ -725,7 +725,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     contextualEditor = overlay;
     let candidate: unknown, installed = false;
     try {
-      candidate = value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
+      candidate = value.key === "workAccounts" ? createPersonalResourcesPage(context, {view: "pluginView" in value ? value.pluginView : "installed", ...("pluginId" in value && value.pluginId ? {pluginId: value.pluginId} : {})}) : value.key === "agentWorkspace" ? createAgentWorkspace(context, value.id) : value.key === "agentAssistant" ? createAgentAssistantPage(context, value.id) : value.key === "personalTasks" ? createPersonalTasksPage(context, taskId, taskTab) : value.key === "teams" ? createTeamsPage(context, "id" in value ? value.id : undefined) : features[value.key].create(context);
       guard();
       if (!isFeaturePage(candidate)) throw new Error("Invalid feature page");
       const page = candidate;

@@ -219,8 +219,8 @@ export function collaborationPanel(load: () => Promise<unknown>, options: Collab
             rowsHost.append(item);
           }
           if (view.status === "waiting_for_account") {
-            const go = el("a", "", "去「我的账号」连接") as HTMLAnchorElement; go.setAttribute("href", "#account");
-            go.addEventListener("click", (event: Event) => { event.preventDefault(); options.go("#account"); });
+            const go = el("a", "", "去「个人资源」连接") as HTMLAnchorElement; go.setAttribute("href", "#personal/accounts");
+            go.addEventListener("click", (event: Event) => { event.preventDefault(); options.go("#personal/accounts"); });
             rowsHost.append(go);
           } else if (!view.approvals.length) line.textContent = "暂时没有可处理的授权项，可稍后重新读取。";
         }, () => { if (options.alive()) line.textContent = "子任务待处理项读取失败，请重试。"; });
