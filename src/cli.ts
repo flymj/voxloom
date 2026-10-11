@@ -98,6 +98,9 @@ interface ParsedInvocation {
 }
 
 const HELP = `Usage:
+  voxloom [--data-dir PATH] plugin install DIR|list [--json]
+  voxloom [--data-dir PATH] plugin enable ID --version VERSION --expected-revision N [--json]
+  voxloom [--data-dir PATH] plugin disable|remove ID --expected-revision N [--json]
   voxloom [--data-dir PATH] init [--json]
   voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
@@ -2711,6 +2714,10 @@ export async function runCli(
       });
       const rendered = success(invocation.json ? report : renderPersonalRecover(report), invocation.json);
       return report.ok || report.code === "nothing_to_recover" ? rendered : { ...rendered, code: 1 };
+    }
+    if (command === "plugin") {
+      const { pluginCommand } = await import("./plugins/cli.ts");
+      return await pluginCommand(invocation.paths, args, invocation.json);
     }
     if (command === "my") {
       // Signed-in personal commands: talk to a running service, keep the session under the data dir. Creates the root itself (0700).

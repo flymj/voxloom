@@ -1,0 +1,26 @@
+import { afterEach, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
+import { writePluginPackage } from "./helpers/plugin-package.ts";
+const roots: string[]=[];
+afterEach(()=>{for(const root of roots.splice(0)) {function writable(path:string){chmodSync(path,0o700);for(const entry of readdirSync(path,{withFileTypes:true})) if(entry.isDirectory()) writable(join(path,entry.name));}writable(root);rmSync(root,{recursive:true,force:true});}});
+test("admin lifecycle CLI saves, lists and enables explicitly without running package code", async()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-cli-")));roots.push(root);
+  const source=writePluginPackage(root,{id:"example",files:{"unused.ts":"throw new Error('adapter executed');"}});
+  const manifest=JSON.parse(readFileSync(join(source,"plugin.json"),"utf8"));
+  manifest.auth={adapter:"unused.ts",allowedAuthorizationOrigins:["https://example.com"],kinds:["device_code"]};
+  writeFileSync(join(source,"plugin.json"),JSON.stringify(manifest));
+  const command=(...args:string[])=>runCli(["--data-dir",root,"plugin",...args,"--json"]);
+  let result=await command("install",source);expect(result.code).toBe(0);
+  result=await command("list");expect(result.code).toBe(0);expect(JSON.parse(result.stdout)[0]).toMatchObject({enabled:false,revision:0});
+  expect(existsSync(join(root,"registry.sqlite"))).toBe(false);
+  result=await command("enable","example","--version","1.0.0","--expected-revision","0");expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({enabled:true,revision:1});
+  expect((await command("disable","example","--expected-revision","0")).code).toBe(2);
+  expect((await command("disable","example","--expected-revision","1")).code).toBe(0);
+  expect((await command("remove","example","--expected-revision","2")).code).toBe(0);
+  expect(JSON.parse((await command("list")).stdout)).toEqual([]);
+  expect((await command("enable","missing","--version","1.0.0","--expected-revision","0")).code).toBe(2);
+});
