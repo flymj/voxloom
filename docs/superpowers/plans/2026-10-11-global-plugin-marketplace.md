@@ -20,9 +20,9 @@
 | 12 部署依赖与说明准入 | 已完成，独立审阅通过 |
 | 4 统一认证与 a1/GitHub | 已完成，独立审阅通过；488 项测试通过，修复后的 40 项针对性测试通过 |
 | 5 DWS 与三个 builtin 包 | 已完成，独立审阅与修复复核通过；88 项相关测试通过 |
-| 6 运行快照 | 3 处审阅问题已修复提交，专项与真实执行器连接测试通过；修复复核中 |
-| 13 Runtime 命令路径 | 实现已提交且独立审阅通过；85 项专项测试通过，完整测试 8514 通过、3 失败；待任务 6 后接入干净依赖，保留完整测试的不确定性 |
-| 7 执行器资源与命令传输 | 资料传输与 Skill 投影已提交并通过独立审阅，23 项测试通过；完整接线准备完成，待前置修复 |
+| 6 运行快照 | 已完成，独立审阅与 3 处问题的修复复核通过；专项与真实执行器连接测试通过 |
+| 13 Runtime 命令路径 | 实现已提交且独立审阅通过；85 项专项测试通过，完整测试 8514 通过、3 失败；已接入干净依赖且 1009 个包文件一致，待实际宿主接线验证；保留完整测试的不确定性 |
+| 7 执行器资源与命令传输 | 资料传输与 Skill 投影已提交并通过独立审阅，23 项测试通过；资料模块已合入，前置依赖已就绪；正在实施完整接线 |
 | 8 common 与执行权限 | 已完成入口梳理，待实施 |
 | 9 市场 API 与兼容 | 独立 API 及多行配置修复已通过审阅，82 项相关测试通过；生产接线待第 8 步 |
 | 10 紧凑市场界面 | 页面、布局与多行配置修复已通过审阅，42 项测试与构建通过；真实后端联调待第 9 步 |
@@ -255,18 +255,18 @@
 - 终态在任何 await 前提交现有 runtime fence，并取消关联消费者；等待回复/审批不 fence。release 只有在原 owner 的真实关闭或 never-started 证明、runtime 已 closed、没有未关闭 intent/未 release claim（含尚未 arm 窗口）、没有该用户未知旧 exec 消费者时，才原子释放 refs 并写 tombstone。未知断连/重启/取消接受不当作关闭证据；保留原清理 handle 与引用，不新增 supervisor 或旧 owner adoption。
 - `recoverPluginReferences(): { missing: PluginResourceSelection[]; retained: number }` 只恢复事实和核验资产，不创建新的进程授权。只有现有 runtime 支持恢复的运行才能恢复执行；否则保留或明确终止，绝不冒认旧父进程 claim。
 
-- [ ] **Step 1 — 写失败测试。** `waiting run stays on v1 while new run uses v2`、`uninstall fences captured grant`、`restart preserves cleanup reference`：
+- [x] **Step 1 — 写失败测试。** `waiting run stays on v1 while new run uses v2`、`uninstall fences captured grant`、`restart preserves cleanup reference`：
   ```ts
   expect(reopened.get(waitingRunId)?.entries[0]?.ref).toEqual(v1.ref);
   expect(freshSnapshot.entries[0]?.ref).toEqual(v2.ref);
   expect(() => reopened.assertGrant(oldRunId, "github")).toThrow();
   expect(await collectUnreferencedPluginPackages()).not.toContainEqual(bindingCleanupRef);
   ```
-- [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-snapshots.test.ts tests/plugin-retention.test.ts`。
-- [ ] **Step 3 — 保存与释放快照。** dispatch 前持久捕获；`waitingForInput`、暂停回复与可恢复状态不释放；终态且资源关闭确认后才释放。活跃 auth 与账号清理引用按任务 4 的事务维护。全局 disable/remove 只阻止新 capture/auth；旧 run 用原 ref 和 dependencyBindingRef，个人 uninstall/revoke 仍即时拒绝。升级不能删除旧 CLI、脚本或受管理依赖；外部资产每次使用确认捕获的确切路径/期望内容，变化则失败；GC 不删除管理员原始外部文件。
-- [ ] **Step 4 — 接入任务来源。** 共享 Agent 用发起人；legacy operator/conversation automation 没有可信个人发起人时沿用群固定资源，不猜个人身份；子任务和每次定时触发建立新 snapshot，不继承父运行授权；定时计划原有 Agent 修订语义保持。旧持久任务若从未捕获安装代次，不在恢复时追授，只保留原有可证明兼容能力或给明确插件不可用原因；群固定资源不改走个人关系。
-- [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/personal-schedule-store.test.ts tests/personal-schedule-host.test.ts`；覆盖全局移除+账号保留、损坏旧包、账号换代不切身份、状态刷新不增加绑定、定时/子任务在卸载后重新触发；实际覆盖 claim-before-arm、arm-before-spawn、spawn 后断连/cleanup_pending、intent 已关闭但 claim 未 release 四个窗口，旧未知消费者阻断释放，以及 waiting/reply 不 recapture。
-- [ ] **Step 6 — 提交本任务。** 暂存相应文件/变更块；提交 `feat(plugins): freeze run packages and retain lifecycle references`。
+- [x] **Step 2 — 验证红灯。** `bun test tests/plugin-snapshots.test.ts tests/plugin-retention.test.ts`。
+- [x] **Step 3 — 保存与释放快照。** dispatch 前持久捕获；`waitingForInput`、暂停回复与可恢复状态不释放；终态且资源关闭确认后才释放。活跃 auth 与账号清理引用按任务 4 的事务维护。全局 disable/remove 只阻止新 capture/auth；旧 run 用原 ref 和 dependencyBindingRef，个人 uninstall/revoke 仍即时拒绝。升级不能删除旧 CLI、脚本或受管理依赖；外部资产每次使用确认捕获的确切路径/期望内容，变化则失败；GC 不删除管理员原始外部文件。
+- [x] **Step 4 — 接入任务来源。** 共享 Agent 用发起人；legacy operator/conversation automation 没有可信个人发起人时沿用群固定资源，不猜个人身份；子任务和每次定时触发建立新 snapshot，不继承父运行授权；定时计划原有 Agent 修订语义保持。旧持久任务若从未捕获安装代次，不在恢复时追授，只保留原有可证明兼容能力或给明确插件不可用原因；群固定资源不改走个人关系。
+- [x] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/personal-schedule-store.test.ts tests/personal-schedule-host.test.ts`；覆盖全局移除+账号保留、损坏旧包、账号换代不切身份、状态刷新不增加绑定、定时/子任务在卸载后重新触发；实际覆盖 claim-before-arm、arm-before-spawn、spawn 后断连/cleanup_pending、intent 已关闭但 claim 未 release 四个窗口，旧未知消费者阻断释放，以及 waiting/reply 不 recapture。
+- [x] **Step 6 — 提交本任务。** 暂存相应文件/变更块；提交 `feat(plugins): freeze run packages and retain lifecycle references`。
 
 ## Task 13: Runtime 提供可信的逐运行命令路径（在 Task 6 后、Task 7 前执行）
 
