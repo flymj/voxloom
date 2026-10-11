@@ -1,6 +1,16 @@
 import { expect, test } from "bun:test";
-import { parsePluginCatalog, parsePluginSession, authorizationLink } from "../../src/admin/console/client/features/personal-account/plugin-contract.ts";
 import { plugin, session, connected } from "./support/plugin-fixtures.ts";
+
+// Load browser code at runtime, as other console tests do; its DOM types are
+// checked by tsconfig.console.json, not by the server test compilation.
+const client = import.meta.dir + "/../../src/admin/console/client";
+// These test-facing return projections cover the fields asserted below.
+const { parsePluginCatalog, parsePluginSession, authorizationLink }: {
+  parsePluginCatalog(value: unknown): { display: { description: string }; configFields: { default?: string | boolean }[] }[];
+  parsePluginSession(value: unknown, pluginId: string, sessionId?: string): { step: { kind: "browser_authorization" | "device_code" } | null };
+  authorizationLink(value: unknown): string;
+} = await import(client + "/features/personal-account/plugin-contract.ts");
+
 test("catalog boundaries reject duplicates, extras, inconsistent identity and excessive arrays", () => {
   expect(parsePluginCatalog([])).toEqual([]); expect(parsePluginCatalog(Array.from({length: 256}, (_, i) => plugin("tool-" + i)))).toHaveLength(256);
   for (const rows of [[plugin(), plugin()], Array.from({length: 257}, (_, i) => plugin("tool-" + i)), [{...plugin(), root: "/secret"}], [{...plugin(), installation: {...plugin().installation, pluginId: "other"}}], [{...plugin(), account: connected("other")}], [{...plugin(), authKinds: ["device_code", "device_code"]}]]) expect(() => parsePluginCatalog(rows)).toThrow();
