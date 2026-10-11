@@ -35,6 +35,36 @@ describe("正式设置页", () => {
     expect(row).toBeTruthy(); expect(row!.querySelectorAll("button").map((node: any) => node.textContent)).toEqual(["编辑", "测试", "删除"]);
     h.dispose();
   });
+  test("probe opens a pending modal, shows its result and keeps a row state after closing", async () => {
+    const pending = deferred();
+    const h = await harness(p => p.endsWith("/test") ? pending.promise : undefined);
+    await h.page.refresh();
+    const row = () => h.page.node.querySelectorAll("tr").find((n: any) => n.dataset.modelId === "private:m")!;
+    expect(row().textContent).toContain("未测试");
+    await click(h, "测试模型 private:m"); await confirm(h);
+    expect(h.page.node.querySelector("dialog")?.textContent).toContain("测试中");
+    pending.resolve({ status: "ok", checks: { connectivity: "passed", streaming: "passed", tool_call: "passed", parallel_tools: "not_tested" }, sample: "pong" }); await flush();
+    expect(h.page.node.querySelector("dialog")?.textContent).toContain("pong");
+    expect(row().textContent).toContain("✓ 通过");
+    await click(h, "关闭结果"); expect(h.page.node.querySelector("dialog")).toBeNull();
+    expect(row().textContent).toContain("✓ 通过"); h.dispose();
+  });
+  test("persisted probe checks distinguish untested, passing and failed models", async () => {
+    const data = catalog() as any;
+    data.catalog["private:m"].capability_checks = { connectivity: "passed", streaming: "passed", tool_call: "passed", parallel_tools: "not_tested" };
+    data.catalog["shared:m"].capability_checks = { connectivity: "passed", streaming: "failed", tool_call: "not_tested" };
+    const h = await harness(p => p === "/models" ? data : undefined); await h.page.refresh();
+    const rows = h.page.node.querySelectorAll("tr");
+    expect(rows.find((n: any) => n.dataset.modelId === "private:m")?.textContent).toContain("✓ 通过");
+    expect(rows.find((n: any) => n.dataset.modelId === "shared:m")?.textContent).toContain("✕ 失败"); h.dispose();
+  });
+  test("probe transport failure is visible in its modal without inventing a failed model result", async () => {
+    const h = await harness(p => { if (p.endsWith("/test")) throw Error("offline"); });
+    await h.page.refresh(); await click(h, "测试模型 private:m"); await confirm(h);
+    expect(h.page.node.querySelector("dialog")?.textContent).toContain("结果未确认");
+    expect(h.page.node.querySelectorAll("tr").find((n: any) => n.dataset.modelId === "private:m")?.textContent).toContain("未测试");
+    h.dispose(); expect(h.page.node.querySelector("dialog")).toBeNull();
+  });
   test("model capabilities can be selected and cleared in the dropdown", async () => {
     const h = await harness(); await h.page.refresh(); await click(h, "编辑模型 private:m");
     expect(h.byId("model-capabilities-tool_use").checked).toBe(true);
