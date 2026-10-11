@@ -1385,6 +1385,7 @@ export class RuntimeHost implements CodingRuntimePort {
               const unsubscribe = rpcServer.subscribeCompletePromptDeltas(requestId, onDelta);
               try {
                 return await this.completePrompt({
+                  signal: state.controller.signal,
                   requestId,
                   telemetry: { source: "chat", agentRevision: input.instructionRevision, correlationId: input.correlationId,
                     ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
@@ -1459,6 +1460,8 @@ export class RuntimeHost implements CodingRuntimePort {
   // Host-side classification has no agent lifecycle: the Runtime completion
   // RPC forces an empty tool surface and never opens a coding session or Run.
   async completePrompt(input: {
+    /** Host lifecycle only; supplied outside public Runtime RPC parameters. */
+    signal?: AbortSignal;
     requestId: string;
     telemetry?: { source: TelemetrySource; agentId?: string; agentRevision?: number; installationId?: string; correlationId?: string };
     modelId: string;
@@ -1504,7 +1507,7 @@ export class RuntimeHost implements CodingRuntimePort {
         : input.thinkingEffort === "auto"
           ? { thinking: "auto" }
           : { enable_thinking: true, reasoning_effort: input.thinkingEffort },
-    });
+    }, input.signal === undefined ? undefined : {completionSignal: input.signal});
     if (typeof result.content !== "string") {
       throw runtimeContractError("Runtime returned invalid model completion content");
     }
@@ -1720,8 +1723,8 @@ export class RuntimeHost implements CodingRuntimePort {
       throw new Error("coding cancellation operation is required");
     }
     if (input.runtimeRunId.startsWith("chat-run:")) {
-      // The public completion RPC has no abort signal. Suppress its output
-      // locally; provider computation may finish after cancellation.
+      // Abort the host-owned provider transport; the caller still awaits actual
+      // completion closure before acknowledging document reference release.
       const state = this.#chatCompletions.get(input.runtimeRunId);
       if (state !== undefined) {state.cancelled = true;state.controller.abort();}
       return;

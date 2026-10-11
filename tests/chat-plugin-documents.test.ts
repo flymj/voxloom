@@ -59,13 +59,18 @@ test("real registered Chat supplies each initiator's installed static help throu
   const agent = worker.registry.createAgent({ displayName: "Helper", modelId: "fixture:chat", pzoneAccess: "public" });
   const prompts: string[] = [];
   let blockCompletion = false;
-  const completionEntered = Promise.withResolvers<void>(), finishCompletion = Promise.withResolvers<void>();
+  const completionEntered = Promise.withResolvers<void>(), finishCompletion = Promise.withResolvers<void>(), completionAborted = Promise.withResolvers<void>();
   cleanups.push(() => finishCompletion.resolve());
   const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const body = await request.json() as { messages: { content: string }[]; tools?: unknown[] };
     expect(body.tools ?? []).toEqual([]);
     const prompt = body.messages[0]!.content; prompts.push(prompt);
-    if (blockCompletion && prompt.includes("STATIC_MANUAL_ALICE")) { completionEntered.resolve(); await finishCompletion.promise; }
+    if (blockCompletion && prompt.includes("STATIC_MANUAL_ALICE")) {
+      request.signal.addEventListener("abort", () => completionAborted.resolve(), {once:true});
+      completionEntered.resolve();
+      await Promise.race([completionAborted.promise,finishCompletion.promise]);
+      return new Response(null,{status:499});
+    }
     const answer = prompt.includes("STATIC_MANUAL_ALICE") ? "installed manual read" : prompt.includes("manual:guide")
       ? '{"voxloom_builtin_read":[{"skill":"manual:guide"}]}' : "core only";
     return new Response(`data: ${JSON.stringify({ id: "chat", object: "chat.completion.chunk", created: 0, model: "chat", choices: [{ index: 0, delta: { role: "assistant", content: answer }, finish_reason: null }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
@@ -126,13 +131,20 @@ test("real registered Chat supplies each initiator's installed static help throu
   expect(cancelledRun).not.toBeNull();
   const processing = dispatcher.tick();
   await completionEntered.promise;
-  expect((await api(alice.sessionToken,`/rooms/${room.id}/messages/${sent.message.id}/cancel`,{})).status).toBe(200);
-  for(let i=0;i<60;i++) {
-    const row=worker.registry.chatDatabase().query<{cancelled:number},[string]>("SELECT cancelled FROM worker_chat_runs WHERE run_id=?").get(cancelledRun!.run_id);
-    if(row?.cancelled===1) break; await Bun.sleep(25);
-  }
   expect(control.plugins().retainedResources().some(r=>r.id===`chat:${cancelledRun!.run_id}`)).toBe(true);
-  const completionCount=prompts.length;finishCompletion.resolve();await processing;
+  expect((await api(alice.sessionToken,`/rooms/${room.id}/messages/${sent.message.id}/cancel`,{})).status).toBe(200);
+  const completionCount=prompts.length;
+  let cancellationTimer: ReturnType<typeof setTimeout>;
+  try {
+    await Promise.race([completionAborted.promise,new Promise<never>((_,reject)=>{
+      cancellationTimer=setTimeout(()=>reject(new Error("Chat did not abort its provider request")),1500);
+    })]);
+    await processing; // Actual host consumer closure precedes parent reference release.
+  } finally {
+    clearTimeout(cancellationTimer!);
+    finishCompletion.resolve(); // Fixture teardown only; never causes successful cancellation.
+    await processing;
+  }
   for(let i=0;i<60 && control.plugins().retainedResources().some(r=>r.id===`chat:${cancelledRun!.run_id}`);i++) await Bun.sleep(25);
   expect(control.plugins().retainedResources().some(r=>r.id===`chat:${cancelledRun!.run_id}`)).toBe(false);
   expect(prompts).toHaveLength(completionCount);
