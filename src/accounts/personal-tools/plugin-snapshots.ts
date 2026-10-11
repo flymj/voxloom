@@ -1,3 +1,5 @@
+import { validatePluginPreparationReceipts } from "../../executor/plugin-resources.ts";
+import { pluginPrepareParamsSchema, type PluginResourceTransfer, type PluginPreparationFact } from "../../executor/plugin-contract.ts";
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import type { PluginDependencyBindingRef, PluginId, PluginPackageRef, PluginPreparationReceipt, PluginSkillId } from "../../plugins/model.ts";
@@ -45,12 +47,46 @@ CREATE TRIGGER personal_consumer_intent_insert BEFORE INSERT ON personal_process
  NEW.consumer_request_id IS NOT (SELECT consumer_request_id FROM personal_provider_claims WHERE ticket=NEW.ticket)
 BEGIN SELECT RAISE(ABORT,'invalid consumer intent'); END;
 `;
+export const PLUGIN_PREPARATIONS_SCHEMA = `
+CREATE TABLE personal_plugin_preparations (
+ request_id TEXT NOT NULL REFERENCES personal_plugin_snapshots(request_id), plugin_id TEXT NOT NULL,
+ selection_json TEXT NOT NULL, session_id TEXT NOT NULL, preparation_id TEXT NOT NULL, receipt_json TEXT NOT NULL,
+ PRIMARY KEY(request_id,plugin_id)
+);
+`;
 interface SnapshotRow {request_id:string;user_id:string;snapshot_json:string;released_at:number|null}
 /** Durable facts share the control transaction; reading/recovery never chooses current resources. */
 export class PluginSnapshotStore {
   constructor(private readonly db:Database,private readonly registry:PluginRegistryStore,private readonly installations:PluginInstallationStore){}
   private row(runId:string){uuid(runId);return this.db.query<SnapshotRow,[string]>("SELECT * FROM personal_plugin_snapshots WHERE request_id=?").get(runId);}
   get(runId:string):RunPluginSnapshot|null {const row=this.row(runId);return row && row.released_at===null?JSON.parse(row.snapshot_json):null;}
+  /** Called only after authenticated link correlation and full receipt validation. */
+  recordPreparation(runId:string,expected:readonly PluginResourceTransfer[],fact:PluginPreparationFact):void {
+    this.registry.transaction(()=>{
+      const snapshot=this.get(runId); if(!snapshot) fail("CONFLICT");
+      pluginPrepareParamsSchema.shape.preparationId.parse(fact.preparationId);
+      pluginPrepareParamsSchema.shape.preparationId.parse(fact.sessionId);
+      const receipts=validatePluginPreparationReceipts(expected,fact.receipts);
+      if(snapshot.entries.length!==expected.length || snapshot.entries.some(e=>!expected.some(p=>JSON.stringify(p.ref)===JSON.stringify(e.ref) && JSON.stringify([...p.skillIds].sort())===JSON.stringify([...e.skillIds].sort())))) fail("CONFLICT");
+      for(const entry of snapshot.entries) {
+        const receipt=receipts.find(r=>r.ref.pluginId===entry.ref.pluginId)!;
+        const selection=JSON.stringify({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef});
+        this.db.query(`INSERT INTO personal_plugin_preparations VALUES(?,?,?,?,?,?)
+          ON CONFLICT(request_id,plugin_id) DO UPDATE SET selection_json=excluded.selection_json,session_id=excluded.session_id,preparation_id=excluded.preparation_id,receipt_json=excluded.receipt_json`)
+          .run(runId,entry.ref.pluginId,selection,fact.sessionId,fact.preparationId,JSON.stringify(receipt));
+      }
+    });
+  }
+  /** A historical receipt is not executor readiness: caller must supply the currently authenticated preparation. */
+  prepared(runId:string,sessionId:string,preparationId:string):RunPluginSnapshot|null {
+    const snapshot=this.get(runId);if(!snapshot)return null;
+    for(const entry of snapshot.entries) {
+      const row=this.db.query<{selection_json:string;receipt_json:string},[string,string,string,string]>("SELECT selection_json,receipt_json FROM personal_plugin_preparations WHERE request_id=? AND plugin_id=? AND session_id=? AND preparation_id=?").get(runId,entry.ref.pluginId,sessionId,preparationId);
+      if(!row || row.selection_json!==JSON.stringify({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef}))return null;
+      entry.preparation=JSON.parse(row.receipt_json);
+    }
+    return snapshot;
+  }
   capture(runId:string,initiatorUserId:string):RunPluginSnapshot {
     return this.registry.transaction(()=>{
       uuid(initiatorUserId);const old=this.row(runId);

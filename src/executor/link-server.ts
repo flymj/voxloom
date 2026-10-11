@@ -1,3 +1,5 @@
+import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandRequestSchema, pluginCommandResultSchema, pluginRunSnapshotSchema, type PluginRunSnapshot, type PluginResourceTransfer, type PluginPreparationFact } from "./plugin-contract.ts";
+import { validatePluginPreparationReceipts, validatePluginResourceTransfers } from "./plugin-resources.ts";
 /**
  * Parent (console-server) end of the executor link.
  *
@@ -40,7 +42,7 @@ import { entryDigest, isSharedProvider, provisionsDigest, readProvisionsRoot, sh
 import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
 import { resolvePrivateModelUpstream, type PrivateModelApiFormat, type PrivateModelRoute } from "../accounts/private-model-route.ts";
 import { LinkChannel, bunLinkSocketHandlers, type MethodContext } from "./link-channel.ts";
-import { LinkError } from "./link-protocol.ts";
+import { LinkError, MAX_FRAME_BYTES } from "./link-protocol.ts";
 import { personalKnowledgeGrantSchema, type PersonalKnowledgeGrant } from "./knowledge.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
@@ -53,11 +55,11 @@ import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, N
 
 export const EXECUTOR_METHODS = Object.freeze({
   dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
-  eventSupport: "run.eventSupport",
+  eventSupport: "run.eventSupport", pluginSupport: "plugins.support", pluginPrepare: "plugins.prepare",
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
-  nativeCli: "personal.nativeCli",
+  nativeCli: "personal.nativeCli", pluginExecute: "plugins.execute",
   readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config", trace: "run.trace",
   events: "run.events",
   machineInvoke: "machines.invoke",
@@ -68,12 +70,12 @@ export const PARENT_METHODS = Object.freeze({
   skillsInvoke: "skills.invoke",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
-export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed"] as const;
+export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict"] as const;
 
 export type ExecutorLinkCode =
   | "executor_link_dir_invalid" | "executor_link_socket_invalid" | "executor_link_listen_failed"
   | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_call_failed"
-  | "executor_knowledge_unsupported";
+  | "executor_knowledge_unsupported" | "executor_plugin_namespace_conflict";
 /** Message is exactly the fixed code. */
 export class ExecutorLinkError extends Error {
   readonly code: ExecutorLinkCode;
@@ -318,6 +320,17 @@ export function buildExecutorModelConfig(platformRoot: string): ExecutorModelCon
   return config;
 }
 
+export const pluginDispatchParamsSchema = linkSchemas.dispatchParams.extend({
+  pluginPreparationId: pluginPrepareParamsSchema.shape.preparationId,
+  pluginSnapshot: pluginRunSnapshotSchema,
+}).strict();
+export interface PluginDispatch {
+  snapshot: PluginRunSnapshot;
+  packages: PluginResourceTransfer[];
+  prepared(fact: PluginPreparationFact): void;
+  execute(bindingId:string,argv:string[],ctx:{signal:AbortSignal}):Promise<import("./native-cli-contract.ts").NativeCliWireResult>;
+}
+
 export interface ExecutorReadinessView { state: string; capabilityReady: boolean; reason: string | null }
 export type ExecutorFinal = z.infer<typeof linkSchemas.final>;
 
@@ -369,8 +382,11 @@ export interface ExecutorLinkServer {
   isLive(): boolean;
   /** Per authenticated connection: true verified, false explicit old executor, null probe still pending. */
   eventSupport(): boolean | null;
+  pluginSupport(): boolean | null;
+  probePluginSupport(): Promise<boolean>;
   /** `personal` null: an ordinary run, every personal call from the executor for it is refused. */
   dispatchRun(input: {
+    plugins?: PluginDispatch;
     input: Record<string, unknown>;
     nativeCliGuidance?: string | null;
     /**
@@ -431,6 +447,7 @@ export interface ExecutorLinkServer {
 
 interface Bound { admissionRef: string; runtimeRunId: string; executionRunId: string }
 interface RunEntry {
+  plugins: PluginDispatch | null;
   bind: ((ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>) | null;
   binding: Promise<Bound> | null;
   bound: Bound | null;
@@ -449,6 +466,8 @@ interface RunEntry {
 }
 interface Session {
   channel: LinkChannel | null; admitted: boolean; live: boolean; ended: boolean; runs: Map<string, RunEntry>;
+  pluginSupport?: Promise<boolean>;
+  pluginSupported?: boolean;
   eventSupport: boolean | null;
   eventSupportRetry: ReturnType<typeof setTimeout> | null;
 }
@@ -740,6 +759,17 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!terminal && !ctx.signal.aborted) yield { kind: "unknown_outcome" as const, payload: { error_code: "personal_driver_failed" } };
       },
     });
+    channel.register(PARENT_METHODS.pluginExecute, {
+      params:pluginCommandRequestSchema,result:pluginCommandResultSchema,codes:["plugin_command_refused","plugin_command_failed"],
+      async handler(p,ctx) {
+        const entry=lookup(session,p.runRef);
+        if(!entry || entry.refused || entry.bound===null || entry.plugins===null ||
+          (entry.deadlineAt!==null && entry.deadlineAt<=Date.now()) ||
+          !entry.plugins.snapshot.some(e=>e.preparation?.documentsReady && e.commandBindings.some(b=>b.id===p.bindingId))) throw new Error("plugin_command_refused");
+        try { return pluginCommandResultSchema.parse(await entry.plugins.execute(p.bindingId,p.argv,{signal:AbortSignal.any([ctx.signal,entry.machineAbort.signal])})); }
+        catch {throw new Error("plugin_command_failed");}
+      },
+    });
     channel.register(PARENT_METHODS.nativeCli, {
       params: linkSchemas.nativeCliParams, result: linkSchemas.nativeCliResult,
       codes: ["personal_binding_invalid", "personal_native_cli_failed"],
@@ -831,10 +861,24 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     }
   }
 
+  function probePluginSupport(session:Session):Promise<boolean> {
+    if(session.ended || !session.live || session.channel===null)return Promise.reject(new ExecutorLinkError("executor_disconnected"));
+    session.pluginSupport ??= (async()=>{
+      let supported:boolean;
+      try {await session.channel!.call(EXECUTOR_METHODS.pluginSupport,{}, {result:pluginSupportResultSchema,deadlineAt:Date.now()+5000});supported=true;}
+      catch(error){if(error instanceof LinkError&&error.code==="link_method_unknown")supported=false;else throw error;}
+      if(current!==session || session.ended || !session.live)throw new ExecutorLinkError("executor_disconnected");
+      session.pluginSupported=supported;return supported;
+    })();
+    const pending=session.pluginSupport;
+    void pending.catch(()=>{if(session.pluginSupport===pending)delete session.pluginSupport;});
+    return pending;
+  }
+
   const handlers = bunLinkSocketHandlers((transport) => {
     const session: Session = { channel: null, admitted: false, live: false, ended: false, runs: new Map(), eventSupport: null, eventSupportRetry: null };
     const channel = new LinkChannel({
-      side: "server", secret: options.secret, transport,
+      side: "server", secret: options.secret, transport, maxQueuedWriteBytes: MAX_FRAME_BYTES + 4,
       admit: () => {
         if (current !== null && !current.ended) return "link_busy";
         current = session; session.admitted = true;
@@ -886,6 +930,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       if (error.code === "link_closed" || error.code === "link_heartbeat_lost") return new ExecutorLinkError("executor_disconnected");
       if (error.code === "run_unknown") return new ExecutorLinkError("executor_run_unknown");
       if (error.code === "run_failed") return new ExecutorLinkError("executor_run_failed");
+      if (error.code === "plugin_namespace_conflict") return new ExecutorLinkError("executor_plugin_namespace_conflict");
     }
     return new ExecutorLinkError("executor_call_failed");
   }
@@ -908,7 +953,9 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   return {
     isLive: () => current !== null && current.live && !current.ended,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
-    async dispatchRun({ input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, session: privateSession, knowledge }) {
+    pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
+    probePluginSupport:()=>probePluginSupport(liveSession()),
+    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, session: privateSession, knowledge }) {
       if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -922,10 +969,27 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, machineAbort: new AbortController() };
+      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       try {
+        let pluginFields: {pluginPreparationId:string;pluginSnapshot:PluginRunSnapshot} | undefined;
+        if (plugins !== undefined) {
+          if(await probePluginSupport(session)) {
+            const snapshot=pluginRunSnapshotSchema.parse(plugins.snapshot);
+            const packages=validatePluginResourceTransfers(plugins.packages);
+            if(snapshot.length!==packages.length || snapshot.some(e=>!packages.some(p=>JSON.stringify(p.ref)===JSON.stringify(e.ref) && JSON.stringify([...p.skillIds].sort())===JSON.stringify([...e.skillIds].sort())))) throw new Error("plugin_preparation_invalid");
+            const preparationId=randomBytes(24).toString("base64url");
+            const sessionId=(await session.channel!.ready).sessionId;
+            const response=await session.channel!.call(EXECUTOR_METHODS.pluginPrepare,{preparationId,packages},{result:pluginPrepareResultSchema,deadlineAt:Date.now()+30000,oversizeErrorCode:"plugin_preparation_too_large"});
+            const receipts=validatePluginPreparationReceipts(packages,response);
+            if(current!==session || session.ended || !session.live || session.channel!.isClosed) throw new ExecutorLinkError("executor_disconnected");
+            plugins.prepared({sessionId,preparationId,receipts});
+            pluginFields={pluginPreparationId:preparationId,pluginSnapshot:snapshot.map(e=>({...e,preparation:receipts.find(r=>r.ref.pluginId===e.ref.pluginId)!}))};
+            entry.plugins={...plugins,snapshot:pluginFields.pluginSnapshot};
+          }
+        }
         const params = {
+          ...(pluginFields ?? {}),
           runRef: ref, input,
           ...(nativeCliGuidance === undefined || nativeCliGuidance === null ? {} : { nativeCliGuidance }),
           ...(machines === undefined ? {} : { machines: true }),
@@ -949,7 +1013,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         const hasKnowledge = parsedKnowledge?.success === true;
         // A peer rejecting a locally valid knowledge dispatch has an incompatible
         // contract. Never retry by dropping the grant, or label malformed local fields as a version fault.
-        if (hasKnowledge && !linkSchemas.dispatchParams.safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
+        if ((hasKnowledge || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
         const started = await rpc(session, "run.dispatch", params, linkSchemas.dispatched,
           hasKnowledge ? "executor_knowledge_unsupported" : undefined);
         return { runRef: ref, ...started };

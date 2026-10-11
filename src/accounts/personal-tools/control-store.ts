@@ -1,4 +1,4 @@
-import { PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
+import { PLUGIN_PREPARATIONS_SCHEMA, PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
 import type { PluginResourceSelection } from "../../plugins/model.ts";
 import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
 import { Database } from "bun:sqlite";
@@ -395,7 +395,8 @@ CREATE TABLE personal_plugin_binding_resources (
  PRIMARY KEY(user_id,plugin_id,generation)
 );`;
 export const SCHEMA_V21 = SCHEMA_V20.replace("PRAGMA user_version = 20;", PLUGIN_AUTH_SCHEMA + "PRAGMA user_version = 21;");
-const SCHEMA = SCHEMA_V21.replace("PRAGMA user_version = 21;", PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version = 22;");
+export const SCHEMA_V22 = SCHEMA_V21.replace("PRAGMA user_version = 21;", PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version = 22;");
+const SCHEMA = SCHEMA_V22.replace("PRAGMA user_version = 22;", PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version = 23;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -559,7 +560,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22 && version !== 23) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -578,6 +579,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 19) database.exec(PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version=20;");
       if (version >= 4 && version <= 20) database.exec(PLUGIN_AUTH_SCHEMA + "PRAGMA user_version=21;");
       if (version >= 4 && version <= 21) database.exec(PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version=22;");
+      if (version >= 4 && version <= 22) database.exec(PLUGIN_PREPARATIONS_SCHEMA + "PRAGMA user_version=23;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -671,9 +673,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 22) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 23) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 22) fail("UNAVAILABLE");
+        if (version !== 23) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }

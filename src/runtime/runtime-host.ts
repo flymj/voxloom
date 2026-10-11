@@ -1,3 +1,5 @@
+import { preflightPluginSkillScope } from "../skills/plugin-skill-projection.ts";
+import type { PreparedPluginRunResources } from "../executor/plugin-resources.ts";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
@@ -185,6 +187,8 @@ export function unifiedIntakeInstructions(remoteDelegateCount: number, explicitR
 let activeHost = false;
 
 export interface GenericRunInput {
+  /** Trusted prepared object only; executor strips this field from raw run/resume input. */
+  pluginResources?: PreparedPluginRunResources;
   /** Host-only authority, passed through trusted in-process dispatch options; strip from external run input. */
   hostCapabilityBinding?: inProcess.HostCapabilityBinding;
   /** Trusted, host-set only (the executor adds it after stripping raw input); honoured with a forwarding port only. */
@@ -354,6 +358,8 @@ export interface RuntimeRunOptions {
   onStarted?: (input: {
     runtimeSessionId: string;
     runtimeRunId: string;
+    /** Actual Runtime frozen scope digest, distinct from transfer/package digests. */
+    pluginResourceDigest?: string;
   }) => Promise<void>;
   onOutput?: (event: RuntimeOutputEvent) => Promise<void>;
   /**
@@ -377,6 +383,7 @@ export interface RuntimeSessionStore {
 }
 
 export interface RuntimeHostOptions {
+  hostProcessPath?: inProcess.HostProcessPathPort;
   paths: VoxLoomPaths;
   sessionStore: RuntimeSessionStore;
   modelGateway?: llmGateway.ModelGateway;
@@ -686,6 +693,7 @@ const OPS_DISPATCH_METHODS = new Set([
 
 export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
+  pluginCommandsSupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
   readonly #sessionStore: RuntimeSessionStore;
@@ -821,6 +829,7 @@ export class RuntimeHost implements CodingRuntimePort {
       }
       if (options.personalExecution !== undefined) runtimeOptions.personalExecution = options.personalExecution;
       if (options.generalPersonalTools !== undefined) runtimeOptions.generalPersonalTools = options.generalPersonalTools;
+      if(options.hostProcessPath!==undefined)runtimeOptions.hostProcessPath=options.hostProcessPath;
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
       const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
@@ -832,6 +841,7 @@ export class RuntimeHost implements CodingRuntimePort {
         const advertised = await host.#dispatchResult("runtime.coding.capabilities", {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
+        host.pluginCommandsSupported=options.hostProcessPath!==undefined && Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.host-process-path.v1");
         const scope = advertised.repository_scope_capability;
         if (typeof scope === "object" && scope !== null &&
           (scope as Record<string, unknown>).schema_version === "flyclaw.runtime.repository-scope.v1" &&
@@ -1204,7 +1214,15 @@ export class RuntimeHost implements CodingRuntimePort {
     });
     const initialTask = record(initial.task, "get_run task");
     assertScope(initial.run ?? {});
-    await options.onStarted?.({ runtimeSessionId: session.runtimeSessionId, runtimeRunId });
+    let pluginResourceDigest: string | undefined;
+    if(input.pluginResources!==undefined) {
+      const admitted=record(initial.run,"plugin admitted run"), scope=record(admitted.skill_scope,"plugin frozen scope");
+      if(admitted.run_id!==runtimeRunId || admitted.session_id!==session.runtimeSessionId ||
+        !Array.isArray(scope.roots) || !scope.roots.includes(input.pluginResources.projectionRoot) ||
+        typeof scope.resource_digest!=="string" || !/^sha256:[a-f0-9]{64}$/.test(scope.resource_digest)) throw runtimeContractError("Plugin scope was not frozen for this run");
+      pluginResourceDigest=scope.resource_digest;
+    }
+    await options.onStarted?.({ runtimeSessionId: session.runtimeSessionId, runtimeRunId, ...(pluginResourceDigest===undefined?{}:{pluginResourceDigest}) });
     if (isHostInputWait(initialTask.status)) {
       const snapshot = await this.#dispatchResult("runtime.coding.delivery_state", {
         run_id: runtimeRunId,
@@ -2040,10 +2058,15 @@ export class RuntimeHost implements CodingRuntimePort {
     const customSkillScope = input.agentId === undefined
       ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] as string[] }
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
-    const skillScope = mergeDefaultProviderScope(
+    let skillScope = mergeDefaultProviderScope(
       hostSkillScopeRoots(this.#paths.root),
       [...customSkillScope.roots, ...this.#defaultProviderSkillRoots()],
     );
+    if(input.pluginResources!==undefined) {
+      const expectedIds=input.pluginResources.transfers.flatMap(p=>p.skillIds);
+      preflightPluginSkillScope(input.pluginResources.projectionRoot,skillScope.roots,expectedIds);
+      skillScope={...skillScope,roots:[input.pluginResources.projectionRoot,...skillScope.roots]};
+    }
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);
     const groupMemory = this.#groupMemoryGrant(input, clientRequestId);

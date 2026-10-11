@@ -1382,3 +1382,10 @@ describe("cancelled executor execution closure",()=>{
     r.executionVersion=r.currentVersion;r.cancelled=false;let reads=0;expect((await awaitExecutorExecution(r,async()=>{reads++;return "cancelled";})).closureStatus).toBeUndefined();expect(reads).toBe(0);
   });
 });
+
+test("service persists real plugin preparation without changing the captured snapshot",async()=>{
+ const f=await fixture({mode:"local",nativeCliOwner:A,scripts:{"PLUGIN-PREPARED":[ASK]}});const created=await f.service.createTask(A,f.input("PLUGIN-PREPARED"));const id=created.request.requestId;await f.until(id,waitingInput);
+ const plugins=f.calls.dispatchArgs[0]!.plugins as import("../src/executor/link-server.ts").PluginDispatch;expect(plugins).toBeDefined();expect(plugins.snapshot.length).toBeGreaterThan(0);
+ const captured=f.side.snapshots().get(id)!;expect(captured.entries.every(e=>e.preparation===null)).toBe(true);
+ const db=new Database(join(f.root,"control/personal-tools.sqlite"),{readonly:true});try{const rows=db.query<{session_id:string;preparation_id:string},[string]>("SELECT session_id,preparation_id FROM personal_plugin_preparations WHERE request_id=?").all(id);expect(rows).toHaveLength(captured.entries.length);const joined=f.side.snapshots().prepared(id,rows[0]!.session_id,rows[0]!.preparation_id)!;expect(joined.entries.every(e=>e.preparation?.documentsReady)).toBe(true);expect(f.side.snapshots().get(id)).toEqual(captured);}finally{db.close();}
+},180_000);

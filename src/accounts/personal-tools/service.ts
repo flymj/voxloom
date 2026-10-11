@@ -1,3 +1,6 @@
+import { buildPluginResourceTransfers } from "../../executor/plugin-resources.ts";
+import type { PluginPreparationFact } from "../../executor/plugin-contract.ts";
+import type { PluginDispatch } from "../../executor/link-server.ts";
 import { bootstrapBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
 import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
@@ -85,7 +88,7 @@ export interface PersonalRuntimePort {
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "pluginSupport" | "probePluginSupport">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
@@ -463,7 +466,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
-  readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1" | "gh"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
+  readonly #nativeCli: { execute(input: { userId: string; cli: string; bindingId?: string; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
@@ -1310,9 +1313,39 @@ export class PersonalToolsService implements PersonalHttpService {
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness())];
+      let plugins: PluginDispatch | undefined;
+      const captured=this.#store.snapshots().get(tracked.requestId);
+      if(captured!==null) {
+        const packages=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
+        let preparation:PluginPreparationFact|null=null;
+        const accounts=this.#store.accounts(tracked.userId);
+        plugins={
+          packages,
+          snapshot:captured.entries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,
+            commandBindings:nativeBridge && e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration)?e.commandBindings:[]})),
+          prepared:fact=>{
+            if(tracked.final!==null || tracked.retired || this.#revoked(tracked))throw Error("plugin_preparation_invalid");
+            this.#store.snapshots().recordPreparation(tracked.requestId,packages,fact);preparation=fact;
+          },
+          execute:async(bindingId,argv,context)=>{
+            if(tracked.final!==null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId) || this.#nativeBridgeRefusal(tracked.userId,tracked.target)!==null || preparation===null)throw Error("plugin_command_refused");
+            const joined=this.#store.snapshots().prepared(tracked.requestId,preparation.sessionId,preparation.preparationId);
+            const entry=joined?.entries.find(e=>e.preparation?.documentsReady&&e.commandBindings.some(b=>b.id===bindingId));
+            const binding=entry?.commandBindings.find(b=>b.id===bindingId);
+            if(!entry || !binding)throw Error("plugin_command_refused");
+            this.#store.snapshots().assertGrant(tracked.requestId,entry.ref.pluginId);
+            const result=await this.#nativeCli!.execute({userId:tracked.userId,cli:binding.alias,bindingId,argv,signal:context.signal,deadlineAt:tracked.deadlineAt,runTag:tracked.runRef??tracked.requestId,runScope:{runtimeClaim:tracked.claim,connection:tracked.connection}});
+            if(tracked.final!==null)this.#retryCleanup(tracked);
+            return result;
+          },
+        };
+      }
+      // Preparation awaits cannot dispatch a run whose owner was cancelled in the meantime.
+      if(tracked.final!==null || tracked.retired || this.#revoked(tracked))return null;
       tracked.executionAttempted=true;
       tracked.ownerLink=link;
       const dispatch = link.dispatchRun({
+        ...(plugins===undefined?{}:{plugins}),
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {

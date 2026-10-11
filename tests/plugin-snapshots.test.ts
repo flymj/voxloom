@@ -63,3 +63,27 @@ test.each(["corrupt","missing"])("recovery reports %s managed assets with a null
  if(fault==="missing")rmSync(asset);else writeFileSync(asset,"corrupt");
  const reopened=open(root),result=reopened.recoverPluginReferences();expect(result.missing).toContainEqual(selection);expect(result.retained).toBeGreaterThan(0);expect(reopened.plugins().retained(pkg.ref)).toBe(true);expect(reopened.snapshots().get(run.requestId)?.entries[0]?.ref).toEqual(pkg.ref);
 });
+
+test("preparation receipts join exact captured selection without mutating snapshot and are session scoped",async()=>{
+ const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-receipts-")));roots.push(root);const store=open(root),registry=new PluginRegistry(store.plugins());
+ const pkg=await registry.installDirectory(writePluginPackage(root,{id:"example"}));await registry.activate(pkg.ref,0);store.installations().setInstalled(A,"example",{installed:true,expectedRevision:0,idempotencyKey:"install"});
+ const run=admit(store),before=store.snapshots().get(run.requestId)!;
+ const transfers=await (await import("../src/executor/plugin-resources.ts")).buildPluginResourceTransfers([pkg]);
+ const receipt={ref:pkg.ref,resourcesDigest:transfers[0]!.resourcesDigest,documentsReady:true,reason:null};
+ const fact={sessionId:"session-a",preparationId:"prepare-a",receipts:[receipt]};
+ store.snapshots().recordPreparation(run.requestId,transfers,fact);
+ expect(store.snapshots().get(run.requestId)).toEqual(before);
+ expect(store.snapshots().prepared(run.requestId,"session-a","prepare-a")?.entries[0]?.preparation).toEqual(receipt);
+ expect(store.snapshots().prepared(run.requestId,"session-b","prepare-a")).toBeNull();
+ expect(()=>store.snapshots().recordPreparation(run.requestId,transfers,{...fact,receipts:[{...receipt,resourcesDigest:"b".repeat(64)}]})).toThrow();
+ expect(store.snapshots().get(run.requestId)?.entries[0]?.accountGeneration).toBeNull();
+ const claim=store.reserveRuntimeStart(A,run.requestId,run.revision);store.cancelReservedRuntime(claim);store.snapshots().release(run.requestId);
+ expect(store.snapshots().prepared(run.requestId,"session-a","prepare-a")).toBeNull();
+ expect(()=>store.snapshots().recordPreparation(run.requestId,transfers,fact)).toThrow();
+});
+
+test("schema 22 migration preserves captured bytes and adds empty preparation facts",async()=>{
+ const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-receipt-migration-")));roots.push(root);const store=open(root),run=admit(store);const file=join(root,"control/personal-tools.sqlite");
+ const db=new Database(file);const before=db.query("SELECT snapshot_json FROM personal_plugin_snapshots WHERE request_id=?").get(run.requestId);db.exec("DROP TABLE personal_plugin_preparations; PRAGMA user_version=22;");db.close();
+ const reopened=open(root);expect(reopened.snapshots().get(run.requestId)).toEqual(store.snapshots().get(run.requestId));const migrated=new Database(file);try{expect(migrated.query("PRAGMA user_version").get()).toEqual({user_version:23});expect(migrated.query("SELECT snapshot_json FROM personal_plugin_snapshots WHERE request_id=?").get(run.requestId)).toEqual(before);expect(migrated.query("SELECT count(*) AS n FROM personal_plugin_preparations").get()).toEqual({n:0});}finally{migrated.close();}
+});
