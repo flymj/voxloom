@@ -10,6 +10,26 @@
 
 **Spec:** [2026-10-11-global-plugin-marketplace-design.md](../specs/2026-10-11-global-plugin-marketplace-design.md)
 
+## 当前实施进度
+
+| 任务 | 当前状态 |
+| --- | --- |
+| 1 包清单与不可变资产 | 已完成，独立审阅通过 |
+| 2 全局注册与管理员 CLI | 已完成，独立审阅通过 |
+| 3 个人安装与账号迁移 | 已完成，独立审阅通过 |
+| 12 部署依赖与说明准入 | 已完成，独立审阅通过 |
+| 4 统一认证与 a1/GitHub | 已完成，独立审阅通过；488 项测试通过，修复后的 40 项针对性测试通过 |
+| 5 DWS 与三个 builtin 包 | 即将实施（任务 4 已审阅通过） |
+| 6 运行快照 | 已完成生命周期准备，待实施 |
+| 13 Runtime 命令路径 | 独立工作区实施中；64 项专项测试、类型和协议检查通过，完整测试进行中 |
+| 7 执行器资源与命令传输 | 已完成接口准备，待前置任务集成 |
+| 8 common 与执行权限 | 已完成入口梳理，待实施 |
+| 9 市场 API | 已完成接口与兼容性准备，待实施 |
+| 10 紧凑市场界面 | 采用独立工作区并行实施；真实后端集成验收等待任务 9 |
+| 11 编译交付与完整验收 | 待端到端接线完成 |
+
+逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
+
 ## Global Constraints
 
 - 插件包只做全局安装，由管理员统一管理版本、升级和停用；不支持用户上传个人插件包。
@@ -85,7 +105,7 @@
 - `parsePluginDefinition(value: unknown): PluginDefinition`；`stagePluginPackage(sourceDir: string, packagesRoot: string): Promise<StoredPluginPackage>`；`verifyPluginPackage(pkg: StoredPluginPackage): Promise<void>`。
 - 测试辅助 `writePluginPackage(root: string, input: { id: string; version?: string; files?: Record<string,string> }): string` 写入完整最小合法包，返回源目录；不替代真实注册表或存储。
 
-- [ ] **Step 1 — 写失败测试。** 用真实临时目录验证完整清单、Skills/references/scripts 的 digest；测试名和关键断言：
+- [x] **Step 1 — 写失败测试。** 用真实临时目录验证完整清单、Skills/references/scripts 的 digest；测试名和关键断言：
   ```ts
   // rejects escaped resources / linked resources / reserved builtin names
   expect(() => parsePluginDefinition(escaped)).toThrow();
@@ -94,10 +114,10 @@
   expect(adapterSentinelExists).toBe(false);
   expect(storedSkillAfterSourceEdit).toBe(originalSkill);
   ```
-- [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-manifest.test.ts tests/plugin-package-store.test.ts`；应因接口不存在或行为缺失失败，不能因测试环境缺依赖而算红灯。
-- [ ] **Step 3 — 实现上述接口。** 严格拒绝未知清单字段、绝对路径、`..`、链接越界和保留名；资源索引包含相对路径、模式与内容 SHA-256。`commands` 声明 alias、平台、包内入口或管理员固定资产引用，禁止业务子命令表；外部资产也有 digest。使用临时目录校验后 rename，读取包再次检查完整清单，清单解析不 import 适配器。
-- [ ] **Step 4 — 验证绿灯。** 重跑 Step 2；补充空包、重复 alias、非普通文件、重复资源及不兼容 `hostApiVersion` 断言全部通过。
-- [ ] **Step 5 — 提交本任务。** 仅暂存 Files 中实际创建的文件；提交 `feat(plugins): validate and stage immutable plugin packages`。
+- [x] **Step 2 — 验证红灯。** `bun test tests/plugin-manifest.test.ts tests/plugin-package-store.test.ts`；应因接口不存在或行为缺失失败，不能因测试环境缺依赖而算红灯。
+- [x] **Step 3 — 实现上述接口。** 严格拒绝未知清单字段、绝对路径、`..`、链接越界和保留名；资源索引包含相对路径、模式与内容 SHA-256。`commands` 声明 alias、平台、包内入口或管理员固定资产引用，禁止业务子命令表；外部资产也有 digest。使用临时目录校验后 rename，读取包再次检查完整清单，清单解析不 import 适配器。
+- [x] **Step 4 — 验证绿灯。** 重跑 Step 2；补充空包、重复 alias、非普通文件、重复资源及不兼容 `hostApiVersion` 断言全部通过。
+- [x] **Step 5 — 提交本任务。** 仅暂存 Files 中实际创建的文件；提交 `feat(plugins): validate and stage immutable plugin packages`。
 
 ## Task 2: 全局注册、管理员 CLI 与资源引用
 
@@ -110,17 +130,17 @@
 - `openPluginAdminStore(platformRoot: string)` 返回仅含注册表、引用及 `close()` 的句柄；复用统一 schema 迁移和平台 root/UID/目录权限校验，不执行个人认证过期/恢复逻辑，不取得用户进程权限。
 - `pluginCommand(paths: VoxLoomPaths, args: readonly string[], json: boolean): Promise<CliResult>`，从 `runCli` 的 `plugin` 分支调用。
 
-- [ ] **Step 1 — 写失败测试。** 测试 `same version cannot change digest`、`failed activation keeps old version`、`retained package survives remove and reopen`、`admin open does not expire live auth`：
+- [x] **Step 1 — 写失败测试。** 测试 `same version cannot change digest`、`failed activation keeps old version`、`retained package survives remove and reopen`、`admin open does not expire live auth`：
   ```ts
   expect(registry.list()[0]?.ref).toEqual(v1.ref); // v2 dependency/incompatible activation failed
   expect(await collectUnreferencedPluginPackages()).not.toContainEqual(v1.ref); // held ref
   expect(authStatusAfterAdminList).toBe("active");
   ```
-- [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-registry.test.ts tests/plugin-cli.test.ts`。
-- [ ] **Step 3 — 实现注册表和原子生效。** 增加 versions、active、references 表及唯一约束；同 ID/version 内容不可替换；所有已生效包间验证 CLI alias/Skill 完整标识冲突和凭据格式兼容。资产先持久化，再事务更新指针；崩溃最多留下不可见的未引用资产。GC 与获取引用串行核对，保留引用损坏时报缺失，不换新版。
-- [ ] **Step 4 — 接入管理员入口。** 实现 `plugin install DIR`、`plugin list`、`plugin enable ID --version VERSION --expected-revision N`、`plugin disable ID --expected-revision N`、`plugin remove ID --expected-revision N`，均支持 `--data-dir` / `--json`。install 只保存，不执行安装脚本或隐式启用；必要依赖缺失可展示但不能启用。命令注册表 revision 每次新运行/认证读取，无需服务重启。保留绑定的清理引用兼容性也参与升级检查。
-- [ ] **Step 5 — 验证绿灯。** 重跑 Step 2；测试并发 activate/retain/GC、保存与启用失败、未知 ID、CLI 列表不执行适配器；`bun run typecheck:server` 通过。
-- [ ] **Step 6 — 提交本任务。** 仅暂存上述新增文件及已有文件中的本任务变更块；提交 `feat(plugins): add global registry and admin lifecycle`。
+- [x] **Step 2 — 验证红灯。** `bun test tests/plugin-registry.test.ts tests/plugin-cli.test.ts`。
+- [x] **Step 3 — 实现注册表和原子生效。** 增加 versions、active、references 表及唯一约束；同 ID/version 内容不可替换；所有已生效包间验证 CLI alias/Skill 完整标识冲突和凭据格式兼容。资产先持久化，再事务更新指针；崩溃最多留下不可见的未引用资产。GC 与获取引用串行核对，保留引用损坏时报缺失，不换新版。
+- [x] **Step 4 — 接入管理员入口。** 实现 `plugin install DIR`、`plugin list`、`plugin enable ID --version VERSION --expected-revision N`、`plugin disable ID --expected-revision N`、`plugin remove ID --expected-revision N`，均支持 `--data-dir` / `--json`。install 只保存，不执行安装脚本或隐式启用；必要依赖缺失可展示但不能启用。命令注册表 revision 每次新运行/认证读取，无需服务重启。保留绑定的清理引用兼容性也参与升级检查。
+- [x] **Step 5 — 验证绿灯。** 重跑 Step 2；测试并发 activate/retain/GC、保存与启用失败、未知 ID、CLI 列表不执行适配器；`bun run typecheck:server` 通过。
+- [x] **Step 6 — 提交本任务。** 仅暂存上述新增文件及已有文件中的本任务变更块；提交 `feat(plugins): add global registry and admin lifecycle`。
 
 ## Task 3: 个人安装与现有账号迁移
 
@@ -131,7 +151,7 @@
 - `PluginInstallationStore.get(userId: string, pluginId: PluginId): UserPluginInstallation`；`listInstalled(userId: string): UserPluginInstallation[]`；`setInstalled(userId: string, pluginId: PluginId, input: { installed: boolean; expectedRevision: number; idempotencyKey: string }): UserPluginInstallation`；`configure(userId: string, pluginId: PluginId, config: Record<string,string|boolean>, expectedRevision: number): UserPluginInstallation`；`assertGrant(userId: string, pluginId: PluginId, grantGeneration: number): void`。
 - Consumes Task 1 schema、Task 2 registry。`PersonalProvider` 改为经校验的 `PluginId`，`PersonalCapability.id` 与 validateCapabilities 改为清单声明的合法能力 ID；旧 `PersonalActionId` 仍是兼容业务目录，不为新插件新增 action ID。
 
-- [ ] **Step 1 — 写失败测试。** 两个用户、真实旧 DB、只有合成空展示行的用户分别验证；同 idempotencyKey 且同请求的重试返回原结果，同 key 不同请求或新的过期 revision 写入拒绝：
+- [x] **Step 1 — 写失败测试。** 两个用户、真实旧 DB、只有合成空展示行的用户分别验证；同 idempotencyKey 且同请求的重试返回原结果，同 key 不同请求或新的过期 revision 写入拒绝：
   ```ts
   expect(installB.installed).toBe(false);
   expect(reinstalled.grantGeneration).toBeGreaterThan(first.grantGeneration);
@@ -139,11 +159,11 @@
   expect(afterSecondMigration.installed).toBe(false); // user uninstalled after initial migration
   expect(migratedAccount).toEqual(originalAccount); // identity, credential generation and path unchanged
   ```
-- [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-installations.test.ts tests/plugin-account-migration.test.ts`。
-- [ ] **Step 3 — 实现原子安装变更。** 首次安装产生 grantGeneration 1；卸载立即使其不可用，重装增加代次，安装/卸载命令按用户、插件、idempotencyKey 保存请求摘要和原结果，重复请求不增加代次；旧结果返回不代表当前状态，客户端随后刷新。配置更新只改 revision，运行/认证捕获配置值，不读取随后改变的配置。CAS 不得让旧卸载覆盖新安装。卸载事务同时封闭对应旧代次的 active auth 状态，进程取消由任务 4 的宿主执行。
-- [ ] **Step 4 — 实现迁移与通用 ID。** 重建受 CHECK 限制的账号/认证表，保留索引、外键、counter、revision、generation、候选与清理记录。仅真实存储中 identity、正数 generation/counter/candidate 或未完成认证/待清理证据补建安装；不用 `accounts()` 三行投影，也不把 admitRequest 创建的零代次占位行当成安装。先迁移证据，再执行启动时 active auth 过期处理；冻结 v17 SQL fixture 并运行 foreign_key_check。迁移一次性标记且幂等。目录 ID 校验仍拒绝路径注入；未知但被保留的已移除包绑定允许读取和清理，不允许新认证/执行。
-- [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/personal-control-store.test.ts tests/personal-control-operations.test.ts`；迁移中断回滚、重复打开、空账号、revoking、第四个 ID 与跨用户访问均通过。
-- [ ] **Step 6 — 提交本任务。** 仅暂存 Files 中实际变更；提交 `feat(plugins): persist personal installs and migrate account bindings`。
+- [x] **Step 2 — 验证红灯。** `bun test tests/plugin-installations.test.ts tests/plugin-account-migration.test.ts`。
+- [x] **Step 3 — 实现原子安装变更。** 首次安装产生 grantGeneration 1；卸载立即使其不可用，重装增加代次，安装/卸载命令按用户、插件、idempotencyKey 保存请求摘要和原结果，重复请求不增加代次；旧结果返回不代表当前状态，客户端随后刷新。配置更新只改 revision，运行/认证捕获配置值，不读取随后改变的配置。CAS 不得让旧卸载覆盖新安装。卸载事务同时封闭对应旧代次的 active auth 状态，进程取消由任务 4 的宿主执行。
+- [x] **Step 4 — 实现迁移与通用 ID。** 重建受 CHECK 限制的账号/认证表，保留索引、外键、counter、revision、generation、候选与清理记录。仅真实存储中 identity、正数 generation/counter/candidate 或未完成认证/待清理证据补建安装；不用 `accounts()` 三行投影，也不把 admitRequest 创建的零代次占位行当成安装。先迁移证据，再执行启动时 active auth 过期处理；冻结 v17 SQL fixture 并运行 foreign_key_check。迁移一次性标记且幂等。目录 ID 校验仍拒绝路径注入；未知但被保留的已移除包绑定允许读取和清理，不允许新认证/执行。
+- [x] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/personal-control-store.test.ts tests/personal-control-operations.test.ts`；迁移中断回滚、重复打开、空账号、revoking、第四个 ID 与跨用户访问均通过。
+- [x] **Step 6 — 提交本任务。** 仅暂存 Files 中实际变更；提交 `feat(plugins): persist personal installs and migrate account bindings`。
 
 ## Task 12: 固定部署依赖与说明准入（在 Task 3 后、Task 4 前执行）
 
@@ -163,11 +183,11 @@
 - 显式提供无效 bindings 时整个 bootstrap 回滚；缺失映射允许 docs-only。同步 backfill 必须在调用前拒绝可识别的 async/proxy 回调。提供 trusted `store.saveForRetention(pkg)`：验证完整包与历史 identity，登记/恢复确切版本的 available，新版本 hidden；保持现有 visibility、选择、准入、revision 和管理员历史不变。Task5 将受历史抑制的 bootstrap 标记、精确旧清理版本登记和引用保留放在一个外层共享事务，失败全部回滚；不能因保留旧账号而复活市场目录。
 - 管理员 CLI 增加 `plugin enable ID --version VERSION --expected-revision N --documents-only` 和有界的通用部署绑定入口（例如 `plugin bind ID --version VERSION --bindings FILE --expected-revision N`，严格校验管理员 JSON 中声明槽/路径/期望 hash/target；当前绑定修订号与全局包修订号分开表达）。不添加个人配置路径字段。第四插件使用同一接口，宿主没有提供方分支。
 
-- [ ] **Step 1 — RED。** 同一稳定包在不同绑定/无绑定时 digest 不变；错误 hash、路径、跨包绑定和未知槽拒绝；旧选择在失败 CAS/激活后保留；固定外部文件改变后旧资源验证失败。
-- [ ] **Step 2 — 实现严格模型与持久引用。** 从 Task3 完成后的实际 schema 顺延迁移；引用/选择与账号状态保持共享事务。只补足所需通用契约，不实现后续认证/运行业务。
-- [ ] **Step 3 — 实现文档准入与管理员绑定。** 文档可用和命令就绪分别表达；显式全局停用后禁止新 capture；已有 null 资源选择不能解析当前新绑定。bootstrap 历史标记不覆盖停用/移除/指定版本。
-- [ ] **Step 4 — GREEN。** `bun test tests/plugin-dependencies.test.ts tests/plugin-registry.test.ts tests/plugin-cli.test.ts tests/plugin-manifest.test.ts tests/plugin-package-store.test.ts`；加跑实际修改的 schema/验证器测试和 `bun run typecheck:server`。覆盖跨连接引用/选择/GC与回滚、旧 ref 重启、文件变更、缺依赖的说明准入、普通包 install 不隐式准入、外部文件不被 GC、第四 ID、CLI 与管理员无认证过期。不要重复全量测试。
-- [ ] **Step 5 — 提交。** 只提交本任务修改，`feat(plugins): pin deployment dependencies and admit plugin documents`；记录 Task4/5/6 消费接口，接受独立任务审阅。
+- [x] **Step 1 — RED。** 同一稳定包在不同绑定/无绑定时 digest 不变；错误 hash、路径、跨包绑定和未知槽拒绝；旧选择在失败 CAS/激活后保留；固定外部文件改变后旧资源验证失败。
+- [x] **Step 2 — 实现严格模型与持久引用。** 从 Task3 完成后的实际 schema 顺延迁移；引用/选择与账号状态保持共享事务。只补足所需通用契约，不实现后续认证/运行业务。
+- [x] **Step 3 — 实现文档准入与管理员绑定。** 文档可用和命令就绪分别表达；显式全局停用后禁止新 capture；已有 null 资源选择不能解析当前新绑定。bootstrap 历史标记不覆盖停用/移除/指定版本。
+- [x] **Step 4 — GREEN。** `bun test tests/plugin-dependencies.test.ts tests/plugin-registry.test.ts tests/plugin-cli.test.ts tests/plugin-manifest.test.ts tests/plugin-package-store.test.ts`；加跑实际修改的 schema/验证器测试和 `bun run typecheck:server`。覆盖跨连接引用/选择/GC与回滚、旧 ref 重启、文件变更、缺依赖的说明准入、普通包 install 不隐式准入、外部文件不被 GC、第四 ID、CLI 与管理员无认证过期。不要重复全量测试。
+- [x] **Step 5 — 提交。** 只提交本任务修改，`feat(plugins): pin deployment dependencies and admit plugin documents`；记录 Task4/5/6 消费接口，接受独立任务审阅。
 
 ## Task 4: 统一认证宿主，迁移 a1 与 GitHub
 
@@ -180,19 +200,20 @@
 - `PluginAuthAdapter` 的 `login(ctx: PluginAuthContext): Promise<PersonalExternalIdentity>`、`check(ctx: PluginAuthContext): Promise<PersonalHealthResult>`、`disconnect(ctx: PluginAuthContext): Promise<{ providerRevoked: boolean }>`；能力描述来自 manifest。`PluginAuthContext` 提供本会话的 `signal: AbortSignal, deadline: number, config: Record<string,string|boolean>, credentialGeneration: number`、`run(argv: readonly string[], onOutput?: (stream: "stdout"|"stderr", chunk: string) => void): Promise<PersonalProcessOutcome>`、`publishStep(prompt: PluginAuthPrompt): PluginAuthStep`、`consumeInput(stepId: string, revision: number, validate?: PluginAuthInputValidator): Promise<string>`；不暴露全库或任意用户选择。`PluginAuthPrompt` 为上述两类步骤去除 id/revision 的联合类型；宿主分配 id/revision。认证适配器通过仅限本 generation 的 credentials 句柄读写自己的相对文件，credentials 句柄提供 `readText(relativePath: string): Promise<string|null>`、`writeText(relativePath: string, text: string): Promise<void>`、`mkdir(relativePath: string): Promise<void>`；宿主验证路径范围。环境/目录准备由任务 5 的 command adapter 处理，不接受模型传入路径；现有 a1/GitHub runtime 是迁移期间同一适配入口的实现。
 - `PluginAuthInputValidator = (value: string) => void` 是插件私有、纯且有界的同步校验；只返回 undefined，抛错以固定 INVALID_INPUT 拒绝本次提交，并保留相同待输入步骤。调用前拒绝可识别的 async/proxy 函数，处理非 undefined/Promise 返回而不产生未处理拒绝；不把受信任进程内代码契约声称为 JS 沙箱。宿主先检查所有者、会话、安装代次、步骤和期限，设置防重入标记，在校验后重采时间并再次检查同一 slot/权限；无 await 地提交消费、清空步骤并 resolve 一次。无权限/过期/旧步骤不调用校验器，取消/替换/卸载须结算等待者；异常细节、原始输入不进入 DTO 或日志。
 - `PluginAccountHost.authorize(userId, pluginId): Promise<PluginAuthSessionView>`；`session(userId, sessionId): PluginAuthSessionView`；`submitInput(userId, sessionId, stepId, expectedRevision, value): Promise<PluginAuthSessionView>`；`cancel(userId, sessionId): Promise<void>`；`check(userId, pluginId): Promise<PersonalAccountView>`；`revoke(userId, pluginId): Promise<PersonalAccountView>`；以上 ID 均为 string / PluginId，revision 为 number，value 为 string。
+- 断开在任何 await/import/适配器调用前执行 beginRevoke，先封闭本地权限，再取消并等待相关进程取得正面关闭证据。v1 disconnect 上下文只允许旧 generation 的限定凭据、配置、signal/deadline；run/publishStep/consumeInput 固定拒绝，不产生新的可执行清理授权。三个 builtin 均如实返回 providerRevoked:false；损坏适配器或缺 CLI 不阻止已确认关闭后的本地删除。测试须覆盖延迟/失败适配器不能延迟撤销生效。
 
-- [ ] **Step 1 — 写失败测试。** 使用受监督的模拟进程与真实 store，验证 `uninstall then reinstall cannot activate old callback`、`stale step revision rejected`、`auth holds old package during upgrade`：
+- [x] **Step 1 — 写失败测试。** 使用受监督的模拟进程与真实 store，验证 `uninstall then reinstall cannot activate old callback`、`stale step revision rejected`、`auth holds old package during upgrade`：
   ```ts
   expect(oldSessionAfterUninstall.status).toBe("cancelled");
   expect(accountAfterLateDeviceSuccess.generation).toBe(previousAccount.generation);
   expect(callbackRelayCountAfterReplay).toBe(1);
   expect(authPackageUsed).toEqual(v1.ref);
   ```
-- [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-auth-host.test.ts tests/personal-native-accounts.test.ts`。
-- [ ] **Step 3 — 实现宿主认证生命周期。** reserveAuthSession 同一事务保存 PluginResourceSelection、配置、安装代次和 auth 包/依赖绑定引用；在 `#sessionFence`、`#authority` / `readClaimAuthority`、arm/输入/最终 activateCandidate 持续验证代次，不能只检查开始与结束。绑定激活同一事务保留相同固定资源及所需配置的 `account_cleanup` 引用。复用 claim、intent、process host、900,000 ms 会话上限和确认关闭后清理；进程未确认结束时保留占用和引用。卸载提交后取消该代次正在登录/检查/执行的工作，但保留原有账号凭据。
-- [ ] **Step 4 — 移出提供方差异。** a1 的登录参数、challenge/state/精确 loopback 回调和一次消费校验、GitHub 的 device prompt/身份校验迁到各自适配器。保留当前允许地址；清单只可收紧，不能扩大 a1 回调目标。输入中的 callback URL 只用于当前步骤，不写入配置。a1 在同步输出 observer 内 publish 并立即登记 consumeInput，异步回调转交另行处理与 join，不能让 observer 返回 Promise 或等待 CLI 结束才处理输入；保留错 state 重试、一次转交、精确保存的 redirectUri、5 秒转交期限及取消。新 submitInput 表示输入已接受；旧 callback 门面如依赖等待转交完成，用私有 completion join 保持其返回时序，不等待整个登录。适配器仅通过宿主的固定凭据环境执行，原类保留薄兼容门面。
-- [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/personal-auth-protocol.test.ts`；覆盖异用户 session、超时、回调重放、旧步骤、错输入后同一步骤重试、并发重复输入、同步校验跨过期限/重入、取消等待者、卸载竞争、CLI 成功但身份失败、GitHub 无 a1/DWS 的独立启动。认证输出和 challenge 不进入 trace/awareness。
-- [ ] **Step 6 — 提交本任务。** 暂存本任务文件与变更块；提交 `refactor(plugins): host native account auth behind adapters`。
+- [x] **Step 2 — 验证红灯。** `bun test tests/plugin-auth-host.test.ts tests/personal-native-accounts.test.ts`。
+- [x] **Step 3 — 实现宿主认证生命周期。** reserveAuthSession 同一事务保存 PluginResourceSelection、配置、安装代次和 auth 包/依赖绑定引用；在 `#sessionFence`、`#authority` / `readClaimAuthority`、arm/输入/最终 activateCandidate 持续验证代次，不能只检查开始与结束。绑定激活同一事务保留相同固定资源及所需配置的 `account_cleanup` 引用。复用 claim、intent、process host、900,000 ms 会话上限和确认关闭后清理；进程未确认结束时保留占用和引用。卸载提交后取消该代次正在登录/检查/执行的工作，但保留原有账号凭据。
+- [x] **Step 4 — 移出提供方差异。** a1 的登录参数、challenge/state/精确 loopback 回调和一次消费校验、GitHub 的 device prompt/身份校验迁到各自适配器。保留当前允许地址；清单只可收紧，不能扩大 a1 回调目标。输入中的 callback URL 只用于当前步骤，不写入配置。a1 在同步输出 observer 内 publish 并立即登记 consumeInput，异步回调转交另行处理与 join，不能让 observer 返回 Promise 或等待 CLI 结束才处理输入；保留错 state 重试、一次转交、精确保存的 redirectUri、5 秒转交期限及取消。新 submitInput 表示输入已接受；旧 callback 门面如依赖等待转交完成，用私有 completion join 保持其返回时序，不等待整个登录。适配器仅通过宿主的固定凭据环境执行，原类保留薄兼容门面。
+- [x] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/personal-auth-protocol.test.ts`；覆盖异用户 session、超时、回调重放、旧步骤、错输入后同一步骤重试、并发重复输入、同步校验跨过期限/重入、取消等待者、卸载竞争、CLI 成功但身份失败、GitHub 无 a1/DWS 的独立启动。认证输出和 challenge 不进入 trace/awareness。
+- [x] **Step 6 — 提交本任务。** 暂存本任务文件与变更块；提交 `refactor(plugins): host native account auth behind adapters`。
 
 ## Task 5: DWS、通用命令适配与 builtin 包组装
 
@@ -201,6 +222,8 @@
 **Interfaces:**
 - Consumes Task12 的 deployment 槽、不可变绑定、说明准入和 bootstrap 接口。三个内嵌包使用稳定槽声明；既有管理员 path/expected-SHA 配置只在首次引入时转换为通用绑定，后续漂移提示管理员显式选择，不改变包内容或旧资源。先验证既有 pins；不可用时不传 bindings 并记录简短原因，显式无效绑定输入仍原子失败。没有 binary 时仍保存包、准入基础说明并保留清理引用，命令/认证维持不可用。
 - `PluginCommandAdapter.prepare(ctx: PluginCommandContext, argv: readonly string[]): Promise<PluginCommandLaunch>`；`PluginCommandLaunch` 包含现有 ProcessHost 的 `prepared`、`deadlineAt`、清理句柄和已知凭据脱敏值。`PluginCommandContext` 仅含当前绑定身份、凭据 generation、固定二进制资产、配置、signal、deadline；不含可查询其他人的 store。
+- `PluginCommandContext.launchScope` 是宿主创建的只读作用域：`purpose: "auth"|"health"|"disconnect"|"command"`、`isolation: "unsandboxed"|"seatbelt"`、当前 generation 的 `credentialRoot`、本次宿主私有分配的 `temporaryRoot:string|null`，以及 `prepare({dependencyId,argv,environment,cwd}):PreparedPersonalIsolation`。不提供 spawn、任意可执行路径、其他用户、任意根目录或 Seatbelt 文本。适配器返回同一作用域发出的原始计划；宿主核对对象归属和不可变快照，执行宿主保存值，拒绝复制/修改/外来计划。
+- 插件负责参数、环境与凭据解析；宿主负责固定依赖验证、路径范围/所有权、按已捕获策略生成限制与选择原有 guarded/plain ProcessHost，不能根据命令字符串猜测策略。不支持 required 隔离时拒绝，不降级。普通 command 禁止登录/退出，auth purpose 来自可信宿主。临时目录在 arm 前失败可清理，arm 后须正面关闭证据才删除；未知关闭状态保留目录、claim、intent 和资源引用。这是受信任进程内适配器的范围契约，不是 JavaScript 沙箱。Task4 的公开认证上下文保持不变，disconnect 仍为 v1 本地清理。
 - `PluginCommandHost.execute` 在任务 8 接入运行授权；本任务提供共用的受监督进程执行内部方法，禁止成为新的公开直接执行 API。包内认证模块导出 `createAuthAdapter(): PluginAuthAdapter`，命令模块导出 `createCommandAdapter(): PluginCommandAdapter`，由 registry 按 manifest 路径加载；不允许提供方分支或依赖仓库私有 imports。`buildPluginPackages(sourceRoot: string, outputRoot: string): Promise<PluginPackageRef[]>` 在 scripts/build-plugin-packages.ts 编译包内 TS 为独立 JS、生成确定性资产索引，source 与 compiled 使用同一产物格式；任务 11 接入整机编译验收。
 - `materializeBuiltinPlugins(platformRoot: string): Promise<PluginPackageRef[]>` 只物化内嵌的三个包，随后调用同一 registry；首次引入用持久标记选择确切包并准入说明，依赖满足才启用执行，后续启动不覆盖管理员的停用、移除或指定版本。新 builtin 包初始版本 `0.1.0`，凭据格式标记分别为 `a1-v1`、`github-v1`、`dws-v1`，准确对应现有目录格式，不改变凭据内容。
 
@@ -247,13 +270,14 @@
 
 这是 Task7 的最小依赖前置：已固定的 Runtime 没有 host-only per-run PATH 接口，而且 argv 提前按全局 PATH 解析，不能用模型 environment 或临时改全进程环境实现隔离。本任务只改干净隔离副本的 canonical TypeScript Runtime；VoxLoom 消费与 aliases 物化归 Task7。原有 Runtime 工作目录和并行改动保持不动。
 
-**Files (Flyclaw Runtime):** Create `agent-core/src/in-process/host-process-path.ts` 及针对性 TypeScript tests；Modify `agent-core/src/in-process/index.ts`, `rpc-server/handlers.ts`, `run-submission.ts`, `run-advance.ts`, `capabilities.ts`, `agent-run/governed-assembly.ts`, `tool-execution/live-backends.ts`, `process-backend.ts` 及相应测试；必要的 contracts 文档。禁止改 frozen Python 实现。
+**Files (Flyclaw Runtime):** Create `agent-core/src/in-process/host-process-path.ts` 及针对性 TypeScript tests；Modify `agent-core/src/in-process/index.ts`, `rpc-server/handlers.ts`, `run-submission.ts`, `run-advance.ts`, `capabilities.ts`, `agent-run/governed-assembly.ts`, `tool-execution/live-backends.ts`, `process-backend.ts`、`agent-run/process-control.ts` 及相应测试；必要的 contracts 文档。禁止改 frozen Python 实现。
 
 **Interfaces:**
 - `HostProcessPathContext = { readonly runId: string; readonly clientRequestId: string; readonly sessionId: string }` 来自可信 CodingRunRecord；`HostProcessPathBinding = { readonly prependPath: readonly [string]; readonly bindingDigest: string }`，digest 为 `sha256:` 加 64 位小写 hex。
 - `HostProcessPathPort.forRun(context: HostProcessPathContext): HostProcessPathBinding|null`；仅通过 optional trusted `InProcessRuntimeOptions.hostProcessPath` 安装，不加入模型/dispatch/RPC 输入。同步回调只读已准备状态；已知插件运行失去权限必须固定错误拒绝，不能 null 降为普通运行。
 - Runtime 校验一个已存在规范绝对无链接目录、4096 UTF8 字节以内、无 NUL/CR/LF/PATH delimiter，复制有效值且不泄露回调异常。host 另外核对目录归属/范围、shim manifest 和真实 link/run。配置的 host port 才在实际 capabilities 提供 `runtime.host-process-path.v1`。
 - 仅对 `run_command`：先校验模型 env，按 PATH 属性是否存在（包括空字符串）取得 base，再把固定 prefix 置首，并在任何 argv/shell/builtin lookup 之前冻结为 prepared.environment.PATH。所有同步、异步和后台 spawn 共用此路径；process.env 不变。无 port/null 的原行为、skill.run_script 和个人 bootstrap 保持既有语义。
+- Runtime 自有的同步启动包装器（perl/setsid）先用宿主环境解析并固定绝对路径，不通过插件或模型的 child PATH 查找。保留原平台选择与 personal bootstrap 语义；覆盖空模型 PATH 和同名包装器 shadow 回归。
 - PreparedProcessIntent 的私有记录保存可信 context/prefix/digest 并纳入 fingerprint，反序列化严格保留；每次实际 spawn 前以同一可信 context 重新核对当前 host port 和冻结绑定，失效/变化直接拒绝，不重写 prepared PATH。旧 bound checkpoint 没有当前 host authority 不能降级；reopen 借用当前 context 的 port，丢弃旧 host 的缓存 callback。
 - 初版只承诺 run_command 与继承环境的子/后台进程；独立 session-only PTY 不增添运行授权协议。`flyclaw.coding.v3` 与现有 strict submit/tool/PTY DTO 不扩大。
 
@@ -291,7 +315,7 @@
 
 ## Task 8: common 自动发现与每条执行路径的授权
 
-**Files:** Create `src/skills/plugin-skills.ts`; Modify `src/skills/host-skills.ts`, `connected-account-skills.ts`, `default-provider-skills.ts`, `src/runtime/agent-awareness.ts`, `runtime-host.ts`, `src/accounts/personal-tools/account-awareness.ts`, `service.ts`, `parent-port.ts`, `native-cli-host.ts`, `src/plugins/command-host.ts`, `src/executor/skills-forward.ts`, `src/aerie/aerie-coding-runtime.ts`, `skills/voxloom-connected-accounts/SKILL.md`; Test `tests/plugin-runtime-awareness.test.ts`, `tests/connected-account-awareness.test.ts`, `tests/agent-awareness.test.ts`, `tests/runtime-builtin-chat-protocol.test.ts`, `tests/personal-native-cli.test.ts`.
+**Files:** Create `src/skills/plugin-skills.ts`; Modify `src/skills/host-skills.ts`, `connected-account-skills.ts`, `default-provider-skills.ts`, `src/runtime/agent-awareness.ts`, `runtime-host.ts`, `builtin-chat.ts`, `src/accounts/personal-tools/agent-run.ts`, `self-context.ts`（以及必要的 self 协议 DTO）, `src/accounts/personal-tools/channel-guest.ts`, `src/accounts/personal-tools/account-awareness.ts`, `service.ts`, `parent-port.ts`, `native-cli-host.ts`, `src/plugins/command-host.ts`, `src/executor/skills-forward.ts`, `src/aerie/aerie-coding-runtime.ts`, `skills/voxloom-connected-accounts/SKILL.md`; Test `tests/plugin-runtime-awareness.test.ts`, `tests/connected-account-awareness.test.ts`, `tests/agent-awareness.test.ts`, `tests/runtime-builtin-chat-protocol.test.ts`, `tests/personal-native-cli.test.ts`.
 
 **Interfaces:**
 - `pluginSkillIndex(snapshot: RunPluginSnapshot): readonly { name: PluginSkillId; description: string }[]`；`readRunPluginResource(snapshot: RunPluginSnapshot, skillId: PluginSkillId, relativePath: string): Promise<string|null>`，只读取经 preparation 确认的本轮资源。
@@ -308,17 +332,21 @@
   ```
 - [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-runtime-awareness.test.ts`。
 - [ ] **Step 3 — 替换资料供给。** Runtime coding 的全量 `#defaultProviderSkillRoots()` 注入改为本轮安装范围；Chat 的 `completeBuiltinChat` 同时提供 core builtin 和受限插件读取；现有 Agent 自选 Skills 列表不写入插件。保留 `pluginId:skillName` 的来源映射，不能用未限定名称静默替换。匿名普通对话无个人插件状态，Aerie/远端未确认资料时明确不可读/不可执行，不声称本机目录已部署。
+- Chat 的插件正文读取采用有界异步 reader 并传递取消；agent-run/self-context 的状态来自本轮快照，不再根据全局目录存在推断。guest 路径保留 core builtin 且无个人插件状态。固定群资源与发起人个人授权分开。除 nativeCli 外，旧 voxloom.personal-actions 的授权、执行、pre/post/replay、进程内和 HTTP 路径均在 hold/operation/driver 前验证同一捕获权限；不新增另一套业务动作目录。
 - [ ] **Step 4 — 接通调用并封闭兼容入口。** 父宿主解析 bindingId，核对 snapshot 的安装代次、账号 generation/身份、固定资产、当前权限和 `#nativeBridgeRefusal` 后才 claim/arm/spawn。`personal.nativeCli`、`personal.authorize`、`personal.execute` 及旧 HTTP 入口全部通过同一核验；旧运行无可证明安装授权则拒绝，不临时捕获新授权。状态刷新只更新状态，不补发命令。授权失败不走 PATH；已启动命令取消返回真实的 cancelled/cleanup_pending。
 - [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/connected-account-awareness.test.ts tests/agent-awareness.test.ts tests/runtime-builtin-chat-protocol.test.ts tests/personal-native-cli.test.ts tests/personal-default-provider-skills.test.ts tests/host-skills-bundle.test.ts`；分别验证卸载、重装、断开、账户换代、全局升级、共享所有者不同、core builtin 仍可用。
 - [ ] **Step 6 — 提交本任务。** 暂存本任务文件/变更块；提交 `feat(plugins): supply common skills and enforce run grants`。
 
 ## Task 9: 市场 API、通用认证协议与旧接口兼容
 
+**固定公开契约：** [plugin-marketplace-http-contract.md](2026-10-11-plugin-marketplace-http-contract.md)。Task9 服务端与并行 Task10 客户端使用同一字段、响应及边界；客户端不运行导入服务端模块。
+
 **Files:** Create `src/accounts/personal-tools/plugin-http-contract.ts`, `src/accounts/personal-tools/plugin-http.ts`; Modify `src/accounts/personal-tools/http.ts`, `http-contract.ts`, `service.ts`, `src/admin/console/client/core/api.ts`; Test `tests/plugin-http.test.ts`, `tests/console-client/personal-tools-http.test.ts`.
 
 **Interfaces:**
-- `PluginCatalogItem = { id: PluginId; display; availability; installation; account: PersonalAccountView|null; authKinds: ("browser_authorization"|"device_code")[]; configFields }`；display/configFields 来自任务 1，installation 是任务 3 去 userId 的公共投影（保留 revision，不暴露 grantGeneration）；availability 分开表达全局状态、依赖与执行支持。
+- `PluginCatalogItem = { id: PluginId; display; availability; installation; account: PersonalAccountView|null; activeAuthSessionId: string|null; authKinds: ("browser_authorization"|"device_code")[]; configFields }`；display/configFields 来自任务 1，installation 是任务 3 去 userId 的公共投影（保留 revision，不暴露 grantGeneration）；availability 分开表达全局状态、依赖与执行支持。
 - `PersonalPluginService.catalog(userId: string): Promise<PluginCatalogItem[]>`；`setInstalled(userId, pluginId, { installed, expectedRevision, idempotencyKey }): Promise<PluginCatalogItem>`；`configure(userId, pluginId, { config, expectedRevision }): Promise<PluginCatalogItem>`，复用任务 3 的类型；认证调用委托任务 4。
+- `activeAuthSessionId` 只从已认证所有者的 `liveAuthSession(userId,pluginId)` 投影，不包含验证码、challenge、链接或回调输入。管理面板重开时 GET 同一会话；失效 ID 只重读状态，不能自动发起新认证。测试关闭/重开仅一次 authorize、另一用户不可见、过期/取消不重启。
 - 路由：`GET /api/auth/v1/plugins`；`PUT /api/auth/v1/plugins/:id/installation`；`PUT /api/auth/v1/plugins/:id/config`；`POST /api/auth/v1/plugins/:id/auth`；`POST /api/auth/v1/plugins/:id/check`；`DELETE /api/auth/v1/plugins/:id/account`；`GET/DELETE /api/auth/v1/plugin-auth-sessions/:sessionId`；`POST /api/auth/v1/plugin-auth-sessions/:sessionId/input`，输入 `{ stepId, expectedRevision, value }`。
 
 - [ ] **Step 1 — 写失败测试。** 测试第四 ID、伪造 owner、安装不登录、丢失响应重试、保留授权的已移除包：
@@ -331,11 +359,13 @@
   ```
 - [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-http.test.ts`。
 - [ ] **Step 3 — 实现会话归属与 DTO。** 从 cookie 认证会话取 userId，拒绝 Authorization header 及多余 owner 字段；变更保留 Origin 与 x-voxloom-account-id 校验。先鉴权再读 body，异步操作后复核会话，响应 no-store；在 PersonalHttp.handle 的前缀分发中注册新路径，避免落入租户代理。目录合并当前全局包与该用户保留绑定，移除包仍能管理授权。安装支持 revision 和 idempotencyKey，配置支持 revision；409/未知结果先重读；认证不盲重放。新 DTO 不沿用 max(3)/提供方枚举/提供方固定认证步骤，所有字段仍有界。客户端在自身目录使用纯 DTO 解析，不运行导入服务端模块；配置/认证元数据不执行脚本。
-- [ ] **Step 4 — 迁移旧接口。** 现有 `/api/auth/v1/personal-accounts`、`/api/auth/v1/personal-auth-sessions` 账号/认证请求委托同一服务；仅旧 DTO 的投影可保留三种名字，不能再维护另一套状态。旧开始认证也要求个人已安装，旧 callback 保留所有校验并映射到当前步骤；不自动安装。check/revoke 对已卸载或全局移除但保留绑定仍可用。
+- [ ] **Step 4 — 迁移旧接口。** 现有 `/api/auth/v1/personal-accounts`、`/api/auth/v1/personal-auth-sessions` 账号/认证请求委托同一服务；旧账号列表在旧 max(3) DTO 校验前明确筛选/投影 a1、github、dws；通用目录保留第四个及更多 ID，不能再维护另一套状态。旧开始认证也要求个人已安装，旧 callback 保留所有校验并映射到当前步骤；不自动安装。check/revoke 对已卸载或全局移除但保留绑定仍可用。
 - [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/console-client/personal-tools-http.test.ts`；检查角色权限、跨用户 session、step revision、重复安装、配置字段 schema、已卸载清理、清单脚本/私有字段不进响应。
 - [ ] **Step 6 — 提交本任务。** 暂存本任务文件/变更块；提交 `feat(plugins): expose personal marketplace and generic auth APIs`。
 
 ## Task 10: 紧凑市场与通用账号管理面板
+
+**并行实施：** 按[固定公开契约](2026-10-11-plugin-marketplace-http-contract.md)在独立工作区实现 client 代码、页面测试与布局；不改服务端、包、Runtime 或 Task9 的真实 HTTP 测试。生产代码从第一天使用真实 URL，不加入假数据回退。Task9 完成后合入并执行真实后端验收，届时才标记 Task10 全部完成。生成资源只由该工作区构建产生，主工作区合入时统一重建。
 
 **Files:** Create `src/admin/console/client/features/personal-account/plugin-marketplace.ts`, `plugin-auth-panel.ts`; Modify `src/admin/console/client/features/personal-account/resources.ts`, `working-accounts.ts`, `metadata.ts`, `src/admin/console/client/core/routes.ts`, `src/admin/console/client/app.ts`, `src/admin/console/client/features/personal-tasks/collaboration.ts`, `src/admin/console/client/styles/layout.css`, `src/admin/console/generated.ts`; Test `tests/console-client/plugin-marketplace.test.ts`, `tests/console-client/plugin-auth-panel.test.ts`, `tests/console-client/personal-native-accounts.test.ts`, `tests/console-client/personal-account-layout.test.ts`, `tests/console-client/route-migration.test.ts`.
 
@@ -353,7 +383,7 @@
   ```
 - [ ] **Step 2 — 验证红灯。** `bun test tests/console-client/plugin-marketplace.test.ts tests/console-client/plugin-auth-panel.test.ts`。
 - [ ] **Step 3 — 实现紧凑目录。** 每行图标、名称、一句用途、状态和一个主操作；沿用当前 content 宽度、padding、字号、按钮，不再出现顶格表单或高大空卡片。按 DTO 渲染配置字段和两类认证步骤；保持真实的不可用原因。卸载说明保留授权，另列断开；全局移除/个人卸载后保留“管理授权”入口。
-- [ ] **Step 4 — 接入请求生命周期。** 每次切换用户、路由、插件或销毁面板中止轮询并变更请求代次；调用 scrub 清空即将脱离 DOM 的输入值，不能只 replaceChildren。过期响应不得写回；比较 step id/revision/链接变化，不仅比较 userCode。关闭面板只停止本地轮询，不自动取消服务器认证；显式取消按钮才调用 cancel，重新打开读取原 session。设备码/回调只保存在活动面板内，链接验证后显示；输入防止重复提交；409 或网络结果未知重读，不自动再次登录。普通界面不显示内部目录、digest、generation 或协议错误堆栈；测试空目录、0 个已安装项和第 4 个以上插件，去掉旧 parser 的最少 2 行/最多 3 行限制。
+- [ ] **Step 4 — 接入请求生命周期。** 每次切换用户、路由、插件或销毁面板中止轮询并变更请求代次；调用 scrub 清空即将脱离 DOM 的输入值，不能只 replaceChildren。过期响应不得写回；比较 step id/revision/链接变化，不仅比较 userCode。关闭面板只停止本地轮询，不自动取消服务器认证；显式取消按钮才调用 cancel，重新打开从 owner-only catalog 的 activeAuthSessionId 读取原 session，不从遗留 DOM 或全局缓存恢复验证码。设备码/回调只保存在活动面板内，链接验证后显示；输入防止重复提交；409 或网络结果未知重读，不自动再次登录。普通界面不显示内部目录、digest、generation 或协议错误堆栈；测试空目录、0 个已安装项和第 4 个以上插件，去掉旧 parser 的最少 2 行/最多 3 行限制。
 - [ ] **Step 5 — 验证绿灯与实际布局。** 重跑 Step 2，加跑本任务列出的三个现有测试；`bun run console:build`、`bun run console:check`、`bun run typecheck:console`。使用本地 Console，在 1280×800 和窄屏实际检查列表/授权面板、键盘操作、无横向溢出及与其他页的对齐；保存验证截图，生成文件只能由构建产生。
 - [ ] **Step 6 — 提交本任务。** 暂存组件、测试、具体样式及生成结果；提交 `feat(console): add compact personal plugin marketplace`。
 
