@@ -3,6 +3,7 @@ import { button, el, field, input, note, select, status } from "../../ui/dom.ts"
 import { scrub } from "./metadata.ts";
 import { canConnect, friendlyReason, parsePluginCatalog, parsePluginSession, parsePluginAccount, pluginStatus, type ConfigField, type PluginAuthSession, type PluginCatalogItem } from "./plugin-contract.ts";
 import { pluginLifecycle } from "./plugin-lifecycle.ts";
+type ConfigControl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 const catalogPath = "/api/auth/v1/plugins";
 const sessionPath = (id: string) => "/api/auth/v1/plugin-auth-sessions/" + id;
 const running = (session: PluginAuthSession) => ["starting", "awaiting_user", "verifying"].includes(session.status);
@@ -11,12 +12,13 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
   const authContent = el("div"), configContent = el("div"), removalContent = el("div");
   content.append(authContent, configContent, removalContent); node.append(content, message); let item = plugin, active: PluginAuthSession | null = null, busy = false, dirty = false, refreshed = false;
   let configForm: HTMLFormElement | null = null;
-  let configControls: Array<readonly [ConfigField, HTMLInputElement | HTMLSelectElement]> = [];
+  let configControls: Array<readonly [ConfigField, ConfigControl]> = [];
+  const originalText = new Map<ConfigControl, {source: string; rendered: string}>();
   let configSchema = "", draftRevision: number | null = null, schemaChanged = false, configNeedsReload = false, configConflict = false;
   let configFeedback: HTMLParagraphElement | null = null, reloadButton: HTMLButtonElement | null = null;
   function clearConfigForm() {
     if (configForm) { scrub(configForm); configForm.remove(); configForm = null; }
-    configControls = []; configFeedback = null; reloadButton = null;
+    configControls = []; originalText.clear(); configFeedback = null; reloadButton = null;
   }
   function discardConfig() {
     clearConfigForm(); configSchema = ""; draftRevision = null; dirty = false;
@@ -56,6 +58,18 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
     } }
     finally { if (life.valid(epoch)) { busy = false; render(); schedule(); } }
   }
+  function configValue(spec: ConfigField, control: ConfigControl): string | boolean {
+    if (spec.type === "boolean") return (control as HTMLInputElement).checked;
+    const original = originalText.get(control);
+    // A native textarea normalizes CRLF/CR; unchanged text keeps its source bytes.
+    return original && control.value === original.rendered ? original.source : control.value;
+  }
+  function textControl(id: string, value: string): HTMLTextAreaElement {
+    const control = el("textarea"); control.id = id; control.name = id;
+    control.setAttribute("rows", "2"); control.setAttribute("maxlength", "4096"); control.value = value;
+    originalText.set(control, {source: value, rendered: control.value});
+    return control;
+  }
   function acceptsConfigValue(spec: ConfigField, value: unknown): value is string | boolean {
     if (spec.type === "boolean") return typeof value === "boolean";
     if (typeof value !== "string") return false;
@@ -75,7 +89,7 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
     const signature = JSON.stringify(item.configFields);
     const preserved = new Map<string, {type: ConfigField["type"]; value: string | boolean}>();
     if (configForm && signature !== configSchema) {
-      for (const [spec, control] of configControls) preserved.set(spec.key, {type: spec.type, value: spec.type === "boolean" ? (control as HTMLInputElement).checked : control.value});
+      for (const [spec, control] of configControls) preserved.set(spec.key, {type: spec.type, value: configValue(spec, control)});
       clearConfigForm(); schemaChanged = true;
     }
     configSchema = signature;
@@ -94,9 +108,8 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
         const initial = previous?.type === spec.type && acceptsConfigValue(spec, previous.value) ? previous.value
           : acceptsConfigValue(spec, saved) ? saved : spec.default ?? (spec.type === "boolean" ? false : "");
         const control = spec.type === "select" ? select("plugin-config-" + spec.key, [["", "请选择"], ...spec.options.map(option => [option.value, option.label] as const)], String(initial))
-          : input("plugin-config-" + spec.key, typeof initial === "string" ? initial : "", spec.type === "boolean" ? "checkbox" : "text");
+          : spec.type === "text" ? textControl("plugin-config-" + spec.key, String(initial)) : input("plugin-config-" + spec.key, "", "checkbox");
         if (spec.type === "boolean") (control as HTMLInputElement).checked = initial === true;
-        if (spec.type === "text") control.setAttribute("maxlength", "4096");
         control.required = spec.required && spec.type !== "boolean";
         control.addEventListener("input", () => { dirty = true; }); control.addEventListener("change", () => { dirty = true; });
         configControls.push([spec, control]); form.append(field(spec.label, control));
@@ -109,7 +122,7 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
         const config: Record<string, string | boolean> = Object.create(null);
         for (const [spec, control] of configControls) {
           if (spec.type === "select" && !spec.required && control.value === "") continue;
-          config[spec.key] = spec.type === "boolean" ? (control as HTMLInputElement).checked : control.value;
+          config[spec.key] = configValue(spec, control);
         }
         void command("config", config);
       });
@@ -121,7 +134,7 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
       : schemaChanged ? "插件配置字段已更新，请核对仍适用的修改。" : "";
     configFeedback!.hidden = !configFeedback!.textContent;
     reloadButton!.hidden = !(changedElsewhere || configNeedsReload || schemaChanged);
-    for (const control of Array.from(configForm.querySelectorAll("input, select, button"))) (control as HTMLInputElement | HTMLSelectElement | HTMLButtonElement).disabled = busy;
+    for (const control of Array.from(configForm.querySelectorAll("input, textarea, select, button"))) (control as ConfigControl | HTMLButtonElement).disabled = busy;
   }
   function render() {
     if (!life.live()) return;
