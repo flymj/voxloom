@@ -65,6 +65,20 @@ describe("正式设置页", () => {
     expect(h.page.node.querySelectorAll("tr").find((n: any) => n.dataset.modelId === "private:m")?.textContent).toContain("未测试");
     h.dispose(); expect(h.page.node.querySelector("dialog")).toBeNull();
   });
+  for (const failure of ["transport", "failed-result"]) test(`a ${failure} probe does not block another model or a manual retry`, async () => {
+    let first = true;
+    const h = await harness(p => {
+      if (!p.endsWith("/test")) return;
+      if (first) { first = false; if (failure === "transport") throw Error("offline"); return { status: "failed", checks: { connectivity: "failed" } }; }
+      return { status: "ok", checks: { connectivity: "passed", streaming: "passed", tool_call: "passed" }, sample: "second model works" };
+    });
+    await h.page.refresh(); await click(h, "测试模型 private:m"); await confirm(h);
+    expect(writes(h)).toHaveLength(1); await click(h, "关闭结果");
+    await click(h, "测试模型 shared:m"); await confirm(h);
+    expect(writes(h)).toHaveLength(2); expect(h.page.node.querySelector("dialog")?.textContent).toContain("second model works");
+    await click(h, "关闭结果"); await click(h, "测试模型 private:m"); await confirm(h);
+    expect(writes(h)).toHaveLength(3); expect(h.page.node.querySelector("dialog")?.textContent).toContain("second model works"); h.dispose();
+  });
   test("model capabilities can be selected and cleared in the dropdown", async () => {
     const h = await harness(); await h.page.refresh(); await click(h, "编辑模型 private:m");
     expect(h.byId("model-capabilities-tool_use").checked).toBe(true);
