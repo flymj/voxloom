@@ -19,13 +19,13 @@
 | 3 个人安装与账号迁移 | 已完成，独立审阅通过 |
 | 12 部署依赖与说明准入 | 已完成，独立审阅通过 |
 | 4 统一认证与 a1/GitHub | 已完成，独立审阅通过；488 项测试通过，修复后的 40 项针对性测试通过 |
-| 5 DWS 与三个 builtin 包 | 即将实施（任务 4 已审阅通过） |
+| 5 DWS 与三个 builtin 包 | 已提交，相关失败均已修复并补验通过；独立审阅中 |
 | 6 运行快照 | 已完成生命周期准备，待实施 |
-| 13 Runtime 命令路径 | 独立工作区实施中；64 项专项测试、类型和协议检查通过，完整测试进行中 |
+| 13 Runtime 命令路径 | 实现已提交且独立审阅通过；85 项专项测试通过，完整测试 8514 通过、3 失败；待任务 6 后接入干净依赖，保留完整测试的不确定性 |
 | 7 执行器资源与命令传输 | 已完成接口准备，待前置任务集成 |
 | 8 common 与执行权限 | 已完成入口梳理，待实施 |
 | 9 市场 API | 已完成接口与兼容性准备，待实施 |
-| 10 紧凑市场界面 | 采用独立工作区并行实施；真实后端集成验收等待任务 9 |
+| 10 紧凑市场界面 | 界面已提交、桌面与窄屏检查完成，独立审阅中；真实后端联调等待任务 9 |
 | 11 编译交付与完整验收 | 待端到端接线完成 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
@@ -225,6 +225,8 @@
 - `PluginCommandContext.launchScope` 是宿主创建的只读作用域：`purpose: "auth"|"health"|"disconnect"|"command"`、`isolation: "unsandboxed"|"seatbelt"`、当前 generation 的 `credentialRoot`、本次宿主私有分配的 `temporaryRoot:string|null`，以及 `prepare({dependencyId,argv,environment,cwd}):PreparedPersonalIsolation`。不提供 spawn、任意可执行路径、其他用户、任意根目录或 Seatbelt 文本。适配器返回同一作用域发出的原始计划；宿主核对对象归属和不可变快照，执行宿主保存值，拒绝复制/修改/外来计划。
 - 插件负责参数、环境与凭据解析；宿主负责固定依赖验证、路径范围/所有权、按已捕获策略生成限制与选择原有 guarded/plain ProcessHost，不能根据命令字符串猜测策略。不支持 required 隔离时拒绝，不降级。普通 command 禁止登录/退出，auth purpose 来自可信宿主。临时目录在 arm 前失败可清理，arm 后须正面关闭证据才删除；未知关闭状态保留目录、claim、intent 和资源引用。这是受信任进程内适配器的范围契约，不是 JavaScript 沙箱。Task4 的公开认证上下文保持不变，disconnect 仍为 v1 本地清理。
 - `PluginCommandHost.execute` 在任务 8 接入运行授权；本任务提供共用的受监督进程执行内部方法，禁止成为新的公开直接执行 API。包内认证模块导出 `createAuthAdapter(): PluginAuthAdapter`，命令模块导出 `createCommandAdapter(): PluginCommandAdapter`，由 registry 按 manifest 路径加载；不允许提供方分支或依赖仓库私有 imports。`buildPluginPackages(sourceRoot: string, outputRoot: string): Promise<PluginPackageRef[]>` 在 scripts/build-plugin-packages.ts 编译包内 TS 为独立 JS、生成确定性资产索引，source 与 compiled 使用同一产物格式；任务 11 接入整机编译验收。
+- 同步 `PersonalToolsService` 组装前，通过共享不可变资产验证与注册事务同步物化构建时生成的 builtin 字节；保留下述异步公共包装器。启动时不构建、不导入适配器、不悬空启动异步 bootstrap；先完成旧账号清理引用回填，再允许生命周期与 GC。
+- Task5 提供不可变 builtin Skills 和补充包导入；已有 ambient provider Skill-root 注入的移除与 snapshot 索引接线由 Task8 完成。Task5 不新增可变注入，并在交付报告列出剩余调用点。
 - `materializeBuiltinPlugins(platformRoot: string): Promise<PluginPackageRef[]>` 只物化内嵌的三个包，随后调用同一 registry；首次引入用持久标记选择确切包并准入说明，依赖满足才启用执行，后续启动不覆盖管理员的停用、移除或指定版本。新 builtin 包初始版本 `0.1.0`，凭据格式标记分别为 `a1-v1`、`github-v1`、`dws-v1`，准确对应现有目录格式，不改变凭据内容。
 
 - [ ] **Step 1 — 写失败测试。** 复用 DWS 1.0.62 录制 fixture 与 native tests；新增 `a1 and github work without dws configuration`、`dws cleanup retains unclosed claims`、`builtin adapter is loaded through manifest`：
