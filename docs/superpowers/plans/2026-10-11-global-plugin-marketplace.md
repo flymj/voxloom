@@ -24,10 +24,10 @@
 | 13 Runtime 命令路径 | 独立审阅通过；干净依赖 1009 个文件一致，实际宿主端口已验证；完整测试 8514 通过、3 失败，保留该不确定性 |
 | 7 执行器资源与命令传输 | 已完成，独立审阅与权限修复复核通过；70 项相关测试通过 |
 | 8 common 与执行权限 | 代码与读取修复已审阅通过，专项及类型检查通过；间歇性沙箱启动超时保留到完整验证 |
-| 9 市场 API 与兼容 | 真实生产服务已接线，9 项真实 HTTP/连接测试通过；兼容测试迁移收尾，独立复核待提交 |
-| 10 紧凑市场界面 | 已审阅的页面已合入，42 项测试与构建通过；多行保存、冲突草稿和桌面/窄屏已实测，真实后端联调待第 9 步 |
-| 14 注册用户 Chat 说明 | 真实 Chat→worker→Runtime 已验证安装用户可读、另一用户不可读；生命周期验证进行中 |
-| 11 编译交付与完整验收 | 管理员及隐藏说明、第四插件样例均已审阅；正在并行编写真实源码/编译闭环验收，最终全套验证待全部接线合入 |
+| 9 市场 API 与兼容 | 已合入并独立审阅通过；9 项真实 HTTP/连接、99 项兼容和 5 项服务测试通过 |
+| 10 紧凑市场界面 | 已审阅的页面已合入，42 项测试与构建通过；多行保存、冲突草稿和桌面/窄屏已实测，真实后端安装、配置、授权取消与用户切换已验证 |
+| 14 注册用户 Chat 说明 | 真实 Chat→worker→Runtime 与生命周期测试通过；审阅发现模型请求取消未传到底层，正在修复 |
+| 11 编译交付与完整验收 | 管理员及隐藏说明、第四插件样例均已审阅；源码完整生命周期验收通过并已提交，编译版测试已就绪；待取消修复合入后执行最终验证 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
 
@@ -434,7 +434,10 @@
   expect(commandResult.stdout).toContain("user-a");
   expect(userBSpawnCount).toBe(0);
   expect(newSubcommandOutput).toBe("summary: fixture");
-  expect(oldRunAfterReinstall.reason).toBe("plugin_installation_revoked");
+  // 公共 broker 先拒绝旧绑定；内部安装代次错误由 Task6/8 验证。
+  expect(oldRunAfterReinstall.reason).toBe("plugin_command_refused");
+  expect(oldRunAfterReinstall.exitCode).toBe(5);
+  expect(oldRunProviderSpawnCount).toBe(0);
   ```
 - [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-marketplace-e2e.test.ts tests/plugin-compiled.test.ts`，缺失闭环接线/compiled assets 时明确失败。
 - [ ] **Step 3 — 完成单二进制打包。** 内置适配器 TS 编译成无宿主源码路径依赖的 JS 模块，清单统一引用 `auth/adapter.js` / `commands/adapter.js`；静态嵌入 manifest、适配器、基础 Skills、脚本与资源索引，启动后以同一 package-store 物化。管理员目录包必须自带可加载 JS 和声明资产；不要求本机有源码 checkout，不从包自动安装依赖。新增保留进程角色仍遵守 `main.ts` 不加载 CLI/config/plugin 的现有边界。
