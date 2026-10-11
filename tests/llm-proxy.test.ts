@@ -252,6 +252,47 @@ test("anthropic providers receive x-api-key instead of a bearer header", async (
   expect(keys).toEqual(["sk-ant"]);
 });
 
+test("anthropic relay forwards anthropic-version/beta and defaults a missing version", async () => {
+  const root = fixture();
+  const seen: Array<{ version: string | null; beta: string | null; other: string | null }> = [];
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      seen.push({
+        version: request.headers.get("anthropic-version"),
+        beta: request.headers.get("anthropic-beta"),
+        other: request.headers.get("x-not-forwarded"),
+      });
+      return Response.json({ ok: true });
+    },
+  });
+  servers.push(upstream);
+  writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
+    providerId: "claude",
+    label: "Claude",
+    baseUrl: `http://${upstream.hostname}:${upstream.port}`,
+    apiKey: "sk-ant",
+    apiFormat: "anthropic",
+    models: ["claude-sonnet"],
+    sharedModels: ["claude-sonnet"],
+  }));
+  const proxy = await startLlmProxy(root);
+  servers.push(proxy);
+  const token = proxy.issueToken("bob");
+  const send = (extra: Record<string, string>) => fetch(`${proxy.url}/p/claude/messages`, {
+    method: "POST",
+    headers: { "x-api-key": token, "content-type": "application/json", "x-not-forwarded": "1", ...extra },
+    body: JSON.stringify({ model: "claude-sonnet" }),
+  });
+  expect((await send({ "anthropic-version": "2024-01-01", "anthropic-beta": "tools-2024" })).status).toBe(200);
+  expect((await send({})).status).toBe(200);
+  expect(seen).toEqual([
+    { version: "2024-01-01", beta: "tools-2024", other: null },
+    { version: "2023-06-01", beta: null, other: null },
+  ]);
+});
+
 test("revoking a token invalidates the live proxy immediately", async () => {
   const root = fixture();
   const proxy = await startLlmProxy(root);

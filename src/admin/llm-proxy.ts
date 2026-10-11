@@ -114,6 +114,10 @@ function matchesRoute(suffix: string, route: string): boolean {
 }
 
 const FORWARDED_REQUEST_HEADERS = new Set(["content-type", "accept"]);
+// Anthropic's Messages API rejects requests without anthropic-version, and
+// anthropic-beta opts into features; both are protocol headers, not secrets.
+const ANTHROPIC_REQUEST_HEADERS = new Set(["anthropic-version", "anthropic-beta"]);
+const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 const ZEN_REQUEST_HEADERS = new Set(["user-agent", "x-opencode-session"]);
 const FORWARDED_RESPONSE_HEADERS = new Set([
   "content-type", "retry-after", "x-request-id", "request-id",
@@ -122,9 +126,11 @@ const FORWARDED_RESPONSE_HEADERS = new Set([
 function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string | null, profile: llmGateway.ProviderRequestProfile): Headers {
   const result = new Headers();
   for (const [name, value] of headers.entries()) {
-    if (!FORWARDED_REQUEST_HEADERS.has(name) && !(profile === "opencode-zen" && ZEN_REQUEST_HEADERS.has(name))) continue;
+    const anthropicHeader = upstreamKey === "x-api-key" && ANTHROPIC_REQUEST_HEADERS.has(name);
+    if (!FORWARDED_REQUEST_HEADERS.has(name) && !anthropicHeader && !(profile === "opencode-zen" && ZEN_REQUEST_HEADERS.has(name))) continue;
     result.set(name, value);
   }
+  if (upstreamKey === "x-api-key" && !result.has("anthropic-version")) result.set("anthropic-version", DEFAULT_ANTHROPIC_VERSION);
   if (upstreamValue !== null) result.set(upstreamKey, upstreamValue);
   return result;
 }
