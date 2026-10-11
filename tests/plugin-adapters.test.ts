@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test';
+import { createCommandAdapter as a1 } from '../plugins/a1/commands/adapter.ts';
 import { createCommandAdapter as dws } from '../plugins/dws/commands/adapter.ts';
 import { createCommandAdapter as github } from '../plugins/github/commands/adapter.ts';
 import type { PluginCommandContext } from '../src/plugins/command-host.ts';
-function context(purpose: 'auth' | 'command' = 'command'): PluginCommandContext {
+function context(purpose: 'auth' | 'health' | 'command' = 'command'): PluginCommandContext {
     return { identity: { subjectId: 'user', organizationId: 'corp', displayName: 'Fixture' }, credentialGeneration: 1, dependencies: {}, config: {}, signal: new AbortController().signal, deadline: Date.now() + 60000, launchScope: { purpose, isolation: 'unsandboxed', credentialRoot: '/private/tmp/plugin-adapter-fixture', temporaryRoot: null, prepare: input => ({ command: ['fixed', ...input.argv], environment: { ...input.environment }, cwd: input.cwd }) } };
 }
 test('DWS command purpose pins organization profile and refuses auth mutation', async () => {
@@ -124,3 +125,40 @@ test('launch scope cannot borrow another user generation or authentication purpo
         await f.close();
     }
 });
+
+for (const [name, factory, ordinary, auth, health] of [
+    ['a1', a1, ['app', 'list', '--format', 'json'], [['auth', 'login', '--buc', '--format', 'json'], ['auth', 'whoami', '--format', 'json']], [['auth', 'whoami', '--format', 'json']]],
+    ['github', github, ['issue', 'list', '--repo', 'owner/repository'], [['auth', 'login', '--web', '--hostname', 'github.com', '--git-protocol', 'https', '--insecure-storage', '--skip-ssh-key'], ['api', '--hostname', 'github.com', 'user']], [['api', '--hostname', 'github.com', 'user']]],
+    ['dws', dws, ['contact', 'user', 'get-self', '--format', 'json'], [['auth', 'login', '--device', '--no-browser', '--format', 'json'], ['profile', 'list', '--format', 'json'], ['--profile', 'corp:user', 'contact', 'user', 'get-self', '--format', 'json']], [['auth', 'status', '--format', 'json'], ['contact', 'user', 'get-self', '--format', 'json']]],
+] as const) {
+    test(`${name} package rejects identity and confirmation overrides before launch`, async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-policy-')));
+        try {
+            for (const purpose of ['command', 'health', 'auth'] as const) {
+                const base = context(purpose);
+                let prepared = false;
+                const ctx: PluginCommandContext = { ...base, launchScope: { ...base.launchScope, credentialRoot: root, prepare: input => { prepared = true; return { command: ['fixed', ...input.argv], environment: { ...input.environment }, cwd: input.cwd }; } } };
+                for (const flag of ['--config', '--yes', '-y', '--assume-yes', '--no-confirm', '--skip-confirm', '--auto-confirm', '--profile']) {
+                    if (name === 'dws' && purpose === 'auth' && flag === '--profile') continue;
+                    for (const argv of [['status', flag, '/outside/credentials'], ['status', `${flag}=/outside/credentials`]])
+                        await expect(factory().prepare(ctx, argv)).rejects.toThrow();
+                }
+                expect(prepared).toBe(false);
+            }
+        } finally { removeBuiltinFixture(root); }
+    });
+    test(`${name} package permits ordinary commands and trusted auth and health arguments`, async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-policy-')));
+        try {
+            for (const [purpose, commands] of [['command', [ordinary]], ['auth', auth], ['health', health]] as const) {
+                const base = context(purpose);
+                const ctx: PluginCommandContext = { ...base, launchScope: { ...base.launchScope, credentialRoot: root } };
+                for (const argv of commands) {
+                    const result = await factory().prepare(ctx, argv);
+                    const prefix = name === 'dws' && purpose !== 'auth' ? ['--profile', 'corp:user'] : [];
+                    expect(result.prepared.command).toEqual(['fixed', ...prefix, ...argv]);
+                }
+            }
+        } finally { removeBuiltinFixture(root); }
+    });
+}

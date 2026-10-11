@@ -1,8 +1,9 @@
 import { join } from 'node:path';
 import type { PluginCommandAdapter } from '../../../src/plugins/command-host.ts';
-import { baseEnvironment, launch } from '../../shared/command-utils.ts';
+import { assertCommandArguments, baseEnvironment, launch } from '../../shared/command-utils.ts';
 export function createCommandAdapter(): PluginCommandAdapter {
     return { async prepare(ctx, argv) {
+            assertCommandArguments(argv, ctx.launchScope.purpose === 'auth');
             const purpose = ctx.launchScope.purpose;
             if (purpose === 'command' && argv[0] === 'auth' && !['whoami', 'status'].includes(argv[1] ?? ''))
                 throw Error('dws_auth_managed_in_accounts');

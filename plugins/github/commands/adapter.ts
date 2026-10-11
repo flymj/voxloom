@@ -1,8 +1,9 @@
 import { join } from 'node:path';
 import type { PluginCommandAdapter } from '../../../src/plugins/command-host.ts';
-import { browserEnvironment, readPrivateText, launch } from '../../shared/command-utils.ts';
+import { assertCommandArguments, browserEnvironment, readPrivateText, launch } from '../../shared/command-utils.ts';
 export function createCommandAdapter(): PluginCommandAdapter {
     return { async prepare(ctx, argv) {
+            assertCommandArguments(argv);
             const root = ctx.launchScope.credentialRoot;
             if (ctx.launchScope.purpose === 'command') {
                 if (['alias', 'extension', 'extensions'].includes(argv[0]!))
