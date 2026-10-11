@@ -165,3 +165,33 @@ test("first hidden cleanup registration never changes the administrator's select
   expect(registry.store.version(historical.ref)).toMatchObject({visible:false,available:true});expect(await references.collectUnreferencedPluginPackages()).toEqual([]);
   registry.store.saveForRetention(current);expect(registry.list()[0]).toMatchObject({ref:current.ref,documentsAdmitted:true,revision:1});
 });
+test.each(["async","bound async","proxy"])("bootstrap rejects %s backfill before it can start or mutate after a microtask",async(kind)=>{
+  const {root,registry}=fixture();await registry.installDirectory(writePluginPackage(root,{id:"existing"}));
+  const pkg=await stagePluginPackage(source(root),registry.store.packagesRoot);
+  let started=false;let proxyInvoked=false;
+  const callback=async()=>{started=true;await Promise.resolve();registry.disable("existing",0);};
+  const backfill=kind==="bound async"?callback.bind(null):kind==="proxy"?new Proxy(callback,{apply(target,thisArg,args){proxyInvoked=true;return Reflect.apply(target,thisArg,args);}}):callback;
+  expect(()=>registry.bootstrap(pkg,{backfill})).toThrow(/synchronous/);
+  await Promise.resolve();await Promise.resolve();
+  expect(started).toBe(false);expect(proxyInvoked).toBe(false);
+  expect(registry.store.active("existing")?.revision).toBe(0);
+  expect(registry.store.bootstrapState("fourth")).toBeNull();expect(registry.store.hasLifecycleHistory("fourth")).toBe(false);
+});
+test("bootstrap rejects an ordinary callback's native rejected promise without an unhandled rejection",async()=>{
+  const {root}=fixture();const path=source(root);
+  const controlModule=new URL("../src/accounts/personal-tools/control-store.ts",import.meta.url).pathname;
+  const packageModule=new URL("../src/plugins/package-store.ts",import.meta.url).pathname;
+  const script=`import {openPluginAdminStore} from ${JSON.stringify(controlModule)};
+    import {stagePluginPackage} from ${JSON.stringify(packageModule)};
+    process.on("unhandledRejection",()=>{process.exitCode=9;});
+    const admin=openPluginAdminStore(process.argv[1]);
+    const pkg=await stagePluginPackage(process.argv[2],admin.registry.store.packagesRoot);
+    let rejected=false;
+    try {admin.registry.bootstrap(pkg,{backfill:()=>Promise.reject(new Error("invalid asynchronous backfill"))});}
+    catch(error) {rejected=/synchronous/.test(error.message);}
+    await new Promise(resolve=>setTimeout(resolve,25));
+    if(!rejected || admin.registry.store.bootstrapState("fourth")!==null || admin.registry.list().length!==0) process.exitCode=8;
+    admin.close();`;
+  const child=Bun.spawn([process.execPath,"-e",script,root,path],{stdout:"pipe",stderr:"pipe"});
+  expect(await child.exited).toBe(0);expect(await new Response(child.stderr).text()).toBe("");
+});
