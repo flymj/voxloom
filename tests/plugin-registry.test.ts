@@ -160,9 +160,9 @@ test("v17 admin migration preserves live auth rows and shared foreign keys",()=>
   const {session}=personal.reserveAuthSession(user,"dws",60000,1000);
   const raw=new Database(join(root,"control/personal-tools.sqlite"));
   try {
-    raw.exec("DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; PRAGMA user_version=17;");
+    raw.exec("DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; PRAGMA user_version=17;");
     const admin=openPluginAdminStore(root);handles.push(admin);
-    expect(raw.query("PRAGMA user_version").get()).toEqual({user_version:18});
+    expect(raw.query("PRAGMA user_version").get()).toEqual({user_version:19});
     expect(raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(personal.readAuthSession(user,session.sessionId,1001).status).toBe("active");
   } finally {raw.close();}

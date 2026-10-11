@@ -1,3 +1,4 @@
+import type { PluginId } from "../../plugins/model.ts";
 /**
  * Public DTOs omit credentials, host paths, business bodies and runtime handles. Inputs accept only
  * exact own data properties, never proxies or accessors. IDs are lowercase UUIDs; other identifiers
@@ -7,7 +8,11 @@
  */
 /** Explicit implementation epoch, not a caller-selectable catalog version. */
 export const PERSONAL_ACTION_CATALOG_REVISION = 1;
-export type PersonalProvider = "a1" | "dws" | "github";
+export type PersonalProvider = PluginId;
+export interface UserPluginInstallation {
+  userId: string; pluginId: PluginId; installed: boolean; grantGeneration: number; revision: number;
+  installedAt: number | null; removedAt: number | null; config: Record<string, string | boolean>;
+}
 export type PersonalActionId =
   | "a1.workitem.get" | "a1.ci.run.get" | "acode.project.get"
   | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create";
@@ -18,7 +23,7 @@ export interface PersonalExternalIdentity {
   organizationId: string | null;
 }
 export interface PersonalCapability {
-  id: "a1" | "acode" | "dws" | "github";
+  id: string;
   ready: boolean;
   reason: string | null;
 }

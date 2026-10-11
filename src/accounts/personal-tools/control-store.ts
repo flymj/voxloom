@@ -1,3 +1,4 @@
+import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
 import { Database } from "bun:sqlite";
 import { PLUGIN_REGISTRY_SCHEMA, PluginRegistryStore } from "../../plugins/registry-store.ts";
 import { PluginRegistry } from "../../plugins/registry.ts";
@@ -22,7 +23,7 @@ import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccou
   type PersonalRuntimeClaim, type PersonalRuntimeConnectionScope, type PersonalRuntimeFence, type PersonalRuntimeLogicalIds,
   type PersonalAdmittedRequest } from "./model.ts";
 import { PersonalControlError, catalogAction, fail, fields, guarded, integer, next, provider, PROVIDERS, text,
-  unavailableCapabilities, uuid, validateAdmission, validateCapabilities, validateIdentity,
+  legacyCapabilityIds, unavailableCapabilities, uuid, validateAdmission, validateCapabilities, validateIdentity,
   validateOperation, validateRuntime, type FrozenAction } from "./control-validation.ts";
 export { PersonalControlError } from "./control-validation.ts";
 
@@ -132,7 +133,7 @@ function storagePath(platformRoot: string, readOnly = false): string {
 }
 
 // Migrations preserve prior rows from v4 onward; v1/v2/v3 and unknown versions are never
-// dropped or silently reinterpreted. Plugin registration is additive in v18.
+// dropped or silently reinterpreted. v18 adds global packages; v19 adds personal installations.
 const SCHEMA_V8 = `
 CREATE TABLE personal_accounts (
   user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws','github')),
@@ -376,7 +377,32 @@ const MIGRATE_V17_TO_V18 = `${PLUGIN_REGISTRY_SCHEMA}\nPRAGMA user_version = 18;
 /** Prior/current schemas exported for additive migration tests only. */
 export const SCHEMA_V17 = SCHEMA_V16.replace("PRAGMA user_version = 16;", MIGRATE_V16_TO_V17);
 export const SCHEMA_V18 = SCHEMA_V17.replace("PRAGMA user_version = 17;", MIGRATE_V17_TO_V18);
-const SCHEMA = SCHEMA_V18;
+const GENERIC_PROVIDER_SCHEMA = SCHEMA_V18.replaceAll(" CHECK(provider IN ('a1','dws','github'))", "");
+const SCHEMA = GENERIC_PROVIDER_SCHEMA.replace("PRAGMA user_version = 18;", PLUGIN_INSTALLATIONS_SCHEMA + "PRAGMA user_version = 19;");
+/** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
+ * parent-first restore preserves every request/approval/claim/intent column and named object. */
+function migratePluginInstallations(db: Database): void {
+  const tables = ["personal_accounts", "personal_request_accounts", "personal_request_actions", "personal_operations",
+    "personal_approvals", "personal_provider_fences", "personal_provider_claims", "personal_process_intents", "personal_auth_sessions"];
+  for (const table of tables) db.exec(`CREATE TEMP TABLE migration_${table} AS SELECT * FROM ${table}`);
+  for (const table of [...tables].reverse()) db.exec(`DROP TABLE ${table}`);
+  db.exec(GENERIC_PROVIDER_SCHEMA.slice(GENERIC_PROVIDER_SCHEMA.indexOf("CREATE TABLE personal_accounts"), GENERIC_PROVIDER_SCHEMA.indexOf("CREATE TABLE personal_requests")));
+  db.exec(GENERIC_PROVIDER_SCHEMA.slice(GENERIC_PROVIDER_SCHEMA.indexOf("CREATE TABLE personal_request_accounts"), GENERIC_PROVIDER_SCHEMA.indexOf("CREATE UNIQUE INDEX personal_auth_session_live") + "CREATE UNIQUE INDEX personal_auth_session_live ON personal_auth_sessions(user_id,provider) WHERE status='active';".length));
+  for (const table of tables) {
+    db.exec(`INSERT INTO ${table} SELECT * FROM migration_${table}`);
+    db.exec(`DROP TABLE migration_${table}`);
+  }
+  db.exec(PLUGIN_INSTALLATIONS_SCHEMA);
+  // Schema version is the one-time marker: never rescan retained bindings after an uninstall.
+  db.query(`INSERT INTO personal_plugin_installations
+    SELECT a.user_id,a.provider,1,1,1,?,NULL,'{}' FROM personal_accounts a
+    WHERE a.identity_json IS NOT NULL OR a.counter>0 OR a.generation>0 OR a.candidate_generation>0
+      OR EXISTS(SELECT 1 FROM personal_auth_sessions s WHERE s.user_id=a.user_id AND s.provider=a.provider AND s.status='active')
+      OR EXISTS(SELECT 1 FROM personal_provider_claims c WHERE c.user_id=a.user_id AND c.provider=a.provider
+        AND (c.released_at IS NULL OR EXISTS(SELECT 1 FROM personal_process_intents i WHERE i.ticket=c.ticket AND i.closed_at IS NULL)))`).run(Date.now());
+  if (db.query("PRAGMA foreign_key_check").get()) fail("UNAVAILABLE");
+  db.exec("PRAGMA user_version=19");
+}
 type RuntimePhase = "reserved" | "starting" | "bound" | "cleanup_pending" | "closed";
 interface RuntimeSlot { request_id: string; user_id: string; generation: number; revision: number; phase: RuntimePhase; }
 interface RuntimeClaimRow {
@@ -451,12 +477,20 @@ export interface PersonalApprovalDecisionView {
   approvalId: string; operationRevision: number; revision: number;
   state: PersonalApprovalView["state"] | "rejected"; expiresAt: number;
 }
+/** Historical display only: these IDs never authorize a new write. */
+function validateStoredCapabilities(json: string): string[] {
+  const entries = JSON.parse(json) as PersonalCapability[];
+  const ids = entries.map(entry => entry.id);
+  if (ids.some(id => typeof id !== "string" || !/^[a-z][a-z0-9._:-]{0,127}$/.test(id)) || new Set(ids).size !== ids.length) fail("UNAVAILABLE");
+  validateCapabilities(entries, ids);
+  return ids;
+}
 function accountView(p: PersonalProvider, row: AccountRow | null): PersonalAccountView {
   return { provider: p, generation: row?.generation ?? 0, state: row?.state ?? "not_connected",
     identity: row?.identity_json ? JSON.parse(row.identity_json) as PersonalExternalIdentity : null,
     checkedAt: row?.checked_at ?? null,
     capabilities: row?.state === "connected" && row.capabilities_json ? JSON.parse(row.capabilities_json) as PersonalCapability[]
-      : unavailableCapabilities(p, row?.state ?? "not_connected") };
+      : unavailableCapabilities(row?.capabilities_json ? validateStoredCapabilities(row.capabilities_json) : legacyCapabilityIds(p), row?.state ?? "not_connected") };
 }
 function pinView(row: PinRow): PersonalAccountPin {
   return { provider: row.provider, generation: row.generation, identity: row.identity_json ? JSON.parse(row.identity_json) as PersonalExternalIdentity : null };
@@ -505,7 +539,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -520,6 +554,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 15) database.exec(MIGRATE_V15_TO_V16);
       if (version >= 4 && version <= 16) database.exec(MIGRATE_V16_TO_V17);
       if (version >= 4 && version <= 17) database.exec(MIGRATE_V17_TO_V18);
+      if (version >= 4 && version <= 18) migratePluginInstallations(database);
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -613,9 +648,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 18) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 19) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 18) fail("UNAVAILABLE");
+        if (version !== 19) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -634,6 +669,25 @@ export class PersonalControlStore {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#plugins ??= new PluginRegistryStore(this.platformRoot,this.#db);
     });
+  }
+  installations(): PluginInstallationStore {
+    return new PluginInstallationStore(this.#db, this.plugins(), this.#isUserEnabled);
+  }
+  /** Transitional legacy admission seam: Task 4 replaces this with captured grants for all plugins. */
+  #pluginAdmission(userId: string, p: PersonalProvider): void {
+    if (PROVIDERS.includes(p)) return;
+    const installation = this.installations().get(userId,p);
+    this.installations().assertGrant(userId,p,installation.grantGeneration);
+    this.#capabilityIds(p);
+  }
+  /** Task 4 may supply the captured manifest IDs directly to validateCapabilities. */
+  #capabilityIds(p: PersonalProvider): readonly string[] {
+    const active = this.plugins().active(p);
+    if (!active && PROVIDERS.includes(p)) return legacyCapabilityIds(p);
+    if (!active?.enabled || !active.version || !active.digest) fail("UNAVAILABLE");
+    const version = this.plugins().version({pluginId:p,version:active.version,digest:active.digest});
+    this.plugins().assertAvailable(version);
+    return version.pkg.definition.capabilities;
   }
   /** Personal schedules share this database; every method of the returned store is scoped by user id. */
   schedules(): PersonalScheduleStore {
@@ -915,7 +969,7 @@ export class PersonalControlStore {
   /** CONFLICT includes a busy provider. Only explicit owner cleanup can release its durable slot. */
   claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now?: number): PersonalProviderClaim {
     return this.#decision(userId, now, (time) => {
-      provider(p);
+      provider(p); this.#pluginAdmission(userId,p);
       if (purpose !== "auth" && purpose !== "health" && purpose !== "operation") fail("INVALID_INPUT");
       const account = this.#ensureAccount(userId, p);
       if (account.state === "revoking" || account.attempt_id !== null
@@ -1266,7 +1320,7 @@ export class PersonalControlStore {
   }
 
   accounts(userId: string): PersonalAccountView[] {
-    return this.#decision(userId, undefined, () => PROVIDERS.map((p) => accountView(p, this.#account(userId, p))));
+    return this.#decision(userId, undefined, () => [...new Set([...PROVIDERS, ...this.#db.query<{provider:string},[string]>("SELECT provider FROM personal_accounts WHERE user_id=? ORDER BY provider").all(userId).map(row=>row.provider)])].map((p) => accountView(p, this.#account(userId, p))));
   }
   currentBinding(userId: string, p: PersonalProvider, expectedGeneration: number): PersonalAccountView {
     return this.#decision(userId, undefined, () => this.#binding(userId, provider(p), integer(expectedGeneration, 1)));
@@ -1293,7 +1347,8 @@ export class PersonalControlStore {
     return this.#decision(userId, now, (time) => {
       const row = this.#candidate(owner, attemptId, generation); this.#allClosed(owner.ticket);
       const linked = this.#sessionFence(owner.ticket, time);
-      const id = validateIdentity(identity); const caps = validateCapabilities(capabilities, p);
+      this.#pluginAdmission(userId,p);
+      const id = validateIdentity(identity); const caps = validateCapabilities(capabilities, this.#capabilityIds(p));
       // Completion is consumed exactly once, in the same decision that publishes the candidate.
       if (linked) this.#changed(this.#db.query("UPDATE personal_auth_sessions SET status='completed',revision=revision+1 WHERE session_id=? AND status='active'").run(linked.session_id).changes);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET generation=?,state='connected',identity_json=?,capabilities_json=?,
@@ -1318,6 +1373,7 @@ export class PersonalControlStore {
   recordHealth(handle: PersonalProviderClaim, expectedGeneration: number, result: PersonalHealthResult, now?: number): PersonalAccountView {
     const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
     return this.#decision(userId, now, (time) => {
+      this.#pluginAdmission(userId,p);
       const claim = this.#grantClaim(owner, "health"); this.#allClosed(owner.ticket); integer(expectedGeneration, 1);
       this.#binding(userId, p, expectedGeneration);
       if (claim.generation !== expectedGeneration) fail("CONFLICT");
@@ -1331,12 +1387,12 @@ export class PersonalControlStore {
       if (value.status === "unavailable" && !Object.hasOwn(value, "identity")) {
         const reason = Object.hasOwn(value, "reason") ? text(value.reason, 64) : "unavailable";
         if (reason !== "unavailable" && !new RegExp(`^${p}_[a-z0-9_]{1,48}$`).test(reason)) fail("INVALID_INPUT");
-        caps = unavailableCapabilities(p, reason);
+        caps = unavailableCapabilities(this.#capabilityIds(p), reason);
       }
-      else if (value.status === "identity_mismatch" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(p, "identity_mismatch");
+      else if (value.status === "identity_mismatch" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(this.#capabilityIds(p), "identity_mismatch");
       else if (value.status === "verified" && Object.hasOwn(value, "identity")) {
-        const id = validateIdentity(value.identity); const verified = validateCapabilities(value.capabilities, p);
-        caps = samePrincipal(row.identity_json, JSON.stringify(id)) ? verified : unavailableCapabilities(p, "identity_mismatch");
+        const id = validateIdentity(value.identity); const verified = validateCapabilities(value.capabilities, this.#capabilityIds(p));
+        caps = samePrincipal(row.identity_json, JSON.stringify(id)) ? verified : unavailableCapabilities(this.#capabilityIds(p), "identity_mismatch");
       } else fail("INVALID_INPUT");
       this.#changed(this.#db.query(`UPDATE personal_accounts SET capabilities_json=?,checked_at=?,revision=?
         WHERE user_id=? AND provider=? AND revision=?`).run(JSON.stringify(caps), time, next(row.revision), userId, p, row.revision).changes);
