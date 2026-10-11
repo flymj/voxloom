@@ -1,6 +1,6 @@
 import type { FeatureContext } from "../features/types.ts";
 import { ApiError } from "../core/errors.ts";
-import { button, el, field, input, note, select, status } from "./dom.ts";
+import { button, check, el, field, input, note, select, status } from "./dom.ts";
 
 import type { FormValues, FormField, FormSection } from "./form-types.ts";
 export type { FormValues, FormField, FormSection } from "./form-types.ts";
@@ -23,6 +23,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
   const fields = el("fieldset", "config-section"), message = status();
   fields.append(el("h2", "", definition.title));
   const controls = new Map<string, HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>();
+  const multiViews = new Map<string, () => void>();
   let disposed = false, busy = false, revision = 0;
   const values = (): FormValues => Object.fromEntries(definition.fields.map(spec => {
     const control = controls.get(spec.key)!;
@@ -108,7 +109,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
   for (const spec of definition.fields) {
     const id = definition.id + "-" + spec.key;
     const initial = spec.kind === "password" ? "" : String(definition.initial?.[spec.key] ?? "");
-    const control = spec.kind === "textarea" ? el("textarea") : spec.kind === "select" ? select(id, spec.options ?? [], initial) : input(id, initial, spec.kind === "checkbox" ? "checkbox" : spec.kind ?? "text");
+    const control = spec.kind === "textarea" ? el("textarea") : spec.kind === "select" ? select(id, spec.options ?? [], initial) : input(id, initial, spec.kind === "multiselect" ? "hidden" : spec.kind === "checkbox" ? "checkbox" : spec.kind ?? "text");
     control.id = id; control.name = spec.key; control.value = initial; control.required = spec.required ?? false; control.disabled = spec.disabled ?? false;
     if (spec.kind === "checkbox") (control as HTMLInputElement).checked = definition.initial?.[spec.key] === true;
     if (spec.kind === "password") control.setAttribute("autocomplete", "new-password");
@@ -119,6 +120,30 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     control.addEventListener(spec.kind === "checkbox" || spec.kind === "select" ? "change" : "input", changed);
     controls.set(spec.key, control);
     const section = spec.section ? openSection(spec.section) : null;
+    if (spec.kind === "multiselect") {
+      const dropdown = el("details", "capability-select"), summary = el("summary"), menu = el("div", "capability-options");
+      menu.setAttribute("role", "group"); menu.setAttribute("aria-label", spec.label);
+      const options = spec.options ?? [], boxes = new Map<string, HTMLInputElement>();
+      const selected = (): string[] => { try { return JSON.parse(control.value || "[]") as string[]; } catch { return []; } };
+      const sync = () => {
+        const values = selected();
+        summary.textContent = values.length ? options.filter(([key]) => values.includes(key)).map(([, label]) => label).join("、") : "请选择能力";
+        for (const [key, box] of boxes) box.checked = values.includes(key);
+      };
+      for (const [key, label] of options) {
+        const item = check(id + "-" + key, label, selected().includes(key), () => {
+          if (disposed || busy || !context.isCurrent()) return;
+          control.value = JSON.stringify(options.filter(([value]) => boxes.get(value)!.checked).map(([value]) => value));
+          sync(); changed();
+        });
+        const box = item.querySelector("input")!; box.disabled = spec.disabled ?? false;
+        boxes.set(key, box); menu.append(item);
+      }
+      dropdown.append(summary, control, menu); sync(); multiViews.set(spec.key, sync);
+      const row = el("div", "field"), caption = el("span", "field-label", spec.label);
+      caption.id = id + "-label"; summary.setAttribute("aria-labelledby", caption.id);
+      row.append(caption, dropdown); if (spec.hint) row.append(note(spec.hint)); fields.append(row); continue;
+    }
     if (!section) { fields.append(field(spec.label, control, spec.hint ?? "")); continue; }
     // Checkbox cells are labels so the whole dense line stays clickable; other
     // controls keep an explicit label on the same line. Names and identifiers
@@ -202,10 +227,11 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
           if (spec.kind === "checkbox") (control as HTMLInputElement).checked = baseline[spec.key] === true;
           else control.value = String(baseline[spec.key] ?? "");
         }
+        for (const sync of multiViews.values()) sync();
         definition.onDiscard?.(); clearSecrets(); revision++; syncSections(); return true;
       }
       return !discardOnly && decision === "save" ? save() : false;
     },
-    dispose() { disposed = true; busy = false; revision++; clearSecrets(); for (const control of controls.values()) { control.value = ""; const box = control as HTMLInputElement; if (box.type === "checkbox") box.checked = false; } fields.disabled = false; message.textContent = ""; },
+    dispose() { disposed = true; busy = false; revision++; clearSecrets(); for (const control of controls.values()) { control.value = ""; const box = control as HTMLInputElement; if (box.type === "checkbox") box.checked = false; } for (const sync of multiViews.values()) sync(); fields.disabled = false; message.textContent = ""; },
   };
 }

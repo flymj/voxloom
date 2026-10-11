@@ -366,7 +366,7 @@ test("apply provisions creates shared provider and channel once, then stays idem
       provider_id: "shared-openai",
       upstream_model: "gpt-4o",
       label: "Shared OpenAI gpt-4o",
-      capabilities: ["text_generation"],
+      capabilities: ["text_generation", "streaming", "tool_use"],
       api_format: "openai",
     },
   }]);

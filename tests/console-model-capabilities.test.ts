@@ -31,7 +31,7 @@ test("model updates preserve an explicit empty capability set instead of grantin
 
 test("omitted capabilities retain the existing default while invalid capability items are rejected", async () => {
   const f = await fixture(); expect((await f.write({})).status).toBe(200);
-  expect(f.calls.find(call => call.method === "runtime.config.upsert_model")?.params).toMatchObject({ capabilities: ["text_generation"] });
+  expect(f.calls.find(call => call.method === "runtime.config.upsert_model")?.params).toMatchObject({ capabilities: ["text_generation", "streaming", "tool_use"] });
   const count = f.calls.filter(call => call.method === "runtime.config.upsert_model").length;
   for (const capabilities of [[" "], Array.from({ length: 33 }, (_, i) => "cap" + i)]) expect((await f.write({ capabilities })).status).toBe(400);
   expect(f.calls.filter(call => call.method === "runtime.config.upsert_model")).toHaveLength(count);

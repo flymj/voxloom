@@ -125,18 +125,22 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     const m = id === undefined ? undefined : catalog[id]; if (m?.shared) return; const epoch = editorEpoch;
     const choices: Array<[string, string]> = [["", "请选择供应商"], ...Object.entries(providers).filter(([, p]) => !p.shared).map(([key, p]): [string, string] => [key, p.label || key])];
     if (m?.provider && !providers[m.provider]) choices.push([m.provider, m.provider + "（不在供应商列表）"]);
+    const capabilityChoices: Array<[string, string]> = [["text_generation", "文本生成"], ["streaming", "流式输出"], ["tool_use", "工具调用"], ["parallel_tools", "并行工具调用"], ["reasoning", "推理"], ["image_input", "图片输入"], ["image_generation", "图片生成"], ["audio_input", "音频输入"], ["audio_output", "音频输出"], ["pdf_input", "PDF 输入"], ["structured_output", "结构化输出"]];
+    for (const capability of m?.capabilities ?? []) if (!capabilityChoices.some(([key]) => key === capability)) capabilityChoices.push([capability, capability]);
+    const initialCapabilities = m?.capabilities ?? ["text_generation", "streaming", "tool_use"];
     open({ id: "model", title: m ? "编辑模型 · " + id : "添加模型", fields: [
       { key: "modelId", label: "模型 ID", required: true, disabled: !!m }, { key: "providerId", label: "供应商", kind: "select", options: choices, required: true },
       { key: "upstreamModel", label: "上游模型名", required: true }, { key: "label", label: "显示名称" },
+      { key: "capabilities", label: "能力", kind: "multiselect", options: capabilityChoices },
       { key: "apiFormat", label: "模型 API 格式", kind: "select", options: [["", "自动探测 / 保留已学习值"], ...formats], hint: "当前格式：" + (m?.api_format || "自动探测") + "；只有显式选择才覆盖，不改变已学习来源。" },
-    ], initial: { modelId: id ?? "", providerId: m?.provider ?? "", upstreamModel: m?.model ?? "", label: m?.label ?? "", apiFormat: "" }, validate(v) {
+    ], initial: { modelId: id ?? "", providerId: m?.provider ?? "", upstreamModel: m?.model ?? "", label: m?.label ?? "", apiFormat: "", capabilities: JSON.stringify(initialCapabilities) }, validate(v) {
       if (text(v, "modelId").length > 128 || text(v, "providerId").length > 128 || text(v, "upstreamModel").length > 500 || text(v, "label").length > 200) return "模型标识、上游名称或显示名称超过长度限制。";
       if (providers[text(v, "providerId")]?.shared || catalog[text(v, "modelId")]?.shared) return "平台共享模型及其供应商不可修改。";
       if (!choices.some(([key]) => key && key === v.providerId)) return "请选择有效的私人供应商。";
       if (v.apiFormat && !formats.some(([key]) => key === v.apiFormat)) return "请选择有效 API 格式。";
       return null;
     }, async submit(v) {
-      await write("/models/" + encodeURIComponent(id ?? text(v, "modelId")), { providerId: text(v, "providerId"), upstreamModel: text(v, "upstreamModel"), label: text(v, "label"), ...(v.apiFormat ? { apiFormat: text(v, "apiFormat") } : {}), ...(m?.capabilities !== undefined ? { capabilities: [...m.capabilities] } : {}) }, "PUT", epoch);
+      await write("/models/" + encodeURIComponent(id ?? text(v, "modelId")), { providerId: text(v, "providerId"), upstreamModel: text(v, "upstreamModel"), label: text(v, "label"), ...(v.apiFormat ? { apiFormat: text(v, "apiFormat") } : {}), capabilities: JSON.parse(text(v, "capabilities")) as string[] }, "PUT", epoch);
     } });
   }
   function settingsForm() {
@@ -310,7 +314,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       content.append(tableScroll(table)); if (!Object.keys(providers).length) content.append(note("尚无供应商，请先添加。")); content.append(sectionHeading("模型目录"));
       const modelTable = el("table", "agents-table fluid"), titles = el("tr"); for (const label of ["模型", "供应商 / 上游", "能力", "操作"]) titles.append(el("th", "", label)); modelTable.append(titles);
       for (const [id, m] of Object.entries(catalog)) {
-        const row = el("tr"), actions = el("td"); if (!m.shared) actions.append(button("编辑模型 " + id, () => { void transition(() => modelForm(id)); })); actions.append(button("测试模型 " + id, () => { void modelAction("model", id, "test"); })); if (!m.shared) actions.append(button("删除模型 " + id, () => { void modelAction("model", id, "delete"); }));
+        const row = el("tr"), actions = el("td", "model-actions"); row.dataset.modelId = id; if (!m.shared) actions.append(button("编辑", () => { void transition(() => modelForm(id)); })); actions.append(button("测试", () => { void modelAction("model", id, "test"); })); if (!m.shared) actions.append(button("删除", () => { void modelAction("model", id, "delete"); }));
         row.append(el("td", "", (m.label || m.model || id) + " · " + id), el("td", "mono", m.provider + " / " + m.model + (m.shared ? " · 平台共享（仅可测试）" : "")), el("td", "", (m.coding_ready ? "编程就绪 · " : "") + (m.capabilities ?? []).join("、")), actions); modelTable.append(row);
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));

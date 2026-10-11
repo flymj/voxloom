@@ -12,7 +12,13 @@ async function harness(extra?: (p: string, o: any) => unknown, operator = false)
     return {};
   }, operator);
 }
-async function click(h: any, text: string) { h.button(text).click(); await flush(); }
+function modelButton(h: any, text: string) {
+  const match = /^(编辑|测试|删除)模型 (.+)$/.exec(text)!;
+  const row = h.page.node.querySelectorAll("tr").find((node: any) => node.dataset.modelId === match[2]);
+  const action = row?.querySelectorAll("button").find((node: any) => node.textContent === match[1]);
+  if (!action) throw Error("Missing model action " + text); return action;
+}
+async function click(h: any, text: string) { (/^(编辑|测试|删除)模型 /.test(text) ? modelButton(h, text) : h.button(text)).click(); await flush(); }
 async function confirm(h: any) { await click(h, "确认"); }
 const writes = (h: any) => h.calls.filter((c: any) => c.options?.method);
 const syncRows = [
@@ -23,6 +29,25 @@ const syncPlan = (token = "a".repeat(64), providerId = "private") => ({ provider
   missing_models: [{ model_id: "private:oldA", upstream_model: "old-a", label: "旧模型甲" }, { model_id: "private:oldB", upstream_model: "old-b", label: "旧模型乙" }], removed_model_ids: [] });
 const syncResult = (removed: string[] = [], providerId = "private") => ({ provider_id: providerId, status: "synced", models: syncRows, missing_models: [], removed_model_ids: removed });
 describe("正式设置页", () => {
+  test("model actions contain only edit, test and delete", async () => {
+    const h = await harness(); await h.page.refresh();
+    const row = h.page.node.querySelectorAll("tr").find((node: any) => node.dataset.modelId === "private:m");
+    expect(row).toBeTruthy(); expect(row!.querySelectorAll("button").map((node: any) => node.textContent)).toEqual(["编辑", "测试", "删除"]);
+    h.dispose();
+  });
+  test("model capabilities can be selected and cleared in the dropdown", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "编辑模型 private:m");
+    expect(h.byId("model-capabilities-tool_use").checked).toBe(true);
+    expect(h.byId("model-capabilities-vision").checked).toBe(true);
+    h.byId("model-capabilities-streaming").checked = true; h.byId("model-capabilities-streaming").dispatch("change");
+    expect(h.page.isDirty()).toBe(true); await click(h, "保存");
+    expect(writes(h).at(-1).options.body.capabilities).toEqual(["streaming", "tool_use", "vision"]);
+    await click(h, "编辑模型 private:m");
+    for (const key of ["vision", "tool_use"]) { h.byId("model-capabilities-" + key).checked = false; h.byId("model-capabilities-" + key).dispatch("change"); }
+    await click(h, "保存"); expect(writes(h).at(-1).options.body.capabilities).toEqual([]);
+    h.dispose();
+  });
+
   test("beforeLeave settles true when a pending scoped dialog rejects after settings disposal", async () => {
     const h = await harness(); await h.page.refresh(); await click(h, "编辑供应商 private");
     const secret = h.input("provider-apiKey", "old-secret"), label = h.input("provider-label", "old-draft");
@@ -95,7 +120,7 @@ describe("正式设置页", () => {
     h.input("model-label", "Responses model"); h.input("model-apiFormat", "openai-responses", "change");
     expect(writes(h)).toHaveLength(0); await click(h, "保存");
     expect(writes(h)).toEqual([{ path: editing ? "/models/private%3Am" : "/models/private%3Aresponses", options: { method: "PUT", body: {
-      providerId: "private", upstreamModel: editing ? "upstream" : "responses-model", label: "Responses model", apiFormat: "openai-responses", ...(editing ? { capabilities: ["vision", "tool_use"] } : {}),
+      providerId: "private", upstreamModel: editing ? "upstream" : "responses-model", label: "Responses model", apiFormat: "openai-responses", capabilities: editing ? ["vision", "tool_use"] : ["text_generation", "streaming", "tool_use"],
     } } }]);
     expect(h.page.isDirty()).toBe(false); h.dispose();
   });
@@ -324,7 +349,7 @@ describe("正式设置页", () => {
     expect(h.page.isDirty()).toBe(false);
     h.dispose();
   });
-  test("label-only edit omits originally missing capabilities instead of creating an explicit empty set", async () => {
+  test("label-only edit seeds missing capabilities with the editable text defaults", async () => {
     const h = await harness(p => {
       if (p !== "/models") return undefined;
       const value = catalog(); const { capabilities: _capabilities, ...model } = value.catalog["private:m"];
@@ -333,7 +358,7 @@ describe("正式设置页", () => {
     await h.page.refresh(); await click(h, "编辑模型 private:m"); h.input("model-label", "无能力字段的标签更新"); await click(h, "保存");
     expect(writes(h)).toHaveLength(1);
     expect(writes(h)[0]).toEqual({ path: "/models/private%3Am", options: { method: "PUT", body: {
-      providerId: "private", upstreamModel: "upstream", label: "无能力字段的标签更新",
+      providerId: "private", upstreamModel: "upstream", label: "无能力字段的标签更新", capabilities: ["text_generation", "streaming", "tool_use"],
     } } });
     h.dispose();
   });
@@ -343,7 +368,7 @@ describe("正式设置页", () => {
   test("lazy refresh and shared controls cannot mutate even for operator", async () => {
     const h = await harness(undefined, true); expect(h.calls).toHaveLength(0); await h.page.refresh();
     expect(h.page.node.textContent).toContain("平台共享"); expect(h.page.node.textContent).toContain("凭据已配置");
-    expect(() => h.button("编辑供应商 shared")).toThrow(); expect(() => h.button("删除模型 shared:m")).toThrow();
+    expect(() => h.button("编辑供应商 shared")).toThrow(); expect(() => modelButton(h, "删除模型 shared:m")).toThrow();
     expect(() => h.button("导入模型 shared")).toThrow(); expect(() => h.button("发现模型 shared")).toThrow();
     expect(() => h.button("个人集成")).toThrow(); expect(h.calls.some(c => c.path === "/integrations")).toBe(false); h.dispose();
   });
