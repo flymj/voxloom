@@ -1,3 +1,5 @@
+import { PLUGIN_HTTP_PREFIXES, pluginRoute, pluginBodyMaximum, handlePluginRoute, type PluginRoute } from "./plugin-http.ts";
+import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { isProxy } from "node:util/types";
 import { z } from "zod";
 import { AccountHttpError, readAccountJson } from "../http.ts";
@@ -105,6 +107,7 @@ export interface PersonalRunEventsPort {
 }
 
 type Route =
+  | PluginRoute
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "schedules" }
   | { kind: "scheduleRuns"; id: string }
   | { kind: "agentGrants"; agentId: string }
@@ -119,6 +122,8 @@ type Route =
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
 function route(path: string, method: string): Route {
+  const plugin = pluginRoute(path, method, input);
+  if (plugin) return plugin;
   if (path === ACCOUNTS && method === "GET") return { kind: "accounts" };
   if (path === TASKS && method === "GET") return { kind: "tasks" };
   if (path === TASKS && method === "POST") return { kind: "createTask" };
@@ -298,6 +303,7 @@ export class PersonalHttp {
   private readonly origin: string;
   private readonly auth: PersonalHttpAuth;
   private readonly service: PersonalHttpService;
+  private readonly plugins: PersonalPluginHttpService | null;
   private readonly agents: ((userId: string) => PersonalAgentView[]) | null;
   private readonly runEvents: PersonalRunEventsPort | null;
   private readonly schedules: PersonalSchedulesPort | null;
@@ -309,7 +315,7 @@ export class PersonalHttp {
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
+  constructor(options: { origin: string; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -319,6 +325,7 @@ export class PersonalHttp {
     this.origin = options.origin;
     this.auth = options.auth;
     this.service = options.service;
+    this.plugins = options.plugins ?? null;
     this.agents = options.agents ?? null;
     this.runEvents = options.runEvents ?? null;
     this.schedules = options.schedules ?? null;
@@ -363,7 +370,7 @@ export class PersonalHttp {
     try {
       if (request.method === "DELETE") return await emptyBody(request);
       // JSON escaping may expand a valid 64 KiB input (or 8192-unit callback) sixfold.
-      const maximum = selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
+      const maximum = selected.kind === "plugins" ? pluginBodyMaximum(selected) : selected.kind === "createTask" || selected.kind === "replyTask" ? 6 * 65_536 + 8192
         : selected.kind === "callback" ? 6 * 8192 + 1024 : 8192;
       return await readAccountJson(request, maximum);
     } catch (error) {
@@ -441,7 +448,7 @@ export class PersonalHttp {
 
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_GRANTS, SCHEDULES, TEAMS].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
@@ -452,6 +459,9 @@ export class PersonalHttp {
       const sessionSchema = personalAuthSessionSchema.refine(value => !("id" in selected) || value.sessionId === selected.id);
       const reply = <T>(effect: () => Promise<T>, schema: z.ZodType<T>, status = 200) => this.#reply(request, userId, effect, schema, status);
       switch (selected.kind) {
+        case "plugins":
+          if (this.plugins === null) return fail("unavailable");
+          return await handlePluginRoute(selected, userId, body, this.plugins, input, reply);
         case "accounts": return await reply(() => this.service.accounts(userId), personalAccountsSchema);
         case "authorize":
           input(personalEmptySchema, body);

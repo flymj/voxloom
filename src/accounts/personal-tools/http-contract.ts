@@ -505,3 +505,6 @@ export const personalTeamPreviewSchema = z.object({
   coordinator: z.object({ ref: agentRefShape, text: z.string().max(60_000) }).strict(),
   members: z.array(z.object({ ref: agentRefShape, role: text(60), text: z.string().max(60_000) }).strict()).max(12),
 }).strict() satisfies z.ZodType<PersonalTeamPreview>;
+
+/** Explicit plugin service port; production composition is supplied by the parent host. */
+export type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
