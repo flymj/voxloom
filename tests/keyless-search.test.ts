@@ -71,3 +71,19 @@ test("searchWebKeyless reports upstream and network failures", async () => {
     /socket hang up/u,
   );
 });
+
+test("searchWebKeyless falls back to www.bing.com when cn.bing returns no results", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    seen.push(url);
+    const body = url.startsWith("https://cn.bing.com/") ? "<html>home page</html>" : SAMPLE;
+    return new Response(body, { headers: { "content-type": "text/html" } });
+  }) as unknown as typeof fetch;
+  const results = await searchWebKeyless({ query: "typescript", count: 1, fetchImpl });
+  expect(seen.map((url) => url.split("?")[0])).toEqual([
+    "https://cn.bing.com/search",
+    "https://www.bing.com/search",
+  ]);
+  expect(results).toHaveLength(1);
+});

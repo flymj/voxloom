@@ -20,7 +20,7 @@ const TOOL_DESCRIPTORS = [
     name: "web_search",
     description:
       "Search the public web and return titles, URLs, and snippets. Uses Exa when an Exa key is configured, Brave Search when a Brave key is configured, otherwise a keyless HTML search fallback.",
-    input_schema: {
+    inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "Search query" },
@@ -28,18 +28,22 @@ const TOOL_DESCRIPTORS = [
       },
       required: ["query"],
     },
+    // Read-only public lookups: lets the runtime admit them without an
+    // interactive approval (e.g. in scheduled routines).
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   },
   {
     name: "web_fetch",
     description:
       "Fetch one public http(s) page and return its readable text. Loopback and private-network addresses are refused.",
-    input_schema: {
+    inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "Public http(s) URL to fetch" },
       },
       required: ["url"],
     },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   },
 ] as const;
 

@@ -2388,6 +2388,7 @@ export class AdminService {
     codingBriefTimeoutMs?: number | undefined;
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
+    webAccessEnabled?: boolean | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   }): VoxLoomSettings {

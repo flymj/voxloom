@@ -114,12 +114,13 @@ test("web access server speaks initialize, tools/list and tools/call", async () 
 
     const listed = await rpc(server, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     const listBody = (await listed.json()) as {
-      result: { tools: Array<{ name: string; input_schema: { type: string } }> };
+      result: { tools: Array<{ name: string; inputSchema: { type: string }; annotations: { readOnlyHint: boolean } }> };
     };
     const names = listBody.result.tools.map((tool) => tool.name).sort();
     expect(names).toEqual(["web_fetch", "web_search"]);
     for (const tool of listBody.result.tools) {
-      expect(tool.input_schema.type).toBe("object");
+      expect(tool.inputSchema.type).toBe("object");
+      expect(tool.annotations.readOnlyHint).toBe(true);
     }
 
     const searched = await rpc(server, {

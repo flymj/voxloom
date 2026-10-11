@@ -116,6 +116,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] skill install SOURCE [--agent ID | --root PATH] [--name NAME] [--force] [--json]
   voxloom [--data-dir PATH] skill remove NAME [--agent ID | --root PATH] [--json]
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
+  voxloom [--data-dir PATH] config set --web-access true|false  # account-wide VoxLoom Web (web_search/web_fetch) switch; each conversation also needs "installation web-access"; restart the service (or account worker) to apply
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
@@ -138,6 +139,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
+  voxloom [--data-dir PATH] installation web-access --installation ID --enabled true|false --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; restart not needed
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]
@@ -1531,12 +1533,14 @@ async function configCommand(
       "--max-concurrent-inbox",
       "--agent-call-max-children",
       "--agent-call-max-depth",
+      "--web-access",
     ]);
     const knowloomMcpUrl = options.values.get("--knowloom-mcp-url");
     const maxConcurrentInboxText = options.values.get("--max-concurrent-inbox");
     const patch: {
       knowloomMcpUrl?: string;
       maxConcurrentInbox?: number;
+      webAccessEnabled?: boolean;
       agentCallLimits?: { maxChildrenPerTask?: number; maxDepth?: number };
     } = {};
     const limitOption = (flag: string, label: string): number | undefined => {
@@ -1555,6 +1559,11 @@ async function configCommand(
       };
     }
     if (knowloomMcpUrl !== undefined) patch.knowloomMcpUrl = knowloomMcpUrl;
+    const webAccess = options.values.get("--web-access");
+    if (webAccess !== undefined) {
+      if (webAccess !== "true" && webAccess !== "false") throw new Error("--web-access must be true or false");
+      patch.webAccessEnabled = webAccess === "true";
+    }
     if (maxConcurrentInboxText !== undefined) {
       const maxConcurrentInbox = Number(maxConcurrentInboxText);
       if (!Number.isSafeInteger(maxConcurrentInbox)) {
@@ -1563,7 +1572,7 @@ async function configCommand(
       patch.maxConcurrentInbox = maxConcurrentInbox;
     }
     if (Object.keys(patch).length === 0) {
-      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --agent-call-max-children or --agent-call-max-depth");
+      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --agent-call-max-children or --agent-call-max-depth");
     }
     return success(admin.updateSettings(patch), json);
   }
@@ -1950,6 +1959,25 @@ async function installationCommand(
       expectedRevision,
     );
     return success(result, json);
+  }
+  if (action === "web-access") {
+    const options = parseOptions(args.slice(1), [
+      "--installation",
+      "--enabled",
+      "--expected-revision",
+    ]);
+    const enabled = required(options, "--enabled");
+    if (enabled !== "true" && enabled !== "false") {
+      throw new Error("--enabled must be true or false");
+    }
+    return success(
+      admin.setInstallationWebAccess(
+        required(options, "--installation"),
+        enabled === "true",
+        integer(options, "--expected-revision")!,
+      ),
+      json,
+    );
   }
   if (action === "rebind") {
     const options = parseOptions(

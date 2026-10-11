@@ -241,7 +241,16 @@ voxloom --data-dir DATA channel default-agent --json
 voxloom --data-dir DATA channel smoke --json
 voxloom --data-dir DATA conversation discovered|list|show|bind|unbind --json
 voxloom --data-dir DATA installation pause|resume|rebind|unbind --json
+voxloom --data-dir DATA installation web-access --installation ID --enabled true|false --expected-revision N --json
 ```
+
+`config set --web-access true` is the account-wide switch (restart serve so the
+account worker re-reads it). `installation web-access` then turns VoxLoom Web (`web_search` / `web_fetch`) on or off
+for one conversation Installation. Routines created from that conversation inherit
+the setting, so an unattended routine that must read public pages needs it on;
+the runtime's own interactive web tools stay approval-gated and are denied in
+routines (no approval channel). Search uses Exa or Brave when their keys are
+injected, otherwise a keyless public fallback.
 
 The `group` command is a compatibility alias for `conversation`. Channel
 configuration owns provider credentials, rendering, reactions, and connection
