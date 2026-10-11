@@ -1,3 +1,4 @@
+import { PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
 import type { PluginResourceSelection } from "../../plugins/model.ts";
 import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
 import { Database } from "bun:sqlite";
@@ -393,7 +394,8 @@ CREATE TABLE personal_plugin_binding_resources (
  user_id TEXT NOT NULL, plugin_id TEXT NOT NULL, generation INTEGER NOT NULL, capture_json TEXT NOT NULL,
  PRIMARY KEY(user_id,plugin_id,generation)
 );`;
-const SCHEMA = SCHEMA_V20.replace("PRAGMA user_version = 20;", PLUGIN_AUTH_SCHEMA + "PRAGMA user_version = 21;");
+export const SCHEMA_V21 = SCHEMA_V20.replace("PRAGMA user_version = 20;", PLUGIN_AUTH_SCHEMA + "PRAGMA user_version = 21;");
+const SCHEMA = SCHEMA_V21.replace("PRAGMA user_version = 21;", PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version = 22;");
 
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
@@ -434,21 +436,23 @@ const runtimeConnections = new WeakSet<object>();
 interface ClaimOwner {
   ticket: string; userId: string; provider: PersonalProvider; fence: number; purpose: PersonalProviderPurpose;
 }
+export interface PersonalRunScope { runtimeClaim: PersonalRuntimeClaim; connection: object }
 interface ClaimRow {
   ticket: string; owner_nonce: string; user_id: string; provider: PersonalProvider; fence: number;
   purpose: PersonalProviderPurpose; phase: "reserved" | "armed" | "spawned" | "cleanup_pending" | "sealed" | "released";
   cancel: number; attempt_id: string | null; generation: number | null; created_at: number; released_at: number | null;
+  consumer_request_id: string|null; consumer_runtime_ticket: string|null;
 }
 /** Only hashes/references, never copied arguments, bodies, environment, credentials or results. */
 type IntentSnapshot = { kind: "auth" | "health"; generation: number; attemptId: string | null; accountHash: string }
   | { kind: "operation"; generation: number; requestId: string; operationId: string;
-    requestHash: string; operationHash: string; approvalId: string | null;
+    runtimeClaimTicket: string; processGeneration: number; requestHash: string; operationHash: string; approvalId: string | null;
     approvedHash: string | null; consumedHash: string | null }
-  /** Native CLI exec under the current connected generation: account hash only, no request/operation authority. */
-  | { kind: "exec"; generation: number; accountHash: string };
+  /** Native CLI exec freezes its run consumer, account generation and account hash. */
+  | { kind: "exec"; generation: number; accountHash: string; requestId: string; runtimeClaimTicket: string; processGeneration: number };
 interface IntentOwner { claim: ClaimOwner; nonce: string; snapshot: string; attempted: boolean; }
 interface IntentRow {
-  nonce: string; ticket: string; request_id: string | null; operation_id: string | null; snapshot_json: string;
+  nonce: string; ticket: string; request_id: string | null; operation_id: string | null; snapshot_json: string; consumer_request_id:string|null;
   phase: "armed" | "spawned" | "cleanup_pending" | "closed"; cancel: number;
   supervisor_handle: string | null; armed_at: number; closed_at: number | null;
   os_pgid: number | null; os_start_fingerprint: string | null; os_boot_id: string | null; os_boot_time_ms: number | null;
@@ -555,7 +559,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21 && version !== 22) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -573,6 +577,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 18) migratePluginInstallations(database);
       if (version >= 4 && version <= 19) database.exec(PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version=20;");
       if (version >= 4 && version <= 20) database.exec(PLUGIN_AUTH_SCHEMA + "PRAGMA user_version=21;");
+      if (version >= 4 && version <= 21) database.exec(PLUGIN_SNAPSHOTS_SCHEMA + "PRAGMA user_version=22;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -666,9 +671,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 21) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 22) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 21) fail("UNAVAILABLE");
+        if (version !== 22) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -688,6 +693,20 @@ export class PersonalControlStore {
       return this.#plugins ??= new PluginRegistryStore(this.platformRoot,this.#db);
     });
   }
+  /** Recovery repairs reference facts and reports exact missing assets, never runtime ownership. */
+  recoverPluginReferences():{missing:PluginResourceSelection[];retained:number} {
+    return this.#db.transaction(()=>{
+      const facts:Array<{owner:{kind:"run"|"auth"|"account_cleanup";id:string};selection:PluginResourceSelection}>=[];
+      for(const row of this.#db.query<{request_id:string;snapshot_json:string},[]>("SELECT request_id,snapshot_json FROM personal_plugin_snapshots WHERE released_at IS NULL").all()){
+        const snapshot=JSON.parse(row.snapshot_json) as import("./plugin-snapshots.ts").RunPluginSnapshot;
+        for(const entry of snapshot.entries)facts.push({owner:{kind:"run",id:row.request_id},selection:{ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef}});
+      }
+      for(const row of this.#db.query<{ticket:string;purpose:string;capture_json:string},[]>("SELECT c.ticket,c.purpose,r.capture_json FROM personal_provider_claims c JOIN personal_plugin_claim_resources r ON r.ticket=c.ticket WHERE c.released_at IS NULL").all())facts.push({owner:{kind:row.purpose==="auth"?"auth":"run",id:row.ticket},selection:(JSON.parse(row.capture_json) as PluginClaimCapture).selection});
+      for(const row of this.#db.query<{user_id:string;plugin_id:string;generation:number;capture_json:string},[]>("SELECT * FROM personal_plugin_binding_resources").all())facts.push({owner:{kind:"account_cleanup",id:`${row.user_id}:${row.plugin_id}:${row.generation}`},selection:(JSON.parse(row.capture_json) as PluginClaimCapture).selection});
+      return new PluginReferences(this.plugins()).recoverPluginReferences(facts);
+    }).immediate();
+  }
+  snapshots(): PluginSnapshotStore { return new PluginSnapshotStore(this.#db,this.plugins(),this.installations()); }
   installations(): PluginInstallationStore {
     return new PluginInstallationStore(this.#db, this.plugins(), this.#isUserEnabled);
   }
@@ -733,7 +752,10 @@ export class PersonalControlStore {
       if(owner.userId!==userId||owner.provider!==pluginId||purpose==='disconnect'||owner.purpose!==(purpose==='command'?'operation':purpose))fail('CONFLICT');
       this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());
       if(purpose==='auth'){const claim=this.#claim(owner);if(!claim.attempt_id)fail('CONFLICT');this.#candidate(owner,claim.attempt_id,generation);}
-      else this.#binding(userId,pluginId,generation);
+      else {this.#binding(userId,pluginId,generation);if(purpose==='command'){
+        const claim=this.#claim(owner);if(!claim.consumer_request_id || !claim.consumer_runtime_ticket)fail('CONFLICT');
+        this.#consumer(owner,claim.consumer_request_id,claim.consumer_runtime_ticket);if(claim.generation!==generation)fail('CONFLICT');
+      }}
     });
   }
   #capabilityIds(owner: ClaimOwner): readonly string[] {
@@ -1040,12 +1062,32 @@ export class PersonalControlStore {
     if (!row || row.ticket !== owner.claim.ticket || row.snapshot_json !== owner.snapshot) fail("CONFLICT");
     return row;
   }
+  #scope(scope: PersonalRunScope) {
+    if(!scope || typeof scope!=="object")fail("INVALID_INPUT");
+    const owner=this.#runtimeOwner(scope.runtimeClaim);
+    const connection=this.#runtimeConnection(owner,scope.connection);
+    return {...connection,ticket:owner.ticket};
+  }
+  /** Durable consumer fence reused at claim/arm/start/ongoing supervision. */
+  #consumer(owner:ClaimOwner,requestId:string,runtimeTicket?:string,processGeneration?:number) {
+    const claim=this.#grantClaim(owner,"operation"), request=this.#request(owner.userId,requestId);
+    const assignment=this.#boundRuntime(request), runtime=this.#runtimeResource(request).claim;
+    if(runtimeTicket!==undefined && runtime.ticket!==runtimeTicket || processGeneration!==undefined && assignment.processGeneration!==processGeneration)fail("CONFLICT");
+    if(claim.consumer_request_id!==null && (claim.consumer_request_id!==requestId || claim.consumer_runtime_ticket!==runtime.ticket))fail("CONFLICT");
+    const entry=this.snapshots().assertGrant(requestId,owner.provider), capture=this.#captured(owner);
+    if(entry.accountGeneration===null || entry.accountGeneration!==claim.generation || !capture || capture.grantGeneration!==entry.installationGrantGeneration
+      || JSON.stringify(capture.selection)!==JSON.stringify({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef})
+      || JSON.stringify(capture.config)!==JSON.stringify(entry.config))fail("CONFLICT");
+    new PluginRegistry(this.plugins()).resolveDependencies(capture.selection);
+    this.#binding(owner.userId,owner.provider,entry.accountGeneration);
+    return {requestId,runtimeClaimTicket:runtime.ticket,processGeneration:assignment.processGeneration};
+  }
   #arm(owner: ClaimOwner, snapshot: IntentSnapshot, time: number): PersonalProcessIntent {
     this.#allClosed(owner.ticket);
     const nonce = randomUUID(); const frozen = JSON.stringify(snapshot);
-    this.#changed(this.#db.query(`INSERT INTO personal_process_intents(nonce,ticket,request_id,operation_id,snapshot_json,phase,armed_at)
-      VALUES(?,?,?,?,?,'armed',?)`).run(nonce, owner.ticket, snapshot.kind === "operation" ? snapshot.requestId : null,
-        snapshot.kind === "operation" ? snapshot.operationId : null, frozen, time).changes);
+    this.#changed(this.#db.query(`INSERT INTO personal_process_intents(nonce,ticket,request_id,operation_id,snapshot_json,phase,armed_at,consumer_request_id)
+      VALUES(?,?,?,?,?,'armed',?,?)`).run(nonce, owner.ticket, snapshot.kind === "operation" ? snapshot.requestId : null,
+        snapshot.kind === "operation" ? snapshot.operationId : null, frozen, time, snapshot.kind === "exec" || snapshot.kind === "operation" ? snapshot.requestId : null).changes);
     this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='armed',generation=? WHERE ticket=?")
       .run(snapshot.generation, owner.ticket).changes);
     const handle = Object.freeze({}) as PersonalProcessIntent;
@@ -1053,14 +1095,20 @@ export class PersonalControlStore {
     return handle;
   }
   /** CONFLICT includes a busy provider. Only explicit owner cleanup can release its durable slot. */
-  claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now?: number): PersonalProviderClaim {
-    return this.#claimProvider(userId,p,purpose,now,false);
+  claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now?: number, runScope?: PersonalRunScope): PersonalProviderClaim {
+    return this.#claimProvider(userId,p,purpose,now,false,runScope);
   }
   /** Cleanup-adapter work only: retained binding resources, never business execution. */
   claimPluginMaintenance(userId:string,p:PersonalProvider):PersonalProviderClaim {return this.#claimProvider(userId,p,"health",undefined,true);}
-  #claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now: number | undefined, maintenance:boolean): PersonalProviderClaim {
+  #claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now: number | undefined, maintenance:boolean, runScope?:PersonalRunScope): PersonalProviderClaim {
     return this.#decision(userId, now, (time) => {
-      provider(p); const capture = this.#captureClaim(userId,p,purpose,maintenance);
+      provider(p);
+      const scope=runScope===undefined?null:this.#scope(runScope);
+      if(scope && (scope.userId!==userId || purpose!=="operation"))fail("CONFLICT");
+      const entry=scope?this.snapshots().assertGrant(scope.requestId,p):null;
+      if(entry && (entry.accountGeneration===null || entry.commandBindings.length===0))fail("CONFLICT");
+      const capture:PluginClaimCapture|null=entry?{selection:{ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef},commandsReady:true,grantGeneration:entry.installationGrantGeneration,config:entry.config,capabilities:[...this.plugins().version(entry.ref).pkg.definition.capabilities]}:this.#captureClaim(userId,p,purpose,maintenance);
+      if(entry) {this.#binding(userId,p,entry.accountGeneration!);new PluginRegistry(this.plugins()).resolveDependencies(capture!.selection);}
       if (purpose !== "auth" && purpose !== "health" && purpose !== "operation") fail("INVALID_INPUT");
       const account = this.#ensureAccount(userId, p);
       if (account.state === "revoking" || account.attempt_id !== null
@@ -1070,8 +1118,8 @@ export class PersonalControlStore {
       const fence = next(previous?.counter ?? 0); const ticket = randomUUID();
       this.#db.query(`INSERT INTO personal_provider_fences(user_id,provider,counter) VALUES(?,?,?)
         ON CONFLICT(user_id,provider) DO UPDATE SET counter=excluded.counter`).run(userId, p, fence);
-      this.#db.query(`INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,generation,created_at)
-        VALUES(?,?,?,?,?,?,'reserved',?,?)`).run(ticket, this.#ownerNonce, userId, p, fence, purpose, account.generation, time);
+      this.#db.query(`INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,generation,created_at,consumer_request_id,consumer_runtime_ticket)
+        VALUES(?,?,?,?,?,?,'reserved',?,?,?,?)`).run(ticket, this.#ownerNonce, userId, p, fence, purpose, account.generation, time,scope?.requestId??null,scope?.ticket??null);
       const handle = Object.freeze({}) as PersonalProviderClaim;
       if(capture) {
         this.#db.query("INSERT INTO personal_plugin_claim_resources VALUES(?,?)").run(ticket,JSON.stringify(capture));
@@ -1092,6 +1140,9 @@ export class PersonalControlStore {
         .run(time, owner.ticket).changes);
       new PluginReferences(this.plugins()).releasePluginRefs({kind:owner.purpose === "auth"?"auth":"run",id:owner.ticket});
     });
+    for(const row of this.#db.query<{request_id:string},[string]>("SELECT request_id FROM personal_plugin_snapshots WHERE user_id=? AND released_at IS NULL").all(owner.userId)){
+      try{this.snapshots().release(row.request_id);}catch{/* Pending runtime/other consumer retains all run references. */}
+    }
   }
   armCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number, now?: number): PersonalProcessIntent {
     const owner = this.#claimOwner(handle);
@@ -1111,17 +1162,17 @@ export class PersonalControlStore {
         accountHash: snapshotHash(this.#account(owner.userId, owner.provider)) }, time);
     });
   }
-  /**
-   * Native CLI exec against the CURRENT connected generation. The caller's general exec admission carries the
-   * operation authority; this intent only leases the credential directory and records the process lifecycle.
-   */
-  armExec(handle: PersonalProviderClaim, expectedGeneration: number, now?: number): PersonalProcessIntent {
+  /** Native exec requires the original host runtime scope and the run's immutable account/resource grant. */
+  armExec(handle: PersonalProviderClaim, expectedGeneration: number, runScope:PersonalRunScope, now?: number): PersonalProcessIntent {
     const owner = this.#claimOwner(handle);
     return this.#decision(owner.userId, now, (time) => {
+      const scope=this.#scope(runScope);
+      if(scope.userId!==owner.userId)fail("CONFLICT");
+      const consumer=this.#consumer(owner,scope.requestId,scope.ticket,scope.assignment.processGeneration);
       const claim = this.#grantClaim(owner, "operation"); this.#capturedAuthority(owner); integer(expectedGeneration, 1);
       this.#binding(owner.userId, owner.provider, expectedGeneration);
-      if (claim.generation !== expectedGeneration) fail("CONFLICT");
-      return this.#arm(owner, { kind: "exec", generation: expectedGeneration,
+      if (claim.consumer_request_id!==scope.requestId || claim.consumer_runtime_ticket!==scope.ticket || claim.generation !== expectedGeneration) fail("CONFLICT");
+      return this.#arm(owner, { kind: "exec", ...consumer, generation: expectedGeneration,
         accountHash: snapshotHash(this.#account(owner.userId, owner.provider)) }, time);
     });
   }
@@ -1136,7 +1187,10 @@ export class PersonalControlStore {
       const approval = approvalId === null ? null : this.#approval(request, approvalId);
       this.releaseOperation(owner.userId, requestId, operationId, assignment, expectedOperationRevision, approvalId, time);
       const released = this.#operation(request, operationId);
-      return this.#arm(owner, { kind: "operation", generation: released.binding_generation!, requestId, operationId,
+      const consumer=this.#consumer(owner,requestId);
+      const claim=this.#claim(owner);
+      if(claim.consumer_request_id===null)this.#db.query("UPDATE personal_provider_claims SET consumer_request_id=?,consumer_runtime_ticket=? WHERE ticket=?").run(requestId,consumer.runtimeClaimTicket,owner.ticket);
+      return this.#arm(owner, { kind: "operation", ...consumer, generation: released.binding_generation!, operationId,
         requestHash: requestAuthorityHash(request), operationHash: snapshotHash(released), approvalId,
         approvedHash: approval ? snapshotHash(approval) : null,
         consumedHash: approval ? snapshotHash({ ...approval, state: "consumed", revision: next(approval.revision) }) : null }, time);
@@ -1147,10 +1201,13 @@ export class PersonalControlStore {
     const claim = this.#grantClaim(owner.claim, owner.claim.purpose); const intent = this.#intent(owner);
     if (intent.cancel || intent.closed_at !== null || (intent.phase !== "armed" && intent.phase !== "spawned")) fail("CONFLICT");
     const snapshot = JSON.parse(owner.snapshot) as IntentSnapshot;
-    // exec is the operation-purpose claim's credential-leased subprocess form: same account-hash
-    // and binding gates as health, without request/operation authority.
+    // Native exec shares the account-hash gate, and also requires the durable run consumer fence.
     if ((snapshot.kind !== claim.purpose && !(snapshot.kind === "exec" && claim.purpose === "operation"))
       || snapshot.generation !== claim.generation) fail("CONFLICT");
+    if(snapshot.kind==="operation" || snapshot.kind==="exec"){
+      if(intent.consumer_request_id!==snapshot.requestId || claim.consumer_request_id!==snapshot.requestId || claim.consumer_runtime_ticket!==snapshot.runtimeClaimTicket)fail("CONFLICT");
+      this.#consumer(owner.claim,snapshot.requestId,snapshot.runtimeClaimTicket,snapshot.processGeneration);
+    }
     if (snapshot.kind === "operation") {
       if (intent.request_id !== snapshot.requestId || intent.operation_id !== snapshot.operationId) fail("CONFLICT");
       const request = this.#request(owner.claim.userId, snapshot.requestId);
@@ -1582,7 +1639,7 @@ export class PersonalControlStore {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) fail("INVALID_INPUT");
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
-        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)`)
         .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(value.source),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext);
       for (const account of accounts) {
@@ -1592,6 +1649,7 @@ export class PersonalControlStore {
       }
       for (const descriptor of descriptors) this.#db.query("INSERT INTO personal_request_actions(request_id,action_id,provider,descriptor_json) VALUES(?,?,?,?)")
         .run(requestId, descriptor.actionId, descriptor.provider, JSON.stringify(descriptor));
+      this.snapshots().capture(requestId,userId);
       return this.#requestView(this.#request(userId, requestId));
     });
   }
@@ -1718,7 +1776,7 @@ export class PersonalControlStore {
     const { slot, claim } = this.#runtimeResource(row);
     if (slot.phase === "closed") fail("CONFLICT");
     // Task recovery must not poison a reusable provider claim or modify closed intent history.
-    this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE request_id=? AND closed_at IS NULL").run(row.request_id);
+    this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE (request_id=? OR consumer_request_id=?) AND closed_at IS NULL").run(row.request_id,row.request_id);
     return slot.phase === "cleanup_pending" ? Object.freeze({ generation: slot.generation, revision: slot.revision })
       : this.#moveRuntime(slot, claim, "cleanup_pending");
   }
@@ -1734,6 +1792,19 @@ export class PersonalControlStore {
       return fence;
     });
   }
+  /** Terminal owner cleanup: atomic fence without an enabled-user gate or caller revision race. */
+  fenceRuntimeConsumers(handle:PersonalRuntimeClaim):void {
+    const owner=this.#runtimeOwner(handle);
+    this.#cleanupDecision(owner.userId,undefined,()=>{
+      const {request,slot}=this.#ownedRuntime(owner);if(slot.phase==="closed")return;
+      this.#fenceRuntime(request);
+    });
+  }
+  /** Cleanup-only phase read; opaque owner handles never cross the wire. */
+  runtimeClaimPhase(handle:PersonalRuntimeClaim):RuntimePhase {
+    const owner=this.#runtimeOwner(handle);
+    return this.#cleanupDecision(owner.userId,undefined,()=>this.#ownedRuntime(owner).slot.phase);
+  }
   /**
    * TRUSTED MANAGER ONLY: positive wait/IPC closure assertion for THIS retained process, after ALL
    * task effects are positively closed. Never expose as an HTTP boolean. New stores cannot assert
@@ -1744,7 +1815,7 @@ export class PersonalControlStore {
     this.#cleanupDecision(owner.userId, undefined, (time) => {
       const { slot, claim } = this.#ownedRuntime(owner);
       if (!owner.attempted || claim.phase !== "cleanup_pending") fail("CONFLICT");
-      if (this.#db.query("SELECT nonce FROM personal_process_intents WHERE request_id=? AND closed_at IS NULL").get(owner.requestId)) fail("CONFLICT");
+      if (this.#db.query("SELECT nonce FROM personal_process_intents WHERE (request_id=? OR consumer_request_id=?) AND closed_at IS NULL").get(owner.requestId,owner.requestId)) fail("CONFLICT");
       this.#moveRuntime(slot, claim, "closed", time);
     });
     // Invalidate only AFTER durable COMMIT. Retain the WeakSet tombstone to prohibit connection reuse.
@@ -1770,7 +1841,7 @@ export class PersonalControlStore {
       // A provider claim can serve another task after positive closure; never poison its slot.
       const runtime = this.#runtimeSlot(row);
       if (runtime && runtime.phase !== "closed") this.#fenceRuntime(row);
-      this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE request_id=? AND closed_at IS NULL").run(requestId);
+      this.#db.query("UPDATE personal_process_intents SET cancel=1 WHERE (request_id=? OR consumer_request_id=?) AND closed_at IS NULL").run(requestId,requestId);
       return this.#requestView(this.#request(userId, requestId));
     });
   }

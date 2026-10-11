@@ -21,7 +21,7 @@ import { isTerminalCallState } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
 import { buildPersonalAgentRun, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
-import { PersonalControlError, PersonalControlStore } from "./control-store.ts";
+import { PersonalControlError, PersonalControlStore, type PersonalRunScope } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
 import { createDwsActionDriver } from "./dws-driver.ts";
@@ -186,6 +186,8 @@ interface Tracked {
   dispatching: Promise<void> | null;
   /** `#bind` ran (it runs at most once per task). */
   bound: boolean;
+  runtimeClosureProven?: boolean;
+  executionAttempted?: boolean;
   /** `#finish` ran: slot, approvals and maps are released. */
   retired: boolean;
   final: Final | null;
@@ -458,7 +460,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
-  readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1" | "gh"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string }): Promise<NativeCliOutcome> } | null = null;
+  readonly #nativeCli: { execute(input: { userId: string; cli: "dws" | "a1" | "gh"; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
@@ -757,7 +759,8 @@ export class PersonalToolsService implements PersonalHttpService {
         const started = Date.now();
         this.#note(tracked, "native_cli.started", `执行 ${cli} 原生命令`, { cli, argument_count: argv.length });
         const result = await this.#nativeCli!.execute({ userId: tracked.userId, cli, argv,
-          signal: ctx.signal, deadlineAt: tracked.deadlineAt, runTag: runRef });
+          signal: ctx.signal, deadlineAt: tracked.deadlineAt, runTag: runRef, runScope: {runtimeClaim:tracked.claim,connection:tracked.connection} });
+        if(tracked.final!==null)this.#retryCleanup(tracked);
         this.#note(tracked, "native_cli.finished", `${cli} 原生命令${result.status === "completed" ? "完成" : "未完成"}`, { cli, status: result.status, exit_code: result.returncode, reason: result.reason, elapsed_ms: Date.now() - started, stdout_bytes: Buffer.byteLength(result.stdout), stderr_bytes: Buffer.byteLength(result.stderr) }, result.status === "completed" ? "info" : "error");
         return result;
       },
@@ -766,7 +769,9 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
   /** Stops every in-flight provider process and waits for positive closure. Call before {@link close}. */
-  async drain(): Promise<void> { await Promise.all([this.#dws?.drain(), ...[...this.#nativeAccounts.values()].map(account => account.drain())]); }
+  async drain(): Promise<void> { await Promise.all([this.#dws?.drain(), ...[...this.#nativeAccounts.values()].map(account => account.drain())]);
+    await this.#nativeCli?.reconcile();for(const tracked of this.#tracked.values())if(tracked.final!==null)this.#retryCleanup(tracked);
+  }
   /** Runs one reconciliation of unsettled remote calls now (the constructor already starts one); tests and operators. */
   async reconcileRemoteCalls(): Promise<{ checked: number; settled: number; resubscribed: number; failed: number }> {
     return this.#a2a === null ? { checked: 0, settled: 0, resubscribed: 0, failed: 0 } : await this.#a2a.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) });
@@ -1201,6 +1206,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // waiting_approval / waiting_plan_approval / waiting_workspace(_binding) are Runtime-side waits that this
         // flow has no way to answer (personal confirmations go through the parent port, and tasks have no workspace
         // to bind). Leaving the run parked would hang the task forever, so end it explicitly as failed.
+        this.#fenceTracked(tracked);
         await this.#cancelRun(tracked);
         final = "failed"; reason = `unanswerable_wait_${status}`;
         return;
@@ -1217,10 +1223,11 @@ export class PersonalToolsService implements PersonalHttpService {
       final = "failed";
       // A task already ended elsewhere (its session dropped) has recorded why; `task.finished` stays the last step.
       reason = tracked.retired ? traceFailure(error).code : this.#noteFailure(tracked, "run.error", "运行出错", error);
+      this.#fenceTracked(tracked);
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
       await this.#cancelRun(tracked);
     }
-    finally { if (!parked) await this.#finish(tracked, final, reason); }
+    finally { if (!parked) {await this.#finish(tracked, final, reason);this.#retryCleanup(tracked);} }
   }
 
   /** TEST ONLY path. Null: the request was revoked before a run could start. */
@@ -1233,11 +1240,13 @@ export class PersonalToolsService implements PersonalHttpService {
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
     }))] };
     if (this.#agentCalls !== null) input = this.#withAgentCalls(tracked, input);
+    tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
     }, onOutput: async (event) => { this.#pushOutput(tracked, event); await this.#drainProducer(tracked); },
       onEvent: (event) => { this.#noteSteps(tracked, tracked.projector.push(event)); this.#pushEnvelope(tracked, event); void this.#drainProducer(tracked); } });
+    if(!result.waitingForInput && ["completed","failed","cancelled","partial","timeout"].includes(result.status)){tracked.runtimeClosureProven=true;this.#fenceTracked(tracked);}
     this.#noteSteps(tracked, tracked.projector.flush());
     await this.#drainProducer(tracked);
     return {
@@ -1302,6 +1311,7 @@ export class PersonalToolsService implements PersonalHttpService {
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness())];
+      tracked.executionAttempted=true;
       const dispatch = link.dispatchRun({
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
@@ -1434,6 +1444,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     const runRef = tracked.runRef;
     const done = await link.awaitRun(runRef);
+    if(!done.waitingStatus && ["completed","failed","cancelled","partial","timeout"].includes(done.status)){tracked.runtimeClosureProven=true;this.#fenceTracked(tracked);}
     if (done.eventDelivery?.state === "lost") this.#lostEvents(tracked);
     await this.#drainProducer(tracked);
     return {
@@ -1580,6 +1591,8 @@ export class PersonalToolsService implements PersonalHttpService {
   async #persistAndRetire(tracked: Tracked, final: Final, reason: string): Promise<void> {
     if (final === "failed" && tracked.diagnosticReason !== null) reason = tracked.diagnosticReason;
     tracked.retired = true;
+    this.#fenceTracked(tracked);
+    tracked.final=final;
     await this.#closeKnowledge(tracked);
     if (final !== "completed" && this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; }
     await this.#drainProducer(tracked);
@@ -1616,22 +1629,28 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#releasedRunRefs.add(runRef);
   }
 
-  /** Run ended: drop open approvals, fence and close the runtime slot, prune the in-memory maps, keep the final status. */
+  /** Commit the execution/consumer fence before any terminal cleanup await. */
+  #fenceTracked(tracked:Tracked):void {
+    this.#store.fenceRuntimeConsumers(tracked.claim);
+  }
+  #retryCleanup(tracked:Tracked):void {
+    if(tracked.final===null)return;
+    try {
+      const phase=this.#store.runtimeClaimPhase(tracked.claim);
+      if(phase!=="closed"){
+        if(!tracked.bound && (!tracked.executionAttempted || tracked.runtimeClosureProven))this.#store.cancelReservedRuntime(tracked.claim);
+        else if(tracked.runtimeClosureProven)this.#store.acknowledgeRuntimeClosed(tracked.claim);
+        else return;
+      }
+      this.#store.snapshots().release(tracked.requestId);
+      this.#tracked.delete(tracked.requestId);
+    }catch{/* Keep original owner claim/connection until actual runtime/effect closure. */}
+  }
   #retire(tracked: Tracked, final: Final): void {
     const { userId, requestId } = tracked;
-    try { this.#store.clearOpenApprovals(userId, requestId); } catch { /* request gone or store closed */ }
-    try {
-      const phase = this.#store.runtimeSlotPhase(userId, requestId);
-      if (phase === "reserved") this.#store.cancelReservedRuntime(tracked.claim);
-      else if (phase === "starting" || phase === "bound" || phase === "cleanup_pending") {
-        const request = this.#store.readRequest(userId, requestId);
-        const slot = this.#store.authoritativeRequest(userId, requestId).runtimeAssignment;
-        if (phase !== "cleanup_pending") this.#store.beginRuntimeRecovery(userId, requestId, slot?.processGeneration ?? 1 /* one reservation per request */, request.revision);
-        this.#store.acknowledgeRuntimeClosed(tracked.claim);
-      }
-    } catch { /* The slot stays fenced or held; the request is already terminal. */ }
+    try { this.#store.clearOpenApprovals(userId, requestId); } catch { }
+    this.#retryCleanup(tracked);
     this.#byClient.delete(tracked.clientRequestId);
-    this.#tracked.delete(requestId);
     this.#drains.delete(requestId);
     this.#eventBatch.delete(requestId);
     this.#applyingBatch.delete(requestId);

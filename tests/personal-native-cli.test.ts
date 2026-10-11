@@ -1,3 +1,4 @@
+import { pluginRunScope } from "./helpers/plugin-run.ts";
 import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 import {bootstrapBuiltinPlugins} from '../src/plugins/builtin-packages.ts';
 import { afterEach, describe, expect, test } from "bun:test";
@@ -123,10 +124,10 @@ function fixture(options: { configured?: boolean; sandbox?: boolean; connect?: "
       };
     } finally { db.close(); }
   };
-  const run = (userId: string, argv: readonly string[], extra: { signal?: AbortSignal; deadlineMs?: number } = {}) =>
+  const run = (userId: string, argv: readonly string[], extra: { signal?: AbortSignal; deadlineMs?: number; runScope?:ReturnType<typeof pluginRunScope> } = {}) =>
     host.execute({ userId, cli: "dws", argv, signal: extra.signal ?? new AbortController().signal,
-      deadlineAt: Date.now() + (extra.deadlineMs ?? 8_000), runTag: `native-${randomUUID()}` });
-  return { root, fake, store, runtime, host, generations, mode, argvLog, open, run };
+      deadlineAt: Date.now() + (extra.deadlineMs ?? 8_000), runTag: `native-${randomUUID()}`, runScope:extra.runScope??pluginRunScope(store,userId) });
+  return { root, fake, store, runtime, host, generations, mode, argvLog, open, run,connect };
 }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 async function until(check: () => boolean, label: string, timeout = 5000) {
@@ -251,7 +252,7 @@ describe("native CLI host: personal environment", () => {
     const unconfigured = fixture({ configured: false });
     const a = await unconfigured.run(USER_A, ["doc", "search"]);
     expect(a.status).toBe("failed");
-    expect(a.reason).toBe("dws_not_ready");
+    expect(a.reason).toBe("native_cli_unconfigured");
     expect(unconfigured.argvLog()).toEqual([]);
 
     const noAccount = fixture({ connect: "none" });
@@ -575,4 +576,14 @@ describe("native CLI guards: loop, aliases, env stripping and limits", () => {
     expect(() => preparePersonalIsolation({ ...base, kind: "runtime", argv: ["x".repeat(60_000)] })).not.toThrow();
     expect(() => preparePersonalIsolation({ ...base, kind: "runtime", argv: ["\u00e9".repeat(40_000)] })).toThrow();
   });
+});
+
+test("native execution refuses refreshed account generation and preserves a captured null",async()=>{
+ const f=fixture(),runScope=pluginRunScope(f.store,USER_A),request=f.store.assertRuntimeConnection(runScope.runtimeClaim,runScope.connection).requestId;
+ const before=f.store.snapshots().get(request);f.connect(USER_A);
+ expect(await f.run(USER_A,["doc","search"],{runScope})).toMatchObject({status:"failed",reason:"dws_account_missing"});expect(f.store.snapshots().get(request)).toEqual(before);
+ expect(await f.run(USER_A,["doc","search"])).toMatchObject({status:"completed"});
+ const empty=fixture({connect:"none"});installBuiltinFixture(empty.store,USER_A,"dws");const nullScope=pluginRunScope(empty.store,USER_A),nullRequest=empty.store.assertRuntimeConnection(nullScope.runtimeClaim,nullScope.connection).requestId;
+ const frozen=empty.store.snapshots().get(nullRequest);expect(frozen?.entries[0]?.accountGeneration).toBeNull();empty.connect(USER_A);
+ expect(await empty.run(USER_A,["doc","search"],{runScope:nullScope})).toMatchObject({status:"failed",reason:"dws_account_missing"});expect(empty.store.snapshots().get(nullRequest)).toEqual(frozen);
 });

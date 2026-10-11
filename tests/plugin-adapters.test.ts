@@ -1,3 +1,4 @@
+import { pluginRunScope } from "./helpers/plugin-run.ts";
 import { test, expect } from 'bun:test';
 import { createCommandAdapter as a1 } from '../plugins/a1/commands/adapter.ts';
 import { createCommandAdapter as dws } from '../plugins/dws/commands/adapter.ts';
@@ -41,10 +42,11 @@ async function commandFixture(body: string, hostOverride?: PersonalProcessHost) 
     store.releaseClaim(auth);
     const dirs = createPersonalCredentialDirs(root);
     dirs.ensureGenerationDir(user, 'fourth', candidate.generation);
-    const claim = store.claimProvider(user, 'fourth', 'operation'), capture = store.claimPluginResources(claim)!;
+    const runScope=pluginRunScope(store,user);
+    const claim = store.claimProvider(user, 'fourth', 'operation',undefined,runScope), capture = store.claimPluginResources(claim)!;
     const host = new PluginCommandHost(store, { dirs, ...(hostOverride ? { processHost: hostOverride } : {}) });
     const request = { userId: user, pluginId: 'fourth', generation: candidate.generation, claim, selection: capture.selection, config: {}, identity: { subjectId: 'fixture', displayName: 'Fixture', organizationId: null }, purpose: 'command' as const, signal: new AbortController().signal, deadline: Date.now() + 60000, argv: ['sample'] };
-    return { root, store, user, pkg, registry, host, request, claim, close: async () => { await host.shutdown(); store.close(); removeBuiltinFixture(root); } };
+    return { root, store, user, pkg, registry, host, request, claim, runScope, close: async () => { await host.shutdown(); store.close(); removeBuiltinFixture(root); } };
 }
 const returned = "return {prepared,deadlineAt:ctx.deadline,cleanup(){},credentialMasks:[]};";
 for (const [name, body] of [['copied', 'return {prepared:{...prepared},deadlineAt:ctx.deadline,cleanup(){},credentialMasks:[]};'], ['altered', "prepared.command[0]='/bin/echo';" + returned]] as const)
@@ -61,11 +63,11 @@ test('fourth manifest command runs the immutable saved host plan and fixed depen
     try {
         const launch = await f.host.prepare(f.request);
         launch.prepared.command[0] = '/definitely-not-executable';
-        const result = await f.host.runPrepared(launch, () => f.store.armExec(f.claim, f.request.generation));
+        const result = await f.host.runPrepared(launch, () => f.store.armExec(f.claim, f.request.generation,f.runScope));
         expect(result.stdout).toBe('ok');
         expect(result.cleanup).toBe('confirmed');
         f.store.releaseClaim(f.claim);
-        const claim = f.store.claimProvider(f.user, 'fourth', 'operation');
+        const claim = f.store.claimProvider(f.user, 'fourth', 'operation',undefined,f.runScope);
         writeFileSync(join(f.root, 'fixture-cli'), '#!/bin/sh\nexit 9\n');
         await expect(f.host.prepare({ ...f.request, claim })).rejects.toThrow();
         expect(f.store.inspectProviderClaim(f.user, 'fourth')!.intents).toHaveLength(0);
@@ -81,7 +83,7 @@ test('command cleanup retains unclosed claims and exact resources until positive
     const f = await commandFixture(returned, synthetic);
     try {
         const launch = await f.host.prepare(f.request);
-        const result = await f.host.runPrepared(launch, () => f.store.armExec(f.claim, f.request.generation));
+        const result = await f.host.runPrepared(launch, () => f.store.armExec(f.claim, f.request.generation,f.runScope));
         expect(result.cleanup).toBe('pending');
         expect(f.store.hasUnreleasedProviderClaim(f.user, 'fourth')).toBe(true);
         await expect(launch.cleanup()).rejects.toThrow('plugin_cleanup_requires_closure');
@@ -102,7 +104,7 @@ test('a retained launch cleans exactly once after later positive reconciliation'
     fixture = await commandFixture(returned, synthetic);
     try {
         const launch = await fixture.host.prepare(fixture.request);
-        await fixture.host.runPrepared(launch, () => fixture.store.armExec(fixture.claim, fixture.request.generation));
+        await fixture.host.runPrepared(launch, () => fixture.store.armExec(fixture.claim, fixture.request.generation,fixture.runScope));
         expect(typeof (fixture.host as any).reconcilePrepared).toBe('function');
         closed = true;
         expect((await (fixture.host as any).reconcilePrepared(launch)).cleanup).toBe('confirmed');

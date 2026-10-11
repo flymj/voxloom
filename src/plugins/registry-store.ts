@@ -201,6 +201,10 @@ export class PluginRegistryStore {
     const version=this.version(ref); assertBindingPackage(version.pkg,this.dependencyBinding(bindingRef));
     this.#db.query("INSERT INTO plugin_dependency_references VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING").run(kind,id,ref.pluginId,ref.version,ref.digest,bindingRef);
   }
+  retainedResources():Array<{kind:"run"|"auth"|"account_cleanup";id:string;selection:import("./model.ts").PluginResourceSelection}> {
+    const rows=this.#db.query<{owner_kind:"run"|"auth"|"account_cleanup";owner_id:string;plugin_id:string;version:string;digest:string;binding_ref:string|null},[]>(`SELECT p.*,d.binding_ref FROM plugin_references p LEFT JOIN plugin_dependency_references d ON d.owner_kind=p.owner_kind AND d.owner_id=p.owner_id AND d.plugin_id=p.plugin_id AND d.version=p.version AND d.digest=p.digest`).all();
+    return rows.map(r=>({kind:r.owner_kind,id:r.owner_id,selection:{ref:{pluginId:r.plugin_id,version:r.version,digest:r.digest},dependencyBindingRef:r.binding_ref}}));
+  }
   bindingRetained(ref:PluginDependencyBindingRef):boolean {
     return !!this.#db.query("SELECT 1 FROM plugin_dependency_references WHERE binding_ref=? LIMIT 1").get(pluginDependencyBindingRefSchema.parse(ref));
   }

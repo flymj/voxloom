@@ -1,3 +1,4 @@
+import { pluginRunScope } from "./helpers/plugin-run.ts";
 import {bootstrapBuiltinPlugins} from '../src/plugins/builtin-packages.ts';
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -215,14 +216,14 @@ test("bound a1 executes native commands in each user's generation and returns co
     f.store.activateCandidate(claim, attempt, candidate.generation, { subjectId: `subject-${index}`, displayName: "Fixture", organizationId: null }, [{ id: "a1", ready: true, reason: null }, { id: "acode", ready: true, reason: null }]);
     f.store.releaseClaim(claim);
   }
-  const execute = (userId: string, argv: string[]) => host.execute({ userId, cli: "a1", argv, signal: new AbortController().signal, deadlineAt: Date.now() + 8000, runTag: randomUUID() });
+  const execute = (userId: string, argv: string[]) => host.execute({ userId, cli: "a1", argv, signal: new AbortController().signal, deadlineAt: Date.now() + 8000, runTag: randomUUID(), runScope:pluginRunScope(f.store,userId) });
   try {
     for (const [index, user] of users.entries()) {
       expect(await execute(user, ["inspect"])).toMatchObject({ status: "completed", returncode: 0, stdout: `user-${index}`, stderr: "buc" });
       expect(f.store.hasUnreleasedProviderClaim(user, "a1")).toBe(false);
     }
     expect(await execute(users[0]!, ["fail"])).toMatchObject({ status: "failed", returncode: 23, stderr: "workitem_not_found: fixture-123\n" });
-    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ status: "failed", reason: "a1_account_missing" });
+    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ status: "failed", reason: "native_cli_unconfigured" });
     expect(await execute(users[0]!, ["--profile=someone-else", "inspect"])).toMatchObject({ reason: "native_cli_arg_forbidden" });
   } finally { await f.runtime.shutdown(); await dws.shutdown(); }
 });
@@ -244,14 +245,14 @@ test("bound GitHub runs arbitrary native gh commands with isolated credentials a
     f.store.activateCandidate(claim, attempt, candidate.generation, { subjectId: `github-${index}`, displayName: "Fixture", organizationId: null }, [{ id: "github", ready: true, reason: null }]);
     f.store.releaseClaim(claim);
   }
-  const execute = (userId: string, argv: string[]) => host.execute({ userId, cli: "gh", argv, signal: new AbortController().signal, deadlineAt: Date.now() + 8000, runTag: randomUUID() });
+  const execute = (userId: string, argv: string[]) => host.execute({ userId, cli: "gh", argv, signal: new AbortController().signal, deadlineAt: Date.now() + 8000, runTag: randomUUID(), runScope:pluginRunScope(f.store,userId) });
   try {
     for (const [index, user] of users.entries()) {
       expect(await execute(user, ["inspect"])).toMatchObject({ status: "completed", returncode: 0, stdout: "[redacted]\n", stderr: "1" });
       expect(f.store.hasUnreleasedProviderClaim(user, "github")).toBe(false);
     }
     expect(await execute(users[0]!, ["fail"])).toMatchObject({ status: "failed", returncode: 4, stderr: "GraphQL: Could not resolve repository fixture/missing\n" });
-    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ reason: "github_account_missing" });
+    expect(await execute(randomUUID(), ["inspect"])).toMatchObject({ reason: "native_cli_unconfigured" });
     expect(await execute(users[0]!, ["auth", "token"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
     expect(await execute(users[0]!, ["auth", "status", "--show-token"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });
     expect(await execute(users[0]!, ["auth", "switch", "--user", "another"])).toMatchObject({ reason: "github_auth_managed_in_accounts" });

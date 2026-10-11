@@ -1,3 +1,5 @@
+import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +18,7 @@ async function until(check: () => boolean | Promise<boolean>): Promise<void> {
 }
 async function fixture(rounds = 1) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-event-lifecycle-")));
-  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanup.push(() => removeBuiltinFixture(root));
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [{ providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:9", apiKey: "synthetic-only", apiFormat: "openai", models: ["model"], sharedModels: ["model"] }] });
   const done = Array.from({ length: rounds }, () => Promise.withResolvers<{ status: string; resultText: string; waitingStatus?: string }>());
   let awaiting = 0, dispatched = 0, projected = "completed";
@@ -44,6 +46,8 @@ async function fixture(rounds = 1) {
 
 test("two question replies keep new round batch sequence one and persist one final", async () => {
   const f = await fixture(3);
+  const control=PersonalControlStore.open(f.root,{isUserEnabled:()=>true});cleanup.push(()=>control.close());
+  const snapshot=control.snapshots().get(f.id);expect(snapshot?.runId).toBe(f.id);
   for (let round = 1; round <= 3; round++) {
     const batch = { runRound: round, batchSeq: 1, events: [{ kind: "body.delta", outputId: `o${round}`, delta: `ROUND-${round}` }] };
     await f.send(batch); await f.send(batch);
@@ -51,11 +55,13 @@ test("two question replies keep new round batch sequence one and persist one fin
       f.done[round - 1]!.resolve({ status: "waiting", waitingStatus: "waiting_user", resultText: `Question ${round}?` });
       await until(async () => (await f.service.task(f.user, f.id)).status === "waiting_for_input");
       expect(f.service.runEventLog.readPage(f.id, 0, 100).events.filter(e => e.event.kind === "terminal")).toHaveLength(0);
+      expect(control.snapshots().get(f.id)).toEqual(snapshot);expect(control.runtimeSlotPhase(f.user,f.id)).not.toBe("cleanup_pending");
       await f.service.replyChannelTask(f.user, f.id, `Answer ${round}`);
       await until(() => f.rounds() === round + 1);
     } else f.done[round - 1]!.resolve({ status: "completed", resultText: "AUTHORITATIVE FINAL" });
   }
   await until(async () => (await f.service.task(f.user, f.id)).status === "completed");
+  await until(()=>control.snapshots().get(f.id)===null);
   const events = f.service.runEventLog.readPage(f.id, 0, 100).events.map(e => e.event);
   expect(events.filter(e => e.kind === "body.delta").map(e => e.delta)).toEqual(["ROUND-1", "ROUND-2", "ROUND-3"]);
   expect(events.filter(e => e.kind === "question")).toHaveLength(2);
