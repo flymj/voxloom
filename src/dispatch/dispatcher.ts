@@ -1,5 +1,5 @@
 import type { ChannelAdapter } from "../channels/contracts.ts";
-import { chatRoomPrompt } from "../channels/chat/run-context.ts";
+import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
   effectiveCodingCardTemplateId,
   effectiveStreamingCardTemplateId,
@@ -1214,9 +1214,10 @@ export class Dispatcher {
           const codingContextInstruction = foreground.coding;
           const unansweredInstruction = foreground.unanswered;
           try {
-            result = await this.#runtime.run(
+            const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
               {
                 correlationId: inbox.inboxId,
+                ...(pluginResources === undefined ? {} : { pluginResources }),
                 ...(chatPushIntent !== null ? {
                   hostGrant: {
                     source: "conversation" as const,
@@ -1307,6 +1308,7 @@ export class Dispatcher {
                 onOutput: async (output) => await delivery.onOutput(output),
               },
             );
+            result = event.provider === "chat" && chatPushIntent === null ? await withChatPluginResources(this.#registry, inbox.inboxId, execute) : await execute();
           } catch (error) {
             // L4: a forget landed between assembly and submission; reassemble
             // at most three times, then leave the inbox retryable.

@@ -1,3 +1,4 @@
+import type { ChatPluginDocuments } from "./plugin-documents.ts";
 import { z } from "zod";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import type { ChatExecutionPort } from "./coordinator.ts";
@@ -22,8 +23,8 @@ const pageSchema = z.object({
   complete: z.boolean(),
 });
 export class ChatWorkerClient implements ChatExecutionPort {
-  constructor(readonly workers: AccountWorkerPool) {}
-  async #request(run: ChatRun, path: string, body?: unknown): Promise<unknown> {
+  constructor(readonly workers: AccountWorkerPool, readonly pluginDocuments?: ChatPluginDocuments) {}
+  async #request(run: ChatRun, path: string, body?: unknown | (() => Promise<unknown>)): Promise<unknown> {
     const worker = await this.workers.ensure(run.ownerAccountId);
     const target = new URL(worker.origin);
     if (
@@ -38,6 +39,7 @@ export class ChatWorkerClient implements ChatExecutionPort {
     ) {
       throw new ChatError(503, "worker_unavailable");
     }
+    const payload = typeof body === "function" ? await body() : body;
     const response = await fetch(new URL(path, target), {
       method: body === undefined ? "GET" : "POST",
       redirect: "error",
@@ -47,7 +49,7 @@ export class ChatWorkerClient implements ChatExecutionPort {
         origin: worker.origin,
         ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(body === undefined ? {} : { body: JSON.stringify(payload) }),
     });
     if (!response.ok) {
       await response.body?.cancel();
@@ -86,20 +88,29 @@ export class ChatWorkerClient implements ChatExecutionPort {
     }
   }
   async dispatch(run: ChatRun): Promise<void> {
-    await this.#request(run, "/internal/chat/runs", run);
+    let supplied = false;
+    const response = await this.#request(run, "/internal/chat/runs", async () => {
+      const pluginDocuments = await this.pluginDocuments?.dispatch(run);
+      supplied = pluginDocuments != null;
+      return pluginDocuments == null ? run : { run, pluginDocuments };
+    });
+    if (supplied) this.pluginDocuments!.delivered(run, (response as {pluginReceipts?: unknown})?.pluginReceipts);
   }
   async cancel(run: ChatRun): Promise<void> {
     try {
-      await this.#request(
+      const response = await this.#request(
         run,
         `/internal/chat/runs/${encodeURIComponent(run.runId)}/cancel`,
         {},
       );
+      if (response !== undefined) throw new ChatError(503, "chat_documents_cleanup_pending");
     } catch (error) {
       // Admission may have been revoked before the worker ever saw this run.
       if (!(error instanceof ChatError && error.status === 404)) throw error;
+      if (this.pluginDocuments && !this.pluginDocuments.undelivered(run.runId)) throw new ChatError(503,"chat_documents_cleanup_pending");
     }
   }
+  release(run: ChatRun): void { this.pluginDocuments?.release(run.runId); }
   async poll(run: ChatRun) {
     const page = pageSchema.safeParse(
       await this.#request(

@@ -1,5 +1,5 @@
 import { PLUGIN_PREPARATIONS_SCHEMA, PLUGIN_SNAPSHOTS_SCHEMA, PluginSnapshotStore } from "./plugin-snapshots.ts";
-import type { PluginResourceSelection } from "../../plugins/model.ts";
+import type { PluginId, PluginResourceSelection } from "../../plugins/model.ts";
 import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
 import { Database } from "bun:sqlite";
 import { PLUGIN_REGISTRY_SCHEMA, PLUGIN_DEPENDENCIES_SCHEMA, PluginRegistryStore } from "../../plugins/registry-store.ts";
@@ -603,6 +603,19 @@ export function openPluginAdminStore(platformRoot: string): {registry: PluginReg
   const db=openControlDatabase(platformRoot,false);
   const store=new PluginRegistryStore(platformRoot,db);
   return {registry:new PluginRegistry(store),references:new PluginReferences(store),close:()=>db.close()};
+}
+
+/** Static Chat document access never starts a second account/process lifecycle. */
+export function openPluginDocumentStore(platformRoot: string, isUserEnabled: (id: string) => boolean) {
+  const db = openControlDatabase(platformRoot, false);
+  const store = new PluginRegistryStore(platformRoot, db);
+  const installations = new PluginInstallationStore(db, store, isUserEnabled);
+  return {
+    registry: new PluginRegistry(store), references: new PluginReferences(store),
+    installed: (userId: string) => installations.listInstalled(userId).map(({ pluginId, grantGeneration }) => ({ pluginId, grantGeneration })),
+    assertGrant: (userId: string, pluginId: PluginId, generation: number) => installations.assertGrant(userId, pluginId, generation),
+    close: () => db.close(),
+  };
 }
 
 /**
