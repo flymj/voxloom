@@ -10,6 +10,7 @@ import { mentionedAgents } from "./mentions.ts";
 export interface ChatExecutionPort {
   dispatch(run: ChatRun): Promise<void>;
   cancel(run: ChatRun): Promise<void>;
+  release?(run: ChatRun): void;
   poll(
     run: ChatRun,
   ): Promise<{
@@ -70,7 +71,7 @@ export class ChatCoordinator {
     this.store.cancel(run.runId);
     try {
       await this.execution.cancel(run);
-      if (!this.#closed) this.store.acknowledgeCancellation(run.runId);
+      if (!this.#closed) { this.store.acknowledgeCancellation(run.runId); this.execution.release?.(run); }
     } catch {
       /* Durable cancellation retries on the next tick. */
     }
@@ -109,7 +110,7 @@ export class ChatCoordinator {
         }
         this.store.output(run.runId, event.sequence, event.output);
       }
-      if (page.complete) this.store.finish(run.runId);
+      if (page.complete) { this.store.finish(run.runId); this.execution.release?.(run); }
     } catch (error) {
       if (this.#closed) return;
       if (

@@ -17,6 +17,7 @@ import {
   type PublishedAgent,
   type WorkerChatOutput,
 } from "./model.ts";
+import type { ChatPluginDocuments } from "./plugin-documents.ts";
 import type { PushIntentEnvelope } from "./push-intent.ts";
 
 const SCHEMA = `
@@ -114,7 +115,7 @@ function run(row: RunRow): ChatRun {
 }
 
 export class ChatStore {
-  constructor(readonly db: Database) {
+  constructor(readonly db: Database, readonly pluginDocuments?: ChatPluginDocuments) {
     db.exec(SCHEMA);
     this.#migrate();
   }
@@ -372,7 +373,9 @@ export class ChatStore {
       VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)`).run(id, input.roomId, input.trigger.id, input.agent.ownerAccountId, input.agent.agentId,
       input.agent.revision, JSON.stringify(input.author), input.trigger.body, now, input.chainId, input.initiatorUserId, input.kind,
       input.context === undefined ? null : JSON.stringify(input.context), input.pushIntent === undefined ? null : JSON.stringify(input.pushIntent));
-    return this.getRun(id)!;
+    const run = this.getRun(id)!;
+    this.pluginDocuments?.capture(run);
+    return run;
   }
   admitMessage(user: AccountUser, roomId: string, body: string, clientKey: string, targets: PublishedAgent[], pushIntent?: PushIntentEnvelope): { message: ChatMessage; runs: ChatRun[]; replayed: boolean } {
     return this.db.transaction(() => {

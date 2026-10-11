@@ -1,6 +1,9 @@
+import { dirname, join } from "node:path";
+import { PLUGIN_MAX_PACKAGES, pluginRunSnapshotSchema, pluginResourceTransferSchema } from "../../executor/plugin-contract.ts";
+import { preparePluginResources, validatePluginResourceTransfers, type PreparedPluginRunResources } from "../../executor/plugin-resources.ts";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { agentActorId, type ChatRun } from "../../chat/model.ts";
+import { agentActorId, isGuestUserId, type ChatRun } from "../../chat/model.ts";
 import { pushIntentEnvelopeSchema } from "../../chat/push-intent.ts";
 import { serializeUntrustedConversationData } from "../../dispatch/conversation-identity.ts";
 import type { Registry } from "../../storage/registry.ts";
@@ -86,12 +89,69 @@ export function chatRoomPrompt(registry: Registry, inboxId: string): { message: 
   const run = JSON.parse(row.request_json) as AdmittedChatRun;
   if (run.context === undefined) return null;
   const assistant = run.context.members.find(actor => actor.id === agentActorId(run))!;
+  const db = registry.chatDatabase();
+  const documents = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_chat_plugin_documents'").get()
+    ? db.query<{envelope_json:string},[string]>("SELECT envelope_json FROM worker_chat_plugin_documents WHERE run_id=?").get(run.runId) : null;
+  const unavailable = documents !== null && JSON.parse(documents.envelope_json).reason === "plugin_documents_unavailable";
   return {
-    instruction: run.pushIntent === undefined ? ROOM_INSTRUCTION : PUSH_ROOM_INSTRUCTION,
+    instruction: (run.pushIntent === undefined ? ROOM_INSTRUCTION : PUSH_ROOM_INSTRUCTION) +
+      (unavailable ? "\nPlugin help is unavailable for this turn. Do not claim access to plugin documents or operations." : ""),
     message: `CHAT_ROOM_CONTEXT\n${serializeUntrustedConversationData({
       room_id: run.roomId, kind: run.context.kind, title: run.context.title,
       assistant, current_sender: run.author, trigger_message_id: run.messageId,
       members: run.context.members, messages: run.context.messages,
     })}`,
   };
+}
+
+/** Private admission data, never a ChannelEvent or model-visible authority. */
+export const CHAT_PLUGIN_ENVELOPE_BYTES = 32 * 1024 * 1024;
+export const chatPluginDocumentsSchema = z.object({
+  captureId: z.string().uuid(), runId: identifier, initiatorUserId: identifier.nullable(),
+  snapshot: pluginRunSnapshotSchema, packages: z.array(pluginResourceTransferSchema).max(PLUGIN_MAX_PACKAGES),
+  reason: z.enum(["plugin_documents_unavailable"]).nullable(),
+}).strict().superRefine((value, ctx) => {
+  if (value.snapshot.some(e => e.commandBindings.length !== 0 || e.preparation !== null) ||
+      value.snapshot.length !== value.packages.length ||
+      (value.reason !== null && value.packages.length !== 0) ||
+      value.snapshot.some(e => !value.packages.some(p => JSON.stringify(p.ref) === JSON.stringify(e.ref) &&
+        JSON.stringify([...p.skillIds].sort()) === JSON.stringify([...e.skillIds].sort()))))
+    ctx.addIssue({code:z.ZodIssueCode.custom,message:"Invalid Chat document selection"});
+});
+export type ChatPluginDocumentEnvelope = z.infer<typeof chatPluginDocumentsSchema>;
+export const chatAdmissionSchema = z.object({ run: chatRunSchema, pluginDocuments: chatPluginDocumentsSchema }).strict().superRefine(({run,pluginDocuments},ctx) => {
+  if (pluginDocuments.runId !== run.runId || pluginDocuments.initiatorUserId !== (run.initiatorUserId ?? null) ||
+      (pluginDocuments.snapshot.length > 0 && (run.context === undefined || !run.initiatorUserId || isGuestUserId(run.initiatorUserId))))
+    ctx.addIssue({code:z.ZodIssueCode.custom,message:"Chat document identity mismatch"});
+});
+const activeDocumentUses = new Map<string, number>();
+function useKey(registry: Registry, runId: string): string { return `${registry.chatDatabase().filename}\0${runId}`; }
+export function chatDocumentUseClosed(registry: Registry, runId: string): boolean { return !activeDocumentUses.has(useKey(registry, runId)); }
+
+/** Persisted data came only through the authenticated Chat adapter, never prompt content. */
+export async function withChatPluginResources<T>(registry: Registry, inboxId: string, execute: (resources: PreparedPluginRunResources | undefined) => Promise<T>): Promise<T> {
+  const db = registry.chatDatabase();
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_chat_plugin_documents'").get()) return execute(undefined);
+  const row = db.query<{run_id:string;envelope_json:string;cancelled:number},[string]>(`SELECT p.run_id,p.envelope_json,r.cancelled FROM worker_chat_plugin_documents p
+    JOIN worker_chat_runs r ON r.run_id=p.run_id WHERE r.inbox_id=?`).get(inboxId);
+  if (!row) return execute(undefined);
+  if (row.cancelled !== 0) throw new Error("Chat documents cancelled");
+  const key = useKey(registry,row.run_id); activeDocumentUses.set(key,(activeDocumentUses.get(key)??0)+1);
+  try {
+    const envelope = chatPluginDocumentsSchema.parse(JSON.parse(row.envelope_json));
+    const resources = await prepareChatPluginResources(registry,envelope);
+    if (db.query<{cancelled:number},[string]>("SELECT cancelled FROM worker_chat_runs WHERE run_id=?").get(row.run_id)?.cancelled !== 0)
+      throw new Error("Chat documents cancelled");
+    return await execute(resources);
+  } finally {
+    const remaining = activeDocumentUses.get(key)!-1;
+    if (remaining === 0) activeDocumentUses.delete(key); else activeDocumentUses.set(key,remaining);
+  }
+}
+export async function prepareChatPluginResources(registry: Registry, envelope: ChatPluginDocumentEnvelope): Promise<PreparedPluginRunResources | undefined> {
+  if (envelope.packages.length === 0) return undefined;
+  const transfers = validatePluginResourceTransfers(envelope.packages);
+  const prepared = await preparePluginResources({ root: join(dirname(registry.chatDatabase().filename),"chat-plugin-resources"),
+    preparationId: envelope.captureId, packages: transfers });
+  return {...prepared,transfers};
 }

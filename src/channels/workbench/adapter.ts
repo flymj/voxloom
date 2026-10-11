@@ -1,3 +1,5 @@
+import { ChatPluginDocuments } from "../../chat/plugin-documents.ts";
+import { CHAT_PLUGIN_ENVELOPE_BYTES } from "../chat/run-context.ts";
 import type { ChatAdapter } from "../chat/adapter.ts";
 import { ChatHttp } from "../../chat/http.ts";
 import { ChatStore } from "../../chat/store.ts";
@@ -238,6 +240,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #chat: Pick<ChatAdapter, "handle"> | undefined;
   #chatHttp: ChatHttp | null = null;
   #chatCoordinator: ChatCoordinator | null = null;
+  #chatPluginDocuments: ChatPluginDocuments | null = null;
   readonly #providedChatWorkers: AccountWorkerPool | undefined;
   #chatWorkers: AccountWorkerPool | null = null;
   readonly #workerApiToken = crypto.randomUUID().replaceAll("-", "");
@@ -351,7 +354,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#chatHttp = null;
     this.#chatCoordinator?.close();
     this.#chatCoordinator = null;
-    const closingChat = this.#chatWorkers?.close();
+    const documents = this.#chatPluginDocuments; this.#chatPluginDocuments = null;
+    const closingChat = Promise.resolve(this.#chatWorkers?.close()).finally(() => documents?.close());
     this.#chatWorkers = null;
     this.#accountHttp = null;
     if (this.#server !== null) {
@@ -620,7 +624,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       idleTimeout: 0,
       // Chat snapshots include the complete room plus the trigger. Other routes
       // retain their own 128 KiB readAccountJson limit, including on this leaf.
-      maxRequestBodySize: this.#accountWorker && this.#chat !== undefined ? 1024 * 1024 : 128 * 1024,
+      maxRequestBodySize: this.#accountWorker && this.#chat !== undefined ? CHAT_PLUGIN_ENVELOPE_BYTES : 128 * 1024,
       fetch: async (request) => {
         try {
           return await this.#handleRequest(request, connectionId, apiToken, loopback);
@@ -654,11 +658,14 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         }));
       this.#accountWorkers = workers;
       if (workers !== null && this.#paths !== undefined && this.#registry !== undefined && this.#accountHttp !== null) {
-        const store = new ChatStore(this.#registry.chatDatabase());
+        const documents = new ChatPluginDocuments(this.#paths.root, this.#registry.chatDatabase(), id => this.#registry?.accounts().getUser(id)?.enabled === true);
+        this.#chatPluginDocuments = documents;
+        const store = new ChatStore(this.#registry.chatDatabase(), documents);
+        documents.recover();
         const directory = new TenantAgentDirectory(this.#paths, this.#registry.accounts());
         const chatWorkers = this.#providedChatWorkers ?? new ChatWorkerPool({ paths: this.#paths, accounts: this.#registry.accounts() });
         this.#chatWorkers = chatWorkers;
-        const coordinator = new ChatCoordinator(store, directory, new ChatWorkerClient(chatWorkers));
+        const coordinator = new ChatCoordinator(store, directory, new ChatWorkerClient(chatWorkers, documents));
         this.#chatCoordinator = coordinator;
         this.#chatHttp = new ChatHttp({ auth: this.#accountHttp, accounts: this.#registry.accounts(), store, directory, origin: this.#origin,
           wake: () => coordinator.wake() });

@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { AccountHttpError, accountFailure, accountJson, readAccountJson } from "../../accounts/http.ts";
 import { isGuestUserId, runtimeConversationId, type WorkerChatOutput } from "../../chat/model.ts";
-import { chatRunSchema, chatTransportEventId, type AdmittedChatRun } from "./run-context.ts";
+import { chatRunSchema, chatTransportEventId, chatAdmissionSchema, CHAT_PLUGIN_ENVELOPE_BYTES, prepareChatPluginResources, chatDocumentUseClosed, type ChatPluginDocumentEnvelope, type AdmittedChatRun } from "./run-context.ts";
 import { verifiedPushIntent } from "../../chat/push-intent.ts";
 import { CodingTaskService } from "../../coding/task-service.ts";
 import type { ChannelConnection, ChannelEvent, OutboundMessage } from "../../domain.ts";
@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS worker_chat_runs (
   installation_id TEXT NOT NULL REFERENCES installations(installation_id), request_json TEXT NOT NULL,
   cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN (0,1)),
   UNIQUE(connection_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS worker_chat_plugin_documents (
+  run_id TEXT PRIMARY KEY REFERENCES worker_chat_runs(run_id), envelope_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS worker_chat_streams (
   connection_id TEXT NOT NULL, stream_id TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES worker_chat_runs(run_id),
@@ -139,11 +142,21 @@ export class ChatAdapter implements ChannelAdapter {
     if (!url.pathname.startsWith("/internal/chat/")) return null;
     try {
       if (url.pathname === "/internal/chat/runs" && request.method === "POST") {
-        const { status: _status, cursor: _cursor, ...run } = chatRunSchema.parse(await readAccountJson(request, 1024 * 1024));
-        // JSON cannot carry explicit undefined values in the optional schema fields.
-        const admitted = this.#admit(run as AdmittedRun);
+        const input = await readAccountJson(request, CHAT_PLUGIN_ENVELOPE_BYTES);
+        const envelope = input !== null && typeof input === "object" && Object.hasOwn(input, "run") ? chatAdmissionSchema.parse(input) : null;
+        if (envelope === null && Buffer.byteLength(JSON.stringify(input)) > 1024 * 1024)
+          throw new AccountHttpError(413, "body_too_large", "Chat request is too large.");
+        const { status: _status, cursor: _cursor, ...run } = envelope?.run ?? chatRunSchema.parse(input);
+        this.#authorize(run as AdmittedRun);
+        // Validate replay before any package preparation or inbox mutation.
+        const existing = this.#run(run.runId);
+        if (existing !== null && existing.request_json !== JSON.stringify(run)) conflict();
+        const oldDocuments = this.#db.query<{envelope_json:string},[string]>("SELECT envelope_json FROM worker_chat_plugin_documents WHERE run_id=?").get(run.runId);
+        if (existing !== null && (oldDocuments?.envelope_json ?? null) !== (envelope === null ? null : JSON.stringify(envelope.pluginDocuments))) conflict();
+        const prepared = envelope === null ? null : await prepareChatPluginResources(this.options.registry, envelope.pluginDocuments);
+        const admitted = this.#admit(run as AdmittedRun, envelope?.pluginDocuments);
         if (!admitted.duplicate) await this.options.acceptInbound(admitted.event);
-        return accountJson(202, { runId: run.runId, inboxId: admitted.row.inbox_id, duplicate: admitted.duplicate });
+        return accountJson(202, { runId: run.runId, inboxId: admitted.row.inbox_id, duplicate: admitted.duplicate, ...(envelope === null ? {} : { pluginReceipts: prepared?.receipts ?? [] }) });
       }
       const path = /^\/internal\/chat\/runs\/([A-Za-z0-9_-]{1,128})\/(events|cancel)$/u.exec(url.pathname);
       if (path !== null) {
@@ -154,6 +167,7 @@ export class ChatAdapter implements ChannelAdapter {
           z.object({}).strict().parse(await readAccountJson(request, 8_192));
           this.#markCancelled(row);
           await this.#cancelRuntime(row);
+          if (!chatDocumentUseClosed(this.options.registry, row.run_id)) return accountJson(202, { closed: false });
           return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
         }
         if (path[2] === "events" && request.method === "GET") {
@@ -163,7 +177,7 @@ export class ChatAdapter implements ChannelAdapter {
           }
           if (!this.#allowed(row)) {
             await this.#cancelRuntime(row);
-            return accountJson(200, { events: [], complete: true });
+            return accountJson(200, { events: [], complete: chatDocumentUseClosed(this.options.registry, row.run_id) });
           }
           const rows = this.#db.query(`SELECT sequence,input_digest,output_json FROM worker_chat_outputs
             WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT 101`).all(row.run_id, Number(rawAfter)) as OutputRow[];
@@ -276,7 +290,7 @@ export class ChatAdapter implements ChannelAdapter {
     return receipt;
   }
 
-  #admit(run: AdmittedRun): { row: RunRow; event: ChannelEvent; duplicate: boolean } {
+  #admit(run: AdmittedRun, documents?: ChatPluginDocumentEnvelope): { row: RunRow; event: ChannelEvent; duplicate: boolean } {
     this.#assertOwner(run);
     const connection = this.#active();
     const serialized = JSON.stringify(run);
@@ -285,6 +299,8 @@ export class ChatAdapter implements ChannelAdapter {
       const existing = this.#run(run.runId);
       if (existing !== null) {
         if (existing.request_json !== serialized) conflict();
+        const stored = this.#db.query<{envelope_json:string},[string]>("SELECT envelope_json FROM worker_chat_plugin_documents WHERE run_id=?").get(run.runId);
+        if ((stored?.envelope_json ?? null) !== (documents === undefined ? null : JSON.stringify(documents))) conflict();
         return { row: existing, event: this.options.registry.getInbox(existing.inbox_id)!.event, duplicate: true };
       }
       this.#authorize(run);
@@ -316,6 +332,7 @@ export class ChatAdapter implements ChannelAdapter {
       this.#db.query(`INSERT INTO worker_chat_runs
         (run_id,connection_id,conversation_id,message_id,inbox_id,installation_id,request_json) VALUES(?,?,?,?,?,?,?)`)
         .run(run.runId, connection.connectionId, conversationId, transportEventId, accepted.inboxId, installation.installationId, serialized);
+      if (documents !== undefined) this.#db.query("INSERT INTO worker_chat_plugin_documents VALUES(?,?)").run(run.runId, JSON.stringify(documents));
       return { row: this.#run(run.runId)!, event, duplicate: false };
     }).immediate();
   }
@@ -413,6 +430,7 @@ export class ChatAdapter implements ChannelAdapter {
   }
 
   #complete(row: RunRow): boolean {
+    if (!chatDocumentUseClosed(this.options.registry, row.run_id)) return false;
     const registry = this.options.registry;
     const inbox = registry.getInbox(row.inbox_id);
     if (inbox === null || !["completed", "dead"].includes(inbox.status)) return false;
