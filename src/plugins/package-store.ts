@@ -1,0 +1,161 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { z } from "zod";
+import { parsePluginDefinition } from "./manifest.ts";
+import { PLUGIN_INVENTORY_FILE, pluginDigestSchema, pluginRelativePathSchema, storedPluginPackageSchema, type PluginDefinition, type StoredPluginPackage } from "./model.ts";
+
+const fileEntrySchema = z.object({ path: pluginRelativePathSchema, kind: z.literal("file"), mode: z.union([z.literal(0o444), z.literal(0o555)]), sha256: pluginDigestSchema }).strict();
+const directoryEntrySchema = z.object({ path: z.union([z.literal(""), pluginRelativePathSchema]), kind: z.literal("directory"), mode: z.literal(0o555) }).strict();
+const inventorySchema = z.object({ format: z.literal(1), entries: z.array(z.discriminatedUnion("kind", [fileEntrySchema, directoryEntrySchema])) }).strict();
+type InventoryEntry = z.infer<typeof inventorySchema>["entries"][number];
+interface Snapshot { entries: InventoryEntry[]; files: Map<string, Buffer> }
+const sha256 = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
+const digestOf = (entries: InventoryEntry[]): string => sha256(JSON.stringify(entries));
+const comparePaths = (a: InventoryEntry, b: InventoryEntry): number => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+
+function within(root: string, candidate: string): boolean {
+  const path = relative(root, candidate);
+  return path === "" || (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`));
+}
+async function directoryRoot(path: string): Promise<string> {
+  const stat = await lstat(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Plugin directory must be a real directory: ${path}`);
+  return realpath(path);
+}
+
+/** Read through non-following handles and check real paths before and after every file read. */
+async function readRegularFile(root: string, path: string): Promise<{ bytes: Buffer; mode: number }> {
+  const full = join(root, path);
+  const before = await lstat(full);
+  if (!before.isFile() || before.nlink !== 1 || await realpath(full) !== full) throw new Error(`Plugin resource is not a single-link regular file: ${path}`);
+  const handle = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino) throw new Error(`Plugin resource changed while opening: ${path}`);
+    const bytes = await handle.readFile();
+    const after = await handle.stat();
+    const current = await lstat(full);
+    if (after.size !== bytes.length || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs
+      || current.dev !== opened.dev || current.ino !== opened.ino || !current.isFile() || current.nlink !== 1
+      || await realpath(full) !== full) throw new Error(`Plugin resource changed while reading: ${path}`);
+    return { bytes, mode: opened.mode & 0o7777 };
+  } finally { await handle.close(); }
+}
+
+async function snapshot(root: string, stored: boolean): Promise<Snapshot> {
+  const entries: InventoryEntry[] = []; const files = new Map<string, Buffer>();
+  async function walk(path: string): Promise<void> {
+    const full = join(root, path); const stat = await lstat(full);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(full) !== full) throw new Error(`Linked plugin directory: ${path}`);
+    if (stored && (stat.mode & 0o7777) !== 0o555) throw new Error(`Stored plugin directory mode changed: ${path}`);
+    entries.push({ path, kind: "directory", mode: 0o555 });
+    for (const name of (await readdir(full)).sort()) {
+      const child = path ? `${path}/${name}` : name;
+      if (child === PLUGIN_INVENTORY_FILE) {
+        if (stored) continue;
+        throw new Error(`Reserved plugin resource: ${child}`);
+      }
+      pluginRelativePathSchema.parse(child);
+      const childStat = await lstat(join(root, child));
+      if (childStat.isDirectory() && !childStat.isSymbolicLink()) await walk(child);
+      else {
+        const { bytes, mode } = await readRegularFile(root, child);
+        const intendedMode = mode & 0o111 ? 0o555 : 0o444;
+        if (stored && mode !== intendedMode) throw new Error(`Stored plugin resource mode changed: ${child}`);
+        entries.push({ path: child, kind: "file", mode: intendedMode, sha256: sha256(bytes) }); files.set(child, bytes);
+      }
+    }
+  }
+  await walk(""); entries.sort(comparePaths); return { entries, files };
+}
+
+function definitionFrom(content: Snapshot): PluginDefinition {
+  const manifest = content.files.get("plugin.json");
+  if (!manifest) throw new Error("Plugin package requires plugin.json");
+  const definition = parsePluginDefinition(JSON.parse(manifest.toString("utf8")));
+  const paths = [
+    ...definition.skills.flatMap(skill => [skill.entry, ...skill.resources]), ...definition.scripts,
+    ...definition.commands.map(command => command.adapter), ...(definition.auth ? [definition.auth.adapter] : []),
+  ];
+  for (const path of paths) if (!content.files.has(path)) throw new Error(`Missing declared plugin resource: ${path}`);
+  for (const dependency of definition.dependencies) {
+    if (dependency.source === "managed") continue; // Activation validates administrator assets, not package staging.
+    const entry = content.entries.find(item => item.kind === "file" && item.path === dependency.path);
+    if (!entry || entry.kind !== "file" || entry.sha256 !== dependency.sha256) throw new Error(`Missing or changed plugin dependency: ${dependency.id}`);
+    if (dependency.executable && entry.mode !== 0o555) throw new Error(`Plugin dependency is not executable: ${dependency.id}`);
+  }
+  return definition;
+}
+
+async function loadPackage(root: string, expectedDigest: string): Promise<StoredPluginPackage> {
+  const canonical = await directoryRoot(root);
+  if (canonical !== resolve(root)) throw new Error("Stored plugin root contains links");
+  const metadata = await readRegularFile(canonical, PLUGIN_INVENTORY_FILE);
+  if (metadata.mode !== 0o444) throw new Error("Stored plugin inventory mode changed");
+  const inventory = inventorySchema.parse(JSON.parse(metadata.bytes.toString("utf8")));
+  if (digestOf(inventory.entries) !== expectedDigest) throw new Error("Plugin inventory digest mismatch");
+  const content = await snapshot(canonical, true);
+  if (JSON.stringify(content.entries) !== JSON.stringify(inventory.entries)) throw new Error("Plugin resource inventory mismatch");
+  const definition = definitionFrom(content);
+  return { ref: { pluginId: definition.id, version: definition.version, digest: expectedDigest }, definition, root: canonical };
+}
+
+export async function verifyPluginPackage(pkg: StoredPluginPackage): Promise<void> {
+  const expected = storedPluginPackageSchema.parse(pkg);
+  const actual = await loadPackage(expected.root, expected.ref.digest);
+  if (JSON.stringify(actual.ref) !== JSON.stringify(expected.ref) || JSON.stringify(actual.definition) !== JSON.stringify(expected.definition)) {
+    throw new Error("Plugin package reference or definition mismatch");
+  }
+}
+
+/** Publish a fully verified copy by one rename; an existing version is never replaced. */
+export async function stagePluginPackage(sourceDir: string, packagesRoot: string): Promise<StoredPluginPackage> {
+  const source = await directoryRoot(sourceDir);
+  if (within(source, resolve(packagesRoot))) throw new Error("Plugin store cannot be inside its source package");
+  const content = await snapshot(source, false);
+  const definition = definitionFrom(content); const digest = digestOf(content.entries);
+  await mkdir(packagesRoot, { recursive: true }); const packages = await directoryRoot(packagesRoot);
+  if (within(source, packages)) throw new Error("Plugin store cannot be inside its source package");
+  const parent = join(packages, definition.id); await mkdir(parent, { recursive: true });
+  if (await directoryRoot(parent) !== parent) throw new Error("Plugin version parent contains links");
+  const destination = join(parent, definition.version);
+  async function existing(): Promise<StoredPluginPackage> {
+    const pkg = await loadPackage(destination, digest);
+    if (pkg.ref.pluginId !== definition.id || pkg.ref.version !== definition.version) throw new Error("Stored plugin identity mismatch");
+    return pkg;
+  }
+  let destinationExists = false;
+  try { await lstat(destination); destinationExists = true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (destinationExists) return existing();
+  // Same-parent rename also works for read-only directories on macOS.
+  const temporary = await mkdtemp(join(parent, ".stage-"));
+  try {
+    for (const entry of content.entries) if (entry.kind === "directory" && entry.path) await mkdir(join(temporary, entry.path), { recursive: true });
+    for (const entry of content.entries) if (entry.kind === "file") {
+      await writeFile(join(temporary, entry.path), content.files.get(entry.path)!, { flag: "wx", mode: entry.mode });
+      await chmod(join(temporary, entry.path), entry.mode);
+    }
+    await writeFile(join(temporary, PLUGIN_INVENTORY_FILE), JSON.stringify({ format: 1, entries: content.entries }), { flag: "wx", mode: 0o444 });
+    await chmod(join(temporary, PLUGIN_INVENTORY_FILE), 0o444);
+    for (const entry of [...content.entries].reverse()) if (entry.kind === "directory") await chmod(join(temporary, entry.path), 0o555);
+    await loadPackage(temporary, digest);
+    try { await rename(temporary, destination); }
+    catch (error) {
+      // macOS reports EACCES when the concurrent winner's directory is read-only.
+      if (!["EEXIST", "ENOTEMPTY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      try { await lstat(destination); }
+      catch { throw error; }
+      return await existing();
+    }
+    return await existing();
+  } finally {
+    // Read-only staged directories need their owner write bit restored before cleanup.
+    for (const entry of content.entries) if (entry.kind === "directory") {
+      await chmod(join(temporary, entry.path), 0o755).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
+    }
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
