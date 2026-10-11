@@ -23,10 +23,11 @@
 | 6 运行快照 | 已完成，独立审阅与 3 处问题的修复复核通过；专项与真实执行器连接测试通过 |
 | 13 Runtime 命令路径 | 独立审阅通过；干净依赖 1009 个文件一致，实际宿主端口已验证；完整测试 8514 通过、3 失败，保留该不确定性 |
 | 7 执行器资源与命令传输 | 已完成，独立审阅与权限修复复核通过；70 项相关测试通过 |
-| 8 common 与执行权限 | 正在实现；已确认资料读取、当前权限和无需登录插件的接入方式 |
+| 8 common 与执行权限 | 实现与专项回归收尾，准备独立审阅；实际 Chat 资料生产链路单列为任务 14 |
 | 9 市场 API 与兼容 | 已审阅的 API 已合入；生产服务接线准备完成，待第 8 步 |
 | 10 紧凑市场界面 | 已审阅的页面已合入，42 项测试与构建通过；多行保存、冲突草稿和桌面/窄屏已实测，真实后端联调待第 9 步 |
-| 11 编译交付与完整验收 | 管理员与隐藏产品说明已合入并审阅，12 项说明测试通过；完整验收待接线完成 |
+| 14 注册用户 Chat 说明 | 生产链路与持久引用方案已确认，接收任务 8 的接口后与任务 9 并行实现 |
+| 11 编译交付与完整验收 | 管理员与隐藏产品说明已合入并审阅；第四插件 fixture 已审阅，完整验收待两条生产链路完成 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
 
@@ -79,7 +80,7 @@
 
 实施前记录当前 Git 差异及基线；按 using-git-worktrees 检查是否需要隔离，优先复用合适工作区。不同任务可并行只读审阅；共同修改 `service.ts`、`control-store.ts`、协议或生成资源时顺序集成。测试使用临时平台目录及模拟账号，不读写真实个人凭据。
 
-依赖顺序：1 → 2 → 3 → 12 → 4 → 5 → 6 → 13 → 7 → 8 → 9 → 10 → 11。Task 12 与 Task 13 是实施中确认的契约前置修正，编号保留以免重命名已完成任务的审阅记录。每项的 Files 包含该项创建的测试；后续 Modify 引用前项创建的文件属于正常依赖。测试断言中的样本变量由当前测试临时目录、真实 store 和既有进程 fixture 建立，不做仅返回预设结果的假宿主。
+依赖顺序：1 → 2 → 3 → 12 → 4 → 5 → 6 → 13 → 7 → 8 →（9 → 10，与 14 并行）→ 11。Task 12、Task 13 与 Task 14 是实施中确认的契约接缝修正，编号保留以免重命名已完成任务的审阅记录。每项的 Files 包含该项创建的测试；后续 Modify 引用前项创建的文件属于正常依赖。测试断言中的样本变量由当前测试临时目录、真实 store 和既有进程 fixture 建立，不做仅返回预设结果的假宿主。
 
 ## 实施契约修正（2026-10-11）
 
@@ -319,6 +320,8 @@
 
 ## Task 8: common 自动发现与每条执行路径的授权
 
+**生产链路边界：** 本任务实现可信 prepared 资料的 common/Runtime 接收接口与个人任务授权。实际注册用户 Chat 的捕获、认证传递和 worker 接线由任务 14 完成；reader 单测不能算实际 Chat 已可用，完整交付必须包含任务 14。
+
 **Files:** Create `src/skills/plugin-skills.ts`; Modify `src/skills/host-skills.ts`, `connected-account-skills.ts`, `default-provider-skills.ts`, `src/runtime/agent-awareness.ts`, `runtime-host.ts`, `builtin-chat.ts`, `src/accounts/personal-tools/agent-run.ts`, `self-context.ts`（以及必要的 self 协议 DTO）, `src/accounts/personal-tools/channel-guest.ts`, `src/accounts/personal-tools/account-awareness.ts`, `service.ts`, `parent-port.ts`, `native-cli-host.ts`, `src/plugins/command-host.ts`, `src/executor/skills-forward.ts`, `src/aerie/aerie-coding-runtime.ts`, `skills/voxloom-connected-accounts/SKILL.md`; Test `tests/plugin-runtime-awareness.test.ts`, `tests/connected-account-awareness.test.ts`, `tests/agent-awareness.test.ts`, `tests/runtime-builtin-chat-protocol.test.ts`, `tests/personal-native-cli.test.ts`.
 
 **Interfaces:**
@@ -397,11 +400,33 @@
 - [ ] **Step 5 — 验证绿灯与实际布局。** 重跑 Step 2，加跑本任务列出的三个现有测试；`bun run console:build`、`bun run console:check`、`bun run typecheck:console`。使用本地 Console，在 1280×800 和窄屏实际检查列表/授权面板、键盘操作、无横向溢出及与其他页的对齐；保存验证截图，生成文件只能由构建产生。
 - [ ] **Step 6 — 提交本任务。** 暂存组件、测试、具体样式及生成结果；提交 `feat(console): add compact personal plugin marketplace`。
 
+## Task 14: 注册用户 Chat 的只读插件说明传递
+
+这是 Task8 实施时确认的实际生产接缝：普通 Chat 使用独立 Chat worker，既没有 personal_requests 快照，也没有执行器插件准备通道。仅实现 Runtime reader 不能让实际 Chat 收到说明。本任务补齐已确认的所有 Agent/common 说明能力；不增加命令执行、认证、反向业务 RPC 或个人任务伪造。详见 task-8-chat-producer-preflight.md。
+
+**Files:** Create `src/chat/plugin-documents.ts`；Modify `src/chat/store.ts`、`coordinator.ts`、`worker-client.ts`，必要时 `model.ts`；Modify `src/channels/chat/adapter.ts`、`run-context.ts`、`src/channels/workbench/adapter.ts`、`src/dispatch/dispatcher.ts`、必要的 `src/app.ts` 依赖注入；`control-store.ts` 仅在窄只读组合接口确有需要时调整，保持 personal snapshot 语义；Create/Modify 对应 Chat plugin 集成测试。消费 Task8 最终 prepared scope/reader 接口，不重写资源协议或 common。
+
+**Contracts:**
+- 真实 ChatStore 从认证用户创建的 run/initiatorUserId 是唯一发起人来源；guest、匿名和历史上缺少明确 capture 的 run 不获得个人插件。Agent owner、正文、前端请求和转发作者不能选择个人身份。每个新消息和新的 relay 独立捕获，重试不补捕获。
+- 在 Chat 自身生命周期中持久化明确的 docs snapshot（包括空快照）以及不可逆的 released/unavailable 状态；固定精确 ref/安装代次/Skill 来源，命令绑定始终为空。不得创建假的 personal_requests/runtime slots，也不打开 worker 可见的父宿主个人库。
+- 复用现有 PluginRunSnapshot 安全投影、PluginResourceTransfer、preparePluginResources。通过现有认证的 `/internal/chat/runs` 传递严格的 `{run, pluginDocuments}` envelope；维持旧 ChatRun payload 的受限兼容。envelope 仅含固定包说明及稳定 capture identity，不含宿主路径、配置、凭据或操作授权。拒绝伪造 binding、selection/identity 错配和未知字段，不因准备失败换当前版本或降级放权。
+- 保留每文件1MiB、最多64包、解码资源总量16MiB、序列化 envelope32MiB 的有限边界。内部路由扩大请求体上限时，其他公开/普通路由仍保留原边界；检查实际编码 envelope，不能只估计正文。太大或缺失时明确不可用，不截断资料冒充完整内容。
+- worker 在自身隔离目录完成校验/准备后，按真实已接收 inbox/correlation 绑定 host-only 资料，dispatcher 注入 Task8 Runtime hook。模型正文、ChannelEvent 和用户输入不能构造此上下文。只允许受限 Skill entry/references 读取；包内脚本保持惰性字节，不能执行或变成读取任意文件的通道。Chat 本文仍遵守256KiB/篇、512KiB/对话及原四篇/两轮边界。
+- 静态说明完全传递后属于本轮已有上下文，卸载不能擦除已交付字节；该轮可以继续读取其旧说明。下一轮不再注入。排队尚未首次交付时必须重新验证捕获的安装代次，卸载/重装不能恢复旧绑定；交付结果不明时保守拒绝，不能猜测已收到。所有认证、真实数据访问和命令仍按当前授权即时核验；本任务不提供这些入口。
+- 父宿主资料访问不能调用会恢复/过期认证会话的 `PersonalControlStore.open` 创建第二个账号生命周期。复用 `openControlDatabase(..., false)` 的既有 admin 模式，提供最窄的 registry/reference/安装关系读取 facade，或借用实际拥有者已存在的句柄；worker 不得取得它。新增验证：打开/关闭 Chat 资料组件不会使正在进行的认证过期。
+- 父宿主用已有 `{kind:'run',id:'chat:'+runId}` 引用固定包，不要求 CLI 或虚构 dependency binding 才能读说明。retain 在 Chat admission 提交前完成；跨库崩溃只可多保留，不能发布无引用快照。恢复/孤立引用回收必须与新 admission 排他协调，不能把尚未提交的活跃 capture 当孤儿删除。持久 release intent/tombstone 后幂等释放；只清理该 Chat owner。
+- 接收方复制、准备、读取和取消都有明确生命周期。取消 ack/超时不等于读取关闭；实际取消要传递到 bounded reader/model completion 并停止后续输出。只有对应使用者正面关闭后回收仍在使用的资料，未知状态保留。不得全局删除其他 run 使用的 content-addressed cache。
+
+- [ ] **Step 1 — RED。** 从真实 ChatHttp/ChatStore admission 到认证 worker 和 dispatcher 验证已安装但未连接资料可读、同 Agent 两个注册发起人隔离、guest core-only；不能只手工构造 Runtime input。缺少生产资料交付应产生有意义红灯。
+- [ ] **Step 2 — 实现持久捕获与单向交付。** 保留重试/升级后的原 selection，恢复不扫描当前版本补权限。父宿主资源引用与 Chat-owned 状态保守一致；接收方真实准备回执与固定资源匹配。未准备时如实不可用。
+- [ ] **Step 3 — 连接 common 并验证边界。** 真实接收 inbox 使用 Task8 hook；commandBindings 与 provider spawn 始终为零。覆盖已交付后的卸载静态上下文规则、未交付卸载/重装拒绝、重启/replay、缺资料/超限、取消中读取及引用清理/孤儿恢复。引用既有资源/reader 单测覆盖，不复制全部矩阵。
+- [ ] **Step 4 — GREEN 与独立审阅。** 运行本任务 Chat/worker/coordinator/dispatcher 相关专项、server types 和必要的 existing Chat regression；不重复全套仓库测试。仅提交本任务文件。审阅通过后进入 Task11 完整源码/编译验收；两个真实链路都必须可用，不能将 reader 单测称为生产 Chat 支持。
+
 ## Task 11: 第四插件闭环、编译交付与完整验收
 
 **Files:** Create `tests/fixtures/plugins/echo-work/plugin.json`, `auth/adapter.ts`, `commands/adapter.ts`, `skills/usage/SKILL.md`, `cli/echo-work.ts`（均位于该 fixture 包下）, `tests/plugin-marketplace-e2e.test.ts`, `tests/plugin-compiled.test.ts`, `docs/plugins/README.md`; Modify `scripts/build-plugin-packages.ts`, `scripts/build.ts`, `scripts/smoke-compiled.ts`, `skills/voxloom-product-guide/references/configuration.md`、`skills/voxloom-product-guide/SKILL.md`（纠正旧固定三插件摘要）; Test 全套仓库测试。
 
-**Interfaces:** 复用任务 1–10 的包、CLI、HTTP、认证、resource preparation 与 command binding；测试包使用 ID `echo-work`、alias `echo-work`、Skill `echo-work:usage`。模拟认证不访问外网、不读真实账号；初版命令 `whoami` / `echo`，第二版本增加 `summarize`，宿主源码不随新子命令变化。
+**Interfaces:** 复用任务 1–10、12–14 的包、CLI、HTTP、认证、resource preparation、实际 Chat 文档交付与 command binding；测试包使用 ID `echo-work`、alias `echo-work`、Skill `echo-work:usage`。模拟认证不访问外网、不读真实账号；初版命令 `whoami` / `echo`，第二版本增加 `summarize`，宿主源码不随新子命令变化。
 
 - [ ] **Step 1 — 写失败闭环测试。** 以管理员 CLI 安装并启用 fixture，用户 A 安装、配置非秘密字段、完成模拟认证、加载 Skill、调用 CLI；B 使用同一 Agent 仍不可用：
   ```ts
@@ -427,7 +452,7 @@
 | 声明认证、回调校验、DWS 组织与进程清理 | 4–5 | 原有 provider 测试、迟到认证/撤销竞争 |
 | 发起人归属、卸载即时拒绝、重装不复活 | 3–4、6、8 | 双用户共享 Agent、新旧协议拒绝与零 spawn |
 | 固定版本、等待/认证/清理持久引用 | 2、4、6 | 重启/并发 GC、旧包损坏与原子切换 |
-| common 索引、按需资料、能力边界 | 5、7–8 | Chat/coding/Aerie、断开可读、未安装不注入 |
+| common 索引、按需资料、能力边界 | 5、7–8、14 | 真实 Chat/coding/Aerie、断开可读、未安装不注入；已交付静态说明的生命周期 |
 | 执行器准备、旧协议兼容、无 PATH 越权 | 7–8 | digest/缺文件/unknown-method/legacy e2e |
 | 真实状态、错误诊断与界面清理 | 5、9–10 | DTO 脱敏、并发请求、用户切换与布局截图 |
 | 第四个插件与新 CLI 子命令不改宿主 | 11 | 安装→认证→Skill→CLI 的源码/二进制闭环 |
@@ -440,4 +465,4 @@
 - 评审焦点自检：五类失败分别落到任务 3/9、4/6/8、2/6、7/8、7/10，均有可观察断言；不以测试状态对象代替实际零 spawn/无副作用证明。
 - 本计划验证只检查文档、路径与规范覆盖；所有产品测试与命令属于后续实施步骤，尚未运行。
 
-建议采用 **Subagent-driven**：原 11 个任务及两项明确前置修正跨账号授权、进程和旧协议，逐任务实现与独立审阅更容易及时发现边界遗漏。也可选择 **Native**，由当前会话依次实现，最后统一独立审阅。用户已确认采用此方式，进入产品代码实现。
+建议采用 **Subagent-driven**：原 11 个任务及三项明确接缝修正跨账号授权、进程和旧协议，逐任务实现与独立审阅更容易及时发现边界遗漏。也可选择 **Native**，由当前会话依次实现，最后统一独立审阅。用户已确认采用此方式，进入产品代码实现。
