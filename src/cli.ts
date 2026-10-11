@@ -1609,6 +1609,44 @@ async function skillRootCommand(
   throw new Error("unknown skill root command");
 }
 
+async function integrationsCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  const withChain = (value: ReturnType<AdminService["integrations"]>) => ({
+    ...value,
+    // Order web_search tries (Exa → Brave → keyless); the first is the reported mode.
+    webSearchChain: [
+      ...(value.exaApiKeyConfigured ? ["exa"] : []),
+      ...(value.braveApiKeyConfigured ? ["brave"] : []),
+      "keyless",
+    ],
+  });
+  if (action === "show") {
+    parseOptions(args.slice(1), []);
+    return success(withChain(admin.integrations()), json);
+  }
+  if (action === "set") {
+    // Secrets come only from stdin, never argv; an empty line clears the key.
+    const options = parseOptions(args.slice(1), ["--qca-endpoint"], ["--brave-api-key-stdin", "--exa-api-key-stdin", "--qca-token-stdin"]);
+    const secretFlags = ["--brave-api-key-stdin", "--exa-api-key-stdin", "--qca-token-stdin"].filter((flag) => options.flags.has(flag));
+    if (secretFlags.length > 1) throw new Error("set one secret per invocation (stdin carries a single value)");
+    const patch: { qcaEndpoint?: string; qcaToken?: string; exaApiKey?: string; braveApiKey?: string } = {};
+    const endpoint = options.values.get("--qca-endpoint");
+    if (endpoint !== undefined) patch.qcaEndpoint = endpoint;
+    if (secretFlags.length === 1) {
+      const value = (await new Response(Bun.stdin.stream()).text()).trim();
+      const key = secretFlags[0] === "--brave-api-key-stdin" ? "braveApiKey" : secretFlags[0] === "--exa-api-key-stdin" ? "exaApiKey" : "qcaToken";
+      patch[key] = value;
+    }
+    if (Object.keys(patch).length === 0) throw new Error("integrations set requires --brave-api-key-stdin, --exa-api-key-stdin, --qca-token-stdin or --qca-endpoint");
+    return success(withChain(admin.updateIntegrations(patch)), json);
+  }
+  throw new Error("unknown integrations command");
+}
+
 async function configCommand(
   paths: VoxLoomPaths,
   admin: AdminService,

@@ -387,7 +387,14 @@ for one conversation Installation. Routines created from that conversation inher
 the setting, so an unattended routine that must read public pages needs it on;
 the runtime's own interactive web tools stay approval-gated and are denied in
 routines (no approval channel). Search uses Exa or Brave when their keys are
-injected, otherwise a keyless public fallback.
+injected, otherwise a keyless public fallback. Set a per-account key with
+`printf %s "$KEY" | voxloom --data-dir ACCOUNT_DATA integrations set --brave-api-key-stdin`
+(or `--exa-api-key-stdin`); `integrations show` reports only whether keys are configured, plus
+`webSearchChain`: `web_search` tries Exa, then Brave (each only when its key
+is set), then keyless Bing. It falls back on auth, rate-limit, upstream/5xx,
+timeout, network errors and empty results, never on invalid input, and the
+tool result ends with `[search provider: X; fallbacks: exa: auth, ...]`.
+Fallbacks are logged as `[voxloom] web access mcp: web_search ... falling back to ...`.
 
 The `group` command is a compatibility alias for `conversation`. Channel
 configuration owns provider credentials, rendering, reactions, and connection

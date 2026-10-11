@@ -2,6 +2,7 @@ export type WebAccessMode = "exa" | "brave" | "keyless";
 
 export interface WebAccessConfig {
   enabled: boolean;
+  /** The first provider of the search chain (Exa → Brave → keyless). */
   mode: WebAccessMode;
   exaApiKey: string | null;
   braveApiKey: string | null;
@@ -54,9 +55,9 @@ export function webAccessMcpServerConfig(
 
 export function webAccessToolInstruction(mode: WebAccessMode): string {
   const provider = mode === "exa"
-    ? "Exa Search"
+    ? "Exa Search, falling back to Brave Search when configured, then keyless search"
     : mode === "brave"
-      ? "Brave Search"
+      ? "Brave Search, falling back to keyless search"
       : "a keyless public search fallback";
   return [
     "WEB ACCESS",
@@ -78,4 +79,14 @@ export function appendWebAccessInstruction(
 ): string[] {
   if (config === null || !config.enabled) return [...instructions];
   return [...instructions, webAccessToolInstruction(config.mode)];
+}
+
+/** Ordered search providers this config will try, for status reporting. */
+export function webAccessProviderChain(config: WebAccessConfig): WebAccessMode[] {
+  if (!config.enabled) return [];
+  return [
+    ...(config.exaApiKey ? ["exa" as const] : []),
+    ...(config.braveApiKey ? ["brave" as const] : []),
+    "keyless" as const,
+  ];
 }

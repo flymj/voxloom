@@ -59,6 +59,9 @@ export async function searchWebExa(input: {
   if (response.status === 401 || response.status === 403) {
     throw new WebSearchError("auth", `Exa rejected the API key (${response.status})`);
   }
+  if (response.status === 400 || response.status === 422) {
+    throw new WebSearchError("invalid_input", `Exa rejected the query (${response.status})`);
+  }
   if (response.status === 429) {
     throw new WebSearchError("rate_limited", "Exa rate limit exceeded");
   }
