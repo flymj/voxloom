@@ -56,7 +56,7 @@ type PluginCatalogItem = {
 
 ## 有界解析
 
-服务端与客户端均严格拒绝未知字段、重复 ID/key、错误类型和超限数据，不截断或丢弃项目来假装成功。最多 256 个目录项、64 个配置字段/键、256 个 select 选项、256 项账号 capabilities、2 个不重复 authKinds。配置 key 与插件 ID 沿用既有格式；展示、字段、选项、配置字符串最多 4096 字符；身份/能力字段保留现有 control-validation 的边界。时间戳、generation 和 revision 均为非负安全整数，step revision 为正数。ID 沿用合法插件标识或规范 UUID，不混用。
+服务端与客户端均严格拒绝未知字段、重复 ID/key、错误类型和超限数据，不截断或丢弃项目来假装成功。最多 256 个目录项、64 个配置字段/键、256 个 select 选项、256 项账号 capabilities、2 个不重复 authKinds。配置 key 与插件 ID 沿用既有格式；展示、字段、选项、配置字符串最多 4096 字符，普通文本按已有 manifest 语义保留内容，不套用身份字段的控制字符过滤，也不静默删除换行。配置写入允许 LF/CR/tab，仍保留其余既有类型、键、长度和非法字符校验；文本编辑器必须能往返保存多行内容。身份/能力字段保留现有 control-validation 的边界。时间戳、generation 和 revision 均为非负安全整数，step revision 为正数。ID 沿用合法插件标识或规范 UUID，不混用。
 
 认证 URL 最多 8192 字符，设备码最多 256，input value 最多 16384；auth errorCode 最多 64 字符且使用固定代码。客户端链接只接受无凭据、无控制字符的 HTTPS URL；宿主保留允许 origin 的最终校验，界面不用解析 provider-specific URL。回调输入仅作为有界文本提交，绝不自行 fetch。配置不接受 secret 字段类型或 HTML/JS。
 
