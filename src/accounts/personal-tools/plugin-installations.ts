@@ -147,7 +147,7 @@ function validateConfig(field: PluginConfigField, value: unknown): void {
             fail('INVALID_INPUT');
         return;
     }
-    if (typeof value !== 'string' || value.length > 4096 || !value.isWellFormed() || /[\x00-\x1f\x7f]/u.test(value))
+    if (typeof value !== 'string' || value.length > 4096 || !value.isWellFormed() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(value))
         fail('INVALID_INPUT');
     if (field.required && !value.trim())
         fail('INVALID_INPUT');

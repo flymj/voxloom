@@ -20,10 +20,11 @@ async function fixture() {
   cleanups.push(() => { const writable = (p: string) => { chmodSync(p, 0o700); for (const e of readdirSync(p, { withFileTypes: true })) if (e.isDirectory()) writable(join(p,e.name)); }; writable(root); rmSync(root,{recursive:true,force:true}); });
   const store = PersonalControlStore.open(root,{isUserEnabled:()=>true}); cleanups.push(()=>store.close());
   const registry = new PluginRegistry(store.plugins());
-  async function add(id: string, version='1.0.0', auth=false) {
+  async function add(id: string, version='1.0.0', auth=false, metadata?: { description: string; defaultText: string }) {
     const source=writePluginPackage(root,{id,version,files: auth ? {'auth/adapter.ts': `export function createAuthAdapter(){return {async login(ctx){const step=ctx.publishStep({kind:'browser_authorization',authorizationUrl:'https://example.com/auth',acceptsCallback:true,expiresAt:ctx.deadline});await ctx.consumeInput(step.id,step.revision);return {subjectId:'fixture',displayName:'Fixture',organizationId:null};},async check(){return {status:'verified',identity:{subjectId:'fixture',displayName:'Fixture',organizationId:null},capabilities:[]};},async disconnect(){return {providerRevoked:false};}}}`} : {}});
     const path=join(source,'plugin.json'); const def=JSON.parse(readFileSync(path,'utf8'));
     def.display.name=`${id} ${version}`; def.configFields=[{key:'label',type:'text',label:'Label',required:false,default:'initial'}];
+    if(metadata){def.display.description=metadata.description;def.configFields[0].default=metadata.defaultText;}
     if(auth)def.auth={adapter:'auth/adapter.ts',kinds:['browser_authorization'],allowedAuthorizationOrigins:['https://example.com']};
     writeFileSync(path,JSON.stringify(def)); const pkg=await registry.installDirectory(source); await registry.activate(pkg.ref,store.plugins().active(id)?.revision??0); return pkg;
   }
@@ -141,4 +142,52 @@ test('HTTP rejects malformed output and nonempty DELETE bodies without revealing
   const result=await f.request('plugins');expect(result.status).toBe(503);expect(result.headers.get('cache-control')).toBe('no-store');expect(JSON.stringify(await result.json())).not.toContain(f.root);
   expect((await f.request('plugin-auth-sessions/NOT-UUID')).status).toBe(400);
   expect((await f.request('plugins/fourth/auth','GET')).status).toBe(404);
+});
+
+test('catalog preserves legitimate multiline metadata and installed defaults without rewriting the package', async () => {
+  const f = await fixture();
+  const description = 'First paragraph\nSecond paragraph';
+  const defaultText = '  first\nsecond\tcolumn\r\nlast\u0085value  ';
+  const pkg = await f.add('multiline', '1.0.0', false, { description, defaultText });
+  const response = await f.request('plugins');
+  expect(response.status).toBe(200);
+  const item = (await response.json() as any[]).find(value => value.id === 'multiline');
+  expect(item.display.description).toBe(description);
+  expect(item.configFields[0].default).toBe(defaultText);
+  const installed = await f.request('plugins/multiline/installation', 'PUT', { installed: true, expectedRevision: 0, idempotencyKey: randomUUID() });
+  expect(installed.status).toBe(200);
+  expect((await installed.json() as any).installation.config.label).toBe(defaultText);
+  const catalog = await f.service.catalog(f.user);
+  expect(catalog.find(value => value.id === 'multiline')!.installation.config.label).toBe(defaultText);
+  expect(f.store.plugins().version(pkg.ref).pkg.definition.display.description).toBe(description);
+  expect(f.store.plugins().active('multiline')?.digest).toBe(pkg.ref.digest);
+  const configured = defaultText;
+  const update = await f.request('plugins/multiline/config', 'PUT', { config: { label: configured }, expectedRevision: 1 });
+  expect(update.status).toBe(200);
+  expect((await update.json() as any).installation.config.label).toBe(configured);
+  expect((await f.service.catalog(f.user)).find(value => value.id === 'multiline')!.installation.config.label).toBe(configured);
+  for (const value of ['\0', '\x01', '\b', '\v', '\f', '\x1f', '\x7f', '\ud800']) {
+    const rejected = await f.request('plugins/multiline/config', 'PUT', { config: { label: value }, expectedRevision: 2 });
+    expect(rejected.status).toBe(400);
+  }
+  expect(f.store.installations().get(f.user, 'multiline').config.label).toBe(configured);
+});
+test('ordinary text keeps manifest semantics and 4096 bounds while identities remain strict', async () => {
+  const f = await fixture();
+  const { pluginCatalogItemSchema, pluginConfigBodySchema, pluginAccountSchema } = await import('../src/accounts/personal-tools/plugin-http-contract.ts');
+  const item = (await f.service.catalog(f.user))[0]!;
+  const projected = structuredClone(item);
+  projected.display.description = 'line one\nline two';
+  projected.configFields = [{ key: 'message', type: 'text', label: 'Message\nlabel', required: false, default: '  first\nsecond  ' }];
+  projected.installation.config = { message: '  first\nsecond  ' };
+  expect(pluginCatalogItemSchema.parse(projected)).toEqual(projected);
+  expect(pluginConfigBodySchema.safeParse({ config: { message: 'x'.repeat(4096) }, expectedRevision: 0 }).success).toBe(true);
+  for (const value of ['x'.repeat(4097), 7, null, []]) {
+    expect(pluginConfigBodySchema.safeParse({ config: { message: value }, expectedRevision: 0 }).success).toBe(false);
+    expect(pluginCatalogItemSchema.safeParse({ ...projected, configFields: [{ ...projected.configFields[0], default: value }] }).success).toBe(false);
+  }
+  for (const description of ['', '  \n  ', 'x'.repeat(4097), false])
+    expect(pluginCatalogItemSchema.safeParse({ ...projected, display: { ...projected.display, description } }).success).toBe(false);
+  const account = { provider: 'fourth', generation: 1, state: 'connected', identity: { subjectId: 'fixture', displayName: 'First\nSecond', organizationId: null }, checkedAt: 1, capabilities: [] };
+  expect(pluginAccountSchema.safeParse(account).success).toBe(false);
 });

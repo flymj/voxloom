@@ -4,16 +4,19 @@ import type { PluginAuthSessionView } from '../../plugins/auth-contract.ts';
 import type { PersonalAccountView, UserPluginInstallation } from './model.ts';
 const integer = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const text = (max = 4096, min = 1) => z.string().min(min).max(max).refine(value => value.isWellFormed() && !/[\u0000-\u001f\u007f-\u009f]/u.test(value));
+// Manifest text/defaults and installed config have different semantics from identities.
+// Preserve their contents; metadata labels must be nonblank, as in the manifest schema.
+const ordinaryText = (min = 0) => z.string().min(min).max(4096).refine(value => min === 0 || value.trim().length > 0);
 export const pluginUuidSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 const key = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/);
 const unique = <T>(items: T[]) => new Set(items).size === items.length;
 const reason = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
-const config = z.record(key, z.union([text(4096, 0), z.boolean()])).refine(value => Object.keys(value).length <= 64);
-const fieldBase = { key, label: text(), required: z.boolean() };
+const config = z.record(key, z.union([ordinaryText(), z.boolean()])).refine(value => Object.keys(value).length <= 64);
+const fieldBase = { key, label: ordinaryText(1), required: z.boolean() };
 export const pluginPublicConfigFieldSchema = z.discriminatedUnion('type', [
-  z.object({ ...fieldBase, type: z.literal('text'), default: text(4096, 0).optional() }).strict(),
+  z.object({ ...fieldBase, type: z.literal('text'), default: ordinaryText().optional() }).strict(),
   z.object({ ...fieldBase, type: z.literal('boolean'), default: z.boolean().optional() }).strict(),
-  z.object({ ...fieldBase, type: z.literal('select'), default: text().optional(), options: z.array(z.object({ value: text(), label: text() }).strict()).min(1).max(256) }).strict(),
+  z.object({ ...fieldBase, type: z.literal('select'), default: ordinaryText(1).optional(), options: z.array(z.object({ value: ordinaryText(1), label: ordinaryText(1) }).strict()).min(1).max(256) }).strict(),
 ]).refine(field => field.type !== 'select' || (unique(field.options.map(item => item.value)) && (field.default === undefined || field.options.some(item => item.value === field.default)))) satisfies z.ZodType<PluginConfigField>;
 export const pluginAccountSchema = z.object({
   provider: pluginIdSchema, generation: integer, state: z.enum(['not_connected','connected','expired','revoking','unsupported']),
@@ -35,7 +38,7 @@ export interface PluginCatalogItem {
 }
 export const pluginExecutionSupportSchema = z.object({supported:z.boolean(),reason:reason.nullable()}).strict().refine(value => value.supported ? value.reason === null : value.reason !== null);
 export const pluginCatalogItemSchema = z.object({
-  id:pluginIdSchema,display:z.object({name:text(),description:text(),icon:z.enum(['package','code','office'])}).strict(),
+  id:pluginIdSchema,display:z.object({name:ordinaryText(1),description:ordinaryText(1),icon:z.enum(['package','code','office'])}).strict(),
   availability:z.object({global:z.enum(['enabled','documents_only','disabled','removed']),dependencies:z.object({ready:z.boolean(),reason:reason.nullable()}).strict().refine(value=>value.ready?value.reason===null:value.reason!==null),execution:pluginExecutionSupportSchema}).strict(),
   installation:pluginInstallationSchema,account:pluginAccountSchema.nullable(),activeAuthSessionId:pluginUuidSchema.nullable(),
   authKinds:z.array(z.enum(['browser_authorization','device_code'])).max(2).refine(unique),
