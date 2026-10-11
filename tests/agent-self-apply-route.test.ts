@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // POST /api/admin/v1/agents/:id/self-apply: the owner worker's classified, audited write for self changes (source "self").
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
@@ -11,7 +12,7 @@ const roots: string[] = [];
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const stop of stops.splice(0)) await stop();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeAccountTestRoot(root);
 });
 
 async function setup() {

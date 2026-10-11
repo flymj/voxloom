@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -27,7 +28,7 @@ function fixture() {
   delete process.env.VOXLOOM_ACCOUNT_WORKER;
   delete process.env.VOXLOOM_PLATFORM_ROOT;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-catalog-admin-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   process.env.HOME = join(root, "home");
   mkdirSync(process.env.HOME);
   const paths = resolvePaths(join(root, "data"), {});

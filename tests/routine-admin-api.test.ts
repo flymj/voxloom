@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -8,7 +9,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const roots: string[] = [], stops: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const stop of stops.splice(0)) await stop(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(async () => { for (const stop of stops.splice(0)) await stop(); for (const root of roots.splice(0)) removeAccountTestRoot(root); });
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "voxloom-routine-api-")); roots.push(root);
   const paths = resolvePaths(root), registry = Registry.open(paths.registryDb);

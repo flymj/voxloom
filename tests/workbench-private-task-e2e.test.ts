@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // Workbench private tasks end to end (slices W1+W2): the DingTalk C12 harness with a workbench connection and a signed-in account. REAL: Dispatcher, ledger, ChannelTaskCoordinator, PrivateTaskDeliveryPump,
 // PersonalToolsService and the REAL agent-executor child process. Fakes: the DingTalk channel adapter (records sends),
 // the upstream model behind the real LLM proxy, the provider action driver and the identity table.
@@ -41,8 +43,8 @@ const REPO = join(import.meta.dir, "..");
 const cleanups: Array<() => void | Promise<void>> = [];
 const releases: Array<() => void> = [];
 // Unblock simulated upstream requests before stopping services that await them.
-afterEach(async () => { for (const release of releases.splice(0)) release(); for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch { /* best effort */ } } });
-const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+afterEach(async () => { for (const release of releases.splice(0)) release(); const errors: unknown[] = []; for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch (error) { errors.push(error); } } if (errors.length) throw new AggregateError(errors, "fixture cleanup failed"); });
+const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 
 type Step = "search" | "ask" | "fail" | "hold" | "self" | "break";
 /** Stops a streamed model response until the test calls `upstream.go()`. */
@@ -253,6 +255,19 @@ async function harness(scripts: Record<string, Step[]>, options: { workbench?: b
   const intakes = () => ledger.listIntake({ limit: 100 });
   const taskIds = () => intakes().map((r) => r.requestId).filter((id): id is string => id !== null);
   const trace = async (user: string, id: string) => (await service.trace(user, id, { after: 0, limit: 500 })).steps.map((s) => s.kind);
+  cleanups.push(async () => {
+    const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
+    try {
+      const active = db.query<{ user_id: string; request_id: string }, []>("SELECT r.user_id,r.request_id FROM personal_requests r JOIN personal_runtime_slots s USING(request_id) WHERE s.phase <> 'closed'").all();
+      for (const row of active) await service.cancelTask(row.user_id, row.request_id);
+      const end = Date.now() + 10_000;
+      while ((db.query("SELECT count(*) AS count FROM personal_runtime_slots WHERE phase <> 'closed'").get() as { count: number }).count) {
+        if (Date.now() > end) throw new Error("private-task fixture runtime closure not observed");
+        await Bun.sleep(10);
+      }
+      await service.drain();
+    } finally { db.close(); }
+  });
   return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, dispatcherFor, enabled, agent, admin, streamOps, live: live as typeof live };
 }
 

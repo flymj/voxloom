@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +14,7 @@ afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await s
 
 async function fixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-account-console-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
@@ -57,7 +58,7 @@ async function fixture() {
 
 test("private leaf console transport token is ephemeral rather than tool-readable", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-private-console-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, accountWorker: true });
   cleanups.push(() => host.stop());
   expect(host.token.length).toBeGreaterThanOrEqual(32);
@@ -260,7 +261,7 @@ test("full-capability agents and channels are independent and foreign IDs cannot
 
 test("platform-shared providers are visible and usable in account consoles but read-only and endpoint-masked", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-shared-console-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   writeFileSync(join(root, "provisions.json"), JSON.stringify({
     schemaVersion: 1,

@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // S2-E: agent_call to a remote A2A Agent, end to end. Real in-process RuntimeHost + PersonalToolsService + control store;
 // the model is scripted and the remote peer is a reference A2A server (SDK DefaultRequestHandler on Bun.serve).
 import { afterEach, expect, test } from "bun:test";
@@ -160,7 +161,7 @@ const callIdOf = (results: string[]): string => {
 
 async function fixture(options: { remotes: CallableAgent[]; token?: () => string | null; pollMs?: number; publicOrigin?: string | null; netResolve?: (hostname: string) => Promise<string[]> }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-a2a-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const created = registry.createAgent({ displayName: "Alpha", modelId: "fixture:model", instructions: `Be brief. ${MARK}` });
@@ -580,7 +581,7 @@ async function restartRig() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-a2a-restart-")));
   const control = PersonalControlStore.open(root, { isUserEnabled: () => true });
   const store = control.collaboration();
-  cleanups.push(() => { control.close(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { control.close(); removeAccountTestRoot(root); });
   const woken: string[] = [];
   const adapters: A2aCallAdapter[] = [];
   const adapter = (over: Partial<ConstructorParameters<typeof A2aCallAdapter>[0]> = {}) => {

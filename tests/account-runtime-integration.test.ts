@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
@@ -99,7 +100,7 @@ async function fixture() {
     workspaces?.close();
     registry?.close();
     const remaining = ownedWorkers(root).map((child) => child.pid);
-    if (remaining.length === 0) rmSync(root, { recursive: true, force: true });
+    if (remaining.length === 0) removeAccountTestRoot(root);
     expect(remaining, "No fixture child may survive cleanup").toEqual([]);
     expect(survivors.map((child) => child.pid), "Default managers must reap their own workers").toEqual([]);
     for (const result of results) if (result.status === "rejected") throw result.reason;

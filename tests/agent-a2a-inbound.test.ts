@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // S3-E: inbound A2A endpoint end to end. Real in-process RuntimeHost + PersonalToolsService + control store; the model and the
 // driver are scripted. The server is mounted on Bun.serve and driven by the SDK client over real HTTP/SSE.
 import { afterEach, expect, test } from "bun:test";
@@ -48,7 +49,7 @@ const toolCall = (name: string, args: Record<string, unknown>, id: string): llmG
 
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-a2a-inbound-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture:model", instructions: "Be brief. SECRET-INSTRUCTIONS" });
@@ -120,6 +121,7 @@ async function fixture() {
   host = await RuntimeHost.start({ paths, sessionStore: registry, modelGateway: gateway, personalExecution: inner.personalExecution, generalPersonalTools: inner.generalPersonalTools, hostCapabilities: inner.hostCapabilities ?? [] });
   cleanups.push(() => { hold.clear(); }, () => host!.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
+  installAccountTestPlugin(side, USER, "dws");
   const claim = side.claimProvider(USER, "dws", "auth");
   const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
   side.activateCandidate(claim, attempt, candidate.generation, identity, [{ id: "dws", ready: true, reason: null }]);

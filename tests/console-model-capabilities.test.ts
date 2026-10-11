@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "voxloom-model-capabilities-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, runtimeConfig: async (method, params) => {
     calls.push({ method, ...(params === undefined ? {} : { params }) });

@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 // Team pre-flight check (design 2026-10-10 §5): the pure checkTeam over supplied facts, then the service methods behind the
 // root routes (check, preview, limits) over in-memory team and directory fakes.
 import { afterEach, expect, test } from "bun:test";
@@ -119,7 +120,7 @@ test("warning: a coordinator of several enabled teams needs a selection on the o
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-team-check-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const env = { teams: [] as AgentTeam[], usable: [view(A, "lead", { maxTaskRuntimeSeconds: 3600 }), view(A, "analyst"), view(B, "shared")], readFails: false,
     limits: { maxChildrenPerTask: 5, maxDepth: 3 }, grantRefs: [] as unknown[] };
   const admission: TeamAdmissionDeps = {
@@ -196,7 +197,7 @@ test("preview refuses a moved revision with the current one, 404s an unknown tea
 
 test("without the team ports the methods are unavailable", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-team-check-bare-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const service = new PersonalToolsService({ platformRoot: root, isUserEnabled: () => true, resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }) });
   cleanups.push(() => service.close());
   await expect(service.checkTeam(A, randomUUID())).rejects.toMatchObject({ code: "UNAVAILABLE" });

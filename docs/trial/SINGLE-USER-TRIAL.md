@@ -10,7 +10,7 @@
 - 先读后写：先做只读任务；每一个写操作都会弹出确认卡，你批准才会执行，没有“一次授权、长期有效”。
 - 任务结果和个人操作记录只保存在内存里：重启 Console 后，已完成任务显示「结果在此会话中不可用」，正在执行的任务会失败（不会自动重试）。任务的执行轨迹保存在本机文件里，重启后仍可查看（见 11.1）。
 - Linux 没有沙箱后端：`VOXLOOM_PERSONAL_PROVIDER_SANDBOX=required` 在 Linux 上会显示未就绪（`dws_sandbox_unavailable`）。默认不加沙箱，DWS 以你的用户权限运行，只适合单用户。macOS 可选 Seatbelt 沙箱，本试用不要求。
-- a1 / acode 账号连接没有开放，页面上只有 DWS 能连接。
+- 内置 Aone / Code、GitHub 和钉钉 DWS 插件；本手册只验证 DWS。管理员统一提供插件包，用户在「个人资源」的「插件市场」为自己安装，再连接自己的账号。安装不等于授权成功。
 - 「演练模式」是一个可选的预演开关：个人任务照常经执行服务运行、照常弹确认卡，但个人操作只返回示例数据，写操作确认后也不执行；不连接 DWS，不读任何凭据。它证明执行服务、模型、任务页面和确认流程是通的，不证明 DWS 真实输出、真实登录、隔离边界或真实写入。真实试用必须关闭它。
 
 ## 1. 构建与安装最新版
@@ -172,14 +172,14 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 ✅ 执行服务链接目录：… 属主、属组与权限 0750 均正确。
 ✅ 管理员侧链接密钥文件：… 属主与权限正确（内容不会被读取或显示）。
 ⚠️ 执行服务会话在线：无法从命令行确认会话在线（…）。
-    修复：在 Console 打开「我的账号」…
+    修复：在 Console 检查执行服务状态…
 ✅ 隔离边界报告：边界报告有效。报告生成于 …
 ✅ DWS 二进制：… 已配置，哈希与 VOXLOOM_DWS_SHA256 一致。
 ✅ DWS 版本：DWS 1.0.62（commit 70323e14），与已验证版本一致。
 ✅ DWS 运行方式：未沙箱（默认）：DWS 以你的用户权限运行，只适合单用户试用。
 ✅ 共享模型：已下发 N 个共享模型（M 个提供方），…
 ⚠️ DWS 账号连接：还没有用户连接 DWS。
-    修复：通过预检后，在 Console 的「我的账号」连接 DWS（设备码登录并核对身份）。
+    修复：通过预检后，在 Console 的「个人资源」安装 DWS 插件，再连接账号并核对身份。
 ⚠️ 个人任务闸门：按以上检查，闸门应当开放；但无法从命令行确认执行服务会话在线，…
 
 可以开始单用户试用
@@ -189,7 +189,7 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 
 **健康安装上本来就会出现的 ⚠️**：
 
-1. 「执行服务会话在线」：命令行为避免被误当成执行服务，不做带密钥证明的握手，只能确认服务在运行且链接 socket 可连接。真正的确认在 Console 的「我的账号」：DWS 一行显示“dws：可用”说明会话在线且闸门开放；显示“dws：不可用（执行服务未在线）”说明执行服务会话不在线，重启执行服务；显示“dws：不可用（隔离边界未验证）”说明边界报告缺失或无效，重新运行边界验证（2.4 节）。
+1. 「执行服务会话在线」：命令行为避免被误当成执行服务，不做带密钥证明的握手，只能确认服务在运行且链接 socket 可连接。真正的执行可用性以 Console 中执行服务的在线状态及实际任务准入结果为准；插件显示「已安装」或「已连接」不能证明执行服务在线。服务离线时重启执行服务；边界报告缺失或无效时重新运行边界验证（2.4 节）。
 2. 「个人任务闸门」：它跟随上一项，只要会话那项是 ⚠️，闸门也是 ⚠️。
 
 另外「DWS 账号连接」在第 7 节连上之前也是 ⚠️；连接之后消失。「个人任务闸门」变为 ❌ 才意味着个人任务会返回 unavailable，并列出原因（执行服务、隔离边界、DWS、共享模型）。
@@ -235,8 +235,8 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 
 你会看到：
 
-- 首页、「我的任务」、「我的账号」顶部的「演练模式」横幅：任务只使用示例数据，不会连接 DWS，也不会执行任何真实操作；写操作仍需你逐次确认，确认后也只返回“未执行”回执。
-- 「我的账号」没有「连接账号」按钮，提示「演练模式下无需连接 DWS，也不会读取任何登录凭据。」
+- 首页和「我的任务」顶部的「演练模式」横幅：任务只使用示例数据，不会连接 DWS，也不会执行任何真实操作；写操作仍需你逐次确认，确认后也只返回“未执行”回执。
+- 演练任务使用示例账号与数据，无需真实 DWS 授权。插件市场中的账号连接是独立功能；预演时不要发起真实连接。
 - 任务和首页最近任务上有「演练」标记；读操作结果带「演练数据，非真实结果」，写操作回执是「演练：未执行任何真实操作」。
 - `console.err.log` 里有“VoxLoom 个人任务演练模式已开启”。
 - `voxloom trial check` 多一行「演练模式」（⚠️），结论变为“仅可演练，不能真实试用”或“演练模式已开启：任务不会执行任何真实操作。真实试用的条件已满足…”。
@@ -247,28 +247,24 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 
 前提：`voxloom trial check` 没有 ❌，演练模式已关闭，已用个人账号登录。
 
-1. 打开「我的账号」，找到「工作账号」里的 DWS 一行。应显示“运行方式：未沙箱运行”，不应有“未就绪：…”。
-2. 点「连接账号」。出现「连接钉钉 DWS」面板：设备用户码、「复制用户码」、「打开钉钉授权页」，以及倒计时“剩余 mm:ss”（最长 15 分钟）。面板里也会显示“运行方式：未沙箱运行”。
-3. 在钉钉授权页输入用户码并授权。页面自动更新为“已收到授权，正在核对身份…”，成功后提示「连接成功。」。
-4. 状态变为「已连接」，并显示姓名、组织和“身份：…”。**核对这是你本人和正确的企业**。不对就点「断开」。
-5. 「检查」：重新核对授权是否仍有效，并更新“检查于 …”。「更新」：重新走一遍连接。「断开」：确认后删除服务器上保存的 DWS 授权。授权中途可点「取消」。
+1. 打开「个人资源」→「插件市场」，找到钉钉 DWS，点「安装」。这只为当前用户启用插件，不会自动登录。若显示「仅说明 · 执行未就绪」或「依赖未就绪」，先由管理员按 `docs/plugins/README.md` 准备固定依赖并启用执行。
+2. 在「已安装」中打开 DWS 的「连接账号」或「管理」，再点「连接账号」。面板显示「等待你完成授权」、验证码和「打开授权页面」；按面板显示的截止时间完成验证。
+3. 在钉钉授权页输入验证码并授权。面板自动更新为「正在确认授权」，成功后显示「授权完成」。离开页面后可以返回继续，不需要重新发起登录。
+4. 账号状态变为「已连接」，面板显示账号名称和身份编号。**核对这是你本人和正确的账号**；不对就点「断开账号」。
+5. 「检查连接」重新核对授权；「重新连接」发起新的连接；「取消授权」终止本次授权。超时显示「授权已过期，请主动重新连接。」。卸载插件会停止插件使用，但保留已有授权；需要撤销授权时应单独「断开账号」。
 
-常见失败（页面只显示这句话，括号里是内部代码，回报问题时一并给出）：
+授权失败时，面板显示「授权未完成」及安全提示；未知诊断显示「暂不可用，请稍后重试或联系管理员。」。以下是管理员预检或日志中的原因码，用于定位问题，不是界面逐字提示：
 
-| 页面提示 | 代码 | 怎么办 |
+| 原因 | 代码 | 怎么办 |
 |---|---|---|
-| 「管理员尚未配置 DWS 程序」 | `dws_binary_unconfigured` | 第 3 节：配置路径和哈希，重载 Console |
-| 「DWS 程序文件不可用」 | `dws_binary_invalid` | 路径、权限或祖先目录不合规，见 3.2 |
-| 「DWS 程序校验不一致」 | `dws_binary_mismatch` | 文件被换过：重新计算哈希并更新 |
-| 「此平台暂不支持沙箱运行」 / 「沙箱设置无效」 | `dws_sandbox_unavailable` / `dws_sandbox_setting_invalid` | 去掉 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`（只接受空或 `required`，Linux 没有沙箱） |
-| 「授权目录不可用」 | `dws_credential_root_invalid` | 数据目录必须归你所有、不可被他人写、路径无符号链接 |
-| 「授权码被重新签发，已中止，请重新连接。」 | `dws_device_code_renewed` | 重新点连接，并及时授权 |
-| 「钉钉登录未成功，请重新连接。」 | `dws_login_failed` | 重试；反复失败附上 DWS 输出 |
-| 「无法识别授权提示，请重新连接。」 | `dws_prompt_invalid`、`dws_prompt_oversize`、`dws_prompt_missing` | DWS 输出与解析器不符，回报 |
-| 「无法读取登录身份，请重新连接。」 / 「无法确认登录身份，请重新连接。」 | `dws_profile_failed`、`dws_profile_unparsed`、`dws_profile_ambiguous`、`dws_identity_failed`、`dws_identity_unparsed` | 重试；反复失败回报 |
-| 「登录身份与预期不一致，请重新连接。」 | `dws_identity_mismatch` | 授权账号或企业不对，用正确账号重连 |
-| 「授权已过期，请重新连接。」 | `dws_auth_expired` | 超过 15 分钟没授权，或登录已失效；重连 |
-| 「授权目录异常，请联系管理员。」 / 「清理尚未完成，请联系管理员。」 | `dws_credential_dir_exists`、`dws_cleanup_pending` | 停 Console，运行 `voxloom personal recover`（见第 11 节） |
+| DWS 程序尚未配置、文件不可用或校验不一致 | `dws_binary_unconfigured`、`dws_binary_invalid`、`dws_binary_mismatch` | 检查第 3 节的路径、权限和哈希，并核对插件依赖绑定 |
+| 平台不支持沙箱或设置无效 | `dws_sandbox_unavailable`、`dws_sandbox_setting_invalid` | 检查 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`；只接受空或 `required`，Linux 没有该沙箱后端 |
+| 授权根目录不可用 | `dws_credential_root_invalid` | 检查数据目录属主、写权限和符号链接 |
+| 授权码重新签发或登录失败 | `dws_device_code_renewed`、`dws_login_failed` | 主动重新连接，并及时完成授权 |
+| 授权提示无法解析 | `dws_prompt_invalid`、`dws_prompt_oversize`、`dws_prompt_missing` | 核对 DWS 版本，提供脱敏诊断 |
+| 无法读取或确认身份 | `dws_profile_failed`、`dws_profile_unparsed`、`dws_profile_ambiguous`、`dws_identity_failed`、`dws_identity_unparsed` | 主动重连；反复失败时提供脱敏诊断 |
+| 身份不一致或授权过期 | `dws_identity_mismatch`、`dws_auth_expired` | 使用正确账号重新连接 |
+| 清理仍在进行 | `dws_cleanup_pending` | 等待当前操作结束；仍未恢复时由管理员按第 11 节检查 |
 
 任务执行中的 DWS 错误（不出现在连接页）：`dws_busy` 同一用户的 DWS 正被占用，稍后重试；`dws_not_ready` 执行时 DWS 未就绪；`dws_account_changed` 批准后账号被重连或撤销，旧批准作废；`dws_credentials_missing` 显示已连接但授权目录不存在，需重连；`dws_approval_required` 写操作没有有效确认；`dws_timeout` 读 45 秒、写 60 秒超时；`dws_output_unparsed` 退出码 0 但输出不是预期 JSON；`dws_exec_failed` 命令失败或被中断，写操作此时记为「结果未知」。
 
@@ -312,7 +308,7 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 - 不要让别人使用你机器上的个人账号功能，不开放多人。
 - 演练模式保持关闭（除非你在预演）。
 - 更新代码副本、改 plist 或改主目录权限之后，重新运行 `scripts/verify-agent-boundary.sh`，再运行 `voxloom trial check`；报告超过 30 天也要重跑。
-- 不用时可在「我的账号」点「断开」撤销 DWS 授权。
+- 不用时可在「个人资源」的 DWS 管理面板点「断开账号」撤销授权。
 
 ### 10.1 用钉钉测试通用 Agent（私有任务模式）
 
@@ -433,7 +429,7 @@ voxloom trial check                     # 其中「钉钉私有任务」一节�
 4. `voxloom --data-dir "$HOME/.voxloom" personal recover --user <你的账号 ID> --provider dws --dry-run`。账号 ID 在「我的账号」的“用户名：… · 账号 ID：…”。`--dry-run` 只读：不迁移、不使会话过期、不写任何行，只报告会释放或删除什么。若报 `store_needs_migration` 或 `store_unavailable`，先停掉 Console 再试。
 5. 如果问题涉及 DWS 输出，用 `bun scripts/dws-capture-sanitize.ts <原始目录> <脱敏目录>` 脱敏后再发送（见 `deploy/personal-providers/DWS-LIVE-CHECK.md` Part B）。
 
-什么时候用 `voxloom personal recover`（去掉 `--dry-run`）：连接或撤销异常中断后，账号页提示「授权目录异常，请联系管理员。」或「清理尚未完成，请联系管理员。」，撤销停在“撤销中”，且 dry-run 报 `would_recover`。必须先停 Console，用管理员本人运行：
+什么时候用 `voxloom personal recover`（去掉 `--dry-run`）：连接或断开异常中断后，账号持续显示「正在断开」，或诊断表明清理未完成，且 dry-run 报 `would_recover`。必须先停 Console，用管理员本人运行：
 
 ```bash
 launchctl bootout gui/$(id -u)/com.voxloom.console
@@ -469,6 +465,6 @@ DWS 前四步（设备码登录、profile list、get-self、auth status）的真
 | A7 | `todo +remind` 回执，钉钉里确实出现 | 第 9 节之后（会再建一条测试待办） |
 | A8 | 失效或撤销登录时 `auth status` / `get-self` 的退出码和措辞 | 最后做 |
 
-请在做完第 8、9 节后，按 DWS-LIVE-CHECK 的 Part A 步骤 5–8 在一次性目录里捕获（那里用独立的 DWS 配置目录和自己的设备码登录，不要碰 Vox 里的授权目录），用 Part B 脱敏，再把 `dws-capture-clean` 目录、脱敏汇总和该文件末尾填好的结果表一起发回。A8 要在钉钉里撤销授权或删除令牌，可能影响同一账号的其他登录，放在最后做，做完在「我的账号」检查是否需要重新连接。
+请在做完第 8、9 节后，按 DWS-LIVE-CHECK 的 Part A 步骤 5–8 在一次性目录里捕获（那里用独立的 DWS 配置目录和自己的设备码登录，不要碰 Vox 里的授权目录），用 Part B 脱敏，再把 `dws-capture-clean` 目录、脱敏汇总和该文件末尾填好的结果表一起发回。A8 要在钉钉里撤销授权或删除令牌，可能影响同一账号的其他登录，放在最后做，做完在「个人资源」的 DWS 管理面板检查是否需要重新连接。
 
 对应的解析器修改见 `deploy/personal-providers/LIVE-CAPTURE-MAP.md` 的“仍待捕获”。

@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
 async function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "voxloom-provider-sync-")); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const root = mkdtempSync(join(tmpdir(), "voxloom-provider-sync-")); cleanups.push(() => removeAccountTestRoot(root));
   const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const plan = { provider_id: "p", status: "confirmation_required", sync_token: "a".repeat(64), models: [{ model_id: "p:new", upstream_model: "new", label: "New", imported: true }], missing_models: [{ model_id: "p:old", upstream_model: "old", label: "Old" }], removed_model_ids: [] };
   const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, runtimeConfig: async (method, params) => {

@@ -1,6 +1,7 @@
+import { removeAccountTestRoot } from "../helpers/plugin-account.ts";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AdminService } from "../../src/admin/admin-service.ts";
@@ -94,7 +95,7 @@ test("real HTTP nonempty Registry installations support knowledge editing confir
       expect(h.page.node.querySelectorAll("button").some((control: any) => control.textContent === "导入静态副本" || control.textContent.startsWith("编辑 HTTP"))).toBe(false);
     }
     expect(responses.every(response => response.status < 400)).toBe(true);
-  } finally { h?.dispose(); if (host) await host.stop(); workspaces?.close(); registry?.close(); rmSync(root, { recursive: true, force: true }); }
+  } finally { h?.dispose(); if (host) await host.stop(); workspaces?.close(); registry?.close(); removeAccountTestRoot(root); }
 });
 for (const verb of ["confirm", "reject"]) test("successful " + verb + " closes the clean pending editor", async () => {
   let state = "pending";

@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ afterEach(async () => {
   for (const item of fixtures.splice(0)) {
     await item.stop();
     item.registry.close();
-    rmSync(item.root, { recursive: true, force: true });
+    removeAccountTestRoot(item.root);
   }
 });
 

@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +17,7 @@ afterEach(async () => {
 function open() {
   const root = mkdtempSync(join(tmpdir(), "voxloom-groups-"));
   const registry = Registry.open(join(root, "registry.db"));
-  cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { registry.close(); removeAccountTestRoot(root); });
   return registry;
 }
 
@@ -106,7 +107,7 @@ test("console: bearer reaches groups, session cookie is refused", async () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-groups-console-"));
   const paths = resolvePaths(root);
   const console = await startAdminConsole({ paths, port: 0, token: "operator-fixture-token" });
-  cleanups.push(async () => { await console.stop(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(async () => { await console.stop(); removeAccountTestRoot(root); });
   const bearer = { authorization: "Bearer operator-fixture-token", origin: console.origin, "content-type": "application/json" };
   expect((await fetch(`${console.origin}/api/admin/v1/groups`, { headers: bearer })).status).toBe(200);
   const registry = Registry.open(paths.registryDb);
@@ -125,7 +126,7 @@ async function grantFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-grants-api-")));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
-  cleanups.push(() => { registry.close(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { registry.close(); removeAccountTestRoot(root); });
   const owner = await user(registry, "owner"), member = await user(registry, "member");
   mkdirSync(join(root, "users", owner), { recursive: true });
   const tenant = Registry.open(join(root, "users", owner, "registry.sqlite")); cleanups.push(() => tenant.close());

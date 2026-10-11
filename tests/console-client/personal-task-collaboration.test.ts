@@ -209,9 +209,9 @@ describe("协作：深链接与子任务操作", () => {
     tab(h, "协作").click(); await flush();
     const boxes = cls(h, "collab-pending");
     expect(boxes[1].textContent).toContain("搜索文档");
-    expect(boxes[2].querySelectorAll("a").some((a: any) => a.getAttribute("href") === "#account")).toBe(true);
-    boxes[2].querySelectorAll("a").find((a: any) => a.getAttribute("href") === "#account").click();
-    expect(h.navigations).toEqual(["#account"]);
+    expect(boxes[2].querySelectorAll("a").some((a: any) => a.getAttribute("href") === "#personal/accounts")).toBe(true);
+    boxes[2].querySelectorAll("a").find((a: any) => a.getAttribute("href") === "#personal/accounts").click();
+    expect(h.navigations).toEqual(["#personal/accounts"]);
     boxes[1].querySelectorAll("button").find((b: any) => b.textContent === "批准").click(); await flush();
     expect(writes(h).map((c: any) => [c.path, c.options.body])).toEqual([[childPath(child2, "/approvals/" + approvalId), { expectedRevision: 7, decision: "approve" }]]);
     h.dispose();

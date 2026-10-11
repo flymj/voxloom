@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,7 +30,7 @@ async function fixture() {
     }
   });
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-managed-gateway-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "parent"));
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());

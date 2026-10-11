@@ -36,13 +36,15 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { createNativeAccountRuntime } from "../src/accounts/personal-tools/native-account-runtime.ts";
-import { NativeAccountLifecycle, parseNativeIdentity, parseGithubPrompt } from "../src/accounts/personal-tools/native-account-auth.ts";
+import { NativeAccountLifecycle } from "../src/accounts/personal-tools/native-account-auth.ts";
+import { parseA1Identity } from "../plugins/a1/auth/adapter.ts";
+import { parseGithubIdentity, parseGithubCode } from "../plugins/github/auth/adapter.ts";
 
 test("native identity and device prompts accept provider evidence without treating login text as identity", () => {
-  expect(parseNativeIdentity("a1", '{"emp_id":"181906","name":"Fixture"}')).toMatchObject({ subjectId: "181906", displayName: "Fixture" });
-  expect(parseNativeIdentity("github", '{"id":123,"login":"fixture"}')).toMatchObject({ subjectId: "123", displayName: "fixture" });
-  expect(() => parseNativeIdentity("github", '{"success":true}')).toThrow();
-  expect(parseGithubPrompt('! First copy your one-time code: ABCD-1234')).toMatchObject({ kind: "github_device", userCode: "ABCD-1234" });
+  expect(parseA1Identity('{"emp_id":"181906","name":"Fixture"}')).toMatchObject({ subjectId: "181906", displayName: "Fixture" });
+  expect(parseGithubIdentity('{"id":123,"login":"fixture"}')).toMatchObject({ subjectId: "123", displayName: "fixture" });
+  expect(() => parseGithubIdentity('{"success":true}')).toThrow();
+  expect(parseGithubCode('! First copy your one-time code: ABCD-1234')).toBe("ABCD-1234");
 });
 
 async function nativeFixture(provider: "a1" | "github", script: string) {

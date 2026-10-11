@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { buildFixture } from "./helpers/isolated-build.ts";
 import { Database } from "bun:sqlite";
@@ -39,11 +40,13 @@ beforeAll(async () => {
   writeFileSync(c, `#include <unistd.h>\n#include <fcntl.h>\n#include <signal.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\nextern char **environ;\nint main(int argc,char **argv){write(2,"fixture-C-enter\\n",16);int bound=getdtablesize();fprintf(stderr,"fixture-C-limit:%d\\n",bound);fflush(stderr);int extra=0,envc=0;for(int fd=3;fd<getdtablesize();fd++)if(fcntl(fd,F_GETFD)>=0)extra++;write(2,"fixture-C-scanned\\n",18);for(char **e=environ;*e;e++)envc++;char b;int eof=read(0,&b,1)==0;char cwd[4096];getcwd(cwd,sizeof(cwd));char temporary[4096];int count=snprintf(temporary,sizeof(temporary),"%s.tmp",argv[1]);if(count<0||count>=sizeof(temporary))return 74;FILE *f=fopen(temporary,"w");if(!f)return 74;int wrote=fprintf(f,"{\\"pid\\":%d,\\"extra\\":%d,\\"envc\\":%d,\\"eof\\":%d,\\"synthetic\\":%d,\\"cwd\\":\\"%s\\"}",getpid(),extra,envc,eof,getenv("SYNTHETIC_ONLY")&&!strcmp(getenv("SYNTHETIC_ONLY"),"present"),cwd);usleep(50000);int closed=fclose(f);if(wrote<0||closed!=0||rename(temporary,argv[1])!=0)return 74;signal(SIGTERM,SIG_IGN);puts("synthetic-running");fflush(stdout);while(access(argv[2],F_OK)!=0)usleep(10000);return 0;}\n`);
   const cc = Bun.spawnSync(["/usr/bin/clang", c, "-o", consumer], { env: { PATH: "/usr/bin:/bin", LANG: "C" }, stdout: "pipe", stderr: "pipe" });
   expect(cc.exitCode, cc.stderr.toString()).toBe(0);
-  const harness = `import { PersonalControlStore } from ${JSON.stringify(join(project, "src/accounts/personal-tools/control-store.ts"))};
+  const harness = `import { installAccountTestPlugin } from ${JSON.stringify(join(project, "tests/helpers/plugin-account.ts"))};
+import { PersonalControlStore } from ${JSON.stringify(join(project, "src/accounts/personal-tools/control-store.ts"))};
 import { PersonalProcessHost } from ${JSON.stringify(join(project, "src/accounts/personal-tools/process-host.ts"))};
 import { appendFileSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 export async function runCli(args: string[]) {
  const [work,consumer,mode] = args; writeFileSync(work+"/parent-phase","cli-entered"); const store=PersonalControlStore.open(work!,{isUserEnabled:()=>true});
+ installAccountTestPlugin(store,"11111111-1111-4111-8111-111111111111","dws");
  const claim=store.claimProvider("11111111-1111-4111-8111-111111111111","dws","auth");
  const runId="synthetic-entry";const {generation}=store.beginCandidate(claim,runId);const intent=store.armCandidate(claim,runId,generation);
  const controller=new AbortController();
@@ -72,7 +75,7 @@ export async function runCli(args: string[]) {
   expect(result.success, result.logs.join("\n")).toBe(true);
   renameSync(built, compiled);
 }, 60000);
-afterAll(() => { if (root) rmSync(root, { recursive: true, force: true }); });
+afterAll(() => { if (root) removeAccountTestRoot(root); });
 
 describe("actual Vox source and relocated compiled supervision (credential-free fixtures)", () => {
   test.skipIf(!supported).each(["source", "compiled"] as const)("%s: normal, abort and parent death reap consumer and guardian without private inheritance", async (mode) => {

@@ -22,7 +22,7 @@ function open(path: string, enabled = () => true) {
 function fixture() {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "personal-claims-test-"))); roots.push(path);
   let enabled = true;
-  const store = open(path, () => enabled);installAccountTestPlugin(store,A,"a1");
+  const store = open(path, () => enabled);installAccountTestPlugin(store,A,"a1"); installAccountTestPlugin(store,A,"dws"); installAccountTestPlugin(store,B,"dws");
   return { path, store, disable: () => { enabled = false; } };
 }
 function inspect<T>(path: string, fn: (db: Database) => T): T {
@@ -307,7 +307,7 @@ describe("atomic arm and synchronous spawn gate", () => {
     inspect(path, (db) => expect(db.query("SELECT * FROM personal_approvals WHERE approval_id=?").get(approval.approvalId)).toEqual(before));
   });
 
-  test.each(["reserved", "armed", "spawned"])("revoking closed task A does not poison the reused %s claim for task B", (phase) => {
+  test.each(["reserved", "armed", "spawned"])("revoking closed task A does not poison the fresh %s claim for task B", (phase) => {
     const { store, path } = fixture(); const taskA = operation(store);
     const intentA = taskA.arm();
     store.startClaimedProcess(intentA, randomUUID, NOW); store.acknowledgeClaimClosed(intentA);
@@ -320,7 +320,9 @@ describe("atomic arm and synchronous spawn gate", () => {
       { callId: "call-b", actionId: "dws.todo.self.create", arguments: { title: "NEXT_BODY" } }, NOW);
     const approvalB = store.createApproval(A, taskB.requestId, opB.operationId, runtimeB, NOW);
     store.approve(A, taskB.requestId, approvalB.approvalId, approvalB.revision, NOW);
-    const armB = () => store.armOperation(taskA.claim, taskB.requestId, opB.operationId, runtimeB, opB.revision, approvalB.approvalId, NOW);
+    store.releaseClaim(taskA.claim);
+    const claimB = store.claimProvider(A, "dws", "operation", NOW);
+    const armB = () => store.armOperation(claimB, taskB.requestId, opB.operationId, runtimeB, opB.revision, approvalB.approvalId, NOW);
     let intentB = phase === "reserved" ? undefined : armB();
     let starts = 0;
     const startB = () => { starts++; return randomUUID(); };
@@ -340,8 +342,8 @@ describe("atomic arm and synchronous spawn gate", () => {
     expect(store.readClaimAuthority(intentB!)).toBe("cancel");
     denied(() => store.startClaimedProcess(intentB!, startB, NOW));
     expect(starts).toBe(1);
-    denied(() => store.releaseClaim(taskA.claim));
-    store.acknowledgeClaimClosed(intentB!); store.releaseClaim(taskA.claim);
+    denied(() => store.releaseClaim(claimB));
+    store.acknowledgeClaimClosed(intentB!); store.releaseClaim(claimB);
   });
 
   test("start wins under the same SQLite gate; reads cannot observe their own uncommitted spawn", () => {

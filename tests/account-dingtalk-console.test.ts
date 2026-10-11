@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await s
 
 test("the real console keeps the full binding lifecycle in the platform account store", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-binding-console-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root, {});
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());

@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
@@ -13,7 +14,7 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 function roots() {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "personal-console-root-")));
-  cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(base));
   const canonical = join(base, "platform"), alias = join(base, "configured-platform");
   mkdirSync(canonical, { mode: 0o700 }); symlinkSync(canonical, alias);
   return { canonical, alias };
@@ -32,6 +33,7 @@ test("normal console resolves trusted configured root alias for cached personal 
   const store = PersonalControlStore.open(canonical, { isUserEnabled: id => accounts.getUser(id)?.enabled === true });
   cleanups.push(() => store.close());
   // Synthetic cached identity fixture; does not perform or claim live DWS authentication.
+  installAccountTestPlugin(store, session.user.userId, "dws");
   const claim = store.claimProvider(session.user.userId, "dws", "auth"), attempt = crypto.randomUUID();
   const candidate = store.beginCandidate(claim, attempt);
   store.activateCandidate(claim, attempt, candidate.generation,
@@ -45,14 +47,14 @@ test("normal console resolves trusted configured root alias for cached personal 
   expect(JSON.parse(body)).toEqual([
     { provider: "a1", generation: 0, state: "not_connected", identity: null, checkedAt: null,
       capabilities: [{ id: "a1", ready: false, reason: "not_connected" }, { id: "acode", ready: false, reason: "not_connected" }],
-      runtime: { runMode: "unsandboxed", ready: false, reason: "a1_binary_unconfigured" } },
+      runtime: { runMode: "unsandboxed", ready: true, reason: null } },
     { provider: "dws", generation: 1, state: "connected", identity: { subjectId: "synthetic-caller", displayName: "Cached caller", organizationId: null }, checkedAt: expect.any(Number),
       capabilities: [{ id: "dws", ready: false, reason: "personal_executor_unavailable" }], // cached ready, but no executor session: the gate holds readiness back
-      // console-server wires the DWS provider runtime; without a configured binary it is shown as not ready, with the reason only.
-      runtime: { runMode: "unsandboxed", ready: false, reason: "dws_binary_unconfigured" } },
+      // The explicit fixture deployment is ready; the missing executor still holds account capability readiness back.
+      runtime: { runMode: "unsandboxed", ready: true, reason: null } },
     { provider: "github", generation: 0, state: "not_connected", identity: null, checkedAt: null,
       capabilities: [{ id: "github", ready: false, reason: "not_connected" }],
-      runtime: { runMode: "unsandboxed", ready: false, reason: "github_binary_unconfigured" } },
+      runtime: { runMode: "unsandboxed", ready: true, reason: null } },
   ]);
   expect(body).not.toContain(canonical); expect(body).not.toContain(alias);
   expect(realpathSync(join(alias, "control/personal-tools.sqlite"))).toBe(join(canonical, "control/personal-tools.sqlite"));

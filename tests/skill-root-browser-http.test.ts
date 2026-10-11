@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +20,7 @@ afterEach(async () => {
 });
 async function fixture(accountWorker = false) {
   delete process.env.VOXLOOM_ACCOUNT_WORKER; delete process.env.VOXLOOM_PLATFORM_ROOT; delete process.env.VOXLOOM_SHARED_SKILL_ROOTS;
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "vox-root-browser-"))); cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "vox-root-browser-"))); cleanups.push(() => removeAccountTestRoot(base));
   const home = join(base, "home"), paths = resolvePaths(join(home, "private-data"), {}), projects = join(paths.root, "projects"), outside = join(base, "outside");
   for (const path of [home, projects, outside]) mkdirSync(path, { recursive: true }); process.env.HOME = home;
   const host = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0, token: "browse-token-0123456789", accountWorker, runtimeConfig: async () => ({}) }); cleanups.push(host.stop);

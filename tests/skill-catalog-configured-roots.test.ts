@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ afterEach(async () => {
 });
 function fixture() {
   delete process.env.VOXLOOM_ACCOUNT_WORKER; delete process.env.VOXLOOM_PLATFORM_ROOT; delete process.env.VOXLOOM_SHARED_SKILL_ROOTS;
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "vox-cfg-roots-"))); cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "vox-cfg-roots-"))); cleanups.push(() => removeAccountTestRoot(base));
   process.env.HOME = join(base, "home"); mkdirSync(process.env.HOME);
   const paths = resolvePaths(join(base, "data"), {}); mkdirSync(paths.root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());

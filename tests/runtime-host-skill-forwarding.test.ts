@@ -105,7 +105,7 @@ test("an ordinary Agent without self-management grants can load builtin product 
   expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain("host_skills.install");
 });
 
-test("skills=[] can load connected-account docs and a GitHub resource without a deployed provider bundle", async () => {
+test("skills=[] can load common account docs but cannot read an uninstalled GitHub resource", async () => {
   const f = setup({ providerSkills: false });
   const requests: llmGateway.ModelRequest[] = [];
   const gateway: llmGateway.ModelGateway = { async *astream(request) {
@@ -131,11 +131,9 @@ test("skills=[] can load connected-account docs and a GitHub resource without a 
   expect({ status: result.status, error: result.errorText }).toEqual({ status: "completed", error: "" });
   const replies = toolResults(requests);
   expect(replies).toHaveLength(2);
-  expect(replies.every(reply => reply.status === "completed")).toBe(true);
-  expect(replies[1].output).toMatchObject({
-    qualified_skill_id: "voxloom-connected-accounts", path: "references/github.md", truncated: false,
-  });
-  expect(replies[1].output.content).toContain("gh ");
+  expect(replies[0].status).toBe("completed");
+  expect(replies[1].status).toBe("failed");
+  expect(JSON.stringify(replies[1])).not.toContain("gh ");
   expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain("host_skills.install");
 });
 

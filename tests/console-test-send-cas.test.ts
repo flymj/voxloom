@@ -1,3 +1,4 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,7 +30,7 @@ function expectations(snapshot: { revision: number; secretGeneration?: number; c
 
 function fixture(feishuSmoke?: ConstructorParameters<typeof AdminService>[0]["feishuSmoke"]) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-test-send-cas-"));
-  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanup.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
   const workspaces = new WorkspaceManager(paths.workspacesDir);

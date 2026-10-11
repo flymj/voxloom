@@ -173,18 +173,21 @@ test("cancel while waiting for approval ends the run as cancelled with zero driv
   expect((await f.service.task(A, id)).status).toBe("cancelled");
 }, 60_000);
 
-test("account not connected: waiting_for_account, then connect + resume proceeds; stale resume conflicts", async () => {
+test("an uncaptured account denies the original run; connecting requires a fresh admission", async () => {
   const f = await fixture({ connect: [] });
   const created = await f.service.createTask(A, f.input());
   const id = created.request.requestId;
-  const waiting = await f.until(id, (v) => v.status === "waiting_for_account");
+  const waiting = await f.until(id, (v) => v.status === "completed");
+  expect(f.driverCalls).toHaveLength(0);
+  expect(JSON.stringify(await f.service.trace(A, id, { after: 0, limit: 500 }))).toContain("personal_authority_changed");
   await expect(f.service.resumeTask(A, id, waiting.request.revision)).rejects.toMatchObject({ code: "CONFLICT" }); // nothing to bind yet
   f.connect("a1");
   await expect(f.service.resumeTask(A, id, waiting.request.revision + 5)).rejects.toMatchObject({ code: "CONFLICT" });
   await expect(f.service.resumeTask(B, id, waiting.request.revision)).rejects.toMatchObject({ code: "NOT_FOUND" });
   const current = await f.service.task(A, id);
-  await f.service.resumeTask(A, id, current.request.revision);
-  await f.until(id, (v) => v.status === "completed");
+  await expect(f.service.resumeTask(A, id, current.request.revision)).rejects.toMatchObject({ code: "CONFLICT" });
+  const fresh = await f.service.createTask(A, f.input());
+  await f.until(fresh.request.requestId, (v) => v.status === "completed");
   expect(f.driverCalls).toHaveLength(1);
 }, 60_000);
 
