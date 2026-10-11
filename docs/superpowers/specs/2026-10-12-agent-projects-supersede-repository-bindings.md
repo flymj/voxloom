@@ -1,6 +1,7 @@
 ---
 status: draft-for-review
 date: 2026-10-12
+revised: 2026-10-12 第二稿，按用户反馈改为"统一项目克隆 + 每个请求一个 worktree + 以发起人身份提交"，删除按会话的长期根与串行点
 code-baseline: 6b8d8b5 (origin/main；含 2026-10-11 的 Agent 工作目录第一阶段)
 supersedes: 会话级代码仓库绑定（coding-workspace / conversation bind --repositories / installation rebind）
 related: 2026-10-11-agent-workspace-directories-design.md
@@ -23,7 +24,7 @@ related: 2026-10-11-agent-workspace-directories-design.md
 
 1. **项目属于 Agent，不属于会话。** 谁来对话不改变 Agent 能碰哪些代码；会话最多只能收窄（只读 / 关闭），不能扩大。
 2. **仓库来自远端 URL。** 本地目录只是克隆结果或缓存。管理员登记服务器路径的入口保留给确实在本机的目录（`path` 项目），不再是主路径。
-3. **一次运行一个隔离的写根。** 多个会话、定时任务、后台任务共用一个 Agent 时，各自在自己的会话目录或 git worktree 里写，共享只发生在远端（push / PR）和 Agent 自己 `git fetch`。
+3. **一个 Agent 一份项目克隆，一个请求一个 worktree。** 群聊里多个人共用一个 Agent 时，项目只有一份规范克隆；每个请求在自己的 worktree 和分支上工作，以发起人的身份提交；共享只发生在远端（push / PR）和宿主对规范克隆的 fetch。
 4. **权限门不变。** 写入只在账号沙箱激活或账号确认无沙箱写入时生效；agent shell 不继承宿主密钥。这些是 P0 已经落地的规则，本稿不改。
 
 ## 3. 数据模型
@@ -49,13 +50,12 @@ type AgentProject =
 
 ```
 agent-homes/<agentId>/
-  projects/<name>/            # git 项目的规范克隆（canonical clone）；运行时只读
-  sessions/<scope>/           # 每个写运行的隔离根（见 §5）
-  sessions/<scope>/<name>/    # 规范克隆派生的 git worktree
-  scratch/                    # 保留给 Agent 自用（home 条目的直接落点）
+  projects/<name>/              # git 项目的规范克隆（统一的一份）；运行时只读，只由宿主 fetch
+  runs/<requestId>/             # 每个请求的工作区：默认 cwd（非项目文件、临时产物）
+  runs/<requestId>/<name>/      # 该请求为项目 <name> 开的 git worktree
 ```
 
-`home` 条目对运行暴露的是 `sessions/<scope>/`（而不是 `agent-homes/<agentId>/` 本身），这是 P0 之后的行为变化，见 §5。
+`home` 条目对运行暴露的是 `runs/<requestId>/`（而不是 `agent-homes/<agentId>/` 本身），这是 P0 之后的行为变化，见 §5。
 
 ### 3.3 会话级收窄
 
@@ -85,7 +85,7 @@ agent-homes/<agentId>/
 - **路径披露**：`PublicPathPolicy` 的根从绑定的工作区根改为 Agent 项目根集合（规范克隆与会话根都算），`discloseCodePaths` 语义不变。对用户只显示项目名和相对路径。
 - **git 凭据**：本稿不解决私有仓库凭据。P1 只保证公开 HTTPS/SSH 可达仓库（账号 worker 内没有 `~/.ssh`、没有 credential helper，这是现状）。后续另立设计：把凭据放进个人资源 / 凭证库，通过 `GIT_ASKPASS` 辅助进程按需读取，不进 shell 环境。
 
-## 5. 并发
+## 5. 并发与提交身份
 
 ### 5.1 现状
 
@@ -96,50 +96,54 @@ agent-homes/<agentId>/
 
 也就是说 P0 之后，"多个会话共用一个 Agent 的 home"确实会互相踩，绑定模型只是因为"各会话各绑各的"而偶然回避了它。
 
-### 5.2 设计：按运行作用域隔离，不靠锁串行
+### 5.2 设计：统一克隆，每个请求一个 worktree
 
-每个写运行有一个**作用域**，决定它的会话根：
+**请求**（request）= 一次需要写权限的运行：一条前台消息触发的会话运行、一个后台编程任务、一次定时任务执行。`requestId` 取对应的 inboxId / taskId / jobId。
 
-| 运行 | scope | 会话根 |
-| --- | --- | --- |
-| 前台对话 | `c-<installationId 前 12 位>` | `sessions/c-xxxx/` |
-| 定时任务（`workspaceWrite`） | `r-<routineId 前 12 位>` | `sessions/r-xxxx/` |
-| 后台编程任务 | `t-<taskId 前 12 位>` | `sessions/t-xxxx/`（任务结束后保留供回看，`workspace purge` 可清） |
-| 个人任务 | 不变（执行器自己的 per-run 目录） | — |
+宿主在提交运行前组装 repository scope：
 
-运行的 repository scope 由宿主在提交前组装：
+1. **规范克隆**：对作用域内每个 `git` 项目，保证 `projects/<name>/` 存在（首次 `git clone --filter=blob:none`，之后按 §5.4 的节奏 `git fetch`）。更新时持 `projects/<name>.lock` 文件锁；运行永远不直接看到规范克隆。
+2. **请求工作区**：`mkdir -p runs/<requestId>/`（0700），作为默认 cwd，对应 `home` 条目。
+3. **worktree**：为默认项目立即执行 `git worktree add runs/<requestId>/<name> -b vox/<requester>/<requestId 前 8 位> <ref 或远端 HEAD>`；作用域里的其它 git 项目通过宿主能力 `project.checkout(name[, branch])` 按需创建（同样落在 `runs/<requestId>/<name>`），避免每个请求预开 16 个 worktree。运行看到的成员是这些 worktree，access 按配置。
+4. **续做**：请求默认从远端 HEAD 开新分支。用户要"接着上次改"时，Agent 调 `project.checkout(name, branch)` 把已有分支（例如上一条消息产生的 `vox/alice/1a2b3c4d`）检出到本请求自己的 worktree；一个分支同一时刻只允许一个 worktree 检出（git 本身的约束），冲突时宿主返回「该分支正被另一请求使用」。
+5. **path 项目**：无法 worktree，仍直接暴露原路径；`read_write` 时取仓库租约（复用 `coding_repository_integration_leases`，identity 为根的 realpath），被占用时对话运行等待至多 60 s，超时回复「项目 X 正被另一个运行使用，请稍后再试」；定时任务在该次运行里把该项目降为只读并写入说明。
+6. **合并**：不自动合并回规范克隆。写回远端由 Agent `git push`（Runtime `local_git` 的 push 走冻结的远端别名）或建 PR；规范克隆只由宿主 fetch 更新。后台编程任务现有的子任务 worktree 合并逻辑不变，它合并的是请求 worktree 内部的子 worktree。
 
-1. **默认根** = 会话根（`home` 条目映射到这里）。Agent 在这里 clone、建文件、跑命令，互不干扰。
-2. **git 项目**：宿主保证 `projects/<name>/` 存在（首次 `git clone --filter=blob:none`，之后 `git fetch`，在宿主侧持 `projects/<name>` 文件锁完成），然后为这个 scope 创建或复用 worktree `sessions/<scope>/<name>/`，分支 `vox/<scope>`，起点 `ref` 或远端 HEAD。运行看到的成员是这个 worktree，access 按配置；规范克隆本身不暴露。
-3. **path 项目**：无法 worktree，仍直接暴露原路径；`read_write` 时取仓库租约（复用 `coding_repository_integration_leases`，identity 为根的 realpath），租约被占用时对话运行等待至多 60 s，超时回复「项目 X 正被另一个运行使用，请稍后再试」而不是排队无限等；定时任务在该次运行里把该项目降为只读并写入说明。
-4. **合并**：不自动合并回规范克隆。写回远端由 Agent 自己 `git push`（Runtime `local_git` 的 push 走冻结的远端别名）或建 PR；规范克隆只由宿主 fetch 更新。后台编程任务现有的子任务 worktree 合并逻辑不变，它合并的是任务 worktree 内部的子 worktree。
+因为每个请求都有自己的 worktree 和分支，前台 lane 不需要新增串行点：同一群里两个人、同一个人连发两条，都是并行的独立请求。唯一的锁是规范克隆的 fetch 锁和 `path` 项目的租约。
 
-同一会话内两个发送者仍共用 `sessions/c-xxxx/`：lane 已按发送者并行，这里改为**写运行按 scope 串行**——`#foregroundLanes` 的 key 在运行请求写权限时改用 scope 而不是 scope+sender；只读运行维持按发送者并行。这是唯一新增的串行点，范围是一个会话，不是整个 Agent。
+### 5.3 提交身份
 
-### 5.3 会话根的生命周期
+每个写运行的 git 提交以**发起人**的身份记录，不是 Agent 的：
 
-- 创建：首次写运行时 `mkdir -p`，0700。
-- 保留：对话与定时任务的会话根长期保留（它就是 Agent 在这个会话里的"桌面"）；任务会话根按任务保留策略处理。
-- 清理：`voxloom workspace purge --agent ID [--scope S]` 扩展到 `sessions/`；Console Agent 详情显示会话根数量与占用。磁盘配额不在本稿范围，列为开放问题。
-- Runtime 会话：`repositoryRootDigest` 覆盖会话根 + worktree 成员，项目配置变化或 `ref` 变化自然旋转会话；绑定纪元（`binding_epoch`）在 P2 后只由 `workspace_access` 变化推进。
+- 宿主按发起人解析 `GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL / GIT_COMMITTER_NAME / GIT_COMMITTER_EMAIL`，通过 Runtime 的运行级环境覆盖注入（managed process 的 `environment` 覆盖，不进账号 worker 的全局环境）。
+- 解析顺序：(1) 账号配置的 git 身份（`我的账号` 新增「代码提交身份」：姓名、邮箱；CLI `my account git-identity set`）；(2) 没有配置时用账号显示名 + `<userId>@users.voxloom.invalid`；(3) 钉钉/飞书群成员若已绑定账号（`account_dingtalk_bindings`）走 (1)/(2)，未绑定用发送者显示名 + `<senderId>@<provider>.voxloom.invalid`；(4) 定时任务用创建者身份，操作员创建的用 Agent 名 + `<agentId>@agents.voxloom.invalid`。
+- 提交信息末尾由宿主要求 Agent 附一行 `Requested-by: <显示名> via VoxLoom <provider>`（instructions 规则，不强制改写提交）。
+- **推送凭据**（用发起人自己的账号 push）不在本稿：P1 只能推送到账号 worker 环境本身可达的远端（公开仓库、或宿主配置的部署密钥），每个用户自己的 token 由后续的凭据设计（个人资源 + `GIT_ASKPASS` 辅助进程）补上。分支名里带发起人，是为了那时能直接按人授权。
+
+### 5.4 生命周期
+
+- `runs/<requestId>/` 在运行结束后保留（供回看、续做、push），默认保留 14 天或最多 50 个请求（先到为准），超出时按最后使用时间清理未推送提示后再删；分支不删（在规范克隆里仍可见）。阈值放 settings（`agentRunRetention`）。
+- `voxloom workspace purge --agent ID [--request ID]` 与 Console Agent 详情里的「清理请求工作区」入口。
+- 规范克隆 fetch：写运行前若距上次 fetch ≥ 10 分钟则 fetch（后台任务总是 fetch）；`agent workspace sync` 手动触发。
+- Runtime 会话：`repositoryRootDigest` 覆盖请求工作区 + worktree 成员，因此每个请求天然是新的 Runtime 会话；前台的"同一会话复用 Runtime 会话"只对只读运行保留。绑定纪元（`binding_epoch`）在 P2 后只由 `workspace_access` 变化推进。
 
 ## 6. 运行接线
 
 ### 6.1 前台对话
 
-`dispatcher` 不再区分"绑了仓库 / 没绑"。统一流程：取 Agent 项目 → `workspaceWriteDecision` → 会话收窄 → `prepareRunScope(scope)`（§5.2）→ 提交。`conversationRunAuthority` 的 `codingWorkspaceRoot` 入参删除；`hasCoding && 绑定 ≤ 1` 的条件删除。
+`dispatcher` 不再区分"绑了仓库 / 没绑"。统一流程：取 Agent 项目 → `workspaceWriteDecision` → 会话收窄 → 只读则沿用现有会话根；需要写则 `prepareRequestScope(requestId, requester)`（§5.2、§5.3）→ 提交。`conversationRunAuthority` 的 `codingWorkspaceRoot` 入参删除；`hasCoding && 绑定 ≤ 1` 的条件删除。
 
 ### 6.2 后台编程任务
 
 - `admitForIntake` 的 `codingWorkspace / repositories / defaultRepositoryId` 改为 `projects`（来自 Agent 项目，经收窄）与 `defaultProjectId`。
 - 冻结的权限快照 `FrozenCodingRepositoryPermission` 字段语义：`codingWorkspaceId ← 项目 id`（`agent-home` / `git-<name>` / `dir-<hash>`），`codingWorkspaceRevision ← Agent 修订`，`rootDigest ← 规范克隆（git）或路径（path）的 realpath 摘要`，`bindingId/bindingRevision ← ""/0`。任务运行时复核：Agent 修订未变、项目仍存在、access 未收窄；否则按现有"绑定失效"路径失败。
-- `resolveTaskRepositories` 的输出改为任务 scope 的 worktree 成员；任务租约只对 `path` 项目保留。
+- `resolveTaskRepositories` 的输出改为该任务请求工作区里的 worktree 成员；任务租约只对 `path` 项目保留。
 - `coding-event-import`、projection verify/repair 跟随字段语义，不改表。
 - Aerie 执行器维持单根：它只拿默认项目的 worktree 作为 `cwd`，`repositories` 仍被拒绝（现状）。
 
 ### 6.3 定时任务
 
-`workspaceWrite` 为真时按 §5.2 的 `r-` scope 组装；为假时维持只读的池分配运行。P0 的"写入未生效说明"保留。
+`workspaceWrite` 为真时按 §5.2 以 `jobId` 为请求组装，提交身份按 §5.3 (4)；为假时维持只读的池分配运行。P0 的"写入未生效说明"保留。
 
 ### 6.4 Intake
 
@@ -150,7 +154,11 @@ agent-homes/<agentId>/
 
 ### 6.5 Workbench / 个人任务
 
-Workbench 右栏显示项目列表 + 当前会话根（`sessions/c-xxxx`）+ 生效权限与原因；`source: "bindings"` 分支删除。个人任务不变。
+Workbench 右栏显示项目列表、生效权限与原因，以及最近一次请求的工作区与分支名；`source: "bindings"` 分支删除。个人任务不变。
+
+### 6.6 宿主能力 `project.*`
+
+新增一个 host capability provider（与 `group_memory`、`robot_push`、`routine` 同机制）：`project.list`（作用域内项目、是否已检出、分支）、`project.checkout(name, branch?)`（在本请求工作区创建 worktree，返回路径）、`project.status(name)`（分支、未推送提交数）。只在写运行里挂载；不提供合并或删除分支。
 
 ## 7. 迁移
 
@@ -184,7 +192,7 @@ P1 和 P2 之间至少隔一个发布，让管理员先在 `agent show` 里核�
 
 - Agent 配置「工作目录」区更名「项目」：表格列为 名称/来源（默认目录 · git URL · 本机路径）、权限、默认；「添加」有两种：git URL（必填 URL、可选名称与分支）和本机路径。状态行显示规范克隆是否已就绪、最近 fetch 时间、worktree 数。
 - 会话（安装）编辑器：仓库选择删除，替换为一个三态「项目访问」（继承 / 只读 / 关闭）。
-- Agent 详情：「项目」与「会话根」两行；「写入状态」沿用。
+- Agent 详情：「项目」「最近请求工作区」两行；「写入状态」沿用。「我的账号」新增「代码提交身份」。
 - Workbench：§6.5。
 - CLI（保留 `agent workspace` 组名，避免 P0 刚上线就改名）：
 
@@ -195,7 +203,8 @@ voxloom agent workspace list --agent ID            # 增加 clone 状态、会�
 voxloom agent workspace sync --agent ID [--name NAME]   # 宿主侧 fetch 规范克隆，不进运行
 voxloom agent workspace migrate-preview --agent ID      # 只读，P1 提供，P2 的迁移按此执行
 voxloom installation workspace-access --installation ID --mode inherit|read_only|off --expected-revision N
-voxloom workspace purge --agent ID [--scope S]
+voxloom my account git-identity show|set --name NAME --email EMAIL       # 发起人提交身份（§5.3）
+voxloom workspace purge --agent ID [--request ID]
 ```
 
 ack 键沿用 `workspaceDirectories+:<name|path>` 等。`conversation bind`/`installation rebind` 的 `--coding-workspace`/`--repositories` 在 P1 打印 deprecated 警告，P2 报错。
@@ -204,30 +213,30 @@ ack 键沿用 `workspaceDirectories+:<name|path>` 等。`conversation bind`/`ins
 
 P1 分片（每片一个提交，Fable 审、Sonnet 实现）：
 
-1. 模型：`git` 项目条目、规范化、`installations.workspace_access` 与收窄计算、`agent workspace add --git`、迁移预览。
-2. 运行根：`prepareRunScope`（会话根、规范克隆 fetch 锁、worktree 创建/复用、path 租约与等待）、写运行按 scope 串行；dispatcher / scheduler / task-runner 接入；Aerie 单根。
+1. 模型：`git` 项目条目、规范化、`installations.workspace_access` 与收窄计算、账号 git 身份、`agent workspace add --git`、迁移预览。
+2. 请求工作区：`prepareRequestScope`（规范克隆 clone/fetch 与锁、`runs/<requestId>` 与默认项目 worktree、发起人身份环境覆盖、path 租约与等待）、`project.*` 宿主能力、保留/清理；dispatcher / scheduler / task-runner 接入；Aerie 单根。
 3. Intake 简化与提示词；后台任务快照字段语义；projection verify 跟随。
 4. Console / Workbench / CLI 其余部分与文档、deprecated 警告。
 
 验收（自动化）：
 
-- 两个发送者在同一群里同时请求写：串行执行，各自结果落在同一会话根，不冲突。
-- 两个会话共用一个 Agent 的同一个 git 项目：各自 worktree、各自分支，规范克隆内容不变。
+- 两个发送者在同一群里同时请求写同一个 git 项目：并行执行，各自 worktree 与 `vox/<requester>/…` 分支，提交 author 分别是两人的身份，规范克隆内容不变。
+- 同一个人连发两条请求：两个请求工作区；第二条用 `project.checkout(name, 上一分支)` 续做时在新 worktree 里检出同一分支，第一条仍在运行时得到「分支正被使用」。
 - `path` 项目被另一运行占用：对话 60 s 内等到或得到明确回复；定时任务降为只读并说明。
 - 绑定迁移预览与 v64 迁移：单绑定、多绑定、只读绑定、禁用工作区、非 local Agent、超过 16 条，六种情况的结果与报告。
 - 旧 CLI 命令在 P1 的警告、P2 的错误与 `--json` 形状。
 - 现有的 coding task 测试在字段语义改变后仍通过（`tests/coding-*`、`multi-repository-intake` 改为多项目）。
 
-手工（box）：flymj-runner 配置一个 git 项目，Workbench 两个浏览器会话同时提交修改请求，确认各自 worktree 与分支；再用 `installation workspace-access read_only` 验证收窄。
+手工（box）：flymj-runner 配置一个公开 git 项目，Workbench 以 flymj 连发两条修改请求，确认 `runs/<id>/<name>` 各自的分支和提交 author 为 flymj 的账号身份；再用 `installation workspace-access read_only` 验证收窄。
 
 ## 10. 风险与开放问题
 
-- **磁盘**：每个会话一个 worktree，长期会堆积；需要配额或按最近使用清理，本稿只给出 purge 入口。
-- **私有仓库**：P1 不可用，见 §4；这是实际使用里最先会碰到的墙，需要紧接着做凭据设计。
+- **磁盘**：每个请求一个工作区和 worktree，比按会话更快堆积；§5.4 的保留策略（14 天 / 50 个）是初值，要按 box 实测调。
+- **私有仓库与按人推送**：P1 只能提交，推送受限于 worker 环境可达的远端；按发起人账号推送需要凭据设计紧随其后（§5.3）。
 - **Aerie**：仍单根，多项目下只拿默认项目；若 Aerie 用户多，需要 Aerie 侧支持 repository scope。
-- **非 git 的 `path` 项目**只能靠租约串行，这是绑定模型遗留的形态，迁移后应鼓励改成 git 项目。
 - **运行中任务跨越迁移**：发布说明要求先清空运行中任务；否则这些任务在复核时失败并需要重新发起。
-- **规范克隆 fetch 时机**：每次写运行前 fetch 会拖慢首响应；拟 fetch 间隔 ≥ 10 分钟并允许 `sync` 手动触发，具体阈值待实测。
+- **规范克隆 fetch 时机**：§5.4 的 10 分钟是初值；大仓库首次 `clone --filter=blob:none` 的耗时要在首响应里向用户说明。
+- **非 git 项目**（`path`）无法 per-request 隔离，只能租约串行；迁移后鼓励改成 git 项目。
 
 ## 11. 当前代码依据（origin/main 6b8d8b5）
 
