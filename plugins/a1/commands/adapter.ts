@@ -1,8 +1,9 @@
 import { join } from 'node:path';
 import type { PluginCommandAdapter } from '../../../src/plugins/command-host.ts';
-import { browserEnvironment, privateDirectory, launch } from '../../shared/command-utils.ts';
+import { assertCommandArguments, browserEnvironment, privateDirectory, launch } from '../../shared/command-utils.ts';
 export function createCommandAdapter(): PluginCommandAdapter {
     return { async prepare(ctx, argv) {
+            assertCommandArguments(argv);
             if (ctx.launchScope.purpose === 'command' && argv[0] === 'auth' && !['whoami', 'status'].includes(argv[1] ?? ''))
                 throw Error('a1_auth_managed_in_accounts');
             const path = join(ctx.launchScope.credentialRoot, 'a1');

@@ -1,6 +1,15 @@
 import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PluginCommandContext } from '../../src/plugins/command-host.ts';
+// Package policy remains enforced when a caller bypasses the legacy native transport.
+const forbiddenArguments = new Set(['--profile', '--yes', '--config', '-y', '--assume-yes', '--no-confirm', '--skip-confirm', '--auto-confirm']);
+export function assertCommandArguments(argv: readonly string[], allowAuthProfile = false): void {
+    for (const arg of argv) {
+        const flag = arg.split('=', 1)[0]!;
+        if (forbiddenArguments.has(flag) && !(allowAuthProfile && flag === '--profile'))
+            throw Error('native_cli_arg_forbidden');
+    }
+}
 export function privateDirectory(path: string) { try {
     mkdirSync(path, { mode: 0o700 });
 }
