@@ -11,7 +11,8 @@ const base: SelfContextInput = {
 test("owner section names identity, model, effort, skills, resources and source", () => {
   const text = selfContextSection(base);
   expect(text).toContain("关于你自己");
-  for (const part of ["Mine", "agent-1", "4", "genius.model", "high", "alpha-skill", "beta-skill", "DWS/a1", "web"]) expect(text).toContain(part);
+  expect(text).not.toContain("DWS/a1");
+  for (const part of ["Mine", "agent-1", "4", "genius.model", "high", "alpha-skill", "beta-skill", "web"]) expect(text).toContain(part);
   expect(text).toContain("由你的使用者拥有");
   expect(text).toContain("2");
   expect(text).toMatch(/知识库/);

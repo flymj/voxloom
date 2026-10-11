@@ -39,11 +39,13 @@ function runtimeFixture(store: PersonalControlStore, userId: string, requestId: 
   const request = store.bindReservedRuntime(claim, connection, ids, NOW);
   return { request, assignment: store.assertRuntimeConnection(claim, connection).assignment };
 }
-function fixture(connected = true) {
+function fixture(connected: boolean | "dws" = true) {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "personal-operations-test-"))); roots.push(path);
   const disabled = new Set<string>();
   const store = PersonalControlStore.open(path, { isUserEnabled: (id) => !disabled.has(id) }); stores.push(store);
-  if (connected) { connect(store, "a1"); connect(store, "dws"); }
+  installAccountTestPlugin(store,A,"a1"); installAccountTestPlugin(store,A,"dws");
+  if (connected === true) { connect(store, "a1"); connect(store, "dws"); }
+  else if (connected === "dws") connect(store,"dws");
   const value = input(); const admitted = store.admitRequest(A, value, NOW);
   const runtime = runtimeFixture(store, A, admitted.requestId);
   expect(runtime.assignment).toEqual(assignment);
@@ -85,13 +87,13 @@ describe("per-call operation admission", () => {
 
   test("revoking a previously null provider blocks first pin and new calls, but Runtime can wait", () => {
     const { store, request, value } = fixture(false);
-    const op = store.registerOperation(A, request.requestId, assignment, write, NOW);
+    safeError(() => store.registerOperation(A, request.requestId, assignment, write, NOW));
     const unassigned = store.admitRequest(A, input(), NOW);
     const account = connect(store, "dws"); store.beginRevoke(A, "dws", NOW);
     safeError(() => store.bindRequestAccount(A, request.requestId, request.revision, "dws", account.generation));
     expect(runtimeFixture(store, A, unassigned.requestId, { runtimeRunId: "new-runtime", executionRunId: "new-execution" }).assignment.processGeneration).toBe(1);
     safeError(() => store.registerOperation(A, request.requestId, assignment, { ...write, callId: "new" }, NOW));
-    expect(store.registerOperation(A, request.requestId, assignment, write, NOW)).toEqual(op);
+    safeError(() => store.registerOperation(A, request.requestId, assignment, write, NOW));
     expect(store.admitRequest(A, value, NOW)).toEqual(request);
   });
 
@@ -220,19 +222,15 @@ describe("per-call operation admission", () => {
     safeError(() => store.registerOperation(A, restricted.requestId, otherAssignment, write, NOW));
   });
 
-  test("null provider operations wait until explicit pin CAS, updating only unreleased operations", () => {
+  test("captured-null provider remains refused after login and explicit pin CAS", () => {
     const { store, request } = fixture(false);
-    const op = store.registerOperation(A, request.requestId, assignment, write, NOW);
-    expect(op.bindingGeneration).toBeNull();
-    safeError(() => store.assertOperationActive(A, request.requestId, op.operationId, assignment));
-    safeError(() => store.createApproval(A, request.requestId, op.operationId, assignment, NOW));
-    safeError(() => store.releaseOperation(A, request.requestId, op.operationId, assignment, op.revision, null, NOW));
+    const snapshot=store.snapshots().get(request.requestId);
+    safeError(() => store.registerOperation(A, request.requestId, assignment, write, NOW));
     const account = connect(store, "dws");
-    safeError(() => store.assertOperationActive(A, request.requestId, op.operationId, assignment));
     store.bindRequestAccount(A, request.requestId, request.revision, "dws", account.generation);
-    const ready = store.assertOperationActive(A, request.requestId, op.operationId, assignment);
-    expect(ready).toMatchObject({ bindingGeneration: account.generation, revision: op.revision + 1 });
-    expect(store.registerOperation(A, request.requestId, assignment, write, NOW).revision).toBe(ready.revision);
+    safeError(() => store.registerOperation(A, request.requestId, assignment, write, NOW));
+    expect(store.snapshots().get(request.requestId)).toEqual(snapshot);
+    expect(store.countReleasedOperations(A,request.requestId)).toBe(0);
   });
 
   test("same identity reconnect updates only unreleased provider ops, not consumed approvals or other providers", () => {
@@ -261,8 +259,8 @@ describe("per-call operation admission", () => {
   });
 
   test("a1 first pin or revalidation does not invalidate an approved DWS operation", () => {
-    const { store, request } = fixture(false); const dws = connect(store, "dws");
-    let current = store.bindRequestAccount(A, request.requestId, request.revision, "dws", dws.generation);
+    const { store, request } = fixture("dws");
+    let current = request;
     const w = store.registerOperation(A, request.requestId, assignment, write, NOW);
     const approval = store.createApproval(A, request.requestId, w.operationId, assignment, NOW);
     store.approve(A, request.requestId, approval.approvalId, approval.revision, NOW);

@@ -351,65 +351,21 @@ describe("parent port: held approval", () => {
 });
 
 describe("parent port: account readiness", () => {
-  test("an unpinned account holds as waiting_for_account until bind and wake", async () => {
-    const f = fixture({ connected: false });
-    const decided = { value: null as unknown };
-    const promise = f.port.authorize(f.binding, f.ctx("read-1"), READ, "pre").then((d) => { decided.value = d; return d; });
-    await flush();
-    expect(decided.value).toBeNull();
-    expect(f.parent.waiters.pending(f.requestId)).toBe("waiting_for_account");
-    f.parent.waiters.wake(f.requestId); await flush();
-    expect(decided.value).toBeNull(); // still unbound: re-evaluates and holds again
-    expect(f.parent.waiters.pending(f.requestId)).toBe("waiting_for_account");
-    let request = f.store.readRequest(A, f.requestId);
-    for (const p of ["a1", "dws"] as const) { const account = connect(f.store, p); request = f.store.bindRequestAccount(A, f.requestId, request.revision, p, account.generation); }
+  test("later login cannot add captured plugin or account authority to an old run", async () => {
+    const events:string[]=[];
+    const f=fixture({connected:false,hooks:{onHold:()=>events.push("hold"),onHoldEnd:()=>events.push("end")}});
+    expect((await f.port.authorize(f.binding,f.ctx("read"),READ,"pre")).status).toBe("deny");
+    let request=f.store.readRequest(A,f.requestId);
+    const account=connect(f.store,"a1");f.store.bindRequestAccount(A,f.requestId,request.revision,"a1",account.generation);
     f.parent.waiters.wake(f.requestId);
-    expect((await promise).status).toBe("allow");
-    expect(f.parent.waiters.pending(f.requestId)).toBeNull();
-    expect((await f.port.authorize(f.binding, f.ctx("read-1"), READ, "post")).status).toBe("allow");
+    for(const phase of ["pre","post","replay"] as const)expect((await f.port.authorize(f.binding,f.ctx("read"),READ,phase)).status).toBe("deny");
+    expect((await collect(f.port.execute(f.binding,f.invocation("read"),READ)))[0]?.kind).toBe("failed");
+    expect(events).toEqual([]);expect(f.calls).toEqual([]);expect(f.parent.waiters.pending(f.requestId)).toBeNull();
   });
-  test("onHold and onHoldEnd report a hold starting and the last hold of a request ending (the agent_call child signal)", async () => {
-    const events: string[] = [];
-    const f = fixture({ connected: false, hooks: { onHold: ({ kind }) => { events.push(`hold:${kind}`); }, onHoldEnd: () => { events.push("end"); } } });
-    const promise = f.port.authorize(f.binding, f.ctx("read-1"), READ, "pre");
-    await flush();
-    expect(events).toEqual(["hold:waiting_for_account"]);
-    let request = f.store.readRequest(A, f.requestId);
-    for (const p of ["a1", "dws"] as const) { const account = connect(f.store, p); request = f.store.bindRequestAccount(A, f.requestId, request.revision, p, account.generation); }
-    f.parent.waiters.wake(f.requestId);
-    expect((await promise).status).toBe("allow");
-    expect(events).toEqual(["hold:waiting_for_account", "end"]);
-  });
-  test("a disconnected account holds until it is connected again and the pin is revalidated", async () => {
-    const f = fixture();
-    f.store.beginRevoke(A, "a1", NOW);
-    const decided = { value: null as unknown };
-    const promise = f.port.authorize(f.binding, f.ctx("read-1"), READ, "pre").then((d) => { decided.value = d; return d; });
-    await flush();
-    expect(decided.value).toBeNull();
-    expect(f.parent.waiters.pending(f.requestId)).toBe("waiting_for_account");
-    f.controller.abort();
-    expect(await promise).toEqual({ status: "deny", code: "personal_authorization_aborted" });
-    expect(f.calls.length).toBe(0);
-  });
-  test("an account hold settles on revoke without the driver", async () => {
-    const f = fixture({ connected: false });
-    const promise = f.port.authorize(f.binding, f.ctx("read-1"), READ, "pre");
-    await flush();
-    f.store.revokeRequest(A, f.requestId, NOW);
-    f.parent.waiters.rejectAll(f.requestId, "personal_request_revoked");
-    expect(await promise).toEqual({ status: "deny", code: "personal_request_revoked" });
-    expect(f.parent.waiters.pending(f.requestId)).toBeNull();
-    expect(f.calls.length).toBe(0);
-  });
-  test("an unpinned account never lets post or execute through", async () => {
-    const f = fixture({ connected: false });
-    const promise = f.port.authorize(f.binding, f.ctx("read-1"), READ, "pre");
-    await flush();
-    expect(await f.port.authorize(f.binding, f.ctx("read-1"), READ, "post")).toEqual({ status: "deny", code: "personal_operation_unknown" });
-    expect((await collect(f.port.execute(f.binding, f.invocation("read-1"), READ)))[0]?.kind).toBe("failed");
-    expect(f.calls.length).toBe(0);
-    f.controller.abort(); await promise;
+  test("disconnect refuses before account hold and driver",async()=>{
+    const f=fixture();f.store.beginRevoke(A,"a1",NOW);
+    expect((await f.port.authorize(f.binding,f.ctx("read"),READ,"pre")).status).toBe("deny");
+    expect(f.parent.waiters.pending(f.requestId)).toBeNull();expect(f.calls).toEqual([]);
   });
 });
 
@@ -429,4 +385,17 @@ describe("parent port: leakage", () => {
     expect(joined).not.toContain(digest);
     expect(joined).not.toContain("WI-1");
   });
+});
+
+test("captured-null or missing plugin authority refuses before holding even after login",async()=>{
+ const f=fixture({connected:false});
+ const pending=f.port.authorize(f.binding,f.ctx("no-capture"),READ,"pre");
+ await flush();expect(f.parent.waiters.pending(f.requestId)).toBeNull();
+ f.controller.abort();expect((await pending).status).toBe("deny");expect(f.calls).toEqual([]);
+});
+test("uninstall gates personal actions pre/post/replay and execution before the driver",async()=>{
+ const f=fixture();expect((await f.port.authorize(f.binding,f.ctx("stale"),READ,"pre")).status).toBe("allow");
+ const row=f.store.installations().get(A,"a1");f.store.installations().setInstalled(A,"a1",{installed:false,expectedRevision:row.revision,idempotencyKey:"remove"});
+ for(const phase of ["pre","post","replay"] as const)expect((await f.port.authorize(f.binding,f.ctx("stale"),READ,phase)).status).toBe("deny");
+ expect((await collect(f.port.execute(f.binding,f.invocation("stale"),READ)))[0]?.kind).toBe("failed");expect(f.calls).toEqual([]);expect(f.parent.waiters.pending(f.requestId)).toBeNull();
 });

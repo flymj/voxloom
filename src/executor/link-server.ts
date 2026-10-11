@@ -775,7 +775,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       codes: ["personal_binding_invalid", "personal_native_cli_failed"],
       async handler(p, ctx) {
         const entry = lookup(session, p.runRef);
-        if (!entry || entry.refused || entry.bound === null) throw new Error("personal_binding_invalid");
+        if (!entry || entry.refused || entry.bound === null) throw new Error("personal_native_cli_failed");
         // A plugin-aware run must use its captured binding route, even if the executor calls the old RPC.
         if (entry.plugins !== null) throw new Error("personal_native_cli_failed");
         if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new Error("personal_native_cli_failed");
@@ -784,7 +784,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           const result = await options.nativeCli({ runRef: p.runRef }, p.cli, p.argv, { signal: ctx.signal });
           return linkSchemas.nativeCliResult.parse(result);
         } catch (error) {
-          if (error instanceof Error && (error.message === "personal_binding_invalid" || error.message === "personal_native_cli_failed")) throw error;
+          if (error instanceof Error && error.message === "personal_native_cli_failed") throw error;
           throw new Error("personal_native_cli_failed");
         }
       },

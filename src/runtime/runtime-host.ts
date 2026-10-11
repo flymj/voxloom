@@ -1,3 +1,4 @@
+import { preparedPluginSkillSnapshot, pluginSkillIndex, readRunPluginResource } from "../skills/plugin-skills.ts";
 import { preflightPluginSkillScope } from "../skills/plugin-skill-projection.ts";
 import type { PreparedPluginRunResources } from "../executor/plugin-resources.ts";
 import { Database } from "bun:sqlite";
@@ -23,7 +24,7 @@ import type { TelemetrySource } from "../telemetry/store.ts";
 import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
-import { mergeDefaultProviderScope, resolveDefaultProviderSkillRootsForRoot } from "../skills/default-provider-skills.ts";
+import { mergeDefaultProviderScope } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { RobotPushBroker, robotPushInstruction } from "../notify/robot-push-broker.ts";
@@ -719,11 +720,10 @@ export class RuntimeHost implements CodingRuntimePort {
     { url: string; enabled: boolean; probedAt: number }
   >();
   readonly #previousPackRoots: string | undefined;
-  readonly #chatCompletions = new Map<string, { cancelled: boolean }>();
+  readonly #chatCompletions = new Map<string, { cancelled: boolean; controller:AbortController }>();
   #chatCompletionDb: Database | null = null;
   #telemetry: RuntimeTelemetry | null = null;
   #completionTelemetry: CompletionTelemetry | null = null;
-  #providerSkillsDeploymentWarning: string | null = null;
   #closed = false;
   /** Test seams for the L4 race windows (plan 2.9/2.10 B1-a fixtures). */
   onSelectSession?: ((correlationId: string) => void) | undefined;
@@ -1338,7 +1338,8 @@ export class RuntimeHost implements CodingRuntimePort {
     };
     let completion = load();
     if (completion.input_digest !== inputDigest) throw new Error("Chat completion received different input for an existing run");
-    const state = { cancelled: false };
+    const state = { cancelled: false, controller:new AbortController() };
+    const pluginDocuments=input.pluginResources===undefined?null:preparedPluginSkillSnapshot(input.pluginResources);
     this.#chatCompletions.set(runtimeRunId, state);
     const emit = async (event: RuntimeOutputEvent): Promise<void> => {
       if (event.sequence > afterSequence) await options.onOutput?.(event);
@@ -1375,7 +1376,9 @@ export class RuntimeHost implements CodingRuntimePort {
             systemPrompt: [...resolveMemorySlot(input.instructions, []), commonAgentAwareness({
               mode: "chat", modelId: input.modelId, revision: input.instructionRevision,
             })].join("\n\n"),
-            skills: builtinSkillIndex(), read: readBuiltinSkill,
+            skills: [...builtinSkillIndex(),...(pluginDocuments===null?[]:pluginSkillIndex(pluginDocuments))],
+            signal:state.controller.signal,
+            read:(name,path="SKILL.md",signal)=>name.includes(":") ? pluginDocuments===null?null:readRunPluginResource(pluginDocuments,name,path,signal===undefined?{}:{signal}) : readBuiltinSkill(name,path),
             onDelta: remember, cancelled: () => state.cancelled || this.#closed,
             complete: async ({ systemPrompt, round, onDelta }) => {
               const requestId = round === 0 ? runtimeRunId : `${runtimeRunId}:builtin:${round}`;
@@ -1720,7 +1723,7 @@ export class RuntimeHost implements CodingRuntimePort {
       // The public completion RPC has no abort signal. Suppress its output
       // locally; provider computation may finish after cancellation.
       const state = this.#chatCompletions.get(input.runtimeRunId);
-      if (state !== undefined) state.cancelled = true;
+      if (state !== undefined) {state.cancelled = true;state.controller.abort();}
       return;
     }
     await this.#dispatchResult("runtime.coding.cancel_run", {
@@ -1756,6 +1759,7 @@ export class RuntimeHost implements CodingRuntimePort {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    for(const state of this.#chatCompletions.values())state.controller.abort();
     try {
       for (const serverId of [...this.#externalKnowledgeServers.keys()]) await this.releaseExternalKnowledge(serverId);
       try { await this.#completionTelemetry?.close(); }
@@ -2060,7 +2064,7 @@ export class RuntimeHost implements CodingRuntimePort {
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     let skillScope = mergeDefaultProviderScope(
       hostSkillScopeRoots(this.#paths.root),
-      [...customSkillScope.roots, ...this.#defaultProviderSkillRoots()],
+      customSkillScope.roots,
     );
     if(input.pluginResources!==undefined) {
       const expectedIds=input.pluginResources.transfers.flatMap(p=>p.skillIds);
@@ -2291,26 +2295,6 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.agentId === undefined || input.hostSkillBinding.subject_id !== input.agentId ||
       input.hostSkillBinding.subject_revision !== input.instructionRevision) throw runtimeContractError("Host Skill binding does not match the Agent identity");
     return input.hostSkillBinding;
-  }
-
-  /**
-   * The pinned default provider skill bundle is a deployment concern. A missing or
-   * incomplete bundle is reported explicitly (once per distinct problem) but must not
-   * circuit-break runs that do not depend on it; runs proceed with the custom scope only.
-   */
-  #defaultProviderSkillRoots(): string[] {
-    try {
-      const roots = resolveDefaultProviderSkillRootsForRoot(this.#paths.root);
-      this.#providerSkillsDeploymentWarning = null;
-      return roots;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (this.#providerSkillsDeploymentWarning !== message) {
-        this.#providerSkillsDeploymentWarning = message;
-        console.warn(`VoxLoom default provider skills unavailable: ${message}`);
-      }
-      return [];
-    }
   }
 
   #hostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {

@@ -184,6 +184,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
       if (ctx.deadlineAt !== null && clock() >= ctx.deadlineAt) return deny("personal_deadline_exceeded");
       if (records.get(ref) !== record) return deny("personal_run_ended");
       if (isRevoked(record)) return deny("personal_request_revoked");
+      try {store.assertRunActionGrant(record.userId,record.requestId,action.actionId as PersonalActionId);}catch{return deny("personal_authority_changed");}
       if (!accountReady(record, action.actionId as PersonalActionId)) {
         const outcome = holdOutcome(await hold(ref, record.requestId, "waiting_for_account", ctx.signal, ctx.deadlineAt, null));
         if (outcome) return outcome;
@@ -219,6 +220,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
 
   /** post and replay: re-read only. Never holds, never creates an approval, never releases. */
   function recheck(record: RunRecord, ctx: Parameters<PersonalExecutionPort["authorize"]>[1], action: PersonalAction, phase: "post" | "replay"): PersonalAuthorityDecision {
+    try {store.assertRunActionGrant(record.userId,record.requestId,action.actionId as PersonalActionId);}catch{return deny("personal_authority_changed");}
     const call = record.calls.get(ctx.callId);
     if (!call || call.actionId !== action.actionId) return deny("personal_operation_unknown");
     if (isRevoked(record)) return deny("personal_request_revoked");
@@ -260,6 +262,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
       const found = lookup(binding, ctx);
       if (!found) { yield failed("personal_binding_invalid"); return; }
       const { record } = found;
+      try {store.assertRunActionGrant(record.userId,record.requestId,action.actionId as PersonalActionId);}catch{yield failed("personal_authority_changed");return;}
       const call = record.calls.get(ctx.callId);
       if (!call || call.actionId !== action.actionId) { yield failed("personal_operation_unknown"); return; }
       if (record.executed.has(call.operationId)) { yield failed("personal_operation_already_executed"); return; }

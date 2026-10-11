@@ -822,12 +822,12 @@ describe("personal native CLI bridge", () => {
     const executor = await connectReady(server, dir);
     const { runRef } = await server.dispatchRun(dispatchArgs());
     await expect(executor.channel.call("personal.nativeCli", { runRef, cli: "dws", argv: ["agents", "list"] }))
-      .rejects.toMatchObject({ code: "personal_binding_invalid" });
+      .rejects.toMatchObject({ code: "personal_native_cli_failed" });
     await executor.channel.call("personal.bindRun", { runRef, ...IDS });
     expect(await executor.channel.call("personal.nativeCli", { runRef, cli: "dws", argv: ["agents", "list"] })).toEqual(wire);
     expect(seen).toEqual([{ run: { runRef }, cli: "dws", argv: ["agents", "list"] }]);
     await expect(executor.channel.call("personal.nativeCli", { runRef: "nope", cli: "dws", argv: [] }))
-      .rejects.toMatchObject({ code: "personal_binding_invalid" });
+      .rejects.toMatchObject({ code: "personal_native_cli_failed" });
     expect(seen).toHaveLength(1);
   });
   test("a parent without nativeCli fails closed with personal_native_cli_failed", async () => {

@@ -39,7 +39,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
   if (mode === "external") return [
     ...commonRules,
     "调用方 VoxLoom 的本机技能、目录和操作权限不会随任务消息传递；以当前执行环境提供的工具和授权为准。接收方可使用自己的授权能力，不继承调用方权限。",
-    "调用方的产品配置细节由调用方宿主查阅内置说明后提供；此消息没有提供本机文档加载器、真实配置值或自管理工具。",
+    "未在接收执行器确认准备的插件资料不可读、命令不可执行。调用方的产品配置细节由调用方宿主查阅内置说明后提供；此消息没有提供本机文档加载器、真实配置值或自管理工具。",
   ].join("\n");
 
   const entries = mode === "chat" ? [] : managementEntries(input);
@@ -52,12 +52,12 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
     ...(mode === "runtime" && input.hostSkillBinding !== undefined ? [input.skillSources === "git"
       ? "本轮技能来源仅支持 HTTPS/SSH Git；调用方本地路径不可达。"
       : "技能来源、准备目录和版本以当前技能管理工具回执为准；不要猜测其他账号或执行器的路径。"] : []),
-    "处理钉钉（DWS）、a1/acode、GitHub 或插件使用问题时，先查阅 voxloom-connected-accounts 及对应资料；插件中的用户技能仍按当前 Agent 已启用的选择加载。",
+    "处理钉钉（DWS）、a1/acode、GitHub 或插件使用问题时，先查阅 voxloom-connected-accounts 及对应资料；已安装插件的资料由宿主按本轮安装快照独立提供，使用 pluginId:skillName 限定名称，不占 Agent 自选技能。",
     "可读说明不代表账号已连接、凭证已提供或执行入口可用；实际状态和入口以宿主本轮明确提供的快照及工具回执为准，不从技能名或安装状态推断。",
     "内置产品说明（仅内部按需读取，不出现在用户的安装/启用技能列表）：",
     ...builtinSkillIndex().map(skill => `- ${skill.name}：${skill.description}`),
     mode === "chat"
-      ? "本轮为工具隔离的 Chat：可按宿主提供的只读文档协议查阅上述说明，不能执行定时、安装、配置、账号命令或任意文件读取；本轮未提供个人账号状态。"
+      ? "本轮为工具隔离的 Chat：可按宿主提供的只读文档协议查阅上述说明，不能执行定时、安装、配置、账号命令或任意文件读取；个人插件状态只以宿主明确提供的本轮快照为准；匿名对话没有个人插件状态。"
       : "遇到产品配置目录、配置项含义、能力介绍、定时任务或技能生效问题，使用 skill.load 加载对应内置技能，再按其中索引用 skill.read_resource 读取所需资料；无关问题无需加载。",
     "内置说明提供产品规则，不代表当前部署的真实配置。真实配置值、资源和权限以宿主明确提供的状态及工具回执为准；不主动泄露内部路径、账号信息、凭证或向用户叙述内部加载过程。",
   ].join("\n");

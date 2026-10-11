@@ -1,3 +1,4 @@
+import type { PluginAwareness } from "../../skills/plugin-skills.ts";
 /**
  * Host-generated self-knowledge of a personal run: the `关于你自己` instruction section and the `describe` projection.
  * Pure. Never includes account ids, connection scopes, message ids or filesystem paths.
@@ -48,6 +49,7 @@ export interface SelfContextInput {
   machinesAvailable: boolean;
   /** Null when the host cannot observe the executor's optional provider bundle. */
   defaultProviderSkills: boolean | null;
+  plugins?: PluginAwareness;
   connectedAccounts?: ConnectedAccountAwareness;
   /** The schedule that produced a routine-origin run (not secret). */
   scheduleId?: string;
@@ -82,6 +84,7 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
     model: { model_id: input.modelId, thinking_effort: input.thinkingEffort },
     skills: { enabled: [...input.skillNames], default_provider: input.defaultProviderSkills },
     ...(input.connectedAccounts === undefined ? {} : { connected_accounts: input.connectedAccounts }),
+    ...(input.plugins===undefined?{}:{plugins:input.plugins}),
     resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: input.knowledgeAttached === true, machines_available: input.machinesAvailable },
     source: { provider: input.sourceProvider },
     available_operations: input.operations.filter(row => row.available).map(row => row.op),
@@ -93,7 +96,7 @@ export function selfContextSection(input: SelfContextInput): string {
   const identity = input.owned
     ? "由你的使用者拥有"
     : `共享 Agent（所有者：${input.ownerDisplayName ?? "未知"}），你不能修改它的配置`;
-  const skills = [...input.skillNames, ...(input.defaultProviderSkills ? ["默认提供：DWS/a1"] : [])];
+  const skills = [...input.skillNames];
   const available = input.operations.filter(row => row.available).map(row => row.op);
   const unavailable = input.operations.filter(row => !row.available)
     .map(row => `${row.op}（${row.code ?? "self_unavailable"}：${REASONS[row.code ?? "self_unavailable"] ?? "不可用"}）`);
@@ -102,6 +105,7 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 身份：${input.displayName}，agent id ${input.agentId}，版本 ${input.revision}；${identity}。`,
     `- 模型：${input.modelId}；思考强度：${input.thinkingEffort ?? "默认"}。`,
     `- 技能：${skills.length === 0 ? "无" : skills.join("、")}。`,
+    ...(input.plugins===undefined?[]:[`- 本轮插件：${JSON.stringify(input.plugins)}。插件资料独立提供，不占 Agent 自选技能。`]),
     `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,

@@ -18,7 +18,6 @@ import { readManagedProviderProvisions } from "../provision-connection.ts";
 import { buildExecutorModelConfig } from "../../executor/link-server.ts";
 import { readPrivateModelRoute, type PrivateModelRoute } from "../private-model-route.ts";
 import type { PersonalRequestAgent, PersonalRequestSource } from "./model.ts";
-import { resolveDefaultProviderSkillRootsForRoot } from "../../skills/default-provider-skills.ts";
 import { selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
@@ -197,11 +196,7 @@ export function buildPersonalAgentRun(options: {
   if (options.self !== undefined) {
     const sourceProvider = options.source?.provider ?? "web";
     const owned = options.agent.ownerAccountId === options.self.userId;
-    let defaultProviderSkills: boolean | null = null;
-    if (options.adminWorkspace !== false) {
-      defaultProviderSkills = false;
-      try { defaultProviderSkills = resolveDefaultProviderSkillRootsForRoot(options.paths.root).length > 0; } catch { /* bundle not deployed */ }
-    }
+    const defaultProviderSkills = null; // Prepared plugin readiness is supplied by the run owner.
     const scheduleId = sourceProvider === "routine" ? /^routine:([0-9a-f-]{36})$/u.exec(options.source?.connectionScope ?? "")?.[1] : undefined;
     self = {
       ...(scheduleId === undefined ? {} : { scheduleId }),

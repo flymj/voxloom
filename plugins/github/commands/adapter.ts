@@ -1,10 +1,10 @@
 import { join } from 'node:path';
 import type { PluginCommandAdapter } from '../../../src/plugins/command-host.ts';
-import { assertCommandArguments, browserEnvironment, readPrivateText, launch } from '../../shared/command-utils.ts';
+import { accountCredentialRoot, assertCommandArguments, browserEnvironment, readPrivateText, launch } from '../../shared/command-utils.ts';
 export function createCommandAdapter(): PluginCommandAdapter {
     return { async prepare(ctx, argv) {
             assertCommandArguments(argv);
-            const root = ctx.launchScope.credentialRoot;
+            const root = accountCredentialRoot(ctx);
             if (ctx.launchScope.purpose === 'command') {
                 if (['alias', 'extension', 'extensions'].includes(argv[0]!))
                     throw Error('github_host_extension_unavailable');
