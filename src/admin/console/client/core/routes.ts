@@ -116,9 +116,19 @@ function parseOperatorRoute(hash: string): Route {
     if (hash === "#" + root) return operatorTarget(root, group.defaultView);
     for (const child of group.views) if (hash === `#${root}/${child.view}`) return operatorTarget(root, child.view);
   }
-  if (hash === "#agents" || hash === "#agents/new" || /^#agents\?selected=[^&#]*$/.test(hash)) return operatorTarget("access", "agents");
+  if (hash === "#agents") return operatorTarget("access", "agents");
+  if (hash === "#agents/new") return { page: "new" };
+  if (hash === "#access/agents/manage") return { page: "list", selected: null };
+  const selected = /^(?:#agents|#access\/agents\/manage)\?selected=([^&#]+)$/.exec(hash);
+  if (selected) {
+    const id = identifier(selected[1]!, true);
+    return id === null ? notFound() : { page: "list", selected: id };
+  }
   const agent = /^#agents\/([^/?#]+?)(\/edit)?$/.exec(hash);
-  if (agent) return identifier(agent[1]!) === null || agent[1] === "new" ? notFound() : operatorTarget("access", "agents");
+  if (agent) {
+    const id = identifier(agent[1]!);
+    return id === null || id === "new" ? notFound() : { page: "edit", id };
+  }
   const exact: Record<string, [OperatorRoot, string]> = {
     "#platform": ["access", "accounts"], "#platform/accounts": ["access", "accounts"], "#accounts": ["access", "accounts"],
     "#platform/user-groups": ["access", "groups"], "#groups": ["access", "groups"],
@@ -204,7 +214,7 @@ export const agentWorkspaceHash = (id: string): string => {
 export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"): string {
   switch (route.page) {
     case "home": return "#home";
-    case "list": return agentListHash(route.selected);
+    case "list": return audience === "operator" ? "#access/agents/manage" + (route.selected ? "?selected=" + encodeURIComponent(route.selected) : "") : agentListHash(route.selected);
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
     case "feature": if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";

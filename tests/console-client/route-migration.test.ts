@@ -325,7 +325,7 @@ const op = (hash: string) => canonicalHash(hash, "operator");
 /** [old or new spelling, canonical destination]. Every row of spec §4.6 plus the new roots themselves. */
 export const operatorMatrix: ReadonlyArray<readonly [string, string]> = [
   ["", "#health"], ["#", "#health"],
-  ["#agents", "#access/agents"], ["#agents/new", "#access/agents"], ["#agents/agent_one/edit", "#access/agents"], ["#agents/agent_one", "#access/agents"], ["#agents?selected=agent_one", "#access/agents"],
+  ["#agents", "#access/agents"], ["#agents/new", "#agents/new"], ["#agents/agent_one/edit", "#agents/agent_one/edit"], ["#agents/agent_one", "#agents/agent_one/edit"], ["#agents?selected=agent_one", "#access/agents/manage?selected=agent_one"], ["#access/agents/manage", "#access/agents/manage"],
   ["#platform", "#access/accounts"], ["#platform/accounts", "#access/accounts"], ["#accounts", "#access/accounts"],
   ["#platform/user-groups", "#access/groups"], ["#groups", "#access/groups"],
   ["#platform/shared-resources", "#supply"], ["#provisions", "#supply"],
@@ -351,7 +351,7 @@ describe("operator route mapping", () => {
   test.each(operatorMatrix.map(row => [...row] as [string, string]))("%s -> %s", (hash, target) => {
     expect(op(hash)).toBe(target);
     expect(op(target)).toBe(target); // canonical hashes are stable
-    expect(parseRoute(hash, "operator").page).toBe("feature");
+    expect(parseRoute(hash, "operator").page).toBe(target === "#agents/new" ? "new" : target.startsWith("#agents/") ? "edit" : target.startsWith("#access/agents/manage") ? "list" : "feature");
   });
   test.each([...operatorNotFound])("%s is a recoverable not-found", (hash: string) => {
     expect(parseRoute(hash, "operator")).toEqual({ page: "not-found" });

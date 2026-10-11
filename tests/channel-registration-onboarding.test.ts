@@ -22,7 +22,7 @@ function fixture(auth = false) {
   const ports = { ledger, resolveSender: () => bound ? { userId: PLATFORM_OWNER_ACCOUNT_ID } : null,
     admission: () => ({ allowed: true as const }), loadAgent: () => registry.getAgent(agent.agentId), policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
     tasks: { admitChannelTask: async () => { admitted++; throw new Error("test stops authenticated admission"); } },
-    guestAnswer: async () => { guestCalls++; return { answer: "知识库答案", authenticationRequired: auth }; },
+    guestAnswer: async (input: Parameters<NonNullable<ChannelTaskCoordinatorPorts["guestAnswer"]>>[0]) => { if (bound) expect(input.senderContext).toEqual({ bound: true, taskDenialReason: "sender_not_allowed" }); guestCalls++; return { answer: "知识库答案", authenticationRequired: auth }; },
     consoleOrigin: "https://voxloom.example", owner: "coordinator-a",
   } as unknown as ChannelTaskCoordinatorPorts;
   const coordinator = () => new ChannelTaskCoordinator(ports);

@@ -20,7 +20,7 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   workbench_user_disabled: "你的账号当前已停用，这条私有任务没有执行。",
   question_images_unsupported: "当前任务正在等待文字回答，这次图片没有送入模型。请先回答问题，任务结束后再发图片。",
   sender_unbound: "当前操作需要绑定 VoxLoom 账号。请在 Console 登录或注册后，打开「我的账号」的「钉钉身份绑定」，生成绑定码，再在当前机器人私聊中发送完整指令“绑定 vlb_…”，回到 Console 核对本人身份并确认绑定。知识库问答可以继续。",
-  sender_not_allowed: "多人使用尚未开放，暂时无法通过钉钉发起任务。",
+  sender_not_allowed: "你的身份已绑定，但尚未获得钉钉任务权限。请联系管理员开通；知识库问答可以继续。",
   local_execution_enabled: "多人使用所需的隔离条件尚未满足：管理员账号下仍允许本机执行（local_execution_enabled）。请联系管理员。",
   console_not_isolated: "多人使用所需的隔离条件尚未满足：Console 启动时没有处于隔离状态（console_not_isolated）。请联系管理员。",
   ingress_not_isolated: "多人使用所需的隔离条件尚未满足：这条消息的接收进程没有处于隔离状态（ingress_not_isolated）。请联系管理员。",

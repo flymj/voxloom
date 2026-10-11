@@ -48,7 +48,7 @@ export function createAgentCatalogPage(ctx: FeatureContext): FeaturePage {
   }
   header.append((() => { const wrap = el("div"); wrap.append(el("h1", "", "Agent 目录"), note("平台上所有启用帐号的 Agent；成员始终使用所有者的当前版本。")); return wrap; })());
   if (operator) {
-    const actions = el("div", "buttons"); actions.append(button("重新读取", () => { void load(); }));
+    const actions = el("div", "buttons"); actions.append(button("管理平台 Agent", () => { if (current()) ctx.navigate("#access/agents/manage"); }), button("创建平台 Agent", () => { if (current()) ctx.navigate("#agents/new"); }, "button primary"), button("重新读取", () => { void load(); }));
     header.append(actions); node.append(header, message, list);
   } else node.append(header, note("仅平台操作者可查看 Agent 目录。"));
   return { node, isDirty: () => false, isBusy: () => loading, refresh: async () => { await load(); }, beforeLeave: async () => !(loading && current()), dispose };
