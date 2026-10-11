@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
 
-import { searchWeb, WebSearchError, type WebSearchResult } from "./brave-search.ts";
-import { searchWebExa } from "./exa-search.ts";
-import { searchWebKeyless } from "./keyless-search.ts";
+import { WebSearchError } from "./brave-search.ts";
+import { describeSearchChain, searchWebWithFallback } from "./search-chain.ts";
 import { fetchPage, PageFetchError } from "./page-fetch.ts";
 
-import type { WebAccessConfig } from "./access-config.ts";
+import { warnWebAccessMcp, type WebAccessConfig } from "./access-config.ts";
 
 export interface WebAccessServerHandle {
   url: string;
@@ -155,16 +154,18 @@ export async function startWebAccessServer(options: {
                 ...(typeof args.count === "number" ? { count: args.count } : {}),
                 ...(fetchImpl === undefined ? {} : { fetchImpl }),
               };
-              const results: WebSearchResult[] = config.mode === "exa"
-                ? await searchWebExa({ ...shared, apiKey: config.exaApiKey ?? "" })
-                : config.mode === "brave"
-                  ? await searchWeb({ ...shared, apiKey: config.braveApiKey ?? "" })
-                  : await searchWebKeyless(shared);
-              const text = results.length === 0
-                ? "No web results."
-                : results
+              const chain = await searchWebWithFallback({
+                ...shared,
+                config,
+                onFallback: (failure, next) =>
+                  warnWebAccessMcp(`web_search ${failure.provider} failed (${failure.reason}); ${next === null ? "no provider left" : `falling back to ${next}`}`),
+              });
+              const summary = describeSearchChain(chain);
+              const text = chain.results.length === 0
+                ? `No web results.\n${summary}`
+                : `${chain.results
                     .map((item) => `- ${item.title} (${item.url})\n  ${item.description}`)
-                    .join("\n");
+                    .join("\n")}\n${summary}`;
               return toolText(id, text);
             } catch (error) {
               const code = error instanceof WebSearchError ? error.code : "network";

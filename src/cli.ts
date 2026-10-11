@@ -1524,9 +1524,18 @@ async function integrationsCommand(
   json: boolean,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
+  const withChain = (value: ReturnType<AdminService["integrations"]>) => ({
+    ...value,
+    // Order web_search tries (Exa → Brave → keyless); the first is the reported mode.
+    webSearchChain: [
+      ...(value.exaApiKeyConfigured ? ["exa"] : []),
+      ...(value.braveApiKeyConfigured ? ["brave"] : []),
+      "keyless",
+    ],
+  });
   if (action === "show") {
     parseOptions(args.slice(1), []);
-    return success(admin.integrations(), json);
+    return success(withChain(admin.integrations()), json);
   }
   if (action === "set") {
     // Secrets come only from stdin, never argv; an empty line clears the key.
@@ -1542,7 +1551,7 @@ async function integrationsCommand(
       patch[key] = value;
     }
     if (Object.keys(patch).length === 0) throw new Error("integrations set requires --brave-api-key-stdin, --exa-api-key-stdin, --qca-token-stdin or --qca-endpoint");
-    return success(admin.updateIntegrations(patch), json);
+    return success(withChain(admin.updateIntegrations(patch)), json);
   }
   throw new Error("unknown integrations command");
 }

@@ -9,6 +9,8 @@ export type WebSearchErrorCode =
   | "auth"
   | "rate_limited"
   | "upstream"
+  | "timeout"
+  | "invalid_input"
   | "network";
 
 export class WebSearchError extends Error {
@@ -70,6 +72,9 @@ export async function searchWeb(input: {
   }
   if (response.status === 401 || response.status === 403) {
     throw new WebSearchError("auth", `Brave Search rejected the API key (${response.status})`);
+  }
+  if (response.status === 400 || response.status === 422) {
+    throw new WebSearchError("invalid_input", `Brave Search rejected the query (${response.status})`);
   }
   if (response.status === 429) {
     throw new WebSearchError("rate_limited", "Brave Search rate limit exceeded");
