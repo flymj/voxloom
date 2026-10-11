@@ -64,10 +64,10 @@ export const pluginDefinitionSchema = z.object({
     alias: identifier, adapter: pluginRelativePathSchema, executable: identifier,
     platforms: z.array(z.enum(["aix", "android", "darwin", "freebsd", "haiku", "linux", "openbsd", "sunos", "win32", "cygwin", "netbsd"])).min(1),
   }).strict()),
-  dependencies: z.array(z.object({
+  dependencies: z.array(z.union([z.object({
     id: identifier, source: z.enum(["package", "managed"]), path: pluginRelativePathSchema,
     sha256: pluginDigestSchema, executable: z.boolean(),
-  }).strict()),
+  }).strict(), z.object({ id: identifier, source: z.literal("deployment"), executable: z.boolean(), verification: z.literal("sha256") }).strict()])),
   credentialFormat: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
 }).strict().superRefine((definition, context) => {
   function unique(values: readonly string[], label: string): void {
@@ -77,7 +77,7 @@ export const pluginDefinitionSchema = z.object({
   unique(definition.skills.flatMap(skill => [skill.entry, ...skill.resources]), "Skill resource");
   unique(definition.commands.map(command => command.alias), "command alias");
   unique(definition.dependencies.map(dependency => dependency.id), "dependency ID");
-  unique(definition.dependencies.map(dependency => `${dependency.source}:${dependency.path}`), "dependency path");
+  unique(definition.dependencies.filter(dependency => dependency.source !== "deployment").map(dependency => `${dependency.source}:${dependency.path}`), "dependency path");
   unique(definition.configFields.map(field => field.key), "configuration key");
   unique(definition.capabilities, "capability");
   unique(definition.scripts, "script");
@@ -101,3 +101,8 @@ export const pluginPreparationReceiptSchema = z.object({
   ref: pluginPackageRefSchema, resourcesDigest: pluginDigestSchema, documentsReady: z.boolean(), reason: z.string().nullable(),
 }).strict();
 export type PluginPreparationReceipt = z.infer<typeof pluginPreparationReceiptSchema>;
+
+export const pluginDependencyBindingRefSchema = pluginDigestSchema;
+export type PluginDependencyBindingRef = z.infer<typeof pluginDependencyBindingRefSchema>;
+export const pluginResourceSelectionSchema = z.object({ ref: pluginPackageRefSchema, dependencyBindingRef: pluginDependencyBindingRefSchema.nullable() }).strict();
+export type PluginResourceSelection = z.infer<typeof pluginResourceSelectionSchema>;

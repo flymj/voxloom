@@ -28,7 +28,7 @@ test("same version cannot change digest; install saves without enabling", async 
   const {root, registry} = fixture();
   const source = writePluginPackage(root,{id:"example"});
   const v1 = await registry.installDirectory(source);
-  expect(registry.list()).toEqual([{ref:v1.ref, enabled:false, revision:0, readiness:{ready:true,reason:null}}]);
+  expect(registry.list()).toEqual([{ref:v1.ref, enabled:false, documentsAdmitted:false, dependencyBindingRef:null, bindingRevision:0, revision:0, readiness:{ready:true,reason:null}}]);
   writeFileSync(join(source,"skills/guide/SKILL.md"),"changed");
   await expect(registry.installDirectory(source)).rejects.toThrow(/digest/);
   expect(registry.list()).toHaveLength(1);
@@ -160,9 +160,9 @@ test("v17 admin migration preserves live auth rows and shared foreign keys",()=>
   const {session}=personal.reserveAuthSession(user,"dws",60000,1000);
   const raw=new Database(join(root,"control/personal-tools.sqlite"));
   try {
-    raw.exec("DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; PRAGMA user_version=17;");
+    raw.exec("DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; PRAGMA user_version=17;");
     const admin=openPluginAdminStore(root);handles.push(admin);
-    expect(raw.query("PRAGMA user_version").get()).toEqual({user_version:19});
+    expect(raw.query("PRAGMA user_version").get()).toEqual({user_version:20});
     expect(raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(personal.readAuthSession(user,session.sessionId,1001).status).toBe("active");
   } finally {raw.close();}

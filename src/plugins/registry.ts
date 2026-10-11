@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import type { PluginId, PluginPackageRef, StoredPluginPackage } from "./model.ts";
+import { pluginResourceSelectionSchema, type PluginDependencyBindingRef, type PluginId, type PluginPackageRef, type PluginResourceSelection, type StoredPluginPackage } from "./model.ts";
 import { stagePluginPackage, verifyPluginPackage } from "./package-store.ts";
-import { PluginRegistryStore, type PluginVersion } from "./registry-store.ts";
+import { verifyDeploymentDependencies, type ResolvedPluginDependency } from "./dependencies.ts";
+import { PluginRegistryStore, type PluginVersion, type PluginDependencySelection } from "./registry-store.ts";
 export interface InstalledPlugin {
-  ref: PluginPackageRef; enabled: boolean; revision: number; readiness: {ready:boolean;reason:string|null};
+  ref: PluginPackageRef; enabled: boolean; documentsAdmitted: boolean; dependencyBindingRef: PluginDependencyBindingRef | null; bindingRevision: number; revision: number; readiness: {ready:boolean;reason:string|null};
 }
 
 /** Global administrator lifecycle. Reading declarations never loads package adapters. */
@@ -16,11 +17,14 @@ export class PluginRegistry {
     // The DB transaction rechecks availability after staging; concurrent GC can only make this fail closed.
     this.store.save(pkg); return pkg;
   }
-  private validateAssets(version: PluginVersion): void {
+  private validateAssets(version: PluginVersion, selection: PluginResourceSelection): Record<string, ResolvedPluginDependency> {
     this.store.assertAvailable(version);
     if(version.pkg.definition.hostApiVersion!==1) throw new Error("Unsupported plugin host API version");
+    const resolved=verifyDeploymentDependencies(version.pkg,selection.dependencyBindingRef===null?null:this.store.dependencyBinding(selection.dependencyBindingRef),this.store.managedRoot);
+    for(const command of version.pkg.definition.commands) if(!command.platforms.includes(process.platform)) throw new Error("Incompatible plugin command platform");
     for(const dependency of version.pkg.definition.dependencies) {
-      if(dependency.source!=="managed") continue;
+      if(dependency.source==="deployment") continue;
+      if(dependency.source==="package") {resolved[dependency.id]={source:"package",path:join(version.pkg.root,dependency.path),sha256:dependency.sha256,executable:dependency.executable,platform:process.platform,arch:process.arch};continue;}
       const path=join(this.store.managedRoot,dependency.path);
       try {
         const before=lstatSync(path);
@@ -33,7 +37,9 @@ export class PluginRegistry {
             || createHash("sha256").update(bytes).digest("hex")!==dependency.sha256) throw new Error();
         } finally {closeSync(fd);}
       } catch {throw new Error(`Missing or changed managed dependency: ${dependency.id}`);}
+      resolved[dependency.id]={source:"managed",path,sha256:dependency.sha256,executable:dependency.executable,platform:process.platform,arch:process.arch};
     }
+    return resolved;
   }
   private compatible(candidate: PluginVersion): void {
     const definition=candidate.pkg.definition;
@@ -45,7 +51,7 @@ export class PluginRegistry {
       if(other.pkg.ref.pluginId===definition.id) {
         if((selected || this.store.retained(other.pkg.ref)) && other.pkg.definition.credentialFormat!==definition.credentialFormat)
           throw new Error("Incompatible plugin credential format");
-      } else if(selected && active?.enabled) {
+      } else if(selected && active?.documents_admitted) {
         if(other.pkg.definition.commands.some(command=>aliases.has(command.alias))) throw new Error("Plugin command alias conflict");
         if(other.pkg.definition.skills.some(skill=>skills.has(`${other.pkg.definition.id}:${skill.name}`))) throw new Error("Plugin qualified Skill conflict");
       }
@@ -53,9 +59,12 @@ export class PluginRegistry {
   }
   private installed(version: PluginVersion): InstalledPlugin {
     const active=this.store.active(version.pkg.ref.pluginId)!;
+    const binding=this.store.selectedDependencyBinding(version.pkg.ref);
     let reason:string|null=null;
-    try {this.validateAssets(version);this.compatible(version);} catch(error){reason=error instanceof Error?error.message:String(error);}
+    try {this.validateAssets(version,this.currentResources(version.pkg.ref));this.compatible(version);} catch(error){reason=error instanceof Error?error.message:String(error);}
     return {ref:version.pkg.ref,enabled:!!active.enabled && active.version===version.pkg.ref.version && active.digest===version.pkg.ref.digest,
+      documentsAdmitted:!!active.documents_admitted && active.version===version.pkg.ref.version && active.digest===version.pkg.ref.digest,
+      dependencyBindingRef:binding.dependencyBindingRef,bindingRevision:binding.revision,
       revision:active.revision,readiness:{ready:reason===null,reason}};
   }
   list(): InstalledPlugin[] {
@@ -68,9 +77,65 @@ export class PluginRegistry {
     return this.store.transaction(()=>{
       const current=this.store.version(ref); const active=this.store.checkRevision(ref.pluginId,expectedRevision);
       if(!current.visible) throw new Error("Unknown installed plugin package");
-      this.validateAssets(current); this.compatible(current);
+      this.validateAssets(current,this.currentResources(ref)); this.compatible(current);
       this.store.setActive(current.pkg.ref,active.revision+1,true);
       return this.installed(current);
+    });
+  }
+  private currentResources(ref:PluginPackageRef):PluginResourceSelection {
+    return {ref,dependencyBindingRef:this.store.selectedDependencyBinding(ref).dependencyBindingRef};
+  }
+  /** Exact frozen resources for auth/run/cleanup hosts. This never reads a selected-binding pointer. */
+  resolveDependencies(selection:PluginResourceSelection):Record<string,ResolvedPluginDependency> {
+    const value=pluginResourceSelectionSchema.parse(selection);
+    return this.validateAssets(this.store.version(value.ref),value);
+  }
+  /** New captures require document admission; consumers must freeze commandsReady for the run lifetime. */
+  capture(id:PluginId):{selection:PluginResourceSelection;commandsReady:boolean;reason:string|null}|null {
+    return this.store.transaction(()=>{
+      const active=this.store.active(id);
+      if(!active?.documents_admitted || !active.version || !active.digest) return null;
+      const ref={pluginId:id,version:active.version,digest:active.digest};
+      this.store.assertAvailable(this.store.version(ref));
+      const selection=active.enabled?this.currentResources(ref):{ref,dependencyBindingRef:null};
+      let reason:string|null=active.enabled?null:"Plugin execution is not admitted";
+      if(active.enabled) try {this.resolveDependencies(selection);} catch(error){reason=error instanceof Error?error.message:String(error);}
+      return {selection,commandsReady:reason===null,reason};
+    });
+  }
+  /** This command's revision belongs to the package's binding pointer, not global activation. */
+  bind(ref:PluginPackageRef,input:unknown,expectedRevision:number):PluginDependencySelection {
+    return this.store.transaction(()=>{
+      const version=this.store.version(ref); if(!version.visible) throw new Error("Unknown installed plugin package");
+      const binding=this.store.saveDependencyBinding(ref,input);
+      return this.store.selectDependencyBinding(ref,binding.ref,expectedRevision);
+    });
+  }
+  async admitDocuments(ref:PluginPackageRef,expectedRevision:number):Promise<InstalledPlugin> {
+    await verifyPluginPackage(this.store.version(ref).pkg);
+    return this.store.transaction(()=>{
+      const version=this.store.version(ref);const active=this.store.checkRevision(ref.pluginId,expectedRevision);
+      if(!version.visible) throw new Error("Unknown installed plugin package");
+      this.store.assertAvailable(version);this.compatible(version);
+      this.store.setActive(ref,active.revision+1,false,true);return this.installed(version);
+    });
+  }
+  /** Trusted first-introduction seam. Stage packages asynchronously first; all state and backfill
+   * below commits with the marker in one shared transaction. Failed staging/commit is retryable.
+   * Any administrator history suppresses defaults. Reopening never calls save to resurrect a tombstone. */
+  bootstrap(pkg:StoredPluginPackage,options:{bindings?:unknown;backfill?:(selection:PluginResourceSelection)=>void}={}):"introduced"|"suppressed" {
+    return this.store.transaction(()=>{
+      const previous=this.store.bootstrapState(pkg.ref.pluginId);if(previous) return previous;
+      if(this.store.hasLifecycleHistory(pkg.ref.pluginId)) {this.store.markBootstrap(pkg.ref,"suppressed");return "suppressed";}
+      this.store.save(pkg);const version=this.store.version(pkg.ref);this.compatible(version);
+      if(options.bindings!==undefined) this.bind(pkg.ref,options.bindings,0);
+      const selection=this.currentResources(pkg.ref);
+      let enabled=true;
+      try {this.validateAssets(version,selection);} catch {enabled=false;}
+      this.store.setActive(pkg.ref,1,enabled,true);
+      const backfillResult=options.backfill?.(selection) as unknown;
+      if(backfillResult && typeof (backfillResult as {then?:unknown}).then==="function") throw new Error("Plugin bootstrap backfill must be synchronous");
+      this.store.markBootstrap(pkg.ref,"introduced");return "introduced";
     });
   }
   disable(pluginId: PluginId, expectedRevision: number): InstalledPlugin {
