@@ -131,3 +131,20 @@ test("actual tool-free Chat reads trusted prepared installed documents and unpre
   expect(prompts[0]).toContain("github:usage");expect(prompts[2]).not.toContain("github:usage");expect(prompts[2]).toContain("voxloom-product-guide");
  }finally{await host?.close();registry.close();await provider.stop(true);}
 },15000);
+
+test("real prepared reader promptly refuses a FIFO without leaving an open reader after cancellation", async () => {
+ const {resources,snapshot}=await fixture();
+ const {chmodSync,unlinkSync,openSync,closeSync,constants}=await import("node:fs");
+ const path=join(resources.packages[0]!.root,"skills/guide/nested/help.md");
+ chmodSync(join(path,".."),0o700);unlinkSync(path);
+ expect(Bun.spawnSync(["/usr/bin/mkfifo",path]).exitCode).toBe(0);
+ const controller=new AbortController();
+ const pending=readRunPluginResource(snapshot,"github:usage","nested/help.md",{signal:controller.signal});
+ await Bun.sleep(25);controller.abort();
+ const result=await Promise.race([pending,Bun.sleep(150).then(()=>"blocked")]);
+ // A nonblocking writer succeeds only if a leaked/pending FIFO reader remains.
+ let lingeringReader=false;
+ try {const writer=openSync(path,constants.O_WRONLY|constants.O_NONBLOCK);lingeringReader=true;closeSync(writer);} catch(error) {expect((error as NodeJS.ErrnoException).code).toBe("ENXIO");}
+ await pending;
+ expect(result).toBeNull();expect(lingeringReader).toBe(false);
+});

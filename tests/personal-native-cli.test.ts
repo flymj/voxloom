@@ -244,6 +244,7 @@ describe("native CLI host: personal environment", () => {
     writeFileSync(secret, "B-SECRET-42", { mode: 0o600 });
     const f = fixture({ connect: "both", sandbox: true, probe: secret });
     const outcome = await f.run(USER_A, ["doc", "search"]);
+    expect(outcome).toMatchObject({ status: "completed", returncode: 0, reason: null });
     expect(outcome.stdout).toContain("PROBE=denied");
     expect(outcome.stdout).not.toContain("B-SECRET-42");
   }, 15000);
