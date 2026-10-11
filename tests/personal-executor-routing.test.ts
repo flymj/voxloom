@@ -29,7 +29,8 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { buildExecutorModelConfig, linkSchemas, type ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { LOOPBACK_ORIGIN } from "../src/executor/model-connection.ts";
-import { RuntimeHost } from "../src/runtime/runtime-host.ts";
+import { awaitExecutorExecution } from "../src/executor/executor-main.ts";
+import { RuntimeHost, type RuntimeRunResult } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 import type { MachineExecutionPort } from "../src/accounts/machine-protocol.ts";
 import { preparePersonalKnowledge } from "../src/knowledge/personal-knowledge.ts";
@@ -427,8 +428,9 @@ describe("personal tasks over the executor link (real executor child)", () => {
     await expect(f.service.cancelTask(f.userId, task.request.requestId)).resolves.toBeUndefined();
     expect(f.calls.cancel).toBeGreaterThan(0);
     await f.until(task.request.requestId, v => v.status === "cancelled");
-    expect(f.side.runtimeSlotPhase(f.userId, task.request.requestId)).toBe("cleanup_pending");
-    expect(f.side.snapshots().get(task.request.requestId)).not.toBeNull();
+    for(let i=0;i<100 && f.side.runtimeSlotPhase(f.userId,task.request.requestId)!=="closed";i++){await f.service.drain();await Bun.sleep(10);}
+    expect(f.side.runtimeSlotPhase(f.userId,task.request.requestId)).toBe("closed");
+    expect(f.side.snapshots().get(task.request.requestId)).toBeNull();
     expect(slotCount(f.root, task.request.requestId)).toBe(1);
     const trace = JSON.stringify(await f.service.trace(f.userId, task.request.requestId, { after: 0, limit: 500 }));
     expect(trace).toContain("knowledge.cleanup_failed");
@@ -668,6 +670,18 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
     noInProcessRuntime();
   }, 180_000);
+
+  test("cancelled parked executor observes later original-owner closure through the real link",async()=>{
+    const f=await fixture({scripts:{"PARK-CANCEL-CLOSURE":[ASK]}}),id=(await f.service.createTask(A,f.input("PARK-CANCEL-CLOSURE"))).request.requestId;
+    await f.until(id,waitingInput);const runRef=f.calls.runRefs[0]!;expect((await f.server.awaitRun(runRef)).waitingStatus).toBe("waiting_user");
+    await f.server.cancelRun(runRef);
+    await expect(f.server.resumeRun(runRef,f.calls.dispatch[0]!)).rejects.toThrow();
+    await f.service.cancelTask(A,id);await f.until(id,v=>v.status==="cancelled");
+    for(let i=0;i<100 && f.side.runtimeSlotPhase(A,id)!=="closed";i++){await f.service.drain();await Bun.sleep(10);}
+    expect(f.side.runtimeSlotPhase(A,id)).toBe("closed");expect(f.side.snapshots().get(id)).toBeNull();
+    await expect(f.server.awaitRun(runRef)).rejects.toThrow();await expect(f.server.cancelRun(runRef)).rejects.toThrow();
+    noInProcessRuntime();
+  },120_000);
 
   test("executor killed while an approval is pending: task failed, approvals cleared, slot fenced", async () => {
     const f = await fixture({ scripts: { "MARK-7": [create("MARK-7")] } });
@@ -1123,20 +1137,21 @@ describe("bind lifecycle (stub link)", () => {
       dispatchRun: async (args) => { const { personal } = args; state.dispatches.push(args); state.binds.push(personal!.bind); return { runRef: "run-ref-1", runtimeRunId: "rt-run-1", taskId: "task-1" }; },
       resumeRun: async () => ({ runtimeRunId: "rt-run-1", taskId: "task-1" }),
       runStatus: async () => ({ status: "completed" }),
-      cancelRun: async () => { state.cancelled += 1; },
-      awaitRun: () => state.await.promise,
+      cancelRun: async () => { if(state.released)throw new Error("run_unknown");state.cancelled += 1; },
+      awaitRun: () => { if(state.released)return Promise.reject(new Error("run_unknown"));return state.await.promise; },
       releaseRun: () => { state.released += 1; },
     };
+    let selectedLink=link;
     const service = new PersonalToolsService({
       platformRoot: root, isUserEnabled: () => true,
       resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
-      execution: { paths, executor: { link: () => link, boundaryVerified }, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
+      execution: { paths, executor: { link: () => selectedLink, boundaryVerified }, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
     });
     cleanups.push(() => service.close());
     const callbacks = service.executorCallbacks()!;
     const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
     const input = () => ({ agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: "Task", idempotencyKey: randomUUID() });
-    return { root, service, callbacks, side, state, input };
+    return { root, service, callbacks, side, state, input, replaceLink:(replacement:PersonalExecutorLink)=>{selectedLink=replacement;} };
   }
   const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 400; i += 1) { if (await check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
   const ids = { runtimeRunId: "rt-run-1", executionRunId: "task-1" };
@@ -1224,6 +1239,25 @@ describe("bind lifecycle (stub link)", () => {
     expect(f.side.snapshots().get(id)).not.toBeNull();
   });
 
+  test("parked cancellation retains original owner access until later positive terminal closure", async () => {
+    const f=stubFixture(),id=(await f.service.createTask(A,f.input())).request.requestId;
+    await until(()=>f.state.binds.length===1);await f.state.binds[0]!(ids);
+    f.state.await.resolve({status:"running",waitingStatus:"waiting_user",resultText:"Which project?"});
+    await until(async()=>(await f.service.task(A,id)).status==="waiting_for_input");
+    f.state.await=Promise.withResolvers<{status:string;waitingStatus?:string;resultText?:string}>();
+    let replacements=0;const foreignCall=async()=>{replacements++;throw new Error("foreign owner");};
+    f.replaceLink({isLive:()=>true,dispatchRun:foreignCall,resumeRun:foreignCall,runStatus:foreignCall,cancelRun:foreignCall,awaitRun:foreignCall,releaseRun:()=>{replacements++;}});
+    await f.service.cancelTask(A,id);
+    expect(replacements).toBe(0);
+    expect(f.state.cancelled).toBeGreaterThanOrEqual(1);expect(f.state.released).toBe(0);
+    expect(f.side.runtimeSlotPhase(A,id)).toBe("cleanup_pending");expect(f.side.snapshots().get(id)).not.toBeNull();
+    expect(await f.callbacks.readiness({runRef:"run-ref-1"},"dws.doc.search")).toMatchObject({state:"unknown",capabilityReady:false});
+    await expect(f.callbacks.nativeCli!({runRef:"run-ref-1"},"a1",[],{signal:new AbortController().signal})).rejects.toThrow();
+    f.state.await.resolve({status:"cancelled"});await f.service.drain();
+    await until(()=>f.side.runtimeSlotPhase(A,id)==="closed");expect(f.side.snapshots().get(id)).toBeNull();expect(f.state.released).toBe(1);expect(replacements).toBe(0);
+    await expect(f.callbacks.nativeCli!({runRef:"run-ref-1"},"a1",[],{signal:new AbortController().signal})).rejects.toThrow();
+  });
+
   test("a failed bind retains cleanup ownership until a later positive terminal result", async () => {
     const f = stubFixture();
     const id = (await f.service.createTask(A, f.input())).request.requestId;
@@ -1232,6 +1266,7 @@ describe("bind lifecycle (stub link)", () => {
     await until(async () => (await f.service.task(A, id)).status === "failed");
     expect(f.side.runtimeSlotPhase(A, id)).toBe("cleanup_pending");
     expect(f.side.snapshots().get(id)).not.toBeNull();
+    expect(f.state.released).toBe(0);
     await until(() => f.state.cancelled >= 1);
     f.state.await.resolve({ status: "cancelled" });
     await until(()=>f.side.runtimeSlotPhase(A,id)==="closed");
@@ -1317,5 +1352,33 @@ describe("console executor configuration", () => {
       expect(existsSync(join(linkDir, "executor.sock"))).toBe(true);
       live!.stop();
     } finally { warn.mockRestore(); }
+  });
+});
+
+
+describe("cancelled executor execution closure",()=>{
+  const parked=()=>({ok:true as const,legacyParent:false,result:{correlationId:"c",runtimeSessionId:"s",runtimeRunId:"original",status:"partial",waitingForInput:true,waitingStatus:"waiting_user",resultText:"Question",errorText:""} satisfies RuntimeRunResult});
+  const record=()=>({current:Promise.resolve(parked()),executionVersion:1,currentVersion:1,cancelled:true,runtimeRunId:"original",final:false});
+  test("cached wait remains pending until original Runtime later reports an exact terminal status",async()=>{
+    const r=record();let status="waiting_user";const read=async(id:string)=>{expect(id).toBe("original");return status;};
+    for(const pending of ["waiting_user","running","unknown",""]){status=pending;expect((await awaitExecutorExecution(r,read)).closureStatus).toBeUndefined();expect(r.final).toBe(false);}
+    expect((await awaitExecutorExecution(r,async()=>{throw new Error("missing");})).closureStatus).toBeUndefined();
+    const gate=Promise.withResolvers<string>(),checking=awaitExecutorExecution(r,()=>gate.promise);await Bun.sleep(0);expect(r.final).toBe(false);
+    gate.resolve("cancelled");expect((await checking).closureStatus).toBe("cancelled");expect(r.final).toBe(true);
+  });
+  test("terminal status alone cannot close an unsettled execution",async()=>{
+    const r=record(),execution=Promise.withResolvers<ReturnType<typeof parked>>();r.current=execution.promise;let reads=0;
+    const checking=awaitExecutorExecution(r,async()=>{reads++;return "cancelled";});await Bun.sleep(0);expect(reads).toBe(0);expect(r.final).toBe(false);
+    execution.resolve(parked());expect((await checking).closureStatus).toBe("cancelled");
+  });
+  test.each(["replacement","resume"])("delayed terminal status cannot close after %s execution race",async(race)=>{
+    const r=record(),status=Promise.withResolvers<string>(),started=Promise.withResolvers<void>();
+    const checking=awaitExecutorExecution(r,()=>{started.resolve();return status.promise;});await started.promise;
+    if(race==="replacement")r.current=Promise.resolve(parked());else r.executionVersion++;
+    status.resolve("cancelled");await expect(checking).rejects.toThrow();expect(r.final).toBe(false);
+  });
+  test("a resume already preparing and an uncancelled wait cannot use cleanup status",async()=>{
+    const r=record();r.executionVersion++;await expect(awaitExecutorExecution(r,async()=>"cancelled")).rejects.toThrow();
+    r.executionVersion=r.currentVersion;r.cancelled=false;let reads=0;expect((await awaitExecutorExecution(r,async()=>{reads++;return "cancelled";})).closureStatus).toBeUndefined();expect(reads).toBe(0);
   });
 });

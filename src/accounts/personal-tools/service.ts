@@ -188,6 +188,9 @@ interface Tracked {
   bound: boolean;
   runtimeClosureProven?: boolean;
   executionAttempted?: boolean;
+  /** Original owner only; retained after business retirement until positive closure and reference release. */
+  ownerLink?: PersonalExecutorLink;
+  cleanupObservation?: Promise<void>;
   /** `#finish` ran: slot, approvals and maps are released. */
   retired: boolean;
   final: Final | null;
@@ -703,7 +706,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Cached account readiness for one task, exactly as the Runtime's inspection reads it. */
   #readiness(tracked: Tracked | undefined, actionId: string): { state: "unknown" | PersonalAccountView["state"]; capabilityReady: boolean; reason: string | null } {
-    if (!tracked) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
+    if (!tracked || tracked.final !== null) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
     // Rehearsal: no account is needed, and the model is told so (every tracked task here is a rehearsal task).
     if (this.#rehearsal) { catalogAction(actionId); return { state: "connected", capabilityReady: true, reason: null }; }
     const action = catalogAction(actionId);
@@ -735,10 +738,6 @@ export class PersonalToolsService implements PersonalHttpService {
         // The session died with the run: nothing will answer it. A run that never finished dispatching is failed by its dispatch call.
         const tracked = this.#byRunRef.get(runRef);
         if (tracked && tracked.final === null) void this.#finish(tracked, "failed", "executor_disconnected");
-        else if (tracked) {
-          this.#tombstoneRun(runRef);
-          this.#byRunRef.delete(runRef);
-        }
       },
       nativeCli: async ({ runRef }, cli, argv, ctx) => {
         let tracked = this.#byRunRef.get(runRef);
@@ -1259,7 +1258,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Production path: dispatch (or resume) over the link, then await the end or park of this execution. */
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
-    const link = tracked.target?.link() ?? null;
+    const link = tracked.ownerLink ?? tracked.target?.link() ?? null;
     const gate = link === null ? PERSONAL_EXECUTOR_UNAVAILABLE : await this.#gate(tracked.target);
     if (link === null || gate !== "open") {
       this.#note(tracked, "run.gate_closed", "执行闸门已关闭，无法派发运行", { reason: gate }, "error");
@@ -1312,6 +1311,7 @@ export class PersonalToolsService implements PersonalHttpService {
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness())];
       tracked.executionAttempted=true;
+      tracked.ownerLink=link;
       const dispatch = link.dispatchRun({
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
@@ -1612,11 +1612,6 @@ export class PersonalToolsService implements PersonalHttpService {
       final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");
     tracked.waitingForInput = false; tracked.question = null;
     if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
-    if (tracked.runRef !== null) {
-      this.#tombstoneRun(tracked.runRef);
-      this.#byRunRef.delete(tracked.runRef);
-      try { tracked.target?.link()?.releaseRun(tracked.runRef); } catch { /* the session is gone; nothing to release */ }
-    }
     this.#retire(tracked, final);
   }
 
@@ -1634,17 +1629,37 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#store.fenceRuntimeConsumers(tracked.claim);
   }
   #retryCleanup(tracked:Tracked):void {
-    if(tracked.final===null)return;
+    if(tracked.final===null || this.#tracked.get(tracked.requestId)!==tracked)return;
     try {
       const phase=this.#store.runtimeClaimPhase(tracked.claim);
       if(phase!=="closed"){
         if(!tracked.bound && (!tracked.executionAttempted || tracked.runtimeClosureProven))this.#store.cancelReservedRuntime(tracked.claim);
         else if(tracked.runtimeClosureProven)this.#store.acknowledgeRuntimeClosed(tracked.claim);
-        else return;
+        else { this.#observeRuntimeClosure(tracked); return; }
       }
       this.#store.snapshots().release(tracked.requestId);
+      if(tracked.runRef!==null){
+        this.#tombstoneRun(tracked.runRef);
+        this.#byRunRef.delete(tracked.runRef);
+        try {tracked.ownerLink?.releaseRun(tracked.runRef);}catch{/* Positive closure and reference release already committed. */}
+      }
       this.#tracked.delete(tracked.requestId);
     }catch{/* Keep original owner claim/connection until actual runtime/effect closure. */}
+  }
+  /** Cleanup-only observation through the original owner. A cached wait/error is never closure. */
+  #observeRuntimeClosure(tracked:Tracked):void {
+    if(tracked.cleanupObservation || !tracked.ownerLink || tracked.runRef===null)return;
+    const link=tracked.ownerLink,runRef=tracked.runRef;
+    tracked.cleanupObservation=(async()=>{
+      try{
+        const done=await link.awaitRun(runRef);
+        if(!done.waitingStatus && ["completed","failed","cancelled","partial","timeout"].includes(done.status)){
+          tracked.runtimeClosureProven=true;
+          this.#retryCleanup(tracked);
+        }
+      }catch{/* Disconnection/unknown owner retains the original claim and resources. */}
+      finally{delete tracked.cleanupObservation;}
+    })();
   }
   #retire(tracked: Tracked, final: Final): void {
     const { userId, requestId } = tracked;
@@ -1679,7 +1694,7 @@ export class PersonalToolsService implements PersonalHttpService {
         await (await this.#inProcess.runtime()).cancelCodingTask({ runtimeRunId: tracked.runtimeRunId, operationId: `personal-cancel:${tracked.requestId}` });
       } else {
         if (tracked.runRef === null) return;
-        await tracked.target?.link()?.cancelRun(tracked.runRef);
+        await tracked.ownerLink?.cancelRun(tracked.runRef);
       }
     } catch { /* The request is already revoked: every held authorization is denied and the run ends on its own. */ }
   }
