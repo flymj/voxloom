@@ -116,6 +116,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] skill install SOURCE [--agent ID | --root PATH] [--name NAME] [--force] [--json]
   voxloom [--data-dir PATH] skill remove NAME [--agent ID | --root PATH] [--json]
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
+  voxloom [--data-dir PATH] integrations show|set [--brave-api-key-stdin | --exa-api-key-stdin | --qca-token-stdin] [--qca-endpoint URL] [--json]  # per-account search/QCA keys (secret read from stdin, never shown); the account worker restarts on change
   voxloom [--data-dir PATH] config set --web-access true|false  # account-wide VoxLoom Web (web_search/web_fetch) switch; each conversation also needs "installation web-access"; restart the service (or account worker) to apply
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
@@ -1517,6 +1518,35 @@ async function skillRootCommand(
   throw new Error("unknown skill root command");
 }
 
+async function integrationsCommand(
+  admin: AdminService,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const action = args[0] ?? "";
+  if (action === "show") {
+    parseOptions(args.slice(1), []);
+    return success(admin.integrations(), json);
+  }
+  if (action === "set") {
+    // Secrets come only from stdin, never argv; an empty line clears the key.
+    const options = parseOptions(args.slice(1), ["--qca-endpoint"], ["--brave-api-key-stdin", "--exa-api-key-stdin", "--qca-token-stdin"]);
+    const secretFlags = ["--brave-api-key-stdin", "--exa-api-key-stdin", "--qca-token-stdin"].filter((flag) => options.flags.has(flag));
+    if (secretFlags.length > 1) throw new Error("set one secret per invocation (stdin carries a single value)");
+    const patch: { qcaEndpoint?: string; qcaToken?: string; exaApiKey?: string; braveApiKey?: string } = {};
+    const endpoint = options.values.get("--qca-endpoint");
+    if (endpoint !== undefined) patch.qcaEndpoint = endpoint;
+    if (secretFlags.length === 1) {
+      const value = (await new Response(Bun.stdin.stream()).text()).trim();
+      const key = secretFlags[0] === "--brave-api-key-stdin" ? "braveApiKey" : secretFlags[0] === "--exa-api-key-stdin" ? "exaApiKey" : "qcaToken";
+      patch[key] = value;
+    }
+    if (Object.keys(patch).length === 0) throw new Error("integrations set requires --brave-api-key-stdin, --exa-api-key-stdin, --qca-token-stdin or --qca-endpoint");
+    return success(admin.updateIntegrations(patch), json);
+  }
+  throw new Error("unknown integrations command");
+}
+
 async function configCommand(
   admin: AdminService,
   args: readonly string[],
@@ -2826,6 +2856,9 @@ export async function runCli(
           invocation.json,
           knownSecrets,
         );
+      }
+      if (command === "integrations") {
+        return await integrationsCommand(admin, args, invocation.json);
       }
       if (command === "config") {
         return await configCommand(admin, args, invocation.json);
