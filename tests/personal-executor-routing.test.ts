@@ -95,7 +95,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); nativeCliMultiUser?: boolean; userId?: string; actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -106,7 +106,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
   const proxy = ensureLlmProxy(root);
   cleanups.push(() => proxy.stop());
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
-  let userId = A, agentRegistry = registry;
+  let userId = options.userId ?? A, agentRegistry = registry;
   const kbCalls: string[] = [];
   const kbSecret = "UPSTREAM-KNOWLEDGE-" + "z".repeat(40);
   if (options.realKnowledge) {
@@ -158,6 +158,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
     ...(options.invokeAgentSkills === undefined ? {} : { invokeAgentSkills: options.invokeAgentSkills }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: (options.actionIds ?? ["dws.doc.search", "dws.todo.self.create"]) as PersonalActionId[] }),
     ...(options.nativeCliOwner !== undefined ? { nativeCliOwner: options.nativeCliOwner } : {}),
+    ...(options.nativeCliMultiUser !== undefined ? { nativeCliMultiUser: options.nativeCliMultiUser } : {}),
     ...(options.dwsHost ? { dws: { create: (store: PersonalControlStore) => createDwsProviderRuntime({ platformRoot: root, store }) } } : {}),
     execution: { paths,
       ...(options.realKnowledge ? { knowledge: async (input: Parameters<NonNullable<import("../src/accounts/personal-tools/service.ts").PersonalExecutionWiring["knowledge"]>>[0]) => {
@@ -810,6 +811,34 @@ describe("personal tasks over the executor link (real executor child)", () => {
     await pinned.release();
   }, 180_000);
 
+  test("explicit local multi-user bridge accepts each tracked owner without a single-user pin", async () => {
+    for (const userId of [A, "22222222-2222-4222-8222-222222222222"]) {
+      const f = await fixture({ userId, mode: "local", nativeCliMultiUser: true,
+        spawn: false, boundary: () => false, scripts: { MULTIUSER: [ASK] } });
+      await f.spawnExecutor();
+      const created = await f.service.createTask(userId, f.input("MULTIUSER"));
+      await f.until(created.request.requestId, waitingInput);
+      const call = (runRef: string) => f.service.executorCallbacks()!.nativeCli!(
+        { runRef }, "dws", ["doc", "search"], { signal: new AbortController().signal });
+      // The correct user's host is reached; synthetic credentials are deliberately absent.
+      expect(await call(f.calls.runRefs[0]!)).toMatchObject({ status: "failed", reason: "plugin_credentials_missing" });
+      await expect(call("untracked-multiuser-run")).rejects.toThrow("personal_binding_invalid");
+      await f.proxy.stop();
+    }
+  }, 180_000);
+
+  test("multi-user opt-in never enables native CLI in isolated mode", async () => {
+    const f = await fixture({ mode: "isolated", nativeCliMultiUser: true,
+      scripts: { ISOLATEDMULTI: [ASK] } });
+    const created = await f.service.createTask(A, f.input("ISOLATEDMULTI"));
+    await f.until(created.request.requestId, waitingInput);
+    expect(f.calls.dispatchArgs[0]!.nativeCliGuidance).toBeUndefined();
+    expect(await f.service.executorCallbacks()!.nativeCli!(
+      { runRef: f.calls.runRefs[0]! }, "dws", ["doc", "search"],
+      { signal: new AbortController().signal })).toMatchObject({
+        status: "failed", reason: "native_cli_requires_single_user_local_mode" });
+  }, 180_000);
+
   test("native guidance and legacy wrapper stripping ride the dispatch wire only while the bridge is live", async () => {
     const actionIds = ["dws.doc.search", "a1.workitem.get", "acode.project.get"];
     const policyOf = (wire: Record<string, unknown>) => (wire.personal as { policyInput: { allowedActionIds: string[] } }).policyInput.allowedActionIds;
@@ -839,7 +868,7 @@ describe("personal tasks over the executor link (real executor child)", () => {
     let dedicated = true;
     const actionIds = ["dws.doc.search", "a1.workitem.get", "acode.project.get"];
     const f = await fixture({ mode: "local", spawn: false, boundary: () => true,
-      scripts: { "NATIVE-DEDICATED": [ASK] }, nativeCliOwner: A, actionIds, dwsHost: true, dedicated: () => dedicated });
+      scripts: { "NATIVE-DEDICATED": [ASK] }, nativeCliOwner: A, nativeCliMultiUser: true, actionIds, dwsHost: true, dedicated: () => dedicated });
     await f.spawnExecutor();
     const created = await f.service.createTask(A, f.input("NATIVE-DEDICATED"));
     await f.until(created.request.requestId, waitingInput);
