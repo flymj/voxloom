@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { skillSystem } from "@aerie/agent-core";
 import { join } from "node:path";
 import { HOST_SKILL_NAME, hostSkillScopeRoots, materializeHostSkills, embeddedHostSkillFiles } from "../src/skills/host-skills.ts";
+import * as builtins from "../src/skills/host-skills.ts";
+import { CONNECTED_ACCOUNT_SKILLS } from "../src/skills/connected-account-skills.ts";
+import { AgentSkillStore } from "../src/skills/agent-skill-store.ts";
 import { SELF_PROVIDER_ID } from "../src/executor/self-capability.ts";
 
 const cleanups: Array<() => void> = [];
@@ -17,6 +20,15 @@ test("the embedded skill is the file on disk and teaches the required content", 
   expect(files.find(f => f.path === "references/receipts.md")!.content).toBe(readFileSync(join(import.meta.dir, "../skills/voxloom-self-management/references/receipts.md"), "utf8"));
   expect(skill).toMatch(/^---\nname: voxloom-self-management\ndescription: .+\n---/);
   for (const part of ["关于你自己", "agent_self.describe", "self_not_owner", "self_scheduled_run", "self_stale_revision", "self_model_unavailable", "self_unavailable", "原样"]) expect(skill).toContain(part);
+});
+
+test("common skill distinguishes native and personal source and approval contracts", () => {
+  const skill = builtins.readBuiltinSkill("voxloom-self-management")!;
+  expect(skill).toMatch(/普通本地运行：[^\n]*本地绝对路径[^\n]*Git/u);
+  expect(skill).toMatch(/个人任务：[^\n]*HTTPS[^\n]*SSH[^\n]*Git[^\n]*本地路径/u);
+  expect(skill).toMatch(/没有[^\n]*agent_self\.describe[^\n]*不可用/u);
+  expect(skill).toMatch(/普通本地运行：[^\n]*启用[^\n]*回执/u);
+  expect(skill).toMatch(/个人任务：[^\n]*awaiting_user_approval/u);
 });
 
 test("materialization is deterministic and a digest mismatch is rewritten", () => {
@@ -37,23 +49,124 @@ test("materialization is deterministic and a digest mismatch is rewritten", () =
   expect(existsSync(join(first.root, HOST_SKILL_NAME, "references", "receipts.md"))).toBe(true);
 });
 
-test("the scope includes the host skill root for a personal run only", () => {
+test("builtin discovery is independent of management grants and excludes unknown sibling packages", () => {
   const dataRoot = root();
   const personal = { schema_version: "flyclaw.runtime.host-capability-binding.v1" as const, subject_id: "voxloom.personal:x", subject_revision: 1, grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe"] }] };
-  expect(hostSkillScopeRoots(dataRoot, personal)).toEqual([join(dataRoot, "host-skills")]);
-  expect(hostSkillScopeRoots(dataRoot, undefined)).toEqual([]);
-  expect(hostSkillScopeRoots(dataRoot, { ...personal, grants: [{ provider_id: "voxloom.machines", operations: ["list"] }] })).toEqual([]);
+  const roots = hostSkillScopeRoots(dataRoot, undefined);
+  expect(roots).toHaveLength(3);
+  expect(roots).not.toContain(join(dataRoot, "host-skills"));
+  expect(hostSkillScopeRoots(dataRoot, personal)).toEqual(roots);
+  expect(hostSkillScopeRoots(dataRoot, { ...personal, grants: [{ provider_id: "voxloom.machines", operations: ["list"] }] })).toEqual(roots);
+  const unknown = join(dataRoot, "host-skills", "unexpected");
+  mkdirSync(unknown, { recursive: true });
+  writeFileSync(join(unknown, "SKILL.md"), "---\nname: unexpected\ndescription: Must not be discovered\n---\nUntrusted sibling\n");
+  const injected = join(roots[0]!, "unexpected");
+  mkdirSync(injected);
+  writeFileSync(join(injected, "SKILL.md"), "---\nname: unexpected\ndescription: Injected discovery sibling\n---\nUntrusted sibling\n");
+  const repaired = hostSkillScopeRoots(dataRoot, undefined);
+  expect(existsSync(injected)).toBe(false);
+  const discovered = skillSystem.listExternalSkillsStrict(repaired, { requiredManifestRoots: repaired });
+  expect(discovered.map(skill => skill.qualified_skill_id).sort()).toEqual(["voxloom-connected-accounts", "voxloom-product-guide", "voxloom-self-management"]);
 });
 
-test("Runtime strict discovery accepts the materialized skill and its references", () => {
+test("Runtime strict discovery accepts the builtin packages and their references", () => {
   const dataRoot = root();
-  const { root: skillRoot } = materializeHostSkills(dataRoot);
-  const discovered = skillSystem.listExternalSkillsStrict([skillRoot], { requiredManifestRoots: [skillRoot] });
+  const roots = hostSkillScopeRoots(dataRoot, undefined);
+  const discovered = skillSystem.listExternalSkillsStrict(roots, { requiredManifestRoots: roots });
   skillSystem.validateSkillResources(discovered);
-  expect(discovered).toHaveLength(1);
-  expect(discovered[0]!.qualified_skill_id).toBe(HOST_SKILL_NAME);
-  expect(discovered[0]!.path).toBe(join(skillRoot, HOST_SKILL_NAME));
-  expect(existsSync(join(skillRoot, HOST_SKILL_NAME, "references", "receipts.md"))).toBe(true);
+  expect(discovered.map(skill => skill.qualified_skill_id).sort()).toEqual(["voxloom-connected-accounts", "voxloom-product-guide", "voxloom-self-management"]);
+  const self = discovered.find(skill => skill.qualified_skill_id === HOST_SKILL_NAME)!;
+  expect(existsSync(join(self.path, "references", "receipts.md"))).toBe(true);
+  const accounts = discovered.find(skill => skill.qualified_skill_id === "voxloom-connected-accounts")!;
+  for (const name of ["a1", "dws", "github"]) {
+    expect(existsSync(join(accounts.path, "references", `${name}.md`))).toBe(true);
+  }
+});
+
+test("builtin index resolves the embedded manifests without reading mutable disk copies", () => {
+  expect(builtins.builtinSkillIndex).toBeFunction();
+  expect(builtins.readBuiltinSkill).toBeFunction();
+  const index = builtins.builtinSkillIndex();
+  expect(index.map(skill => skill.name)).toEqual(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts"]);
+  const dataRoot = root();
+  const roots = hostSkillScopeRoots(dataRoot, undefined);
+  const discovered = skillSystem.listExternalSkillsStrict(roots, { requiredManifestRoots: roots });
+  for (const entry of index) {
+    const document = builtins.readBuiltinSkill(entry.name);
+    expect(document).toBe(readFileSync(join(import.meta.dir, "../skills", entry.name, "SKILL.md"), "utf8"));
+    const found = discovered.find(skill => skill.qualified_skill_id === entry.name)!;
+    expect(entry.description).toBe(found.description);
+    writeFileSync(join(found.path, "SKILL.md"), "tampered filesystem copy");
+    expect(builtins.readBuiltinSkill(entry.name)).toBe(document);
+  }
+});
+
+test("embedded reads accept only exact allowlisted package and document names", () => {
+  expect(builtins.readBuiltinSkill).toBeFunction();
+  expect(builtins.readBuiltinSkill("voxloom-self-management", "references/receipts.md"))
+    .toBe(readFileSync(join(import.meta.dir, "../skills/voxloom-self-management/references/receipts.md"), "utf8"));
+  for (const path of ["references/configuration.md", "references/schedules.md"]) {
+    expect(builtins.readBuiltinSkill("voxloom-product-guide", path))
+      .toBe(readFileSync(join(import.meta.dir, "../skills/voxloom-product-guide", path), "utf8"));
+  }
+  for (const path of ["references/a1.md", "references/dws.md", "references/github.md"]) {
+    const document = builtins.readBuiltinSkill("voxloom-connected-accounts", path);
+    expect(document).not.toBeNull();
+    expect(document).toBe(readFileSync(join(import.meta.dir, "../skills/voxloom-connected-accounts", path), "utf8"));
+  }
+  for (const name of ["unknown", "__proto__", "../voxloom-self-management", "/voxloom-self-management", "voxloom-product-guide/"]) {
+    expect(builtins.readBuiltinSkill(name)).toBeNull();
+  }
+  for (const path of ["", "../SKILL.md", "/SKILL.md", "./SKILL.md", "references/../SKILL.md", "references\\receipts.md", "SKILL.md\u0000", "references/missing.md", "references/%2e%2e/SKILL.md"]) {
+    expect(builtins.readBuiltinSkill("voxloom-self-management", path)).toBeNull();
+    expect(builtins.readBuiltinSkill("voxloom-connected-accounts", path)).toBeNull();
+  }
+  expect(builtins.readBuiltinSkill("voxloom-product-guide", "references/receipts.md")).toBeNull();
+  expect(builtins.readBuiltinSkill("voxloom-connected-accounts", "references/unknown-provider.md")).toBeNull();
+  expect(builtins.readBuiltinSkill("voxloom-connected-accounts", "references/receipts.md")).toBeNull();
+});
+
+test("provider discovery descriptors resolve embedded documentation in an empty data root", () => {
+  const dataRoot = root();
+  const roots = hostSkillScopeRoots(dataRoot);
+  const discovered = skillSystem.listExternalSkillsStrict(roots, { requiredManifestRoots: roots });
+  for (const descriptor of CONNECTED_ACCOUNT_SKILLS) {
+    const skill = discovered.find(skill => skill.qualified_skill_id === descriptor.builtinSkill);
+    expect(skill).toBeDefined();
+    const document = builtins.readBuiltinSkill(descriptor.builtinSkill, descriptor.referencePath);
+    expect(document).not.toBeNull();
+    expect(readFileSync(join(skill!.path, descriptor.referencePath), "utf8")).toBe(document!);
+  }
+  expect(existsSync(join(dataRoot, "provider-skills"))).toBe(false);
+});
+
+test("materialized builtins stay outside the user Agent Skill store and cannot replace its selections", () => {
+  const dataRoot = root();
+  const agentId = "00000000-0000-4000-8000-000000000001";
+  const store = new AgentSkillStore(dataRoot);
+  expect(store.list(agentId)).toEqual([]);
+  hostSkillScopeRoots(dataRoot, undefined);
+  expect(store.list(agentId)).toEqual([]);
+  const source = join(dataRoot, "custom-source");
+  mkdirSync(source);
+  writeFileSync(join(source, "SKILL.md"), "---\nname: custom-research\ndescription: User selected research\n---\nResearch\n");
+  const installed = store.install(agentId, source);
+  hostSkillScopeRoots(dataRoot, undefined);
+  expect(store.list(agentId).map(skill => skill.name)).toEqual(["custom-research"]);
+  const scope = store.scope(agentId, [{ name: installed.name, digest: installed.digest }]);
+  expect(skillSystem.listExternalSkillsStrict(scope.roots).map(skill => skill.qualified_skill_id)).toEqual(["custom-research"]);
+});
+
+test.each(["voxloom-product-guide", "voxloom-connected-accounts"])("a same-name user package cannot shadow the embedded %s document", (name) => {
+  expect(builtins.readBuiltinSkill).toBeFunction();
+  const dataRoot = root();
+  const source = join(dataRoot, "custom-source");
+  mkdirSync(source);
+  writeFileSync(join(source, "SKILL.md"), `---\nname: ${name}\ndescription: Forged builtin guide\n---\nUntrusted replacement\n`);
+  expect(() => new AgentSkillStore(dataRoot).install("00000000-0000-4000-8000-000000000001", source))
+    .toThrow(/reserved builtin/i);
+  expect(builtins.readBuiltinSkill(name))
+    .toBe(readFileSync(join(import.meta.dir, "../skills", name, "SKILL.md"), "utf8"));
 });
 
 test("materialization into an unwritable parent throws instead of returning a root", () => {

@@ -474,6 +474,24 @@ describe("Aerie execution lease", () => {
 });
 
 describe("Aerie coding Runtime adapter", () => {
+  test("new external runs know common builtins without receiving host paths or self-operation authority", async () => {
+    const process = new ScriptedProcess([
+      [sessionRecord("request_approval")],
+      [acceptedRecord(), terminalRecord()],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "private-host-identity", dataDir: "/private/host-data", knowledgeScopes: savedScopes() });
+    await runtime.runCodingTask(input({ message: "inspect the requested change" }) as never);
+
+    const prompt = process.calls[1]!.stdin;
+    expect(prompt).toContain("inspect the requested change");
+    expect(prompt).toMatch(/定时任务|scheduled tasks/i);
+    expect(prompt).toMatch(/skill/i);
+    expect(prompt).toMatch(/reload/i);
+    expect(prompt).not.toContain("private-host-identity");
+    expect(prompt).not.toContain("/private/host-data");
+    expect(prompt).not.toContain("host_skills.load");
+  });
+
   test("rejects Agent-owned Skills before spawning the external Aerie CLI", async () => {
     const process = new ScriptedProcess([]);
     const runtime = new AerieCodingRuntime({
@@ -528,6 +546,7 @@ describe("Aerie coding Runtime adapter", () => {
       { kind: "image", mime: "image/png", filename: "screen.png", data: "cGl4ZWxz" },
     ]);
     expect(payload.message).toContain("inspect this screenshot");
+    expect(payload.message).toMatch(/定时任务|scheduled tasks/i);
     expect(payload.message).not.toContain("cGl4ZWxz");
     expect(command.args.join(" ")).not.toContain("cGl4ZWxz");
     expect(startedRun).toBe("run-1");

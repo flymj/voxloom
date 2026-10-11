@@ -444,6 +444,14 @@ button.chip { cursor: pointer; }
 .schedules-section { padding: 10px 14px; margin-bottom: 10px; }
 .schedules-section .section-title { margin: 0 0 6px; font-size: 12px; }
 .schedule-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
+.agent-schedules { padding:12px; margin:10px 0 0; min-width:0; }
+.agent-schedules-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.agent-schedules-head .section-title { margin:0; font-size:13px; }
+.agent-schedules > .hint { margin:6px 0; font-size:12px; }
+.agent-schedules .agent-schedules-list { padding:0; margin:0; }
+.agent-legacy-routines { margin-top:10px; }
+.agent-legacy-routines > summary { cursor:pointer; font-size:12px; }
+@media (max-width:700px) { .agent-schedules .schedule-row { grid-template-columns:minmax(0,1fr) auto; } .agent-schedules .schedule-row > .buttons { grid-column:1 / -1; } }
 .schedule-copy { min-width: 0; }
 .schedule-copy .hint { margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .schedule-runs { padding: 2px 0 8px 12px; }

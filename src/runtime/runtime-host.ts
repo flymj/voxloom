@@ -20,7 +20,7 @@ import { CompletionTelemetry } from "../telemetry/completion-collector.ts";
 import type { TelemetrySource } from "../telemetry/store.ts";
 import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
-import { hostSkillScopeRoots } from "../skills/host-skills.ts";
+import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
 import { mergeDefaultProviderScope, resolveDefaultProviderSkillRootsForRoot } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
@@ -87,6 +87,8 @@ import {
   type KnowledgeObservation,
 } from "../knowledge/conversation-observer.ts";
 import { Registry, type RuntimeSessionRecord } from "../storage/registry.ts";
+import { commonAgentAwareness } from "./agent-awareness.ts";
+import { completeBuiltinChat } from "./builtin-chat.ts";
 import { resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
   ASSISTANT_PACK_DIR,
@@ -1348,22 +1350,32 @@ export class RuntimeHost implements CodingRuntimePort {
         })).catch((error) => { deliveryError = error; });
       };
       let generated = false;
-      const unsubscribe = rpcServer.subscribeCompletePromptDeltas(runtimeRunId, remember);
       try {
         if (!state.cancelled && completion.answer === null && storedDeltas().length === 0) {
           generated = true;
-          const answer = await this.completePrompt({
-            requestId: runtimeRunId,
-            telemetry: { source: "chat", agentRevision: input.instructionRevision, correlationId: input.correlationId,
-              ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
-              ...(input.telemetry?.installationId === undefined ? {} : { installationId: input.telemetry.installationId }) },
-            modelId: input.modelId,
-            thinkingEffort: input.thinkingEffort ?? null,
-            systemPrompt: resolveMemorySlot(input.instructions, []).join("\n\n"),
-            message: input.message,
-            ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+          const answer = await completeBuiltinChat({
+            systemPrompt: [...resolveMemorySlot(input.instructions, []), commonAgentAwareness({
+              mode: "chat", modelId: input.modelId, revision: input.instructionRevision,
+            })].join("\n\n"),
+            skills: builtinSkillIndex(), read: readBuiltinSkill,
+            onDelta: remember, cancelled: () => state.cancelled || this.#closed,
+            complete: async ({ systemPrompt, round, onDelta }) => {
+              const requestId = round === 0 ? runtimeRunId : `${runtimeRunId}:builtin:${round}`;
+              const unsubscribe = rpcServer.subscribeCompletePromptDeltas(requestId, onDelta);
+              try {
+                return await this.completePrompt({
+                  requestId,
+                  telemetry: { source: "chat", agentRevision: input.instructionRevision, correlationId: input.correlationId,
+                    ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
+                    ...(input.telemetry?.installationId === undefined ? {} : { installationId: input.telemetry.installationId }) },
+                  modelId: input.modelId, thinkingEffort: input.thinkingEffort ?? null,
+                  systemPrompt, message: input.message,
+                  ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+                });
+              } finally { unsubscribe(); }
+            },
           });
-          if (!state.cancelled && !this.#closed) {
+          if (answer !== null && !state.cancelled && !this.#closed) {
             db.query(`UPDATE chat_completions SET answer=?,completed_at=?
               WHERE runtime_run_id=? AND answer IS NULL`).run(answer, Date.now(), runtimeRunId);
             completion = load();
@@ -1371,7 +1383,6 @@ export class RuntimeHost implements CodingRuntimePort {
           await deltaTail.current;
         }
       } finally {
-        unsubscribe();
         await deltaTail.current;
       }
       if (deliveryError) throw deliveryError;
@@ -2022,12 +2033,16 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.agentId === undefined && (input.skills?.length ?? 0) > 0) {
       throw new Error("Agent identity is required for selected skills");
     }
+    const builtinNames = new Set(builtinSkillIndex().map(skill => skill.name));
+    if (input.skills?.some(skill => builtinNames.has(skill.name))) {
+      throw runtimeContractError("Selected user Skill uses a reserved builtin name");
+    }
     const customSkillScope = input.agentId === undefined
       ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] as string[] }
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const skillScope = mergeDefaultProviderScope(
-      customSkillScope.roots,
-      [...this.#defaultProviderSkillRoots(), ...hostSkillScopeRoots(this.#paths.root, input.hostCapabilityBinding)],
+      hostSkillScopeRoots(this.#paths.root),
+      [...customSkillScope.roots, ...this.#defaultProviderSkillRoots()],
     );
     const repositoryScope = await this.#prepareRepositoryScope(input);
     const hostSkillBinding = this.#hostSkillBinding(input);
@@ -2060,7 +2075,15 @@ export class RuntimeHost implements CodingRuntimePort {
       instructions: appendWebAccessInstruction(
         appendKnowloomInstruction(
           [
-            ...this.#agentSkillInstructions(input, hostSkillBinding),
+            ...input.instructions,
+            commonAgentAwareness({
+              modelId: input.modelId,
+              revision: input.instructionRevision,
+              skillNames: input.skills?.map(skill => skill.name) ?? [],
+              ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
+              ...(hostSkillBinding === undefined ? {} : { hostSkillBinding }),
+              skillSources: hostSkillBinding !== undefined && hostSkillBinding === input.hostSkillBinding ? "git" : "local_and_git",
+            }),
             ...(groupMemory === undefined ? [] : [groupMemory.instruction]),
             ...(robotPush === undefined ? [] : [robotPush.instruction]),
             ...(routine === undefined ? [] : [routine.instruction]),
@@ -2279,29 +2302,6 @@ export class RuntimeHost implements CodingRuntimePort {
     const agent = this.#sessionStore.getAgentRevision(input.agentId, input.instructionRevision);
     if (agent === null || agent.kind !== "local") throw runtimeContractError("Agent Skill management requires an existing local Agent revision");
     return { schema_version: "flyclaw.runtime.host-skill-binding.v1", subject_id: agent.agentId, subject_revision: agent.revision };
-  }
-
-  #agentSkillInstructions(input: GenericRunInput, binding: inProcess.HostSkillBinding | undefined): string[] {
-    if (binding === undefined) return [...input.instructions];
-    if (binding === input.hostSkillBinding) return [...input.instructions, [
-      "你的专属 Skill 管理：",
-      "host_skills.info 查看 Agent 修订号与安装说明；host_skills.list 查看已安装和已启用的 Skill。",
-      "host_skills.install 使用 source 安装 Skill，来源必须是 HTTPS/SSH Git 仓库（本地路径在本次运行中不可达），可选 subdirectory、ref；默认只安装，enable=true 同时为后续运行启用，force=true 替换已有安装。",
-      "host_skills.enable 使用完整的 names 列表与 info/list 返回的 current_revision 作为 expected_revision；空列表停用全部 Skill。",
-      "这些工具已绑定你自己的身份，不接受其他 Agent ID。所有变更只对之后的新运行生效，当前运行的 Skill 选择固定不变。",
-      "安装不会执行 Skill 脚本，也不增加 shell、代码库、网络和知识库写入权限。普通答复不要披露内部路径。",
-    ].join("\n")];
-    const locations = new AgentSkillStore(this.#paths.root).locations(binding.subject_id);
-    return [...input.instructions, [
-      "你的专属 Skill 管理：",
-      `安装目录：${JSON.stringify(locations.skillsDir)}；源码准备目录：${JSON.stringify(locations.sourcesDir)}。`,
-      "host_skills.info 查看目录、安装说明与当前 Agent 修订号；host_skills.list 查看已安装和已启用的 Skill。",
-      "host_skills.install 使用 source（本地绝对路径或 HTTPS/SSH Git 仓库），可选 subdirectory、ref；默认只安装，enable=true 同时为后续运行启用，force=true 替换已有安装。",
-      "host_skills.enable 使用完整的 names 列表与 info/list 返回的 current_revision 作为 expected_revision；空列表停用全部 Skill。",
-      "这些工具已绑定你自己的身份，不接受其他 Agent ID。使用这些工具管理 Skill，不直接改安装目录、快照或注册表。",
-      "当前运行的 Skill 内容和选择固定不变；安装/启用后需要下一次采用新 Agent 修订的运行，固定旧修订的会话仍保留旧选择。",
-      "安装不会执行 Skill 脚本或增加 shell、代码库、网络和知识库写入权限。真实路径用于执行工具，普通答复不主动披露内部路径。",
-    ].join("\n")];
   }
 
   #assertHostSkillIdentity(run: Record<string, unknown>, input: GenericRunInput): void {

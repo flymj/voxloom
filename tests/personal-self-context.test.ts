@@ -24,6 +24,19 @@ test("an owner of an interactive run sees update_config available", () => {
   expect(selfContextSection(base)).toContain("update_config");
 });
 
+test.each(["web", "dingtalk", "workbench"] as const)("%s self context retains current permissions while common owns procedural guidance", sourceProvider => {
+  const text = selfContextSection({ ...base, sourceProvider, operations: selfOperationStatuses({ owned: true, sourceProvider }) });
+  expect(text).toContain("schedule_create");
+  expect(text).toContain("agent_self.describe");
+  expect(text).not.toContain("voxloom-self-management");
+});
+
+test("scheduling guidance is absent when schedule_create is unavailable", () => {
+  for (const operations of [selfOperationStatuses({ owned: true, sourceProvider: "routine" }), selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(["describe"]) })]) {
+    expect(selfContextSection({ ...base, operations })).not.toContain("用户要求定时或周期执行");
+  }
+});
+
 test("shared Agent names the owner and states it cannot be changed; operations carry reasons", () => {
   const input = { ...base, owned: false, ownerDisplayName: "Alice", operations: selfOperationStatuses({ owned: false, sourceProvider: "dingtalk" }), sourceProvider: "dingtalk" as const };
   const text = selfContextSection(input);

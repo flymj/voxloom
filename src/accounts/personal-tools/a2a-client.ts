@@ -15,6 +15,8 @@ import { AGENT_ARTIFACT_LIMITS, type AgentArtifactKind } from "./agent-artifact-
 import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
 import { checkOutboundUrl, isPrivateAddress, type NetPolicyDecision } from "./net-policy.ts";
+import { commonAgentAwareness } from "../../runtime/agent-awareness.ts";
+import { personalTaskCreateSchema } from "./http-contract.ts";
 
 export interface A2aTarget { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }
 /**
@@ -662,6 +664,18 @@ export class A2aCallAdapter {
 }
 
 type SendRequest = ReturnType<typeof buildRequest>;
+/** Optional caller context must never consume the receiving task's input budget. */
+function initialAwareness(text: string, attachments: A2aAttachment[]): Part[] {
+  const awareness = commonAgentAwareness({ mode: "external" });
+  // Match the VoxLoom peer's inline text/data rendering. File imports append a reference section: reserve
+  // their full supplied name/URL plus enough for its fixed wording and revision id, without sending that reserve.
+  const rendered = [text, ...attachments.map(item => item.kind === "text" ? item.text
+    : item.kind === "json" ? `结构化数据（JSON）：\n\`\`\`json\n${JSON.stringify(item.data, null, 2)}\n\`\`\``
+    : `${item.name} ${item.kind === "url" ? item.url : ""} ${"x".repeat(256)}`), awareness].filter(part => part !== "").join("\n\n").trim();
+  if (!personalTaskCreateSchema.shape.input.safeParse(rendered).success) return [];
+  return [{ content: { $case: "text", value: awareness }, metadata: undefined, filename: "voxloom-context.txt", mediaType: "text/plain" }];
+}
+
 function buildRequest(text: string, taskId: string, contextId: string, attachments: A2aAttachment[] = []) {
   const extra: Part[] = attachments.map(item => item.kind === "text"
     ? { content: { $case: "text", value: item.text }, metadata: undefined, filename: item.name, mediaType: "text/plain" }
@@ -669,7 +683,11 @@ function buildRequest(text: string, taskId: string, contextId: string, attachmen
     : item.kind === "url" ? { content: { $case: "url", value: item.url }, metadata: undefined, filename: item.name, mediaType: item.mediaType }
     : { content: { $case: "raw", value: Buffer.from(item.bytes) }, metadata: undefined, filename: item.name, mediaType: item.mediaType });
   const message: Message = { messageId: randomUUID(), contextId, taskId, role: Role.ROLE_USER,
-    parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }, ...extra],
+    // A2A has no system-instruction role or caller-tool bridge. Send only the static product boundary as a
+    // separate text part on first admission, keeping user input and authorized attachments unchanged.
+    // Follow-ups already have that context and must retain the receiver's full question-answer budget.
+    parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }, ...extra,
+      ...(taskId === "" && contextId === "" ? initialAwareness(text, attachments) : [])],
     metadata: undefined, extensions: [], referenceTaskIds: [] };
   return { tenant: "", message, configuration: undefined, metadata: undefined };
 }

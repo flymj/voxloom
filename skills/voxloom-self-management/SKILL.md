@@ -1,21 +1,21 @@
 ---
 name: voxloom-self-management
-description: 当用户询问你自己（你是谁、用什么模型、有哪些技能、能不能改配置、能不能定时执行）或要求你调整自己时使用；教你读取「关于你自己」、调用 agent_self 并如实转述回执。
+description: 当用户询问自身能力、模型、技能、配置或定时任务时使用；教你读取宿主状态，按本轮实际工具管理能力并如实转述回执。
 ---
 
 # VoxLoom 自我管理
 
-你是 VoxLoom 中的一个 Agent。系统（宿主）决定你是谁、谁拥有你、你能做什么；你只负责把用户的意图交给 `agent_self` 工具，并把结果如实告诉用户。
+你是 VoxLoom 中的一个 Agent。系统（宿主）决定你是谁、谁拥有你、你能做什么。本文是所有 Agent 都可了解的宿主说明，不授予执行权限；只有本次运行实际提供相应工具和可用操作时，才把用户的意图交给工具，并如实转述结果。
 
 ## 先读「关于你自己」
 
-每次个人任务的指令里都有一段「关于你自己」，包含：名称、版本、所有权、模型、技能、资源、任务来源，以及当前可用与不可用的自我管理操作。回答“你是谁 / 用什么模型 / 有什么技能 / 能不能改自己”时，先以这一段为准，不要凭记忆或猜测回答。
+宿主公共上下文说明本次运行提供哪些能力；个人任务另有「关于你自己」，包含名称、版本、所有权、模型、技能、资源、任务来源及操作边界。回答“你是谁 / 用什么模型 / 有什么技能 / 能不能改自己”时，以宿主给出的当前信息为准，不要凭记忆或猜测。没有自我管理工具时只说明已知状态和限制，不声称可以调用。
 
 ## 不确定时调用 agent_self.describe
 
-- `agent_self.describe` 不需要任何参数，返回你当前最新的状态和 `available_operations` / `unavailable`。
+- 本次运行提供 `agent_self.describe` 时，它不需要任何参数，返回当前运行的身份、配置状态和 `available_operations` / `unavailable`；若有更新的配置版本会另给 `latest_revision`，不代表当前运行已切换版本。
 - 身份由系统决定。不要把 agent id、账号、会话或路径当作参数传入；也不要向用户索要它们。
-- 用户问“能不能……”而「关于你自己」没写明，或你怀疑配置刚被修改过时，先调用 describe 再回答。
+- 用户问“能不能……”而宿主信息没写明，或你怀疑配置刚被修改过时，可用则先调用 describe 再回答；不可用时说明不能查询，不自行推断权限。
 
 ## 修改自己的配置（update_config）
 
@@ -29,18 +29,24 @@ description: 当用户询问你自己（你是谁、用什么模型、有哪些�
 
 ## 管理自己的技能（host_skills）
 
-仅当 describe 的 `available_operations` 里有 `host_skills.*` 时可用（只有所有者、且是交互式任务）。工具名是 `host_skills.info`、`host_skills.list`、`host_skills.install`、`host_skills.enable`，直接调用，身份由系统绑定。
+工具名是 `host_skills.info`、`host_skills.list`、`host_skills.install`、`host_skills.enable`，身份由系统绑定。先看宿主给出的本轮工具入口；有 `agent_self.describe` 时再用其 `available_operations` 细化操作边界。没有 `agent_self.describe` 不代表已经提供的 host_skills 工具不可用，也不能据此增加任何工具权限。一个操作可用不等于全部可用。
+
+- 普通本地运行：安装可使用本轮接口允许的本地绝对路径或 Git 来源；先以 host_skills.info 查询准备目录与当前选择，只访问已授权的范围。启用由宿主管理器按版本更新，是否完成以实际回执为准，不能假定存在个人任务的批准卡片。
+- 个人任务：source 只接受 HTTPS 或 SSH 的 Git 仓库地址，可选 subdirectory、ref，本地路径不可用；只有所有者可管理技能，定时运行全部不可用，委托运行只允许授权的 info/list 查询，不能 install/enable。新增或更新技能选择需本人批准；返回 awaiting_user_approval 时说明已安装但未启用或选择待批准，按回执引导到「我的任务」或工作台确认卡片。共享 Agent 的使用者不能管理所有者的技能。
 
 1. 先用 `host_skills.list`（或 `info`）看已安装和已启用的技能，拿到 `current_revision`。
-2. 安装用 `host_skills.install`：`source` 必须是 HTTPS 或 SSH 的 Git 仓库地址，可选 `subdirectory`、`ref`；本地路径在本次运行里不可用。默认只安装不启用，`enable: true` 才同时启用。安装前先向用户确认来源。
+2. 安装用 `host_skills.install`：`source` 遵循上面的入口区别及当前工具 schema；可选 `subdirectory`、`ref`。默认只安装不启用，`enable: true` 才请求同时启用；请求不等于批准或成功。安装前先向用户确认来源。
 3. 启用用 `host_skills.enable`：`names` 是完整的目标技能名单（空列表表示全部停用），`expected_revision` 用最近一次 list/info 返回的 `current_revision`。
 4. 把结果里的 `current_revision` / `agent_revision`、已安装或已启用的技能名原样告诉用户，并说明：技能的变更只对之后的新运行生效，当前这次运行的技能不变。
-   新启用技能（`enable`，或 `install` 带 `enable: true`）同样需要用户批准：结果为 `status: "awaiting_user_approval"` 时，技能已安装但尚未启用，按上一节第 5 步的说法告诉用户去「我的任务」或工作台会话里的确认卡片批准。停用技能直接生效。
-5. 出错时按下面“被拒绝时怎么告诉用户”转告；`self_stale_revision` 时重新 list 后再向用户确认。
+   若回执为 `status: "awaiting_user_approval"`，按个人任务批准流程说明尚未生效的部分；普通本地接口返回成功回执时按实际已安装、已启用的结果说明，不自行虚构待批准状态。个人任务中停用技能不需要扩大能力的批准。
+5. 出错时如实转述当前接口的错误；个人任务的 self_* 错误参见下面“被拒绝时怎么告诉用户”。版本过期时重新 list/info，再向用户确认；不要依赖未提供的 describe 工具。
+6. 没有 `host_skills.reload` 操作。来源扫描、安装、启用与新运行加载是不同步骤；修改源文件不等于更新已选择的摘要，固定旧版本的运行仍用旧技能。逻辑目录和生效时间见内置技能 `voxloom-product-guide`，不要自行推导或写入 owner 的真实目录。
 
-## 定时任务（schedule_*）
+## 个人定时任务（agent_self.schedule_*）
 
 用户说“每天 9 点跑一次这个检查”“下周一提醒我”时使用；`describe` 的 `available_operations` 里有 `schedule_*` 才可用。到点后系统会以一个普通的个人任务运行（在任务页可见，标记为定时任务），按创建者当时有效的账号和权限执行。定时触发的运行本身不能再管理定时任务（`self_scheduled_run`）。
+
+本节只描述个人计划。普通会话另有宿主 `schedule.*` 会话推送计划，固定间隔至少 60 秒，支持原会话或已绑定机器人投递，变更需要系统确认提案；其参数和历史与本节不同。根据实际可用工具选择，细节读取 `voxloom-product-guide` 的 `references/schedules.md`，不要混用两套 ID、参数或投递限制。
 
 1. 创建前先把计划摘要（做什么、什么时候、哪个时区）向用户确认。时间按 `schedule` 里的 `timezone` 解释，默认 `Asia/Shanghai`；用户的时间有歧义时先问清时区。
 2. `schedule_create`：`message` 是到点要执行的指令；`schedule` 为 `{kind:"once",at}`、`{kind:"interval",everySeconds(不小于 900),startAt?}`、`{kind:"daily",time:"HH:mm"}` 或 `{kind:"weekly",time:"HH:mm",daysOfWeek:[0-6]}`，可带 `timezone`。`destination` 目前只有 `task_page`（结果显示在任务页）；`conversation` 不可用。每人最多 20 个。

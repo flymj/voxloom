@@ -40,12 +40,18 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   const scheduleSlot = el("div", "schedules-slot");
   node.append(header, mode, scheduleSlot, message, content);
   if (operator) { retry.remove(); start.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
-  /** The 定时任务 section: hidden when the read succeeded and there is nothing, one short line when the read failed. */
+  /** Keep the empty state visible so the first schedule can be discovered through ordinary conversation. */
   function renderSchedules() {
     scrub(scheduleSlot); scheduleSlot.replaceChildren();
     if (operator) return;
     if (schedulesFailed) { const line = el("section", "panel schedules-section"); line.append(note("定时任务暂时无法读取，请重新读取。")); scheduleSlot.append(line); return; }
-    if (schedules === null || !schedules.length) return;
+    if (schedules === null) return;
+    if (!schedules.length) {
+      const empty = el("section", "panel schedules-section"); empty.setAttribute("aria-label", "定时任务");
+      empty.append(el("h2", "section-title", "定时任务"), note("暂无定时任务。选择一个助手，告诉它「每天 9 点帮我……」，确认时间后即可设置。执行结果会保存在「我的任务」。"),
+        button("到首页对话", () => { if (current() && !acting && !loading) ctx.navigate("#home"); }, "button small"));
+      scheduleSlot.append(empty); return;
+    }
     scheduleSlot.append(scheduleSection(schedules, openSchedule, {
       pause: item => { void scheduleAct(item, "pause"); }, resume: item => { void scheduleAct(item, "resume"); },
       remove: item => { void scheduleRemove(item); }, runs: item => { void scheduleHistory(item); },

@@ -1,0 +1,70 @@
+import { afterEach, expect, test } from "bun:test";
+import { z } from "zod";
+import { LinkChannel, type LinkTransport } from "../src/executor/link-channel.ts";
+import { invokeSelfThroughLink } from "../src/executor/self-forward.ts";
+import { describeSelf } from "../src/accounts/personal-tools/self-context.ts";
+import { connectedAccountAwareness } from "../src/accounts/personal-tools/account-awareness.ts";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => { for (const close of cleanup.splice(0)) close(); });
+const described = describeSelf({ displayName: "Demo", agentId: "agent-1", revision: 1, modelId: "model", thinkingEffort: null,
+  skillNames: [], knowledgeBaseCount: 0, owned: true, ownerDisplayName: null, sourceProvider: "web", machinesAvailable: false,
+  defaultProviderSkills: false, operations: [] });
+const context = () => ({ signal: new AbortController().signal, deadlineAt: Date.now() + 10_000 });
+
+async function pair() {
+  const holder: { server?: LinkChannel; client?: LinkChannel } = {};
+  const transport = (target: "server" | "client"): LinkTransport => ({
+    write: bytes => queueMicrotask(() => holder[target]?.receive(bytes)),
+    close: () => queueMicrotask(() => holder[target]?.closed()),
+  });
+  holder.server = new LinkChannel({ side: "server", secret: "self-forward-test-secret", transport: transport("client") });
+  holder.client = new LinkChannel({ side: "client", secret: "self-forward-test-secret", transport: transport("server") });
+  cleanup.push(() => { holder.client!.close(); holder.server!.close(); });
+  await Promise.all([holder.server.ready, holder.client.ready]);
+  return { server: holder.server, client: holder.client };
+}
+
+test("a new executor falls back to the unchanged describe call on an old host", async () => {
+  const { server, client } = await pair();
+  const calls: unknown[] = [];
+  server.register("self.invoke", { params: z.unknown(), codes: [], handler: params => { calls.push(params); return described; } });
+  expect(await invokeSelfThroughLink(client, "run-1", "describe", {}, context())).toEqual(described);
+  expect(calls).toEqual([{ runRef: "run-1", operation: "describe", args: {} }]);
+});
+
+test("a current host supplies the extended description without invoking the legacy method", async () => {
+  const { server, client } = await pair();
+  const extended = { ...described, skills: { ...described.skills, default_provider: null },
+    connected_accounts: connectedAccountAwareness({ accounts: [], nativeBridge: false, allowedActionIds: [] }) };
+  server.register("self.describe_context", { params: z.object({ runRef: z.literal("run-1") }).strict(), codes: [], handler: () => extended });
+  expect(await invokeSelfThroughLink(client, "run-1", "describe", {}, context())).toEqual(extended);
+});
+
+test.each(["self_unavailable", "self_cancelled", "self_timed_out", "self_failed"])("%s from the extended method must not trigger a second call", async code => {
+  const { server, client } = await pair();
+  let legacyCalls = 0;
+  server.register("self.describe_context", { params: z.unknown(), codes: [code], handler: () => { throw new Error(code); } });
+  server.register("self.invoke", { params: z.unknown(), codes: [], handler: () => { legacyCalls += 1; return described; } });
+  await expect(invokeSelfThroughLink(client, "run-1", "describe", {}, context())).rejects.toMatchObject({ code });
+  expect(legacyCalls).toBe(0);
+});
+
+test("malformed extended results are refused without falling back", async () => {
+  const { server, client } = await pair();
+  let legacyCalls = 0;
+  server.register("self.describe_context", { params: z.unknown(), codes: [], handler: () => ({ ...described, private_path: "/secret" }) });
+  server.register("self.invoke", { params: z.unknown(), codes: [], handler: () => { legacyCalls += 1; return described; } });
+  await expect(invokeSelfThroughLink(client, "run-1", "describe", {}, context())).rejects.toThrow();
+  expect(legacyCalls).toBe(0);
+});
+
+test("configuration changes continue through the original mutation endpoint", async () => {
+  const { server, client } = await pair();
+  const args = { expected_revision: 1, patch: { displayName: "Renamed" } };
+  const result = { agent_revision: 2, effective: "future_run", changed: ["displayName"] };
+  server.register("self.invoke", { params: z.unknown(), codes: [], handler: params => {
+    expect(params).toEqual({ runRef: "run-1", operation: "update_config", args }); return result;
+  } });
+  expect(await invokeSelfThroughLink(client, "run-1", "update_config", args, context())).toEqual(result);
+});

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { agentCreateObjectSchema } from "../../domain.ts";
+import { connectedAccountAwarenessSchema } from "./account-awareness.ts";
 
 export const SCHEDULE_OPERATIONS = ["schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const;
 export type ScheduleOperation = (typeof SCHEDULE_OPERATIONS)[number];
@@ -71,7 +72,8 @@ export const selfDescribeResultSchema = z.object({
     latest_revision: z.number().int().min(1).optional(),
   }).strict(),
   model: z.object({ model_id: short, thinking_effort: short.nullable() }).strict(),
-  skills: z.object({ enabled: z.array(short).max(256), default_provider: z.boolean() }).strict(),
+  skills: z.object({ enabled: z.array(short).max(256), default_provider: z.boolean().nullable() }).strict(),
+  connected_accounts: connectedAccountAwarenessSchema.optional(),
   resources: z.object({ knowledge_bases: z.number().int().min(0), knowledge_attached: z.boolean(), machines_available: z.boolean() }).strict(),
   source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a"]) }).strict(),
   available_operations: z.array(short).max(64),

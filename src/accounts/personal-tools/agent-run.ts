@@ -22,7 +22,7 @@ import { resolveDefaultProviderSkillRootsForRoot } from "../../skills/default-pr
 import { selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 
 export const PERSONAL_TASK_HOST_NOTE =
-  "This is the owner's private task. Personal account actions go through personal_tools; write actions wait for the owner's confirmation in the Console. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State what you are doing, what you found, and what comes next; do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
+  "This is the initiator's private task. Use only the personal account routes explicitly supplied by the host for this run. For the personal_tools route, write actions wait for the owner's confirmation in the Console; follow the current native CLI guidance when that route is available. For multi-step tasks, give concise user-facing progress updates before the next meaningful step and after important findings. State what you are doing, what you found, and what comes next; do not wait until the final answer to communicate. These updates are public task commentary, not hidden reasoning.";
 
 export type ResultDeliveryHint = "selected" | "ambiguous" | "unknown" | "none";
 
@@ -197,8 +197,11 @@ export function buildPersonalAgentRun(options: {
   if (options.self !== undefined) {
     const sourceProvider = options.source?.provider ?? "web";
     const owned = options.agent.ownerAccountId === options.self.userId;
-    let defaultProviderSkills = false;
-    try { defaultProviderSkills = resolveDefaultProviderSkillRootsForRoot(options.paths.root).length > 0; } catch { /* bundle not deployed */ }
+    let defaultProviderSkills: boolean | null = null;
+    if (options.adminWorkspace !== false) {
+      defaultProviderSkills = false;
+      try { defaultProviderSkills = resolveDefaultProviderSkillRootsForRoot(options.paths.root).length > 0; } catch { /* bundle not deployed */ }
+    }
     const scheduleId = sourceProvider === "routine" ? /^routine:([0-9a-f-]{36})$/u.exec(options.source?.connectionScope ?? "")?.[1] : undefined;
     self = {
       ...(scheduleId === undefined ? {} : { scheduleId }),

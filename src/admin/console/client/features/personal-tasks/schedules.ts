@@ -3,7 +3,7 @@ import { integer, oneOf, record, text } from "../personal-account/metadata.ts";
 
 export const SCHEDULES_MAX = 20;
 export interface ScheduleItem {
-  id: string; summary: string; agentName: string | null; message: string; enabled: boolean; revision: number; nextRunAt: string | null;
+  id: string; summary: string; ownerAccountId: string; agentId: string; agentName: string | null; message: string; enabled: boolean; revision: number; nextRunAt: string | null;
 }
 export interface ScheduleRun { scheduledFor: string; outcome: "pending" | "created" | "skipped"; reason: string | null }
 const iso = (value: unknown): string => { const v = text(value, 40); if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(v) || Number.isNaN(Date.parse(v))) throw new Error("Invalid schedule"); return v; };
@@ -16,8 +16,8 @@ export function scheduleList(value: unknown): ScheduleItem[] {
   const items = rows.map((raw): ScheduleItem => {
     const row = record(raw), agent = record(row.agent);
     if (typeof row.enabled !== "boolean") throw new Error("Invalid schedule");
-    text(agent.agentId); text(agent.ownerAccountId);
-    return { id: id(row.scheduleId), summary: text(row.summary, 400), agentName: agent.name === null ? null : text(agent.name, 120), message: text(row.message, 120),
+    const agentId = text(agent.agentId), ownerAccountId = text(agent.ownerAccountId);
+    return { id: id(row.scheduleId), summary: text(row.summary, 400), agentId, ownerAccountId, agentName: agent.name === null ? null : text(agent.name, 120), message: text(row.message, 120),
       enabled: row.enabled, revision: integer(row.revision, 1), nextRunAt: row.nextRunAt === null ? null : iso(row.nextRunAt) };
   });
   if (new Set(items.map(item => item.id)).size !== items.length) throw new Error("Invalid schedule");

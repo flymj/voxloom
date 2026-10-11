@@ -19,6 +19,7 @@ import { AerieProcessError } from "./process-port.ts";
 import type { AerieProcessInput, AerieProcessPort, AerieProcessResult } from "./process-port.ts";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
 import { redactSensitiveText } from "../secrets/credential-store.ts";
+import { commonAgentAwareness } from "../runtime/agent-awareness.ts";
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const TERMINAL_GRACE_MS = 10_000;
@@ -106,6 +107,7 @@ function taskPrompt(input: CodingRuntimeTaskInput): string {
         ]),
     "",
     "EXECUTION PLAN AND CONSTRAINTS",
+    commonAgentAwareness({ mode: "external" }),
     ...appendKnowloomInstruction(input.instructions, input.knowloomKbs),
     "",
     "USER REQUEST",

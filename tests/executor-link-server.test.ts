@@ -8,6 +8,8 @@ import { z } from "zod";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { LinkChannel, bunLinkSocketHandlers } from "../src/executor/link-channel.ts";
 import { linkSchemas, startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
+import { describeSelf } from "../src/accounts/personal-tools/self-context.ts";
+import { connectedAccountAwareness } from "../src/accounts/personal-tools/account-awareness.ts";
 
 const SECRET = "link-server-secret-0123456789abcdef";
 const ADMISSION = "admission-ref-SECRET-0000000000000000";
@@ -324,6 +326,44 @@ describe("agent_artifacts bridge", () => {
       await expect(call(ref)).rejects.toThrow();
     }
     await expect(server.dispatchRun({ ...dispatchArgs(null), artifacts: port })).rejects.toMatchObject({ code: "executor_call_failed" });
+  });
+});
+
+describe("self description compatibility", () => {
+  const extended = describeSelf({ displayName: "Demo", agentId: "agent-1", revision: 1, modelId: "model", thinkingEffort: null,
+    skillNames: [], knowledgeBaseCount: 0, owned: true, ownerDisplayName: null, sourceProvider: "web", machinesAvailable: false,
+    defaultProviderSkills: null, operations: [], connectedAccounts: connectedAccountAwareness({ accounts: [], nativeBridge: false, allowedActionIds: [] }) });
+
+  test("legacy and current executors get compatible describe shapes through the same bound run", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    let calls = 0;
+    const { runRef } = await server.dispatchRun({ ...dispatchArgs(), self: { async invoke(operation) { expect(operation).toBe("describe"); calls += 1; return extended; } } });
+    const modern = (ref = runRef, extra = {}) => executor.channel.call("self.describe_context", { runRef: ref, ...extra });
+    await expect(modern()).rejects.toThrow("self_unavailable");
+    await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    expect(await modern()).toEqual(extended);
+    const legacy = await executor.channel.call("self.invoke", { runRef, operation: "describe", args: {} });
+    const { connected_accounts: _accounts, ...old } = extended;
+    expect(legacy).toEqual({ ...old, skills: { ...old.skills, default_provider: false } });
+    expect(legacy).not.toHaveProperty("connected_accounts");
+    await expect(modern(runRef, { operation: "update_config", args: {} })).rejects.toThrow("link_params_invalid");
+    await expect(modern("unknown")).rejects.toThrow("self_unavailable");
+    server.releaseRun(runRef);
+    await expect(modern()).rejects.toThrow("self_unavailable");
+    expect(calls).toBe(2);
+  });
+
+  test("the extended describe endpoint retains result validation and the self grant", async () => {
+    const { server, dir } = await startServer();
+    const executor = await connectReady(server, dir);
+    const ungranted = await server.dispatchRun(dispatchArgs());
+    await executor.channel.call("personal.bindRun", { runRef: ungranted.runRef, ...IDS });
+    await expect(executor.channel.call("self.describe_context", { runRef: ungranted.runRef })).rejects.toThrow("self_unavailable");
+    const malformed = await server.dispatchRun({ ...dispatchArgs(), self: { async invoke() { return { ...extended, private_path: "/secret" }; } } });
+    await executor.channel.call("personal.bindRun", { runRef: malformed.runRef, ...IDS });
+    await expect(executor.channel.call("self.describe_context", { runRef: malformed.runRef })).rejects.toThrow("self_failed");
+    await expect(executor.channel.call("self.invoke", { runRef: malformed.runRef, operation: "describe", args: {} })).rejects.toThrow("self_failed");
   });
 });
 
