@@ -283,6 +283,15 @@ back completed coding work.
 
 ## Conflicts and connection loss
 
+For servers that require an outbound HTTP proxy, set `VOXLOOM_A1_HTTP_PROXY`
+and/or `VOXLOOM_DWS_HTTP_PROXY` on the console and execution services. Each
+setting applies only to that plugin's CLI processes, including authorization
+and subsequent commands. Use an `http://host:port` or `https://host:port` URL
+without credentials or a path. The host explicitly supplies `HTTP_PROXY` and
+`HTTPS_PROXY`; local OAuth callbacks (`localhost`, `127.0.0.1`, `::1`) always
+bypass the proxy. Ambient proxy settings are not inherited. Restart the
+services after changing these settings.
+
 Every update carries the revision that was displayed when editing began. If
 another operator or process changes the object first, the console displays a
 conflict, refreshes the latest state, preserves the open form, and requires an

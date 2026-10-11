@@ -32,6 +32,16 @@ const FIRST = "11111111-1111-4111-8111-111111111111";
 const SECOND = "22222222-2222-4222-8222-222222222222";
 const roots: string[] = [];
 
+test('account worker carries only explicit plugin proxy settings', () => {
+  const { paths } = fixture();
+  withEnvironment({ VOXLOOM_A1_HTTP_PROXY: 'http://proxy.example:3128', VOXLOOM_DWS_HTTP_PROXY: 'http://proxy.example:3128', HTTPS_PROXY: 'http://ambient.example:1' }, () => {
+    const environment = accountWorkerEnvironment(prepareAccountTenant(paths, FIRST));
+    expect(environment.VOXLOOM_A1_HTTP_PROXY).toBe('http://proxy.example:3128');
+    expect(environment.VOXLOOM_DWS_HTTP_PROXY).toBe('http://proxy.example:3128');
+    expect(environment.HTTPS_PROXY).toBeUndefined();
+  });
+});
+
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });

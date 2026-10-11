@@ -80,6 +80,17 @@ interface PrivateLaunch {
 }
 function validArgv(argv: readonly string[]) { if (!Array.isArray(argv) || argv.length > NATIVE_CLI_MAX_ARGV_COUNT || argv.some(a => typeof a !== 'string' || nativeCliArgTooLong(a) || /[\x00-\x1f\x7f]/.test(a)) || joinedArgvBytes(argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES)
     throw Error('native_cli_arg_forbidden'); }
+/** Operator configuration only; never inherit an ambient proxy or proxy local OAuth callbacks. */
+export function pluginProxyEnvironment(pluginId: string, env: Record<string, string | undefined> = process.env): Record<string, string> {
+    const key = pluginId === 'a1' ? 'VOXLOOM_A1_HTTP_PROXY' : pluginId === 'dws' ? 'VOXLOOM_DWS_HTTP_PROXY' : null;
+    const value = key ? env[key] : undefined;
+    if (!value) return {};
+    try {
+        const url = new URL(value);
+        if (/[\s\x00-\x1f\x7f]/.test(value) || !['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw Error();
+    } catch { throw Error('plugin_proxy_invalid'); }
+    return { HTTP_PROXY: value, HTTPS_PROXY: value, NO_PROXY: 'localhost,127.0.0.1,::1' };
+}
 function within(root: string, path: string) { const rel = relative(root, path); return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'); }
 function privatePath(root: string, path: string) { if (!isAbsolute(path) || !within(root, path) || realpathSync(path) !== path)
     throw Error('plugin_launch_path_invalid'); let current = root; for (const part of ['', ...relative(root, path).split('/').filter(Boolean)]) {
@@ -171,6 +182,7 @@ export class PluginCommandHost {
                         throw Error('plugin_environment_invalid');
                     environment[key] = value;
                 }
+                Object.assign(environment, pluginProxyEnvironment(request.pluginId));
                 for (const [key, value] of Object.entries(environment))
                     if (['HOME', 'TMPDIR'].includes(key) || key.startsWith('XDG_') || /(?:_DIR|_ROOT|_HOME)$/.test(key)) {
                         if (!within(root, value) && !(temporaryRoot && within(temporaryRoot, value)))
