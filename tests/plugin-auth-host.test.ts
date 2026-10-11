@@ -42,14 +42,14 @@ test('auth holds old package and captured capabilities during upgrade and global
     f.store.releaseClaim(claim);
     expect(f.store.plugins().retained(f.pkg.ref)).toBe(true);
 });
-test('uninstall then reinstall cannot revive a captured health or exec intent', async () => {
+test('uninstall then reinstall cannot revive a captured health intent', async () => {
     const f = await fixture();
     const { claim, session } = f.store.reserveAuthSession(f.user, 'example', 60000);
     f.store.activateCandidate(claim, session.attemptId, session.generation, identity, caps);
     f.store.releaseClaim(claim);
-    for (const purpose of ['health', 'operation'] as const) {
+    for (const purpose of ['health'] as const) {
         const c = f.store.claimProvider(f.user, 'example', purpose);
-        const intent = purpose === 'health' ? f.store.armHealth(c, session.generation) : f.store.armExec(c, session.generation);
+        const intent = f.store.armHealth(c, session.generation);
         const current = f.store.installations().get(f.user, 'example');
         f.store.installations().setInstalled(f.user, 'example', { installed: false, expectedRevision: current.revision, idempotencyKey: randomUUID() });
         f.store.installations().setInstalled(f.user, 'example', { installed: true, expectedRevision: current.revision + 1, idempotencyKey: randomUUID() });

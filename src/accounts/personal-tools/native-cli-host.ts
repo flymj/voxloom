@@ -1,6 +1,5 @@
 import { PluginCommandHost } from '../../plugins/command-host.ts';
-import { PluginRegistry } from '../../plugins/registry.ts';
-import type { PersonalControlStore } from './control-store.ts';
+import type { PersonalControlStore, PersonalRunScope } from './control-store.ts';
 import type { PersonalProviderClaim } from './model.ts';
 import type { DwsInflightRegistry } from './dws-inflight.ts';
 import type { DwsProviderRuntime } from './provider-runtime.ts';
@@ -17,6 +16,7 @@ export interface NativeCliExecInput {
     signal: AbortSignal;
     deadlineAt: number;
     runTag: string;
+    runScope: PersonalRunScope;
 }
 export interface NativeCliHostOptions {
     store: PersonalControlStore;
@@ -47,8 +47,9 @@ function validArgv(argv: readonly string[]) { return Array.isArray(argv) && argv
 /** Legacy transport facade. Alias selection and command semantics come from package manifests. */
 export function createNativeCliHost(options: NativeCliHostOptions): {
     execute(input: NativeCliExecInput): Promise<NativeCliOutcome>;
+    reconcile(): Promise<void>;
 } {
-    const { store } = options, registry = new PluginRegistry(store.plugins());
+    const { store } = options;
     // Builtin runtime compatibility is composition data only; no provider command logic lives here.
     const runtimes: Record<string, () => {
         host: DwsProviderRuntime['host'];
@@ -60,23 +61,25 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
         a1: () => options.a1?.(), github: () => options.github?.()
     };
     const hosts = new Map<string, PluginCommandHost>();
+    const pending=new Map<PersonalProviderClaim,{host:PluginCommandHost;launch:Awaited<ReturnType<PluginCommandHost['prepare']>>}>();
     return { async execute(input) {
             if (!validArgv(input.argv))
                 return refused('native_cli_arg_forbidden');
             if (input.signal.aborted)
                 return { status: 'cancelled', stdout: '', stderr: '', returncode: null, truncated: false, reason: null };
-            const version = store.plugins().versions().find(v => { const a = store.plugins().active(v.pkg.ref.pluginId); return a?.version === v.pkg.ref.version && a.digest === v.pkg.ref.digest && v.pkg.definition.commands.some(c => c.alias === input.cli); });
-            if (!version)
-                return refused('native_cli_unconfigured');
-            const provider = version.pkg.ref.pluginId;
-            const account = store.accounts(input.userId).find(a => a.provider === provider);
-            if (account?.state !== 'connected' || !account.identity)
-                return refused(`${provider}_account_missing`);
-            if (!registry.capture(provider)?.commandsReady)
-                return refused(`${provider}_not_ready`);
+            let scope;
+            try {scope=store.assertRuntimeConnection(input.runScope.runtimeClaim,input.runScope.connection);}
+            catch {return refused('native_cli_run_unknown');}
+            if(scope.userId!==input.userId)return refused('native_cli_run_unknown');
+            const snapshot=store.snapshots().get(scope.requestId);
+            const entry=snapshot?.entries.find(e=>e.commandBindings.some(c=>c.alias===input.cli));
+            if(!entry)return refused('native_cli_unconfigured');
+            const provider=entry.ref.pluginId;
+            const account=store.accounts(input.userId).find(a=>a.provider===provider);
+            if(account?.state!=='connected'||!account.identity||account.generation!==entry.accountGeneration)return refused(`${provider}_account_missing`);
             let claim: PersonalProviderClaim;
             try {
-                claim = store.claimProvider(input.userId, provider, 'operation');
+                claim = store.claimProvider(input.userId, provider, 'operation', undefined, input.runScope);
             }
             catch {
                 return refused('native_cli_busy');
@@ -92,10 +95,12 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
                     hosts.set(provider, host);
                 }
                 const launch = await host.prepare({ userId: input.userId, pluginId: provider, generation: account.generation, claim, selection: capture.selection, config: capture.config, identity: account.identity, purpose: 'command', signal, deadline: Math.min(input.deadlineAt, (options.clock ?? Date.now)() + (options.lifetimeMs ?? 120000)), argv: input.argv, alias: input.cli });
-                const outcome = await host.runPrepared(launch, () => { const intent = store.armExec(claim, account.generation); armed = true; return intent; }, undefined, NATIVE_CLI_MAX_OUTPUT_BYTES);
+                pending.set(claim,{host,launch});
+                const outcome = await host.runPrepared(launch, () => { const intent = store.armExec(claim, account.generation, input.runScope); armed = true; return intent; }, undefined, NATIVE_CLI_MAX_OUTPUT_BYTES);
                 if (outcome.cleanup !== 'confirmed')
                     return { status: 'cleanup_pending', stdout: '', stderr: '', returncode: null, truncated: false, reason: 'native_cli_cleanup_pending' };
                 store.releaseClaim(claim);
+                pending.delete(claim);
                 armed = false;
                 const masks = [...launch.credentialMasks, ...launch.refreshCredentialMasks()];
                 const status: NativeCliStatus = outcome.processStatus === 'completed' ? 'completed' : outcome.processStatus === 'cancelled' ? 'cancelled' : outcome.processStatus === 'timeout' ? 'timeout' : 'failed';
@@ -103,11 +108,12 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
             }
             catch (e) {
                 const intents = store.inspectProviderClaim(input.userId, provider)?.intents;
-                const pending = armed && (intents?.length ?? 1) > 0;
-                if (pending)
+                const cleanupPending = armed && (intents?.length ?? 1) > 0;
+                if (cleanupPending)
                     return { status: 'cleanup_pending', stdout: '', stderr: '', returncode: null, truncated: false, reason: 'native_cli_cleanup_pending' };
                 try {
                     store.releaseClaim(claim);
+                    pending.delete(claim);
                 }
                 catch { }
                 const code = e instanceof Error && /^[a-z][a-z0-9_]{0,95}$/.test(e.message) ? e.message : 'native_cli_exec_failed';
@@ -116,5 +122,9 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
             finally {
                 handle?.end();
             }
+        }, async reconcile(){
+          for(const [claim,state] of pending){
+            try {const result=await state.host.reconcilePrepared(state.launch);if(result.cleanup==='confirmed'){store.releaseClaim(claim);pending.delete(claim);}}catch{/* Original owner/launch remains retained on uncertainty. */}
+          }
         } };
 }

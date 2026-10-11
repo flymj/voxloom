@@ -2,6 +2,7 @@ import { chmodSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { pluginResourceSelectionSchema, type PluginResourceSelection, type PluginPackageRef } from "./model.ts";
+import { PluginRegistry } from "./registry.ts";
 import { PluginRegistryStore } from "./registry-store.ts";
 const ownerSchema=z.object({kind:z.enum(["run","auth","account_cleanup"]),id:z.string().min(1).max(512)}).strict();
 export type PluginRefOwner=z.infer<typeof ownerSchema>;
@@ -27,6 +28,23 @@ export class PluginReferences {
   }
   releasePluginRefs(owner: PluginRefOwner): void {
     const value=ownerSchema.parse(owner); this.store.transaction(()=>this.store.release(value.kind,value.id));
+  }
+  /** Restore saved ownership facts before verifying bytes. Corruption must never erase retention. */
+  recoverPluginReferences(facts:Array<{owner:PluginRefOwner;selection:PluginResourceSelection}>=[]):{missing:PluginResourceSelection[];retained:number} {
+    return this.store.transaction(()=>{
+      for(const fact of facts){
+        const owner=ownerSchema.parse(fact.owner),selection=pluginResourceSelectionSchema.parse(fact.selection);
+        this.store.retain(owner.kind,owner.id,selection.ref);
+        if(selection.dependencyBindingRef!==null)this.store.retainDependencyBinding(owner.kind,owner.id,selection.ref,selection.dependencyBindingRef);
+      }
+      const resources=this.store.retainedResources(),missing:PluginResourceSelection[]=[],seen=new Set<string>();
+      const registry=new PluginRegistry(this.store);
+      for(const {selection} of resources){const key=JSON.stringify(selection);if(seen.has(key))continue;seen.add(key);
+        try{this.store.assertAvailable(this.store.version(selection.ref));if(selection.dependencyBindingRef!==null)registry.resolveDependencies(selection);}
+        catch{missing.push(selection);}
+      }
+      return {missing,retained:resources.length};
+    });
   }
   async collectUnreferencedPluginPackages(): Promise<PluginPackageRef[]> {
     // No await inside this critical section. Another process cannot retain/activate/register

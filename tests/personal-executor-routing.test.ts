@@ -427,7 +427,8 @@ describe("personal tasks over the executor link (real executor child)", () => {
     await expect(f.service.cancelTask(f.userId, task.request.requestId)).resolves.toBeUndefined();
     expect(f.calls.cancel).toBeGreaterThan(0);
     await f.until(task.request.requestId, v => v.status === "cancelled");
-    expect(f.side.runtimeSlotPhase(f.userId, task.request.requestId)).toBe("closed");
+    expect(f.side.runtimeSlotPhase(f.userId, task.request.requestId)).toBe("cleanup_pending");
+    expect(f.side.snapshots().get(task.request.requestId)).not.toBeNull();
     expect(slotCount(f.root, task.request.requestId)).toBe(1);
     const trace = JSON.stringify(await f.service.trace(f.userId, task.request.requestId, { after: 0, limit: 500 }));
     expect(trace).toContain("knowledge.cleanup_failed");
@@ -694,7 +695,8 @@ describe("personal tasks over the executor link (real executor child)", () => {
     f.proc().kill("SIGKILL");
     const failed = await f.until(id, (v) => v.status === "failed", 30_000);
     expect(failed.question).toBeNull();
-    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("cleanup_pending");
+    expect(f.side.snapshots().get(id)).not.toBeNull();
     noInProcessRuntime();
   }, 180_000);
 
@@ -1218,18 +1220,22 @@ describe("bind lifecycle (stub link)", () => {
     await f.service.replyTask(A, id, parked.request.revision, "Orion");
     await until(async () => (await f.service.task(A, id)).status === "failed");
     expect(f.state.cancelled).toBeGreaterThanOrEqual(1);
-    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("cleanup_pending");
+    expect(f.side.snapshots().get(id)).not.toBeNull();
   });
 
-  test("a bind that throws midway undoes its partial work: task failed, slot closed, run cancelled", async () => {
+  test("a failed bind retains cleanup ownership until a later positive terminal result", async () => {
     const f = stubFixture();
     const id = (await f.service.createTask(A, f.input())).request.requestId;
     await until(() => f.state.binds.length === 1);
     await expect(f.state.binds[0]!({ runtimeRunId: "", executionRunId: "" })).rejects.toThrow(); // start succeeds, bind rejects the ids
     await until(async () => (await f.service.task(A, id)).status === "failed");
-    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("cleanup_pending");
+    expect(f.side.snapshots().get(id)).not.toBeNull();
     await until(() => f.state.cancelled >= 1);
     f.state.await.resolve({ status: "cancelled" });
+    await until(()=>f.side.runtimeSlotPhase(A,id)==="closed");
+    expect(f.side.snapshots().get(id)).toBeNull();
   });
 
   test("onRunDropped finishes a parked task as failed and clears its approvals", async () => {
@@ -1240,12 +1246,14 @@ describe("bind lifecycle (stub link)", () => {
     f.state.await.resolve({ status: "running", waitingStatus: "waiting_user", resultText: "Which project?" });
     await until(async () => (await f.service.task(A, id)).status === "waiting_for_input");
     f.callbacks.onRunDropped("run-ref-1");
+    expect(f.side.runtimeSlotPhase(A,id)).toBe("cleanup_pending"); // before finish can await event/knowledge cleanup
     await until(async () => (await f.service.task(A, id)).status === "failed");
     const view = await f.service.task(A, id);
     expect(view.status).toBe("failed");
     expect(view.approvals).toEqual([]);
     expect(view.question).toBeNull();
-    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("cleanup_pending");
+    expect(f.side.snapshots().get(id)).not.toBeNull();
     await expect(f.service.replyTask(A, id, view.request.revision, "x")).rejects.toMatchObject({ code: "CONFLICT" });
   });
 

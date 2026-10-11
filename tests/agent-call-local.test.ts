@@ -1,3 +1,6 @@
+import { PluginRegistry } from "../src/plugins/registry.ts";
+import { writePluginPackage } from "./helpers/plugin-package.ts";
+import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 // S1-C: agent_call end to end. Real in-process RuntimeHost + PersonalToolsService + real control store; only the model is scripted.
 // The fake model picks the agent_call.* tool from request.tool_schemas, one scripted step per tool result seen so far.
 import { afterEach, expect, test } from "bun:test";
@@ -49,7 +52,7 @@ const callIdOf = (results: string[]): string => {
 
 async function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-local-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agents = {} as Record<Name, { agentId: string; revision: number }>;
@@ -196,7 +199,7 @@ test("2 replaying the same tool call id starts one child; a different id with th
   // Through the model the Runtime namespaces every tool call id by run and round, so an identical replay can only arrive
   // as a retried link/capability invocation. That is exercised on the port itself, with the real store.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-dedup-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeBuiltinFixture(root));
   const control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   const B = { ownerAccountId: USER, agentId: "agent-b", revision: 1, name: "B", summary: "B agent", maxTaskRuntimeSeconds: 300 };
   const started: string[] = [];
@@ -360,7 +363,7 @@ test("list shows the callable agents except the caller", async () => {
 // Coordinator over a real collaboration + artifact store and a fake startChild: the child's id is chosen before admission.
 function coordinatorFixture(startChild: (input: { requestId: string; callId: string }) => Promise<{ childRequestId: string }>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-preassigned-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeBuiltinFixture(root));
   const control = PersonalControlStore.open(root, { isUserEnabled: () => true });
   cleanups.push(() => control.close());
   const artifacts = control.artifacts({ root: join(root, "artifacts") });
@@ -650,7 +653,7 @@ test("T1 the coordinator's run input carries the rendered team section; a member
 
 test("T1 AgentCallCoordinator: a temporary collaborator gets no targets and every call is refused, without consulting the directory", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-collab-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeBuiltinFixture(root));
   const control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   let consulted = 0;
   const coordinator = new AgentCallCoordinator({
@@ -687,3 +690,19 @@ test("T1 a pre-v17 request (NULL team context) runs but cannot use agent_call: i
   expect(f.calls(legacy.requestId)).toEqual([]);
   expect(f.requests.get("BETA")).toBeUndefined();
 }, 60_000);
+
+test("plugin snapshots: each child captures current initiator grants, without inheriting its parent",async()=>{
+ const f=await fixture(),plugins=new PluginRegistry(f.side.plugins());
+ const v1=await plugins.installDirectory(writePluginPackage(f.root,{id:"example"}));await plugins.activate(v1.ref,0);
+ f.side.installations().setInstalled(USER,"example",{installed:true,expectedRevision:0,idempotencyKey:"install"});
+ f.hold.ALPHA="block";f.hold.BETA="block";f.hold.GAMMA="block";
+ f.scripts.ALPHA=[{tool:"call",args:{target:target(f,"BETA"),message:REQ}},{tool:"call",args:{target:target(f,"GAMMA"),message:REQ}}];
+ const parent=(await f.start("ALPHA")).request.requestId,parentSnapshot=f.side.snapshots().get(parent)!;expect(parentSnapshot.entries[0]?.ref).toEqual(v1.ref);
+ const v2=await plugins.installDirectory(writePluginPackage(f.root,{id:"example",version:"2.0.0"}));await plugins.activate(v2.ref,1);f.released.add("ALPHA");
+ const [first]=await f.untilCall(parent,state=>state==="running"),child=first!.childRequestId!;
+ expect(child).not.toBe(parent);expect(f.side.snapshots().get(child)?.initiatorUserId).toBe(USER);expect(f.side.snapshots().get(child)?.entries[0]?.ref).toEqual(v2.ref);expect(f.side.snapshots().get(parent)).toEqual(parentSnapshot);
+ const installation=f.side.installations().get(USER,"example");f.side.installations().setInstalled(USER,"example",{installed:false,expectedRevision:installation.revision,idempotencyKey:"remove"});f.released.add("BETA");
+ for(let i=0;i<1200 && f.calls(parent).length<2;i++)await Bun.sleep(25);
+ const second=f.calls(parent)[1]!.childRequestId!;expect(f.side.snapshots().get(second)?.entries).toEqual([]);expect(f.side.snapshots().get(parent)).toEqual(parentSnapshot);
+ f.released.add("GAMMA");await f.until(parent,v=>v.status==="completed");
+},60000);
