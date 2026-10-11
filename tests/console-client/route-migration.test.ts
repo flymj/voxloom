@@ -376,3 +376,12 @@ describe("participant, pending and default parsing are byte-for-byte what they w
     expect({ route: parseRoute(hash), canonical: canonicalHash(hash) }).toEqual(table[hash]!.default as never);
   });
 });
+
+describe("personal plugin route contract", () => {
+  test("installed marketplace and exact plugin hashes round-trip, legacy workAccounts migrates and account stays login settings", () => {
+    for (const hash of ["#personal/accounts", "#personal/accounts/marketplace", "#personal/accounts/plugins/fourth"]) { expect(canonicalHash(hash, "participant")).toBe(hash); expect(parseRoute(hash, "operator")).toEqual({page: "not-found"}); }
+    expect(canonicalHash("#workAccounts", "participant")).toBe("#personal/accounts"); expect(canonicalHash("#account", "participant")).toBe("#account");
+    expect(parseRoute("#personal/accounts/plugins/fourth", "participant")).toMatchObject({key: "workAccounts", pluginView: "manage", pluginId: "fourth"});
+    for (const id of ["%66ourth", "%2f", "..", "x/y", "A1", "x?owner=other", "x\n", "a".repeat(65)]) expect(parseRoute("#personal/accounts/plugins/" + id, "participant")).toEqual({page: "not-found"});
+  });
+});

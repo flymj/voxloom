@@ -683,3 +683,36 @@ button.chip { cursor: pointer; }
 @media (max-width: 520px) {
   .teams-page .team-member-line { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Personal plugin rows inherit the resource page's content spacing. */
+.plugin-marketplace, .plugin-marketplace-content, .plugin-management, .plugin-copy { min-width: 0; }
+.plugin-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+.plugin-tabs .active { background: var(--surface); border-color: var(--accent); }
+.plugin-list { border-top: 1px solid var(--line); }
+.plugin-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.plugin-icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.plugin-copy h3 { font-size: 12px; margin: 0 0 3px; }
+.plugin-copy p { margin: 0; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.plugin-status { font-size: 10px; color: var(--muted); overflow-wrap: anywhere; }
+.plugin-identity { color: var(--muted); }
+.plugin-retained { margin-top: 24px; }
+.plugin-retained h2, .plugin-management h2 { font-size: 14px; margin: 0; }
+.plugin-management { max-width: 720px; }
+.plugin-management-head, .plugin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.plugin-management h3 { font-size: 12px; margin: 0 0 8px; }
+.plugin-management p { overflow-wrap: anywhere; }
+.plugin-account-summary, .plugin-config, .plugin-uninstall { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.plugin-config { display: grid; gap: 12px; max-width: 440px; }
+.plugin-config input:not([type=checkbox]), .plugin-config select, .plugin-auth-input input { width: 100%; max-width: 100%; min-width: 0; }
+.plugin-config > button { justify-self: start; }
+.plugin-auth-step { margin-top: 16px; overflow-wrap: anywhere; }
+.plugin-user-code { display: block; font-size: 20px; letter-spacing: 2px; margin: 8px 0 12px; overflow-wrap: anywhere; }
+.plugin-auth-input { display: grid; gap: 8px; margin-top: 12px; max-width: 440px; }
+.plugin-auth-input > button { justify-self: start; }
+.plugin-empty { padding: 16px 0; }
+@media (max-width: 600px) {
+  .plugin-row { grid-template-columns: 24px minmax(0, 1fr) auto; gap: 8px; }
+  .plugin-row .plugin-status { grid-column: 2; grid-row: 2; }
+  .plugin-row > button { grid-column: 3; grid-row: 1 / span 2; }
+  .plugin-management { max-width: 100%; }
+}

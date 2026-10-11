@@ -75,7 +75,7 @@ export type WorkspaceRoot = keyof typeof workspaceRoutes;
 export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot];
-export type FeatureRoute = WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
+export type FeatureRoute = { page: "feature"; root: "personal"; view: "accounts"; key: "workAccounts"; pluginView: "marketplace" | "manage"; pluginId?: string } | WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
   | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string }
   | { page: "feature"; root: "agents"; key: "agentAssistant"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
@@ -171,6 +171,9 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
     const id = identifier(agent[1]!);
     return id === null || id === "new" ? notFound() : { page: "feature", root: "agents", key: "agentWorkspace", id };
   }
+  if (hash === "#personal/accounts/marketplace") return {page: "feature", root: "personal", view: "accounts", key: "workAccounts", pluginView: "marketplace"};
+  const plugin = /^#personal\/accounts\/plugins\/([a-z][a-z0-9-]{0,63})$/.exec(hash);
+  if (plugin) return {page: "feature", root: "personal", view: "accounts", key: "workAccounts", pluginView: "manage", pluginId: plugin[1]!};
   if (hash === "#resources/delivery-robots") return parseRoute("#personal/delivery-robots", audience);
   if (hash === "#resources/machines") return parseRoute("#personal/machines", audience);
   for (const root of Object.keys(workspaceRoutes) as WorkspaceRoot[]) {
@@ -204,7 +207,8 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "list": return agentListHash(route.selected);
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
-    case "feature": if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : root === "supply" || root === "rooms" ? "#" + root : `#${root}/${route.view}`; }
+    case "feature": if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
+      if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : root === "supply" || root === "rooms" ? "#" + root : `#${root}/${route.view}`; }
       return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? (route.key === "agentAssistant" ? agentAssistantHash(route.id) : agentWorkspaceHash(route.id)) : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id + (route.tab === "collab" ? "/collab" : "");
     case "not-found": return "#not-found";

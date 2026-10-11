@@ -29,6 +29,8 @@ export function scrub(node: HTMLElement): void {
   for (const child of nodes.reverse()) {
     if ("value" in child) (child as HTMLInputElement).value = "";
     if ("defaultValue" in child) (child as HTMLInputElement).defaultValue = "";
+    if ("checked" in child) (child as HTMLInputElement).checked = false;
+    if ("defaultChecked" in child) (child as HTMLInputElement).defaultChecked = false;
     child.textContent = "";
   }
   node.replaceChildren();
