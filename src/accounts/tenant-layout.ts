@@ -89,7 +89,7 @@ export function prepareAccountTenant(platformPaths: VoxLoomPaths, accountId: str
 
 export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[] }): Record<string, string> {
   const environment: Record<string, string> = {};
-  for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]) {
+  for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "VOXLOOM_A1_HTTP_PROXY", "VOXLOOM_DWS_HTTP_PROXY"]) {
     const value = process.env[key];
     if (value !== undefined) environment[key] = value;
   }
