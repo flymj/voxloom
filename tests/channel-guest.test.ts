@@ -254,3 +254,13 @@ test("a tenant-hosted guest question uses only that owner's KB endpoint and toke
   expect(await answer({ intake: f.ledger.getIntake(row.intakeId)!, agent, text: "如何使用共享知识？" })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
   expect(prompts).toHaveLength(1);
 });
+
+test("bound Q&A receives authoritative binding status instead of guest onboarding", async () => {
+  const f = fixture([]);
+  await f.run({ senderContext: { bound: true, taskDenialReason: "sender_not_allowed" } });
+  const prompt = f.prompts[0]!.systemPrompt;
+  expect(prompt).toContain("当前发起人已绑定 VoxLoom 帐号");
+  expect(prompt).toContain("sender_not_allowed");
+  expect(prompt).not.toContain("本轮是尚未绑定帐号的访客问答");
+  expect(prompt).toContain("不要要求重新注册或绑定");
+});

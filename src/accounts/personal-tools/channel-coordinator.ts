@@ -95,7 +95,7 @@ export interface ChannelTaskCoordinatorPorts {
   streaming?: ChannelStreamingPorts;
   personalRunEventStreaming?: () => boolean;
   /** Completion-only Q&A with host-scoped conversation knowledge. It MUST expose no execution tools. */
-  guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[] }) => Promise<{ answer: string; authenticationRequired: boolean }>;
+  guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[]; senderContext?: { bound: true; taskDenialReason: string } }) => Promise<{ answer: string; authenticationRequired: boolean }>;
   /** Operator-configured reachable Console origin, never a value from the incoming message. */
   consoleOrigin?: string;
   owner?: string;
@@ -323,7 +323,7 @@ export class ChannelTaskCoordinator {
         const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
         if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
         if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
-        const answer = await this.#p.guestAnswer({ intake, agent, text, ...(images?.length ? { images } : {}) });
+        const answer = await this.#p.guestAnswer({ intake, agent, text, senderContext: { bound: true, taskDenialReason: gate.reason }, ...(images?.length ? { images } : {}) });
         if (!answer.authenticationRequired) return this.#guestReply(intake, answer.answer);
       }
       return this.#reject(intake, gate.reason);

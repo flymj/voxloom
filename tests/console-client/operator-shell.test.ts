@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { harness, tick } from "./support/app-harness.ts";
+import { harness, tick, fakeAgent } from "./support/app-harness.ts";
 
 type H = Awaited<ReturnType<typeof harness>>;
 const primary = (h: H) => h.root.querySelectorAll("nav").find((node: any) => node.getAttribute("aria-label") === "主要导航")!;
@@ -96,4 +96,17 @@ describe("operator shell", () => {
     expect(h.calls.some(c => c.path.endsWith("/logout"))).toBe(true);
     expect(h.root.textContent).toContain("进入控制台");
   });
+});
+
+test("operator catalog opens platform agent management and its capability editor", async () => {
+  const record = fakeAgent();
+  const h = await operator("#access/agents", (path, init) => path.endsWith("/agents") && (!init.method || init.method === "GET") ? Promise.resolve(Response.json([record])) : undefined);
+  h.button("管理平台 Agent").click(); await tick(); await tick();
+  expect(h.location.hash).toBe("#access/agents/manage");
+  expect(h.root.textContent).toContain("Fake Agent");
+  h.location.hash = "#agents/" + record.agentId + "/edit"; await tick(); await tick();
+  expect(h.byId("field-displayName").value).toBe("Fake Agent");
+  expect(h.byId("field-capability-assistant").disabled).toBe(false);
+  expect(h.byId("field-capability-exec").disabled).toBe(false);
+  expect(h.button("保存配置")).toBeTruthy();
 });

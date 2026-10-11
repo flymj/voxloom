@@ -38,7 +38,8 @@ test("rejections are fixed texts and an unknown code still shows the code", () =
     expect(rejectionText(code)).not.toContain(code);
   }
   expect(rejectionText("sender_unbound")).toContain("绑定 vlb_");
-  expect(rejectionText("sender_not_allowed")).toContain("多人使用尚未开放");
+  expect(rejectionText("sender_not_allowed")).toContain("你的身份已绑定");
+  expect(rejectionText("sender_not_allowed")).toContain("任务权限");
   expect(rejectionText("agent_changed")).toContain("Agent 配置刚更新，请重发");
   expect(rejectionText("weird_code")).toContain("weird_code");
 });

@@ -769,7 +769,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     notice("");
     const value = route(currentHash), epoch = generation, participant = audience === "participant";
     const selectedKey = participant ? participantNavKey(value)
-      : value.page === "feature" ? value.root : value.page === "task" ? "tasks" : value.page === "not-found" ? null : value.page === "home" ? null : "agents";
+      : value.page === "feature" ? value.root : value.page === "task" ? "tasks" : value.page === "not-found" ? null : value.page === "home" ? null : audience === "operator" ? "access" : "agents";
     for (const [key, control] of navigationButtons) {
       const active = key === selectedKey;
       control.className = key === "config" ? "rail-link" + (active ? " active" : "") : (key === "account" && !participant ? "button " : "") + (active ? "active" : "");
