@@ -79,7 +79,7 @@ export class PluginRegistry {
       const versions=this.store.versions().filter(version=>version.visible && version.pkg.ref.pluginId===pluginId);
       const version=versions.find(version=>version.pkg.ref.version===active.version && version.pkg.ref.digest===active.digest) ?? versions[0];
       if(!version) throw new Error("Unknown installed plugin ID");
-      this.store.setActive(version.pkg.ref,active.revision+1,false); return this.installed(version);
+      this.store.setDisabled(pluginId,active.revision+1); return this.installed(version);
     });
   }
   remove(pluginId: PluginId, expectedRevision: number): void {

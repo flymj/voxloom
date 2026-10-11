@@ -100,6 +100,10 @@ export class PluginRegistryStore {
   setActive(ref: PluginPackageRef, revision: number, enabled: boolean): void {
     this.#db.query("UPDATE plugin_active SET version=?,digest=?,enabled=?,revision=? WHERE plugin_id=?").run(ref.version,ref.digest,enabled?1:0,revision,ref.pluginId);
   }
+  setDisabled(id: string, revision: number): void {
+    // Keep the selected package (including NULL for saved-only plugins) unchanged.
+    this.#db.query("UPDATE plugin_active SET enabled=0,revision=? WHERE plugin_id=?").run(revision,id);
+  }
   hide(id: string, revision: number): void {
     this.#db.query("UPDATE plugin_active SET version=NULL,digest=NULL,enabled=0,revision=? WHERE plugin_id=?").run(revision,id);
     this.#db.query("UPDATE plugin_versions SET visible=0 WHERE plugin_id=?").run(id);
