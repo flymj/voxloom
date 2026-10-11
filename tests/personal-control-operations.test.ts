@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -23,6 +24,7 @@ function input(): PersonalAdmissionInput {
     policy: { revision: 1, catalogRevision: 1, actionIds: listPersonalActions().map((action) => action.actionId) }, idempotencyKey: randomUUID() };
 }
 function connect(store: PersonalControlStore, p: PersonalProvider, user = A, ready = true) {
+  installAccountTestPlugin(store,user,p);
   const claim = store.claimProvider(user, p, "auth", NOW);
   const attempt = randomUUID(); const candidate = store.beginCandidate(claim, attempt, NOW);
   const account = store.activateCandidate(claim, attempt, candidate.generation, identity,
@@ -59,7 +61,7 @@ function inspector(path: string, fn: (db: Database) => void) {
 }
 afterEach(() => {
   for (const store of stores.splice(0)) store.close();
-  for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of roots.splice(0)) removeAccountTestRoot(path);
 });
 
 describe("per-call operation admission", () => {

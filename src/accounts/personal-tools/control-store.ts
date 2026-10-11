@@ -1,3 +1,4 @@
+import type { PluginResourceSelection } from "../../plugins/model.ts";
 import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
 import { Database } from "bun:sqlite";
 import { PLUGIN_REGISTRY_SCHEMA, PLUGIN_DEPENDENCIES_SCHEMA, PluginRegistryStore } from "../../plugins/registry-store.ts";
@@ -379,7 +380,21 @@ export const SCHEMA_V17 = SCHEMA_V16.replace("PRAGMA user_version = 16;", MIGRAT
 export const SCHEMA_V18 = SCHEMA_V17.replace("PRAGMA user_version = 17;", MIGRATE_V17_TO_V18);
 const GENERIC_PROVIDER_SCHEMA = SCHEMA_V18.replaceAll(" CHECK(provider IN ('a1','dws','github'))", "");
 export const SCHEMA_V19 = GENERIC_PROVIDER_SCHEMA.replace("PRAGMA user_version = 18;", PLUGIN_INSTALLATIONS_SCHEMA + "PRAGMA user_version = 19;");
-const SCHEMA = SCHEMA_V19.replace("PRAGMA user_version = 19;", PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version = 20;");
+export const SCHEMA_V20 = SCHEMA_V19.replace("PRAGMA user_version = 19;", PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version = 20;");
+export interface PluginClaimCapture {
+  selection: PluginResourceSelection; commandsReady: boolean;
+  grantGeneration: number | null; config: Record<string,string|boolean>; capabilities: string[];
+}
+const PLUGIN_AUTH_SCHEMA = `
+CREATE TABLE personal_plugin_claim_resources (
+ ticket TEXT PRIMARY KEY REFERENCES personal_provider_claims(ticket), capture_json TEXT NOT NULL
+);
+CREATE TABLE personal_plugin_binding_resources (
+ user_id TEXT NOT NULL, plugin_id TEXT NOT NULL, generation INTEGER NOT NULL, capture_json TEXT NOT NULL,
+ PRIMARY KEY(user_id,plugin_id,generation)
+);`;
+const SCHEMA = SCHEMA_V20.replace("PRAGMA user_version = 20;", PLUGIN_AUTH_SCHEMA + "PRAGMA user_version = 21;");
+
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
 function migratePluginInstallations(db: Database): void {
@@ -540,7 +555,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20 && version !== 21) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -557,6 +572,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 17) database.exec(MIGRATE_V17_TO_V18);
       if (version >= 4 && version <= 18) migratePluginInstallations(database);
       if (version >= 4 && version <= 19) database.exec(PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version=20;");
+      if (version >= 4 && version <= 20) database.exec(PLUGIN_AUTH_SCHEMA + "PRAGMA user_version=21;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -650,9 +666,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 20) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 21) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 20) fail("UNAVAILABLE");
+        if (version !== 21) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -675,21 +691,73 @@ export class PersonalControlStore {
   installations(): PluginInstallationStore {
     return new PluginInstallationStore(this.#db, this.plugins(), this.#isUserEnabled);
   }
-  /** Transitional legacy admission seam: Task 4 replaces this with captured grants for all plugins. */
-  #pluginAdmission(userId: string, p: PersonalProvider): void {
-    if (PROVIDERS.includes(p)) return;
+  #captureClaim(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, maintenance=false): PluginClaimCapture | null {
+    // Explicit DWS migration seam. Task 5 removes this after builtin bootstrap and cleanup backfill.
+    if (p === "dws" && !this.plugins().active(p)) return null;
     const installation = this.installations().get(userId,p);
+    const captured = new PluginRegistry(this.plugins()).capture(p);
+    if (purpose === "health" && (maintenance || !installation.installed || !captured?.commandsReady)) {
+      const account = this.#account(userId,p);
+      const cleanup = account && this.bindingPluginResources(userId,p,account.generation);
+      if (!cleanup) fail("UNAVAILABLE");
+      return { ...cleanup, grantGeneration: null };
+    }
     this.installations().assertGrant(userId,p,installation.grantGeneration);
-    this.#capabilityIds(p);
+    if (!captured?.commandsReady) fail("UNAVAILABLE");
+    const pkg = this.plugins().version(captured.selection.ref).pkg;
+    return { selection: captured.selection, commandsReady: captured.commandsReady,
+      grantGeneration: installation.grantGeneration, config: installation.config, capabilities: [...pkg.definition.capabilities] };
   }
-  /** Task 4 may supply the captured manifest IDs directly to validateCapabilities. */
-  #capabilityIds(p: PersonalProvider): readonly string[] {
-    const active = this.plugins().active(p);
-    if (!active && PROVIDERS.includes(p)) return legacyCapabilityIds(p);
-    if (!active?.enabled || !active.version || !active.digest) fail("UNAVAILABLE");
-    const version = this.plugins().version({pluginId:p,version:active.version,digest:active.digest});
-    this.plugins().assertAvailable(version);
-    return version.pkg.definition.capabilities;
+  claimPluginResources(handle: PersonalProviderClaim): PluginClaimCapture | null {
+    const owner = this.#claimOwner(handle); this.#claim(owner);
+    const row = this.#db.query<{capture_json:string},[string]>("SELECT capture_json FROM personal_plugin_claim_resources WHERE ticket=?").get(owner.ticket);
+    return row ? JSON.parse(row.capture_json) : null;
+  }
+  #captured(owner: ClaimOwner): PluginClaimCapture | null {
+    const row = this.#db.query<{capture_json:string},[string]>("SELECT capture_json FROM personal_plugin_claim_resources WHERE ticket=?").get(owner.ticket);
+    return row ? JSON.parse(row.capture_json) : null;
+  }
+  #capturedAuthority(owner: ClaimOwner): void {
+    const capture = this.#captured(owner);
+    if (!capture) { if (owner.provider !== "dws") fail("CONFLICT"); return; }
+    if (!capture.commandsReady) fail("CONFLICT");
+    if (capture.grantGeneration !== null) this.installations().assertGrant(owner.userId,owner.provider,capture.grantGeneration);
+    else if (owner.purpose !== "health") fail("CONFLICT");
+  }
+  assertPluginClaim(handle: PersonalProviderClaim): void {
+    const owner=this.#claimOwner(handle);
+    this.#decision(owner.userId,undefined,()=>{this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());});
+  }
+  #capabilityIds(owner: ClaimOwner): readonly string[] {
+    const capture=this.#captured(owner);
+    if(capture) return capture.capabilities;
+    if(owner.provider === "dws") return legacyCapabilityIds("dws");
+    fail("CONFLICT");
+  }
+  bindingPluginResources(userId:string,p:PersonalProvider,generation:number): PluginClaimCapture | null {
+    return this.#cleanupDecision(userId,undefined,()=>{
+      provider(p);integer(generation);
+      const row=this.#db.query<{capture_json:string},[string,string,number]>("SELECT capture_json FROM personal_plugin_binding_resources WHERE user_id=? AND plugin_id=? AND generation=?").get(userId,p,generation);
+      return row?JSON.parse(row.capture_json):null;
+    });
+  }
+  /** Trusted bootstrap seam; exact legacy resource selection must be supplied, never inferred. */
+  retainBindingPluginResources(userId:string,p:PersonalProvider,generation:number,capture:PluginClaimCapture):void {
+    this.#cleanupDecision(userId,undefined,()=>{
+      provider(p);integer(generation,1);if(capture.selection.ref.pluginId!==p)fail("INVALID_INPUT");
+      const existing=this.bindingPluginResources(userId,p,generation);
+      if(existing && JSON.stringify(existing)!==JSON.stringify(capture))fail("CONFLICT");
+      new PluginReferences(this.plugins()).retainResourceSelection({kind:"account_cleanup",id:`${userId}:${p}:${generation}`},capture.selection);
+      this.#db.query("INSERT OR IGNORE INTO personal_plugin_binding_resources VALUES(?,?,?,?)").run(userId,p,generation,JSON.stringify(capture));
+    });
+  }
+  /** Call only after positive credential-generation cleanup; keeps old cleanup resources until then. */
+  releaseBindingPluginResources(userId:string,p:PersonalProvider,generation:number):void {
+    this.#cleanupDecision(userId,undefined,()=>{
+      provider(p);integer(generation,1);
+      new PluginReferences(this.plugins()).releasePluginRefs({kind:"account_cleanup",id:`${userId}:${p}:${generation}`});
+      this.#db.query("DELETE FROM personal_plugin_binding_resources WHERE user_id=? AND plugin_id=? AND generation=?").run(userId,p,generation);
+    });
   }
   /** Personal schedules share this database; every method of the returned store is scoped by user id. */
   schedules(): PersonalScheduleStore {
@@ -769,6 +837,10 @@ export class PersonalControlStore {
   /** Linked-session fence for arm/start/activate. Tickets without a session (independent candidates) are unaffected. */
   #sessionFence(ticket: string, time?: number): AuthSessionRow | null {
     const row = this.#db.query<AuthSessionRow, [string]>("SELECT * FROM personal_auth_sessions WHERE ticket=?").get(ticket);
+    if(row) {
+      const resource=this.#db.query<{capture_json:string},[string]>("SELECT capture_json FROM personal_plugin_claim_resources WHERE ticket=?").get(ticket);
+      if(resource){const c=JSON.parse(resource.capture_json) as PluginClaimCapture;if(c.grantGeneration===null)fail("CONFLICT");this.installations().assertGrant(row.user_id,row.provider,c.grantGeneration);}
+    }
     if (row && (row.status !== "active" || (time !== undefined && time >= row.deadline))) fail("CONFLICT");
     return row;
   }
@@ -970,8 +1042,13 @@ export class PersonalControlStore {
   }
   /** CONFLICT includes a busy provider. Only explicit owner cleanup can release its durable slot. */
   claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now?: number): PersonalProviderClaim {
+    return this.#claimProvider(userId,p,purpose,now,false);
+  }
+  /** Cleanup-adapter work only: retained binding resources, never business execution. */
+  claimPluginMaintenance(userId:string,p:PersonalProvider):PersonalProviderClaim {return this.#claimProvider(userId,p,"health",undefined,true);}
+  #claimProvider(userId: string, p: PersonalProvider, purpose: PersonalProviderPurpose, now: number | undefined, maintenance:boolean): PersonalProviderClaim {
     return this.#decision(userId, now, (time) => {
-      provider(p); this.#pluginAdmission(userId,p);
+      provider(p); const capture = this.#captureClaim(userId,p,purpose,maintenance);
       if (purpose !== "auth" && purpose !== "health" && purpose !== "operation") fail("INVALID_INPUT");
       const account = this.#ensureAccount(userId, p);
       if (account.state === "revoking" || account.attempt_id !== null
@@ -984,6 +1061,10 @@ export class PersonalControlStore {
       this.#db.query(`INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,generation,created_at)
         VALUES(?,?,?,?,?,?,'reserved',?,?)`).run(ticket, this.#ownerNonce, userId, p, fence, purpose, account.generation, time);
       const handle = Object.freeze({}) as PersonalProviderClaim;
+      if(capture) {
+        this.#db.query("INSERT INTO personal_plugin_claim_resources VALUES(?,?)").run(ticket,JSON.stringify(capture));
+        new PluginReferences(this.plugins()).retainResourceSelection({kind: purpose === "auth" ? "auth" : "run",id:ticket},capture.selection);
+      }
       this.#claims.set(handle, { ticket, userId, provider: p, fence, purpose });
       return handle;
     });
@@ -997,12 +1078,13 @@ export class PersonalControlStore {
         && claim.phase !== "sealed" && !(claim.cancel && account.state === "revoking"))) fail("CONFLICT");
       this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='released',released_at=? WHERE ticket=? AND released_at IS NULL")
         .run(time, owner.ticket).changes);
+      new PluginReferences(this.plugins()).releasePluginRefs({kind:owner.purpose === "auth"?"auth":"run",id:owner.ticket});
     });
   }
   armCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number, now?: number): PersonalProcessIntent {
     const owner = this.#claimOwner(handle);
     return this.#decision(owner.userId, now, (time) => {
-      const account = this.#candidate(owner, attemptId, generation);
+      const account = this.#candidate(owner, attemptId, generation);this.#capturedAuthority(owner);
       this.#sessionFence(owner.ticket, time);
       return this.#arm(owner, { kind: "auth", attemptId, generation, accountHash: snapshotHash(account) }, time);
     });
@@ -1010,7 +1092,7 @@ export class PersonalControlStore {
   armHealth(handle: PersonalProviderClaim, expectedGeneration: number, now?: number): PersonalProcessIntent {
     const owner = this.#claimOwner(handle);
     return this.#decision(owner.userId, now, (time) => {
-      const claim = this.#grantClaim(owner, "health"); integer(expectedGeneration, 1);
+      const claim = this.#grantClaim(owner, "health"); this.#capturedAuthority(owner); integer(expectedGeneration, 1);
       this.#binding(owner.userId, owner.provider, expectedGeneration);
       if (claim.generation !== expectedGeneration) fail("CONFLICT");
       return this.#arm(owner, { kind: "health", attemptId: null, generation: expectedGeneration,
@@ -1024,7 +1106,7 @@ export class PersonalControlStore {
   armExec(handle: PersonalProviderClaim, expectedGeneration: number, now?: number): PersonalProcessIntent {
     const owner = this.#claimOwner(handle);
     return this.#decision(owner.userId, now, (time) => {
-      const claim = this.#grantClaim(owner, "operation"); integer(expectedGeneration, 1);
+      const claim = this.#grantClaim(owner, "operation"); this.#capturedAuthority(owner); integer(expectedGeneration, 1);
       this.#binding(owner.userId, owner.provider, expectedGeneration);
       if (claim.generation !== expectedGeneration) fail("CONFLICT");
       return this.#arm(owner, { kind: "exec", generation: expectedGeneration,
@@ -1049,6 +1131,7 @@ export class PersonalControlStore {
     });
   }
   #authority(owner: IntentOwner, firstStartTime?: number): IntentRow {
+    this.#capturedAuthority(owner.claim);
     const claim = this.#grantClaim(owner.claim, owner.claim.purpose); const intent = this.#intent(owner);
     if (intent.cancel || intent.closed_at !== null || (intent.phase !== "armed" && intent.phase !== "spawned")) fail("CONFLICT");
     const snapshot = JSON.parse(owner.snapshot) as IntentSnapshot;
@@ -1319,6 +1402,7 @@ export class PersonalControlStore {
       }
       this.#changed(this.#db.query("UPDATE personal_provider_claims SET phase='released',released_at=? WHERE ticket=? AND released_at IS NULL")
         .run(time, claim.ticket).changes);
+      new PluginReferences(this.plugins()).releasePluginRefs({kind:claim.purpose === "auth"?"auth":"run",id:claim.ticket});
   }
 
   accounts(userId: string): PersonalAccountView[] {
@@ -1331,7 +1415,7 @@ export class PersonalControlStore {
   beginCandidate(handle: PersonalProviderClaim, attemptId: string, now?: number): PersonalCandidate {
     const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
     return this.#decision(userId, now, () => {
-      text(attemptId); const claim = this.#grantClaim(owner, "auth"); this.#allClosed(owner.ticket);
+      text(attemptId); const claim = this.#grantClaim(owner, "auth"); this.#capturedAuthority(owner); this.#allClosed(owner.ticket);
       const row = this.#account(userId, p);
       if (!row || row.attempt_id !== null || claim.attempt_id !== null) fail("CONFLICT");
       const generation = next(row.counter);
@@ -1349,8 +1433,10 @@ export class PersonalControlStore {
     return this.#decision(userId, now, (time) => {
       const row = this.#candidate(owner, attemptId, generation); this.#allClosed(owner.ticket);
       const linked = this.#sessionFence(owner.ticket, time);
-      this.#pluginAdmission(userId,p);
-      const id = validateIdentity(identity); const caps = validateCapabilities(capabilities, this.#capabilityIds(p));
+      this.#capturedAuthority(owner);
+      const id = validateIdentity(identity); const caps = validateCapabilities(capabilities, this.#capabilityIds(owner));
+      const capture=this.#captured(owner);
+      if(capture)this.retainBindingPluginResources(userId,p,generation,capture);
       // Completion is consumed exactly once, in the same decision that publishes the candidate.
       if (linked) this.#changed(this.#db.query("UPDATE personal_auth_sessions SET status='completed',revision=revision+1 WHERE session_id=? AND status='active'").run(linked.session_id).changes);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET generation=?,state='connected',identity_json=?,capabilities_json=?,
@@ -1365,6 +1451,7 @@ export class PersonalControlStore {
   cancelCandidate(handle: PersonalProviderClaim, attemptId: string, generation: number, now?: number): void {
     const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
     this.#cleanupDecision(userId, now, () => {
+      // Cleanup must remain possible after a grant was removed.
       const row = this.#candidate(owner, attemptId, generation); this.#allClosed(owner.ticket);
       this.#changed(this.#db.query(`UPDATE personal_accounts SET attempt_id=NULL,candidate_generation=NULL,revision=?
         WHERE user_id=? AND provider=? AND revision=?`).run(next(row.revision), userId, p, row.revision).changes);
@@ -1375,7 +1462,7 @@ export class PersonalControlStore {
   recordHealth(handle: PersonalProviderClaim, expectedGeneration: number, result: PersonalHealthResult, now?: number): PersonalAccountView {
     const owner = this.#claimOwner(handle); const { userId, provider: p } = owner;
     return this.#decision(userId, now, (time) => {
-      this.#pluginAdmission(userId,p);
+      this.#capturedAuthority(owner);
       const claim = this.#grantClaim(owner, "health"); this.#allClosed(owner.ticket); integer(expectedGeneration, 1);
       this.#binding(userId, p, expectedGeneration);
       if (claim.generation !== expectedGeneration) fail("CONFLICT");
@@ -1389,12 +1476,12 @@ export class PersonalControlStore {
       if (value.status === "unavailable" && !Object.hasOwn(value, "identity")) {
         const reason = Object.hasOwn(value, "reason") ? text(value.reason, 64) : "unavailable";
         if (reason !== "unavailable" && !new RegExp(`^${p}_[a-z0-9_]{1,48}$`).test(reason)) fail("INVALID_INPUT");
-        caps = unavailableCapabilities(this.#capabilityIds(p), reason);
+        caps = unavailableCapabilities(this.#capabilityIds(owner), reason);
       }
-      else if (value.status === "identity_mismatch" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(this.#capabilityIds(p), "identity_mismatch");
+      else if (value.status === "identity_mismatch" && !Object.hasOwn(value, "identity")) caps = unavailableCapabilities(this.#capabilityIds(owner), "identity_mismatch");
       else if (value.status === "verified" && Object.hasOwn(value, "identity")) {
-        const id = validateIdentity(value.identity); const verified = validateCapabilities(value.capabilities, this.#capabilityIds(p));
-        caps = samePrincipal(row.identity_json, JSON.stringify(id)) ? verified : unavailableCapabilities(this.#capabilityIds(p), "identity_mismatch");
+        const id = validateIdentity(value.identity); const verified = validateCapabilities(value.capabilities, this.#capabilityIds(owner));
+        caps = samePrincipal(row.identity_json, JSON.stringify(id)) ? verified : unavailableCapabilities(this.#capabilityIds(owner), "identity_mismatch");
       } else fail("INVALID_INPUT");
       this.#changed(this.#db.query(`UPDATE personal_accounts SET capabilities_json=?,checked_at=?,revision=?
         WHERE user_id=? AND provider=? AND revision=?`).run(JSON.stringify(caps), time, next(row.revision), userId, p, row.revision).changes);
@@ -1417,6 +1504,13 @@ export class PersonalControlStore {
       return { generation, state: "revoking" };
     });
   }
+  /** Local-only adapter cleanup fence. This method never allocates executable authority. */
+  assertPluginRevoke(userId:string,p:PersonalProvider,generation:number):void {
+    this.#cleanupDecision(userId,undefined,()=>{
+      provider(p);integer(generation,1);const row=this.#account(userId,p);
+      if(!row||row.state!=="revoking"||row.generation!==generation||row.counter!==generation||this.hasUnreleasedProviderClaim(userId,p))fail("CONFLICT");
+    });
+  }
   /** True while any claim of this account is unreleased (its process closure is not confirmed). Guards credential removal. */
   hasUnreleasedProviderClaim(userId: string, p: PersonalProvider): boolean {
     provider(p);
@@ -1433,6 +1527,7 @@ export class PersonalControlStore {
         || this.#db.query("SELECT ticket FROM personal_provider_claims WHERE user_id=? AND provider=? AND released_at IS NULL").get(userId, p)) fail("CONFLICT");
       this.#changed(this.#db.query(`UPDATE personal_accounts SET state='not_connected',identity_json=NULL,capabilities_json=NULL,
         checked_at=?,revision=? WHERE user_id=? AND provider=? AND revision=?`).run(time, next(row.revision), userId, p, row.revision).changes);
+      for(const old of this.#db.query<{generation:number},[string,string]>("SELECT generation FROM personal_plugin_binding_resources WHERE user_id=? AND plugin_id=?").all(userId,p)) this.releaseBindingPluginResources(userId,p,old.generation);
       return accountView(p, this.#account(userId, p));
     });
   }

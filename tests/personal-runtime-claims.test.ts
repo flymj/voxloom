@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -28,7 +29,7 @@ function admit(store: PersonalControlStore, user = A) {
 function fixture() {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "personal-runtime-claims-"))); roots.push(path);
   let enabled = true;
-  const store = open(path, () => enabled); const request = admit(store);
+  const store = open(path, () => enabled);installAccountTestPlugin(store,A,"a1"); const request = admit(store);
   return { store, path, request, disable: () => { enabled = false; } };
 }
 function inspect<T>(path: string, fn: (db: Database) => T): T {
@@ -76,7 +77,7 @@ function releasedWrite(f: ReturnType<typeof connectedTask>) {
 }
 afterEach(() => {
   for (const store of stores.splice(0)) store.close();
-  for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of roots.splice(0)) removeAccountTestRoot(path);
 });
 
 describe("per-task Runtime reservation and private binding", () => {

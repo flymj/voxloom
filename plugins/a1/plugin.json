@@ -1,0 +1,36 @@
+{
+  "id": "a1",
+  "version": "1.0.0",
+  "hostApiVersion": 1,
+  "display": {
+    "name": "A1",
+    "description": "Connect a personal account",
+    "icon": "code"
+  },
+  "configFields": [],
+  "auth": {
+    "adapter": "auth/adapter.ts",
+    "allowedAuthorizationOrigins": [
+      "https://login.alibaba-inc.com"
+    ],
+    "kinds": [
+      "browser_authorization"
+    ]
+  },
+  "capabilities": [
+    "a1",
+    "acode"
+  ],
+  "skills": [],
+  "scripts": [],
+  "commands": [],
+  "dependencies": [
+    {
+      "id": "cli",
+      "source": "deployment",
+      "executable": true,
+      "verification": "sha256"
+    }
+  ],
+  "credentialFormat": "a1-v1"
+}

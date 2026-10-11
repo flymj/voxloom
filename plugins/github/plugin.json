@@ -1,0 +1,35 @@
+{
+  "id": "github",
+  "version": "1.0.0",
+  "hostApiVersion": 1,
+  "display": {
+    "name": "GitHub",
+    "description": "Connect a personal account",
+    "icon": "code"
+  },
+  "configFields": [],
+  "auth": {
+    "adapter": "auth/adapter.ts",
+    "allowedAuthorizationOrigins": [
+      "https://github.com"
+    ],
+    "kinds": [
+      "device_code"
+    ]
+  },
+  "capabilities": [
+    "github"
+  ],
+  "skills": [],
+  "scripts": [],
+  "commands": [],
+  "dependencies": [
+    {
+      "id": "cli",
+      "source": "deployment",
+      "executable": true,
+      "verification": "sha256"
+    }
+  ],
+  "credentialFormat": "github-v1"
+}
