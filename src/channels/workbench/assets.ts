@@ -787,7 +787,7 @@ function renderTranscript() {
   scheduleClock();
 }
 // The owner's 私有任务 switch for this conversation. Not shown to the operator token, which has no account to run a task as.
-const TASK_TOGGLE_HINT = "开启后，你在这个会话里发的消息会作为你本人的私有任务执行：Agent 可以使用你自己的工具和已连接的账号，需要你确认的操作会以卡片出现在对话里；任务运行期间对话会一直显示“执行中”。关闭后恢复为普通对话。";
+const TASK_TOGGLE_HINT = "开启后，你在这个会话里发的消息会作为你本人的私有任务执行：Agent 可以使用你自己的工具和已连接的账号，也可以通过对话配置定时任务（定时执行结果在「我的任务」查看）。需要你确认的操作会以卡片出现在对话里；任务运行期间对话会一直显示“执行中”。关闭后恢复为普通对话。";
 function renderTaskToggle(agent) {
   const toggle = document.querySelector("#task-mode-toggle");
   if (!toggle) return;

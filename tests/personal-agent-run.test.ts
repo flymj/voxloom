@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { buildPersonalAgentRun, PERSONAL_TASK_HOST_NOTE } from "../src/accounts/personal-tools/agent-run.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { writeProvisionsRoot, writeSharedProvisionsRoot, writeProvisionsStateRoot } from "../src/config/provisions.ts";
 
 const OWNER = "11111111-1111-4111-8111-111111111111";
@@ -27,6 +28,17 @@ function fixture() {
     paths, requestId, correlationId: "corr-1", agent: { ownerAccountId: OWNER, agentId: agent.agentId, revision }, message: "hello" });
   return { root, paths, agent, build };
 }
+
+test("a parent provider bundle never claims that a separate executor has the same documentation", () => {
+  const f = fixture();
+  seedDefaultProviderSkills(f.paths.root);
+  const options = { paths: f.paths, requestId: "account-docs", correlationId: "corr-1", agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision }, message: "hello",
+    self: { userId: OWNER, machinesAvailable: false } };
+  expect(buildPersonalAgentRun(options).self!.defaultProviderSkills).toBe(true);
+  const external = buildPersonalAgentRun({ ...options, adminWorkspace: false });
+  expect(external.self!.defaultProviderSkills).toBeNull();
+  expect(external.input.instructions.join("\n")).not.toContain("默认提供：DWS/a1");
+});
 
 test("executor dispatch translates the owner's shared model alias and refuses a revoked model", () => {
   const f = fixture(), tenant = join(f.root, "users", OWNER), alias = "voxloom-shared-tenant", modelId = `${alias}.model`;

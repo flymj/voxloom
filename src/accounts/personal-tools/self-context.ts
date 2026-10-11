@@ -3,6 +3,7 @@
  * Pure. Never includes account ids, connection scopes, message ids or filesystem paths.
  */
 import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
+import type { ConnectedAccountAwareness } from "./account-awareness.ts";
 
 export type SelfSourceProvider = "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
 export interface SelfOperationStatus { op: string; available: boolean; code: SelfErrorCode | null }
@@ -45,7 +46,9 @@ export interface SelfContextInput {
   ownerDisplayName: string | null;
   sourceProvider: SelfSourceProvider;
   machinesAvailable: boolean;
-  defaultProviderSkills: boolean;
+  /** Null when the host cannot observe the executor's optional provider bundle. */
+  defaultProviderSkills: boolean | null;
+  connectedAccounts?: ConnectedAccountAwareness;
   /** The schedule that produced a routine-origin run (not secret). */
   scheduleId?: string;
   /** Set once this run applied an update_config; the run itself keeps `revision`. */
@@ -78,6 +81,7 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
     },
     model: { model_id: input.modelId, thinking_effort: input.thinkingEffort },
     skills: { enabled: [...input.skillNames], default_provider: input.defaultProviderSkills },
+    ...(input.connectedAccounts === undefined ? {} : { connected_accounts: input.connectedAccounts }),
     resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: input.knowledgeAttached === true, machines_available: input.machinesAvailable },
     source: { provider: input.sourceProvider },
     available_operations: input.operations.filter(row => row.available).map(row => row.op),

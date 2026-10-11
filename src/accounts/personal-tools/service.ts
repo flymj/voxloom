@@ -27,6 +27,7 @@ import { DwsInflightRegistry } from "./dws-inflight.ts";
 import { createNativeCliHost, type NativeCliOutcome } from "./native-cli-host.ts";
 import { NATIVE_CLI_EXECUTOR_GUIDANCE } from "../../skills/default-provider-skills.ts";
 import { applyLegacyWrapperPolicy } from "./actions.ts";
+import { connectedAccountAwareness, connectedAccountContext } from "./account-awareness.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
@@ -1229,6 +1230,11 @@ export class PersonalToolsService implements PersonalHttpService {
   async #runInProcess(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     const runtime = await this.#inProcess!.runtime();
     if (this.#revoked(tracked)) return null;
+    const request = this.#store.readRequest(tracked.userId, tracked.requestId);
+    input = { ...input, instructions: [...input.instructions, connectedAccountContext(connectedAccountAwareness({
+      accounts: this.#store.accounts(tracked.userId).map(account => this.#withRuntime(account)),
+      nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
+    }))] };
     if (this.#agentCalls !== null) input = this.#withAgentCalls(tracked, input);
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
@@ -1290,6 +1296,15 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = this.#nativeBridgeRefusal(tracked.userId, tracked.target) === null;
+      const actionIds = applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge);
+      // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
+      // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
+      const accountAwareness = () => connectedAccountAwareness({
+        accounts: this.#store.accounts(tracked.userId).map(account => this.#withRuntime(account)),
+        nativeBridge: nativeBridge && this.#nativeBridgeRefusal(tracked.userId, tracked.target) === null,
+        allowedActionIds: actionIds, rehearsal: this.#rehearsal,
+      });
+      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness())];
       const dispatch = link.dispatchRun({
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
@@ -1346,6 +1361,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const sourceProvider = request.source.provider;
           return describeSelf({
             ...tracked.self, owned, sourceProvider,
+            connectedAccounts: accountAwareness(),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
             operations: selfOperationStatuses({ owned, sourceProvider, implemented: this.#implementedSelfOperations() }),
@@ -1391,7 +1407,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
           // Legacy wrappers leave the policy only where their native replacement actually serves this user.
-          policyInput: generalPolicyInput(request.policy, "general", applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge)) as unknown as Record<string, unknown>,
+          policyInput: generalPolicyInput(request.policy, "general", actionIds) as unknown as Record<string, unknown>,
           deadlineAt: tracked.deadlineAt,
           bind: (ids) => this.#bind(tracked, ids),
         },

@@ -337,9 +337,14 @@ test("delegates a fresh task: pins the agent, binds the session before sending, 
   ]);
   expect(delegateAtSend).toBe(SESSION_ID);
   expect(delegatedEventsAtSend).toBe(1);
-  expect(client.sentMessages).toEqual([
-    `${SESSION_ID}:请总结 qca-task-1 的现状`,
-  ]);
+  expect(client.sentMessages).toHaveLength(1);
+  expect(client.sentMessages[0]).toStartWith(`${SESSION_ID}:${value.task.request}\n\n`);
+  expect(client.sentMessages[0]).toMatch(/定时任务|scheduled tasks/i);
+  expect(client.sentMessages[0]).toMatch(/skill/i);
+  expect(client.sentMessages[0]).toMatch(/reload/i);
+  expect(client.sentMessages[0]).not.toContain(INSTALLATION_ID);
+  expect(client.sentMessages[0]).not.toContain(WORKSPACE_ID);
+  expect(client.sentMessages[0]).not.toContain("host_skills.load");
   const bound = value.store.getCodingTask("qca-task-1")!;
   expect(bound.delegate!.qcaSessionId).toBe(SESSION_ID);
   const delegated = value.store

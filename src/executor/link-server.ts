@@ -39,13 +39,13 @@ import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/ag
 import { entryDigest, isSharedProvider, provisionsDigest, readProvisionsRoot, sharedProviderView, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
 import { resolvePrivateModelUpstream, type PrivateModelApiFormat, type PrivateModelRoute } from "../accounts/private-model-route.ts";
-import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
+import { LinkChannel, bunLinkSocketHandlers, type MethodContext } from "./link-channel.ts";
 import { LinkError } from "./link-protocol.ts";
 import { personalKnowledgeGrantSchema, type PersonalKnowledgeGrant } from "./knowledge.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
-import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { SELF_ERROR_CODES, SelfExecutionError, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
 import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
@@ -62,6 +62,7 @@ export const PARENT_METHODS = Object.freeze({
   events: "run.events",
   machineInvoke: "machines.invoke",
   selfInvoke: "self.invoke",
+  selfDescribeContext: "self.describe_context",
   agentsInvoke: "agents.invoke",
   artifactsInvoke: "artifacts.invoke",
   skillsInvoke: "skills.invoke",
@@ -577,26 +578,38 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         } finally { clearTimeout(timer); }
       },
     });
+    // New describe fields are negotiated by method availability, preserving v2 peers' strict legacy result.
+    const invokeSelf = async (p: z.output<typeof linkSchemas.selfParams>, ctx: MethodContext, extendedDescribe: boolean) => {
+      const entry = lookup(session, p.runRef);
+      if (!entry || entry.refused || entry.bound === null || entry.self === null || entry.machineAbort.signal.aborted) throw new SelfExecutionError("self_unavailable");
+      if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
+      const expiry = new AbortController();
+      const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+      timer.unref?.();
+      const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
+      try {
+        const result = await entry.self.invoke(p.operation, p.args, { signal, deadlineAt: entry.deadlineAt });
+        if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new SelfExecutionError("self_cancelled");
+        if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
+        if (p.operation === "describe") {
+          const checked = selfDescribeResultSchema.parse(result);
+          if (extendedDescribe) return checked;
+          const { connected_accounts: _accounts, ...legacy } = checked;
+          return { ...legacy, skills: { ...legacy.skills, default_provider: legacy.skills.default_provider === true } };
+        }
+        return linkSchemas.selfResult.parse(result);
+      } catch (error) {
+        if (error instanceof SelfExecutionError) throw new SelfExecutionError(error.code);
+        throw new SelfExecutionError("self_failed");
+      } finally { clearTimeout(timer); }
+    };
     channel.register(PARENT_METHODS.selfInvoke, {
       params: linkSchemas.selfParams, result: linkSchemas.selfResult, codes: [...SELF_ERROR_CODES],
-      async handler(p, ctx) {
-        const entry = lookup(session, p.runRef);
-        if (!entry || entry.refused || entry.bound === null || entry.self === null || entry.machineAbort.signal.aborted) throw new SelfExecutionError("self_unavailable");
-        if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
-        const expiry = new AbortController();
-        const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
-        timer.unref?.();
-        const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
-        try {
-          const result = await entry.self.invoke(p.operation, p.args, { signal, deadlineAt: entry.deadlineAt });
-          if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new SelfExecutionError("self_cancelled");
-          if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
-          return linkSchemas.selfResult.parse(result);
-        } catch (error) {
-          if (error instanceof SelfExecutionError) throw new SelfExecutionError(error.code);
-          throw new SelfExecutionError("self_failed");
-        } finally { clearTimeout(timer); }
-      },
+      handler: (p, ctx) => invokeSelf(p, ctx, false),
+    });
+    channel.register(PARENT_METHODS.selfDescribeContext, {
+      params: linkSchemas.runRefParams, result: selfDescribeResultSchema, codes: [...SELF_ERROR_CODES],
+      handler: async (p, ctx) => selfDescribeResultSchema.parse(await invokeSelf({ ...p, operation: "describe", args: {} }, ctx, true)),
     });
     channel.register(PARENT_METHODS.agentsInvoke, {
       params: linkSchemas.agentsParams, result: linkSchemas.agentsResult, codes: [...AGENT_CALL_ERROR_CODES],

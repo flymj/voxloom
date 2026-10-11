@@ -64,6 +64,30 @@ function resolverFor(path: string, calls: string[], cleanupCalls: string[] = [])
 }
 
 describe("AgentSkillManagerService", () => {
+  test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts"])("refuses reserved builtin %s without changing the Agent revision or selection", async name => {
+    const f = fixture();
+    const source = packageAt(f.sources, "release-notes");
+    const reserved = packageAt(f.sources, name);
+    const manager = new AgentSkillManagerService({
+      paths: f.paths,
+      registry: f.registry,
+      sourceResolver: {
+        async resolve(input) {
+          return { path: input.source === "reserved" ? reserved : source, provenance: { kind: "local", source: input.source } };
+        },
+      },
+    });
+    await manager.invoke({ ...f.context, call_id: "valid-install" }, "install", { source: "valid", enable: true });
+    const before = f.registry.getAgent(f.agent.agentId)!;
+    await expect(manager.invoke({ ...f.context, call_id: "reserved-install" }, "install", { source: "reserved", enable: true }))
+      .rejects.toThrow(/reserved builtin/i);
+    await expect(manager.invoke({ ...f.context, call_id: "reserved-enable" }, "enable", {
+      names: ["release-notes", name], expected_revision: before.revision,
+    })).rejects.toThrow(/reserved builtin/i);
+    expect(f.registry.getAgent(f.agent.agentId)).toEqual(before);
+    expect(new AgentSkillStore(f.root).list(f.agent.agentId).map(skill => skill.name)).toEqual(["release-notes"]);
+  });
+
   test("reports the bound Agent's real managed directories and installs without changing this Run", async () => {
     const f = fixture();
     const source = packageAt(f.sources, "release-notes");

@@ -1,0 +1,59 @@
+/** Credential-free host knowledge, never an execution grant or caller-selected account. */
+import { z } from "zod";
+import { CONNECTED_ACCOUNT_SKILLS } from "../../skills/connected-account-skills.ts";
+import { listPersonalActions } from "./actions.ts";
+import type { PersonalAccountView } from "./model.ts";
+
+export const connectedAccountAwarenessSchema = z.object({
+  rehearsal: z.boolean(),
+  services: z.array(z.object({
+    provider: z.enum(["a1", "dws", "github"]),
+    connection: z.enum(["not_connected", "connected", "expired", "revoking", "unsupported"]),
+    capabilities: z.array(z.object({ id: z.enum(["a1", "acode", "dws", "github"]), ready: z.boolean() }).strict()).max(4),
+    runtime_ready: z.boolean().nullable(),
+    native_cli: z.enum(["a1", "dws", "gh"]).nullable(),
+    personal_actions: z.array(z.string().max(80)).max(64),
+    skill: z.object({ name: z.string().max(100), reference: z.string().max(100) }).strict(),
+  }).strict()).max(3),
+}).strict();
+export type ConnectedAccountAwareness = z.output<typeof connectedAccountAwarenessSchema>;
+
+export function connectedAccountAwareness(input: {
+  accounts: readonly PersonalAccountView[];
+  nativeBridge: boolean;
+  /** The effective policy already captured for this run, including legacy-wrapper stripping. */
+  allowedActionIds: readonly string[];
+  rehearsal?: boolean;
+}): ConnectedAccountAwareness {
+  const actions = listPersonalActions();
+  return {
+    rehearsal: input.rehearsal === true,
+    services: CONNECTED_ACCOUNT_SKILLS.map(descriptor => {
+      const account = input.accounts.find(row => row.provider === descriptor.provider);
+      const connection = account?.state ?? "not_connected";
+      const capabilities = descriptor.capabilityIds.map(id => ({ id,
+        ready: connection === "connected" && account?.capabilities.some(row => row.id === id && row.ready) === true,
+      }));
+      const runtimeReady = account?.runtime?.ready ?? null;
+      const ready = input.rehearsal !== true && connection === "connected" && runtimeReady !== false;
+      return {
+        provider: descriptor.provider, connection, capabilities, runtime_ready: runtimeReady,
+        native_cli: ready && input.nativeBridge && runtimeReady === true && capabilities.some(row => row.ready) ? descriptor.cli : null,
+        personal_actions: ready ? actions.filter(action => action.provider === descriptor.provider
+          && input.allowedActionIds.includes(action.actionId)
+          && capabilities.some(row => row.id === action.requiredCapability && row.ready)).map(action => action.actionId) : [],
+        skill: { name: descriptor.builtinSkill, reference: descriptor.referencePath },
+      };
+    }),
+  };
+}
+
+export function connectedAccountContext(snapshot: ConnectedAccountAwareness): string {
+  return [
+    "本轮账号与服务",
+    JSON.stringify(snapshot),
+    "以上是宿主按本次任务发起人生成的状态快照；使用共享 Agent 也不会切换到其所有者的账号。快照不是操作授权。涉及相应服务时加载 skill.name 及其 reference 用法说明；没有连接也可以读取说明。",
+    "native_cli 非空才表示本轮已接入该原生 CLI；personal_actions 只列本轮策略内且当前就绪的固定 personal_tools 动作，不能扩展为整个平台的权限。null 或空列表表示本轮没有对应可用入口；不能换用脚本、其他账号或未授权通道绕过。",
+    "账号可能过期、断开或撤销；agent_self.describe 可刷新状态，personal_tools.readiness 可检查固定动作，最终以每次工具执行的实时校验和回执为准。rehearsal=true 时只是演练，不代表真实服务操作。",
+  ].join("\n");
+}

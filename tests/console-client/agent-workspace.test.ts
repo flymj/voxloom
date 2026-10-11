@@ -75,7 +75,7 @@ test("workspace entry keeps list selection and uses exact owned Agent list, save
 test("routines are lazy, Agent-filtered, DTO-status read-only and hand off via existing route", async () => {
   const h = await setup(); expect(h.calls.some(c => c.path === base + "/routines")).toBe(false);
   h.button("定时任务").click(); await tick(); expect(h.page.textContent).toContain(routine.displayName); expect(h.page.textContent).toContain("已暂停"); expect(h.page.textContent).not.toContain("Other Agent schedule");
-  h.button("管理定时任务").click(); await tick(); expect(h.location.hash).toBe("#tasks/schedules"); expect(writes(h)).toEqual([]);
+  h.button("管理会话推送计划").click(); await tick(); expect(h.location.hash).toBe("#tasks/schedules"); expect(writes(h)).toEqual([]);
 });
 
 test("locations distinguish connection health from bindings, exclude outbound/foreign/mapped candidates and only GET on recheck", async () => {

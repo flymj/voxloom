@@ -53,23 +53,41 @@ and running Runs keep the selected contents; updating the installed package does
 not silently upgrade them. Removing a currently enabled package is rejected.
 Historical content remains available after it is disabled and uninstalled.
 
-Every embedded Runtime Run receives an explicit Skill scope. Only the enabled
-packages are searchable/loadable; an empty selection means no Skills, including
-ambient HOME, global, project and plugin Skills. Runtime freezes resources for
-children, resume, replay and restart. A missing or modified retained package
-fails explicitly instead of widening discovery.
+Every embedded Runtime Run receives an explicit Skill scope. Only the selected
+user packages are searchable/loadable; an empty user selection excludes ambient
+HOME, global, project and plugin Skills. The Host separately supplies its deployed
+provider bundle and the internal `voxloom-self-management`,
+`voxloom-product-guide` and `voxloom-connected-accounts` packages. Internal packages are absent from the user
+installation/selection catalog, and their names are reserved. Runtime freezes
+resources for children, resume, replay and restart. A missing or modified retained
+user package fails explicitly instead of widening discovery.
 
 Skills add reusable instructions and resources. They do not add shell, network,
 knowledge-write or other execution permissions. This is catalog isolation, not
 an OS filesystem sandbox between Agents in the same account process. Shared
-Chat remains completion-only. Remote QCA Agents reject local Skills; the Aerie
+Chat remains completion-only, with bounded read-only access to embedded product
+documents and no management or arbitrary file access. Remote QCA Agents reject local Skills; the Aerie
 CLI coding executor currently rejects nonempty Skill selections. Use the
 embedded Runtime executor for this capability.
 
 ## Agent self-management
 
-Every local Agent Run receives its own Skill directory locations and instructions
-for these native tools:
+Every Agent receives common awareness of scheduling, Skill activation rules and
+its capability boundaries. Local Runs can load internal product documentation on
+demand, including configuration fields and logical directories. Real directories
+and current state come from authorized tool receipts, not guessed paths.
+
+Personal account integrations contribute builtin usage references through
+`CONNECTED_ACCOUNT_SKILLS` (currently DWS, Aone/Code and GitHub). The basic guides
+are embedded even when an executor has no optional DWS/a1 provider bundle.
+Personal tasks receive the initiating user's connection and capability state,
+plus this run's available native CLI and fixed-action routes. This snapshot
+contains no account identity, credential, raw error or account directory.
+`agent_self.describe` refreshes it on current executors; execution always checks
+live authority. Tool-free Chat can read the same documentation without receiving
+personal account state or tools. Importing a Plugin/Skill does not by itself
+register a connected service or activate its instructions for every Agent.
+When the Host grants Skill management, these native tools are available:
 
 - `host_skills.info`: installed/snapshot/source directories, current profile
   revision, and the selections for this Run and the latest Agent revision.

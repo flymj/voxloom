@@ -72,7 +72,8 @@ test("readonly Agent knows its Skill directory, installs for its next Run, and p
     expect({ status: first.status, error: first.errorText }).toEqual({ status: "completed", error: "" });
     const tools = requests.install!.at(-1)!.messages.filter(item => item.role === "tool").map(item => JSON.parse(String(item.content)));
     expect(tools.map(item => item.status)).toEqual(["completed", "completed", "completed"]);
-    expect(JSON.stringify(requests.install![0]!.messages)).toContain(join(paths.root, "agents", a.agentId, "skills"));
+    expect(JSON.stringify(requests.install![0]!.messages)).toContain("host_skills.info");
+    expect(JSON.stringify(requests.install![0]!.messages)).not.toContain(join(paths.root, "agents", a.agentId, "skills"));
     expect(JSON.stringify(tools[0].output)).toContain(join(paths.root, "agents", a.agentId, "skills"));
     expect(tools[2].output.skills).toEqual([]);
     const current = registry.getAgent(a.agentId)!;

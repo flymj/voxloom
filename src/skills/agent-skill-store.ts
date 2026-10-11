@@ -35,11 +35,13 @@ import {
   idSchema,
   type AgentSkillRef,
 } from "../domain.ts";
+import { builtinSkillIndex } from "./host-skills.ts";
 
 const MAX_FILES = 1024;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_DEPTH = 32;
+const RESERVED_BUILTIN_NAMES = new Set(builtinSkillIndex().map(skill => skill.name));
 
 export type AgentSkillPackage = AgentSkillRef & {
   description: string;
@@ -182,6 +184,14 @@ function canonicalDataDirectory(value: string): string {
 
 function assertCanonicalName(name: string): string {
   return agentSkillRefSchema.shape.name.parse(name);
+}
+
+function assertUserSkillName(name: string): string {
+  const canonical = assertCanonicalName(name);
+  if (RESERVED_BUILTIN_NAMES.has(canonical)) {
+    throw new Error(`Agent Skill ${canonical} uses a reserved builtin name`);
+  }
+  return canonical;
 }
 
 function assertInside(root: string, path: string): void {
@@ -394,6 +404,7 @@ function* inspectPackageSteps(
     const manifestText = manifestContent.toString("utf8");
     const manifest = parseManifest(manifestText);
     if (options !== undefined) {
+      assertUserSkillName(manifest.name);
       // Pure Runtime preflight over caller-observed input: no sibling discovery,
       // filesystem rereads, or unaccounted inspection work.
       const runtime = skillSystem.validateSkillPackageInput({
@@ -613,7 +624,7 @@ export class AgentSkillStore {
     const id = idSchema.parse(agentId).toLowerCase();
     const canonicalSource = sourceDirectory(source);
     const sourceInspection = inspectPackage(canonicalSource);
-    const name = options.name === undefined ? sourceInspection.name : assertCanonicalName(options.name);
+    const name = assertUserSkillName(options.name ?? sourceInspection.name);
     if (name !== sourceInspection.name) {
       throw new Error(`Agent Skill manifest name ${sourceInspection.name} does not match requested name ${name}`);
     }
@@ -677,7 +688,7 @@ export class AgentSkillStore {
     } = {},
   ): AgentSkillPackage {
     const id = idSchema.parse(agentId).toLowerCase();
-    const name = assertCanonicalName(prepared.name);
+    const name = assertUserSkillName(prepared.name);
     const digest = agentSkillRefSchema.shape.digest.parse(prepared.digest);
     const source = options.source ?? prepared.source;
     if (typeof source !== "string" || source.trim() === "" || source.includes("\0")) {
@@ -777,7 +788,7 @@ export class AgentSkillStore {
 
   select(agentId: string, names: readonly string[]): AgentSkillRef[] {
     idSchema.parse(agentId);
-    const canonicalNames = names.map(assertCanonicalName);
+    const canonicalNames = names.map(assertUserSkillName);
     if (new Set(canonicalNames).size !== canonicalNames.length) {
       throw new Error("Agent Skill selection contains duplicate names");
     }
@@ -797,6 +808,7 @@ export class AgentSkillStore {
   ): { schema_version: "flyclaw.runtime.skill-scope.v1"; roots: string[] } {
     const id = idSchema.parse(agentId).toLowerCase();
     const selected = agentSkillsSchema.parse([...refs]);
+    for (const ref of selected) assertUserSkillName(ref.name);
     const roots: string[] = [];
     const expectedRuntimeSkills: Array<{ name: string; path: string }> = [];
     for (const ref of selected) {

@@ -56,6 +56,7 @@ import { AGENT_ARTIFACT_INSTRUCTION } from "../accounts/personal-tools/agent-art
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "./agent-call-capability.ts";
 import { AGENT_CALL_INSTRUCTION } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_INSTRUCTION, type SelfCapabilityRun } from "./self-capability.ts";
+import { invokeSelfThroughLink } from "./self-forward.ts";
 import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
 import { setupExecutorNativeCli, type NativeCliRouteRequest } from "./native-cli-process.ts";
 
@@ -292,9 +293,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       runForClientRequestId: id => byClient.get(id),
       invoke: async (runRef, operation, args, context) => {
         if (channel === null || channel.isClosed) throw new LinkError("link_closed");
-        return await channel.call(PARENT_METHODS.selfInvoke, { runRef, operation, args }, {
-          result: linkSchemas.selfResult, signal: context.signal, deadlineAt: context.deadlineAt,
-        }) as Record<string, unknown>;
+        return await invokeSelfThroughLink(channel, runRef, operation, args, context);
       },
     });
 

@@ -13,11 +13,11 @@ import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-function setup() {
+function setup(options: { providerSkills?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-skill-forward-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(join(root, "data"));
-  seedDefaultProviderSkills(join(root, "data"));
+  if (options.providerSkills !== false) seedDefaultProviderSkills(join(root, "data"));
   mkdirSync(paths.runtimeDataDir, { recursive: true });
   writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
     schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
@@ -73,6 +73,79 @@ test("without the trusted field the tools are not offered and the port is never 
   await host.run(f.input("plain"));
   expect(f.calls).toEqual([]);
   expect(toolResults(f.requests)).toEqual([expect.objectContaining({ status: expect.not.stringMatching(/^completed$/) })]);
+  const profile = JSON.stringify(f.requests[0]!.messages.filter(message => (message as { layer?: string }).layer === "profile"));
+  expect(profile).toContain("VoxLoom 通用能力与能力边界");
+  expect(profile).toContain("本轮管理工具入口：无");
+  expect(profile).toContain("voxloom-product-guide");
+});
+
+test("an ordinary Agent without self-management grants can load builtin product documentation", async () => {
+  const f = setup();
+  const requests: llmGateway.ModelRequest[] = [];
+  const gateway: llmGateway.ModelGateway = { async *astream(request) {
+    requests.push(request);
+    if (request.messages.some(message => message.role === "tool")) {
+      yield { kind: "model.content.delta", payload: { delta: "Read product guide." } };
+      yield { kind: "model.stop", payload: { reason: "stop" } };
+    } else {
+      const args = JSON.stringify({ skill_id: "voxloom-product-guide" });
+      yield { kind: "model.tool.request.started", payload: { index: 0, call_id: "builtin-load", name: "skill.load" } };
+      yield { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: "builtin-load", delta: args } };
+      yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: "builtin-load", name: "skill.load", arguments: args } };
+      yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+    }
+  } };
+  const host = await RuntimeHost.start({ paths: f.paths, sessionStore: new ExecutorSessionStore(join(f.paths.runtimeDataDir, "sessions.json")), modelGateway: gateway });
+  cleanups.push(() => host.close());
+  const result = await host.run(f.input("builtin", { instructions: ["Answer the product question."] }));
+  expect({ status: result.status, error: result.errorText }).toEqual({ status: "completed", error: "" });
+  const replies = toolResults(requests);
+  expect(replies).toEqual([expect.objectContaining({ status: "completed" })]);
+  expect(JSON.stringify(replies)).toContain("voxloom-product-guide");
+  expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain("host_skills.install");
+});
+
+test("skills=[] can load connected-account docs and a GitHub resource without a deployed provider bundle", async () => {
+  const f = setup({ providerSkills: false });
+  const requests: llmGateway.ModelRequest[] = [];
+  const gateway: llmGateway.ModelGateway = { async *astream(request) {
+    requests.push(request);
+    const step = requests.length - 1;
+    if (step >= 2) {
+      yield { kind: "model.content.delta", payload: { delta: "Read connected-account guide." } };
+      yield { kind: "model.stop", payload: { reason: "stop" } };
+      return;
+    }
+    const name = step === 0 ? "skill.load" : "skill.read_resource";
+    const args = JSON.stringify(step === 0 ? { skill_id: "voxloom-connected-accounts" }
+      : { resource_ref: "voxloom-connected-accounts:references/github.md" });
+    const callId = `account-doc-${step}`;
+    yield { kind: "model.tool.request.started", payload: { index: 0, call_id: callId, name } };
+    yield { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: callId, delta: args } };
+    yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: callId, name, arguments: args } };
+    yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+  } };
+  const host = await RuntimeHost.start({ paths: f.paths, sessionStore: new ExecutorSessionStore(join(f.paths.runtimeDataDir, "sessions.json")), modelGateway: gateway });
+  cleanups.push(() => host.close());
+  const result = await host.run(f.input("account-builtin", { skills: [], message: "How do I use GitHub with my connected account?" }));
+  expect({ status: result.status, error: result.errorText }).toEqual({ status: "completed", error: "" });
+  const replies = toolResults(requests);
+  expect(replies).toHaveLength(2);
+  expect(replies.every(reply => reply.status === "completed")).toBe(true);
+  expect(replies[1].output).toMatchObject({
+    qualified_skill_id: "voxloom-connected-accounts", path: "references/github.md", truncated: false,
+  });
+  expect(replies[1].output.content).toContain("gh ");
+  expect(JSON.stringify(requests[0]!.tool_schemas)).not.toContain("host_skills.install");
+});
+
+test("a selected user skill cannot impersonate a builtin product skill", async () => {
+  const f = setup();
+  const host = await RuntimeHost.start({ paths: f.paths, sessionStore: new ExecutorSessionStore(join(f.paths.runtimeDataDir, "sessions.json")), modelGateway: f.gateway });
+  cleanups.push(() => host.close());
+  // A retained definition from an older host or a forged submission must fail before reading its snapshot.
+  await expect(host.run(f.input("collision", { skills: [{ name: "voxloom-product-guide", digest: "a".repeat(64) }] }))).rejects.toThrow("reserved builtin");
+  expect(f.requests).toHaveLength(0);
 });
 
 test("a Registry-backed host never honours the field and keeps its own manager (no forwarding)", async () => {

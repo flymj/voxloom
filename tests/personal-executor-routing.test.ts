@@ -274,6 +274,11 @@ describe("personal tasks over the executor link (real executor child)", () => {
   test("agent_self.describe answers from the tracked run for a shared Agent and leaks no identifiers", async () => {
     const f = await fixture({ scripts: { "MARK-SELF": [{ tool: "named", match: /agent_self.*describe/u, args: () => ({}) }] } });
     const otherOwner = "22222222-2222-4222-8222-222222222222";
+    // The shared Agent owner's account must not be the task initiator's account snapshot.
+    const ownerClaim = f.side.claimProvider(otherOwner, "github", "auth");
+    const ownerAttempt = randomUUID(), ownerCandidate = f.side.beginCandidate(ownerClaim, ownerAttempt);
+    f.side.activateCandidate(ownerClaim, ownerAttempt, ownerCandidate.generation, { subjectId: "OWNER-SECRET", displayName: "OWNER-SECRET", organizationId: null }, [{ id: "github", ready: true, reason: null }]);
+    f.side.releaseClaim(ownerClaim);
     const input = f.input("MARK-SELF");
     const task = await f.service.createTask(A, { ...input, agent: { ...input.agent, ownerAccountId: otherOwner } });
     expect((await f.until(task.request.requestId, view => view.status === "completed")).status).toBe("completed");
@@ -281,9 +286,36 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(results).toContain("shared");
     expect(results).toContain("fixture.model");
     expect(results).toContain("self_not_owner");
+    expect(results).toContain("connected_accounts");
+    expect(results).not.toContain("OWNER-SECRET");
+    const section = (f.calls.dispatch[0]!.instructions as string[]).find(row => row.startsWith("本轮账号与服务\n"));
+    expect(section).toBeDefined();
+    const snapshot = JSON.parse(section!.split("\n")[1]!);
+    expect(snapshot.services.find((row: { provider: string }) => row.provider === "github").connection).toBe("not_connected");
+    expect(snapshot.services.find((row: { provider: string }) => row.provider === "dws")).toMatchObject({ connection: "connected", native_cli: null, personal_actions: ["dws.doc.search", "dws.todo.self.create"] });
     expect(results).not.toContain(otherOwner);
     expect(f.upstream.log.toolNames.has("NO_MATCH:agent_self.*describe")).toBe(false);
     noInProcessRuntime();
+  }, 120_000);
+  test("agent_self.describe refreshes revoked accounts and the next personal action remains fenced", async () => {
+    const f = await fixture({ scripts: { "ACCOUNT-REVOKE": [
+      { tool: "named", match: /agent_self.*describe/u, args: () => ({}) },
+      { tool: "named", match: /agent_self.*describe/u, args: () => { f.side.beginRevoke(A, "dws"); return {}; } },
+      SEARCH,
+    ] } });
+    const task = await f.service.createTask(A, f.input("ACCOUNT-REVOKE"));
+    const parked = await f.until(task.request.requestId, view => view.status === "waiting_for_account");
+    const readResult = (text: string): { output: { connected_accounts: { services: Array<{ provider: string; connection: string; personal_actions: string[] }> } } } => {
+      let value: unknown = text;
+      for (let i = 0; i < 3 && typeof value === "string"; i += 1) value = JSON.parse(value);
+      return value as ReturnType<typeof readResult>;
+    };
+    const before = readResult(f.upstream.log.toolResults[0]!).output.connected_accounts.services.find(row => row.provider === "dws")!;
+    const after = readResult(f.upstream.log.toolResults[1]!).output.connected_accounts.services.find(row => row.provider === "dws")!;
+    expect(before).toMatchObject({ connection: "connected", personal_actions: ["dws.doc.search", "dws.todo.self.create"] });
+    expect(after).toMatchObject({ connection: "revoking", personal_actions: [] });
+    expect(f.driverCalls).toEqual([]);
+    expect(parked.status).toBe("waiting_for_account");
   }, 120_000);
   test("host_skills.list reaches the owner's worker through the real executor with parent-derived identity; a forged binding is ignored", async () => {
     const forwarded: unknown[] = [];
@@ -775,6 +807,9 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const darkWire = dark.calls.dispatchArgs[0]!;
     expect(darkWire.nativeCliGuidance).toBeUndefined();
     expect(policyOf(darkWire)).toEqual([...actionIds].sort());
+    const darkSection = (dark.calls.dispatch[0]!.instructions as string[]).find(row => row.startsWith("本轮账号与服务\n"))!;
+    const darkAccounts = JSON.parse(darkSection.split("\n")[1]!);
+    expect(darkAccounts.services.every((row: { native_cli: unknown }) => row.native_cli === null)).toBe(true);
     dark.proxy.stop();
   }, 180_000);
 

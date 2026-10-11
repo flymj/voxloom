@@ -1,22 +1,49 @@
 /**
- * Default host-provided Skills shipped inside the binary. The embedded text is materialized under
- * `<dataRoot>/host-skills/<name>/` (digest checked) and merged into the skill scope of personal runs only.
+ * Internal host Skills shipped inside the binary, separate from user-installed Agent Skills.
+ * Discovery receives one exact package container per builtin; documentation never grants tool authority.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { inProcess } from "@aerie/agent-core";
 import skillText from "../../skills/voxloom-self-management/SKILL.md" with { type: "text" };
 import receiptsText from "../../skills/voxloom-self-management/references/receipts.md" with { type: "text" };
+import productText from "../../skills/voxloom-product-guide/SKILL.md" with { type: "text" };
+import configurationText from "../../skills/voxloom-product-guide/references/configuration.md" with { type: "text" };
+import schedulesText from "../../skills/voxloom-product-guide/references/schedules.md" with { type: "text" };
+import accountsText from "../../skills/voxloom-connected-accounts/SKILL.md" with { type: "text" };
+import accountsDwsText from "../../skills/voxloom-connected-accounts/references/dws.md" with { type: "text" };
+import accountsA1Text from "../../skills/voxloom-connected-accounts/references/a1.md" with { type: "text" };
+import accountsGithubText from "../../skills/voxloom-connected-accounts/references/github.md" with { type: "text" };
 
 export const HOST_SKILL_NAME = "voxloom-self-management";
-/** Provider whose grant marks a trusted personal run (kept literal to avoid importing the executor). */
-const PERSONAL_RUN_PROVIDER_ID = "voxloom.agent-self";
-
 export interface HostSkillFile { path: string; content: string }
 
+const BUILTINS = [
+  { name: HOST_SKILL_NAME, files: [{ path: "SKILL.md", content: skillText }, { path: "references/receipts.md", content: receiptsText }] },
+  { name: "voxloom-product-guide", files: [{ path: "SKILL.md", content: productText }, { path: "references/configuration.md", content: configurationText }, { path: "references/schedules.md", content: schedulesText }] },
+  { name: "voxloom-connected-accounts", files: [{ path: "SKILL.md", content: accountsText }, { path: "references/dws.md", content: accountsDwsText }, { path: "references/a1.md", content: accountsA1Text }, { path: "references/github.md", content: accountsGithubText }] },
+] as const;
+
+const BUILTIN_INDEX = Object.freeze(BUILTINS.map(skill => {
+  const description = /^description: (.+)$/mu.exec(skill.files[0].content)?.[1];
+  if (description === undefined) throw new Error(`Builtin Skill has no description: ${skill.name}`);
+  return Object.freeze({ name: skill.name, description });
+}));
+
+export function builtinSkillIndex(): readonly { name: string; description: string }[] {
+  return BUILTIN_INDEX;
+}
+
+/** Pure embedded lookup: no normalization, filesystem access or caller-supplied resource roots. */
+export function readBuiltinSkill(name: string, path = "SKILL.md"): string | null {
+  const skill = BUILTINS.find(skill => skill.name === name);
+  return skill?.files.find(file => file.path === path)?.content ?? null;
+}
+
+/** Compatibility projection of the original self-management package. */
 export function embeddedHostSkillFiles(): HostSkillFile[] {
-  return [{ path: "SKILL.md", content: skillText }, { path: "references/receipts.md", content: receiptsText }];
+  return BUILTINS[0].files.map(file => ({ ...file }));
 }
 function digestOf(files: readonly HostSkillFile[]): string {
   const hash = createHash("sha256");
@@ -30,25 +57,41 @@ export const HOST_SKILL_DIGEST = digestOf(embeddedHostSkillFiles());
 export function hostSkillsDir(dataRoot: string): string { return join(dataRoot, "host-skills"); }
 
 function onDisk(dir: string, files: readonly HostSkillFile[]): HostSkillFile[] | null {
+  // Check exact inventories before content reads. Extra packages/resources and directory links must not
+  // become native Runtime documentation, even when every expected embedded file is still intact.
+  const directories = new Map<string, Set<string>>([["", new Set()]]);
+  for (const file of files) {
+    const parts = file.path.split("/");
+    let relative = "";
+    for (let index = 0; index < parts.length; index += 1) {
+      directories.get(relative)!.add(parts[index]!);
+      if (index < parts.length - 1) {
+        relative = relative === "" ? parts[index]! : `${relative}/${parts[index]!}`;
+        if (!directories.has(relative)) directories.set(relative, new Set());
+      }
+    }
+  }
+  for (const [relative, allowed] of directories) {
+    const path = join(dir, relative);
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) return null;
+    const names = readdirSync(path);
+    if (names.length !== allowed.size || names.some(name => !allowed.has(name))) return null;
+  }
   const read: HostSkillFile[] = [];
   for (const file of files) {
     const path = join(dir, file.path);
     const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat?.isFile()) return null;
+    if (!stat?.isFile() || stat.size !== Buffer.byteLength(file.content)) return null;
     read.push({ path: file.path, content: readFileSync(path, "utf8") });
   }
   return read;
 }
 
-/** Idempotent. Rewrites the skill directory when any file is missing or its digest differs from the embedded one. */
-export function materializeHostSkills(dataRoot: string): { root: string; digest: string; rewritten: boolean } {
-  const root = hostSkillsDir(dataRoot);
-  const files = embeddedHostSkillFiles();
-  const target = join(root, HOST_SKILL_NAME);
+function materializeFiles(target: string, files: readonly HostSkillFile[]): boolean {
   const current = onDisk(target, files);
-  if (current !== null && digestOf(current) === HOST_SKILL_DIGEST) return { root, digest: HOST_SKILL_DIGEST, rewritten: false };
-  mkdirSync(root, { recursive: true, mode: 0o755 });
-  const staging = join(root, `.${HOST_SKILL_NAME}.${process.pid}.tmp`);
+  if (current !== null && digestOf(current) === digestOf(files)) return false;
+  mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
+  const staging = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
   rmSync(staging, { recursive: true, force: true });
   for (const file of files) {
     const path = join(staging, file.path);
@@ -58,11 +101,29 @@ export function materializeHostSkills(dataRoot: string): { root: string; digest:
   }
   rmSync(target, { recursive: true, force: true });
   renameSync(staging, target);
-  return { root, digest: HOST_SKILL_DIGEST, rewritten: true };
+  return true;
 }
 
-/** Skill roots to merge for this run: only a run holding the personal self-management grant gets them. */
-export function hostSkillScopeRoots(dataRoot: string, binding: inProcess.HostCapabilityBinding | undefined): string[] {
-  if (!binding?.grants.some(grant => grant.provider_id === PERSONAL_RUN_PROVIDER_ID)) return [];
-  return [materializeHostSkills(dataRoot).root];
+function discoveryRoot(root: string, name: string): string {
+  return join(root, ".scopes", name);
+}
+
+/** Keep the original root/digest projection while materializing all known packages and exact discovery containers. */
+export function materializeHostSkills(dataRoot: string): { root: string; digest: string; rewritten: boolean } {
+  const root = hostSkillsDir(dataRoot);
+  let rewritten = false;
+  for (const skill of BUILTINS) {
+    // Preserve the original host-skills/<name> package location for callers of this compatibility export.
+    rewritten = materializeFiles(join(root, skill.name), skill.files) || rewritten;
+    // Runtime discovers children of each root, so each container admits exactly one embedded package.
+    const scopedFiles = skill.files.map(file => ({ path: `${skill.name}/${file.path}`, content: file.content }));
+    rewritten = materializeFiles(discoveryRoot(root, skill.name), scopedFiles) || rewritten;
+  }
+  return { root, digest: HOST_SKILL_DIGEST, rewritten };
+}
+
+/** Builtin knowledge is common to runs; this function does not create or widen management bindings. */
+export function hostSkillScopeRoots(dataRoot: string, _binding?: inProcess.HostCapabilityBinding): string[] {
+  const { root } = materializeHostSkills(dataRoot);
+  return BUILTINS.map(skill => discoveryRoot(root, skill.name));
 }

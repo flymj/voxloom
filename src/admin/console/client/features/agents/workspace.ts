@@ -10,6 +10,7 @@ import { parseConnectionMutation, providers, type Connection, type Provider } fr
 import { createContextualInstallationEditor } from "../installations/editor.ts";
 import { parseInstallationMutation, type Conversation, type Installation } from "../installations/model.ts";
 import { routineStatus, type Routine } from "../routines/model.ts";
+import { createAgentSchedulesPage } from "./schedules.ts";
 
 type ConnectionSummary = Pick<Connection, "connectionId" | "provider" | "displayName" | "enabled" | "revision" | "healthState" | "healthStale">;
 type InstallationSummary = Pick<Installation, "installationId" | "provider" | "connectionId" | "conversationId" | "agentId" | "state" | "enabled" | "revision" | "agentRevisionPolicy" | "pinnedAgentRevision">;
@@ -67,7 +68,7 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
   const nav = el("nav", "settings-nav"); nav.setAttribute("aria-label", "Agent 工作区分类");
   const contents = el("div", "editor-form"), panels = new Map<Section, HTMLElement>(), tabs = new Map<Section, HTMLButtonElement>();
   for (const [key, label] of sections) {
-    const control = button(label, () => { void transition(async () => { section = key; renderSections(); if (key === "destinations" && !locationsLoaded) await readLocations(); if (key === "routines" && !routinesLoaded) await readRoutines(); }); }, "");
+    const control = button(label, () => { void transition(async () => { section = key; renderSections(); if (key === "destinations" && !locationsLoaded) await readLocations(); if (key === "routines") await Promise.all([routinesLoaded ? Promise.resolve() : readRoutines(), personalSchedules?.refresh()]); }); }, "");
     const panel = el("section", "panel form-panel config-section"); panel.append(el("h2", "", label));
     panels.set(key, panel); tabs.set(key, control); nav.append(control); contents.append(panel);
   }
@@ -86,7 +87,10 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
   controls.append(addConnection, editConnection, check);
   destinations.append(el("h3", "", "已保存的使用位置"), savedList, el("h3", "", "接入钉钉会话"), field(compact ? "入站连接" : "钉钉入站连接", connectionSelect, "只显示当前身份拥有的入站连接，不包括推送机器人。"), controls, connectionHealth,
     note("重新检查只读取服务器已记录的健康状态，不启动或重启连接。新连接由后台尝试连接，启用不等于已连接。"), field("已发现会话", conversationSelect, "请选择此连接下的确切会话。已有绑定须明确编辑，不会替换其他 Agent。未发现时可在钉钉侧检查机器人是否已加入目标会话。"), configure, progress, bindingHost, result, note(verificationGate));
-  const routineList = el("div"); routines.append(routineList, button("重新读取定时任务", () => { if (interactive()) void readRoutines(); }), button("管理定时任务", () => go("#routines"), "button primary"), note("这里只读取现有定时任务；个人只读任务的定时保存尚未接入。"));
+  const routineList = el("div"), legacyRoutines = el("details", "agent-legacy-routines");
+  legacyRoutines.append(el("summary", "", "会话推送计划"), note("原有会话推送计划在此单独管理。"), routineList,
+    button("重新读取会话推送计划", () => { if (interactive() && !busy()) void readRoutines(); }), button("管理会话推送计划", () => go("#routines")));
+  routines.querySelector("h2")?.remove(); routines.append(legacyRoutines);
 
   let disposed = false, section: Section = compact ? "destinations" : "use", changing = false, opening = false;
   let agent: AgentRecord | undefined, agentMatches = false, agentRead = 0, locationsRead = 0, routineRead = 0;
@@ -97,7 +101,15 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
   let saved: SavedTarget | undefined, verified = false;
   function current(): boolean { if (disposed) return false; if (!scope.isCurrent()) { dispose(); return false; } return true; }
   const interactive = () => current() && node.isConnected;
-  const busy = () => current() && (changing || (!!binding && readingAgent) || !!binding?.isBusy());
+  const busy = () => current() && (changing || (!!binding && readingAgent) || !!binding?.isBusy() || !!personalSchedules?.isBusy());
+  const personalSchedules = local.session.operator ? undefined : createAgentSchedulesPage({ ...local, isCurrent: current, navigate: go,
+    request: async (path, options) => {
+      scope.guard();
+      if (options?.method && options.method !== "GET" && (changing || opening || overlayPage || binding?.isBusy())) throw new Error("请先完成当前会话配置操作。");
+      return local.request(path, options);
+    },
+  }, agentId);
+  if (personalSchedules) routines.replaceChildren(personalSchedules.node, legacyRoutines);
   const availableAgent = () => !readingAgent && agentMatches && agent?.enabled === true && agent.kind === "local";
   const dingTalkConnections = () => channelRows.filter(row => compact || row.provider === "dingtalk");
   const selectedChannel = () => dingTalkConnections().find(row => row.connectionId === selectedConnection);
@@ -189,7 +201,10 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
       else if (binding && !accept && (found.revision !== agent?.revision || found.enabled !== agent?.enabled)) { agentMatches = false; message.textContent = "Agent 配置已变化，当前绑定草稿仍基于原修订。请明确重新读取 Agent。"; }
       else { if (accept) dropBinding(); agent = found; agentMatches = true; message.textContent = ""; }
     } catch { if (current() && r === agentRead) message.textContent = "Agent 读取失败，已读取的配置与选择仍保留，请重新读取。"; }
-    if (current() && r === agentRead) { readingAgent = false; bindingHost.disabled = false; renderAgent(); renderDestinations(); }
+    if (current() && r === agentRead) {
+      readingAgent = false; bindingHost.disabled = false; renderAgent(); renderDestinations();
+      personalSchedules?.setConversationAvailable(agentMatches && agent?.enabled === true && agent.kind === "local" && agent.capabilityPacks.includes("assistant"));
+    }
   }
   async function readLocations() {
     if (!current() || readingLocations) return;
@@ -214,8 +229,8 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
       if (own.some(row => !text(row.displayName) || !text(row.status) || !text(row.scheduleLabel) || typeof row.enabled !== "boolean")) throw new Error("Invalid routine");
       routineList.replaceChildren(); routinesLoaded = true;
       for (const row of own) { const item = row as unknown as Routine; routineList.append(note(`${item.displayName} · ${routineStatus(item.status)} · ${item.enabled ? "启用" : "停用"} · ${item.scheduleLabel}`)); }
-      if (!own.length) routineList.append(note("此 Agent 暂无定时任务。"));
-    } catch { if (current() && r === routineRead) message.textContent = "定时任务读取失败，请重试；未保存或启动任何任务。"; }
+      if (!own.length) routineList.append(note("此 Agent 暂无会话推送计划。"));
+    } catch { if (current() && r === routineRead) message.textContent = "会话推送计划读取失败，请重试；未保存或启动任何任务。"; }
   }
   connectionSelect.addEventListener("change", () => {
     const next = connectionSelect.value; connectionSelect.value = selectedConnection;
@@ -285,13 +300,16 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
     if (!interactive()) return true;
     if (busy()) return false;
     const child = binding, e = bindingEpoch;
-    try { const allowed = await child?.beforeLeave() ?? true; return !interactive() || (allowed && child === binding && e === bindingEpoch && !busy()); }
+    try {
+      const allowed = (await child?.beforeLeave() ?? true) && (await personalSchedules?.beforeLeave() ?? true);
+      return !interactive() || (allowed && child === binding && e === bindingEpoch && !busy());
+    }
     catch { return !interactive(); }
   }
   function dispose() {
     if (disposed) return;
     disposed = true; scope.dispose(); agentRead++; locationsRead++; routineRead++;
-    overlayPage?.dispose(); overlayPage = undefined; dropBinding();
+    overlayPage?.dispose(); overlayPage = undefined; dropBinding(); personalSchedules?.dispose();
     agent = undefined; channelRows = []; conversationRows = []; installationRows = []; saved = undefined; connectionReceipt = undefined;
     selectedConnection = selectedConversation = "";
     for (const control of node.querySelectorAll<HTMLInputElement>("input,select,textarea")) control.value = "";
@@ -306,9 +324,15 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
     add.append(summary, connectionSelect.parentNode!, controls, connectionHealth, conversationSelect.parentNode!, configure);
     panel.replaceChildren(el("h2", "", "会话与代码仓库"), savedList, add, progress, bindingHost, closeBinding, result,
       note("代码仓库在会话配置中授权；个人工具与机器使用任务发起者的个人资源。"));
-    node.replaceChildren(message, panel);
+    node.replaceChildren(message, panel, ...(personalSchedules ? [personalSchedules.node] : []));
   }
   renderSections(); renderAgent(); renderDestinations();
-  return { node, isBusy: busy, isDirty: () => current() && !!binding?.isDirty(), beforeLeave, dispose,
-    async refresh() { if (!interactive() || busy() || opening) return; await readAgent(); if (current() && section === "destinations") await readLocations(); } };
+  return { node, isBusy: busy, isDirty: () => current() && (!!binding?.isDirty() || !!personalSchedules?.isDirty()), beforeLeave, dispose,
+    async refresh() {
+      if (!interactive() || busy() || opening) return;
+      await Promise.all([
+        (async () => { await readAgent(); if (current() && section === "destinations") await readLocations(); })(),
+        compact || section === "routines" ? personalSchedules?.refresh() : undefined,
+      ]);
+    } };
 }

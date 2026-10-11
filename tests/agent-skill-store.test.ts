@@ -53,6 +53,23 @@ function skillSource(
 const AGENT_A = "00000000-0000-4000-8000-000000000001";
 const AGENT_B = "00000000-0000-4000-8000-000000000002";
 
+test.each(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts"])("rejects reserved builtin %s before user installation or selection", async name => {
+  const root = temporary("voxloom-reserved-skill-");
+  const source = skillSource(root, name, "A user package must not occupy a builtin identity.");
+  const data = join(root, "data");
+  const store = new AgentSkillStore(data);
+  expect(() => store.install(AGENT_A, source)).toThrow(/reserved builtin/i);
+  expect(() => store.stage(AGENT_A, source)).toThrow(/reserved builtin/i);
+  expect(() => store.select(AGENT_A, [name])).toThrow(/reserved builtin/i);
+  const ref = { name, digest: "a".repeat(64) };
+  expect(() => store.scope(AGENT_A, [ref])).toThrow(/reserved builtin/i);
+  expect(() => store.installPrepared(AGENT_A, { ...ref, description: "Reserved", source })).toThrow(/reserved builtin/i);
+  expect(store.list(AGENT_A)).toEqual([]);
+  expect(existsSync(data)).toBe(false);
+  const inspect = await inspector();
+  await expect(inspect(source)).rejects.toMatchObject({ code: "invalid" });
+});
+
 async function inspector() {
   const module = await import("../src/skills/agent-skill-store.ts");
   expect(module.inspectAgentSkillPackage).toBeFunction();

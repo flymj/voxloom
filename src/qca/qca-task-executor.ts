@@ -17,6 +17,7 @@ import type {
 } from "./qca-client.ts";
 import { DEFAULT_PUBLIC_PATH_POLICY } from "../presentation/public-path-policy.ts";
 import { QcaClientError } from "./qca-client.ts";
+import { commonAgentAwareness } from "../runtime/agent-awareness.ts";
 import {
   extractQcaMessageText,
   isQcaTurnEndEventType,
@@ -149,7 +150,7 @@ export class QcaTaskExecutor implements CodingTaskExecutor {
       // as soon as next() is called, so this ordering is deterministic.
       const stream = this.#client.streamTurnEvents(sessionId);
       const first = stream.next();
-      await this.#client.sendUserMessage(sessionId, task.request);
+      await this.#client.sendUserMessage(sessionId, `${task.request}\n\n${commonAgentAwareness({ mode: "external" })}`);
       let streamTimedOut = false;
       try {
         let step = await first;

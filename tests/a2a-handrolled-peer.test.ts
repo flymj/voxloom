@@ -55,6 +55,9 @@ type PeerTask = { id: string; contextId: string; state: string; artifacts: unkno
 const stamp = () => new Date().toISOString();
 const taskJson = (t: PeerTask) => ({ id: t.id, contextId: t.contextId, status: { state: t.state, ...(t.statusMessage ? { message: t.statusMessage } : {}), timestamp: stamp() }, artifacts: t.artifacts, history: t.history });
 const echoArtifact = (text: string) => ({ artifactId: "a1", name: "echo", parts: [{ text: `echo:${text}` }] });
+// This scripted peer echoes user inputs; the full wire message, including product context, remains in history.
+const peerInputText = (message: { parts?: Array<Record<string, unknown>> } | undefined) =>
+  textOfParts({ parts: (message?.parts ?? []).filter(part => part.filename !== "voxloom-context.txt") });
 
 function handRolledPeer(options: { bearer?: boolean; streaming?: boolean } = {}) {
   const streaming = options.streaming ?? true;
@@ -79,7 +82,7 @@ function handRolledPeer(options: { bearer?: boolean; streaming?: boolean } = {})
 
   const send = (id: number | string, params: any, wantStream: boolean): Response => {
     const message = params.message;
-    const text = textOfParts(message);
+    const text = peerInputText(message);
     log.received.push(text);
     if (text.startsWith("direct")) {
       const reply = agentMessage("direct reply");
@@ -134,8 +137,8 @@ function handRolledPeer(options: { bearer?: boolean; streaming?: boolean } = {})
           const t = tasks.get(body.params.id);
           if (!t) return Response.json(rpcError(body.id, -32001, "Task not found"));
           t.polls += 1;
-          if (t.state === "TASK_STATE_WORKING" && !t.history.some(m => textOfParts(m as never).startsWith("hang")) && t.polls >= 2) {
-            t.artifacts = [echoArtifact(textOfParts(t.history.at(-1) as never))]; t.state = "TASK_STATE_COMPLETED";
+          if (t.state === "TASK_STATE_WORKING" && !t.history.some(m => peerInputText(m as never).startsWith("hang")) && t.polls >= 2) {
+            t.artifacts = [echoArtifact(peerInputText(t.history.at(-1) as never))]; t.state = "TASK_STATE_COMPLETED";
           }
           return Response.json(rpcResult(body.id, taskJson(t)));
         }
@@ -256,10 +259,13 @@ const wireParts = async (publicOrigin: string | null) => {
 
 test("a1b with a public origin a file is a {url, filename, mediaType} part on the raw JSON wire", async () => {
   const { parts } = await wireParts("https://voxloom.example.test");
-  expect(parts).toHaveLength(2);
+  expect(parts).toHaveLength(3);
   expect(parts[1]).toMatchObject({ filename: "hello.txt", mediaType: "application/x-hello" });
   expect(String(parts[1]!.url)).toMatch(/^https:\/\/voxloom\.example\.test\/a2a\/artifacts\/[A-Za-z0-9_-]{43}$/);
   expect(parts[1]!.raw).toBeUndefined();
+  expect(parts[2]).toMatchObject({ filename: "voxloom-context.txt", mediaType: "text/plain" });
+  expect(parts[2]!.text).toMatch(/定时任务|scheduled tasks/i);
+  expect(parts[2]!.text).toMatch(/reload/i);
 }, 60_000);
 
 test("a1c without one it is a {raw (base64), filename, mediaType} part", async () => {

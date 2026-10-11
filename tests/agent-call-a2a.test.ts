@@ -17,6 +17,8 @@ import { A2aCallAdapter, POLL_MAX_CONSECUTIVE_FAILURES, validateCardUrl } from "
 import type { CallableAgent } from "../src/accounts/personal-tools/agent-calls.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
+import { personalTaskCreateSchema } from "../src/accounts/personal-tools/http-contract.ts";
+import type { A2aAttachment } from "../src/accounts/personal-tools/a2a-client.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
@@ -28,7 +30,8 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 // ---------------------------------------------------------------- reference A2A peer
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
-const textOf = (m: Message | undefined): string => (m?.parts ?? []).map(p => p.content?.$case === "text" ? p.content.value : "").join("");
+// The peer echoes task inputs while retaining all raw parts below for transport assertions.
+const textOf = (m: Message | undefined): string => (m?.parts ?? []).filter(p => p.filename !== "voxloom-context.txt").map(p => p.content?.$case === "text" ? p.content.value : "").join("");
 const reply = (ctx: RequestContext, text: string): Message => ({ messageId: randomUUID(), contextId: ctx.contextId, taskId: ctx.taskId, role: Role.ROLE_AGENT,
   parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }], metadata: undefined, extensions: [], referenceTaskIds: [] });
 
@@ -263,6 +266,8 @@ test("2 input-required: the remote question reaches A, send_input completes on t
   expect(results[1]).toContain("echo:host-7");
   expect(calls[0]).toMatchObject({ state: "completed", childKind: "a2a" });
   expect(p.executor.received).toEqual(["ask something", "host-7"]);
+  expect(p.executor.receivedParts[0]!.at(-1)).toMatchObject({ filename: "voxloom-context.txt", content: { $case: "text" } });
+  expect(p.executor.receivedParts[1]).toHaveLength(1);
 }, 60_000);
 
 test("3 cancel: a hanging remote task is cancelled on the remote and the call ends cancelled", async () => {
@@ -420,10 +425,19 @@ test("11 the artifacts argument forwards a readable json revision to the remote 
   ]);
   expect(calls[0]).toMatchObject({ state: "completed" });
   const parts = p.executor.receivedParts[0]!;
-  expect(parts).toHaveLength(3);
+  expect(parts).toHaveLength(4);
   expect(parts[0]!.content).toEqual({ $case: "text", value: MSG });
   expect(parts[1]).toMatchObject({ content: { $case: "data", value: { x: 1, list: ["a"] } }, filename: "plan", mediaType: "application/json" });
   expect(parts[2]).toMatchObject({ content: { $case: "text", value: "remember this" }, filename: "notes" });
+  expect(parts[3]).toMatchObject({ filename: "voxloom-context.txt", mediaType: "text/plain" });
+  const context = parts[3]!.content;
+  expect(context?.$case).toBe("text");
+  const awareness = context?.$case === "text" ? context.value : "";
+  expect(awareness).toMatch(/定时任务|scheduled tasks/i);
+  expect(awareness).toMatch(/skill/i);
+  expect(awareness).toMatch(/reload/i);
+  expect(awareness).not.toContain(USER);
+  expect(awareness).not.toContain("host_skills.load");
 }, 60_000);
 
 // Coordinator over fakes: refusals that happen before any state exists, without real files.
@@ -473,7 +487,7 @@ test("12a with a public origin a file revision goes out as a url part bound to a
   ]);
   expect(calls[0]).toMatchObject({ state: "completed" });
   const parts = p.executor.receivedParts[0]!;
-  expect(parts).toHaveLength(2);
+  expect(parts).toHaveLength(3);
   const part = parts[1]!;
   expect(part).toMatchObject({ filename: "report.csv", mediaType: "text/csv" });
   expect(part.content?.$case).toBe("url");
@@ -578,12 +592,66 @@ async function restartRig() {
     const { record } = store.createCall({ userId: USER, parentRequestId: randomUUID(), parentToolCallId: "t1", callerOwnerAccountId: USER, callerAgentId: "caller",
       target: { ownerAccountId: USER, agentId: "remote" }, chainId: randomUUID(), depth: 1, path: [], deadlineAt, now: Date.now(), childKind: "a2a" });
     store.recordRemoteTarget(record.callId, { cardUrl, auth: "none" }, Date.now());
-    return { callId: record.callId, start: (first: ReturnType<typeof adapter>, message: string) =>
-      first.start({ userId: USER, callId: record.callId, target: { ownerAccountId: USER, agentId: "remote", cardUrl, auth: "none" }, message, deadlineAt }) };
+    return { callId: record.callId, start: (first: ReturnType<typeof adapter>, message: string, attachments?: A2aAttachment[]) =>
+      first.start({ userId: USER, callId: record.callId, target: { ownerAccountId: USER, agentId: "remote", cardUrl, auth: "none" }, message, deadlineAt, ...(attachments === undefined ? {} : { attachments }) }) };
   };
   const get = (callId: string) => store.get(USER, callId)!;
   const until = async (callId: string, state: AgentCallState) => { for (let i = 0; i < 200 && get(callId).state !== state; i += 1) await Bun.sleep(25); expect(get(callId).state).toBe(state); };
   return { store, adapter, call, get, until, woken };
+}
+
+test("builtin context leaves a 4000-character continuation unchanged after adapter restart", async () => {
+  const p = peer();
+  const r = await restartRig();
+  const first = r.adapter();
+  const c = r.call(p.cardUrl);
+  await c.start(first, "ask something");
+  await r.until(c.callId, "input_required");
+  first.dropEntry(c.callId);
+  const reply = "界".repeat(4_000);
+  await r.adapter().sendInput(c.callId, reply);
+  await r.until(c.callId, "completed");
+  const parts = p.executor.receivedParts[1]!;
+  const received = parts.map(part => part.content?.$case === "text" ? part.content.value : "").join("\n\n");
+  expect(received).toBe(reply);
+  expect(Array.from(received)).toHaveLength(4_000);
+  expect(parts).toHaveLength(1);
+}, 15_000);
+
+for (const variant of ["ascii", "utf8", "text-artifact", "json-artifact", "file-artifact"] as const) {
+  test(`builtin context preserves a full initial input budget (${variant})`, async () => {
+    const p = peer();
+    const r = await restartRig();
+    const c = r.call(p.cardUrl);
+    let message = "direct";
+    const attachments: A2aAttachment[] = [];
+    const renderJson = (data: Record<string, unknown>) => `结构化数据（JSON）：\n\`\`\`json\n${JSON.stringify(data, null, 2)}\n\`\`\``;
+    const fileReference = "可读取的产物：report.txt revision_id=00000000-0000-4000-8000-000000000000（用 agent_artifacts.read 读取）";
+    if (variant === "ascii") message += "a".repeat(65_536 - message.length);
+    else if (variant === "utf8") message += "界".repeat(21_843) + "a";
+    else if (variant === "text-artifact") attachments.push({ kind: "text", name: "notes", text: "a".repeat(65_536 - message.length - 2) });
+    else if (variant === "json-artifact") attachments.push({ kind: "json", name: "notes", data: { note: "a".repeat(65_536 - Buffer.byteLength(`${message}\n\n${renderJson({ note: "" })}`)) } });
+    else {
+      message += "a".repeat(65_536 - Buffer.byteLength(`${message}\n\n${fileReference}`));
+      attachments.push({ kind: "file", name: "report.txt", mediaType: "text/plain", bytes: Buffer.from("report") });
+    }
+    const original = [message, ...attachments.flatMap(part => part.kind === "text" ? [part.text] : part.kind === "json" ? [renderJson(part.data)] : [fileReference])].join("\n\n");
+    expect(Buffer.byteLength(original)).toBe(65_536);
+    expect(personalTaskCreateSchema.shape.input.safeParse(original).success).toBe(true);
+    await c.start(r.adapter(), message, attachments);
+    await r.until(c.callId, "completed");
+    const parts = p.executor.receivedParts[0]!;
+    expect(parts).toHaveLength(1 + attachments.length);
+    expect(parts[0]!.content).toEqual({ $case: "text", value: message });
+    const received = parts.flatMap(part => part.content?.$case === "text" ? [part.content.value] : part.content?.$case === "data" ? [renderJson(part.content.value)] : [fileReference]).join("\n\n");
+    expect(received).toBe(original);
+    expect(personalTaskCreateSchema.shape.input.safeParse(received).success).toBe(true);
+    if (variant === "file-artifact") {
+      expect(parts[1]).toMatchObject({ filename: "report.txt", mediaType: "text/plain" });
+      const content = parts[1]!.content;
+      expect(content?.$case === "raw" ? Buffer.from(content.value).toString() : "").toBe("report");
+    }
+  }, 15_000);
 }
 
 test("13 sendInput after the in-memory state is gone is rebuilt from the row and reaches the remote task", async () => {

@@ -97,9 +97,14 @@ test("selecting a schedule shows its last five runs", async () => {
   for (const part of ["已创建任务", "已跳过", "助手不可用", "处理中"]) expect(text).toContain(part);
   h.dispose();
 });
-test("hidden entirely when the read succeeded and there are no schedules", async () => {
+test("an empty list keeps scheduling discoverable and opens a conversation without creating a task", async () => {
   const h = await open({ schedules: [] });
-  expect(section(h)).toBeNull(); expect(h.page.node.textContent).not.toContain("定时任务暂时无法读取"); h.dispose();
+  expect(section(h)).not.toBeNull();
+  for (const part of ["定时任务", "暂无定时任务", "每天 9 点", "到首页对话"]) expect(section(h).textContent).toContain(part);
+  h.button("到首页对话").click();
+  expect(h.navigations).toEqual(["#home"]);
+  expect(posts(h)).toEqual([]);
+  expect(h.page.node.textContent).not.toContain("定时任务暂时无法读取"); h.dispose();
 });
 test("a failed read shows one short error line and the task list still works", async () => {
   const h = await open({ schedules: new Error("down") });
