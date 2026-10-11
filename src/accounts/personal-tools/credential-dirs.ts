@@ -14,6 +14,8 @@ export interface PersonalCredentialDirs {
   /** Throws unless the platform root and (if present) the credential root are safe. Creates nothing. */
   assertRootValid(): void;
   ensureInvocationRoot(): string;
+  /** Allocate only a fresh empty generation; EEXIST never adopts an old tree. */
+  createGenerationDir(userId: string, provider: PersonalProvider, generation: number): void;
   ensureGenerationDir(userId: string, provider: PersonalProvider, generation: number): DwsGenerationDirs;
   removeGenerationDir(userId: string, provider: PersonalProvider, generation: number): boolean;
   removeProviderDirs(userId: string, provider: PersonalProvider): boolean;
@@ -90,6 +92,12 @@ export function createPersonalCredentialDirs(platformRoot: string): PersonalCred
   return {
     root, invocationRoot, assertRootValid,
     ensureInvocationRoot() { assertPersonalPlatformStorageRoot(platformRoot); ensureDir(invocationRoot); return invocationRoot; },
+    createGenerationDir(userId, provider, generation) {
+      const id=checkId(userId),p=checkProvider(provider),n=checkGeneration(generation);
+      ensureRoot();ensureDir(join(root,id));ensureDir(join(root,id,p));
+      // The final mkdir is deliberately exclusive. The caller owns the tree only on success.
+      mkdirSync(join(root,id,p,`generation-${n}`),{mode:0o700});
+    },
     ensureGenerationDir(userId, provider, generation) {
       const id = checkId(userId); const p = checkProvider(provider); const n = checkGeneration(generation);
       ensureRoot();

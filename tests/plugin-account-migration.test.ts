@@ -45,7 +45,7 @@ test('frozen legacy evidence migrates once, preserves rows and skips zero placeh
         handles.push(reopened);
         expect(reopened.installations().get(A, 'github').installed).toBe(false);
     }
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 20 });
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 21 });
 });
 test('fourth and removed IDs allow retained storage and safe directory cleanup', () => {
     const { root, db } = fixture();
@@ -129,7 +129,7 @@ test('read projections and actual admission-created placeholders never become in
     store.admitRequest(B, { source: { provider: 'web', connectionScope: 'scope', conversationId: 'conversation', messageId: 'message' }, agent: { ownerAccountId: B, agentId: 'agent', revision: 1 }, input: 'read', policy: { revision: 1, catalogRevision: 1, actionIds: ['dws.doc.search'] }, idempotencyKey: 'request' });
     expect(db.query('SELECT counter,generation FROM personal_accounts WHERE user_id=?').get(B)).toEqual({ counter: 0, generation: 0 });
     // Return only additive v18 state to exercise real persisted admission artifacts in migration.
-    db.exec('DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; ALTER TABLE plugin_active DROP COLUMN documents_admitted; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; PRAGMA user_version=18');
+    db.exec('DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; ALTER TABLE plugin_active DROP COLUMN documents_admitted; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; PRAGMA user_version=18');
     const reopened = PersonalControlStore.open(root, { isUserEnabled: () => true });
     handles.push(reopened);
     expect(reopened.installations().listInstalled(A)).toEqual([]);

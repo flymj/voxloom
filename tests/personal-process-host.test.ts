@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { agentRun } from "@aerie/agent-core";
@@ -49,6 +50,7 @@ function independentClaim(f: Fixture, kind: "user" | "provider") {
   const user = kind === "user" ? OTHER_USER : USER;
   const provider: "a1" | "dws" = kind === "user" ? "dws" : "a1";
   const runId = `${RUN}-${kind}`;
+  installAccountTestPlugin(f.store,user,provider);
   const claim = f.store.claimProvider(user, provider, "auth");
   const { generation } = f.store.beginCandidate(claim, runId);
   const intent = f.store.armCandidate(claim, runId, generation);
@@ -114,7 +116,7 @@ afterEach(async () => {
   for (const runtime of runtimes.splice(0)) await runtime.shutdown();
   for (const restore of restorers.splice(0)) restore();
   for (const store of stores.splice(0)) store.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeAccountTestRoot(root);
 });
 
 describe("parent-private personal ProcessHost", () => {

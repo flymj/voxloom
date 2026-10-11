@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -21,7 +22,7 @@ function open(path: string, enabled = () => true) {
 function fixture() {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "personal-claims-test-"))); roots.push(path);
   let enabled = true;
-  const store = open(path, () => enabled);
+  const store = open(path, () => enabled);installAccountTestPlugin(store,A,"a1");
   return { path, store, disable: () => { enabled = false; } };
 }
 function inspect<T>(path: string, fn: (db: Database) => T): T {
@@ -70,7 +71,7 @@ function operation(store: PersonalControlStore, bothProviders = false) {
 }
 afterEach(() => {
   for (const store of stores.splice(0)) store.close();
-  for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
+  for (const path of roots.splice(0)) removeAccountTestRoot(path);
 });
 
 describe("durable provider claims", () => {

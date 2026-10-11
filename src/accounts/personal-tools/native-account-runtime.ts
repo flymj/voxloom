@@ -1,3 +1,4 @@
+import type { PluginLaunchRequest } from "../../plugins/account-host.ts";
 import { agentRun } from "@aerie/agent-core";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,7 +31,9 @@ export function createNativeAccountRuntime(options: { platformRoot: string; stor
     processGroupId: (id: string) => runtimeProcessGroupId(owned(), id),
   };
   const host = new PersonalProcessHost({ store: options.store, supervisor, assertReady: () => {
-    const state = readiness(); if (!state.ready) throw new Error(state.reason!);
+    // Exact selected executable verification belongs to the captured launch port.
+    dirs.assertRootValid();
+    if(env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX === "required") throw new Error(`${options.provider}_sandbox_unavailable`);
   } });
   const environment = (userId: string, generation: number) => {
     const paths = dirs.ensureGenerationDir(userId, options.provider, generation);
@@ -45,6 +48,12 @@ export function createNativeAccountRuntime(options: { platformRoot: string; stor
     }
     return { ...common, GH_CONFIG_DIR: paths.config, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", GH_NO_EXTENSION_UPDATE_NOTIFIER: "1" };
   };
-  return { dirs, host, binary, readiness, environment, provider: options.provider, shutdown: async () => { await service?.shutdown(); } };
+  const prepareCaptured = (request:PluginLaunchRequest) => {
+    if(request.pluginId!==options.provider)throw Error("Plugin launch mismatch");
+    const executable=request.dependencies.cli;
+    if(!executable?.executable)throw Error("Plugin executable unavailable");
+    return {command:[executable.path,...request.argv],environment:environment(request.userId,request.generation),cwd:join(dirs.root,request.userId,request.pluginId,`generation-${request.generation}`,"home")};
+  };
+  return { dirs, host, binary, readiness, environment, prepareCaptured, provider: options.provider, shutdown: async () => { await service?.shutdown(); } };
 }
 export type NativeAccountRuntime = ReturnType<typeof createNativeAccountRuntime>;

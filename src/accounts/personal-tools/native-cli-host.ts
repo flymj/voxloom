@@ -1,3 +1,4 @@
+import { PluginRegistry } from "../../plugins/registry.ts";
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { readdirSync } from "node:fs";
@@ -173,6 +174,13 @@ export function createNativeCliHost(options: NativeCliHostOptions): { execute(in
     try { claim = store.claimProvider(input.userId, provider, "operation"); } catch { dropInvocationDir(launch); return refused("native_cli_busy"); }
     let intent: PersonalProcessIntent;
     try {
+      const capture=store.claimPluginResources(claim);
+      if(native) {
+        if(!capture?.commandsReady) throw new Error("Plugin commands unavailable");
+        const dependencies=new PluginRegistry(store.plugins()).resolveDependencies(capture.selection);
+        launch.prepared=native.prepareCaptured({userId:input.userId,pluginId:provider,generation,config:capture.config,selection:capture.selection,dependencies,argv:input.argv});
+      }
+      // DWS launch preparation remains the explicit legacy bridge until Task 5.
       intent = store.armExec(claim, generation);
     } catch {
       try { store.releaseClaim(claim); } catch { /* stays held; never forced */ }

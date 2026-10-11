@@ -1,3 +1,4 @@
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -29,7 +30,7 @@ function denied(fn: () => unknown, code: PersonalControlError["code"] = "CONFLIC
 }
 afterEach(() => {
   for (const store of stores.splice(0)) try { store.close(); } catch { /* already closed */ }
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeAccountTestRoot(root);
 });
 /** An established binding (generation 1) so we can prove failed reconnects leave it alone. */
 function connect(store: PersonalControlStore) {
@@ -45,7 +46,7 @@ describe("auth session fence schema", () => {
     const { path, store } = fixture(); store.accounts(A);
     const db = new Database(dbFile(path));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 20 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
       const columns = (db.query("PRAGMA table_info(personal_auth_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
       expect(columns).toEqual(expect.arrayContaining(["session_id", "user_id", "provider", "attempt_id", "generation", "ticket", "status", "deadline", "revision"]));
       expect(columns.filter((c) => /url|challenge|output|stderr|stdout|token|secret/.test(c))).toEqual([]);
@@ -57,12 +58,12 @@ describe("auth session fence schema", () => {
     const generation = connect(store);
     store.close(); stores.pop();
     const db = new Database(dbFile(path));
-    db.exec("DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=5;");
+    db.exec("DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=5;");
     db.close();
     const reopened = open(path);
     const check = new Database(dbFile(path));
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 20 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_auth_sessions'").all()).toHaveLength(1);
       expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { check.close(); }
@@ -94,6 +95,7 @@ describe("reserving a session", () => {
     const db = new Database(dbFile(path));
     try { expect(db.query("SELECT count(*) AS n FROM personal_auth_sessions").get()).toEqual({ n: 2 }); } finally { db.close(); }
     // A provider claimed for health makes the reservation fail as a whole.
+    installAccountTestPlugin(store,B,"a1");
     const held = store.claimProvider(B, "a1", "health", NOW);
     expect(held).toBeTruthy();
     denied(() => store.reserveAuthSession(B, "a1", 60_000, NOW));
