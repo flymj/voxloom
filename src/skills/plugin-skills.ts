@@ -65,23 +65,54 @@ export function pluginAwareness(snapshot: RunPluginSnapshot, options: {canExecut
       reason:!usable?"plugin_installation_revoked":!ready?"plugin_documents_unavailable":commands.length?null:connected==="not_connected"?"plugin_account_missing":"plugin_commands_unavailable"};
   })};
 }
-export async function readRunPluginResource(snapshot:RunPluginSnapshot,skillId:PluginSkillId,relativePath:string,options:{signal?:AbortSignal;maxBytes?:number}={}):Promise<string|null> {
-  const view=views.get(snapshot),signal=options.signal;
-  const usable=()=>!signal?.aborted&&(!view?.usable||view.usable());
-  if(!view||!usable()||!pluginRelativePathSchema.safeParse(relativePath).success)return null;
-  const resource=view.files.get(`${skillId}\0${relativePath}`);if(!resource)return null;
-  const limit=Math.min(options.maxBytes??PLUGIN_DOCUMENT_MAX_BYTES,PLUGIN_DOCUMENT_MAX_BYTES);
-  let handle:Awaited<ReturnType<typeof open>>|undefined;
+export async function readRunPluginResource(
+  snapshot: RunPluginSnapshot,
+  skillId: PluginSkillId,
+  relativePath: string,
+  options: { signal?: AbortSignal; maxBytes?: number } = {},
+): Promise<string | null> {
+  const view = views.get(snapshot), signal = options.signal;
+  const usable = () => !signal?.aborted && (!view?.usable || view.usable());
+  if (!view || !usable() || !pluginRelativePathSchema.safeParse(relativePath).success) return null;
+  const resource = view.files.get(`${skillId}\0${relativePath}`);
+  if (!resource) return null;
+  const limit = Math.min(options.maxBytes ?? PLUGIN_DOCUMENT_MAX_BYTES, PLUGIN_DOCUMENT_MAX_BYTES);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    if(await realpath(resource.root)!==resource.root)return null;
-    let path=resource.root;
-    for(const part of resource.path.split("/")) {if(!usable())return null;path=join(path,part);if((await lstat(path)).isSymbolicLink())return null;}
-    handle=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW);
-    const before=await handle.stat(),current=await lstat(path);if(!usable()||!before.isFile()||before.nlink!==1||before.size>limit||before.ino!==current.ino||before.dev!==current.dev||await realpath(path)!==path)return null;
-    const bytes=Buffer.alloc(before.size);let offset=0;
-    while(offset<bytes.length) {if(!usable())return null;const {bytesRead}=await handle.read(bytes,offset,Math.min(16384,bytes.length-offset),offset);if(!bytesRead)return null;offset+=bytesRead;}
-    const after=await handle.stat(),latest=await lstat(path);
-    if(!usable()||before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ctimeMs!==after.ctimeMs||latest.ino!==before.ino||latest.dev!==before.dev||latest.nlink!==1||await realpath(path)!==path||createHash("sha256").update(bytes).digest("hex")!==resource.sha256)return null;
-    return new TextDecoder("utf-8",{fatal:true}).decode(bytes);
-  } catch {return null;} finally {await handle?.close();}
+    if (await realpath(resource.root) !== resource.root) return null;
+    let path = resource.root;
+    const parts = resource.path.split("/");
+    for (const [index, part] of parts.entries()) {
+      if (!usable()) return null;
+      path = join(path, part);
+      const node = await lstat(path);
+      if (node.isSymbolicLink()) return null;
+      if (index === parts.length - 1 ? !node.isFile() : !node.isDirectory()) return null;
+    }
+    if (!usable()) return null;
+    // A regular leaf can be replaced after lstat. O_NONBLOCK prevents a raced
+    // FIFO/device from occupying a filesystem worker before we validate the fd.
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const before = await handle.stat(), current = await lstat(path);
+    if (!usable() || !before.isFile() || before.nlink !== 1 || before.size > limit
+      || before.ino !== current.ino || before.dev !== current.dev || await realpath(path) !== path) return null;
+    const bytes = Buffer.alloc(before.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      if (!usable()) return null;
+      const { bytesRead } = await handle.read(bytes, offset, Math.min(16384, bytes.length - offset), offset);
+      if (!bytesRead) return null;
+      offset += bytesRead;
+    }
+    const after = await handle.stat(), latest = await lstat(path);
+    if (!usable() || before.size !== after.size || before.mtimeMs !== after.mtimeMs
+      || before.ctimeMs !== after.ctimeMs || latest.ino !== before.ino || latest.dev !== before.dev
+      || latest.nlink !== 1 || await realpath(path) !== path
+      || createHash("sha256").update(bytes).digest("hex") !== resource.sha256) return null;
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close();
+  }
 }
