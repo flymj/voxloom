@@ -151,3 +151,23 @@ test("multiline text config renders compact editors and saves unchanged defaults
     expect(edited.value).toBe("");
   } finally { h.dispose(); }
 });
+
+test("uninstall works over HTTP without Web Crypto", async () => {
+  const item = plugin();
+  const h = await panel(async (path, options) => {
+    if (path.endsWith("/installation")) {
+      expect(options.body.idempotencyKey).toBeString();
+      item.installation.installed = false; item.installation.revision++;
+      return item;
+    }
+    throw Error("Unexpected request");
+  }, item);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
+  try {
+    await h.page.refresh();
+    Object.defineProperty(globalThis, "crypto", {configurable: true, value: undefined});
+    h.button("卸载插件").click(); await flush();
+    expect(h.calls.filter(call => call.path.endsWith("/installation"))).toHaveLength(1);
+    expect(h.page.node.textContent).toContain("已卸载");
+  } finally { Object.defineProperty(globalThis, "crypto", original); h.dispose(); }
+});

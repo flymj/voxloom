@@ -1,3 +1,4 @@
+import { newCommandId } from "../../core/command-id.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, field, input, note, select, status } from "../../ui/dom.ts";
 import { scrub } from "./metadata.ts";
@@ -45,7 +46,7 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
       else if (action === "config") response = await ctx.request(path + "/config", {method: "PUT", body: {config, expectedRevision: expectedConfigRevision}, signal: life.signal()});
       else if (action === "check") response = await ctx.request(path + "/check", {method: "POST", body: {}, signal: life.signal()});
       else if (action === "disconnect") response = await ctx.request(path + "/account", {method: "DELETE", signal: life.signal()});
-      else if (action === "uninstall") response = await ctx.request(path + "/installation", {method: "PUT", body: {installed: false, expectedRevision: item.installation.revision, idempotencyKey: crypto.randomUUID()}, signal: life.signal()});
+      else if (action === "uninstall") response = await ctx.request(path + "/installation", {method: "PUT", body: {installed: false, expectedRevision: item.installation.revision, idempotencyKey: newCommandId()}, signal: life.signal()});
       if (!life.valid(epoch)) return;
       if (action === "auth" || action === "input") active = parsePluginSession(response, item.id, action === "input" ? id ?? undefined : undefined);
       else if (action === "cancel" || action === "uninstall") active = null;
