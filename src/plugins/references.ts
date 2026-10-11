@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { type PluginPackageRef } from "./model.ts";
+import { pluginResourceSelectionSchema, type PluginResourceSelection, type PluginPackageRef } from "./model.ts";
 import { PluginRegistryStore } from "./registry-store.ts";
 const ownerSchema=z.object({kind:z.enum(["run","auth","account_cleanup"]),id:z.string().min(1).max(512)}).strict();
 export type PluginRefOwner=z.infer<typeof ownerSchema>;
@@ -13,6 +13,16 @@ export class PluginReferences {
     this.store.transaction(()=>{
       const version=this.store.version(ref); this.store.assertAvailable(version);
       this.store.retain(value.kind,value.id,version.pkg.ref);
+    });
+  }
+  /** Package and binding references commit with the caller's run/auth/account state. No launch
+   * verification here: cleanup must retain its exact resource even when an external file is missing. */
+  retainResourceSelection(owner:PluginRefOwner,selection:PluginResourceSelection):void {
+    const value=ownerSchema.parse(owner);const resource=pluginResourceSelectionSchema.parse(selection);
+    this.store.transaction(()=>{
+      const version=this.store.version(resource.ref);this.store.assertAvailable(version);
+      this.store.retain(value.kind,value.id,resource.ref);
+      if(resource.dependencyBindingRef!==null) this.store.retainDependencyBinding(value.kind,value.id,resource.ref,resource.dependencyBindingRef);
     });
   }
   releasePluginRefs(owner: PluginRefOwner): void {

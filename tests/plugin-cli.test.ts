@@ -24,3 +24,26 @@ test("admin lifecycle CLI saves, lists and enables explicitly without running pa
   expect(JSON.parse((await command("list")).stdout)).toEqual([]);
   expect((await command("enable","missing","--version","1.0.0","--expected-revision","0")).code).toBe(2);
 });
+test("fourth plugin binding CLI has its own revision and supports explicit documents-only admission",async()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-cli-binding-")));roots.push(root);
+  const source=writePluginPackage(root,{id:"fourth",files:{"adapter.ts":"throw new Error('never load');"}});
+  const manifest=JSON.parse(readFileSync(join(source,"plugin.json"),"utf8"));
+  manifest.dependencies=[{id:"cli",source:"deployment",executable:true,verification:"sha256"}];
+  manifest.commands=[{alias:"fourth",adapter:"adapter.ts",executable:"cli",platforms:[process.platform]}];
+  writeFileSync(join(source,"plugin.json"),JSON.stringify(manifest));
+  const command=(...args:string[])=>runCli(["--data-dir",root,"plugin",...args,"--json"]);
+  expect((await command("install",source)).code).toBe(0);
+  expect(JSON.parse((await command("enable","fourth","--version","1.0.0","--expected-revision","0","--documents-only")).stdout)).toMatchObject({documentsAdmitted:true,enabled:false,revision:1});
+  const binary=join(root,"binary");writeFileSync(binary,"pinned",{mode:0o700});
+  const file=join(root,"bindings.json");
+  const {createHash}=await import("node:crypto");
+  const input={cli:{source:"external",path:binary,sha256:createHash("sha256").update("pinned").digest("hex"),executable:true,platform:process.platform,arch:process.arch}};
+  writeFileSync(file,JSON.stringify(input));
+  const bound=await command("bind","fourth","--version","1.0.0","--bindings",file,"--expected-revision","0");
+  expect(bound.code).toBe(0);expect(JSON.parse(bound.stdout)).toMatchObject({bindingRevision:1});expect(bound.stdout).not.toContain(binary);
+  expect(JSON.parse((await command("list")).stdout)[0]).toMatchObject({revision:1,bindingRevision:1,dependencyBindingRef:JSON.parse(bound.stdout).dependencyBindingRef});
+  expect((await command("bind","fourth","--version","1.0.0","--bindings",file,"--expected-revision","0")).code).toBe(2);
+  expect(JSON.parse((await command("enable","fourth","--version","1.0.0","--expected-revision","1")).stdout)).toMatchObject({documentsAdmitted:true,enabled:true,revision:2});
+  writeFileSync(file,JSON.stringify({cli:{...input.cli,personalConfigPath:"forbidden"}}));
+  expect((await command("bind","fourth","--version","1.0.0","--bindings",file,"--expected-revision","1")).code).toBe(2);
+});

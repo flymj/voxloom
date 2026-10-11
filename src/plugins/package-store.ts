@@ -81,7 +81,7 @@ function definitionFrom(content: Snapshot): PluginDefinition {
   ];
   for (const path of paths) if (!content.files.has(path)) throw new Error(`Missing declared plugin resource: ${path}`);
   for (const dependency of definition.dependencies) {
-    if (dependency.source === "managed") continue; // Activation validates administrator assets, not package staging.
+    if (dependency.source !== "package") continue; // Activation validates administrator assets, not package staging.
     const entry = content.entries.find(item => item.kind === "file" && item.path === dependency.path);
     if (!entry || entry.kind !== "file" || entry.sha256 !== dependency.sha256) throw new Error(`Missing or changed plugin dependency: ${dependency.id}`);
     if (dependency.executable && entry.mode !== 0o555) throw new Error(`Plugin dependency is not executable: ${dependency.id}`);

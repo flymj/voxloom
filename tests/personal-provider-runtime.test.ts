@@ -155,7 +155,7 @@ describe("credential generation directories", () => {
       expect(() => dirs.ensureGenerationDir(USER, "dws", bad)).toThrow();
       expect(() => dirs.removeGenerationDir(USER, "dws", bad)).toThrow();
     }
-    expect(() => dirs.ensureGenerationDir(USER, "unknown" as "dws", 1)).toThrow();
+    expect(() => dirs.ensureGenerationDir(USER, "../unknown" as "dws", 1)).toThrow();
   });
   test("remove deletes only inside the root and never follows symlinks", () => {
     const root = tmp(); const outside = tmp(); writeFileSync(join(outside, "keep"), "x");

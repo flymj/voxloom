@@ -1,6 +1,6 @@
 import { PLUGIN_INSTALLATIONS_SCHEMA, PluginInstallationStore } from "./plugin-installations.ts";
 import { Database } from "bun:sqlite";
-import { PLUGIN_REGISTRY_SCHEMA, PluginRegistryStore } from "../../plugins/registry-store.ts";
+import { PLUGIN_REGISTRY_SCHEMA, PLUGIN_DEPENDENCIES_SCHEMA, PluginRegistryStore } from "../../plugins/registry-store.ts";
 import { PluginRegistry } from "../../plugins/registry.ts";
 import { PluginReferences } from "../../plugins/references.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -133,7 +133,7 @@ function storagePath(platformRoot: string, readOnly = false): string {
 }
 
 // Migrations preserve prior rows from v4 onward; v1/v2/v3 and unknown versions are never
-// dropped or silently reinterpreted. v18 adds global packages; v19 adds personal installations.
+// dropped or silently reinterpreted. v18 adds global packages; v19 adds personal installations; v20 pins deployment resources and document admission.
 const SCHEMA_V8 = `
 CREATE TABLE personal_accounts (
   user_id TEXT NOT NULL, provider TEXT NOT NULL CHECK(provider IN ('a1','dws','github')),
@@ -378,7 +378,8 @@ const MIGRATE_V17_TO_V18 = `${PLUGIN_REGISTRY_SCHEMA}\nPRAGMA user_version = 18;
 export const SCHEMA_V17 = SCHEMA_V16.replace("PRAGMA user_version = 16;", MIGRATE_V16_TO_V17);
 export const SCHEMA_V18 = SCHEMA_V17.replace("PRAGMA user_version = 17;", MIGRATE_V17_TO_V18);
 const GENERIC_PROVIDER_SCHEMA = SCHEMA_V18.replaceAll(" CHECK(provider IN ('a1','dws','github'))", "");
-const SCHEMA = GENERIC_PROVIDER_SCHEMA.replace("PRAGMA user_version = 18;", PLUGIN_INSTALLATIONS_SCHEMA + "PRAGMA user_version = 19;");
+export const SCHEMA_V19 = GENERIC_PROVIDER_SCHEMA.replace("PRAGMA user_version = 18;", PLUGIN_INSTALLATIONS_SCHEMA + "PRAGMA user_version = 19;");
+const SCHEMA = SCHEMA_V19.replace("PRAGMA user_version = 19;", PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version = 20;");
 /** Rebuild the complete FK closure with enforcement continuously enabled. Leaf-first removal,
  * parent-first restore preserves every request/approval/claim/intent column and named object. */
 function migratePluginInstallations(db: Database): void {
@@ -539,7 +540,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
     const database = db;
     database.transaction(() => {
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== 15 && version !== 16 && version !== 17 && version !== 18 && version !== 19 && version !== 20) fail("UNAVAILABLE");
       if (version === 4) database.exec(MIGRATE_V4_TO_V5);
       if (version === 4 || version === 5) database.exec(MIGRATE_V5_TO_V6);
       if (version >= 4 && version <= 6) database.exec(MIGRATE_V6_TO_V7);
@@ -555,6 +556,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean): Databas
       if (version >= 4 && version <= 16) database.exec(MIGRATE_V16_TO_V17);
       if (version >= 4 && version <= 17) database.exec(MIGRATE_V17_TO_V18);
       if (version >= 4 && version <= 18) migratePluginInstallations(database);
+      if (version >= 4 && version <= 19) database.exec(PLUGIN_DEPENDENCIES_SCHEMA + "PRAGMA user_version=20;");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA);
@@ -648,9 +650,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 19) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 20) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 19) fail("UNAVAILABLE");
+        if (version !== 20) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
