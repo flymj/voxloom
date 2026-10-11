@@ -1,3 +1,4 @@
+import { pluginIdSchema } from "../../plugins/model.ts";
 import { chmodSync, lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import type { PersonalProvider } from "./model.ts";
 import { join } from "node:path";
@@ -27,7 +28,7 @@ function checkGeneration(generation: unknown): number {
   if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1 || generation > 999_999_999_999_999) invalid();
   return generation;
 }
-function checkProvider(provider: unknown): PersonalProvider { if (provider !== "dws" && provider !== "a1" && provider !== "github") invalid(); return provider; }
+function checkProvider(provider: unknown): PersonalProvider { const parsed = pluginIdSchema.safeParse(provider); if (!parsed.success) invalid(); return parsed.data; }
 function lstatOrNull(path: string) {
   try { return lstatSync(path); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;

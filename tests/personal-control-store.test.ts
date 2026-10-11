@@ -136,7 +136,7 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
   });
 
-  test.each([1, 2, 3, 19, 20])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([1, 2, 3, 20, 21])("refuses schema version %s without clobbering the database", async (version) => {
     const { store, path } = fixture(); store.close();
     const dbPath = join(path, "control/personal-tools.sqlite");
     const db = new Database(dbPath);
@@ -171,13 +171,13 @@ describe("private SQLite control store", () => {
         FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id));
       INSERT INTO personal_approvals SELECT * FROM old_approvals; DROP TABLE old_approvals;
       CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
-      DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4; COMMIT;`);
+      DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4; COMMIT;`);
     expect(() => db.exec("UPDATE personal_approvals SET state='rejected'")).toThrow();
     db.close();
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
     const check = new Database(dbPath);
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 18 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 19 });
       expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
       expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
@@ -211,7 +211,7 @@ describe("private SQLite control store", () => {
     store.close(); stores.pop();
     const after = new Database(dbPath);
     try {
-      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 18 });
+      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 19 });
       expect(after.query("SELECT request_id,team_context_json FROM personal_requests ORDER BY request_id").all())
         .toEqual([{ request_id: fresh.requestId, team_context_json: '{"schemaVersion":1,"team":null}' }, { request_id: oldId, team_context_json: null }].sort((a, b) => a.request_id.localeCompare(b.request_id)));
     } finally { after.close(); }
@@ -264,7 +264,7 @@ describe("private SQLite control store", () => {
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 18 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 19 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {
@@ -489,7 +489,7 @@ describe("strict inputs and enabled decisions", () => {
     store.startReservedRuntime(runtimeClaim, randomUUID, NOW);
     for (const changed of [{ ...logical, processGeneration: 0 }, { ...logical, userId: B }, { ...logical, runtimeRunId: "bad\n" }]) safeError(() => store.bindReservedRuntime(runtimeClaim, {}, changed, NOW), 400);
     safeError(() => store.accounts("not-a-uuid"), 400);
-    safeError(() => store.claimProvider(A, "invalid" as PersonalProvider, "auth", NOW), 400);
+    safeError(() => store.claimProvider(A, "../invalid" as PersonalProvider, "auth", NOW), 400);
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     safeError(() => store.beginCandidate(claim, "bad\n", NOW), 400);
     safeError(() => store.beginCandidate(claim, "attempt", NaN), 400);

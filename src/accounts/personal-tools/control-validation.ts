@@ -1,3 +1,4 @@
+import { pluginIdSchema } from "../../plugins/model.ts";
 import { createHash } from "node:crypto";
 import { isProxy } from "node:util/types";
 import { listPersonalActions, preparePersonalAction, type PersonalActionDescriptor } from "./actions.ts";
@@ -64,8 +65,9 @@ export function uuid(value: unknown): string {
   return id;
 }
 export function provider(value: unknown): PersonalProvider {
-  if (value !== "a1" && value !== "dws" && value !== "github") fail("INVALID_INPUT");
-  return value;
+  const parsed = pluginIdSchema.safeParse(value);
+  if (!parsed.success) fail("INVALID_INPUT");
+  return parsed.data;
 }
 export function fields(value: unknown, expected: string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || isProxy(value) || Array.isArray(value)
@@ -96,9 +98,9 @@ export function validateIdentity(value: unknown): PersonalExternalIdentity {
   const obj = fields(value, ["subjectId", "displayName", "organizationId"]);
   return { subjectId: text(obj.subjectId, 512), displayName: text(obj.displayName), organizationId: obj.organizationId === null ? null : text(obj.organizationId, 512) };
 }
-function capabilityIds(p: PersonalProvider): PersonalCapability["id"][] { return p === "a1" ? ["a1", "acode"] : [p]; }
-export function validateCapabilities(value: unknown, p: PersonalProvider): PersonalCapability[] {
-  const expected = capabilityIds(p);
+/** Transitional legacy declarations until bundled manifests are seeded. Never infer new IDs. */
+export function legacyCapabilityIds(p: PersonalProvider): string[] { return p === "a1" ? ["a1", "acode"] : p === "dws" ? ["dws"] : p === "github" ? ["github"] : []; }
+export function validateCapabilities(value: unknown, expected: readonly string[]): PersonalCapability[] {
   const entries = array(value, expected.length);
   if (entries.length !== expected.length) fail("INVALID_INPUT");
   const seen = new Set<string>();
@@ -110,8 +112,8 @@ export function validateCapabilities(value: unknown, p: PersonalProvider): Perso
   });
   return expected.map((id) => result.find((item) => item.id === id)!);
 }
-export function unavailableCapabilities(p: PersonalProvider, reason: string): PersonalCapability[] {
-  return capabilityIds(p).map((id) => ({ id, ready: false, reason }));
+export function unavailableCapabilities(expected: readonly string[], reason: string): PersonalCapability[] {
+  return expected.map((id) => ({ id, ready: false, reason }));
 }
 export function validateAdmission(value: unknown) {
   const hasTeam = value !== null && typeof value === "object" && Object.hasOwn(value, "team");
