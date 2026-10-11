@@ -20,12 +20,12 @@
 | 12 部署依赖与说明准入 | 已完成，独立审阅通过 |
 | 4 统一认证与 a1/GitHub | 已完成，独立审阅通过；488 项测试通过，修复后的 40 项针对性测试通过 |
 | 5 DWS 与三个 builtin 包 | 已完成，独立审阅与修复复核通过；88 项相关测试通过 |
-| 6 运行快照 | 实现已提交，相关快照、定时、子任务与终态测试通过；独立审阅中 |
+| 6 运行快照 | 3 处审阅问题已修复提交，专项与真实执行器连接测试通过；修复复核中 |
 | 13 Runtime 命令路径 | 实现已提交且独立审阅通过；85 项专项测试通过，完整测试 8514 通过、3 失败；待任务 6 后接入干净依赖，保留完整测试的不确定性 |
-| 7 执行器资源与命令传输 | 资料传输与 Skill 投影并行实现，22 项专项测试已通过；完整接线待运行快照与 Runtime 集成 |
+| 7 执行器资源与命令传输 | 资料传输与 Skill 投影已提交并通过独立审阅，23 项测试通过；完整接线准备完成，待前置修复 |
 | 8 common 与执行权限 | 已完成入口梳理，待实施 |
-| 9 市场 API 与兼容 | 独立 API 已提交；多行配置修复后 82 项相关测试通过，待复核；生产接线待第 8 步 |
-| 10 紧凑市场界面 | 页面与布局已审阅；多行配置修复后 42 项测试与构建通过，正在复核；真实后端联调待第 9 步 |
+| 9 市场 API 与兼容 | 独立 API 及多行配置修复已通过审阅，82 项相关测试通过；生产接线待第 8 步 |
+| 10 紧凑市场界面 | 页面、布局与多行配置修复已通过审阅，42 项测试与构建通过；真实后端联调待第 9 步 |
 | 11 编译交付与完整验收 | 待端到端接线完成 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
@@ -290,13 +290,15 @@
 
 ## Task 7: 执行器协商、资源准备与通用传输
 
-**Files:** Create `src/executor/plugin-contract.ts`, `src/executor/plugin-resources.ts`; Modify `src/executor/link-server.ts`, `link-protocol.ts`, `executor-main.ts`, `native-cli-contract.ts`, `native-cli-forwarder.ts`, `native-cli-process.ts`, `native-cli-pump.ts`, `src/runtime/runtime-host.ts`；新增必要的插件 Skill 投影 helper；Test `tests/executor-plugins.test.ts`, `tests/executor-link-server.test.ts`, `tests/executor-process.test.ts`, `tests/personal-native-cli-e2e.test.ts`.
+**Files:** Create `src/executor/plugin-contract.ts`, `src/executor/plugin-resources.ts`; Modify `src/executor/link-server.ts`, `link-protocol.ts`, `link-channel.ts`, `executor-main.ts`, `native-cli-contract.ts`, `native-cli-forwarder.ts`, `native-cli-process.ts`, `native-cli-pump.ts`, `src/runtime/runtime-host.ts`；新增必要的插件 Skill 投影 helper；Modify `src/accounts/personal-tools/service.ts`、`control-store.ts`、`plugin-snapshots.ts`、`native-cli-host.ts` 以接入捕获的快照、独立回执记录和同一命令执行链路；Test `tests/executor-plugins.test.ts`, `tests/executor-link-server.test.ts`, `tests/executor-process.test.ts`, `tests/personal-native-cli-e2e.test.ts`.
 
 **Interfaces:**
 - `plugins.support({}) -> { resourceProtocol: 1; commandProtocol: 1 }`；`plugins.prepare({ preparationId, packages }) -> PluginPreparationReceipt[]`；使用现有 RPC 方向约定，父宿主请求执行器准备，命令从执行器请求父宿主。
 - `PluginResourceTransfer = { ref: PluginPackageRef; resourcesDigest: string; declaration: { skills: { id: PluginSkillId; description: string; entry: string; resources: string[] }[]; scripts: string[] }; files: { path: string; sha256: string; contentBase64: string }[]; skillIds: PluginSkillId[] }`，均严格校验。父宿主从已验证包构建声明，仅传可分发的 Skills/references/scripts，排除适配器、可执行依赖、凭据与私有路径，拒绝双重声明私有资产为资料来绕过限制。每次请求最多 64 包、总解码资料 16 MiB、单文件 1 MiB；超限明确失败，不部分宣称成功。
 - Consumes 任务 1 的 `PluginPreparationReceipt`；资料 digest 使用固定字段 JSON 的 SHA256，绑定按 ID 排序的声明（含 description、排序 resources/scripts）和按 path 排序的 path/sha256 文件清单。接收端由声明推导精确去重文件集合，并校验 skillIds 集合、归属、每文件内容与总 digest；父端只接受与可信预计算值匹配的完整无重复回执集合，并关联当前认证连接和 preparationId。包 digest 仍覆盖全部资产，不能混用，回执不授予命令权限。
 - 仅实现插件协议的双方 LinkChannel 实例显式设置 `maxQueuedWriteBytes: MAX_FRAME_BYTES + 4`；发送前核验真实编码后的请求帧不超过原 32 MiB body 上限。保留 64 包、总解码 16 MiB、单文件 1 MiB，严格 Base64，先完整验证再发布，不增加分块协议或扩大旧 schema。
+- 旧 strict dispatch 完全保持原状；新 strict plugin dispatch 同时带 `pluginPreparationId` 与有界 `pluginSnapshot` 公共投影（固定 refs/Skill IDs/binding IDs/aliases/receipts，不发送配置、账号数据或本机路径）。准备 ID 只在同一已认证连接解析，并复核确切预期资源；旧协议彻底省略两字段。回执另表按 request/plugin/固定选择与当前连接准备事实保存，不更新 immutable snapshot_json，不把历史回执当重连后的可用性。
+- 真实发送前大小校验可使用 `CallOptions.oversizeErrorCode` 的最小内部 opt-in：私有 request ID 分配后解析/编码实际 envelope，仅大小超限在发送前以 `plugin_preparation_too_large` 本地结束，不断开连接；非法 envelope、默认编码与所有原调用语义不变。
 - 当前 Runtime 可用独立 wrapper 投影：宿主生成 `SKILL.md` 的 id/name 为 `pluginId:skillName`，保留包声明 description 及原文校验所得触发元数据；原始 entry/references/scripts 按原路径原字节复制到 wrapper 的 `references/package/` 下，wrapper 指引按标准资源读取原正文。一个运行 discovery root 收纳全部投影，核对真实发现的限定 ID 与数量；用户/其他来源重名明确失败。Runtime 的投影冻结摘要和原包 resourcesDigest 分开，不改原插件正文来伪造摘要。
 - 消费 Task13 的 `hostProcessPath` 与实际 `runtime.host-process-path.v1` 能力，别名仅供 `run_command` 及其子进程/后台命令；session-only PTY 不宣称支持。路径端口从已验证 run/client/session 取得已物化且不可变的专用 shim 目录，运行等待/回复沿用，新运行不继承；final/取消/断链立即拒绝，文件保留到子进程关闭，避免删除后落入环境中的同名命令。不从模型 env/cwd 或临时修改 process.env 取得授权。
 - `PluginCommandRequest = { runRef: string; bindingId: string; argv: string[] }`；`plugins.execute` 返回现有 `NativeCliWireResult`。不允许 request 携带 userId、pluginId、路径、二进制或版本。argv 和输出沿用现有上限。
@@ -321,6 +323,8 @@
 
 **Interfaces:**
 - `pluginSkillIndex(snapshot: RunPluginSnapshot): readonly { name: PluginSkillId; description: string }[]`；`readRunPluginResource(snapshot: RunPluginSnapshot, skillId: PluginSkillId, relativePath: string): Promise<string|null>`，只读取经 preparation 确认的本轮资源。
+- 无认证命令插件：明确支持固定包声明 `auth: null`，与需要认证但捕获账号为空的插件区分。依据本轮不可变包决定认证方式；无认证 entry 的 accountGeneration 始终为 null。沿用同一安装授权、命令准入、准备回执、共享本机门槛、运行 consumer、claim/intent 与进程清理链路，不创建已连接账号，不用安装代次代替凭据代次，不因后续登录补全旧快照。必要的未连接 bookkeeping 行只满足既有 fence 关系，不是账号授权。
+- 在既有 exec intent 内增加明确无认证分支（null generation/accountHash）；旧 intent 缺少判别值仍按需要账号处理。command context/request 的凭据代次和 credentialRoot 可在该分支为 null，使用宿主创建的私有 invocation 工作目录，保留固定可执行文件、环境范围、隔离和正面关闭证明。认证/health/旧业务 operation 不放宽。为此本任务明确包括 `plugin-snapshots.ts`、`control-store.ts`、`native-cli-host.ts` 与 `src/plugins/command-host.ts` 的最小对应调整；无需新 manifest 字段、认证流程或执行器。
 - `pluginAwareness(snapshot: RunPluginSnapshot): PluginAwareness`；`PluginAwareness` 为安全 DTO：pluginId、安装/连接状态、documentsReady、命令 alias 或不可用原因，不含 root/digest/配置秘密。
 - `PluginCommandHost.execute(runRef: string, bindingId: string, argv: readonly string[], context: { signal: AbortSignal; deadlineAt: number|null }): Promise<NativeCliWireResult>`；可信服务先核对 runRef 的当前连接/原始父宿主归属，单独知道 runRef 或持久 snapshot 不构成能力。
 
@@ -336,6 +340,7 @@
 - [ ] **Step 3 — 替换资料供给。** Runtime coding 的全量 `#defaultProviderSkillRoots()` 注入改为本轮安装范围；Chat 的 `completeBuiltinChat` 同时提供 core builtin 和受限插件读取；现有 Agent 自选 Skills 列表不写入插件。保留 `pluginId:skillName` 的来源映射，不能用未限定名称静默替换。匿名普通对话无个人插件状态，Aerie/远端未确认资料时明确不可读/不可执行，不声称本机目录已部署。
 - Chat 的插件正文读取采用有界异步 reader 并传递取消；agent-run/self-context 的状态来自本轮快照，不再根据全局目录存在推断。guest 路径保留 core builtin 且无个人插件状态。固定群资源与发起人个人授权分开。除 nativeCli 外，旧 voxloom.personal-actions 的授权、执行、pre/post/replay、进程内和 HTTP 路径均在 hold/operation/driver 前验证同一捕获权限；不新增另一套业务动作目录。
 - [ ] **Step 4 — 接通调用并封闭兼容入口。** 父宿主解析 bindingId，核对 snapshot 的安装代次、账号 generation/身份、固定资产、当前权限和 `#nativeBridgeRefusal` 后才 claim/arm/spawn。`personal.nativeCli`、`personal.authorize`、`personal.execute` 及旧 HTTP 入口全部通过同一核验；旧运行无可证明安装授权则拒绝，不临时捕获新授权。状态刷新只更新状态，不补发命令。授权失败不走 PATH；已启动命令取消返回真实的 cancelled/cleanup_pending。
+- 无认证验收使用一个真实 registry/install/snapshot 和固定本机执行路径的 `auth: null` 命令包：无已连接账号且捕获代次保持 null 时监督执行成功；arm 前卸载零 spawn，重装不能恢复旧授权，确认关闭后清理 workspace/claim/引用。对照验证需要认证但原先捕获 null 的包在后来登录后仍拒绝，证明不是绕过账号检查。
 - [ ] **Step 5 — 验证绿灯。** 重跑 Step 2，加跑 `bun test tests/connected-account-awareness.test.ts tests/agent-awareness.test.ts tests/runtime-builtin-chat-protocol.test.ts tests/personal-native-cli.test.ts tests/personal-default-provider-skills.test.ts tests/host-skills-bundle.test.ts`；分别验证卸载、重装、断开、账户换代、全局升级、共享所有者不同、core builtin 仍可用。
 - [ ] **Step 6 — 提交本任务。** 暂存本任务文件/变更块；提交 `feat(plugins): supply common skills and enforce run grants`。
 
