@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import type { PersonalRequestAgent } from "../accounts/personal-tools/model.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { tenantRegistryFile } from "../chat/directory.ts";
@@ -23,6 +24,8 @@ export interface PersonalKnowledgeOptions {
   requestedKbIds: readonly string[];
   isLive: () => boolean;
   beforeAccess: () => void | Promise<void>;
+  /** Host verifies the original channel intake and its live sender binding. */
+  platformChannel?: (() => { installationId: string; connectionId: string; conversationId: string } | null) | undefined;
   entitlements?: (userId: string) => SharedKnowledgeProvision[];
 }
 interface Binding {
@@ -65,6 +68,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
   const { platformPaths, userId } = options;
   const agent = { ...options.agent };
   const requested = [...new Set(options.requestedKbIds)];
+  const platformAgent = agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID;
   if (requested.length === 0 || requested.length > 1000 || !requested.every(ref => parseKbRef(ref) !== null)) return deny();
   let closed = false, revoked = false;
   let server: KnowLoomScopeServerHandle | undefined, root: string | undefined;
@@ -88,29 +92,43 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         if (platform === null || owner === null) return deny("personal_knowledge_agent_unavailable");
         const accounts = platform.accounts();
         const authorizationVersion = accounts.authorizationVersion();
-        if (accounts.getUser(userId)?.enabled !== true || accounts.getUser(agent.ownerAccountId)?.enabled !== true) return deny("personal_knowledge_agent_unavailable");
-        if (userId !== agent.ownerAccountId && !accounts.agentsGrantedTo(userId).some(ref =>
+        if (accounts.getUser(userId)?.enabled !== true || (!platformAgent && accounts.getUser(agent.ownerAccountId)?.enabled !== true)) return deny("personal_knowledge_agent_unavailable");
+        if (!platformAgent && userId !== agent.ownerAccountId && !accounts.agentsGrantedTo(userId).some(ref =>
           ref.ownerAccountId === agent.ownerAccountId && ref.agentId === agent.agentId)) return deny("personal_knowledge_agent_unavailable");
         const captured = owner.getAgentRevision(agent.agentId, agent.revision), live = owner.getAgent(agent.agentId);
         if (captured === null || live === null || !captured.enabled || !live.enabled || captured.kind !== "local" || live.kind !== "local") return deny("personal_knowledge_agent_unavailable");
+        let channelVersion: unknown = null;
+        if (platformAgent) {
+          const channel = options.platformChannel?.();
+          if (!channel) return deny("personal_knowledge_agent_unavailable");
+          const installation = owner.getInstallation(channel.installationId), connection = owner.getConnection(channel.connectionId);
+          if (!connection?.enabled || connection.provider !== "dingtalk" || !installation?.enabled || installation.state !== "active"
+            || installation.provider !== "dingtalk" || installation.connectionId !== channel.connectionId || installation.conversationId !== channel.conversationId
+            || installation.agentId !== agent.agentId) return deny("personal_knowledge_agent_unavailable");
+          const installed = owner.resolveInstallationAgent(installation);
+          if (!installed?.enabled || installed.revision !== agent.revision || requested.some(ref => !installed.knowloomKbs.includes(ref))) return deny("personal_knowledge_binding_changed");
+          channelVersion = [installation.installationId, installation.revision, installation.bindingEpoch, connection.revision, connection.secretGeneration];
+        }
         if (requested.some(ref => !captured.knowloomKbs.includes(ref) || !live.knowloomKbs.includes(ref))) return deny("personal_knowledge_binding_changed");
         const groups = new Set(accounts.groupsOf(userId).map(group => group.groupId));
         const provisions = readProvisionsRoot(platformPaths.root).knowledge.filter(entry =>
           entry.groupIds.some(id => groups.has(id)) && accounts.getUser(entry.source.accountId)?.enabled === true);
         if (stamps() !== version || accounts.authorizationVersion() !== authorizationVersion
           || owner.getAgent(agent.agentId)?.revision !== live.revision) return deny();
-        return { version: JSON.stringify([version, authorizationVersion, live.revision]), fileVersion: version, provisions };
+        return { version: JSON.stringify([version, authorizationVersion, live.revision, channelVersion]), fileVersion: version, provisions };
       } finally { owner?.close(); platform?.close(); }
     };
     authority();
     const callerPaths = prepareAccountTenant(platformPaths, userId).paths;
     // CredentialStore.open adjusts permissions: reject links before that mutation.
     fileVersion(callerPaths.credentialsFile);
-    const credentials = CredentialStore.open(callerPaths.credentialsFile);
+    const sourcePaths = platformAgent ? platformPaths : callerPaths;
+    fileVersion(sourcePaths.credentialsFile);
+    const credentials = CredentialStore.open(sourcePaths.credentialsFile);
     const readSources = (): KnowLoomScopeSources => {
       let resolved: KnowLoomScopeSources;
-      try { resolved = resolveKnowLoomScopeSources(callerPaths, credentials); } catch { return deny("personal_knowledge_source_unavailable"); }
-      if (!options.entitlements) return resolved;
+      try { resolved = resolveKnowLoomScopeSources(sourcePaths, credentials); } catch { return deny("personal_knowledge_source_unavailable"); }
+      if (platformAgent || !options.entitlements) return resolved;
       const sources = new Map([...resolved.sources].filter(([id]) => !id.startsWith("p:")));
       for (const entry of options.entitlements(userId)) sources.set(`p:${entry.knowledgeId}`, {
         kind: "provisioned", label: entry.label, url: entry.url, token: entry.token, kbIds: [...entry.kbIds], version: resolved.version,
@@ -139,7 +157,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
     const bindings: Binding[] = requested.map(original => {
       const parsed = parseKbRef(original)!;
       let sourceId = parsed.sourceId;
-      if (sourceId === "self" && userId !== agent.ownerAccountId) {
+      if (sourceId === "self" && !platformAgent && userId !== agent.ownerAccountId) {
         const matching = initial.provisions.filter(entry => entry.source.accountId === agent.ownerAccountId && entry.kbIds.includes(parsed.kbId))
           .sort((a, b) => a.knowledgeId.localeCompare(b.knowledgeId));
         sourceId = matching.map(entry => `p:${entry.knowledgeId}`).find(id => {
@@ -151,7 +169,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         return { original, ref: original, sourceId, kbId: parsed.kbId, url: initialSources.self.url, token: initialSources.self.token };
       }
       if (sourceId.startsWith("u:")) {
-        if (userId !== agent.ownerAccountId) return deny("personal_knowledge_not_entitled");
+        if (!platformAgent && userId !== agent.ownerAccountId) return deny("personal_knowledge_not_entitled");
         const source = initialSources.sources.get(sourceId);
         if (!source || source.kind !== "user") return deny("personal_knowledge_source_unavailable");
         return { original, ref: original, sourceId, kbId: parsed.kbId, url: source.url, token: source.token };

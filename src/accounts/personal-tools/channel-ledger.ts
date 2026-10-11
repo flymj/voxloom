@@ -1249,6 +1249,16 @@ export class ChannelTaskLedger {
       return row ? intakeView(row) : null;
     });
   }
+  /** Host-only lookup also covers preparation before the coordinator settles admission. */
+  findKnowledgeIntake(source: { connectionScope: string; conversationId: string; messageId: string }, agent: { ownerAccountId: string; agentId: string; revision: number }): IntakeView | null {
+    return this.#read(() => {
+      const rows = this.#db.query<IntakeRow, [string, string, string, string, string, number]>(
+        `SELECT ${INTAKE_COLS} FROM intake WHERE provider='dingtalk' AND connection_scope=? AND conversation_id=? AND message_id=?
+          AND agent_owner_id=? AND agent_id=? AND agent_revision=? AND (state='claimed' OR outcome='task') LIMIT 2`)
+        .all(source.connectionScope, source.conversationId, source.messageId, agent.ownerAccountId, agent.agentId, agent.revision);
+      return rows.length === 1 ? intakeView(rows[0]!) : null;
+    });
+  }
   /** The `task` intake that admitted this request (null when none). */
   findIntakeByRequest(requestId: string): IntakeView | null {
     const id = uuid(requestId);

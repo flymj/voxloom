@@ -828,3 +828,18 @@ test("ingress robot identity is immutable on redelivery and older rows never inh
   expect(migrated.getIntake(legacy)?.ingressRobotCode).toBeNull();
   expect(migrated.listIntake({ limit: 10 })).toHaveLength(2);
 });
+
+
+test("knowledge admission lookup requires the exact claimed channel source and Agent revision", () => {
+  const l = ledger(tmp()), id = l.submitIntake(intake()).intakeId;
+  const view = l.getIntake(id)!;
+  const source = { connectionScope: view.connectionScope, conversationId: view.conversationId, messageId: view.messageId };
+  const agent = { ownerAccountId: view.agentOwnerId, agentId: view.agentId, revision: view.agentRevision };
+  expect(l.findKnowledgeIntake(source, agent)).toBeNull();
+  l.claimIntake("worker", { limit: 1, staleAfterMs: 60000 });
+  expect(l.findKnowledgeIntake(source, agent)?.intakeId).toBe(id);
+  expect(l.findKnowledgeIntake({ ...source, messageId: "other" }, agent)).toBeNull();
+  expect(l.findKnowledgeIntake(source, { ...agent, revision: agent.revision + 1 })).toBeNull();
+  l.settleIntake("worker", id, { outcome: "task", userId: randomUUID(), requestId: randomUUID() });
+  expect(l.findKnowledgeIntake(source, agent)?.intakeId).toBe(id);
+});

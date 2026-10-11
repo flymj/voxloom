@@ -109,7 +109,7 @@ export interface PersonalExecutionWiring {
   paths: VoxLoomPaths;
   /** Parent-owned KB authorization. Only its revocable run grant crosses the executor link. */
   knowledge?: (input: {
-    userId: string; agent: PersonalRequestAgent; requestedKbIds: readonly string[];
+    userId: string; agent: PersonalRequestAgent; source: PersonalRequestSource; requestedKbIds: readonly string[];
     isLive: () => boolean; beforeAccess: () => void | Promise<void>;
   }) => Promise<PersonalKnowledgeLease>;
   /**
@@ -1372,7 +1372,7 @@ export class PersonalToolsService implements PersonalHttpService {
         const prepare = this.#execution?.knowledge;
         if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
         tracked.knowledge = await prepare({
-          userId: tracked.userId, agent: request.agent, requestedKbIds: input.knowloomKbs!,
+          userId: tracked.userId, agent: request.agent, source: request.source, requestedKbIds: input.knowloomKbs!,
           isLive: () => !tracked.retired && tracked.final === null && !this.#revoked(tracked)
             && this.#isUserEnabled(tracked.userId) && link.isLive(),
           beforeAccess: async () => {
