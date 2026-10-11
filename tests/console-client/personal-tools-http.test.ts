@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startAdminConsole } from "../../src/admin/console-server.ts";
+import { startAdminConsole, type ExecutorConsoleOptions } from "../../src/admin/console-server.ts";
+import { ensureLlmProxy } from "../../src/admin/llm-proxy.ts";
+import { LinkChannel, bunLinkSocketHandlers } from "../../src/executor/link-channel.ts";
+import { z } from "zod";
 import { resolvePaths } from "../../src/config/paths.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { PersonalControlStore } from "../../src/accounts/personal-tools/control-store.ts";
@@ -16,7 +19,7 @@ import { removeAccountTestRoot } from "../helpers/plugin-account.ts";
 import { featureHarness } from "./support/feature-harness.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture() {
+async function fixture(options: { executor?: ExecutorConsoleOptions } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-client-http-"))); cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root, {}), registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const accounts = registry.accounts(), invitation = accounts.createInvitation({ maxUses: 2 });
@@ -26,7 +29,7 @@ async function fixture() {
   const tenant = Registry.open(join(tenantRoot, "registry.sqlite")); cleanups.push(() => tenant.close());
   const agent = tenant.createAgent({ displayName: "Personal assistant", modelId: "local:model", pzoneAccess: "off" });
   let workerCalls = 0;
-  const host = await startAdminConsole({ paths, port: 0, token: "temporary-test-operator", personalRehearsal: false, personalTaskPolicy: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), accountWorkers: { ensure: async () => { workerCalls++; throw new Error("Personal calls must stay in parent"); }, reconcile: async () => {}, close: async () => {} } }); cleanups.push(() => host.stop());
+  const host = await startAdminConsole({ paths, port: 0, token: "temporary-test-operator", personalRehearsal: false, ...options, personalTaskPolicy: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }), accountWorkers: { ensure: async () => { workerCalls++; throw new Error("Personal calls must stay in parent"); }, reconcile: async () => {}, close: async () => {} } }); cleanups.push(() => host.stop());
   const call = (session: typeof alice, path: string, options?: any) => fetch(host.origin + path, { method: options?.method || "GET", headers: { cookie: "voxloom_session=" + session.sessionToken, "x-voxloom-account-id": session.user.userId, origin: host.origin, "content-type": "application/json", ...options?.headers }, ...(options?.body === undefined ? {} : { body: JSON.stringify(options.body) }) });
   const request = (session: typeof alice) => async (path: string, options?: any) => { const reply = await call(session, path, options); if (!reply.ok) throw new Error("Private HTTP request rejected"); return reply.status === 204 ? undefined : await reply.json(); };
   return { root, accounts, alice, bob, host, agent, call, request, workerCalls: () => workerCalls };
@@ -52,11 +55,11 @@ test("bundled private list/detail reload real persisted owner request while fore
     const detail = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", f.request(f.alice), false, [id], f.alice.user.userId); await detail.page.refresh(); expect(detail.page.node.textContent).toContain("Private original request"); detail.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === "执行过程").click(); expect(detail.page.node.textContent).toContain(f.alice.user.userId); expect(detail.page.node.textContent).toContain("执行尚不可用"); /* no executor configured: admitted, unavailable */ expect(detail.page.node.textContent).not.toContain("执行已完成"); detail.dispose();
   }
   const foreign = await f.call(f.bob, path + "/" + id), missing = await f.call(f.bob, path + "/" + randomUUID()); expect(foreign.status).toBe(404); expect(missing.status).toBe(404); expect(await foreign.json()).toEqual(await missing.json());
-  const work = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", f.request(f.alice), false, [], f.alice.user.userId); await work.page.refresh(); expect(work.page.node.querySelectorAll(".account-row")).toHaveLength(2); expect(work.page.node.textContent).toContain("未连接"); expect(work.calls.every(c => !c.options?.method)).toBe(true); work.dispose();
+  const work = await featureHarness("./features/personal-account/working-accounts.ts", "createWorkingAccounts", f.request(f.alice), false, [], f.alice.user.userId); await work.page.refresh(); expect(work.page.node.querySelectorAll(".plugin-row")).toHaveLength(0); expect(work.page.node.textContent).toContain("尚未安装插件"); expect(work.calls.every(c => c.path === "/api/auth/v1/plugins" && !c.options?.method)).toBe(true); work.dispose();
 });
 
 /** Real parent composition; the package adapter has local input only and never starts a process or network login. */
-async function marketplaceFixture() {
+async function marketplaceFixture(options: { executor?: ExecutorConsoleOptions } = {}) {
   const keys = ["VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PERSONAL_REHEARSAL"] as const;
   const previous = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
@@ -64,7 +67,7 @@ async function marketplaceFixture() {
     const value = previous[index];
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }));
-  const f = await fixture();
+  const f = await fixture(options);
   const store = PersonalControlStore.open(f.root, { isUserEnabled: user => f.accounts.getUser(user)?.enabled === true });
   cleanups.push(() => store.close());
   const plugins = new PluginRegistry(store.plugins());
@@ -115,7 +118,7 @@ const PLUGINS = "/api/auth/v1/plugins";
 const PLUGIN_SESSIONS = "/api/auth/v1/plugin-auth-sessions";
 async function catalog(f: MarketplaceFixture, owner = f.alice): Promise<PluginCatalogItem[]> {
   const response = await f.call(owner, PLUGINS);
-  // The expected-red checkpoint must fail here on missing production composition, not in fixture setup.
+  // A missing production port must never masquerade as a successful empty marketplace.
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("no-store");
   return await response.json() as PluginCatalogItem[];
@@ -289,5 +292,85 @@ test("mounted marketplace retains exact removed binding metadata and permits che
   expect((await f.call(f.alice, `${PLUGINS}/fourth/account`, { method: "DELETE" })).status).toBe(200);
   expect(f.store.accounts(f.alice.user.userId).find(account => account.provider === "fourth")!.state).toBe("not_connected");
   expect(f.store.bindingPluginResources(f.alice.user.userId, "fourth", retained.account!.generation)).toBeNull();
+  expect(f.workerCalls()).toBe(0);
+});
+
+test("mounted parent shutdown drains active fourth-plugin authentication through the existing shared host", async () => {
+  const f = await marketplaceFixture();
+  const session = await startFourth(f);
+  expect(f.store.liveAuthSession(f.alice.user.userId, "fourth")?.sessionId).toBe(session.sessionId);
+  await f.host.stop();
+  expect(f.store.readAuthSession(f.alice.user.userId, session.sessionId).status).toBe("cancelled");
+  expect(f.store.hasUnreleasedProviderClaim(f.alice.user.userId, "fourth")).toBe(false);
+  expect(f.fourth.loginCount()).toBe(1);
+});
+
+test("mounted catalog probes real authenticated plugin support, retries failure and invalidates on reconnect and bridge changes", async () => {
+  const linkDir = realpathSync(mkdtempSync(join(tmpdir(), "marketplace-support-")));
+  chmodSync(linkDir, 0o750);
+  cleanups.push(() => removeAccountTestRoot(linkDir));
+  const secret = "marketplace-local-support-secret-0123456789", secretFile = join(linkDir, "secret");
+  writeFileSync(secretFile, secret, { mode: 0o600 });
+  const f = await marketplaceFixture({ executor: { mode: "local", linkDir, secretFile, linkGroupGid: process.getgid!() } });
+  f.accounts.setUserEnabled(f.bob.user.userId, false); // The existing native bridge requires exactly one enabled owner.
+  const proxy = ensureLlmProxy(f.root);
+  cleanups.push(() => proxy.stop());
+  let dispatches = 0;
+  async function connect(handler?: () => unknown) {
+    let channel!: LinkChannel;
+    const socket = await Bun.connect({ unix: join(linkDir, "executor.sock"), socket: bunLinkSocketHandlers(transport => {
+      channel = new LinkChannel({ side: "client", secret, transport });
+      if (handler) channel.register("plugins.support", { params: z.object({}).strict(), codes: ["plugin_unsupported"], handler });
+      channel.register("run.dispatch", { params: z.unknown(), codes: [], handler: () => { dispatches++; throw Error("No admission in catalog tests"); } });
+      return channel;
+    }) });
+    cleanups.push(() => { socket.end(); });
+    await channel.ready;
+    await Bun.sleep(5);
+    return channel;
+  }
+  const fourthSupport = async () => (await catalog(f)).find(item => item.id === "fourth")!.availability.execution;
+  const untilUnavailable = async () => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const support = await fourthSupport();
+      if (support.reason === "personal_executor_unavailable") return;
+      await Bun.sleep(5);
+    }
+    throw Error("Disconnected catalog retained plugin support");
+  };
+  expect(await fourthSupport()).toEqual({ supported: false, reason: "personal_executor_unavailable" });
+  let probes = 0;
+  const current = await connect(() => { probes++; return { resourceProtocol: 1, commandProtocol: 1 }; });
+  expect(await fourthSupport()).toEqual({ supported: true, reason: null });
+  expect(await fourthSupport()).toEqual({ supported: true, reason: null });
+  expect(probes).toBe(1);
+  f.accounts.setUserEnabled(f.bob.user.userId, true);
+  expect(await fourthSupport()).toEqual({ supported: false, reason: "native_cli_requires_single_user_local_mode" });
+  f.accounts.setUserEnabled(f.bob.user.userId, false);
+  expect(await fourthSupport()).toEqual({ supported: true, reason: null });
+  current.close();
+  await untilUnavailable();
+  const old = await connect();
+  expect(await fourthSupport()).toEqual({ supported: false, reason: "plugin_protocol_unsupported" });
+  old.close();
+  await untilUnavailable();
+  let refuse = true, attempts = 0;
+  const retrying = await connect(() => { attempts++; if (refuse) throw Error("plugin_unsupported"); return { resourceProtocol: 1, commandProtocol: 1 }; });
+  expect(await fourthSupport()).toEqual({ supported: false, reason: "plugin_support_unavailable" });
+  refuse = false;
+  expect(await fourthSupport()).toEqual({ supported: true, reason: null });
+  expect(attempts).toBeGreaterThan(1);
+  retrying.close();
+  await untilUnavailable();
+  const pending = Promise.withResolvers<unknown>();
+  let requested = false;
+  const held = await connect(() => { requested = true; return pending.promise; });
+  const reading = fourthSupport();
+  await until(() => requested);
+  held.close();
+  pending.resolve({ resourceProtocol: 1, commandProtocol: 1 });
+  expect((await reading).supported).toBe(false);
+  await untilUnavailable();
+  expect(dispatches).toBe(0);
   expect(f.workerCalls()).toBe(0);
 });

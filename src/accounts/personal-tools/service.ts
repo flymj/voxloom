@@ -9,6 +9,8 @@ import { taskImages } from "./task-images.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { createNativeAccountRuntime } from "./native-account-runtime.ts";
 import { NativeAccountLifecycle } from "./native-account-auth.ts";
+import { PersonalPluginService } from "./plugin-service.ts";
+import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -437,6 +439,7 @@ export interface ChannelChildAttention { taskId: string; agentName: string; dept
 
 export class PersonalToolsService implements PersonalHttpService {
   readonly #store: PersonalControlStore;
+  readonly #plugins: PersonalPluginService;
   readonly #resolveAgent: PersonalToolsServiceOptions["resolveAgent"];
   readonly #execution: PersonalExecutionWiring | null;
   readonly #runEventLog: RunEventLog;
@@ -532,6 +535,14 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#inProcess = this.#execution?.inProcessForTests ?? null;
     this.#executor = this.#execution?.executor ?? null;
     if (this.#inProcess !== null && this.#executor !== null) fail("INVALID_INPUT"); // exactly one execution path
+    this.#plugins = new PersonalPluginService(this.#store, {
+      accountHostFor: pluginId => {
+        const host = this.#nativeAccounts.get(pluginId)?.host ?? this.#dws?.host;
+        if (host === undefined) fail("UNAVAILABLE");
+        return host;
+      },
+      executionSupport: userId => this.#pluginExecutionSupport(userId),
+    });
     this.#inspection = this.#inProcess === null ? null : registerVoxPersonalInspection({
       readiness: (trusted, actionId) => this.#readiness(this.#byClient.get(trusted.clientRequestId), actionId),
     });
@@ -863,8 +874,37 @@ export class PersonalToolsService implements PersonalHttpService {
     return account.provider === "dws" && this.#dws ? { ...account, runtime: this.#dws.runtimeView() } : account;
   }
   pluginBootstrapStatus(): BuiltinBootstrapResult[] { return this.#pluginBootstrap.map(result => ({ ...result })); }
+  /** Marketplace and legacy URLs share this store and the existing provider-neutral account hosts. */
+  plugins(): PersonalPluginHttpService { return this.#plugins; }
+  async #pluginExecutionSupport(userId: string): Promise<{ supported: boolean; reason: string | null }> {
+    const unavailable = (reason: string) => ({ supported: false, reason });
+    const target = this.#target(userId);
+    if (target === "required") return unavailable(PERSONAL_DEDICATED_EXECUTOR_REQUIRED);
+    if (target === null) return unavailable(PERSONAL_EXECUTOR_UNAVAILABLE);
+    const gate = await this.#gate(target);
+    if (gate !== "open") return unavailable(gate);
+    const refusal = this.#nativeBridgeRefusal(userId, target);
+    if (refusal !== null) return unavailable(refusal);
+    const link = target.link();
+    if (link?.pluginSupport === undefined || link.probePluginSupport === undefined) return unavailable("plugin_protocol_unsupported");
+    try {
+      if (link.pluginSupport() === null) await link.probePluginSupport();
+    } catch { return unavailable("plugin_support_unavailable"); }
+    // Negotiation belongs to a live authenticated connection. A replacement target/session must prove its own support.
+    const currentTarget = this.#target(userId);
+    if (currentTarget === "required") return unavailable(PERSONAL_DEDICATED_EXECUTOR_REQUIRED);
+    if (currentTarget === null) return unavailable(PERSONAL_EXECUTOR_UNAVAILABLE);
+    const currentGate = await this.#gate(currentTarget);
+    if (currentGate !== "open") return unavailable(currentGate);
+    const currentRefusal = this.#nativeBridgeRefusal(userId, currentTarget);
+    if (currentRefusal !== null) return unavailable(currentRefusal);
+    const supported = currentTarget.link()?.pluginSupport?.() ?? null;
+    return supported === true ? { supported: true, reason: null }
+      : unavailable(supported === false ? "plugin_protocol_unsupported" : "plugin_support_pending");
+  }
   async accounts(userId: string): Promise<PersonalAccountView[]> {
-    const accounts = this.#store.accounts(userId).map((account) => this.#withRuntime(account))
+    const accounts = this.#store.accounts(userId).filter(account => account.provider === "a1" || account.provider === "github" || account.provider === "dws")
+      .map((account) => this.#withRuntime(account))
       .map((account) => this.#rehearsal ? { ...account, rehearsal: true as const } : account);
     const gate = await this.#gate(this.#target(userId));
     if (gate === "open") return accounts;
@@ -874,29 +914,37 @@ export class PersonalToolsService implements PersonalHttpService {
   #unavailable(userId: string): never { this.#store.accounts(userId); return fail("UNAVAILABLE"); }
   #lifecycle(userId: string, provider: PersonalProvider): DwsAccountLifecycle | NativeAccountLifecycle {
     const native = this.#nativeAccounts.get(provider); if (native) return native;
-    if (provider !== "dws" || this.#dws === null) return this.#unavailable(userId);
+    if (provider !== "dws") return fail("NOT_FOUND");
+    if (this.#dws === null) return this.#unavailable(userId);
     return this.#dws;
   }
   async authorize(userId: string, provider: PersonalProvider): Promise<PersonalAuthSessionView> {
-    return guarded(() => this.#lifecycle(userId, provider)).authorize(userId).catch(wrapUnexpected);
+    const lifecycle = guarded(() => this.#lifecycle(userId, provider));
+    const view = await this.#plugins.authorize(userId, provider).catch(wrapUnexpected);
+    return guarded(() => lifecycle.authSession(userId, view.sessionId));
   }
   async check(userId: string, provider: PersonalProvider): Promise<PersonalAccountView> {
-    return this.#withRuntime(await guarded(() => this.#lifecycle(userId, provider)).check(userId).catch(wrapUnexpected));
+    guarded(() => this.#lifecycle(userId, provider));
+    return this.#withRuntime(await this.#plugins.check(userId, provider).catch(wrapUnexpected));
   }
   async revoke(userId: string, provider: PersonalProvider): Promise<PersonalAccountView> {
-    return this.#withRuntime(await guarded(() => this.#lifecycle(userId, provider)).revoke(userId).catch(wrapUnexpected));
+    guarded(() => this.#lifecycle(userId, provider));
+    return this.#withRuntime(await this.#plugins.revoke(userId, provider).catch(wrapUnexpected));
   }
   /** Resolve the owner-bound session before selecting its native provider lifecycle. */
   async authSession(userId: string, sessionId: string): Promise<PersonalAuthSessionView> {
-    return guarded(() => this.#lifecycle(userId, this.#store.readAuthSession(userId, sessionId).provider).authSession(userId, sessionId));
+    const view = await this.#plugins.authSession(userId, sessionId).catch(wrapUnexpected);
+    return guarded(() => this.#lifecycle(userId, view.pluginId).authSession(userId, sessionId));
   }
   async callback(userId: string, sessionId: string, callbackUrl: string): Promise<PersonalAuthSessionView> {
     const provider = this.#store.readAuthSession(userId, sessionId).provider;
+    guarded(() => this.#lifecycle(userId, provider));
     const native = this.#nativeAccounts.get(provider); if (!native) return this.#unavailable(userId);
     return native.callback(userId, sessionId, callbackUrl).catch(wrapUnexpected);
   }
   async cancelAuth(userId: string, sessionId: string): Promise<void> {
-    await guarded(() => this.#lifecycle(userId, this.#store.readAuthSession(userId, sessionId).provider)).cancelAuth(userId, sessionId).catch(wrapUnexpected);
+    guarded(() => this.#lifecycle(userId, this.#store.readAuthSession(userId, sessionId).provider));
+    await this.#plugins.cancelAuth(userId, sessionId).catch(wrapUnexpected);
   }
 
   async createTask(userId: string, input: PersonalTaskCreateInput): Promise<PersonalTaskView> {

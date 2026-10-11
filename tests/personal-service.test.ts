@@ -1,22 +1,23 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import type { PersonalTaskPolicy } from "../src/accounts/personal-tools/model.ts";
+import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
 
 const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
-function fixture() {
+function fixture(rehearsal = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-service-")));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => removeAccountTestRoot(root));
   const disabled = new Set<string>();
   let policy: PersonalTaskPolicy | null = { revision: 1, catalogRevision: 1, actionIds: ["dws.todo.self.create"] };
-  const options = { platformRoot: root, isUserEnabled: (id: string) => !disabled.has(id), resolveAgent: () => policy };
+  const options = { platformRoot: root, rehearsal, isUserEnabled: (id: string) => !disabled.has(id), resolveAgent: () => policy };
   const service = new PersonalToolsService(options);
   cleanups.push(() => service.close());
   const input = { agent: { ownerAccountId: A, agentId: "assistant", revision: 3 }, input: "Private exact input.\n\t", idempotencyKey: randomUUID() };
@@ -59,20 +60,22 @@ test("service rejects changed admission or policy and unavailable policy before 
   expect(await f.service.tasks(A, 100)).toHaveLength(1);
 });
 
-test("disabled caller never admits and unsupported operations preserve cached states", async () => {
-  const f = fixture(); const task = await f.service.createTask(A, f.input);
-  // Synthetic owned session: these checks concern an unsupported provider lifecycle,
+test("disabled caller never admits and unavailable rehearsal account hosts preserve cached states", async () => {
+  const f = fixture(true); const task = await f.service.createTask(A, f.input);
+  // Rehearsal explicitly omits account hosts. The real installed package permits an owned stored session,
   // while an unknown or another caller's session is refused before provider routing.
   const sessions = PersonalControlStore.open(f.root, { isUserEnabled: f.options.isUserEnabled });
   let sessionId: string;
-  try { sessionId = sessions.reserveAuthSession(A, "dws", 60_000).session.sessionId; }
+  try { installAccountTestPlugin(sessions, A, "dws"); sessionId = sessions.reserveAuthSession(A, "dws", 60_000).session.sessionId; }
   finally { sessions.close(); }
   const before = await f.service.accounts(A);
   for (const effect of [() => f.service.authorize(A, "dws"), () => f.service.check(A, "dws"), () => f.service.revoke(A, "dws"),
     () => f.service.authSession(A, sessionId), () => f.service.callback(A, sessionId, "https://callback.invalid/"), () => f.service.cancelAuth(A, sessionId),
-    () => f.service.resumeTask(A, task.request.requestId, 1), () => f.service.decideApproval(A, task.request.requestId, randomUUID(), 1, "approve")]) {
+    () => f.service.decideApproval(A, task.request.requestId, randomUUID(), 1, "approve")]) {
     await expect(effect()).rejects.toMatchObject({ code: "UNAVAILABLE" });
   }
+  // Rehearsal tasks never wait for an account, so resumption is an explicit state conflict.
+  await expect(f.service.resumeTask(A, task.request.requestId, 1)).rejects.toMatchObject({ code: "CONFLICT" });
   for (const [user, id] of [[A, randomUUID()], [B, sessionId], [B, randomUUID()]] as const) {
     await expect(f.service.authSession(user, id)).rejects.toMatchObject({ code: "NOT_FOUND" });
     await expect(f.service.callback(user, id, "https://callback.invalid/")).rejects.toMatchObject({ code: "NOT_FOUND" });
@@ -93,6 +96,7 @@ test("disabled caller never admits and unsupported operations preserve cached st
 test("approval listing is bounded and owner-private with frozen review projection", async () => {
   const f = fixture();
   const store = PersonalControlStore.open(f.root, { isUserEnabled: f.options.isUserEnabled }); cleanups.push(() => store.close());
+  installAccountTestPlugin(store, A, "dws");
   const claim = store.claimProvider(A, "dws", "auth"); const attempt = randomUUID();
   const candidate = store.beginCandidate(claim, attempt);
   store.activateCandidate(claim, attempt, candidate.generation, { subjectId: "caller-a", displayName: "A", organizationId: null }, [{ id: "dws", ready: true, reason: null }]); store.releaseClaim(claim);
