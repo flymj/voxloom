@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../config/account-integrations.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { SHARED_SKILL_ROOTS_ENV } from "../config/skill-roots.ts";
 import { LOCAL_EXECUTION_ENV, resolveLocalExecution } from "../config/local-execution.ts";
 import {
   accountProvisionsDigest,
@@ -16,6 +17,7 @@ import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts"
 import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
 import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
+import { platformSharedSkillRoots, sharedSkillRootsSnapshot } from "./shared-skill-roots.ts";
 import {
   accountWorkerCommand,
   accountWorkerEnvironment,
@@ -82,6 +84,7 @@ interface Worker {
   readyAt: number | null;
   integrationDigest: string | null;
   provisionsDigest: string | null;
+  sharedSkillRoots: string | null;
   reconfiguring: boolean;
   privateTask: PrivateTaskParentLink | null;
   privateStreams: ReturnType<typeof createRootStreamPort> | null;
@@ -154,7 +157,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
   readonly #knowledge: ((accountId: string) => SharedKnowledgeProvision[]) | null;
   readonly #ledger: (() => ChannelTaskLedger | null) | null;
   readonly #workers = new Map<string, Worker>();
-  readonly #failures = new Map<string, { count: number; retryAt: number; integrationDigest: string | null }>();
+  readonly #failures = new Map<string, { count: number; retryAt: number; integrationDigest: string | null; sharedSkillRoots: string | null }>();
   #closed = false;
   #closing: Promise<void> | null = null;
   #reconciling: Promise<void> | null = null;
@@ -199,10 +202,13 @@ export class AccountWorkerManager implements AccountWorkerPool {
     }
     if (worker && await this.#reloadIntegrations(worker)) return this.ensure(userId);
     if (worker && await this.#reloadProvisions(worker)) return this.ensure(userId);
+    if (worker && await this.#reloadSharedSkillRoots(worker)) return this.ensure(userId);
     if (!worker) {
       const failure = this.#failures.get(userId);
       if (failure?.integrationDigest !== null && failure?.integrationDigest !== undefined &&
           failure.integrationDigest !== this.#integrationDigest(userId)) this.#failures.delete(userId);
+      if (failure?.sharedSkillRoots !== null && failure?.sharedSkillRoots !== undefined &&
+          failure.sharedSkillRoots !== sharedSkillRootsSnapshot(this.#paths.root)) this.#failures.delete(userId);
       if ((this.#failures.get(userId)?.retryAt ?? 0) > Date.now()) {
         throw new Error("Account worker unavailable; retry later");
       }
@@ -211,7 +217,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         userId, ready: Promise.withResolvers<AccountWorkerHandle>(), handle: null, child: null,
         relay: { message: null, disconnect: null, exit: null }, timer: null, drain: null,
         stopped: false, stop: null, readyAt: null, integrationDigest: null,
-        provisionsDigest: null, reconfiguring: false, privateTask: null, privateStreams: null,
+        provisionsDigest: null, sharedSkillRoots: null, reconfiguring: false, privateTask: null, privateStreams: null,
       };
       this.#workers.set(userId, worker);
       void worker.ready.promise.catch(() => {});
@@ -232,6 +238,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     if (worker.stopped) throw new Error("Account worker unavailable; retry later");
     if (await this.#reloadIntegrations(worker)) return this.ensure(userId);
     if (await this.#reloadProvisions(worker)) return this.ensure(userId);
+    if (await this.#reloadSharedSkillRoots(worker)) return this.ensure(userId);
     if (!this.#enabled(userId) || this.#closed || worker.stopped) return this.ensure(userId);
     return result;
   }
@@ -265,6 +272,13 @@ export class AccountWorkerManager implements AccountWorkerPool {
     }
     catch { return false; }
     if (digest === worker.provisionsDigest) return false;
+    await this.#reconfigure(worker);
+    return true;
+  }
+
+  async #reloadSharedSkillRoots(worker: Worker): Promise<boolean> {
+    if (worker.sharedSkillRoots === null) return false;
+    if (worker.sharedSkillRoots === sharedSkillRootsSnapshot(this.#paths.root)) return worker.reconfiguring;
     await this.#reconfigure(worker);
     return true;
   }
@@ -368,7 +382,13 @@ export class AccountWorkerManager implements AccountWorkerPool {
           },
         });
       }
-      const environment = accountWorkerEnvironment(layout);
+      const sharedSkillRoots = platformSharedSkillRoots(this.#paths.root);
+      const environment = accountWorkerEnvironment(layout, { sharedSkillRoots });
+      worker.sharedSkillRoots = environment[SHARED_SKILL_ROOTS_ENV]!;
+      if (worker.sharedSkillRoots !== sharedSkillRootsSnapshot(this.#paths.root)) {
+        void this.#reconfigure(worker);
+        return;
+      }
       if (this.#chatOnly) environment.VOXLOOM_CHAT_WORKER = "1";
       // A worker is never more permissive than this process.
       if (this.#localExecutionDisabled) environment[LOCAL_EXECUTION_ENV] = "disabled";
@@ -397,7 +417,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         return;
       }
       worker.child = this.#spawn({
-        cmd: accountWorkerCommand(layout, this.#kind), cwd: layout.root, env: environment,
+        cmd: accountWorkerCommand(layout, this.#kind, { sharedSkillRoots }), cwd: layout.root, env: environment,
         stdin: "ignore", stdout: "ignore", stderr: "pipe", detached: process.platform !== "win32",
         // Bun can invoke callbacks before returning the child handle; cleanup must await that handle.
         ipc: (message) => queueMicrotask(() => relay.message?.(message)),
@@ -417,7 +437,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
     if (worker.stopped) return;
     const stable = worker.readyAt !== null && Date.now() - worker.readyAt >= STABLE_MS;
     const count = Math.min(stable ? 1 : (this.#failures.get(worker.userId)?.count ?? 0) + 1, 8);
-    this.#failures.set(worker.userId, { count, retryAt: Date.now() + Math.min(250 * 2 ** (count - 1), 30_000), integrationDigest: worker.integrationDigest });
+    this.#failures.set(worker.userId, { count, retryAt: Date.now() + Math.min(250 * 2 ** (count - 1), 30_000), integrationDigest: worker.integrationDigest, sharedSkillRoots: worker.sharedSkillRoots });
     void this.#stop(worker, message);
   }
 

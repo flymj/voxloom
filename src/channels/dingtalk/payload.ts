@@ -243,6 +243,10 @@ export function normalizeDingTalkCallback(
     senderId: requiredString(payload.senderStaffId ?? payload.senderId, "senderId"),
     senderDisplayName: optionalString(payload.senderNick),
     ...senderIdentity(payload),
+    ...(identity === undefined ? {} : {
+      recipientClientId: requiredString(identity.clientId, "recipientClientId"),
+      recipientRobotCode: requiredString(identity.robotCode, "recipientRobotCode"),
+    }),
     mentioned: payload.isInAtList === true,
     messageType: message.messageType,
     text,

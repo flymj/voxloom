@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 
 import type { VoxLoomPaths } from "./paths.ts";
-import { assertSkillRoots } from "./skill-roots.ts";
+import { assertSkillRoots, type SkillRootValidationOptions } from "./skill-roots.ts";
 
 export const DEFAULT_KNOWLOOM_MCP_URL = "http://127.0.0.1:8100/mcp/";
 export const DEFAULT_CODING_BRIEF_TIMEOUT_MS = 30_000;
@@ -130,8 +130,8 @@ const settingsSchema = z
         "knowledge source ids must be unique",
       ),
     /**
-     * Extra Skill source roots offered to every Agent's Skill picker (as `cfg-<id>`). Paths are validated on write
-     * (see skill-roots.ts) and re-validated by the catalog on every use.
+     * Shared Skill source roots offered to every Agent in this settings scope (as `cfg-<id>`). Account workers
+     * permit only their own projects tree; platform settings permit external roots. Revalidated on every use.
      */
     skillRoots: z
       .array(skillRootSchema)
@@ -215,6 +215,7 @@ export function writeSettings(
     /** Partial: only the named limit changes. */
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   },
+  options: SkillRootValidationOptions = {},
 ): VoxLoomSettings {
   const current = readSettings(paths);
   const next: VoxLoomSettings = { ...current };
@@ -257,7 +258,7 @@ export function writeSettings(
   if (patch.skillRoots !== undefined) {
     // Replaces the whole list. Throws SkillRootError (code + row index) before anything is written.
     const roots = z.array(skillRootSchema).max(MAX_SKILL_ROOTS).parse(patch.skillRoots);
-    assertSkillRoots(paths.root, roots);
+    assertSkillRoots(paths.root, roots, options);
     next.skillRoots = roots;
   }
   const validated = settingsSchema.parse(next);

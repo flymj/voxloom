@@ -26,7 +26,7 @@ import {
 } from "../src/accounts/tenant-layout.ts";
 import { BUILD_INFO } from "../src/build-info.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { readSettings } from "../src/config/settings.ts";
+import { readSettings, writeSettings } from "../src/config/settings.ts";
 
 const FIRST = "11111111-1111-4111-8111-111111111111";
 const SECOND = "22222222-2222-4222-8222-222222222222";
@@ -165,6 +165,7 @@ test("whitelists the worker environment and ignores inherited path and secret ov
     "VOXLOOM_DATA_DIR", "VOXLOOM_CODING_EXECUTOR", "VOXLOOM_AERIE_DATA_DIR", "VOXLOOM_AERIE_BINARY",
     "VOXLOOM_QCA_ENDPOINT", "AERIE_DATA_DIR", "AERIE_RECORDING_DIR", "VOXLOOM_RECORDING_DIR",
     "VOXLOOM_ACCOUNT_TOKEN", "VOXLOOM_PLATFORM_ROOT", "VOXLOOM_ACCOUNT_WORKER", "VOXLOOM_ACCOUNT_ID",
+    "VOXLOOM_SHARED_SKILL_ROOTS",
     "VOXLOOM_KNOWLOOM_SUPERVISE_URL", "VOXLOOM_KNOWLOOM_SUPERVISE_TOKEN", "KNOWLOOM_SUPERVISE_TOKEN",
     "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR", "TMP", "TEMP",
   ].map((key) => [key, `sentinel-secret-${key}`]));
@@ -185,6 +186,7 @@ test("whitelists the worker environment and ignores inherited path and secret ov
       VOXLOOM_ACCOUNT_WORKER: "1",
       VOXLOOM_ACCOUNT_ID: FIRST,
       VOXLOOM_PLATFORM_ROOT: layout.platformRoot,
+      VOXLOOM_SHARED_SKILL_ROOTS: "[]",
     });
     expect(Object.values(environment).some((value) => value.includes("sentinel-secret"))).toBe(false);
     expect(resolvePaths(layout.root, environment)).toEqual(layout.paths);
@@ -291,6 +293,38 @@ sandboxTest("allows own data but denies arbitrary outside coding paths and other
   for (const file of [...protectedFiles, prefixFile]) expect(readFileSync(file, "utf8")).toBe("protected");
   expect(existsSync(join(platformRoot, "new.txt"))).toBe(false);
   expect(existsSync(join(other.root, "new.txt"))).toBe(false);
+});
+
+sandboxTest("approved shared Skill directories are readable and readonly without exposing platform settings or sibling paths", () => {
+  const { paths, outside, platformRoot } = fixture();
+  const shared = join(outside, "approved"), sibling = join(outside, "sibling");
+  mkdirSync(shared); mkdirSync(sibling);
+  const source = join(shared, "SKILL.md"), denied = join(sibling, "secret.txt");
+  writeFileSync(source, "approved"); writeFileSync(denied, "private");
+  const roots = [{ id: "shared", label: "Shared", path: shared }];
+  writeSettings(paths, { skillRoots: roots, knowloomMcpUrl: "https://private-platform.invalid" });
+  const layout = prepareAccountTenant(paths, FIRST);
+  const environment = accountWorkerEnvironment(layout);
+  expect(JSON.parse(environment.VOXLOOM_SHARED_SKILL_ROOTS!)).toEqual(roots);
+  expect(JSON.stringify(environment)).not.toContain("private-platform.invalid");
+  const result = sandboxRun(layout, process.execPath, ["-e", `
+    const fs = require('node:fs'), denied = [];
+    const source = ${JSON.stringify(source)};
+    const value = fs.readFileSync(source, 'utf8');
+    for (const action of [() => fs.writeFileSync(source, 'clobbered'),
+      () => fs.writeFileSync(${JSON.stringify(join(shared, "new.txt"))}, 'new'),
+      () => fs.readFileSync(${JSON.stringify(denied)}),
+      () => fs.readFileSync(${JSON.stringify(join(platformRoot, "settings.json"))})]) {
+      try { action(); denied.push(false); } catch (error) { denied.push(['ENOENT', 'EPERM', 'EACCES', 'EROFS'].includes(error.code)); }
+    }
+    console.log(JSON.stringify({value, denied}));
+  `]);
+  expect(result.error).toBeUndefined(); expect(result.status).toBe(0); expect(result.stderr).toBe("");
+  expect(JSON.parse(result.stdout)).toEqual({ value: "approved", denied: [true, true, true, true] });
+  expect(readFileSync(source, "utf8")).toBe("approved");
+  writeSettings(paths, { skillRoots: [] });
+  const revoked = sandboxRun(layout, process.execPath, ["-e", `try { require('node:fs').readFileSync(${JSON.stringify(source)}); process.exit(1); } catch { process.exit(0); }`]);
+  expect(revoked.error).toBeUndefined(); expect(revoked.status).toBe(0);
 });
 
 sandboxTest("blocks outside-process environment inspection and signaling while allowing child control", async () => {

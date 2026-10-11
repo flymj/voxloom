@@ -28,7 +28,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 10;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 11;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -66,6 +66,8 @@ export interface SubmitIntakeInput {
   resultRobotNote?: ResultRobotNote | null;
   /** Stamped by the process that took the message: it had resolved `localExecution` as disabled at its own start. First write wins. */
   ingressIsolated?: boolean;
+  /** Robot identity captured by the authenticated channel adapter at ingress. First write wins. */
+  ingressRobotCode?: string;
 }
 export const RESULT_ROBOT_NOTES = ["robot_ambiguous", "robot_unknown"] as const;
 export type ResultRobotNote = typeof RESULT_ROBOT_NOTES[number];
@@ -99,6 +101,8 @@ export interface IntakeView {
   resultRobot: { robotId: string; bindingId: string } | null;
   resultRobotNote: ResultRobotNote | null;
   ingressIsolated: boolean;
+  /** Legacy rows have no trusted bot snapshot and cannot receive proactive registration DMs. */
+  ingressRobotCode?: string | null;
 }
 export interface ClaimedIntake extends IntakeView { text: string; images?: readonly RuntimeImageAttachment[] }
 export interface SettleIntakeInput { outcome: IntakeOutcome; reason?: string; userId?: string; requestId?: string; expiresAt?: number }
@@ -289,6 +293,7 @@ CREATE TABLE intake (
   result_robot_binding_id TEXT,
   result_robot_note TEXT,
   ingress_isolated INTEGER NOT NULL DEFAULT 0,
+  ingress_robot_code TEXT,
   knowledge_tainted_at INTEGER
 ) STRICT;
 CREATE INDEX intake_state_received ON intake(state, received_at);
@@ -427,6 +432,7 @@ function migrateLegacySchema(db: Database): void {
   const intakeColumns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(intake)").all().map(row => row.name));
   for (const column of RESULT_ROBOT_COLUMNS) if (!intakeColumns.has(column)) db.exec(`ALTER TABLE intake ADD COLUMN ${column} TEXT;`);
   if (!intakeColumns.has("ingress_isolated")) db.exec(INGRESS_ISOLATED_MIGRATION);
+  if (!intakeColumns.has("ingress_robot_code")) db.exec("ALTER TABLE intake ADD COLUMN ingress_robot_code TEXT;");
   if (!intakeColumns.has("images_json")) db.exec("ALTER TABLE intake ADD COLUMN images_json TEXT;");
   if (!intakeColumns.has("knowledge_tainted_at")) db.exec("ALTER TABLE intake ADD COLUMN knowledge_tainted_at INTEGER;");
   if (!tables.has("stream_record")) db.exec(STREAM_RECORD_MIGRATION);
@@ -476,6 +482,7 @@ interface IntakeRow {
   user_id: string | null; request_id: string | null; received_at: number; updated_at: number; expires_at: number | null;
   result_robot_id: string | null; result_robot_binding_id: string | null; result_robot_note: ResultRobotNote | null;
   ingress_isolated: number;
+  ingress_robot_code: string | null;
 }
 interface OutboxRow {
   delivery_id: string; intake_id: string; request_id: string | null; seq: number; dedupe_key: string; kind: DeliveryKind;
@@ -514,6 +521,7 @@ function intakeView(r: IntakeRow): IntakeView {
     resultRobot: r.result_robot_id !== null && r.result_robot_binding_id !== null ? { robotId: r.result_robot_id, bindingId: r.result_robot_binding_id } : null,
     resultRobotNote: r.result_robot_note,
     ingressIsolated: r.ingress_isolated === 1,
+    ingressRobotCode: r.ingress_robot_code,
   };
 }
 function deliveryView(r: OutboxRow): DeliveryView {
@@ -540,7 +548,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated";
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code";
 const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at";
 
 function guarded<T>(fn: () => T): T {
@@ -652,7 +660,7 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated"]);
+      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode"]);
     const provider = oneOf(i.provider, PROVIDERS);
     const who = sender(i.sender);
     const row = {
@@ -670,6 +678,7 @@ export class ChannelTaskLedger {
     if (resultRobot !== null && robotNote !== null) fail("INVALID_INPUT");
     if (i.ingressIsolated !== undefined && typeof i.ingressIsolated !== "boolean") fail("INVALID_INPUT");
     const ingressIsolated = i.ingressIsolated === true ? 1 : 0;
+    const ingressRobotCode = i.ingressRobotCode === undefined ? null : ident(i.ingressRobotCode);
     const scope = connectionScope(provider, who);
     const sourceKey = JSON.stringify([provider, scope, row.conversation, row.message, row.owner, row.agent]);
     const bodyDigest = digest(imagesJson === null ? body : JSON.stringify([body, images]));
@@ -688,11 +697,11 @@ export class ChannelTaskLedger {
       const intakeId = randomUUID();
       this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
         conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
-        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)`).run(
+        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)`).run(
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
-        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated);
+        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode);
       return { intakeId, created: true };
     });
   }
@@ -737,6 +746,17 @@ export class ChannelTaskLedger {
       if (row.state !== "claimed") fail("CONFLICT");
       this.#db.query(`UPDATE intake SET state='settled',body=NULL,images_json=NULL,outcome=?,reason=?,user_id=?,request_id=?,expires_at=?,updated_at=? WHERE intake_id=?`)
         .run(v.outcome, v.reason, v.userId, v.requestId, v.expiresAt, now, id);
+    });
+  }
+
+  /** Commit a host-decided answer, registration notice and outcome together. Nested writes use SQLite savepoints. */
+  settleIntakeWithDeliveries(owner: string, intakeId: string, result: SettleIntakeInput, deliveries: readonly Omit<EnqueueDeliveryInput, "intakeId">[]): void {
+    this.#tx(() => {
+      for (const delivery of deliveries) this.enqueueDelivery({ ...delivery, intakeId });
+      if (result.outcome === "pending_binding") {
+        if (result.expiresAt === undefined || result.userId !== undefined || result.requestId !== undefined || result.reason !== undefined) fail("INVALID_INPUT");
+        this.parkIntake(owner, intakeId, { expiresAt: result.expiresAt });
+      } else this.settleIntake(owner, intakeId, result);
     });
   }
 
@@ -1252,6 +1272,15 @@ export class ChannelTaskLedger {
   listDeliveries(options: { intakeId: string }): DeliveryView[] {
     const id = uuid(obj(options, ["intakeId"]).intakeId);
     return this.#read(() => this.#db.query<OutboxRow, [string]>(`SELECT ${OUTBOX_COLS} FROM outbox WHERE intake_id=? ORDER BY seq`).all(id).map(deliveryView));
+  }
+  /** Only terminal registration DMs without a group receipt. Read all ages, so restarts and busy groups cannot lose one. */
+  pendingRegistrationReceipts(limit: number): Array<{ intakeId: string; sent: boolean }> {
+    const bound = int(limit, 1, 1000);
+    return this.#read(() => this.#db.query<{ intake_id: string; state: string }, [number]>(`
+      SELECT d.intake_id, d.state FROM outbox d JOIN intake i ON i.intake_id=d.intake_id
+      WHERE d.dedupe_key='registration_help:private' AND d.state IN ('sent','failed') AND i.conversation_kind='group'
+        AND NOT EXISTS (SELECT 1 FROM outbox receipt WHERE receipt.intake_id=d.intake_id AND receipt.dedupe_key='registration_help:receipt')
+      ORDER BY d.created_at, d.rowid LIMIT ?`).all(bound).map(row => ({ intakeId: row.intake_id, sent: row.state === "sent" })));
   }
   /** The most recent settled intake rows (up to 20, newest first) for exactly this sender, conversation and Agent. */
   findOpenIntakeBySender(input: FindSenderInput): IntakeView[] {

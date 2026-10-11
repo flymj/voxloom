@@ -54,7 +54,7 @@ async function fixture(kind: "serve" | "console" = "serve", chatOnly = false) {
   admin.setInstallationTaskMode(inst.installationId, "private_task", inst.revision);
   workspaces.close(); registry.close();
   const input = { provider: "dingtalk", hostAccountId: id, connectionId: "c1", installationId: inst.installationId, conversationId: "g1", conversationKind: "group", messageId: "m1",
-    sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "s1", displayName: "Ada" }, agentOwnerId: id, agentId: agent.agentId, agentRevision: 1, text: "hi" };
+    ingressRobotCode: "robot", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "s1", displayName: "Ada" }, agentOwnerId: id, agentId: agent.agentId, agentRevision: 1, text: "hi" };
   const tick = () => new Promise<void>(r => setTimeout(r, 20));
   return { id, child, ledger, manager, input, tick };
 }

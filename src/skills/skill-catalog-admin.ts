@@ -5,7 +5,7 @@ import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { skillRootFailure } from "../config/skill-roots.ts";
+import { readSharedSkillRoots, skillRootFailure } from "../config/skill-roots.ts";
 import { readSettings } from "../config/settings.ts";
 import { agentCreateObjectSchema, agentCreateSchema, agentSkillRefSchema, idSchema, type AgentCreateInput, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import { RevisionConflictError, type Registry } from "../storage/registry.ts";
@@ -149,7 +149,8 @@ export class AgentSkillCatalogAdmin {
     if (!this.#accountWorker && isAbsolute(home)) roots.push({ id: "home", label: "Home", path: home });
     for (const root of this.#configuredRoots()) {
       // A configured root that no longer validates is skipped here (so browse/scan/apply deny it) and reported by roots().
-      if (root.failure === null && !seen.has(root.path) && this.#allowed(agentId, root.path)) {
+      // Keep configured IDs usable even when they alias a builtin such as the account's projects root.
+      if (root.failure === null && this.#allowed(agentId, root.path)) {
         seen.add(root.path);
         roots.push({ id: root.id, label: root.label, path: root.path });
       }
@@ -157,12 +158,16 @@ export class AgentSkillCatalogAdmin {
     return roots;
   }
 
-  /** Read on every call so the administrator's edits apply without a restart. Account workers never use platform-wide roots. */
+  /** Workers combine the approved parent projection with legacy own roots; never read platform settings. */
   #configuredRoots(): Array<{ id: string; label: string; path: string; failure: string | null }> {
-    if (this.#accountWorker) return [];
-    let configured: ReturnType<typeof readSettings>["skillRoots"];
-    try { configured = readSettings(this.#paths).skillRoots; } catch { return []; }
-    return configured.map(root => ({ id: `cfg-${root.id}`, label: root.label, path: root.path, failure: skillRootFailure(this.#paths.root, root.path) }));
+    let configured: ReturnType<typeof readSettings>["skillRoots"] = [];
+    try { configured = readSettings(this.#paths).skillRoots; } catch { /* a bad tenant file cannot hide approved shared sources */ }
+    const shared = this.#accountWorker ? readSharedSkillRoots() : [];
+    const sharedPaths = new Set(shared.map(root => root.path));
+    return [
+      ...shared.map(root => ({ id: `shared-${root.id}`, label: root.label, path: root.path, failure: null })),
+      ...configured.filter(root => !sharedPaths.has(root.path)).map(root => ({ id: `cfg-${root.id}`, label: root.label, path: root.path, failure: skillRootFailure(this.#paths.root, root.path, { accountWorker: this.#accountWorker, sharedRoot: true }) })),
+    ];
   }
 
   #catalog(agentId: string): SkillCatalogService {
@@ -208,7 +213,7 @@ export class AgentSkillCatalogAdmin {
       .some(privatePath => inside(resolve(privatePath), path))) return false;
     const exception = inside(join(resolve(paths.root), "agents", agentId.toLowerCase(), "skill-sources"), path) ||
       inside(join(resolve(paths.root), "projects"), path);
-    if (this.#accountWorker) return exception;
+    if (this.#accountWorker) return exception || readSharedSkillRoots().some(root => inside(root.path, path));
     const platform = process.env.VOXLOOM_PLATFORM_ROOT;
     if (platform && inside(resolve(platform), path) && !exception) return false;
     return !inside(resolve(paths.root), path) || exception;

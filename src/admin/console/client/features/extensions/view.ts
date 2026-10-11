@@ -1,51 +1,103 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button as domButton, el, field, note, sectionHeading, select, status } from "../../ui/dom.ts";
+import { button as domButton, el, input, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
 import { isConflict, parseAgents, parseCatalog, parseRef, parseRemoved, sameRefs, type Catalog, type SkillAgent, type SkillRef } from "./model.ts";
-import { clearSkillNodes as clear, createSkillPicker, type SkillPicker } from "./skill-picker.ts";
-import { parseApply, refKey, type AgentSkillApplyInput } from "./picker-model.ts";
+import { clearSkillNodes as clear, type SkillPicker } from "./skill-picker.ts";
+import { createSkillTablePicker } from "./skill-table-picker.ts";
+import { createSkillRoots } from "./skill-roots.ts";
+import { parseApply, refKey, selectionValue, type SkillPickerState, type SkillSelectionDraft, type AgentSkillApplyInput } from "./picker-model.ts";
 
 type Snapshot = { agent: SkillAgent; catalog: Catalog };
 export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "feature-page"), header = el("header", "page-head"), message = status(), selectorHost = el("div"), pickerHost = el("div"), content = el("div", "skill-picker-installed"), conflictHost = el("div", "skill-picker-conflict"), actions = el("div", "skill-picker-actions");
+  const node = el("section", "feature-page skills-page"), header = el("header", "page-head"), message = status(), summary = el("section", "skill-agent-summary"), selectorHost = el("nav", "skill-agent-list"), pickerHost = el("div"), content = el("details", "skill-picker-installed"), conflictHost = el("div", "skill-picker-conflict"), actions = el("div", "skill-picker-actions"), desk = el("div", "skill-config-desk"), editor = el("section", "skill-config-editor"), saveStatus = status();
   node.dataset.design = "v2";
-  const title = el("div"); title.append(el("h1", "", "扩展与 Agent Skills"), note("从授权服务器目录选择 Skill 或 Plugin。只有应用后才安装并保存下次运行使用的版本，不扩大其他权限。")); header.append(title);
-  node.append(header, message, selectorHost, conflictHost, pickerHost, actions, content);
+  const title = el("div"); title.append(el("h1", "", "Agent Skills"), note("统一发现 Skills，为每个 Agent 独立选择。勾选自动保存，下次运行立即使用。")); header.append(title);
+  selectorHost.setAttribute("aria-label", "选择 Agent"); saveStatus.className = "skill-save-status";
+  editor.append(message, conflictHost, pickerHost, actions, content); desk.append(selectorHost, editor);
   let disposed = false, epoch = 0, listEpoch = 0, dataEpoch = 0, selecting = 0, rendered = 0, busy = false;
   let agents: SkillAgent[] = [], selected = "", agent: SkillAgent | null = null, catalog: Catalog | null = null, picker: SkillPicker | null = null;
   // Revision ownership is separate from catalog refreshes (including removal).
   let expectedRevision: number | null = null;
   const blocked = new Map<string, Snapshot | null>();
   const current = () => !disposed && ctx.isCurrent() && node.isConnected;
+  let autoSave: ReturnType<typeof setTimeout> | undefined, pendingAutoSave = false, lastSelection = "", agentQuery = "";
+  function cancelAutoSave(keepPending = false) { if (autoSave !== undefined) clearTimeout(autoSave); autoSave = undefined; if (!keepPending) pendingAutoSave = false; }
+  const roots = createSkillRoots(ctx, { canWrite: () => !busy && !picker?.isBusy() && !picker?.isDirty(), onSaved: async () => { await picker?.refresh(); }, onStateChange: updateControls });
+  node.append(header, summary, roots.node, desk);
   const valid = (token: number, id = selected) => current() && token === epoch && id === selected;
   const path = (id = selected) => "/agents/" + encodeURIComponent(id);
   function button(text: string, fn: () => void, className?: string) { const c = domButton(text, () => { if (current() && c.isConnected && !c.disabled) { try { ctx.guard(); } catch { return; } fn(); } }, className); return c; }
   const apply = button("应用 Skill 选择", () => { void applySelection(); }, "button primary");
-  actions.append(apply, note("仅对未来运行生效；正在运行的对话保持原快照。")); actions.hidden = true;
+  actions.append(saveStatus, apply, note("勾选自动保存；正在运行的任务继续使用原配置。")); actions.hidden = true;
   function updateControls() {
+    roots.updateControls();
     apply.disabled = busy || !picker || picker.isBusy() || !picker.isDirty() || !picker.isValid() || blocked.has(selected) || expectedRevision === null || !catalog;
-    const selector = selectorHost.querySelector("select"); if (selector) selector.disabled = busy;
+    for (const control of Array.from(selectorHost.querySelectorAll<HTMLButtonElement>("button"))) control.disabled = busy || roots.isBusy();
+    for (const control of Array.from(summary.querySelectorAll<HTMLButtonElement>("button"))) control.disabled = busy || roots.isBusy();
     for (const control of Array.from(content.querySelectorAll<HTMLButtonElement>("button"))) control.disabled = busy || !!picker?.isDirty() || !!picker?.isBusy() || blocked.has(selected) || control.dataset.selected === "true";
   }
   function setBusy(value: boolean) { busy = value; picker?.setBusy(value); updateControls(); }
-  function clearPicker() { picker?.dispose(); picker = null; clear(pickerHost); actions.hidden = true; expectedRevision = null; }
+  function clearPicker() { cancelAutoSave(); lastSelection = ""; saveStatus.textContent = ""; picker?.dispose(); picker = null; clear(pickerHost); actions.hidden = true; expectedRevision = null; }
+  function pickerChanged(draft: SkillSelectionDraft, state: SkillPickerState) {
+    updateControls(); const signature = JSON.stringify(selectionValue(draft).skills), changed = signature !== lastSelection;
+    lastSelection = signature;
+    if (!state.dirty) { cancelAutoSave(); if (!busy) saveStatus.textContent = "已保存 · 下次运行生效"; return; }
+    // Source reads temporarily invalidate pins. Preserve a pending edit until
+    // verification completes, without turning later reads into a failed-save retry.
+    if (state.busy || busy) { cancelAutoSave(true); return; }
+    if (!state.valid) { cancelAutoSave(); saveStatus.textContent = "尚未保存，请处理选择冲突。"; return; }
+    if (blocked.has(selected)) { cancelAutoSave(); return; }
+    if (changed) pendingAutoSave = true;
+    if (!pendingAutoSave) return;
+    cancelAutoSave(true);
+    saveStatus.textContent = "等待保存…";
+    const token = epoch, id = selected;
+    autoSave = setTimeout(() => { autoSave = undefined; if (valid(token, id)) void applySelection(); }, 250);
+  }
+  function renderSummary() {
+    clear(summary); summary.append(sectionHeading("Agent Skills 总览"));
+    const table = el("table", "agents-table fluid skill-summary-table"), head = el("thead"), headings = el("tr"), body = el("tbody");
+    for (const label of ["Agent", "数量", "已启用 Skills"]) headings.append(el("th", "", label)); head.append(headings); table.append(head, body);
+    for (const item of agents) {
+      const row = el("tr"), name = el("td"), skills = el("td", "skill-summary-skills");
+      const choose = button(item.displayName, () => { void selectAgent(item.agentId); }, "skill-summary-agent"); choose.setAttribute("aria-label", "查看 " + item.displayName + " 的 Skills"); name.append(choose);
+      if (item.kind !== "local") skills.append(note("远端管理", "skill-picker-meta"));
+      else if (!item.skills.length) skills.append(note("未选择", "skill-picker-meta"));
+      else for (const skill of item.skills) skills.append(el("span", "skill-summary-chip", skill.name));
+      row.append(name, el("td", "mono", item.kind === "local" ? String(item.skills.length) : "—"), skills); body.append(row);
+    }
+    summary.append(tableScroll(table)); if (!agents.length) summary.append(note("暂无 Agent。")); updateControls();
+  }
   function renderSelector() {
     clear(selectorHost); const stamp = listEpoch;
-    const control = select("extensions-agent", [["", "请选择 Agent"], ...agents.map(a => [a.agentId, a.displayName + (a.kind === "qca" ? " · QCA" : a.kind === "a2a" ? " · A2A" : " · 本地")] as [string, string])], selected);
-    control.addEventListener("change", () => { if (current() && control.isConnected && stamp === listEpoch) void selectAgent(control.value, control); }); selectorHost.append(field("当前 Agent", control)); updateControls();
+    const search = input("skill-agent-search", agentQuery, "search"); search.placeholder = "搜索 Agent"; search.setAttribute("aria-label", "搜索 Agent");
+    const list = el("div", "skill-agent-choices");
+    function rows() {
+      clear(list);
+      for (const item of agents.filter(a => (a.displayName + " " + a.agentId).toLowerCase().includes(agentQuery.toLowerCase()))) {
+        const choose = button("", () => { if (stamp === listEpoch) void selectAgent(item.agentId); }, "skill-agent-choice"); choose.dataset.agentId = item.agentId; choose.setAttribute("aria-current", item.agentId === selected ? "page" : "false");
+        choose.append(el("strong", "", item.displayName), el("span", "", item.kind === "local" ? item.skills.length + " Skills" : item.kind.toUpperCase() + " · 远端管理")); list.append(choose);
+      }
+      if (!list.childNodes.length) list.append(note("没有匹配的 Agent。")); updateControls();
+    }
+    search.addEventListener("input", () => { if (current() && search.isConnected && stamp === listEpoch) { agentQuery = search.value; rows(); } });
+    selectorHost.append(sectionHeading("选择 Agent"), search, list); rows();
   }
-  async function leaveDraft(): Promise<boolean> {
-    if (!current()) return true; if (busy) return false; if (!picker?.isDirty()) return true;
+  async function leaveDraft(protectRoots = true): Promise<boolean> {
+    if (!current()) return true; if (busy || roots.isBusy()) return false; if (!picker?.isDirty()) return protectRoots ? roots.beforeLeave() : true;
+    cancelAutoSave(); saveStatus.textContent = "尚未保存";
     const owner = picker, token = epoch, signature = JSON.stringify(owner.draft);
     const choice = await ctx.dialogs.ask("Skill 选择尚未应用", "离开不会安装或保存选择。可继续编辑，或放弃本次草稿。", [["stay", "继续编辑"], ["discard", "放弃并离开"]] as const, "stay");
     if (!valid(token) || picker !== owner || busy || signature !== JSON.stringify(owner.draft) || choice !== "discard") return false;
-    owner.reset(catalog?.selected ?? [], catalog?.skills ?? []); return true;
+    owner.reset(catalog?.selected ?? [], catalog?.skills ?? []); return protectRoots ? roots.beforeLeave() : true;
   }
-  async function selectAgent(id: string, control: HTMLSelectElement) {
-    if (!current() || busy) { control.value = selected; return; }
+  async function selectAgent(id: string) {
+    if (!current() || busy || roots.isBusy() || id === selected) return;
+    cancelAutoSave();
     const change = ++selecting;
-    if (!await leaveDraft()) { if (current() && change === selecting) control.value = selected; return; }
+    if (!await leaveDraft(false)) return;
     if (!current() || change !== selecting || busy) return;
     selected = agents.some(a => a.agentId === id) ? id : "";
+    renderSelector();
     for (const id of blocked.keys()) blocked.set(id, null);
     await loadSelection();
   }
@@ -56,7 +108,7 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
     const next = items.find(a => a.agentId === id); if (!next || next.kind !== "local") throw new Error("Unsupported Agent");
     ctx.guard(); const result = parseCatalog(await ctx.request(path(id) + "/skills")); if (!readCurrent(token, id, read)) throw new Error("Stale catalog");
     if (!sameRefs(next.skills, result.selected)) throw new Error("Inconsistent selection");
-    agents = items; return { agent: next, catalog: result };
+    agents = items; renderSummary(); renderSelector(); return { agent: next, catalog: result };
   }
   async function loadSelection() {
     const id = selected, token = ++epoch, read = ++dataEpoch; clearPicker(); clear(content); clear(conflictHost); agent = null; catalog = null; rendered++; updateControls();
@@ -66,14 +118,14 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
     try {
       const value = await fresh(id, token, read); if (!readCurrent(token, id, read)) return;
       agent = value.agent; catalog = value.catalog; expectedRevision = agent.revision;
-      picker = createSkillPicker({ request: ctx.request, guard() { ctx.guard(); if (!valid(token, id)) throw new Error("Stale picker"); }, isCurrent: () => valid(token, id) }, { agentId: id, selected: catalog.selected, installed: catalog.skills, onChange: updateControls });
+      picker = createSkillTablePicker({ request: ctx.request, guard() { ctx.guard(); if (!valid(token, id)) throw new Error("Stale picker"); }, isCurrent: () => valid(token, id) }, { agentId: id, selected: catalog.selected, installed: catalog.skills, onChange: pickerChanged });
       pickerHost.append(picker.node); actions.hidden = false; message.textContent = ""; renderCatalog(); showConflict(); updateControls(); await picker.load();
     } catch { if (readCurrent(token, id, read)) message.textContent = "Agent Skills 读取失败，目录和选择状态未知。"; }
   }
   function digest(value: string) { const c = el("code", "skill-picker-digest", value.slice(0, 12)); c.setAttribute("title", value); c.setAttribute("aria-label", value); c.tabIndex = 0; return c; }
   function renderCatalog() {
     clear(content); const stamp = ++rendered, token = epoch; if (!agent || !catalog) return;
-    content.append(sectionHeading(agent.displayName + " · 修订 " + agent.revision), note("已安装包；已选包须先取消选择并应用，才能移除。", "skill-picker-meta"));
+    content.append(el("summary", "", agent.displayName + " · 修订 " + agent.revision + " · 已安装包管理"), note("已安装包；已选包须先取消选择并保存，才能移除。", "skill-picker-meta"));
     if (!catalog.skills.length) content.append(note("当前没有已安装 Skill。", "skill-picker-meta"));
     for (const skill of catalog.skills) {
       const chosen = catalog.selected.some(s => s.name === skill.name), row = el("div", "skill-picker-selection"), copy = el("div", "skill-picker-copy"), title = el("div", "skill-picker-row-title"); title.append(el("strong", "", skill.name), digest(skill.digest)); copy.append(title, note(skill.description, "skill-picker-description"));
@@ -110,14 +162,15 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
     try { if (details && typeof details === "object" && "installedUnselected" in details && Array.isArray(details.installedUnselected) && details.installedUnselected.length <= 64) return details.installedUnselected.map(parseRef); } catch { /* Do not trust malformed error metadata. */ } return [];
   }
   async function applySelection() {
-    if (!current() || busy || !picker || picker.isBusy() || !picker.isDirty() || !picker.isValid() || blocked.has(selected) || !catalog || expectedRevision === null) return;
+    cancelAutoSave();
+    if (!current() || busy || roots.isBusy() || !picker || picker.isBusy() || !picker.isDirty() || !picker.isValid() || blocked.has(selected) || !catalog || expectedRevision === null) return;
     const owner = picker, token = epoch, id = selected, revision = expectedRevision, value = owner.value, signature = JSON.stringify(owner.draft);
     const replaceNames = [...new Set(owner.draft.sources.filter(s => catalog!.skills.some(i => i.name === s.name && i.digest !== s.digest)).map(s => s.name))];
-    setBusy(true);
+    saveStatus.textContent = "正在保存…"; setBusy(true);
     try {
       if (replaceNames.length) {
         const answer = await ctx.dialogs.ask("覆盖同名 Skill 安装包", "将替换以下安装包并保存本次选择：" + replaceNames.join("、") + "。已有固定快照不会被删除；正在运行的对话不升级。", [["cancel", "取消"], ["yes", "确认覆盖并应用"]] as const, "cancel");
-        if (answer !== "yes" || !valid(token, id) || picker !== owner) return;
+        if (answer !== "yes" || !valid(token, id) || picker !== owner) { if (valid(token, id)) saveStatus.textContent = "尚未保存，可继续修改或重新应用。"; return; }
       }
       if (!valid(token, id) || picker !== owner || signature !== JSON.stringify(owner.draft)) return;
       ctx.guard();
@@ -126,6 +179,7 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
       if (!valid(token, id) || picker !== owner) return;
       if (result.agentId !== id || result.revision <= revision || !sameRefs(result.skills, value.skills)) throw new Error("Invalid apply result");
       owner.reset(result.skills); expectedRevision = result.revision;
+      agents = agents.map(item => item.agentId === id ? { ...item, skills: result.skills, revision: result.revision } : item); renderSummary(); renderSelector(); saveStatus.textContent = "已保存 · 下次运行生效";
       const read = ++dataEpoch;
       try {
         const latest = await fresh(id, token, read); if (!readCurrent(token, id, read)) return;
@@ -139,6 +193,7 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
       const code = errorCode(cause), text = failureText(cause), installed = errorInstalled(cause);
       if (isConflict(cause) && !["source_changed", "skill_conflict", "overwrite_required"].includes(code)) blocked.set(id, null);
       message.textContent = text + (installed.length ? " 已安装但未选择：" + installed.map(s => s.name + " · " + s.digest.slice(0, 12)).join("、") : "");
+      saveStatus.textContent = "保存失败 · 修改已保留";
       const read = ++dataEpoch;
       try {
         const latest = await fresh(id, token, read); if (!readCurrent(token, id, read)) return;
@@ -161,13 +216,13 @@ export function createExtensionsPage(ctx: FeatureContext): FeaturePage {
     finally { if (valid(token, id)) setBusy(false); }
   }
   async function refresh() {
-    if (!current() || busy) return;
+    if (!current() || busy || roots.isBusy()) return;
     if (picker?.isDirty() || blocked.size) { message.textContent = "保留当前草稿和待接受状态；请先处理后刷新。"; return; }
     const token = ++listEpoch; epoch++; selecting++; dataEpoch++; clearPicker(); agent = null; catalog = null; clear(content); clear(selectorHost); clear(conflictHost); message.textContent = "正在读取 Agents…";
-    try { ctx.guard(); const items = parseAgents(await ctx.request("/agents")); if (!current() || token !== listEpoch) return; agents = items; if (!agents.some(a => a.agentId === selected)) selected = ""; renderSelector(); await loadSelection(); }
-    catch { if (current() && token === listEpoch) { agents = []; selected = ""; message.textContent = "Agent 列表读取失败，当前状态未知。"; } }
+    try { ctx.guard(); const [raw] = await Promise.all([ctx.request("/agents"), roots.load()]); const items = parseAgents(raw); if (!current() || token !== listEpoch) return; agents = items; if (!agents.some(a => a.agentId === selected)) selected = ""; renderSummary(); renderSelector(); await loadSelection(); }
+    catch { if (current() && token === listEpoch) { agents = []; selected = ""; clear(summary); message.textContent = "Agent 列表读取失败，当前状态未知。"; } }
   }
-  return { node, refresh, isDirty: () => !!picker?.isDirty(), isBusy: () => busy || !!picker?.isBusy(), beforeLeave: leaveDraft,
-    dispose() { disposed = true; epoch++; listEpoch++; dataEpoch++; selecting++; rendered++; busy = false; clearPicker(); agents = []; agent = null; catalog = null; selected = ""; blocked.clear(); clear(node); },
+  return { node, refresh, isDirty: () => !!picker?.isDirty() || roots.isDirty(), isBusy: () => busy || !!picker?.isBusy() || roots.isBusy(), beforeLeave: leaveDraft,
+    dispose() { disposed = true; epoch++; listEpoch++; dataEpoch++; selecting++; rendered++; busy = false; clearPicker(); roots.dispose(); agents = []; agent = null; catalog = null; selected = ""; blocked.clear(); clear(node); },
   };
 }

@@ -156,7 +156,7 @@ async function buildHarness() {
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds }),
   });
   service.setChannelPublisher(coordinator);
-  const send = createChannelDeliverySend(dispatch.channel);
+  const send = createChannelDeliverySend(dispatch.channel, undefined, undefined, id => registry.getConnection(id));
   const pumps = [PLATFORM_OWNER_ACCOUNT_ID, TENANT].map((host) => new PrivateTaskDeliveryPump({ ledger, hostAccountId: host, send, owner: `mu-pump-${host}` }));
   const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, get ingressIsolated() { return flags.ingress; } } });
   let n = 0;
@@ -169,6 +169,7 @@ async function buildHarness() {
   const say = (sender: string, text: string, corp = "corp", conversationId = "g1") =>
     registry.acceptEvent({
       provider: "dingtalk", connectionId: "c1", transportEventId: `e-${++n}`, conversationId, conversationKind: "group", conversationTitle: conversationId,
+      recipientClientId: connection.clientId, recipientRobotCode: connection.robotCode,
       senderId: sender, senderDisplayName: sender, senderCorpId: corp, senderSubjectKind: "staff", mentioned: true, messageType: "text", text, occurredAt: 0, receivedAt: 0,
     } as ChannelEvent);
   const sends = () => dispatch.channel.sent.map((s) => ({ target: JSON.stringify(s.target), kind: (s.target as { conversationKind?: string }).conversationKind ?? "", text: s.message.text }));
@@ -373,7 +374,7 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
     const tasks = h.allTasks().length;
     h.say("C", "M-C1 hello"); h.say("C", "M-C1 hello", "other-corp");
     await h.settle(() => rowsFor("g1").filter((r) => r.outcome === "pending_binding").length === 2);
-    expect(toGroup().filter((t) => t.includes("15 分钟")).length).toBeGreaterThanOrEqual(2);
+    expect(toUser("C").filter((t) => t.includes("15 分钟")).length).toBeGreaterThanOrEqual(2);
     expect(h.allTasks().length).toBe(tasks);
     const parked = (corp: string) => rowsFor("g1").find((r) => r.outcome === "pending_binding" && r.sender.subjectId === "C" && r.sender.corpId === corp)!;
     const mine = parked("corp"), other = parked("other-corp");
@@ -411,11 +412,11 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
     for (const { name, run } of scenarios) {
       try { await run(); } catch (error) { failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); }
     }
+    expect(failures).toEqual([]);
     // Across every scenario, each executor still holds only its own user's session directory.
     const roots = [A, B, C].map((u) => listing(h.roots.get(u)!));
     // A has two sessions (the group, and the tenant-hosted installation of scenario 6e); B and C one each; no name is shared.
     expect(roots.map((r) => r.length)).toEqual([2, 1, 1]);
     expect(new Set(roots.flat()).size).toBe(4);
-    expect(failures).toEqual([]);
   }, 1_200_000);
 });

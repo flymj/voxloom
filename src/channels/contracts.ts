@@ -23,6 +23,8 @@ export interface MessageTarget extends SendTarget {
   // null denotes a proactive send: inboundTransportEventId may be a local
   // delivery identity rather than a provider message that can be replied to.
   replyToMessageId?: string | null;
+  /** Host-frozen onboarding receiver; adapters must compare the actual bot used for the send. */
+  expectedDingTalkBot?: { clientId: string; robotCode: string };
 }
 
 export interface ChannelCapabilities {

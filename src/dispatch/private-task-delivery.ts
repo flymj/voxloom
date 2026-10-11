@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ChannelTaskLedger, ClaimedDelivery, DeliveryKind, IntakeView } from "../accounts/personal-tools/channel-ledger.ts";
 import { ChannelSendError, type MessageTarget, type SendReceipt, type FinalizedSend } from "../channels/contracts.ts";
-import type { OutboundMessage } from "../domain.ts";
+import type { ChannelConnection, OutboundMessage } from "../domain.ts";
 import { robotPublicContent, robotPublicPolicy, type RobotPublicPolicy } from "../notify/robot-presentation.ts";
 import type { Registry } from "../storage/registry.ts";
 
@@ -107,6 +107,7 @@ export class PrivateTaskDeliveryPump {
     const intake = ledger.getIntake(delivery.intakeId);
     if (intake === null) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_rejected" });
     try {
+      assertRegistrationHelpDelivery(delivery, intake);
       // Taint wins: re-read at send time, because the session may have touched personal data after the delivery was queued.
       if (delivery.targetKind === "robot" && !delivery.dedupeKey.startsWith("publish:")) this.#assertSessionPublic(intake);
       await this.#p.send(delivery, intake);
@@ -151,7 +152,10 @@ export class PrivateTaskDeliveryPump {
  * cannot be addressed by a proactive 1:1 send, so that is a non-retryable rejection.
  */
 export function privateTaskSendTarget(delivery: ClaimedDelivery, intake: IntakeView): MessageTarget {
-  const base = { connectionId: delivery.connectionId, conversationId: delivery.conversationId, inboundTransportEventId: `private-task:${delivery.deliveryId}`, replyToMessageId: null, addressing: "conversation" as const };
+  assertRegistrationHelpDelivery(delivery, intake);
+  const base = { connectionId: delivery.connectionId, conversationId: delivery.conversationId, inboundTransportEventId: `private-task:${delivery.deliveryId}`, replyToMessageId: null, addressing: "conversation" as const,
+    ...(delivery.dedupeKey === "registration_help:private" ? { expectedDingTalkBot: { clientId: intake.sender.clientId, robotCode: intake.ingressRobotCode! } } : {}),
+  };
   // Workbench: the signed-in account's own conversation. The account is the identity; there is no employee to verify.
   if (intake.sender.subjectKind === "account") {
     if (delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
@@ -212,6 +216,35 @@ export interface PrivateTaskChannelDeliveryPort {
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
   sendFinalized?(input: FinalizedSend): Promise<SendReceipt>;
 }
+export type PrivateTaskConnectionResolver = (connectionId: string) => Pick<ChannelConnection, "connectionId" | "provider" | "enabled" | "clientId" | "robotCode"> | null;
+
+/** Onboarding is private to the original employee and cannot inherit publishing overrides. */
+export function assertRegistrationHelpDelivery(delivery: ClaimedDelivery, intake: IntakeView): void {
+  if (delivery.dedupeKey !== "registration_help:private") return;
+  const nonempty = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+  if (intake.provider !== "dingtalk" || intake.sender?.subjectKind !== "staff"
+    || !nonempty(intake.sender.subjectId) || !nonempty(intake.sender.clientId) || !nonempty(intake.sender.corpId) || !nonempty(intake.ingressRobotCode)
+    || delivery.targetKind !== "direct" || delivery.audience !== "initiator" || delivery.robotId !== null
+    || delivery.recipient?.subjectKind !== "staff" || delivery.recipient.subjectId !== intake.sender.subjectId
+    || !nonempty(intake.hostAccountId) || delivery.hostAccountId !== intake.hostAccountId
+    || !nonempty(intake.connectionId) || delivery.connectionId !== intake.connectionId
+    || !nonempty(intake.conversationId) || delivery.conversationId !== intake.conversationId
+    || !["direct", "group"].includes(intake.conversationKind) || delivery.conversationKind !== intake.conversationKind) {
+    throw new PrivateTaskSendRejected("onboarding identity rejected");
+  }
+}
+
+/** Resolve at the last host boundary; absent, unreadable or rotated connections fail closed. */
+export function assertRegistrationHelpConnection(delivery: ClaimedDelivery, intake: IntakeView, getConnection?: PrivateTaskConnectionResolver): void {
+  assertRegistrationHelpDelivery(delivery, intake);
+  if (delivery.dedupeKey !== "registration_help:private") return;
+  try {
+    const connection = getConnection?.(intake.connectionId);
+    if (connection?.connectionId === intake.connectionId && connection.provider === "dingtalk"
+      && connection.enabled === true && connection.clientId === intake.sender.clientId && connection.robotCode === intake.ingressRobotCode) return;
+  } catch { /* Never expose registry/provider details. */ }
+  throw new PrivateTaskSendRejected("onboarding connection rejected");
+}
 /**
  * The account worker's own persistence and push for a signed-in user's workbench conversation. A delivery to a workbench account
  * conversation goes here and nowhere else: not the workspace transcript, not memory, not a peer announcement, not a shared room.
@@ -234,8 +267,10 @@ export function createChannelDeliverySend(
   channels: PrivateTaskChannelDeliveryPort,
   robot?: RobotAnnouncementSend,
   workbench?: WorkbenchPrivateTaskSink,
+  getConnection?: PrivateTaskConnectionResolver,
 ): PrivateTaskDeliveryPumpPorts["send"] {
   return async (delivery, intake) => {
+    assertRegistrationHelpConnection(delivery, intake, getConnection);
     if (intake.sender.subjectKind === "account" && workbench !== undefined) {
       if (delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
       try {

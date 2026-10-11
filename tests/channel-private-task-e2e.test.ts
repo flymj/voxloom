@@ -137,12 +137,13 @@ async function harness(scripts: Record<string, Step[]>) {
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
   });
   service.setChannelPublisher(coordinator);
-  const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, send: createChannelDeliverySend(dispatch.channel), owner: "e2e-pump" });
+  const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, send: createChannelDeliverySend(dispatch.channel, undefined, undefined, id => registry.getConnection(id)), owner: "e2e-pump" });
   const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
   let n = 0;
   const say = (conversationId: string, kind: "direct" | "group", sender: string, text: string, mentioned = kind === "direct") =>
     registry.acceptEvent({
       provider: "dingtalk", connectionId: "c1", transportEventId: `e-${++n}`, conversationId, conversationKind: kind, conversationTitle: conversationId,
+      recipientClientId: connection.clientId, recipientRobotCode: connection.robotCode,
       senderId: sender, senderDisplayName: sender, senderCorpId: "corp", senderSubjectKind: "staff", mentioned, messageType: "text", text, occurredAt: 0, receivedAt: 0,
     } as ChannelEvent);
   const sends = () => dispatch.channel.sent.map((s) => ({ target: JSON.stringify(s.target), kind: (s.target as { conversationKind?: string }).conversationKind ?? "", text: s.message.text }));
@@ -166,7 +167,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
   test("direct, memory, question, failure and continue, cancel, unbound, not allowed, two users, group audience, conversation mode", async () => {
     const h = await harness({
       "M-HELLO": [], "M-MEM": [], "M-ASK": ["ask"], "M-BREAK": ["fail"], "M-RECOVER": [], "M-HOLD": ["hold"],
-      "M-SEARCH": ["search"], "M-GROUP-PLAIN": [], "M-TWO-A": [], "M-TWO-B": [],
+      "M-SEARCH": ["search"], "M-GROUP-PLAIN": [], "M-TWO-A": [], "M-TWO-B": [], "M-CONVERSATION": [],
     });
     h.connectFor(U1, "dws");
     h.user("alice", U1); h.user("bob", U2); h.user("carol", U3, false);
@@ -214,7 +215,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     h.say("d-carol", "direct", "carol", "M-HELLO");
     await h.settle(() => results("d-dave").length >= 2 && results("d-carol").length >= 2);
     expect(results("d-dave").join("\n")).toContain("15 分钟");
-    expect(results("d-dave").join("\n")).toContain("自动继续");
+    expect(results("d-dave").join("\n")).toContain("恢复原请求");
     expect(results("d-carol").join("\n")).toContain("尚未开放");
     expect(h.taskIds().length).toBe(tasksBefore);
     expect(results("d-dave").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
@@ -272,13 +273,13 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     expect(kinds.filter((k) => k === "channel.delivered").length).toBeGreaterThanOrEqual(3);
     expect(h.coordinator.publishState(U1, searchRequest)!.targets).toEqual([{ target: "conversation", state: "sent" }]);
 
-    // conversation mode is untouched: no intake row, the conversation runtime is called
+    // Ordinary DingTalk mode uses the same identity gate as private tasks.
     const rows = h.intakes().length;
     h.dispatch.runtime.calls.length = 0;
-    h.say("g-conv", "group", "alice", "hello there", true);
-    await h.quiet(20);
-    expect(h.intakes().length).toBe(rows);
-    expect(h.dispatch.runtime.calls.length).toBeGreaterThan(0);
+    h.say("g-conv", "group", "alice", "M-CONVERSATION hello there", true);
+    await h.settle(() => results("g-conv").some(t => t.includes("Done M-CONVERSATION")));
+    expect(h.intakes().length).toBe(rows + 1);
+    expect(h.dispatch.runtime.calls).toEqual([]);
   }, 300_000);
 
   test("cancel while a task is held running delivers the cancelled text", async () => {

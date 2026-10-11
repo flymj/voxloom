@@ -49,8 +49,10 @@ export interface PrivateTaskIntakeContext {
   installationId: string;
   agentId: string;
   agentRevision: number;
-  /** The connection's DingTalk client id; null when the connection record is missing. */
+  /** Authenticated receiving DingTalk client id; null when ingress identity cannot be verified. */
   clientId: string | null;
+  /** Authenticated receiving robot frozen by ingress; absent metadata stays absent. */
+  receiverRobotCode?: string | null | undefined;
   /**
    * The account of the worker that took the message (workbench only). Set by the account worker's own configuration, never
    * from the event; null/undefined (the root process, a root-bearer session) means no signed-in account.
@@ -155,6 +157,7 @@ export function decidePrivateTaskIntake(context: PrivateTaskIntakeContext): Priv
     action: "submit",
     input: {
       provider: "dingtalk",
+      ...(typeof context.receiverRobotCode === "string" && context.receiverRobotCode.trim() !== "" ? { ingressRobotCode: context.receiverRobotCode } : {}),
       hostAccountId: context.hostAccountId,
       connectionId: event.connectionId,
       installationId: context.installationId,

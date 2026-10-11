@@ -720,8 +720,8 @@ describe("schema 10: workbench cards and owner decisions", () => {
   });
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
-  test("schema version constant is 10", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(10);
+  test("schema version includes immutable ingress robot identity", () => {
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(11);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);
@@ -797,7 +797,7 @@ describe("schema 10: workbench cards and owner decisions", () => {
     expect(upgraded.submitDecision({ requestId: REQUEST, approvalId: "a9", userId: OWNER, conversationId: "wb-cid", decision: "reject", expectedRevision: 2 }).created).toBe(true);
     upgraded.close();
     const check = raw(root);
-    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(10);
+    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
     expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     check.close();
   });
@@ -811,4 +811,20 @@ describe("schema 10: workbench cards and owner decisions", () => {
     l.prune({ olderThanMs: 1000 });
     expect(l.listDecisions({ requestId: REQUEST }).map(d => d.decisionId)).toEqual([open]);
   });
+});
+
+test("ingress robot identity is immutable on redelivery and older rows never inherit today's robot", () => {
+  const root = tmp(); const l = ledger(root);
+  const id = l.submitIntake(intake({ ingressRobotCode: "robot-original" })).intakeId;
+  expect(l.getIntake(id)?.ingressRobotCode).toBe("robot-original");
+  expect(l.submitIntake(intake({ ingressRobotCode: "robot-replacement" })).created).toBe(false);
+  expect(l.getIntake(id)?.ingressRobotCode).toBe("robot-original");
+  const legacy = l.submitIntake(intake({ messageId: "old-without-robot" })).intakeId;
+  expect(l.getIntake(legacy)?.ingressRobotCode).toBeNull();
+  l.close();
+  const db = new Database(dbPath(root)); db.exec("ALTER TABLE intake DROP COLUMN ingress_robot_code; PRAGMA user_version=10;"); db.close();
+  const migrated = ledger(root);
+  expect(migrated.getIntake(id)?.ingressRobotCode).toBeNull();
+  expect(migrated.getIntake(legacy)?.ingressRobotCode).toBeNull();
+  expect(migrated.listIntake({ limit: 10 })).toHaveLength(2);
 });

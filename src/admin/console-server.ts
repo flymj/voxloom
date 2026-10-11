@@ -63,6 +63,8 @@ import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
 import { bindParentLinkRunEventsSink, stampPersonalRunRound } from "../app.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coordinator.ts";
+import { createChannelGuestAnswer } from "../accounts/personal-tools/channel-guest.ts";
+import { createChannelGuestCompletion } from "../accounts/personal-tools/channel-guest-completion.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger } from "../accounts/personal-tools/channel-ledger.ts";
 import { collectPlatformRooms } from "./platform-rooms.ts";
@@ -72,7 +74,8 @@ import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.t
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { readSettings } from "../config/settings.ts";
-import { SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
+import { readSharedSkillRoots, SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
+import { browseSkillRootDirectories, parseSkillRootBrowseQuery, SkillRootBrowseError } from "../skills/skill-root-browser.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
 import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
@@ -849,6 +852,14 @@ export async function startAdminConsole(options: {
         const ledger = channelLedger = ChannelTaskLedger.open(personalRoot);
         const coordinator = channelCoordinator = new ChannelTaskCoordinator({
           ledger, tasks: personalService,
+          ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
+          guestAnswer: createChannelGuestAnswer({
+            paths: options.paths, ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
+            complete: createChannelGuestCompletion({
+              paths: options.paths,
+              sharedComplete: async input => (await ensureRuntime()).completePrompt(input),
+            }),
+          }),
           resolveSender: (sender, intake) => {
             if (intake.provider === "workbench") return resolveWorkbenchSender(sender, intake, userId => registry.accounts().getUser(userId)?.enabled === true);
             if (sender.subjectKind === "account") return null;
@@ -1694,15 +1705,29 @@ async function routeRequest(
       Object.entries(parsed).filter(([, value]) => value !== undefined),
     )));
   }
+  if (request.method === "GET" && path === "/api/admin/v1/settings/skill-roots/browse") {
+    if (accountWorker) return jsonResponse(403, { code: "operator_required", message: "Directory browsing requires operator access." });
+    try {
+      const selected = parseSkillRootBrowseQuery(url.searchParams);
+      return jsonResponse(200, await browseSkillRootDirectories(dataRoot, { accountWorker, ...(selected === undefined ? {} : { path: selected }), signal: request.signal, roots: admin.settings().skillRoots }));
+    } catch (error) {
+      if (error instanceof SkillRootBrowseError) return jsonResponse(error.status, { code: error.code, message: error.code === "invalid_request" ? "Directory browse query is invalid." : "Directory is unavailable." });
+      throw error;
+    }
+  }
   if (request.method === "GET" && path === "/api/admin/v1/settings") {
     const settings = admin.settings();
     // Live validation result per configured Skill root, so the settings page can flag roots that went stale.
-    return jsonResponse(200, { ...settings, skillRootStatus: settings.skillRoots.map((root) => ({
-      id: root.id, ...(() => { const code = skillRootFailure(dataRoot, root.path); return code === null ? { ok: true } : { ok: false, error: code }; })(),
+    return jsonResponse(200, { ...settings, ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
+      id: root.id, ...(() => { const code = skillRootFailure(dataRoot, root.path, { accountWorker, sharedRoot: true }); return code === null ? { ok: true } : { ok: false, error: code }; })(),
     })) });
   }
   if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
-    const patch = settingsPatchSchema.parse(await requestBody(request));
+    const body = await requestBody(request);
+    if (accountWorker && body !== null && typeof body === "object" && Object.hasOwn(body, "skillRoots")) {
+      return jsonResponse(403, { code: "operator_required", message: "Skill directory configuration requires operator access." });
+    }
+    const patch = settingsPatchSchema.parse(body);
     try {
       return jsonResponse(200, admin.updateSettings(patch as Parameters<AdminService["updateSettings"]>[0]));
     } catch (error) {

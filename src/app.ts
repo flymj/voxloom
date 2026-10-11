@@ -946,6 +946,7 @@ export class AppHost {
         && process.connected === true) {
         const workbenchSink = workbenchAdapter.privateTaskSink();
         const attached = attachWorkerPrivateTask(channels, undefined, {
+          getConnection: id => registry.getConnection(id),
           robot: createRobotAnnouncementSend({ registry, knownSecrets }), ...(workbenchSink === null ? {} : { workbench: workbenchSink }),
         });
         privateTaskWorker = attached;
@@ -1076,7 +1077,7 @@ export class AppHost {
         deliveryPump = new PrivateTaskDeliveryPump({
           ledger: channelLedger,
           hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
-          send: createChannelDeliverySend(adapter, createRobotAnnouncementSend({ registry, knownSecrets })),
+          send: createChannelDeliverySend(adapter, createRobotAnnouncementSend({ registry, knownSecrets }), undefined, id => registry.getConnection(id)),
         });
         deliveryPump.start();
       }

@@ -10,14 +10,14 @@ import { AgentSkillCatalogAdmin } from "../src/skills/skill-catalog-admin.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
-const savedEnv = { HOME: process.env.HOME, W: process.env.VOXLOOM_ACCOUNT_WORKER, P: process.env.VOXLOOM_PLATFORM_ROOT };
+const savedEnv = { HOME: process.env.HOME, W: process.env.VOXLOOM_ACCOUNT_WORKER, P: process.env.VOXLOOM_PLATFORM_ROOT, S: process.env.VOXLOOM_SHARED_SKILL_ROOTS };
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   process.env.HOME = savedEnv.HOME;
-  for (const [key, value] of [["VOXLOOM_ACCOUNT_WORKER", savedEnv.W], ["VOXLOOM_PLATFORM_ROOT", savedEnv.P]] as const) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  for (const [key, value] of [["VOXLOOM_ACCOUNT_WORKER", savedEnv.W], ["VOXLOOM_PLATFORM_ROOT", savedEnv.P], ["VOXLOOM_SHARED_SKILL_ROOTS", savedEnv.S]] as const) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
 });
 function fixture() {
-  delete process.env.VOXLOOM_ACCOUNT_WORKER; delete process.env.VOXLOOM_PLATFORM_ROOT;
+  delete process.env.VOXLOOM_ACCOUNT_WORKER; delete process.env.VOXLOOM_PLATFORM_ROOT; delete process.env.VOXLOOM_SHARED_SKILL_ROOTS;
   const base = realpathSync(mkdtempSync(join(tmpdir(), "vox-cfg-roots-"))); cleanups.push(() => rmSync(base, { recursive: true, force: true }));
   process.env.HOME = join(base, "home"); mkdirSync(process.env.HOME);
   const paths = resolvePaths(join(base, "data"), {}); mkdirSync(paths.root);
@@ -80,8 +80,8 @@ test("a configured path that later points into the data root is skipped even if 
   await expect(f.service.scan(f.agent.agentId, "cfg-bad", "")).rejects.toMatchObject({ code: "source_denied" });
 });
 
-async function patch(f: F, body: unknown) {
-  const host = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "cfg-token-0123456789", runtimeConfig: async () => ({}) });
+async function patch(f: F, body: unknown, accountWorker = false) {
+  const host = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "cfg-token-0123456789", accountWorker, runtimeConfig: async () => ({}) });
   cleanups.push(host.stop);
   const headers = { authorization: "Bearer cfg-token-0123456789", origin: host.origin, "content-type": "application/json" };
   const response = await fetch(host.origin + "/api/admin/v1/settings", { method: "PATCH", headers, body: JSON.stringify(body) });
@@ -99,4 +99,49 @@ test("PATCH /settings accepts roots, reports status, and rejects bad rows with c
   expect(bad.status).toBe(400);
   expect(bad.body).toMatchObject({ error: "skill_root_private", index: 1 });
   expect(readSettings(f.paths).skillRoots).toHaveLength(1);
+});
+
+test("GET /settings flags a manually configured ancestor containing private platform state", async () => {
+  const f = fixture(), roots = [{ id: "ancestor", label: "Ancestor", path: f.base }];
+  writeFileSync(join(f.paths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, skillRoots: roots }));
+  const result = await patch(f, { maxConcurrentInbox: 6 });
+  expect(result.status).toBe(200);
+  expect(result.settings.skillRootStatus).toEqual([{ id: "ancestor", ok: false, error: "skill_root_private" }]);
+  expect(readSettings(f.paths).skillRoots).toEqual(roots);
+});
+
+test("worker settings rejects every skillRoots patch before validation or other settings writes", async () => {
+  const f = fixture(), own = join(f.paths.root, "projects", "skills");
+  mkdirSync(own, { recursive: true });
+  const legacy = [{ id: "legacy", label: "Legacy", path: own }];
+  writeFileSync(join(f.paths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, skillRoots: legacy }));
+  for (const body of [
+    { skillRoots: [] },
+    { skillRoots: [{ id: "own", label: "Own", path: own }] },
+    { skillRoots: [{ id: "external", label: "External", path: f.shared }] },
+    { skillRoots: null },
+    { skillRoots: "invalid" },
+    { skillRoots: [], maxConcurrentInbox: 8 },
+  ]) {
+    const rejected = await patch(f, body, true);
+    expect(rejected.status).toBe(403);
+    expect(rejected.body).toMatchObject({ code: "operator_required" });
+    expect(readSettings(f.paths).skillRoots).toEqual(legacy);
+    expect(readSettings(f.paths).maxConcurrentInbox).toBe(4);
+  }
+});
+
+test("worker settings exposes approved shared roots while ordinary settings remain writable", async () => {
+  const f = fixture(), shared = [{ id: "team", label: "Shared team", path: f.shared }];
+  process.env.VOXLOOM_PLATFORM_ROOT = f.paths.root;
+  process.env.VOXLOOM_SHARED_SKILL_ROOTS = JSON.stringify(shared);
+  const worker = await patch(f, { maxConcurrentInbox: 6 }, true);
+  expect(worker.status).toBe(200);
+  expect(worker.settings.maxConcurrentInbox).toBe(6);
+  expect(worker.settings.sharedSkillRoots).toEqual(shared);
+  expect(worker.settings.skillRoots).toEqual([]);
+  expect(readSettings(f.paths).skillRoots).toEqual([]);
+  const operator = await patch(f, { maxConcurrentInbox: 7 });
+  expect(operator.status).toBe(200);
+  expect(operator.settings.sharedSkillRoots).toBeUndefined();
 });

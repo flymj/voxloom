@@ -3,7 +3,8 @@ import type { FeaturePage } from "../types.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type Effort, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
-import { createSkillPicker, type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
+import { type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
+import { createSkillTablePicker } from "../extensions/skill-table-picker.ts";
 import { parseCatalog } from "../extensions/model.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
@@ -403,7 +404,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     const ctx = actions.skills, objectId = state.objectId, revision = state.revision;
     const current = () => !disposed && node.isConnected && ctx.isCurrent() && state.objectId === objectId && state.revision === revision && draft.kind === "local";
     const baseline = state.original?.skills ?? [];
-    const created = createSkillPicker({ ...ctx, isCurrent: current }, {
+    const created = createSkillTablePicker({ ...ctx, isCurrent: current }, {
       agentId: objectId, selected: baseline, ...(draft.pendingSkills ? { initialDraft: draft.pendingSkills } : {}),
       onChange(selection, next) {
         if (!current() || picker !== created || fields.disabled) return;
