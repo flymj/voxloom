@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
-import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
+import { writeProvisionsRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import {
@@ -16,6 +16,18 @@ import * as endpoints from "../src/knowledge/endpoint.ts";
 const resolveKnowLoomScopeConnection = endpoints.resolveKnowLoomScopeConnection;
 
 const roots: string[] = [];
+
+test("platform provider provisions do not invalidate the platform knowledge connection or grant tenant sources", () => {
+  const root = tenant(), paths = resolvePaths(root, {});
+  writeSettings(paths, { knowloomMcpUrl: "http://127.0.0.1:8100/mcp/" });
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [{ providerId: "bailian", label: "Bailian", baseUrl: "https://example.com/v1", apiKey: "private-key", apiFormat: "openai", models: ["model"], sharedModels: ["model"] }], knowledge: [{ knowledgeId: "eng", label: "Engineering", source: { accountId: "11111111-1111-4111-8111-111111111111" }, kbIds: ["kb1"], groupIds: ["group1"] }] });
+  const resolved = endpoints.resolveKnowLoomScopeSources(paths, CredentialStore.open(paths.credentialsFile));
+  expect(resolved.self?.url).toBe("http://127.0.0.1:8100/mcp/");
+  expect(resolved.sources.size).toBe(0);
+  expect(JSON.stringify(resolved)).not.toContain("private-key");
+  writeFileSync(join(root, "provisions.json"), JSON.stringify({ providers: [{ invalid: true }] }));
+  expect(() => endpoints.resolveKnowLoomScopeSources(paths, CredentialStore.open(paths.credentialsFile))).toThrow("Knowledge connection unavailable");
+});
 
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });

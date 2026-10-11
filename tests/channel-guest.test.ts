@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createChannelGuestAnswer, CHANNEL_GUEST_UNAVAILABLE_TEXT } from "../src/accounts/personal-tools/channel-guest.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
@@ -17,6 +18,9 @@ function fixture(kbs = ["kb_shared"]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-channel-guest-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root, {});
+  // Production platform roots carry upstream provider configuration, unlike
+  // per-account shared copies. Exercise guest Q&A with that actual file shape.
+  writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, providers: [{ providerId: "fixture", label: "Fixture", baseUrl: "https://example.com/v1", apiKey: "private-upstream-key", apiFormat: "openai", models: ["model"], sharedModels: ["model"] }], channels: [], knowledge: [] });
   const registry = Registry.open(paths.registryDb);
   cleanup.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "KB Helper", instructions: "Answer clearly.", modelId: "fixture:model", capabilityPacks: ["assistant"], knowloomKbs: kbs });

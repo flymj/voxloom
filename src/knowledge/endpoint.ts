@@ -2,7 +2,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { PROVISIONS_FILE, readSharedProvisionsRoot } from "../config/provisions.ts";
+import { PROVISIONS_FILE, readProvisionsRoot, readSharedProvisionsRoot, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import { readSettings } from "../config/settings.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { resolveUserKnowledgeSources } from "./knowledge-sources.ts";
@@ -102,13 +102,24 @@ function stampVersions(paths: VoxLoomPaths): { self: string; provisioned: string
   };
 }
 
+function sharedKnowledgeSources(root: string): SharedVoxLoomProvisions["knowledge"] {
+  try { return readSharedProvisionsRoot(root).knowledge; }
+  catch {
+    // Platform provisions contain upstream model credentials and KB distribution
+    // rules, not tenant-scoped KB endpoints. Validate them without treating the
+    // distribution rules as a grant to this owner. Malformed files still fail.
+    readProvisionsRoot(root);
+    return [];
+  }
+}
+
 export function resolveKnowLoomScopeSources(paths: VoxLoomPaths, credentials: CredentialStore): KnowLoomScopeSources {
   try {
     const before = stampVersions(paths);
     const endpoint = resolveKnowLoomEndpoint(paths);
     const self = endpoint.url === "" ? null : { url: endpoint.url, token: endpoint.token, version: before.self };
     const sources = new Map<string, KnowLoomScopeSource>();
-    for (const entry of readSharedProvisionsRoot(paths.root).knowledge) {
+    for (const entry of sharedKnowledgeSources(paths.root)) {
       sources.set(`p:${entry.knowledgeId}`, {
         kind: "provisioned", label: entry.label, url: entry.url, token: entry.token,
         kbIds: [...entry.kbIds], version: before.provisioned,
