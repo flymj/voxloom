@@ -67,13 +67,14 @@ describe("in the operator shell", () => {
       return Promise.resolve(Response.json([]));
     }) as never });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick(); await tick();
-    h.button("群接入").click(); await tick(); await tick(); await tick();
+    h.button("群接入").click(); await tick(); await tick();
+    h.button("帐号接入概览").click(); await tick(); await tick(); await tick();
     return h;
   }
   const badge = (h: any) => h.root.querySelectorAll("*").find((node: any) => node.className === "nav-count" && node.parentNode?.textContent.startsWith("群接入"))!;
   test("the sidebar badge shows the page's pending count while the page is open", async () => {
     const h = await shell(2, 5);
-    expect(h.location.hash).toBe("#rooms");
+    expect(h.location.hash).toBe("#rooms/inbox");
     expect(badge(h).hidden).toBe(false); expect(badge(h).textContent).toContain("2"); expect(badge(h).textContent).not.toContain("5");
   });
   test("the badge hides when the page has nothing pending", async () => {

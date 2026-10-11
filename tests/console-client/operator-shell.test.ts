@@ -39,7 +39,7 @@ describe("operator shell", () => {
   });
   test.each([
     ["#agents", "#access/agents", "accessAgents"], ["#groups", "#access/groups", "accessGroups"], ["#provisions", "#supply", "provisions"],
-    ["#installations", "#rooms", "rooms"], ["#overview", "#health", "healthExceptions"], ["#runs", "#health/runs", "healthRuns"],
+    ["#installations", "#rooms", "installations"], ["#overview", "#health", "healthExceptions"], ["#runs", "#health/runs", "healthRuns"],
   ])("the old operator link %s is replaced by %s", async (old, target, feature) => {
     const h = await operator(old);
     expect(h.location.hash).toBe(target);
@@ -56,14 +56,26 @@ describe("operator shell", () => {
     const active = primary(h).querySelectorAll("button").filter((b: any) => b.className.includes("active")).map((b: any) => b.textContent);
     expect(active).toHaveLength(1); expect(active[0]).toContain("运行与健康");
   });
-  test("the 群接入 page reads only the rooms list, and its badge stays hidden at 0", async () => {
-    const h = await operator("#rooms");
+  test("the account intake overview stays read-only, and its badge stays hidden at 0", async () => {
+    const h = await operator("#rooms/inbox");
     expect(h.root.textContent).toContain("当前没有待分配或已接入的群");
     const reads = h.calls.filter(c => c.path.includes("/platform/"));
     expect(reads.some(c => c.path.endsWith("/platform/rooms"))).toBe(true);
     expect(h.calls.filter(c => c.init.method && c.init.method !== "GET" && !c.path.endsWith("/login"))).toEqual([]);
     const badge = h.root.querySelectorAll("*").find((node: any) => node.className === "nav-count" && node.parentNode?.textContent.startsWith("群接入"))!;
     expect(badge.hidden).toBe(true);
+  });
+  test("群接入 opens the administrator's platform conversation manager and preserves its overview tab", async () => {
+    const h = await operator("#rooms");
+    expect(mounted(h)).toContain("installations");
+    expect(h.calls.some(c => c.path.endsWith("/installations"))).toBe(true);
+    expect(h.root.textContent).toContain("会话管理");
+    h.button("帐号接入概览").click(); await tick(); await tick();
+    expect(h.location.hash).toBe("#rooms/inbox");
+    expect(mounted(h)).toContain("rooms");
+    h.button("会话管理").click(); await tick(); await tick();
+    expect(h.location.hash).toBe("#rooms");
+    expect(mounted(h)).toContain("installations");
   });
   test("the 运行与健康 switcher moves between its views", async () => {
     const h = await operator("#health");
