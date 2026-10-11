@@ -7,7 +7,8 @@ export function createCommandAdapter(): PluginCommandAdapter {
     return { async prepare(ctx, argv) {
         if (ctx.signal.aborted || Date.now() >= ctx.deadline)
             throw Error('echo_work_command_cancelled');
-        if (ctx.launchScope.purpose !== 'command' || !ctx.identity)
+        const root = ctx.launchScope.credentialRoot;
+        if (ctx.launchScope.purpose !== 'command' || !ctx.identity || root === null || ctx.credentialGeneration === null)
             throw Error('echo_work_identity_required');
         const [command, ...args] = argv;
         if (!(command === 'echo' || (command === 'whoami' && args.length === 0)
@@ -16,7 +17,6 @@ export function createCommandAdapter(): PluginCommandAdapter {
         const code = ctx.dependencies['cli-code'];
         if (!code || code.source !== 'package' || code.executable)
             throw Error('echo_work_cli_asset_missing');
-        const root = ctx.launchScope.credentialRoot;
         const prepared = ctx.launchScope.prepare({ dependencyId: 'runtime', argv: [code.path, ...argv],
             environment: { HOME: join(root, 'home'), TMPDIR: ctx.launchScope.temporaryRoot ?? root, ECHO_WORK_IDENTITY: JSON.stringify(ctx.identity) },
             cwd: join(root, 'home') });
