@@ -395,40 +395,27 @@ describe("正式设置页", () => {
   });
 });
 
-describe("Skill 根目录设置", () => {
-  const withRoots = (roots: any[], rootStatus: any[] = roots.map(r => ({ id: r.id, ok: true }))) => (p: string) => p === "/settings"
-    ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, skillRoots: roots, skillRootStatus: rootStatus }
+describe("运行设置与 Skill 目录管理分离", () => {
+  const withRoots = (p: string) => p === "/settings"
+    ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000,
+      skillRoots: [{ id: "legacy", label: "旧目录", path: "/srv/legacy" }], skillRootStatus: [{ id: "legacy", ok: false, error: "skill_root_missing" }],
+      sharedSkillRoots: [{ id: "team", label: "团队", path: "/srv/shared" }] }
     : undefined;
   const patches = (h: any) => h.calls.filter((c: any) => c.options?.method === "PATCH").map((c: any) => c.options.body);
-  test("lists configured roots with status and explains the picker link", async () => {
-    const h = await harness(withRoots([{ id: "team", label: "团队", path: "/srv/skills" }, { id: "old", label: "旧", path: "/gone" }], [{ id: "team", ok: true }, { id: "old", ok: false, error: "skill_root_missing" }]));
+  for (const operator of [false, true]) test(`ordinary settings has no Skill root editor (operator=${operator})`, async () => {
+    const h = await harness(withRoots, operator);
     await h.page.refresh(); await click(h, "运行设置");
-    const text = h.page.node.textContent;
-    expect(text).toContain("Skill 根目录"); expect(text).toContain("授权来源"); expect(text).toContain("cfg-team"); expect(text).toContain("/srv/skills"); expect(text).toContain("目录不存在。"); h.dispose();
+    for (const id of ["skillroot-label", "skillroot-id", "skillroot-path"]) expect(h.page.node.querySelector("#" + id)).toBeNull();
+    expect(() => h.button("添加根目录")).toThrow(); expect(() => h.button("删除根目录 legacy")).toThrow();
+    expect(h.page.node.textContent).not.toContain("/srv/legacy"); expect(h.page.node.textContent).not.toContain("/srv/shared");
+    expect(patches(h)).toEqual([]); h.dispose();
   });
-  test("adds a root deriving the id from the label, and removes a root with the remaining list", async () => {
-    const h = await harness(withRoots([{ id: "team", label: "团队", path: "/srv/skills" }]));
+  for (const operator of [false, true]) test(`saving ordinary settings never includes local or shared Skill roots (operator=${operator})`, async () => {
+    const h = await harness(withRoots, operator);
     await h.page.refresh(); await click(h, "运行设置");
-    h.input("skillroot-label", "Shared Team Skills"); h.input("skillroot-path", "/srv/more"); await click(h, "添加根目录");
-    expect(patches(h)).toEqual([{ skillRoots: [{ id: "team", label: "团队", path: "/srv/skills" }, { id: "shared-team-skills", label: "Shared Team Skills", path: "/srv/more" }] }]);
-    await click(h, "删除根目录 team");
-    expect(patches(h)[1]).toEqual({ skillRoots: [] }); h.dispose();
-  });
-  test("a rejected add shows the server error inline and keeps the draft; a stale listed row gets its own error", async () => {
-    let reject: { index: number; message: string } | undefined;
-    const base = withRoots([{ id: "team", label: "团队", path: "/srv/skills" }]);
-    const h = await harness((p, o) => {
-      if (p === "/settings" && o?.method === "PATCH" && reject) throw Object.assign(new Error(reject.message), { status: 400, index: reject.index });
-      return base(p);
-    });
-    await h.page.refresh(); await click(h, "运行设置");
-    reject = { index: 1, message: "不能使用 VoxLoom 私有数据目录或其子目录。" };
-    h.input("skillroot-label", "私有"); h.input("skillroot-path", "/data/x"); await click(h, "添加根目录");
-    expect(h.page.node.textContent).toContain("不能使用 VoxLoom 私有数据目录"); expect(h.byId("skillroot-path").value).toBe("/data/x");
-    expect(h.page.node.textContent).not.toContain("操作结果未确认");
-    reject = { index: 0, message: "路径含符号链接，不允许使用。" };
-    h.input("skillroot-label", "另一个"); h.input("skillroot-path", "/srv/new"); await click(h, "添加根目录");
-    expect(h.page.node.textContent).toContain("路径含符号链接"); h.dispose();
+    h.input("settings-maxConcurrentInbox", "8"); await click(h, "保存");
+    expect(patches(h)).toEqual([{ maxConcurrentInbox: 8, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 }]);
+    expect(h.page.isDirty()).toBe(false); h.dispose();
   });
 });
 

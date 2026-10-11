@@ -638,6 +638,18 @@ export class Dispatcher {
         return;
       }
 
+      // Identity routing also supersedes legacy foreground replay. A persisted
+      // coding admission cannot reopen the old tool surface for a DingTalk guest.
+      if (this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event)) {
+        const channelAgent = this.#registry.resolveInstallationAgent(installation);
+        if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
+          this.#registry.completeInbox(inbox.inboxId);
+          return;
+        }
+        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent, now);
+        return;
+      }
+
       // M1-e forget branch: an unaccepted freeze from an older forget epoch is dropped.
       const replayStore = this.#workspaces?.open(installation);
       const replayEpoch = replayStore?.memory().forgetEpoch();
@@ -2086,6 +2098,7 @@ export class Dispatcher {
   ): Promise<void> {
     const event = inbox.event;
     const configured = this.#privateTaskIntake;
+    const connection = this.#registry.getConnection(event.connectionId);
     const images = (event.attachments ?? []).some(item => item.kind === "image")
       ? await this.#resolveInboundAttachments({ inbox, workspace: undefined, now, allowHistoricalImages: false }) : [];
     if (images === null) return;
@@ -2096,7 +2109,11 @@ export class Dispatcher {
       installationId: installation.installationId,
       agentId: agent.agentId,
       agentRevision: agent.revision,
-      clientId: this.#registry.getConnection(event.connectionId)?.clientId ?? null,
+      // A delayed inbox must not inherit a replacement bot's identity. Missing
+      // authenticated ingress metadata cannot authorize a sender lookup.
+      clientId: event.recipientClientId !== undefined && connection?.enabled
+        && connection.clientId === event.recipientClientId ? event.recipientClientId : null,
+      receiverRobotCode: event.recipientRobotCode,
       workbenchAccountId: configured?.workbenchAccountId ?? null,
       robots: this.#registry.notifyRobots().activeRobotsForAgent(agent.agentId),
     });

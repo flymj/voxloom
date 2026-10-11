@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, check, el, field, input, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
+import { button, check, el, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 
@@ -7,7 +7,6 @@ type Provider = { label: string; base_url: string; api_format: string; credentia
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean };
 type RecordValue = Record<string, unknown>;
 type Category = "models" | "settings";
-type SkillRootRow = { id: string; label: string; path: string; error: string };
 type ImportModel = { modelId: string; upstreamModel: string; label: string };
 type ImportPlan = { providerId: string; token: string; epoch: number; missing: ImportModel[]; selected: Set<string>; used: boolean; controls: HTMLFieldSetElement };
 const record = (value: unknown): RecordValue => typeof value === "object" && value !== null && !Array.isArray(value) ? value as RecordValue : {};
@@ -32,12 +31,10 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   let category: Category = "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, reportEpoch = 0;
   let importPlan: ImportPlan | undefined;
-  // Skill roots are server-validated; the draft survives re-render so a rejected add keeps what was typed.
-  let skillRoots: SkillRootRow[] = [], rootDraft = { label: "", id: "", path: "" }, rootDraftError = "";
   let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {};
   let form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
-  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; skillRoots = []; rootDraft = { label: "", id: "", path: "" }; node.replaceChildren(); }
+  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; node.replaceChildren(); }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator) { dispose(); return false; }
@@ -93,8 +90,6 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       } else {
         // Authenticated URLs are write-only drafts, never retained in page state.
         settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs };
-        const stale = new Map((Array.isArray(data.skillRootStatus) ? data.skillRootStatus : []).map(record).map(row => [string(row.id), row.ok === true ? "" : string(row.error)] as const));
-        skillRoots = (Array.isArray(data.skillRoots) ? data.skillRoots : []).map(record).map(row => ({ id: string(row.id), label: string(row.label), path: string(row.path), error: stale.get(string(row.id)) ?? "" }));
         await readKnowloom(ticket);
       }
       if (!current() || ticket !== loadEpoch || target !== category) return;
@@ -301,55 +296,6 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     if (!current() || busy()) return; acting = true; const ticket = ++loadEpoch;
     try { await readKnowloom(ticket); if (current() && ticket === loadEpoch) renderStatus(); } finally { acting = false; }
   }
-  const rootProblems: Record<string, string> = { skill_root_invalid_path: "路径必须是规范的绝对路径。", skill_root_missing: "目录不存在。", skill_root_not_directory: "该路径不是目录。", skill_root_symlink: "路径含符号链接，不允许使用。", skill_root_private: "不能使用 VoxLoom 私有数据目录或其子目录。", skill_root_duplicate: "ID 或路径与其他根目录重复。" };
-  // Ids are lowercase ascii; a label without any (for example Chinese) falls back to "root", made unique by suffix.
-  function deriveRootId(label: string) {
-    const base = label.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-+|-+$/gu, "").slice(0, 28).replace(/-+$/u, "") || "root";
-    let candidate = base, n = 2; while (skillRoots.some(row => row.id === candidate)) candidate = base + "-" + n++;
-    return candidate;
-  }
-  // A 400 means the server rejected before writing anything; any other failure leaves the outcome unknown.
-  async function saveSkillRoots(next: Array<{ id: string; label: string; path: string }>, adding: boolean) {
-    if (!current() || busy() || locked) return; acting = true; const epoch = editorEpoch;
-    skillRoots.forEach(row => { row.error = ""; }); rootDraftError = "";
-    try {
-      guard(epoch); await ctx.request("/settings", { method: "PATCH", body: { skillRoots: next } }); guard(epoch);
-      if (adding) rootDraft = { label: "", id: "", path: "" };
-      await load(false); guard(epoch); render();
-    } catch (error) {
-      if (!current()) return;
-      const rejected = error as Partial<ApiError> | null;
-      if (rejected?.status === 400 && typeof rejected.index === "number") {
-        const { index, message: reason = "" } = rejected;
-        // The index addresses the submitted list: the appended row is the new draft, others are listed rows.
-        const existing = adding && index === next.length - 1 ? undefined : skillRoots.find(item => item.id === next[index]?.id);
-        if (existing) existing.error = reason; else rootDraftError = reason;
-      } else { locked = true; message.textContent = "操作结果未确认，请重新读取并核对；不会自动重发。"; }
-      render();
-    } finally { acting = false; }
-  }
-  function renderSkillRoots() {
-    const panel = el("section", "panel"), title = el("div", "panel-title"); title.append(el("h2", "", "Skill 根目录"));
-    panel.append(title, note("这里配置的目录会作为“授权来源”出现在每个 Agent 的 Skill 选择器中；仅限服务器上的非私有目录，最多 16 个。"));
-    const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["ID", "名称", "路径", "状态", "操作"]) head.append(el("th", "", label)); table.append(head);
-    for (const row of skillRoots) {
-      const actions = el("td"); actions.append(button("删除根目录 " + row.id, () => { void saveSkillRoots(skillRoots.filter(item => item.id !== row.id).map(({ id, label, path }) => ({ id, label, path })), false); }));
-      const state = el("td", "", row.error ? (rootProblems[row.error] ?? row.error) : "可用"); if (row.error) state.setAttribute("role", "alert");
-      const tr = el("tr"); tr.append(el("td", "mono", "cfg-" + row.id), el("td", "", row.label), el("td", "mono", row.path), state, actions); table.append(tr);
-    }
-    panel.append(tableScroll(table)); if (!skillRoots.length) panel.append(note("尚未配置 Skill 根目录。"));
-    const label = input("skillroot-label", rootDraft.label), id = input("skillroot-id", rootDraft.id), path = input("skillroot-path", rootDraft.path);
-    label.addEventListener("input", () => { rootDraft.label = label.value; }); id.addEventListener("input", () => { rootDraft.id = id.value; }); path.addEventListener("input", () => { rootDraft.path = path.value; });
-    const error = el("p", "message", rootDraftError); error.setAttribute("role", "alert");
-    panel.append(field("名称", label), field("ID（可留空，自动由名称生成）", id, "小写字母、数字和连字符，最多 32 位。"), field("绝对路径", path, "必须是已存在、规范的目录路径，不能含符号链接。"), error, button("添加根目录", () => {
-      const l = rootDraft.label.trim(), p = rootDraft.path.trim(), i = rootDraft.id.trim() || deriveRootId(l);
-      if (!l || l.length > 60 || !p || p.length > 1024) { rootDraftError = "请填写名称（最多 60 字）和路径。"; render(); return; }
-      if (!/^[a-z0-9][a-z0-9-]{0,31}$/u.test(i)) { rootDraftError = "ID 只能含小写字母、数字和连字符，最多 32 位。"; render(); return; }
-      if (skillRoots.length >= 16) { rootDraftError = "最多配置 16 个根目录。"; render(); return; }
-      void saveSkillRoots([...skillRoots.map(({ id: a, label: b, path: c }) => ({ id: a, label: b, path: c })), { id: i, label: l, path: p }], true);
-    }, "button primary"));
-    return panel;
-  }
   const connection = el("section", "panel");
   function renderStatus() { const title = el("div", "panel-title"); title.append(el("h2", "", "KnowLoom 连接状态")); connection.replaceChildren(title, note("地址：" + (string(knowloom.endpoint) || string(settings.endpoint) || "帐号知识服务")), note(knowloom.reachable ? "可连接" : "不可连接"), note("服务：" + string(knowloom.serverName) + " " + string(knowloom.serverVersion)), note("工具：" + strings(knowloom.tools).join("、")), note("详情：" + string(knowloom.detail)), button("测试连接", () => { void testConnection(); })); }
   function render() {
@@ -369,7 +315,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting(); })); renderStatus(); content.append(connection, renderSkillRoots()); if (!form) settingsForm();
+      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting(); })); renderStatus(); content.append(connection); if (!form) settingsForm();
     }
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }

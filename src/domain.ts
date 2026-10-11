@@ -326,6 +326,10 @@ export const channelEventSchema = z
     // corp is a real namespace, so "" is valid and absent means "unusable".
     senderCorpId: z.string().max(256).refine(value => !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value)).optional(),
     senderSubjectKind: z.enum(["staff", "open"]).optional(),
+    // DingTalk Stream adapter only: authenticated receiving bot, never raw
+    // callback fields. Retained with the inbox to fence delayed private sends.
+    recipientClientId: z.string().min(1).max(512).optional(),
+    recipientRobotCode: z.string().min(1).max(512).optional(),
     // PZone actors carry their kind; IM providers omit it and stay human.
     senderKind: z.enum(["human", "bot", "unknown"]).optional(),
     mentioned: z.boolean(),

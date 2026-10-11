@@ -35,6 +35,7 @@ import type { QcaReadinessReport } from "../qca/readiness.ts";
 import {
   readSettings,
   writeSettings,
+  type SkillRootSetting,
   type VoxLoomSettings,
 } from "../config/settings.ts";
 import { redactSensitiveText, type CredentialStore } from "../secrets/credential-store.ts";
@@ -2387,9 +2388,10 @@ export class AdminService {
     codingBriefTimeoutMs?: number | undefined;
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
+    skillRoots?: SkillRootSetting[] | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   }): VoxLoomSettings {
-    const next = writeSettings(this.#requirePaths(), patch);
+    const next = writeSettings(this.#requirePaths(), patch, { accountWorker: this.#skillCatalogAccountWorker });
     this.#knowloomBridge = null;
     return next;
   }

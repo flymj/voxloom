@@ -119,7 +119,7 @@ function taskFixture(options: { provider?: "dingtalk" | "feishu" } = {}) {
   });
   const accept = (id: string, over: Record<string, unknown> = {}) => fixture.registry.acceptEvent({
     ...eventOf({ transportEventId: id, conversationId: "conv", conversationKind: "direct" }),
-    provider: "dingtalk", ...over,
+    provider: "dingtalk", recipientClientId: fixture.registry.getConnection("c1")!.clientId, recipientRobotCode: fixture.registry.getConnection("c1")!.robotCode, ...over,
   } as ChannelEvent).inboxId;
   const claim = () => ledger.claimIntake("test-consumer", { limit: 10, staleAfterMs: 60_000 });
   const retained = () => fixture.workspaceManager.open(installation).inboundMessageCount();
@@ -175,6 +175,7 @@ test("group: unmentioned is dropped silently, mentioned is taken", async () => {
   const gi = f.fixture.registry.setInstallationTaskMode(group.installationId, "private_task", group.revision);
   const groupEvent = (id: string, mentioned: boolean) => f.fixture.registry.acceptEvent({
     ...eventOf({ transportEventId: id, conversationId: "grp", conversationKind: "group", mentioned }),
+    recipientClientId: f.fixture.registry.getConnection("c1")!.clientId, recipientRobotCode: f.fixture.registry.getConnection("c1")!.robotCode,
   } as ChannelEvent);
   groupEvent("g1", false);
   await new Dispatcher(f.dependencies()).tick();
@@ -229,17 +230,17 @@ test("no port, or a throwing port, answers unavailable and never runs the conver
   expect(broken.claim()).toHaveLength(0);
 });
 
-test("a conversation-mode installation is unaffected with the port configured", async () => {
+test("ordinary DingTalk installation enters admission without starting a shared conversation", async () => {
   const f = taskFixture();
   const conv = f.fixture.bind("plain", "Plain", "Plain instructions", { conversationKind: "direct" });
-  f.fixture.registry.acceptEvent({ ...eventOf({ transportEventId: "p1", conversationId: "plain", conversationKind: "direct" }) } as ChannelEvent);
-  let submits = 0;
-  await new Dispatcher(f.dependencies({ async submit() { submits += 1; return { created: true }; } })).tick();
-  expect(submits).toBe(0);
-  expect(f.fixture.runtime.calls).toHaveLength(1);
-  expect(f.fixture.runtime.calls[0]).toMatchObject({ agentId: conv.agentId });
-  expect(f.fixture.workspaceManager.open(conv).inboundMessageCount()).toBe(1);
-  expect(f.texts()).not.toContain(PRIVATE_TASK_ACK_TEXT);
+  f.fixture.registry.acceptEvent({ ...eventOf({ transportEventId: "p1", conversationId: "plain", conversationKind: "direct" }), recipientClientId: f.fixture.registry.getConnection("c1")!.clientId, recipientRobotCode: f.fixture.registry.getConnection("c1")!.robotCode } as ChannelEvent);
+  let submits = 0, submitted: Parameters<PrivateTaskIntakePort["submit"]>[0] | null = null;
+  await new Dispatcher(f.dependencies({ async submit(input) { submits += 1; submitted = input; return { created: true }; } })).tick();
+  expect(submits).toBe(1);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+  expect(submitted).toMatchObject({ agentId: conv.agentId });
+  expect(f.fixture.workspaceManager.open(conv).inboundMessageCount()).toBe(0);
+  expect(f.texts()).toContain(PRIVATE_TASK_ACK_TEXT);
 });
 
 const ACCOUNT = "44444444-4444-4444-8444-444444444444";
@@ -310,4 +311,10 @@ test("workbench dispatcher: a worker with an account takes the message; the root
       expect(texts).toEqual([PRIVATE_TASK_ACK_TEXT]);
     }
   }
+});
+
+test("private intake freezes only the authenticated receiver robot code and never invents a missing code", () => {
+  expect(decidePrivateTaskIntake(ctx({}, { receiverRobotCode: "original-bot" }))).toMatchObject({ action: "submit", input: { ingressRobotCode: "original-bot" } });
+  const legacy = decidePrivateTaskIntake(ctx()); expect(legacy.action).toBe("submit");
+  if (legacy.action === "submit") expect(legacy.input.ingressRobotCode).toBeUndefined();
 });

@@ -19,7 +19,8 @@ function catalog(path: string, installed: unknown[] = []) {
 type Harness = Awaited<ReturnType<typeof harness>>;
 async function open(transport?: NonNullable<Parameters<typeof harness>[0]>["transport"]) {
   const h = await harness({ transport: (path, init) => transport?.(path, init) ?? catalog(path) });
-  await h.login(); h.button("Fake Agent").click(); h.button("完整配置").click(); await tick(); h.button("知识与技能").click(); await tick(); return h;
+  await h.login(); await tick();
+  expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); return h;
 }
 function checkbox(h: Harness, label = "选择 search", checked = true) {
   const node = h.root.querySelectorAll("input").find((n: NodeStub) => n.getAttribute("aria-label") === label);
@@ -104,7 +105,7 @@ test("bundled Agent partial failure displays installed-unselected diagnostics de
   expect(h.calls.at(-1)!.path).toEndWith("/agents"); expect(h.root.textContent).toContain(diagnostic);
   expect(h.byId("field-displayName").value).toBe("Keep partial metadata"); expect(h.byId("field-instructions").value).toBe("Keep partial instructions");
   for (const label of ["选择 search", "选择 summarize"]) expect(h.root.querySelectorAll("input").find(node => node.getAttribute("aria-label") === label)?.checked).toBe(true);
-  expect(h.root.textContent).toContain("新来源 · projects/kit/search"); expect(h.root.textContent).toContain("新来源 · projects/kit/summarize");
+  expect(h.root.textContent).toContain("Projects / kit/search"); expect(h.root.textContent).toContain("Projects / kit/summarize");
   expect(h.root.textContent).not.toContain("已安装但未选中：summarize"); expect(h.root.textContent).not.toContain("PRIVATE SERVER PATH"); expect(h.root.textContent).not.toContain("/home/secret");
   expect(h.root.textContent).toContain("基于 v3"); expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
   expect(writes(h)).toHaveLength(1); expect(writes(h)[0]!.path).toEndWith("/skills/apply"); expect(writes(h)[0]!.body.sources).toHaveLength(2);
@@ -112,32 +113,32 @@ test("bundled Agent partial failure displays installed-unselected diagnostics de
 
 test("new Agent resources create identity first, remain open, then select and preserve a failed skill draft", async () => {
   const h = await harness({ agents: [], transport: path => path.endsWith("/skills/apply") ? Promise.resolve(Response.json({}, { status: 409 })) : catalog(path) });
-  await h.login(); h.button("创建 Agent").click(); await tick(); h.button("知识与技能").click();
+  await h.login(); h.button("创建 Agent").click(); await tick();
   expect(h.root.textContent).toContain("先保存创建，再选择技能"); expect(h.calls.some(c => c.path.includes("/skill-sources"))).toBe(false);
   h.input("field-displayName", "New Agent"); h.input("field-modelId", "fake-model", "change"); h.button("保存并继续配置").click(); await tick();
-  expect(h.location.hash).toBe("#agents/agent_fake_created/edit"); expect(h.button("知识与技能").getAttribute("aria-current")).toBe("page");
+  expect(h.location.hash).toBe("#agents/agent_fake_created/edit"); expect(h.byId("field-displayName").value).toBe("New Agent");
   checkbox(h); h.button("保存配置").click(); await tick();
   expect(writes(h).map(c => c.path)).toEqual(["/api/admin/v1/agents", "/api/admin/v1/agents/agent_fake_created/skills/apply"]);
   expect(h.root.textContent).toContain("Agent 已存在"); expect(h.root.textContent).toContain("技能选择尚未应用"); expect(h.root.textContent).toContain("新来源");
 });
 
 test("QCA hides local picker but cannot silently save or drop a pending local source draft", async () => {
-  const h = await open(); checkbox(h); h.button("基本信息").click(); h.input("field-kind", "qca", "change");
+  const h = await open(); checkbox(h); h.input("field-kind", "qca", "change");
   h.input("field-qcaAgentId", "agent_fake_remote", "change"); h.input("field-qcaEnvironmentId", "env_fake_remote", "change");
   h.byId("agent-form").dispatch("submit"); await tick(); expect(writes(h)).toEqual([]); expect(h.root.textContent).toContain("本地技能草稿");
-  h.input("field-kind", "local", "change"); h.button("知识与技能").click(); await tick();
+  h.input("field-kind", "local", "change"); h.button("刷新来源").click(); await tick();
   expect(h.root.textContent).toContain("新来源"); expect(checkbox(h).checked).toBe(true);
 });
 
 test("a rerender while QCA is selected restores local source preview and provenance on switch-back", async () => {
   const h = await open(path => path.endsWith("/skills/apply") ? Promise.resolve(Response.json({}, { status: 409 })) : undefined);
-  checkbox(h); h.button("基本信息").click(); h.input("field-kind", "qca", "change");
+  checkbox(h); h.input("field-kind", "qca", "change");
   const oldName = h.byId("field-displayName");
   h.history.pauseGo(); h.location.hash = "#settings"; await tick();
   // Let the real app's history restoration watchdog rerender the same draft.
   await new Promise(resolve => setTimeout(resolve, 1700));
   expect(h.byId("field-displayName")).not.toBe(oldName);
-  h.input("field-kind", "local", "change"); h.button("知识与技能").click(); await tick();
+  h.input("field-kind", "local", "change"); await tick();
   h.button("保存配置").click(); await tick();
   expect(writes(h)).toHaveLength(1);
   expect(writes(h)[0]!.body.sources).toEqual([{ rootId: "projects", relativePath: "kit/search", digest: a }]);
@@ -161,7 +162,7 @@ for (const reset of ["route", "account"]) test(`late skill reads and old control
   const late = deferred<Response>();
   const h = await open(path => path.includes("/scan?") ? late.promise : undefined);
   const editorNode = h.root.querySelectorAll("section").find(n => n.className.includes("editor-page"))!;
-  if (reset === "route") { h.button("返回列表").click(); await tick(); }
+  if (reset === "route") { h.location.hash = "#settings"; await tick(); }
   else { h.store.set("voxloom.console.logout-epoch", "new-account"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); }
   late.resolve(Response.json(scan({ ...source, description: "PRIVATE LATE SOURCE" }))); await tick();
   expect(h.root.textContent).not.toContain("PRIVATE LATE SOURCE"); expect(editorNode.textContent).not.toContain("PRIVATE LATE SOURCE");
@@ -191,22 +192,22 @@ test("failed explicit reload retains source and metadata draft and unlocks the p
 test("save-and-leave uses the same atomic apply rather than metadata PATCH", async () => {
   const actual = fakeAgent({ revision: 4, displayName: "Saved on leave", skills: [pin] });
   const h = await open(path => path.endsWith("/skills/apply") ? json({ agentId: actual.agentId, revision: 4, agent: actual, skills: [pin], installed: [pin], reused: [] }) : undefined);
-  checkbox(h); h.input("field-displayName", "Saved on leave"); h.button("返回列表").click(); await tick(); h.button("保存并离开").click(); await tick();
-  expect(h.location.hash).toContain("#agents?"); expect(writes(h)).toHaveLength(1); expect(writes(h)[0]!.path).toEndWith("/skills/apply");
+  checkbox(h); h.input("field-displayName", "Saved on leave"); h.location.hash = "#settings"; await tick(); h.button("保存并离开").click(); await tick();
+  expect(h.location.hash).toBe("#resources/models"); expect(writes(h)).toHaveLength(1); expect(writes(h)[0]!.path).toEndWith("/skills/apply");
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(false);
 });
 
 test("persisted QCA has no local picker reads and exec remains disabled", async () => {
   const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })] });
-  await h.login(); h.button("Fake Agent").click(); h.button("完整配置").click(); await tick(); h.button("知识与技能").click(); await tick();
-  expect(h.root.textContent).toContain("QCA 不使用本地技能"); expect(h.calls.some(c => /\/(skills|skill-sources)/.test(c.path))).toBe(false);
+  await h.login(); await tick();
+  expect(h.root.textContent).toContain("远端 Agent 不使用本地技能"); expect(h.calls.some(c => /\/(skills|skill-sources)/.test(c.path))).toBe(false);
   expect(h.byId("field-capability-exec").disabled).toBe(true);
 });
 
 test("QCA to local conversion is saved before mounting server-local skill sources", async () => {
   const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })], transport: path => catalog(path) });
-  await h.login(); h.button("Fake Agent").click(); h.button("完整配置").click(); await tick();
-  h.input("field-kind", "local", "change"); h.input("field-modelId", "fake-model", "change"); h.button("知识与技能").click(); await tick();
+  await h.login(); await tick();
+  h.input("field-kind", "local", "change"); h.input("field-modelId", "fake-model", "change"); await tick();
   expect(h.calls.some(c => /\/(skills|skill-sources)/.test(c.path))).toBe(false);
   expect(h.root.textContent).toContain("先保存切换为本地，再选择技能");
   h.button("保存并继续配置").click(); await tick();

@@ -3,6 +3,7 @@ import { lstatSync, opendirSync, realpathSync, type Stats } from "node:fs";
 import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { readSharedSkillRoots } from "../config/skill-roots.ts";
 import { idSchema } from "../domain.ts";
 import { AgentSkillInspectionError, inspectAgentSkillPackage } from "./agent-skill-store.ts";
 
@@ -179,7 +180,7 @@ export class SkillCatalogService {
   #allowed(path: string): boolean {
     if (this.#privatePaths.some(root => inside(root, path))) return false;
     const exception = inside(this.#ownSources, path) || inside(this.#projects, path);
-    if (process.env.VOXLOOM_ACCOUNT_WORKER === "1") return exception;
+    if (process.env.VOXLOOM_ACCOUNT_WORKER === "1") return exception || readSharedSkillRoots().some(root => inside(root.path, path));
     const platform = process.env.VOXLOOM_PLATFORM_ROOT;
     if (platform && inside(resolve(platform), path) && !exception) return false;
     return !inside(this.#data, path) || exception;

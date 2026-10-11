@@ -139,6 +139,29 @@ describe("account worker manager", () => {
     expect(children).toHaveLength(2);
   });
 
+  test("shared Skill approval changes fence pending readiness and bypass obsolete crash backoff", async () => {
+    const { manager, children, ids, paths } = await fixture("console", false);
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "vox-worker-approved-")));
+    cleanups.push(() => rmSync(outside, { recursive: true, force: true }));
+    const { writeSettings } = await import("../src/config/settings.ts");
+    const pending = manager.ensure(ids[0]!);
+    expect(children[0]!.options.env.VOXLOOM_SHARED_SKILL_ROOTS).toBe("[]");
+    const roots = [{ id: "team", label: "Team", path: outside }];
+    writeSettings(paths, { skillRoots: roots, knowloomMcpUrl: "https://private-platform.invalid" });
+    children[0]!.message();
+    await until(() => children.length === 2);
+    children[1]!.message(); await pending;
+    expect(children[0]!.disconnected).toBe(true);
+    expect(JSON.parse(children[1]!.options.env.VOXLOOM_SHARED_SKILL_ROOTS!)).toEqual(roots);
+    expect(JSON.stringify(children[1]!.options.env)).not.toContain("private-platform.invalid");
+    children[1]!.crash(); await until(() => children[1]!.disconnected);
+    writeSettings(paths, { skillRoots: [] });
+    const recovered = manager.ensure(ids[0]!);
+    await until(() => children.length === 3);
+    children[2]!.message(); await recovered;
+    expect(children[2]!.options.env.VOXLOOM_SHARED_SKILL_ROOTS).toBe("[]");
+  });
+
   test("rejects missing and disabled accounts before spawning", async () => {
     const { manager, children, accounts, ids } = await fixture();
     accounts.setUserEnabled(ids[0]!, false);

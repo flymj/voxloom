@@ -7,7 +7,11 @@ import { readSettings, writeSettings } from "../src/config/settings.ts";
 import { SkillRootError } from "../src/config/skill-roots.ts";
 
 const temps: string[] = [];
-afterEach(() => { for (const root of temps.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const originalWorker = process.env.VOXLOOM_ACCOUNT_WORKER;
+afterEach(() => {
+  for (const root of temps.splice(0)) rmSync(root, { recursive: true, force: true });
+  if (originalWorker === undefined) delete process.env.VOXLOOM_ACCOUNT_WORKER; else process.env.VOXLOOM_ACCOUNT_WORKER = originalWorker;
+});
 function fixture() {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "vox-skill-roots-"))); temps.push(base);
   const data = join(base, "data"); mkdirSync(data);
@@ -53,6 +57,7 @@ test("invalid, missing, non-directory, symlink and private paths each get a fixe
     [link, "skill_root_symlink"],
     [through, "skill_root_symlink"],
     [f.paths.root, "skill_root_private"],
+    [f.base, "skill_root_private"],
     [join(f.paths.root, "inside"), "skill_root_private"],
     [join(f.paths.root, "not-created-yet"), "skill_root_private"],
   ];
@@ -69,4 +74,33 @@ test("schema bounds: id pattern, label length and at most 16 roots", () => {
   expect(() => writeSettings(f.paths, { skillRoots: [{ id: "ok", label: "x".repeat(61), path: f.outside }] })).toThrow();
   const many = Array.from({ length: 17 }, (_, i) => ({ id: `r${i}`, label: "x", path: f.outside }));
   expect(() => writeSettings(f.paths, { skillRoots: many })).toThrow();
+});
+
+test("account-scoped settings accept only the own projects tree even without a worker environment flag", () => {
+  delete process.env.VOXLOOM_ACCOUNT_WORKER;
+  const f = fixture(), projects = join(f.paths.root, "projects"), shared = join(projects, "team", "skills");
+  mkdirSync(shared, { recursive: true });
+  const roots = [{ id: "team", label: "Team", path: shared }];
+  expect(writeSettings(f.paths, { skillRoots: roots }, { accountWorker: true }).skillRoots).toEqual(roots);
+  const foreign = join(f.base, "other-account", "projects"), agentSources = join(f.paths.root, "agents", "own-agent", "skill-sources");
+  for (const path of [foreign, agentSources]) mkdirSync(path, { recursive: true });
+  for (const path of [f.base, f.outside, f.paths.root, foreign, agentSources, projects + "-foreign"]) {
+    expect(code(() => writeSettings(f.paths, { skillRoots: [{ id: "bad", label: "Bad", path }] }, { accountWorker: true })))
+      .toEqual({ code: "skill_root_private", index: 0 });
+    expect(readSettings(f.paths).skillRoots).toEqual(roots);
+  }
+  expect(writeSettings(f.paths, { skillRoots: [{ id: "all", label: "All", path: projects }] }, { accountWorker: true }).skillRoots[0]?.path).toBe(projects);
+});
+
+test("worker environment enforces account root validation and symlink containment for direct settings writes", () => {
+  const f = fixture(), projects = join(f.paths.root, "projects"), shared = join(projects, "skills");
+  mkdirSync(shared, { recursive: true }); process.env.VOXLOOM_ACCOUNT_WORKER = "1";
+  expect(writeSettings(f.paths, { skillRoots: [{ id: "team", label: "T", path: shared }] }).skillRoots).toHaveLength(1);
+  expect(code(() => writeSettings(f.paths, { skillRoots: [{ id: "external", label: "E", path: f.outside }] })))
+    .toEqual({ code: "skill_root_private", index: 0 });
+  const link = join(projects, "escape"); symlinkSync(f.outside, link);
+  expect(code(() => writeSettings(f.paths, { skillRoots: [{ id: "escape", label: "E", path: link }] })))
+    .toEqual({ code: "skill_root_symlink", index: 0 });
+  expect(code(() => writeSettings(f.paths, { skillRoots: [{ id: "missing", label: "M", path: join(projects, "missing") }] })))
+    .toEqual({ code: "skill_root_missing", index: 0 });
 });

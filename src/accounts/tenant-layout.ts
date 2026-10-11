@@ -5,6 +5,8 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { BUILD_INFO } from "../build-info.ts";
 import { accountIntegrationEnvironment } from "../config/account-integrations.ts";
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
+import { SHARED_SKILL_ROOTS_ENV, type SkillRootEntry } from "../config/skill-roots.ts";
+import { platformSharedSkillRoots } from "./shared-skill-roots.ts";
 
 export type AccountWorkerKind = "console" | "serve";
 
@@ -85,7 +87,7 @@ export function prepareAccountTenant(platformPaths: VoxLoomPaths, accountId: str
   return { accountId, platformRoot, root, home, temporary, paths: resolvePaths(root, {}) };
 }
 
-export function accountWorkerEnvironment(layout: AccountTenantLayout): Record<string, string> {
+export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[] }): Record<string, string> {
   const environment: Record<string, string> = {};
   for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]) {
     const value = process.env[key];
@@ -104,6 +106,7 @@ export function accountWorkerEnvironment(layout: AccountTenantLayout): Record<st
     VOXLOOM_ACCOUNT_WORKER: "1",
     VOXLOOM_ACCOUNT_ID: layout.accountId,
     VOXLOOM_PLATFORM_ROOT: layout.platformRoot,
+    [SHARED_SKILL_ROOTS_ENV]: JSON.stringify(options?.sharedSkillRoots ?? platformSharedSkillRoots(layout.platformRoot)),
   };
 }
 
@@ -149,7 +152,7 @@ function addApplicationReadPaths(allowRead: (path: string, directory?: boolean) 
   }
 }
 
-function accountFilePolicy(layout: AccountTenantLayout): string[] {
+function accountFilePolicy(layout: AccountTenantLayout, sharedSkillRoots: readonly SkillRootEntry[]): string[] {
   const readable = new Set<string>();
   const metadata = new Set<string>(["/etc", "/var", "/tmp"]);
   const ancestors = (path: string) => {
@@ -180,6 +183,7 @@ function accountFilePolicy(layout: AccountTenantLayout): string[] {
     ancestors(path);
   }
   addApplicationReadPaths(allowRead);
+  for (const root of sharedSkillRoots) allowRead(root.path);
   ancestors(layout.root);
   return [
     "(deny file-read* file-write*)",
@@ -224,7 +228,7 @@ function assertBubblewrapAvailable(): void {
   bubblewrapProbed = true;
 }
 
-function bubblewrapCommand(layout: AccountTenantLayout, invocation: string[]): string[] {
+function bubblewrapCommand(layout: AccountTenantLayout, invocation: string[], sharedSkillRoots: readonly SkillRootEntry[]): string[] {
   assertBubblewrapAvailable();
   const bindings = new Map<string, string>();
   const skeletons = new Set<string>();
@@ -266,6 +270,7 @@ function bubblewrapCommand(layout: AccountTenantLayout, invocation: string[]): s
     if (path !== undefined && path !== "") bindSystemPath(path);
   }
   addApplicationReadPaths(allowApplicationRead);
+  for (const root of sharedSkillRoots) allowApplicationRead(root.path);
   const directories = new Set<string>(skeletons);
   for (const path of [...bindings.keys(), layout.root, "/dev", "/proc"]) {
     for (let parent = dirname(path); parent !== "/"; parent = dirname(parent)) directories.add(parent);
@@ -312,7 +317,7 @@ export function accountSandboxEnabled(environment: Readonly<Record<string, strin
 export function accountWorkerCommand(
   layout: AccountTenantLayout,
   kind: AccountWorkerKind,
-  options?: { sandbox?: boolean },
+  options?: { sandbox?: boolean; sharedSkillRoots?: readonly SkillRootEntry[] },
 ): string[] {
   validateWorkerLayout(layout, kind);
   const args = ["--data-dir", layout.root, "account-worker", "--kind", kind];
@@ -320,7 +325,8 @@ export function accountWorkerCommand(
     ? [process.execPath, ...args]
     : [process.execPath, resolve(import.meta.dir, "../main.ts"), ...args];
   if (!(options?.sandbox ?? accountSandboxEnabled())) return invocation;
-  if (process.platform === "linux") return bubblewrapCommand(layout, invocation);
+  const sharedSkillRoots = options?.sharedSkillRoots ?? platformSharedSkillRoots(layout.platformRoot);
+  if (process.platform === "linux") return bubblewrapCommand(layout, invocation, sharedSkillRoots);
   if (process.platform !== "darwin") throw new Error("Account workers are unsupported on this platform");
   const sandbox = "/usr/bin/sandbox-exec";
   try {
@@ -331,7 +337,7 @@ export function accountWorkerCommand(
   const profile = [
     "(version 1)",
     "(allow default)",
-    ...accountFilePolicy(layout),
+    ...accountFilePolicy(layout, sharedSkillRoots),
     "(deny process-info* signal (require-not (target same-sandbox)))",
   ].join("\n");
   return [sandbox, "-p", profile, ...invocation];

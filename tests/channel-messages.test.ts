@@ -77,7 +77,8 @@ test("parked-intake notices name the 15 minutes and only Console labels that exi
   expect(PENDING_BINDING_TEXT).toContain("自动继续");
   expect(BINDING_EXPIRED_TEXT).toContain("15 分钟");
   expect(BINDING_EXPIRED_TEXT).toContain("重新发送");
-  for (const label of ["设置", "钉钉身份绑定", "生成绑定码"]) {
+  expect(PENDING_BINDING_TEXT).not.toContain("「设置」");
+  for (const label of ["我的账号", "钉钉身份绑定", "生成绑定码"]) {
     expect(PENDING_BINDING_TEXT).toContain(`「${label}」`);
     expect(Bun.spawnSync(["grep", "-rlF", `"${label}"`, "src/admin/console/client"]).stdout.toString().trim()).not.toBe("");
   }

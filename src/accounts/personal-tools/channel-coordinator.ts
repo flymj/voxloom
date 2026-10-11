@@ -7,8 +7,10 @@ import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentDefinition } from "../../domain.ts";
+import type { EnqueueDeliveryInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, PENDING_BINDING_TEXT, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { buildRegistrationGuide, buildRegistrationGroupReply } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
@@ -92,6 +94,10 @@ export interface ChannelTaskCoordinatorPorts {
     & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace">>;
   streaming?: ChannelStreamingPorts;
   personalRunEventStreaming?: () => boolean;
+  /** Completion-only Q&A with host-scoped conversation knowledge. It MUST expose no execution tools. */
+  guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[] }) => Promise<{ answer: string; authenticationRequired: boolean }>;
+  /** Operator-configured reachable Console origin, never a value from the incoming message. */
+  consoleOrigin?: string;
   owner?: string;
   now?: () => number;
   /** How long an intake of a not-yet-bound sender waits for the binding (default 15 minutes). */
@@ -172,6 +178,7 @@ export class ChannelTaskCoordinator {
       await this.#parkedPass();
       await this.#watchPass();
       await this.#decisionPass();
+      this.#registrationReceiptPass();
       this.#receiptPass();
     } catch {
       if (!this.#warned) { this.#warned = true; console.warn("VoxLoom channel_coordinator_tick_failed"); }
@@ -205,11 +212,17 @@ export class ChannelTaskCoordinator {
     }
   }
 
-  #park(intake: IntakeView): void {
+  #park(intake: IntakeView, answer = ""): void {
     const now = (this.#p.now ?? Date.now)();
-    this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "pending_binding", kind: "notice", audience: "conversation", targetKind: "conversation", text: PENDING_BINDING_TEXT });
+    const origin = this.#p.consoleOrigin === undefined ? {} : { consoleOrigin: this.#p.consoleOrigin };
+    const addressable = intake.provider === "dingtalk" && intake.sender.subjectKind === "staff" && intake.sender.subjectId.trim() !== ""
+      && intake.sender.clientId.trim() !== "" && intake.sender.corpId.trim() !== "" && typeof intake.ingressRobotCode === "string" && intake.ingressRobotCode.trim() !== "";
+    const deliveries: Array<Omit<EnqueueDeliveryInput, "intakeId">> = [];
+    if (answer.trim() !== "") deliveries.push({ dedupeKey: "guest_answer", kind: "result", audience: "conversation", targetKind: "conversation", text: answer });
+    if (addressable) deliveries.push({ dedupeKey: "registration_help:private", kind: "notice", audience: "initiator", targetKind: "direct", text: buildRegistrationGuide(origin) });
+    else deliveries.push({ dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", targetKind: "conversation", text: buildRegistrationGroupReply({ status: "no_address", ...origin }) });
     // A row that was already parked keeps its original deadline.
-    this.#p.ledger.parkIntake(this.#owner, intake.intakeId, { expiresAt: intake.expiresAt ?? now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS) });
+    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "pending_binding", expiresAt: intake.expiresAt ?? now + (this.#p.bindingTtlMs ?? BINDING_TTL_MS) }, deliveries);
   }
 
   #notice(intake: IntakeView, textCode: string): void {
@@ -281,14 +294,40 @@ export class ChannelTaskCoordinator {
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     const who = this.#p.resolveSender(intake.sender, intake);
     // A workbench sender is never "not bound yet": the account is the identity, so a mismatch is a refusal, not a parked wait.
-    if (who === null) return intake.provider === "workbench" ? this.#reject(intake, "workbench_identity_unavailable") : this.#park(intake);
+    if (who === null) {
+      if (intake.provider === "workbench") return this.#reject(intake, "workbench_identity_unavailable");
+      // A stale reclaimed auth request must never repeat the guest answer. Its original deadline and identity survive.
+      if (intake.expiresAt !== null || this.#p.guestAnswer === undefined) return this.#park(intake);
+      const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
+      if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+      if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
+      const answer = await this.#p.guestAnswer({ intake, agent, text, ...(images?.length ? { images } : {}) });
+      if (answer.authenticationRequired) return this.#park(intake, answer.answer);
+      return this.#guestReply(intake, answer.answer);
+    }
     return this.#proceed(intake, who, text, intake.expiresAt !== null, images);
+  }
+
+  #guestReply(intake: IntakeView, answer: string): void {
+    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "reply", reason: "guest_answer" }, answer.trim() === "" ? [] : [
+      { dedupeKey: "guest_answer", kind: "result", audience: "conversation", targetKind: "conversation", text: answer },
+    ]);
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
   async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     const gate = await this.#p.admission({ userId: who.userId, intake });
-    if (!gate.allowed) return this.#reject(intake, gate.reason);
+    if (!gate.allowed) {
+      // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.
+      if (intake.provider === "dingtalk" && this.#p.guestAnswer !== undefined) {
+        const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
+        if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+        if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
+        const answer = await this.#p.guestAnswer({ intake, agent, text, ...(images?.length ? { images } : {}) });
+        if (!answer.authenticationRequired) return this.#guestReply(intake, answer.answer);
+      }
+      return this.#reject(intake, gate.reason);
+    }
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
     if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
@@ -868,6 +907,17 @@ export class ChannelTaskCoordinator {
           this.#step(r.userId, r.requestId, "channel.delivery_failed", `回复${channelLabel(r.provider)}失败`, { kind: r.kind, target_kind: d.targetKind, attempts: d.attempts, error_code: d.errorCode }, "error");
         }
       } catch { /* retried next tick */ }
+    }
+  }
+
+  /** Durable receipts survive restarts. A queued/retrying private message is never called delivered in the group. */
+  #registrationReceiptPass(): void {
+    const origin = this.#p.consoleOrigin === undefined ? {} : { consoleOrigin: this.#p.consoleOrigin };
+    for (const receipt of this.#p.ledger.pendingRegistrationReceipts(RECEIPT_LIMIT)) {
+      try {
+        this.#p.ledger.enqueueDelivery({ intakeId: receipt.intakeId, dedupeKey: "registration_help:receipt", kind: "notice", audience: "conversation", targetKind: "conversation",
+          text: buildRegistrationGroupReply({ status: receipt.sent ? "delivered" : "failed", ...origin }) });
+      } catch { /* retry without inventing a successful receipt */ }
     }
   }
 

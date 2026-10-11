@@ -18,6 +18,7 @@ import {
 import type { OutboundMessage } from "../domain.ts";
 import {
   createChannelDeliverySend,
+  assertRegistrationHelpConnection,
   CHANNEL_DELIVERY_CODES,
   channelDeliveryCode,
   type PrivateTaskChannelDeliveryPort,
@@ -28,6 +29,7 @@ import {
   PrivateTaskSendRejected,
   PrivateTaskSendRetry,
   type PrivateTaskDeliveryPumpPorts,
+  type PrivateTaskConnectionResolver,
 } from "../dispatch/private-task-delivery.ts";
 import type { PrivateTaskIntakePort } from "../dispatch/private-task-intake.ts";
 import {
@@ -83,6 +85,7 @@ const intakeInput = z.strictObject({
   agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), text: z.string().max(CHANNEL_INTAKE_BODY_MAX_BYTES), images: taskImagesSchema.optional(),
   resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   resultRobotNote: z.enum(["robot_ambiguous", "robot_unknown"]).nullable().optional(),
+  ingressRobotCode: TEXT.optional(),
   // Accepted so a worker running the same dispatcher code can send it, but never believed: the root restamps it.
   ingressIsolated: z.boolean().optional(),
 });
@@ -99,6 +102,7 @@ const deliveryRequest = z.strictObject({
   type: z.literal(DELIVERY), requestId: REQUEST_ID,
   delivery: z.strictObject({
     deliveryId: TEXT, targetKind: z.enum(["conversation", "direct", "robot"]), connectionId: TEXT, conversationId: TEXT,
+    hostAccountId: TEXT.optional(), audience: z.enum(["initiator", "conversation", "public"]).optional(),
     conversationKind: z.enum(["direct", "group"]), recipient: subject.nullable(), text: z.string().max(CHANNEL_OUTBOX_BODY_MAX_CHARS),
     robotId: TEXT.nullable().optional(),
     // Workbench deliveries: which kind of message this is, its dedupe key, the task, and the host-rendered card.
@@ -107,6 +111,8 @@ const deliveryRequest = z.strictObject({
     cardJson: z.string().max(CHANNEL_CARD_MAX_BYTES).nullable().optional(),
   }),
   intake: subject.extend({
+    provider: z.enum(["dingtalk", "workbench"]).optional(), hostAccountId: TEXT.optional(), connectionId: TEXT.optional(),
+    conversationId: TEXT.optional(), conversationKind: z.enum(["direct", "group"]).optional(), clientId: TEXT.optional(), corpId: TEXT.optional(), ingressRobotCode: TEXT.optional(),
     agentId: TEXT.optional(), agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
     resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   }),
@@ -298,8 +304,9 @@ export function createWorkerDeliveryHandler(
   reply: (message: unknown) => void,
   robot?: RobotAnnouncementSend,
   workbench?: WorkbenchPrivateTaskSink,
+  getConnection?: PrivateTaskConnectionResolver,
 ): (message: unknown) => boolean {
-  const deliver = createChannelDeliverySend(channels, robot, workbench);
+  const deliver = createChannelDeliverySend(channels, robot, workbench, getConnection);
   return message => {
     if (typeOf(message) !== DELIVERY) return false;
     const id = requestIdOf(message);
@@ -310,8 +317,8 @@ export function createWorkerDeliveryHandler(
     };
     if (!parsed.success) { answer("rejected"); return true; }
     const { delivery, intake } = parsed.data;
-    const { subjectKind, subjectId, ...rest } = intake;
-    const view = { sender: { subjectKind, subjectId }, agentId: rest.agentId ?? "", agentRevision: rest.agentRevision ?? 0, resultRobot: rest.resultRobot ?? null };
+    const { subjectKind, subjectId, clientId, corpId, ...rest } = intake;
+    const view = { ...rest, sender: { subjectKind, subjectId, clientId, corpId }, agentId: rest.agentId ?? "", agentRevision: rest.agentRevision ?? 0, resultRobot: rest.resultRobot ?? null };
     void deliver({ ...delivery, robotId: delivery.robotId ?? null } as unknown as ClaimedDelivery, view as unknown as IntakeView)
       .then(() => answer("sent"), error => answer(permanent(error) ? "rejected" : "retry",
         channelDeliveryCode(error)));
@@ -402,14 +409,14 @@ export function createWorkerStreamHandler(
 export function attachWorkerPrivateTask(
   channels: PrivateTaskChannelDeliveryPort & Partial<PrivateTaskStreamAdapter>,
   ipc: PrivateTaskIpcPort = processPort(),
-  options: { timeoutMs?: number; robot?: RobotAnnouncementSend; isolatesStaleUpdates?: boolean; workbench?: WorkbenchPrivateTaskSink } = {},
+  options: { timeoutMs?: number; robot?: RobotAnnouncementSend; isolatesStaleUpdates?: boolean; workbench?: WorkbenchPrivateTaskSink; getConnection?: PrivateTaskConnectionResolver } = {},
 ): { port: PrivateTaskIntakePort; decide(input: PrivateTaskDecisionInput): Promise<"ok" | PrivateTaskDecisionRefusal>; sendRunEvents(envelope: unknown): boolean; close(): void } {
   const send = (message: unknown): void => {
     if (!ipc.connected) throw new Error("private_task_unavailable");
     ipc.send(message);
   };
   const intake = createWorkerIntakePort(send, options);
-  const deliveries = createWorkerDeliveryHandler(channels, send, options.robot, options.workbench);
+  const deliveries = createWorkerDeliveryHandler(channels, send, options.robot, options.workbench, options.getConnection);
   const decisions = createWorkerDecisionPort(send, options);
   const streams = channels.startStream !== undefined && channels.updateStream !== undefined && channels.capabilities !== undefined
     ? createWorkerStreamHandler({
@@ -541,8 +548,8 @@ function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, i
   }
   const db = new Database(path, { readonly: true, create: false });
   try {
-    const connection = db.query<{ provider: string; enabled: number; client_id: string }, [string]>(
-      "SELECT provider, enabled, client_id FROM connections WHERE connection_id = ?",
+    const connection = db.query<{ provider: string; enabled: number; client_id: string; robot_code: string }, [string]>(
+      "SELECT provider, enabled, client_id, robot_code FROM connections WHERE connection_id = ?",
     ).get(input.connectionId);
     const installation = db.query<{
       provider: string; connection_id: string; conversation_id: string; agent_id: string; enabled: number; task_mode: string;
@@ -557,9 +564,10 @@ function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, i
       ? connection?.provider !== "workbench" || connection.enabled !== 1 || input.sender.clientId !== input.connectionId
         || input.sender.subjectKind !== "account" || input.sender.subjectId !== accountId || input.sender.corpId !== accountId
         || input.conversationKind !== "direct"
-      : connection?.provider !== "dingtalk" || connection.enabled !== 1 || connection.client_id !== input.sender.clientId || input.sender.subjectKind === "account") return "connection";
+      : connection?.provider !== "dingtalk" || connection.enabled !== 1 || connection.client_id !== input.sender.clientId
+        || (input.ingressRobotCode !== undefined && connection.robot_code !== input.ingressRobotCode) || input.sender.subjectKind === "account") return "connection";
     if (installation === null || installation === undefined || installation.provider !== input.provider || installation.enabled !== 1
-      || installation.task_mode !== "private_task" || installation.connection_id !== input.connectionId
+      || (workbench && installation.task_mode !== "private_task") || installation.connection_id !== input.connectionId
       || installation.conversation_id !== input.conversationId || installation.agent_id !== input.agentId) return "installation";
     // The robot the worker chose must be an active binding of this installation's Agent; anything else is dropped.
     if (input.resultRobot !== undefined && input.resultRobot !== null) {
@@ -724,6 +732,19 @@ export class PrivateTaskParentLink {
   tick(): Promise<void> { return this.#pump?.tick() ?? Promise.resolve(); }
 
   #forward(delivery: ClaimedDelivery, intake: IntakeView): Promise<void> {
+    assertRegistrationHelpConnection(delivery, intake, connectionId => {
+      const { layout, accountId } = this.#o;
+      if (intake.hostAccountId !== accountId || layout.accountId !== accountId
+        || layout.root !== join(layout.platformRoot, "users", accountId) || layout.paths.registryDb !== join(layout.root, "registry.sqlite")) {
+        throw new PrivateTaskSendRejected("onboarding host rejected");
+      }
+      canonicalFile(layout.paths.registryDb);
+      const db = new Database(layout.paths.registryDb, { readonly: true });
+      try {
+        const row = db.query<{ provider: "dingtalk" | "workbench"; enabled: number; client_id: string; robot_code: string }, [string]>("SELECT provider, enabled, client_id, robot_code FROM connections WHERE connection_id = ?").get(connectionId);
+        return row === null ? null : { connectionId, provider: row.provider, enabled: row.enabled === 1, clientId: row.client_id, robotCode: row.robot_code };
+      } finally { db.close(); }
+    });
     if (this.#stopped || !this.#o.allowed() || this.#pending.size >= MAX_PENDING) return Promise.reject(new Error("worker_unavailable"));
     const id = randomUUID();
     return new Promise<DeliveryAnswerWire>((resolveAnswer, reject) => {
@@ -734,12 +755,17 @@ export class PrivateTaskParentLink {
           type: DELIVERY, requestId: id,
           delivery: {
             deliveryId: delivery.deliveryId, targetKind: delivery.targetKind, connectionId: delivery.connectionId,
+            hostAccountId: delivery.hostAccountId, audience: delivery.audience,
             conversationId: delivery.conversationId, conversationKind: delivery.conversationKind,
             recipient: delivery.recipient, text: delivery.text, robotId: delivery.robotId,
             kind: delivery.kind, dedupeKey: delivery.dedupeKey, requestId: delivery.requestId, cardJson: delivery.cardJson ?? null,
           },
           intake: {
             subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId,
+            ...(delivery.dedupeKey === "registration_help:private" ? { provider: intake.provider, hostAccountId: intake.hostAccountId,
+              connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
+              clientId: intake.sender.clientId, corpId: intake.sender.corpId,
+              ...(typeof intake.ingressRobotCode === "string" ? { ingressRobotCode: intake.ingressRobotCode } : {}) } : {}),
             ...(delivery.targetKind === "robot" ? { agentId: intake.agentId, agentRevision: intake.agentRevision, resultRobot: intake.resultRobot } : {}),
           },
         });

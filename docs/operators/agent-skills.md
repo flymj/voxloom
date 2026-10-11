@@ -1,10 +1,27 @@
 # Agent-owned Skills
 
 Each local Agent has a private installed package directory and an explicit list
-of enabled Skills. Installation does not enable a Skill automatically. In the
-console, edit an Agent, expand **安装 Skill**, enter a source directory containing
-`SKILL.md`, then choose which installed versions to enable and save the Agent.
-Existing unsaved Agent fields are retained while installing.
+of enabled Skills. Installation does not enable a Skill automatically.
+
+In the console's **Agent Skills** page, the top table summarizes every Agent's
+saved selection. Configure shared discovery directories before choosing an
+Agent; the operator can add up to 16 shared directories. The **添加目录** dialog
+provides common locations, folder navigation, an optional pasted path and a
+display name. **添加并保存** persists the directory, confirms it with a fresh read,
+then refreshes the Skill table. Ordinary accounts see these directories and
+choose Skills for their Agents; they cannot add or remove discovery directories.
+Existing account-specific directories remain readable. Select an Agent on the left, then use
+the fixed-height table on the right to search, filter and check individual
+Skills across the available directories. Checks save automatically after a
+short pause. The status and summary confirm successful saves; failed saves
+preserve the selection for an explicit retry. Replacing an installed version
+still asks for confirmation.
+
+Directory updates and saved selections need no service restart. New Runs in
+follow-latest conversations use the new selection; running Runs, pinned
+conversations and queued jobs retain their original snapshots. In the full
+Agent editor, the same table participates in the editor's unified **保存配置**
+action so Skills and other unsaved Agent fields are saved together.
 
 ## CLI
 
@@ -36,7 +53,7 @@ manifest name. Packages may include instructions, scripts and resources;
 symlinks and special files are rejected. Each package is limited to 1024 files,
 8 MiB per file, 64 MiB total, and 32 directory levels. A selected scope is also
 limited to 16,384 filesystem entries and 128 MiB across all packages. Account console sources must lie within that account's project
-resource root. Credentials belong in account-managed configuration, not in a
+resource root or an operator-approved shared discovery directory. Credentials belong in account-managed configuration, not in a
 Skill package.
 
 ## Storage and execution

@@ -100,7 +100,7 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
     provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst",
     conversationId: "cid", conversationKind: "direct", messageId: `m-${++n}`,
     sender: { clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "id1", displayName: "Ada" },
-    agentOwnerId: U1, agentId: agent.agentId, agentRevision: agent.revision, text, ...over,
+    agentOwnerId: U1, agentId: agent.agentId, agentRevision: agent.revision, ingressRobotCode: "robot", text, ...over,
   }).intakeId;
   const pump = async (coordinator: ChannelTaskCoordinator, done: () => boolean) => {
     for (let i = 0; i < 300; i += 1) { await coordinator.tick(); if (done()) return; await Bun.sleep(25); }
@@ -767,8 +767,10 @@ test("unbound sender: parked with one notice, the text kept, no task", async () 
   expect(rowBody(f.root, id)).toBe("secret ask");
   const out = f.deliveries(id);
   expect(out).toHaveLength(1);
-  expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "pending_binding", targetKind: "conversation", audience: "conversation" });
-  expect(f.bodyOf(id, "pending_binding")).toMatch(/15 分钟.*「设置」.*「钉钉身份绑定」.*自动继续/);
+  expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "registration_help:private", targetKind: "direct", audience: "initiator", recipient: { subjectKind: "staff", subjectId: STRANGER.subjectId } });
+  const guide = f.bodyOf(id, "registration_help:private");
+  expect(guide).toContain("我的账号 → 钉钉身份 → 绑定 → 生成绑定码");
+  expect(guide).toContain("15 分钟");
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
   // a second message of the same unbound sender is parked on its own
   clock.t += 1000;
@@ -820,7 +822,7 @@ test("claimed after binding but not allowed: rejected with the admission reason 
   await c.tick();
   expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed" });
   expect(rowBody(f.root, id)).toBeNull();
-  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["pending_binding", "rejected"]);
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["registration_help:private", "rejected"]);
   expect(f.bodyOf(id, "rejected")).toMatch(/多人使用尚未开放/);
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
 });
@@ -838,7 +840,7 @@ test("expiry: one notice, the text cleared, and a later binding does not revive 
   await c.tick(); await c.tick();
   expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "binding_expired" });
   expect(rowBody(f.root, id)).toBeNull();
-  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["binding_expired", "pending_binding"]);
+  expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["binding_expired", "registration_help:private"]);
   expect(f.bodyOf(id, "binding_expired")).toBe("绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。");
   f.known.set(f.key(STRANGER), U1);
   await c.tick(); await c.tick();
@@ -852,7 +854,7 @@ test("more than five parked rows of one identity: the oldest expire without a no
   const c = fresh(f.ports());
   const ids: string[] = [];
   for (let i = 0; i < 7; i += 1) { clock.t += 10; ids.push(f.submit(`m${i}`, { sender: STRANGER })); await c.tick(); }
-  for (const id of ids.slice(0, 2)) { expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "binding_expired" }); expect(rowBody(f.root, id)).toBeNull(); expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["pending_binding"]); }
+  for (const id of ids.slice(0, 2)) { expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "binding_expired" }); expect(rowBody(f.root, id)).toBeNull(); expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["registration_help:private"]); }
   for (const id of ids.slice(2)) expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
 });
 

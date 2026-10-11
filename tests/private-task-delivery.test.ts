@@ -144,7 +144,7 @@ describe("PrivateTaskDeliveryPump", () => {
   });
 
   test("a session reset cannot release a queued robot result from a knowledge-protected task", async () => {
-    const f = setup(), id = f.submit({ conversationKind: "group" });
+    const f = setup(), id = f.submit({ conversationKind: "group", ingressRobotCode: "robot" });
     const requestId = "22222222-2222-4222-8222-222222222222";
     f.ledger.claimIntake("console", { limit: 1, staleAfterMs: 1000 });
     f.ledger.settleIntake("console", id, { outcome: "task", userId: OWNER, requestId });
@@ -234,4 +234,78 @@ test("private replies use the channel's finalized presentation port with a stabl
   expect((calls[0]!.presentation as { text: string }).text).toBe("private answer");
   expect(calls[0]!.target.senderId).toBe("staff-1");
   expect(calls[0]!.idempotencyKey).toBe(calls[1]!.idempotencyKey);
+});
+
+describe("registration help private recipient boundary", () => {
+  function onboarding() {
+    const f = setup(), id = f.submit({ conversationKind: "group", ingressRobotCode: "robot" });
+    f.enqueue(id, "registration_help:private", "PRIVATE-ONBOARDING", { targetKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff-1" } });
+    const delivery = f.ledger.claimDeliveries("guard-test", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })[0]!;
+    const intake = f.ledger.getIntake(id)!;
+    return { f, id, delivery, intake };
+  }
+  const connection = () => ({ connectionId: "conn", provider: "dingtalk" as const, enabled: true, clientId: "app", robotCode: "robot" });
+  test("only the original employee receives onboarding via the original currently enabled bot", async () => {
+    const { delivery, intake } = onboarding(), sent: MessageTarget[] = [];
+    const send = createChannelDeliverySend({ send: async target => { sent.push(target); return { providerMessageId: "sent", mode: "proactive" }; } }, undefined, undefined, connection);
+    await send(delivery, intake);
+    expect(sent).toEqual([expect.objectContaining({ connectionId: "conn", conversationId: "cid", conversationKind: "direct", senderId: "staff-1" })]);
+  });
+  for (const [name, change] of [
+    ["another employee", { recipient: { subjectKind: "staff", subjectId: "staff-2" } }],
+    ["an open recipient", { recipient: { subjectKind: "open", subjectId: "open-1" } }],
+    ["another host", { hostAccountId: OTHER_HOST }], ["another bot", { connectionId: "other-bot" }],
+    ["another conversation", { conversationId: "other-chat" }], ["changed conversation kind", { conversationKind: "direct" }],
+    ["group delivery", { targetKind: "conversation" }], ["notify robot", { targetKind: "robot", robotId: "robot" }],
+    ["missing recipient", { recipient: null }], ["public audience", { audience: "public" }],
+  ] as const) test("rejects onboarding to " + name + " before any transport", async () => {
+    const { delivery, intake } = onboarding(), sent: unknown[] = [];
+    const send = createChannelDeliverySend({ send: async target => { sent.push(target); return { providerMessageId: "sent", mode: "proactive" }; } }, async input => { sent.push(input); }, undefined, connection);
+    await expect(send({ ...delivery, ...change } as ClaimedDelivery, intake)).rejects.toMatchObject({ retryable: false });
+    expect(sent).toEqual([]);
+  });
+  for (const [name, change] of [
+    ["open identity", { subjectKind: "open" }], ["account identity", { subjectKind: "account" }],
+    ["empty employee id", { subjectId: "" }], ["empty bot identity", { clientId: "" }], ["empty corporate identity", { corpId: "" }],
+  ] as const) test("rejects onboarding with " + name, async () => {
+    const { delivery, intake } = onboarding(), sent: unknown[] = [];
+    const send = createChannelDeliverySend({ send: async target => { sent.push(target); return { providerMessageId: "sent", mode: "proactive" }; } }, undefined, undefined, connection);
+    await expect(send(delivery, { ...intake, sender: { ...intake.sender, ...change } })).rejects.toMatchObject({ retryable: false });
+    expect(sent).toEqual([]);
+  });
+  for (const [name, getConnection] of [
+    ["missing resolver", undefined], ["deleted connection", () => null], ["disabled connection", () => ({ ...connection(), enabled: false })],
+    ["rotated bot", () => ({ ...connection(), clientId: "rotated" })], ["changed robot code", () => ({ ...connection(), robotCode: "rotated-robot" })], ["wrong provider", () => ({ ...connection(), provider: "workbench" as const })],
+    ["wrong connection", () => ({ ...connection(), connectionId: "other" })], ["unreadable registry", () => { throw new Error("SECRET"); }],
+  ] as const) test("fails closed for " + name, async () => {
+    const { delivery, intake } = onboarding(), sent: unknown[] = [];
+    const send = createChannelDeliverySend({ send: async target => { sent.push(target); return { providerMessageId: "sent", mode: "proactive" }; } }, undefined, undefined, getConnection);
+    await expect(send(delivery, intake)).rejects.toMatchObject({ retryable: false }); expect(sent).toEqual([]);
+  });
+  test("duplicate intake retains the original sender and failed retry rechecks the live bot", async () => {
+    const f = setup(), input = { messageId: "duplicate", conversationKind: "group" as const, ingressRobotCode: "robot" };
+    const id = f.submit(input); expect(f.submit(input)).toBe(id); expect(() => f.submit({ ...input, sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "attacker", displayName: "Other" } })).toThrow("channel_ledger_conflict");
+    f.enqueue(id, "registration_help:private", "PRIVATE", { targetKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff-1" } });
+    f.enqueue(id, "registration_help:private", "PRIVATE", { targetKind: "direct", recipient: { subjectKind: "staff", subjectId: "attacker" } });
+    let current = connection(), network = 0;
+    const send = createChannelDeliverySend({ send: async () => { network++; throw new Error("temporary failure"); } }, undefined, undefined, () => current);
+    const pump = f.pump({ send }); await pump.tick(); expect(network).toBe(1);
+    current = { ...current, clientId: "rotated" }; f.clock.t += 2_000; await pump.tick(); await pump.tick();
+    expect(network).toBe(1); expect(f.ledger.listDeliveries({ intakeId: id })).toEqual([expect.objectContaining({ state: "failed", errorCode: "send_rejected", attempts: 2 })]);
+  });
+});
+
+test("onboarding pump rejects a forged employee before invoking any send port", async () => {
+  const f = setup(), id = f.submit();
+  f.enqueue(id, "registration_help:private", "PRIVATE", { targetKind: "direct", recipient: { subjectKind: "staff", subjectId: "other" } });
+  await f.pump().tick();
+  expect(f.sent).toEqual([]); expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "send_rejected", attempts: 1 });
+});
+
+test("legacy onboarding without a frozen receiving robot fails closed", async () => {
+  const f = setup(), id = f.submit(); f.enqueue(id, "registration_help:private", "PRIVATE", { targetKind: "direct" });
+  let sends = 0;
+  const send = createChannelDeliverySend({ send: async () => { sends++; return { providerMessageId: "sent", mode: "proactive" }; } }, undefined, undefined,
+    () => ({ connectionId: "conn", provider: "dingtalk", enabled: true, clientId: "app", robotCode: "robot" }));
+  await f.pump({ send }).tick(); expect(sends).toBe(0); expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "send_rejected" });
 });

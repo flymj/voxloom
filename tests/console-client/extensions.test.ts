@@ -14,6 +14,7 @@ function catalogRoute(path: string) {
 async function setup(handler?: (path: string, options: any) => Promise<unknown>) {
   let saved = { ...agent }, installed = [skill];
   return featureHarness("./features/extensions/index.ts", "createExtensionsPage", async (path, options) => {
+    if (path === "/settings") return { skillRoots: [], skillRootStatus: [] };
     const route = catalogRoute(path); if (route) return route;
     if (handler) return handler(path, options);
     if (path === "/agents") return [saved, remote];
@@ -22,14 +23,94 @@ async function setup(handler?: (path: string, options: any) => Promise<unknown>)
     return { skills: installed, selected: saved.skills };
   });
 }
-async function choose(h: Awaited<ReturnType<typeof setup>>, id = agent.agentId) { h.input("extensions-agent", id, "change"); await flush(); }
+async function choose(h: Awaited<ReturnType<typeof setup>>, id = agent.agentId) {
+  const c = h.page.node.querySelectorAll("button").find((n: TestNode) => n.dataset.agentId === id);
+  expect(c).toBeDefined(); c.click(); await flush();
+}
 function sourceCheck(h: Awaited<ReturnType<typeof setup>>, value = true) { const c = h.page.node.querySelectorAll("input").find((n: TestNode) => n.getAttribute("aria-label") === "选择 search"); expect(c).toBeDefined(); c.checked = value; c.dispatch("change"); return c; }
 async function replacement(h: Awaited<ReturnType<typeof setup>>) { h.button("取消选择 search").click(); sourceCheck(h); }
 const writes = (h: Awaited<ReturnType<typeof setup>>) => h.calls.filter(c => c.options?.method && c.options.method !== "GET");
+test("shared discovery settings and saved all-Agent summary load before choosing an Agent", async () => {
+  const h = await setup(); await h.page.refresh();
+  expect(h.calls.some(c => c.path === "/settings")).toBe(true);
+  const summary = h.page.node.querySelector(".skill-agent-summary");
+  expect(summary.textContent).toContain("Local"); expect(summary.textContent).toContain("search");
+  expect(h.calls.some(c => c.path.includes("skill-sources"))).toBe(false); h.dispose();
+});
+test("checkbox changes auto-save once and update the confirmed Agent summary", async () => {
+  const h = await setup(); await h.page.refresh(); await choose(h);
+  h.button("取消选择 search").click(); await Bun.sleep(300); await flush();
+  expect(writes(h)).toEqual([{ path: "/agents/a%2Fone/skills/apply", options: { method: "POST", body: { expectedRevision: 4, sources: [], retained: [] } } }]);
+  expect(h.page.isDirty()).toBe(false);
+  const summary = h.page.node.querySelector(".skill-agent-summary");
+  expect(summary.textContent).not.toContain("search"); expect(summary.textContent).toContain("未选择"); h.dispose();
+});
+test("source refresh resumes a pending automatic save after temporary verification", async () => {
+  let saved = { ...agent, skills: [] as Array<{ name: string; digest: string }> };
+  const h = await setup(async (path, options) => {
+    if (options?.method === "POST") {
+      saved = { ...saved, revision: 5, skills: [{ name: source.name, digest: source.digest }] };
+      return { agentId: saved.agentId, revision: saved.revision, skills: saved.skills, installed: saved.skills, reused: [] };
+    }
+    return path === "/agents" ? [saved] : { skills: [], selected: saved.skills };
+  }); await h.page.refresh(); await choose(h);
+  sourceCheck(h); h.button("刷新来源").click(); await flush();
+  await Bun.sleep(300); await flush();
+  expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(false);
+  expect(h.page.node.querySelector(".skill-save-status").textContent).toContain("已保存"); h.dispose();
+});
+test("refreshing after a failed automatic save still requires a deliberate retry", async () => {
+  const h = await setup(async (path, options) => {
+    if (options?.method === "POST") throw { status: 500, code: "install_failed" };
+    return path === "/agents" ? [{ ...agent, skills: [] }] : { skills: [], selected: [] };
+  }); await h.page.refresh(); await choose(h); sourceCheck(h);
+  await Bun.sleep(300); await flush(); expect(writes(h)).toHaveLength(1);
+  h.button("刷新来源").click(); await flush(); await Bun.sleep(300); await flush();
+  expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(true);
+  expect(h.button("应用 Skill 选择").disabled).toBe(false); h.dispose();
+});
+test("failed automatic save keeps the confirmed summary and does not retry itself", async () => {
+  const h = await setup(async (path, options) => {
+    if (options?.method === "POST") throw { status: 500, code: "install_failed" };
+    return path === "/agents" ? [agent] : { skills: [skill], selected: agent.skills };
+  }); await h.page.refresh(); await choose(h); h.button("取消选择 search").click();
+  await Bun.sleep(300); await flush(); expect(h.page.isDirty()).toBe(true);
+  expect(h.page.node.querySelector(".skill-agent-summary").textContent).toContain("search");
+  await Bun.sleep(300); expect(writes(h)).toHaveLength(1); h.dispose();
+});
+test("quick checkbox reversal cancels pending persistence and disposal cancels delayed saves", async () => {
+  const h = await setup(); await h.page.refresh(); await choose(h);
+  h.button("取消选择 search").click();
+  const owned = h.page.node.querySelectorAll("input").find((n: TestNode) => n.getAttribute("aria-label") === "选择已安装 search");
+  owned.checked = true; owned.dispatch("change"); await Bun.sleep(300); await flush();
+  expect(writes(h)).toHaveLength(0); expect(h.page.isDirty()).toBe(false);
+  h.button("取消选择 search").click(); h.dispose(); await Bun.sleep(300);
+  expect(writes(h)).toHaveLength(0);
+});
+test("operator directory dialog blocks Agent switches and closing after saving restores them", async () => {
+  let configured: any[] = [];
+  const h = await featureHarness("./features/extensions/index.ts", "createExtensionsPage", async (path, options) => {
+    if (path === "/settings") { if (options?.method === "PATCH") configured = options.body.skillRoots; return { skillRoots: configured }; }
+    if (path.startsWith("/settings/skill-roots/browse")) return { path: "/srv/skills", parentPath: "/srv", roots: [], directories: [], status: "empty", complete: true };
+    if (path === "/agents") return [{ ...agent, skills: [] }, remote];
+    if (path.endsWith("/skills")) return { skills: [], selected: [] };
+    if (path.endsWith("/skill-sources")) return { roots: configured.map(r => ({ id: "cfg-" + r.id, label: r.label, status: "ready", source: "configured" })) };
+    const rootId = new URL(path, "https://local.invalid").searchParams.get("rootId");
+    return { rootId, relativePath: "", status: "ready", complete: true, entries: [{ ...source, rootId }], plugins: [], discoveredCount: 1 };
+  }, true); await h.page.refresh(); await choose(h);
+  h.button("添加目录").click(); await flush(); h.input("skill-root-label", "Team");
+  const remoteButton = () => h.page.node.querySelectorAll("button").find((n: TestNode) => n.dataset.agentId === "remote");
+  expect(remoteButton().disabled).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
+  h.button("添加并保存").click(); await flush();
+  expect(h.document.body.querySelector("dialog")).toBeNull(); expect(remoteButton().disabled).toBe(false);
+  expect(h.calls.filter(c => c.options?.method === "PATCH")).toHaveLength(1);
+  expect(h.page.node.querySelectorAll("input").some((n: TestNode) => n.getAttribute("aria-label") === "选择 search")).toBe(true);
+  expect(h.page.isDirty()).toBe(false); h.dispose();
+});
 test("lazy authorized directory picker replaces manual path form and retains exact selected digest", async () => {
-  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(h.byId("extensions-agent").value).toBe(""); await choose(h);
-  expect(h.page.node.textContent).toContain("下次运行使用"); expect(h.page.node.textContent).toContain("保留快照"); expect(h.page.node.textContent).not.toContain("/private/service");
-  expect(h.page.node.querySelectorAll("input").some((n: TestNode) => n.type === "text")).toBe(false); sourceCheck(h); expect(writes(h)).toHaveLength(0);
+  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(h.page.node.querySelectorAll("button").some((n: TestNode) => n.dataset.agentId && n.getAttribute("aria-current") === "page")).toBe(false); await choose(h);
+  expect(h.page.node.textContent).toContain("下次运行立即使用"); expect(h.page.node.textContent).toContain("保留快照"); expect(h.page.node.textContent).not.toContain("/private/service");
+  expect(h.page.node.querySelectorAll("input").filter((n: TestNode) => n.type === "text").map((n: TestNode) => n.id)).toEqual([]); sourceCheck(h); expect(writes(h)).toHaveLength(0);
   expect(h.page.node.textContent).toContain("同名不同摘要"); expect(h.button("应用 Skill 选择").disabled).toBe(true);
 });
 test("Apply uses strict sources/retained CAS body and explicitly confirms installed replacement", async () => {
@@ -39,6 +120,8 @@ test("Apply uses strict sources/retained CAS body and explicitly confirms instal
 });
 test("replacement cancellation writes nothing and preserves draft", async () => {
   const h = await setup(); await h.page.refresh(); await choose(h); await replacement(h); h.button("应用 Skill 选择").click(); await flush(); h.button("取消").click(); await flush(); expect(writes(h)).toHaveLength(0); expect(h.page.isDirty()).toBe(true); expect(h.page.isBusy()).toBe(false);
+  h.button("刷新来源").click(); await flush(); await Bun.sleep(300); await flush();
+  expect(writes(h)).toHaveLength(0); expect(h.document.body.querySelector("dialog")).toBeNull(); h.dispose();
 });
 test("retained-only save never installs or grants rights and removal waits for saved deselection", async () => {
   const h = await setup(); await h.page.refresh(); await choose(h); expect(h.button("移除 search").disabled).toBe(true); h.button("移除 search").click(); expect(writes(h)).toHaveLength(0);
@@ -50,7 +133,7 @@ test("pending save owns busy through completion refresh and prevents duplicate m
   const post = deferred<unknown>(), refresh = deferred<unknown>(); let completing = false;
   const h = await setup(async (path, options) => { if (options?.method === "POST") { const result = await post.promise; completing = true; return result; } if (path === "/agents") return completing ? refresh.promise : [agent, remote]; return { skills: [skill], selected: completing ? [] : agent.skills }; });
   await h.page.refresh(); await choose(h); h.button("取消选择 search").click(); const apply = h.button("应用 Skill 选择"); apply.click(); await flush(); expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
-  sourceCheck(h); apply.click(); await choose(h, "remote"); expect(h.byId("extensions-agent").value).toBe(agent.agentId); expect(writes(h)).toHaveLength(1);
+  sourceCheck(h); apply.click(); await choose(h, "remote"); expect(h.page.node.querySelectorAll("button").find((n: TestNode) => n.dataset.agentId === agent.agentId).getAttribute("aria-current")).toBe("page"); expect(writes(h)).toHaveLength(1);
   post.resolve({ agentId: agent.agentId, revision: 5, skills: [], installed: [], reused: [] }); await flush(); expect(h.page.isBusy()).toBe(true);
   refresh.resolve([{ ...agent, revision: 5, skills: [] }, remote]); await flush(); expect(h.page.isBusy()).toBe(false); expect(h.page.isDirty()).toBe(false); expect(writes(h)).toHaveLength(1);
 });
@@ -112,7 +195,7 @@ test("dirty navigation offers stay or discard only; never implicitly installs", 
 });
 test("dirty Agent switch discards only after confirmation and stale controls cannot act", async () => {
   const h = await setup(); await h.page.refresh(); await choose(h); await replacement(h); const c = sourceCheck(h), apply = h.button("应用 Skill 选择");
-  const switchAgent = choose(h, "remote"); await flush(); h.button("放弃并离开").click(); await switchAgent; await flush(); expect(h.byId("extensions-agent").value).toBe("remote"); expect(h.page.node.textContent).toContain("不支持本地");
+  const switchAgent = choose(h, "remote"); await flush(); h.button("放弃并离开").click(); await switchAgent; await flush(); expect(h.page.node.querySelectorAll("button").find((n: TestNode) => n.dataset.agentId === "remote").getAttribute("aria-current")).toBe("page"); expect(h.page.node.textContent).toContain("不支持本地");
   const count = h.calls.length; apply.click(); c.checked = true; c.dispatch("change"); await flush(); expect(h.calls).toHaveLength(count); expect(c.getAttribute("aria-label")).toBeNull();
 });
 test("removal confirmation freezes picker and cannot alter selection or rebase an existing draft", async () => {
@@ -124,13 +207,13 @@ test("removal confirmation freezes picker and cannot alter selection or rebase a
 });
 for (const reject of [false, true]) test("superseded Agent catalog " + reject + " cannot replace current same-Agent data", async () => {
   const late = deferred<unknown>(); let reads = 0; const h = await setup(async path => path === "/agents" ? [agent] : ++reads === 1 ? late.promise : { skills: [{ ...skill, description: "Newest catalog" }], selected: agent.skills });
-  await h.page.refresh(); h.input("extensions-agent", agent.agentId, "change"); await flush(); await h.page.refresh();
+  await h.page.refresh(); await choose(h); await h.page.refresh();
   if (reject) late.reject(new Error("old failure")); else late.resolve({ skills: [{ ...skill, description: "Old private catalog" }], selected: agent.skills }); await flush(); expect(h.page.node.textContent).toContain("Newest catalog"); expect(h.page.node.textContent).not.toContain("Old private catalog");
 });
 test("late catalog never populates another Agent or disposed page", async () => {
   const late = deferred<unknown>(), two = { ...agent, agentId: "two", displayName: "Two", skills: [] };
   const h = await setup(async path => path === "/agents" ? [agent, two] : path.includes("a%2Fone") ? late.promise : { skills: [{ ...skill, description: "Two catalog" }], selected: [] });
-  await h.page.refresh(); h.input("extensions-agent", agent.agentId, "change"); await flush(); await choose(h, "two"); late.resolve({ skills: [skill], selected: agent.skills }); await flush(); expect(h.page.node.textContent).toContain("Two catalog"); expect(h.page.node.textContent).not.toContain("Private search skill");
+  await h.page.refresh(); await choose(h); await choose(h, "two"); late.resolve({ skills: [skill], selected: agent.skills }); await flush(); expect(h.page.node.textContent).toContain("Two catalog"); expect(h.page.node.textContent).not.toContain("Private search skill");
   const text = h.page.node.querySelectorAll("p").find((n: TestNode) => n.textContent === "Two catalog"); h.dispose(); expect(h.page.node.textContent).toBe(""); expect(text.textContent).toBe("");
 });
 test("QCA and malformed reads fail closed without source requests or false empty state", async () => {

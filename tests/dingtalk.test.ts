@@ -2427,3 +2427,45 @@ test("disabled proactive OTO is permanent so finalized delivery can use its card
   expect((error as Error).message).toContain("chatbotId.notAllow.sendOTO");
  }
 });
+
+for (const [name, activeBot] of [
+  ["another client", { ...connection, clientId: "client-B", robotCode: "robot-B" }],
+  ["another robot under the same client", { ...connection, robotCode: "robot-B" }],
+] as const) test("onboarding rejects stale active adapter for " + name + " even when registry has returned to original bot", async () => {
+  const { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } = await import("../src/accounts/personal-tools/channel-ledger.ts");
+  const { createChannelDeliverySend } = await import("../src/dispatch/private-task-delivery.ts");
+  const root = mkdtempSync(join(tmpdir(), "onboarding-bot-fence-")), ledger = ChannelTaskLedger.open(root), network: unknown[] = [];
+  const adapter = new DingTalkAdapter({ credentials: { getDingTalkSecret: () => ({ value: "secret", generation: 1 }) }, acceptInbound: async () => ({ inboxId: "in", duplicate: false }), clientFactory: () => new FakeStreamClient(), accessTokenFetcher: defaultTokenFetcher,
+    openApi: fakeOpenApi({ sendDirect: async input => { network.push(input); return "sent"; }, sendFinalizedCard: async input => { network.push(input); return "card"; } }) });
+  try {
+    await adapter.connect(connection); await adapter.disconnect("c1"); await adapter.connect(activeBot);
+    const intakeId = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "c1", installationId: "inst", conversationId: "group", conversationKind: "group", messageId: "msg", sender: { clientId: "client-id", corpId: "corp", subjectKind: "staff", subjectId: "employee-A", displayName: "A" }, agentOwnerId: PLATFORM_OWNER_ACCOUNT_ID, agentId: "agent", agentRevision: 1, text: "help", ingressRobotCode: "robot-1" }).intakeId;
+    ledger.enqueueDelivery({ intakeId, dedupeKey: "registration_help:private", kind: "account_needed", audience: "initiator", targetKind: "direct", text: "PRIVATE" });
+    const delivery = ledger.claimDeliveries("test", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })[0]!;
+    const send = createChannelDeliverySend(adapter, undefined, undefined, () => connection);
+    await expect(send(delivery, ledger.getIntake(intakeId)!)).rejects.toMatchObject({ classification: "permanent" }); expect(network).toEqual([]);
+  } finally { await adapter.disconnect("c1"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("onboarding rechecks the exact active bot after asynchronous token retrieval", async () => {
+  let releaseToken!: (value: string) => void; const network: unknown[] = [];
+  const adapter = new DingTalkAdapter({ credentials: { getDingTalkSecret: () => ({ value: "secret", generation: 1 }) }, acceptInbound: async () => ({ inboxId: "in", duplicate: false }), clientFactory: () => new FakeStreamClient(), accessTokenFetcher: () => new Promise<string>(resolve => { releaseToken = resolve; }),
+    openApi: fakeOpenApi({ sendDirect: async input => { network.push(input); return "sent"; } }) });
+  await adapter.connect(connection);
+  try {
+    const pending = adapter.send({ connectionId: "c1", conversationId: "origin", conversationKind: "direct", senderId: "employee-A", inboundTransportEventId: "onboarding", expectedDingTalkBot: { clientId: "client-id", robotCode: "robot-1" } }, { format: "text", text: "PRIVATE" });
+    await Promise.resolve(); await adapter.disconnect("c1"); await adapter.connect({ ...connection, clientId: "client-B", robotCode: "robot-B" }); releaseToken("token-A");
+    await expect(pending).rejects.toMatchObject({ classification: "permanent" }); expect(network).toEqual([]);
+  } finally { await adapter.disconnect("c1"); }
+});
+
+test("onboarding finalized card cannot bypass the receiving bot fence", async () => {
+  const network: unknown[] = [];
+  const adapter = new DingTalkAdapter({ credentials: { getDingTalkSecret: () => ({ value: "secret", generation: 1 }) }, acceptInbound: async () => ({ inboxId: "in", duplicate: false }), clientFactory: () => new FakeStreamClient(), accessTokenFetcher: defaultTokenFetcher, finalizedCardsEnabled: true,
+    openApi: fakeOpenApi({ sendFinalizedCard: async input => { network.push(input); return "sent"; } }) });
+  await adapter.connect({ ...connection, robotCode: "other-robot" });
+  try {
+    await expect(adapter.sendFinalized({ target: { connectionId: "c1", conversationId: "origin", conversationKind: "direct", senderId: "employee-A", inboundTransportEventId: "onboarding", expectedDingTalkBot: { clientId: "client-id", robotCode: "robot-1" } }, idempotencyKey: "onboarding", replyToMessageId: "onboarding", presentation: { kind: "text", format: "text", text: "PRIVATE" } })).rejects.toMatchObject({ classification: "permanent" });
+    expect(network).toEqual([]);
+  } finally { await adapter.disconnect("c1"); }
+});

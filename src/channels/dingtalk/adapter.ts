@@ -1064,11 +1064,13 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
     const state = this.#activeState(target.connectionId);
+    this.#assertExpectedBot(target, state);
     // The short-lived sessionWebhook has no stable-key delivery contract, so
     // it is validated during normalization but deliberately not retained or
     // used. Proactive delivery is durable and at-least-once: Runtime work is
     // never repeated solely because this network send must be retried.
     const accessToken = await this.#accessToken(target.connectionId, state);
+    this.#assertExpectedBot(target, state);
     try {
       const providerMessageId =
         target.conversationKind === "direct"
@@ -1100,6 +1102,7 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     const state = this.#activeState(input.target.connectionId);
+    this.#assertExpectedBot(input.target, state);
     const templateId = input.presentation.kind === "result_card"
       ? effectiveCodingCardTemplateId(state.connection)
       : effectiveStreamingCardTemplateId(state.connection);
@@ -1129,12 +1132,14 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new ChannelSendError("permanent", "DingTalk card template is not configured");
     }
     const accessToken = await this.#accessToken(input.target.connectionId, state);
+    this.#assertExpectedBot(input.target, state);
     const presentation = await this.#withUploadedAttachments(
       input.target.connectionId,
       state,
       accessToken,
       input.presentation,
     );
+    this.#assertExpectedBot(input.target, state);
     try {
       const providerMessageId = await this.#openApi.sendFinalizedCard({
         accessToken,
@@ -1165,6 +1170,17 @@ export class DingTalkAdapter implements ChannelAdapter {
       throw new Error(`DingTalk connection ${connectionId} is not active`);
     }
     return state;
+  }
+
+  #assertExpectedBot(target: MessageTarget, state: ConnectionState): void {
+    const expected = target.expectedDingTalkBot;
+    if (expected === undefined) return;
+    if (target.conversationKind !== "direct" || !expected.clientId?.trim() || !expected.robotCode?.trim()
+      || this.#connections.get(target.connectionId) !== state || state.connection.connectionId !== target.connectionId
+      || state.connection.provider !== "dingtalk" || state.connection.enabled !== true
+      || state.connection.clientId !== expected.clientId || state.connection.robotCode !== expected.robotCode) {
+      throw new ChannelSendError("permanent", "DingTalk onboarding receiving bot is unavailable or changed");
+    }
   }
 
   #reactionEmoji(state: ConnectionState): string {
