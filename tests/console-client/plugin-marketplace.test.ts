@@ -34,3 +34,23 @@ test("zero installed items keeps retained authorization separately manageable", 
   const item = plugin("retained", false); item.account = connected("retained");
   const h = await featureHarness(modulePath, "createPersonalResourcesPage", async () => [item]); await h.page.refresh(); expect(h.page.node.textContent).toContain("尚未安装插件"); expect(h.button("管理授权")).toBeTruthy(); h.dispose();
 });
+
+test("installation works over HTTP without crypto.randomUUID", async () => {
+  let item = plugin("fourth", false);
+  const h = await featureHarness(modulePath, "createPersonalResourcesPage", async (path, options) => {
+    if (path.endsWith("/installation")) {
+      expect(options.body.idempotencyKey).toBeString();
+      item = {...item, installation: {...item.installation, installed: true, revision: 1}};
+      return item;
+    }
+    return [item];
+  }, false, [{view: "marketplace"}]);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
+  try {
+    await h.page.refresh();
+    Object.defineProperty(globalThis, "crypto", {configurable: true, value: {getRandomValues(bytes: Uint8Array) {bytes.fill(17); return bytes;}}});
+    h.button("安装").click(); await flush();
+    expect(h.calls.filter(call => call.path.endsWith("/installation"))).toHaveLength(1);
+    expect(h.button("连接账号")).toBeTruthy();
+  } finally { Object.defineProperty(globalThis, "crypto", original); h.dispose(); }
+});
