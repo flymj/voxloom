@@ -142,9 +142,13 @@ export class ChatAdapter implements ChannelAdapter {
     if (!url.pathname.startsWith("/internal/chat/")) return null;
     try {
       if (url.pathname === "/internal/chat/runs" && request.method === "POST") {
-        const input = await readAccountJson(request, CHAT_PLUGIN_ENVELOPE_BYTES);
+        let receivedBytes = 0;
+        const countedBody = request.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) { receivedBytes += chunk.byteLength; controller.enqueue(chunk); },
+        }));
+        const input = await readAccountJson(countedBody === undefined ? request : new Request(request, { body: countedBody }), CHAT_PLUGIN_ENVELOPE_BYTES);
         const envelope = input !== null && typeof input === "object" && Object.hasOwn(input, "run") ? chatAdmissionSchema.parse(input) : null;
-        if (envelope === null && Buffer.byteLength(JSON.stringify(input)) > 1024 * 1024)
+        if (envelope === null && receivedBytes > 1024 * 1024)
           throw new AccountHttpError(413, "body_too_large", "Chat request is too large.");
         const { status: _status, cursor: _cursor, ...run } = envelope?.run ?? chatRunSchema.parse(input);
         this.#authorize(run as AdmittedRun);

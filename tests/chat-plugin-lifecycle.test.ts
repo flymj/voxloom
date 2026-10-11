@@ -111,6 +111,14 @@ test("worker rejects forged bindings, identities, changed replay selections and 
  expect((await f.post({...run,padding:"x".repeat(1024*1024)}))?.status).toBe(413);
  expect((await f.post({run,pluginDocuments,padding:"x".repeat(32*1024*1024)}))?.status).toBe(413);
 });
+test("legacy Chat admission limits received bytes including JSON whitespace and escape expansion",async()=>{
+ const f=await fixture(),run=f.admit();
+ for(const body of [JSON.stringify(run)+" ".repeat(1024*1024),JSON.stringify(run).replace("Read docs","\\u0020".repeat(180_000))]) {
+  const response=await f.adapter.handle(new Request("http://127.0.0.1/internal/chat/runs",{method:"POST",headers:{"content-type":"application/json"},body}));
+  expect(response?.status).toBe(413);
+ }
+ expect(f.worker.chatDatabase().query("SELECT run_id FROM worker_chat_runs WHERE run_id=?").get(run.runId)).toBeNull();
+});
 test("cancellation stays cleanup-pending until the actual host document use has returned",async()=>{
  const f=await fixture(),run=f.admit();const {inboxId}=await f.deliver(run);
  const entered=Promise.withResolvers<void>(),finish=Promise.withResolvers<void>();
