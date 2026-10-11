@@ -1,12 +1,14 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { removeBuiltinFixture } from "../tests/helpers/plugin-builtins.ts";
 
 import { assertCompiledProvenance } from "./compiled-provenance.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 
 const root = mkdtempSync(join(tmpdir(), "voxloom-compiled-"));
-process.on("exit", () => rmSync(root, { recursive: true, force: true }));
+process.on("exit", () => removeBuiltinFixture(root));
 const sourceFreeCwd = join(root, "empty");
 mkdirSync(sourceFreeCwd);
 const binary = join(import.meta.dir, "..", "dist", "voxloom");
