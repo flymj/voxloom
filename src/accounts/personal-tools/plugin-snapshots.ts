@@ -12,6 +12,7 @@ import { fail, uuid } from "./control-validation.ts";
 export interface RunPluginEntry {
   ref: PluginPackageRef; dependencyBindingRef: PluginDependencyBindingRef | null;
   installationGrantGeneration: number; config: Record<string,string|boolean>; accountGeneration: number|null;
+  authentication?: "none" | "account"; skillDescriptions?: Record<string,string>;
   skillIds: PluginSkillId[]; commandBindings: Array<{id:string;alias:string}>; preparation: PluginPreparationReceipt|null;
 }
 export interface RunPluginSnapshot { runId:string; initiatorUserId:string; entries:RunPluginEntry[] }
@@ -100,7 +101,8 @@ export class PluginSnapshotStore {
         const definition=this.registry.version(captured.selection.ref).pkg.definition;
         const account=this.db.query<{generation:number;state:string},[string,string]>("SELECT generation,state FROM personal_accounts WHERE user_id=? AND provider=?").get(initiatorUserId,installation.pluginId);
         entries.push({...captured.selection,installationGrantGeneration:installation.grantGeneration,config:installation.config,
-          accountGeneration:account?.state==='connected'?account.generation:null,skillIds:definition.skills.map(s=>`${definition.id}:${s.name}`),
+          authentication:definition.auth===null?'none':'account',skillDescriptions:Object.fromEntries(definition.skills.map(s=>[`${definition.id}:${s.name}`,s.description])),
+          accountGeneration:definition.auth!==null&&account?.state==='connected'?account.generation:null,skillIds:definition.skills.map(s=>`${definition.id}:${s.name}`),
           commandBindings:captured.commandsReady?definition.commands.map(c=>({id:randomUUID(),alias:c.alias})):[],preparation:null});
         new PluginReferences(this.registry).retainResourceSelection({kind:"run",id:runId},captured.selection);
       }

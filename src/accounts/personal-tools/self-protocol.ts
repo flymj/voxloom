@@ -1,3 +1,4 @@
+import { pluginAwarenessSchema } from "../../skills/plugin-skills.ts";
 import { z } from "zod";
 import { agentCreateObjectSchema } from "../../domain.ts";
 import { connectedAccountAwarenessSchema } from "./account-awareness.ts";
@@ -74,6 +75,7 @@ export const selfDescribeResultSchema = z.object({
   model: z.object({ model_id: short, thinking_effort: short.nullable() }).strict(),
   skills: z.object({ enabled: z.array(short).max(256), default_provider: z.boolean().nullable() }).strict(),
   connected_accounts: connectedAccountAwarenessSchema.optional(),
+  plugins: pluginAwarenessSchema.optional(),
   resources: z.object({ knowledge_bases: z.number().int().min(0), knowledge_attached: z.boolean(), machines_available: z.boolean() }).strict(),
   source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a"]) }).strict(),
   available_operations: z.array(short).max(64),

@@ -138,7 +138,7 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
   });
 
-  test.each([1, 2, 3, 22, 23])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([1, 2, 3, 24, 25])("refuses schema version %s without clobbering the database", async (version) => {
     const { store, path } = fixture(); store.close();
     const dbPath = join(path, "control/personal-tools.sqlite");
     const db = new Database(dbPath);
@@ -173,13 +173,21 @@ describe("private SQLite control store", () => {
         FOREIGN KEY(request_id,operation_id) REFERENCES personal_operations(request_id,operation_id));
       INSERT INTO personal_approvals SELECT * FROM old_approvals; DROP TABLE old_approvals;
       CREATE INDEX personal_approvals_request ON personal_approvals(request_id);
-      DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4; COMMIT;`);
+      DROP TRIGGER personal_capture_eligibility_immutable;
+      DROP TRIGGER personal_consumer_claim_insert; DROP TRIGGER personal_consumer_claim_bind;
+      DROP TRIGGER personal_consumer_intent_immutable; DROP TRIGGER personal_consumer_intent_insert;
+      DROP INDEX personal_claim_consumer; DROP INDEX personal_intent_consumer;
+      ALTER TABLE personal_requests DROP COLUMN plugin_capture_eligible;
+      ALTER TABLE personal_provider_claims DROP COLUMN consumer_request_id;
+      ALTER TABLE personal_provider_claims DROP COLUMN consumer_runtime_ticket;
+      ALTER TABLE personal_process_intents DROP COLUMN consumer_request_id;
+      DROP TABLE personal_plugin_preparations; DROP TABLE personal_plugin_snapshots; DROP TABLE personal_plugin_claim_resources; DROP TABLE personal_plugin_binding_resources; DROP TABLE personal_plugin_commands; DROP TABLE personal_plugin_installations; DROP TABLE plugin_dependency_references; DROP TABLE plugin_dependency_selections; DROP TABLE plugin_dependency_bindings; DROP TABLE plugin_bootstrap; DROP TABLE plugin_lifecycle_history; DROP TABLE plugin_references; DROP TABLE plugin_active; DROP TABLE plugin_versions; DROP TABLE a2a_artifact_links; DROP TABLE a2a_inbound_tasks; DROP TABLE agent_artifact_grants; DROP TABLE agent_artifacts; DROP TABLE agent_waiters; DROP TABLE agent_messages; DROP TABLE agent_calls; DROP TABLE personal_schedule_runs; DROP TABLE personal_schedules; DROP TABLE personal_auth_sessions; ALTER TABLE personal_process_intents DROP COLUMN os_pgid; ALTER TABLE personal_process_intents DROP COLUMN os_start_fingerprint; ALTER TABLE personal_process_intents DROP COLUMN os_boot_id; ALTER TABLE personal_process_intents DROP COLUMN os_boot_time_ms; ALTER TABLE personal_requests DROP COLUMN team_context_json; PRAGMA user_version=4; COMMIT;`);
     expect(() => db.exec("UPDATE personal_approvals SET state='rejected'")).toThrow();
     db.close();
     const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true }); stores.push(reopened);
     const check = new Database(dbPath);
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
       expect(check.query("SELECT approval_id,state,revision FROM personal_approvals").all()).toEqual([{ approval_id: approval.approvalId, state: "pending", revision: 1 }]);
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_approvals_request'").all().length).toBe(1);
       expect(check.query("PRAGMA foreign_key_list(personal_approvals)").all()).toContainEqual(expect.objectContaining({ table: "personal_operations" }));
@@ -213,7 +221,7 @@ describe("private SQLite control store", () => {
     store.close(); stores.pop();
     const after = new Database(dbPath);
     try {
-      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
+      expect(after.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
       expect(after.query("SELECT request_id,team_context_json FROM personal_requests ORDER BY request_id").all())
         .toEqual([{ request_id: fresh.requestId, team_context_json: '{"schemaVersion":1,"team":null}' }, { request_id: oldId, team_context_json: null }].sort((a, b) => a.request_id.localeCompare(b.request_id)));
     } finally { after.close(); }
@@ -266,7 +274,7 @@ describe("private SQLite control store", () => {
     store.admitRequest(A, input(), NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite"));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 21 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 23 });
       expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
       expect(db.query("PRAGMA synchronous").get()).toEqual({ synchronous: 2 });
       for (const [table, parent] of [["personal_request_accounts", "personal_accounts"], ["personal_request_accounts", "personal_requests"], ["personal_operations", "personal_request_accounts"], ["personal_operations", "personal_request_actions"], ["personal_approvals", "personal_operations"]]) {
@@ -282,6 +290,7 @@ describe("binding generations and retained revoke guards", () => {
   test("candidate generations never repeat; stale and failed candidates preserve active state", () => {
     const { store, path } = fixture();
     const active = connect(store);
+    installAccountTestPlugin(store, A, "dws");
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     const second = store.beginCandidate(claim, "second", NOW);
     expect(second.generation).toBeGreaterThan(active.generation);
@@ -309,6 +318,7 @@ describe("binding generations and retained revoke guards", () => {
   test("revoking blocks candidates without changing the cleanup fence and stale finish never reopens it", () => {
     const { store } = fixture();
     const active = connect(store);
+    installAccountTestPlugin(store, A, "dws");
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     const pending = store.beginCandidate(claim, "pending", NOW);
     const revoke = store.beginRevoke(A, "dws", NOW);
@@ -337,6 +347,7 @@ describe("binding generations and retained revoke guards", () => {
 
   test("activation, cancellation and finish reject a matching leftover candidate during revocation", () => {
     const { store, path } = fixture(); connect(store);
+    installAccountTestPlugin(store, A, "dws");
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     const pending = store.beginCandidate(claim, "pending", NOW);
     const revoke = store.beginRevoke(A, "dws", NOW);
@@ -492,6 +503,7 @@ describe("strict inputs and enabled decisions", () => {
     for (const changed of [{ ...logical, processGeneration: 0 }, { ...logical, userId: B }, { ...logical, runtimeRunId: "bad\n" }]) safeError(() => store.bindReservedRuntime(runtimeClaim, {}, changed, NOW), 400);
     safeError(() => store.accounts("not-a-uuid"), 400);
     safeError(() => store.claimProvider(A, "../invalid" as PersonalProvider, "auth", NOW), 400);
+    installAccountTestPlugin(store, A, "dws");
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     safeError(() => store.beginCandidate(claim, "bad\n", NOW), 400);
     safeError(() => store.beginCandidate(claim, "attempt", NaN), 400);
@@ -507,6 +519,7 @@ describe("strict inputs and enabled decisions", () => {
       { ...value, policy: { ...value.policy, actionIds: ids } },
       Object.defineProperty({ ...value }, "input", { enumerable: true, get: trap }),
     ]) safeError(() => store.admitRequest(A, changed, NOW), 400);
+    installAccountTestPlugin(store, A, "dws");
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     const candidate = store.beginCandidate(claim, "accessor", NOW);
     const caps = [...capabilities]; Object.defineProperty(caps, "0", { enumerable: true, get: trap });
@@ -518,6 +531,7 @@ describe("strict inputs and enabled decisions", () => {
   test("enabled decisions are inside immediate transactions and callback failures roll back", () => {
     const path = root(); let callback: () => boolean = () => true;
     const store = PersonalControlStore.open(path, { isUserEnabled: () => callback() }); stores.push(store);
+    installAccountTestPlugin(store, A, "dws");
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     const db = new Database(join(path, "control/personal-tools.sqlite")); db.exec("PRAGMA busy_timeout=0");
     try {
@@ -532,6 +546,7 @@ describe("strict inputs and enabled decisions", () => {
 
   test("disabled callers cannot read or grant account or task authority", () => {
     const { store, disabled } = fixture(); const request = store.admitRequest(A, input(), NOW);
+    installAccountTestPlugin(store, A, "dws");
     const claim = store.claimProvider(A, "dws", "auth", NOW);
     const candidate = store.beginCandidate(claim, "candidate", NOW); disabled.add(A);
     for (const fn of [() => store.accounts(A), () => store.readRequest(A, request.requestId), () => store.listRequests(A, 10),

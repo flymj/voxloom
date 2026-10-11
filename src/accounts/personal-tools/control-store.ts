@@ -450,7 +450,7 @@ type IntentSnapshot = { kind: "auth" | "health"; generation: number; attemptId: 
     runtimeClaimTicket: string; processGeneration: number; requestHash: string; operationHash: string; approvalId: string | null;
     approvedHash: string | null; consumedHash: string | null }
   /** Native CLI exec freezes its run consumer, account generation and account hash. */
-  | { kind: "exec"; generation: number; accountHash: string; requestId: string; runtimeClaimTicket: string; processGeneration: number };
+  | ({ kind: "exec"; requestId: string; runtimeClaimTicket: string; processGeneration: number } & ({ authentication?: "account"; generation: number; accountHash: string } | { authentication: "none"; generation: null; accountHash: null }));
 interface IntentOwner { claim: ClaimOwner; nonce: string; snapshot: string; attempted: boolean; }
 interface IntentRow {
   nonce: string; ticket: string; request_id: string | null; operation_id: string | null; snapshot_json: string; consumer_request_id:string|null;
@@ -748,13 +748,13 @@ export class PersonalControlStore {
     this.#decision(owner.userId,undefined,()=>{this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());});
   }
   /** Trusted command preparation fence, tied to the already captured claim; grants no new authority. */
-  assertPluginLaunch(handle:PersonalProviderClaim,userId:string,pluginId:string,generation:number,purpose:'auth'|'health'|'disconnect'|'command'):void {
+  assertPluginLaunch(handle:PersonalProviderClaim,userId:string,pluginId:string,generation:number|null,purpose:'auth'|'health'|'disconnect'|'command'):void {
     const owner=this.#claimOwner(handle);
     this.#decision(owner.userId,undefined,()=>{
       if(owner.userId!==userId||owner.provider!==pluginId||purpose==='disconnect'||owner.purpose!==(purpose==='command'?'operation':purpose))fail('CONFLICT');
       this.#grantClaim(owner,owner.purpose);this.#capturedAuthority(owner);this.#sessionFence(owner.ticket,Date.now());
-      if(purpose==='auth'){const claim=this.#claim(owner);if(!claim.attempt_id)fail('CONFLICT');this.#candidate(owner,claim.attempt_id,generation);}
-      else {this.#binding(userId,pluginId,generation);if(purpose==='command'){
+      if(purpose==='auth'){const claim=this.#claim(owner);if(!claim.attempt_id)fail('CONFLICT');if(generation===null)fail('CONFLICT');this.#candidate(owner,claim.attempt_id,generation);}
+      else {if(generation===null){if(purpose!=='command'||this.plugins().version(this.#captured(owner)!.selection.ref).pkg.definition.auth!==null)fail('CONFLICT');}else this.#binding(userId,pluginId,generation);if(purpose==='command'){
         const claim=this.#claim(owner);if(!claim.consumer_request_id || !claim.consumer_runtime_ticket)fail('CONFLICT');
         this.#consumer(owner,claim.consumer_request_id,claim.consumer_runtime_ticket);if(claim.generation!==generation)fail('CONFLICT');
       }}
@@ -975,11 +975,29 @@ export class PersonalControlStore {
   isRehearsalRequest(userId: string, requestId: string): boolean {
     return this.#decision(userId, undefined, () => this.#rehearsalRow(this.#request(userId, requestId)));
   }
+  /** Shared captured installation/account fence, before holds, metadata replay or effects. */
+  assertRunActionGrant(userId:string,requestId:string,actionId:PersonalActionId):void {
+    this.#decision(userId,undefined,()=>{
+      const row=this.#request(userId,requestId),descriptor=this.#descriptor(row,actionId);
+      if(this.#rehearsalRow(row))return;
+      this.#runActionGrant(row,descriptor);
+    });
+  }
+  #runActionGrant(row:RequestRow,descriptor:FrozenAction):void {
+    const entry=this.snapshots().assertGrant(row.request_id,descriptor.provider);
+    if(entry.accountGeneration===null || this.plugins().version(entry.ref).pkg.definition.auth===null)fail("CONFLICT");
+    const pin=this.#pin(row.request_id,descriptor.provider);
+    if(pin.generation!==entry.accountGeneration)fail("CONFLICT");
+    const account=this.#binding(row.user_id,descriptor.provider,entry.accountGeneration);
+    if(!samePrincipal(pin.identity_json,JSON.stringify(account.identity)))fail("CONFLICT");
+    new PluginRegistry(this.plugins()).resolveDependencies({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef});
+  }
   #usable(row: RequestRow, descriptor: FrozenAction, pin: PinRow): void {
     // Rehearsal seam: no real account exists or is consulted; the request's pins stay null for good.
     if (this.#rehearsalRow(row)) return;
     // Defensive: a rehearsal row read by a real store stays inert even if its pins are somehow non-null.
     if (isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) fail("CONFLICT");
+    this.#runActionGrant(row,descriptor);
     if (pin.generation === null) fail("CONFLICT");
     const account = this.#binding(row.user_id, descriptor.provider, pin.generation);
     if (!samePrincipal(pin.identity_json, JSON.stringify(account.identity))
@@ -1077,11 +1095,13 @@ export class PersonalControlStore {
     if(runtimeTicket!==undefined && runtime.ticket!==runtimeTicket || processGeneration!==undefined && assignment.processGeneration!==processGeneration)fail("CONFLICT");
     if(claim.consumer_request_id!==null && (claim.consumer_request_id!==requestId || claim.consumer_runtime_ticket!==runtime.ticket))fail("CONFLICT");
     const entry=this.snapshots().assertGrant(requestId,owner.provider), capture=this.#captured(owner);
-    if(entry.commandBindings.length===0 || entry.accountGeneration===null || entry.accountGeneration!==claim.generation || !capture || capture.grantGeneration!==entry.installationGrantGeneration
+    if(entry.commandBindings.length===0 || entry.accountGeneration!==claim.generation || !capture || capture.grantGeneration!==entry.installationGrantGeneration
       || JSON.stringify(capture.selection)!==JSON.stringify({ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef})
       || JSON.stringify(capture.config)!==JSON.stringify(entry.config))fail("CONFLICT");
     new PluginRegistry(this.plugins()).resolveDependencies(capture.selection);
-    this.#binding(owner.userId,owner.provider,entry.accountGeneration);
+    const authless=this.plugins().version(entry.ref).pkg.definition.auth===null;
+    if(authless) {if(entry.accountGeneration!==null)fail("CONFLICT");}
+    else {if(entry.accountGeneration===null)fail("CONFLICT");this.#binding(owner.userId,owner.provider,entry.accountGeneration);}
     return {requestId,runtimeClaimTicket:runtime.ticket,processGeneration:assignment.processGeneration};
   }
   #arm(owner: ClaimOwner, snapshot: IntentSnapshot, time: number): PersonalProcessIntent {
@@ -1108,9 +1128,10 @@ export class PersonalControlStore {
       const scope=runScope===undefined?null:this.#scope(runScope);
       if(scope && (scope.userId!==userId || purpose!=="operation"))fail("CONFLICT");
       const entry=scope?this.snapshots().assertGrant(scope.requestId,p):null;
-      if(entry && (entry.accountGeneration===null || entry.commandBindings.length===0))fail("CONFLICT");
+      const authless=entry!==null&&this.plugins().version(entry.ref).pkg.definition.auth===null;
+      if(entry && ((!authless && entry.accountGeneration===null) || (authless && entry.accountGeneration!==null) || entry.commandBindings.length===0))fail("CONFLICT");
       const capture:PluginClaimCapture|null=entry?{selection:{ref:entry.ref,dependencyBindingRef:entry.dependencyBindingRef},commandsReady:true,grantGeneration:entry.installationGrantGeneration,config:entry.config,capabilities:[...this.plugins().version(entry.ref).pkg.definition.capabilities]}:this.#captureClaim(userId,p,purpose,maintenance);
-      if(entry) {this.#binding(userId,p,entry.accountGeneration!);new PluginRegistry(this.plugins()).resolveDependencies(capture!.selection);}
+      if(entry) {if(!authless)this.#binding(userId,p,entry.accountGeneration!);new PluginRegistry(this.plugins()).resolveDependencies(capture!.selection);}
       if (purpose !== "auth" && purpose !== "health" && purpose !== "operation") fail("INVALID_INPUT");
       const account = this.#ensureAccount(userId, p);
       if (account.state === "revoking" || account.attempt_id !== null
@@ -1121,7 +1142,7 @@ export class PersonalControlStore {
       this.#db.query(`INSERT INTO personal_provider_fences(user_id,provider,counter) VALUES(?,?,?)
         ON CONFLICT(user_id,provider) DO UPDATE SET counter=excluded.counter`).run(userId, p, fence);
       this.#db.query(`INSERT INTO personal_provider_claims(ticket,owner_nonce,user_id,provider,fence,purpose,phase,generation,created_at,consumer_request_id,consumer_runtime_ticket)
-        VALUES(?,?,?,?,?,?,'reserved',?,?,?,?)`).run(ticket, this.#ownerNonce, userId, p, fence, purpose, account.generation, time,scope?.requestId??null,scope?.ticket??null);
+        VALUES(?,?,?,?,?,?,'reserved',?,?,?,?)`).run(ticket, this.#ownerNonce, userId, p, fence, purpose, authless?null:account.generation, time,scope?.requestId??null,scope?.ticket??null);
       const handle = Object.freeze({}) as PersonalProviderClaim;
       if(capture) {
         this.#db.query("INSERT INTO personal_plugin_claim_resources VALUES(?,?)").run(ticket,JSON.stringify(capture));
@@ -1165,16 +1186,18 @@ export class PersonalControlStore {
     });
   }
   /** Native exec requires the original host runtime scope and the run's immutable account/resource grant. */
-  armExec(handle: PersonalProviderClaim, expectedGeneration: number, runScope:PersonalRunScope, now?: number): PersonalProcessIntent {
+  armExec(handle: PersonalProviderClaim, expectedGeneration: number|null, runScope:PersonalRunScope, now?: number): PersonalProcessIntent {
     const owner = this.#claimOwner(handle);
     return this.#decision(owner.userId, now, (time) => {
       const scope=this.#scope(runScope);
       if(scope.userId!==owner.userId)fail("CONFLICT");
       const consumer=this.#consumer(owner,scope.requestId,scope.ticket,scope.assignment.processGeneration);
-      const claim = this.#grantClaim(owner, "operation"); this.#capturedAuthority(owner); integer(expectedGeneration, 1);
-      this.#binding(owner.userId, owner.provider, expectedGeneration);
+      const claim = this.#grantClaim(owner, "operation"); this.#capturedAuthority(owner);
+      const authless=this.plugins().version(this.#captured(owner)!.selection.ref).pkg.definition.auth===null;
+      if(authless) {if(expectedGeneration!==null)fail("CONFLICT");}
+      else {if(expectedGeneration===null)fail("CONFLICT");integer(expectedGeneration,1);this.#binding(owner.userId,owner.provider,expectedGeneration);}
       if (claim.consumer_request_id!==scope.requestId || claim.consumer_runtime_ticket!==scope.ticket || claim.generation !== expectedGeneration) fail("CONFLICT");
-      return this.#arm(owner, { kind: "exec", ...consumer, generation: expectedGeneration,
+      return this.#arm(owner, expectedGeneration===null ? {kind:"exec",...consumer,authentication:"none",generation:null,accountHash:null} : { kind: "exec", ...consumer, authentication:"account",generation: expectedGeneration,
         accountHash: snapshotHash(this.#account(owner.userId, owner.provider)) }, time);
     });
   }
@@ -1225,6 +1248,8 @@ export class PersonalControlStore {
         // Final pre-start check only. A consumed approval is not an ongoing process/credential lease.
         if (firstStartTime !== undefined && (firstStartTime < approval.created_at || firstStartTime >= approval.expires_at)) fail("CONFLICT");
       } else if (operation.approval_class !== "admission") fail("CONFLICT");
+    } else if(snapshot.kind==="exec" && snapshot.authentication==="none") {
+      if(snapshot.generation!==null||snapshot.accountHash!==null||this.plugins().version(this.#captured(owner.claim)!.selection.ref).pkg.definition.auth!==null)fail("CONFLICT");
     } else {
       const account = snapshot.kind === "auth" ? this.#candidate(owner.claim, snapshot.attemptId!, snapshot.generation)
         : this.#account(owner.claim.userId, owner.claim.provider);
@@ -1894,6 +1919,7 @@ export class PersonalControlStore {
     return this.#decision(userId, now, (time) => {
       const row = this.#request(userId, requestId); this.#assigned(row, assignment);
       const value = validateOperation(input); const descriptor = this.#descriptor(row, value.descriptor.actionId);
+      if(!this.#rehearsalRow(row))this.#runActionGrant(row,descriptor);
       const existing = this.#db.query<OperationRow, [string, string]>("SELECT * FROM personal_operations WHERE request_id=? AND call_id=?").get(requestId, value.callId);
       if (existing) {
         if (existing.admission_json !== value.admission) fail("CONFLICT");

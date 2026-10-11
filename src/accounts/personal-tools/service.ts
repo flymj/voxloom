@@ -1,4 +1,6 @@
-import { buildPluginResourceTransfers } from "../../executor/plugin-resources.ts";
+import { pluginAwareness, type PluginAwareness } from "../../skills/plugin-skills.ts";
+import type { RunPluginSnapshot } from "./plugin-snapshots.ts";
+import { buildPluginResourceTransfers, preparePluginResources } from "../../executor/plugin-resources.ts";
 import type { PluginPreparationFact } from "../../executor/plugin-contract.ts";
 import type { PluginDispatch } from "../../executor/link-server.ts";
 import { bootstrapBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
@@ -189,6 +191,7 @@ interface Tracked {
   dispatching: Promise<void> | null;
   /** `#bind` ran (it runs at most once per task). */
   bound: boolean;
+  pluginPreparation?: PluginPreparationFact;
   runtimeClosureProven?: boolean;
   executionAttempted?: boolean;
   /** Original owner only; retained after business retirement until positive closure and reference release. */
@@ -466,7 +469,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
-  readonly #nativeCli: { execute(input: { userId: string; cli: string; bindingId?: string; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
+  readonly #nativeCli: { execute(input: { userId: string; cli: string; bindingId?: string; preparation?: {sessionId:string;preparationId:string}; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
@@ -707,12 +710,29 @@ export class PersonalToolsService implements PersonalHttpService {
     });
   }
 
+  #runPluginSnapshot(tracked:Tracked):RunPluginSnapshot|null {
+    const fact=tracked.pluginPreparation;
+    const snapshot=fact?this.#store.snapshots().prepared(tracked.requestId,fact.sessionId,fact.preparationId):this.#store.snapshots().get(tracked.requestId);
+    if(!snapshot)return null;
+    const accounts=this.#store.accounts(tracked.userId);
+    snapshot.entries=snapshot.entries.filter(entry=>{try{this.#store.snapshots().assertGrant(tracked.requestId,entry.ref.pluginId);return true;}catch{return false;}});
+    for(const entry of snapshot.entries) {
+      if(entry.authentication!=="none" && !accounts.some(a=>a.provider===entry.ref.pluginId&&a.state==="connected"&&a.generation===entry.accountGeneration))entry.accountGeneration=null;
+      if(tracked.final!==null||tracked.retired||this.#revoked(tracked)) {entry.preparation=null;entry.commandBindings=[];}
+    }
+    return snapshot;
+  }
+  #runPluginAwareness(tracked:Tracked):PluginAwareness {
+    const snapshot=this.#runPluginSnapshot(tracked);
+    return snapshot?pluginAwareness(snapshot,{canExecute:this.#nativeBridgeRefusal(tracked.userId,tracked.target)===null}):{plugins:[]};
+  }
   /** Cached account readiness for one task, exactly as the Runtime's inspection reads it. */
   #readiness(tracked: Tracked | undefined, actionId: string): { state: "unknown" | PersonalAccountView["state"]; capabilityReady: boolean; reason: string | null } {
     if (!tracked || tracked.final !== null) return { state: "unknown", capabilityReady: false, reason: "personal_request_unknown" };
     // Rehearsal: no account is needed, and the model is told so (every tracked task here is a rehearsal task).
     if (this.#rehearsal) { catalogAction(actionId); return { state: "connected", capabilityReady: true, reason: null }; }
     const action = catalogAction(actionId);
+    try{this.#store.assertRunActionGrant(tracked.userId,tracked.requestId,action.actionId);}catch{return {state:"unknown",capabilityReady:false,reason:"personal_authority_changed"};}
     const account = this.#store.accounts(tracked.userId).find((a) => a.provider === action.provider);
     if (!account) return { state: "unknown", capabilityReady: false, reason: null };
     const capability = account.capabilities.find((c) => c.id === action.requiredCapability);
@@ -756,7 +776,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // cwd/runRef is routing metadata, not an isolation boundary between people.
         const refusal = this.#nativeBridgeRefusal(tracked.userId, tracked.target);
         if (refusal !== null) {
-          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: refusal };
+          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: refusal === "native_cli_unconfigured" ? "plugin_command_refused" : refusal };
         }
         const started = Date.now();
         this.#note(tracked, "native_cli.started", `执行 ${cli} 原生命令`, { cli, argument_count: argv.length });
@@ -1237,10 +1257,20 @@ export class PersonalToolsService implements PersonalHttpService {
     const runtime = await this.#inProcess!.runtime();
     if (this.#revoked(tracked)) return null;
     const request = this.#store.readRequest(tracked.userId, tracked.requestId);
+    const captured=this.#store.snapshots().get(tracked.requestId);
+    if(captured!==null) {
+      const transfers=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
+      const resources=await preparePluginResources({root:join(this.#store.plugins().platformRoot,"plugin-run-resources"),preparationId:tracked.requestId,packages:transfers});
+      if(this.#revoked(tracked)||tracked.final!==null)return null;
+      input={...input,pluginResources:{...resources,transfers}};
+      const fact={sessionId:tracked.requestId,preparationId:tracked.requestId,receipts:resources.receipts};
+      this.#store.snapshots().recordPreparation(tracked.requestId,transfers,fact);tracked.pluginPreparation=fact;
+    }
     input = { ...input, instructions: [...input.instructions, connectedAccountContext(connectedAccountAwareness({
+      snapshot:this.#runPluginSnapshot(tracked),
       accounts: this.#store.accounts(tracked.userId).map(account => this.#withRuntime(account)),
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
-    }))] };
+    })),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
     if (this.#agentCalls !== null) input = this.#withAgentCalls(tracked, input);
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
@@ -1308,7 +1338,8 @@ export class PersonalToolsService implements PersonalHttpService {
       // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
       // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
       const accountAwareness = () => connectedAccountAwareness({
-        accounts: this.#store.accounts(tracked.userId).map(account => this.#withRuntime(account)),
+        snapshot:this.#runPluginSnapshot(tracked),
+      accounts: this.#store.accounts(tracked.userId).map(account => this.#withRuntime(account)),
         nativeBridge: nativeBridge && this.#nativeBridgeRefusal(tracked.userId, tracked.target) === null,
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
@@ -1322,10 +1353,11 @@ export class PersonalToolsService implements PersonalHttpService {
         plugins={
           packages,
           snapshot:captured.entries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,
-            commandBindings:nativeBridge && e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration)?e.commandBindings:[]})),
+            commandBindings:input.chatIsolation!==true && nativeBridge && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
           prepared:fact=>{
             if(tracked.final!==null || tracked.retired || this.#revoked(tracked))throw Error("plugin_preparation_invalid");
-            this.#store.snapshots().recordPreparation(tracked.requestId,packages,fact);preparation=fact;
+            this.#store.snapshots().recordPreparation(tracked.requestId,packages,fact);preparation=fact;tracked.pluginPreparation=fact;
+            wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`];
           },
           execute:async(bindingId,argv,context)=>{
             if(tracked.final!==null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId) || this.#nativeBridgeRefusal(tracked.userId,tracked.target)!==null || preparation===null)throw Error("plugin_command_refused");
@@ -1334,7 +1366,7 @@ export class PersonalToolsService implements PersonalHttpService {
             const binding=entry?.commandBindings.find(b=>b.id===bindingId);
             if(!entry || !binding)throw Error("plugin_command_refused");
             this.#store.snapshots().assertGrant(tracked.requestId,entry.ref.pluginId);
-            const result=await this.#nativeCli!.execute({userId:tracked.userId,cli:binding.alias,bindingId,argv,signal:context.signal,deadlineAt:tracked.deadlineAt,runTag:tracked.runRef??tracked.requestId,runScope:{runtimeClaim:tracked.claim,connection:tracked.connection}});
+            const result=await this.#nativeCli!.execute({userId:tracked.userId,cli:binding.alias,bindingId,preparation,argv,signal:context.signal,deadlineAt:tracked.deadlineAt,runTag:tracked.runRef??tracked.requestId,runScope:{runtimeClaim:tracked.claim,connection:tracked.connection}});
             if(tracked.final!==null)this.#retryCleanup(tracked);
             return result;
           },
@@ -1401,7 +1433,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const sourceProvider = request.source.provider;
           return describeSelf({
             ...tracked.self, owned, sourceProvider,
-            connectedAccounts: accountAwareness(),
+            connectedAccounts: accountAwareness(),plugins:this.#runPluginAwareness(tracked),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
             operations: selfOperationStatuses({ owned, sourceProvider, implemented: this.#implementedSelfOperations() }),

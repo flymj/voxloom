@@ -252,13 +252,13 @@ describe("native CLI host: personal environment", () => {
     const unconfigured = fixture({ configured: false });
     const a = await unconfigured.run(USER_A, ["doc", "search"]);
     expect(a.status).toBe("failed");
-    expect(a.reason).toBe("native_cli_unconfigured");
+    expect(a.reason).toBe("plugin_command_refused");
     expect(unconfigured.argvLog()).toEqual([]);
 
     const noAccount = fixture({ connect: "none" });
     const b = await noAccount.run(USER_A, ["doc", "search"]);
     expect(b.status).toBe("failed");
-    expect(b.reason).toBe("dws_account_missing");
+    expect(b.reason).toBe("plugin_account_unavailable");
     expect(noAccount.argvLog()).toEqual([]);
 
     const f = fixture();
@@ -581,11 +581,11 @@ describe("native CLI guards: loop, aliases, env stripping and limits", () => {
 test("native execution refuses refreshed account generation and preserves a captured null",async()=>{
  const f=fixture(),runScope=pluginRunScope(f.store,USER_A),request=f.store.assertRuntimeConnection(runScope.runtimeClaim,runScope.connection).requestId;
  const before=f.store.snapshots().get(request);f.connect(USER_A);
- expect(await f.run(USER_A,["doc","search"],{runScope})).toMatchObject({status:"failed",reason:"dws_account_missing"});expect(f.store.snapshots().get(request)).toEqual(before);
+ expect(await f.run(USER_A,["doc","search"],{runScope})).toMatchObject({status:"failed",reason:"plugin_account_unavailable"});expect(f.store.snapshots().get(request)).toEqual(before);
  expect(await f.run(USER_A,["doc","search"])).toMatchObject({status:"completed"});
  const empty=fixture({connect:"none"});installBuiltinFixture(empty.store,USER_A,"dws");const nullScope=pluginRunScope(empty.store,USER_A),nullRequest=empty.store.assertRuntimeConnection(nullScope.runtimeClaim,nullScope.connection).requestId;
  const frozen=empty.store.snapshots().get(nullRequest);expect(frozen?.entries[0]?.accountGeneration).toBeNull();empty.connect(USER_A);
- expect(await empty.run(USER_A,["doc","search"],{runScope:nullScope})).toMatchObject({status:"failed",reason:"dws_account_missing"});expect(empty.store.snapshots().get(nullRequest)).toEqual(frozen);
+ expect(await empty.run(USER_A,["doc","search"],{runScope:nullScope})).toMatchObject({status:"failed",reason:"plugin_account_unavailable"});expect(empty.store.snapshots().get(nullRequest)).toEqual(frozen);
 });
 
 test("generic command binding cannot select a captured alias with a foreign binding ID",async()=>{
@@ -593,5 +593,14 @@ test("generic command binding cannot select a captured alias with a foreign bind
  const input={userId:USER_A,cli:"dws",bindingId:"foreign-binding",argv:["doc","search"],signal:new AbortController().signal,deadlineAt:Date.now()+8000,runTag:"plugin-bound",runScope};
  const refused=await f.host.execute(input as any);expect(refused.status).toBe("failed");expect(f.argvLog()).toEqual([]);
  const owner=f.store.assertRuntimeConnection(runScope.runtimeClaim,runScope.connection),entry=f.store.snapshots().get(owner.requestId)!.entries.find(e=>e.ref.pluginId==="dws")!;
- const result=await f.host.execute({...input,bindingId:entry.commandBindings[0]!.id});expect(result.status).toBe("completed");expect(f.argvLog().length).toBe(1);
+ const {buildPluginResourceTransfers}=await import("../src/executor/plugin-resources.ts");
+ const transfers=await buildPluginResourceTransfers([f.store.plugins().version(entry.ref).pkg]);
+ const preparation={sessionId:"test-session",preparationId:"test-preparation"};
+ f.store.snapshots().recordPreparation(owner.requestId,transfers,{...preparation,receipts:transfers.map(t=>({ref:t.ref,resourcesDigest:t.resourcesDigest,documentsReady:true,reason:null}))});
+ const result=await f.host.execute({...input,preparation,bindingId:entry.commandBindings[0]!.id});expect(result.status).toBe("completed");expect(f.argvLog().length).toBe(1);
+});
+
+test("captured authorization refusals never qualify for ambient PATH fallback",async()=>{
+ const f=fixture({connect:"none"});const result=await f.run(USER_A,["doc","search"]);
+ expect(isNativeCliDeploymentGapReason(result.reason??"")).toBe(false);expect(f.argvLog()).toEqual([]);
 });

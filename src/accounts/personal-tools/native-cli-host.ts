@@ -4,7 +4,7 @@ import type { PersonalProviderClaim } from './model.ts';
 import type { DwsInflightRegistry } from './dws-inflight.ts';
 import type { DwsProviderRuntime } from './provider-runtime.ts';
 import type { NativeAccountRuntime } from './native-account-runtime.ts';
-import { NATIVE_CLI_FORBIDDEN_ARG, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, joinedArgvBytes, nativeCliArgTooLong, type NativeCliName, type NativeCliStatus, type NativeCliWireResult } from '../../executor/native-cli-contract.ts';
+import { isNativeCliDeploymentGapReason, NATIVE_CLI_FORBIDDEN_ARG, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, joinedArgvBytes, nativeCliArgTooLong, type NativeCliName, type NativeCliStatus, type NativeCliWireResult } from '../../executor/native-cli-contract.ts';
 export type { NativeCliName, NativeCliStatus };
 /** The wire contract's result shape is the host outcome: one definition, four consumers. */
 export type NativeCliOutcome = NativeCliWireResult;
@@ -13,6 +13,7 @@ export interface NativeCliExecInput {
     cli: string;
     /** Trusted parent-resolved ID; absent only for the legacy builtin facade. */
     bindingId?: string;
+    preparation?: {sessionId:string;preparationId:string};
     /** Model/general-exec argv WITHOUT the CLI name; the host prepends its own identity selector. */
     argv: readonly string[];
     signal: AbortSignal;
@@ -75,10 +76,17 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
             if(scope.userId!==input.userId)return refused('native_cli_run_unknown');
             const snapshot=store.snapshots().get(scope.requestId);
             const entry=snapshot?.entries.find(e=>e.commandBindings.some(c=>c.alias===input.cli && (input.bindingId===undefined || c.id===input.bindingId)));
-            if(!entry)return refused(input.bindingId===undefined?'native_cli_unconfigured':'plugin_command_refused');
+            if(!entry)return refused('plugin_command_refused');
             const provider=entry.ref.pluginId;
+            try {store.snapshots().assertGrant(scope.requestId,provider);}catch{return refused('plugin_installation_revoked');}
+            if(input.bindingId!==undefined) {
+                const prepared=input.preparation&&store.snapshots().prepared(scope.requestId,input.preparation.sessionId,input.preparation.preparationId);
+                if(!prepared?.entries.some(e=>e.ref.pluginId===provider&&e.preparation?.documentsReady))return refused('plugin_preparation_invalid');
+            } else if(!({dws:'dws',a1:'a1',gh:'github'} as Record<string,string>)[input.cli] || ({dws:'dws',a1:'a1',gh:'github'} as Record<string,string>)[input.cli]!==provider)return refused('plugin_command_refused');
+            const authless=store.plugins().version(entry.ref).pkg.definition.auth===null;
+            if(authless && input.bindingId===undefined)return refused('plugin_command_refused');
             const account=store.accounts(input.userId).find(a=>a.provider===provider);
-            if(account?.state!=='connected'||!account.identity||account.generation!==entry.accountGeneration)return refused(`${provider}_account_missing`);
+            if(!authless && (account?.state!=='connected'||!account.identity||account.generation!==entry.accountGeneration))return refused('plugin_account_unavailable');
             let claim: PersonalProviderClaim;
             try {
                 claim = store.claimProvider(input.userId, provider, 'operation', undefined, input.runScope);
@@ -96,9 +104,9 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
                     host = new PluginCommandHost(store, runtime ? { dirs: runtime.dirs, processHost: runtime.host, policy: runtime.policy } : {});
                     hosts.set(provider, host);
                 }
-                const launch = await host.prepare({ userId: input.userId, pluginId: provider, generation: account.generation, claim, selection: capture.selection, config: capture.config, identity: account.identity, purpose: 'command', signal, deadline: Math.min(input.deadlineAt, (options.clock ?? Date.now)() + (options.lifetimeMs ?? 120000)), argv: input.argv, alias: input.cli });
+                const launch = await host.prepare({ userId: input.userId, pluginId: provider, generation: authless?null:account!.generation, claim, selection: capture.selection, config: capture.config, identity: authless?null:account!.identity, purpose: 'command', signal, deadline: Math.min(input.deadlineAt, (options.clock ?? Date.now)() + (options.lifetimeMs ?? 120000)), argv: input.argv, alias: input.cli });
                 pending.set(claim,{host,launch});
-                const outcome = await host.runPrepared(launch, () => { const intent = store.armExec(claim, account.generation, input.runScope); armed = true; return intent; }, undefined, NATIVE_CLI_MAX_OUTPUT_BYTES);
+                const outcome = await host.runPrepared(launch, () => { const intent = store.armExec(claim, authless?null:account!.generation, input.runScope); armed = true; return intent; }, undefined, NATIVE_CLI_MAX_OUTPUT_BYTES);
                 if (outcome.cleanup !== 'confirmed')
                     return { status: 'cleanup_pending', stdout: '', stderr: '', returncode: null, truncated: false, reason: 'native_cli_cleanup_pending' };
                 store.releaseClaim(claim);
@@ -119,7 +127,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
                 }
                 catch { }
                 const code = e instanceof Error && /^[a-z][a-z0-9_]{0,95}$/.test(e.message) ? e.message : 'native_cli_exec_failed';
-                return refused(code);
+                return refused(isNativeCliDeploymentGapReason(code)?'plugin_launch_refused':code);
             }
             finally {
                 handle?.end();

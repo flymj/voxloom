@@ -18,7 +18,7 @@ export type PluginIsolationPolicy = 'unsandboxed' | 'seatbelt';
 export interface PluginLaunchScope {
     readonly purpose: PluginLaunchPurpose;
     readonly isolation: PluginIsolationPolicy;
-    readonly credentialRoot: string;
+    readonly credentialRoot: string | null;
     readonly temporaryRoot: string | null;
     prepare(input: {
         readonly dependencyId: string;
@@ -29,7 +29,7 @@ export interface PluginLaunchScope {
 }
 export interface PluginCommandContext {
     readonly identity: PersonalExternalIdentity | null;
-    readonly credentialGeneration: number;
+    readonly credentialGeneration: number | null;
     readonly dependencies: Readonly<Record<string, ResolvedPluginDependency>>;
     readonly config: Readonly<Record<string, string | boolean>>;
     readonly signal: AbortSignal;
@@ -49,7 +49,7 @@ export interface PluginCommandAdapter {
 export interface PluginCommandRequest {
     userId: string;
     pluginId: string;
-    generation: number;
+    generation: number | null;
     claim: PersonalProviderClaim;
     selection: PluginResourceSelection;
     config: Record<string, string | boolean>;
@@ -139,20 +139,18 @@ export class PluginCommandHost {
         if (policy === 'seatbelt' && (process.platform !== 'darwin' || !getPersonalIsolationCapabilities().backendAvailable))
             throw Error('plugin_sandbox_unavailable');
         const dependencies = this.#registry.resolveDependencies(request.selection);
-        const root = join(this.dirs.root, request.userId, request.pluginId, `generation-${request.generation}`);
-        try {
-            privatePath(root, root);
-        }
-        catch {
-            throw Error('plugin_credentials_missing');
-        }
-        const temporaryRoot = policy === 'seatbelt' ? mkdtempSync(join(this.dirs.ensureInvocationRoot(), 'plugin-')) : null;
+        const authless=request.generation===null;
+        if(authless && (request.purpose!=='command'||pkg.definition.auth!==null||request.identity!==null))throw Error('plugin_launch_refused');
+        const credentialRoot=authless?null:join(this.dirs.root,request.userId,request.pluginId,`generation-${request.generation}`);
+        if(credentialRoot!==null) {try {privatePath(credentialRoot,credentialRoot);}catch{throw Error('plugin_credentials_missing');}}
+        const temporaryRoot=authless||policy==='seatbelt'?mkdtempSync(join(this.dirs.ensureInvocationRoot(),'plugin-')):null;
+        const root=credentialRoot??temporaryRoot!;
         const plans = new Map<PreparedPersonalIsolation, {
             snapshot: PreparedPersonalIsolation;
             serialized: string;
         }>();
         let open = true;
-        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose, isolation: policy, credentialRoot: root, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
+        const scope: PluginLaunchScope = Object.freeze({ purpose: request.purpose, isolation: policy, credentialRoot, temporaryRoot, prepare: (input: Parameters<PluginLaunchScope['prepare']>[0]) => {
                 if (!open)
                     throw Error('plugin_scope_closed');
                 this.#assert(request);
