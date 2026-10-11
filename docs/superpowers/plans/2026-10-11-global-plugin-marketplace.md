@@ -19,13 +19,13 @@
 | 3 个人安装与账号迁移 | 已完成，独立审阅通过 |
 | 12 部署依赖与说明准入 | 已完成，独立审阅通过 |
 | 4 统一认证与 a1/GitHub | 已完成，独立审阅通过；488 项测试通过，修复后的 40 项针对性测试通过 |
-| 5 DWS 与三个 builtin 包 | 已提交，相关失败均已修复并补验通过；独立审阅中 |
-| 6 运行快照 | 已完成生命周期准备，待实施 |
+| 5 DWS 与三个 builtin 包 | 已完成，独立审阅与修复复核通过；88 项相关测试通过 |
+| 6 运行快照 | 实施中：固定运行版本、安装授权与账号代次，接入原生命令生命周期 |
 | 13 Runtime 命令路径 | 实现已提交且独立审阅通过；85 项专项测试通过，完整测试 8514 通过、3 失败；待任务 6 后接入干净依赖，保留完整测试的不确定性 |
 | 7 执行器资源与命令传输 | 已完成接口准备，待前置任务集成 |
 | 8 common 与执行权限 | 已完成入口梳理，待实施 |
-| 9 市场 API | 已完成接口与兼容性准备，待实施 |
-| 10 紧凑市场界面 | 界面已提交、桌面与窄屏检查完成，独立审阅中；真实后端联调等待任务 9 |
+| 9 市场 API | 独立工作区并行实现目录、安装、配置和认证接口；生产接线等待任务 8 |
+| 10 紧凑市场界面 | 界面已提交，独立审阅与两轮修复复核通过；桌面与窄屏检查完成，真实联调等待任务 9 |
 | 11 编译交付与完整验收 | 待端到端接线完成 |
 
 逐任务的实现提交和审阅独立记录；表中的“已完成”包含独立审阅通过。尚未发布过渡态。
@@ -229,19 +229,19 @@
 - Task5 提供不可变 builtin Skills 和补充包导入；已有 ambient provider Skill-root 注入的移除与 snapshot 索引接线由 Task8 完成。Task5 不新增可变注入，并在交付报告列出剩余调用点。
 - `materializeBuiltinPlugins(platformRoot: string): Promise<PluginPackageRef[]>` 只物化内嵌的三个包，随后调用同一 registry；首次引入用持久标记选择确切包并准入说明，依赖满足才启用执行，后续启动不覆盖管理员的停用、移除或指定版本。新 builtin 包初始版本 `0.1.0`，凭据格式标记分别为 `a1-v1`、`github-v1`、`dws-v1`，准确对应现有目录格式，不改变凭据内容。
 
-- [ ] **Step 1 — 写失败测试。** 复用 DWS 1.0.62 录制 fixture 与 native tests；新增 `a1 and github work without dws configuration`、`dws cleanup retains unclosed claims`、`builtin adapter is loaded through manifest`：
+- [x] **Step 1 — 写失败测试。** 复用 DWS 1.0.62 录制 fixture 与 native tests；新增 `a1 and github work without dws configuration`、`dws cleanup retains unclosed claims`、`builtin adapter is loaded through manifest`：
   ```ts
   expect(availablePluginIdsWithoutDwsConfig).toContain("github");
   expect(dwsIdentity.organizationId).toBe(recordedOrganization);
   expect(cleanupPending).toBe(true);
   expect(referenceReleasedBeforePositiveClosure).toBe(false);
   ```
-- [ ] **Step 2 — 验证红灯。** `bun test tests/plugin-adapters.test.ts tests/plugin-builtin-packages.test.ts`。
-- [ ] **Step 3 — 迁移 DWS 及 CLI 差异。** DWS 的 profile/组织/用户验证、sandbox/unsandboxed launch、在途取消及协议解析留在 DWS 包；命令参数限制、GitHub alias/extension 限制、各 CLI 环境和凭据读取也移到包。宿主保留通用 argv/输出上限、进程监督和字段/已知值脱敏，业务输出不按字符串长度遮蔽。将 inflight 管理扩为当前用户+插件+安装代次，不只覆盖 DWS。
-- [ ] **Step 4 — 接入与清理。** 先物化/注册三个内置包，再为迁移保留的账号/历史 generation 补建对应兼容包及确切依赖绑定（或显式缺失）的 account_cleanup 引用；补建完成前不允许 GC，旧身份与目录不变，不能因依赖缺失跳过清理引用。首次引入的注册、说明准入、绑定选择、清理补建与初始化标记在共享事务完成；先异步物化资产，失败不留下半套授权，既有管理员历史抑制默认引入，但不得跳过历史账号清理资源补建；必要时在同一外层事务调用 saveForRetention 登记隐藏的精确兼容版本，不改变管理员选择或目录可见性。按 registry 工厂组装 service，解除 `options.dws` 对其他插件的启动依赖。断开先封闭本地授权，再走清理；全局包移除仍能用保留的清理版本。适配器损坏时 `recover.ts` 的通用本地清理路径仍要求原有进程消失证据，明确区分本地删除与提供方撤销；不凭数据库行伪造进程已结束。
-- [ ] **Step 5 — 组装三个包。** 将现有 connected-accounts 的服务用法搬到各包 `usage` Skill；core guide 只保留市场/安装/权限规则。现有 a1 0.64.0、DWS v1.0.58 的已部署 Skill bundle 经校验、复制后作为相应包的不可变补充资料，不再全局引用可变目录；缺部署时基础内嵌用法仍可读，缺失的补充 Skill 不宣称已就绪。补充资料导入生成新的明确包版本和 manifest 文件集合，经管理员启用；绝不在同 ID/version 下按本机目录存在与否改变 digest。只在管理员导入/重新打包时获取新资料，不在普通启动或 build 中联网/运行安装脚本。包版本独立于外部 CLI 和 Skill 版本，均记录真实来源/digest。
-- [ ] **Step 6 — 验证绿灯。** `bun test tests/plugin-adapters.test.ts tests/plugin-builtin-packages.test.ts tests/personal-dws-account.test.ts tests/personal-recover.test.ts`，确认测试不需要真实登录。
-- [ ] **Step 7 — 提交本任务。** 只暂存本任务新增文件与变更块；提交 `refactor(plugins): package builtins and unify account runtimes`。
+- [x] **Step 2 — 验证红灯。** `bun test tests/plugin-adapters.test.ts tests/plugin-builtin-packages.test.ts`。
+- [x] **Step 3 — 迁移 DWS 及 CLI 差异。** DWS 的 profile/组织/用户验证、sandbox/unsandboxed launch、在途取消及协议解析留在 DWS 包；命令参数限制、GitHub alias/extension 限制、各 CLI 环境和凭据读取也移到包。宿主保留通用 argv/输出上限、进程监督和字段/已知值脱敏，业务输出不按字符串长度遮蔽。将 inflight 管理扩为当前用户+插件+安装代次，不只覆盖 DWS。
+- [x] **Step 4 — 接入与清理。** 先物化/注册三个内置包，再为迁移保留的账号/历史 generation 补建对应兼容包及确切依赖绑定（或显式缺失）的 account_cleanup 引用；补建完成前不允许 GC，旧身份与目录不变，不能因依赖缺失跳过清理引用。首次引入的注册、说明准入、绑定选择、清理补建与初始化标记在共享事务完成；先异步物化资产，失败不留下半套授权，既有管理员历史抑制默认引入，但不得跳过历史账号清理资源补建；必要时在同一外层事务调用 saveForRetention 登记隐藏的精确兼容版本，不改变管理员选择或目录可见性。按 registry 工厂组装 service，解除 `options.dws` 对其他插件的启动依赖。断开先封闭本地授权，再走清理；全局包移除仍能用保留的清理版本。适配器损坏时 `recover.ts` 的通用本地清理路径仍要求原有进程消失证据，明确区分本地删除与提供方撤销；不凭数据库行伪造进程已结束。
+- [x] **Step 5 — 组装三个包。** 将现有 connected-accounts 的服务用法搬到各包 `usage` Skill；core guide 只保留市场/安装/权限规则。现有 a1 0.64.0、DWS v1.0.58 的已部署 Skill bundle 经校验、复制后作为相应包的不可变补充资料，不再全局引用可变目录；缺部署时基础内嵌用法仍可读，缺失的补充 Skill 不宣称已就绪。补充资料导入生成新的明确包版本和 manifest 文件集合，经管理员启用；绝不在同 ID/version 下按本机目录存在与否改变 digest。只在管理员导入/重新打包时获取新资料，不在普通启动或 build 中联网/运行安装脚本。包版本独立于外部 CLI 和 Skill 版本，均记录真实来源/digest。
+- [x] **Step 6 — 验证绿灯。** `bun test tests/plugin-adapters.test.ts tests/plugin-builtin-packages.test.ts tests/personal-dws-account.test.ts tests/personal-recover.test.ts`，确认测试不需要真实登录。
+- [x] **Step 7 — 提交本任务。** 只暂存本任务新增文件与变更块；提交 `refactor(plugins): package builtins and unify account runtimes`。
 
 ## Task 6: 持久运行快照与版本保留
 
@@ -341,9 +341,11 @@
 
 ## Task 9: 市场 API、通用认证协议与旧接口兼容
 
+**并行实施边界：** 独立工作区先完成 DTO、复用 PersonalHttp 防护的路由与独立 PersonalPluginService；通过私有 AccountHostFor / ExecutionSupport 端口使用已有账号宿主和真实执行支持。Task8 后接入生产 service 与旧委托，并验证实际协议支持。不得由 isLive、旧 builtin 就绪或依赖就绪推定通用插件可执行；全部 Task9 完成仍以真实集成验收为准。
+
 **固定公开契约：** [plugin-marketplace-http-contract.md](2026-10-11-plugin-marketplace-http-contract.md)。Task9 服务端与并行 Task10 客户端使用同一字段、响应及边界；客户端不运行导入服务端模块。
 
-**Files:** Create `src/accounts/personal-tools/plugin-http-contract.ts`, `src/accounts/personal-tools/plugin-http.ts`; Modify `src/accounts/personal-tools/http.ts`, `http-contract.ts`, `service.ts`, `src/admin/console/client/core/api.ts`; Test `tests/plugin-http.test.ts`, `tests/console-client/personal-tools-http.test.ts`.
+**Files:** Create `src/accounts/personal-tools/plugin-http-contract.ts`, `src/accounts/personal-tools/plugin-http.ts`, `src/accounts/personal-tools/plugin-service.ts`; Modify `src/accounts/personal-tools/http.ts`, `http-contract.ts`, `service.ts`, `src/admin/console/client/core/api.ts`; Test `tests/plugin-http.test.ts`, `tests/console-client/personal-tools-http.test.ts`.
 
 **Interfaces:**
 - `PluginCatalogItem = { id: PluginId; display; availability; installation; account: PersonalAccountView|null; activeAuthSessionId: string|null; authKinds: ("browser_authorization"|"device_code")[]; configFields }`；display/configFields 来自任务 1，installation 是任务 3 去 userId 的公共投影（保留 revision，不暴露 grantGeneration）；availability 分开表达全局状态、依赖与执行支持。
