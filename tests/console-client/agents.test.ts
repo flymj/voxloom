@@ -213,6 +213,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
   const ui = window.createAgentEditor(controller.view(), catalog, catalog.modelMessage ?? "", {
     change(value: AgentDraft) { draft = structuredClone(value); changes.push(draft); controller.change(draft); },
     save() { saves++; if (persistence) pendingSave = controller.save(); }, back() {}, reload() {}, reloadModels() {}, confirmInstructionReset,
+    workspaceStatus: () => original?.workspaceStatus,
     ...(kbs ? { kbs: { isCurrent: () => true, guard() {}, request: kbs } } : {}),
   });
   document.body.append(ui.node); controller.subscribe(state => { if (state.draft) draft = structuredClone(state.draft); ui.update(state); });
@@ -228,7 +229,7 @@ async function persistedEditor(patch: Partial<AgentDraft>, metadata: unknown) {
   const catalog = await m.loadModels(async path => path === "/models" ? metadata : qcaReady);
   const calls: Array<{ path: string; options: unknown }> = [];
   const h = await editorHarness(m.agentDraft(original), catalog, true, undefined, { original, request: async (path, options) => { calls.push({ path, options }); return f.request(path, options); } });
-  return { ...h, original, calls, persisted: async () => (await m.loadAgents(f.request))[0]! };
+  return { ...h, root: f.root, original, calls, persisted: async () => (await m.loadAgents(f.request))[0]! };
 }
 
 // Legacy account-ui:80,106,146. Exercise the current editor/controller/adapter
@@ -514,4 +515,42 @@ test("knowledge listing can recover after failure without dropping saved binding
   expect(calls).toBe(before + 1);
   expect(h.document.body.textContent).toContain("Own KB");
   expect(kbBox(h, "own").checked).toBe(true);
+
+test("工作目录 tab adds, edits, defaults and removes entries and saves them through the real service", async () => {
+  const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
+  h.button("工作目录").click();
+  expect(h.ui.node.textContent).toContain("默认工作目录（自动创建）");
+  expect(h.ui.node.textContent).toContain("agent-homes/" + h.original.agentId);
+  expect(h.ui.node.textContent).toContain("沙箱：");
+  const path = h.byId("field-workspace-path");
+  for (const bad of ["relative/dir", "/a/../b", ""]) { h.input("field-workspace-path", bad); h.button("添加目录").click(); expect(h.draft().workspaceDirectories).toHaveLength(1); }
+  expect(h.ui.node.textContent).toContain("请输入不含 .. 的绝对路径");
+  const repo = join(h.root, "projects", "repo-a");
+  h.input("field-workspace-path", repo); h.button("添加目录").click(); expect(path.value).toBe("");
+  expect(h.draft().workspaceDirectories).toEqual([
+    { kind: "home", path: "", access: "read_write", isDefault: true },
+    { kind: "path", path: repo, access: "read_write", isDefault: false },
+  ]);
+  h.input("field-workspace-path", repo); h.button("添加目录").click(); expect(h.draft().workspaceDirectories).toHaveLength(2);
+  h.input("workspace-access-1", "read_only", "change"); expect(h.draft().workspaceDirectories[1]!.access).toBe("read_only");
+  const radios = h.document.body.querySelectorAll("input").filter((node: TestNode) => node.name === "field-workspace-default");
+  expect(radios).toHaveLength(2); radios[1]!.checked = true; radios[1]!.dispatch("change");
+  expect(h.draft().workspaceDirectories.map(item => item.isDefault)).toEqual([false, true]);
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(h.calls.at(-1)!.options).toMatchObject({ method: "PATCH", body: { expectedRevision: 1, workspaceDirectories: [
+    { kind: "home", path: "", access: "read_write", isDefault: false }, { kind: "path", path: repo, access: "read_only", isDefault: true }] } });
+  const saved = await h.persisted();
+  expect(saved.workspaceDirectories).toHaveLength(2); expect(saved.workspaceStatus?.directories.map(item => item.effectiveAccess)).toEqual(["read_only", "read_only"]);
+  h.button("删除").click();
+  expect(h.draft().workspaceDirectories).toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
+});
+
+test("Agent workspace directory validation and omitted-field handling", async () => {
+  const m = await model(), home = { kind: "home" as const, path: "", access: "read_write" as const, isDefault: true };
+  expect(m.validateAgentDraft({ ...m.emptyAgentDraft(), displayName: "A", modelId: "x", workspaceDirectories: [home, { ...home, kind: "path", path: "/a", isDefault: false }, { ...home, kind: "path", path: "/a", isDefault: false }] }, true)).toContain("重复");
+  expect(m.validateWorkspaceDirectories([{ ...home, isDefault: false }])).toContain("默认");
+  expect(m.validateWorkspaceDirectories([home, { ...home, kind: "path", path: "/a", isDefault: true }])).toContain("默认");
+  expect(m.validateWorkspaceDirectories([home, { ...home, kind: "path", path: "/a/../b", isDefault: false }])).toContain("绝对路径");
+  expect(m.validateWorkspaceDirectories(Array.from({ length: 17 }, (_, i) => ({ kind: "path", path: "/p" + i, access: "read_write", isDefault: false })))).toContain("16");
+  expect(m.agentDraft({ ...m.emptyAgentDraft(), workspaceDirectories: undefined } as unknown as AgentDraft).workspaceDirectories).toEqual([home]);
 });

@@ -15,6 +15,33 @@ export const serviceProfileLimits = { specialty: 60, tagline: 100, intro: 600, e
 export function emptyServiceProfile(): AgentServiceProfile {
   return { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" };
 }
+export interface WorkspaceDirectory { kind: "home" | "path"; path: string; access: "read_write" | "read_only"; isDefault: boolean }
+export interface WorkspaceStatus {
+  sandbox: "active" | "available" | "unavailable" | "off"; writeAllowed: boolean; override: boolean; shellSecretsSealed: boolean; reason: string;
+  directories: Array<{ id: string; kind: "home" | "path"; label: string; path: string; configuredAccess: "read_write" | "read_only"; effectiveAccess: "read_write" | "read_only"; isDefault: boolean; exists: boolean }>;
+}
+export const sandboxLabel = (state: string) => ({ active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" } as Record<string, string>)[state] ?? "未知";
+export function defaultWorkspaceDirectories(): WorkspaceDirectory[] { return [{ kind: "home", path: "", access: "read_write", isDefault: true }]; }
+/** Same rules as features/workspaces/model.ts validPath: absolute, no `..`, no control characters. */
+export function validWorkspacePath(path: string): boolean {
+  return path.length > 0 && path.length <= 1024 && path.startsWith("/") && !/[\u0000-\u001f\u007f\\]/u.test(path) && !path.split("/").includes("..");
+}
+export function validateWorkspaceDirectories(list: unknown): string | null {
+  if (!Array.isArray(list) || list.length < 1 || list.length > 16) return "工作目录最多 16 个，且至少保留默认工作目录。";
+  const seen = new Set<string>(); let defaults = 0, homes = 0;
+  for (const entry of list) {
+    if (!object(entry) || (entry.kind !== "home" && entry.kind !== "path") || typeof entry.path !== "string" || (entry.access !== "read_write" && entry.access !== "read_only") || typeof entry.isDefault !== "boolean") return "工作目录格式无效。";
+    if (entry.isDefault) defaults++;
+    if (entry.kind === "home") { homes++; continue; }
+    if (!validWorkspacePath(entry.path)) return "工作目录必须是不含 .. 的绝对路径。";
+    const key = entry.path.replace(/\/+$/u, "");
+    if (seen.has(key)) return "工作目录路径重复。";
+    seen.add(key);
+  }
+  if (homes > 1) return "默认工作目录只能有一个。";
+  if (defaults !== 1) return "必须且只能有一个默认工作目录。";
+  return null;
+}
 export interface AgentDraft {
   /** Optional for pre-profile fixtures/drafts; parsed records always normalize it. */
   serviceProfile?: AgentServiceProfile;
@@ -27,10 +54,11 @@ export interface AgentDraft {
   /** Inbound A2A: only a local Agent may be published behind the A2A server. */
   a2aPublished: boolean;
   pzoneAccess: "off" | "registered" | "public"; skills: Array<{ name: string; digest: string }>;
+  workspaceDirectories: WorkspaceDirectory[];
   /** Editor-only provenance. Never part of an Agent create/PATCH payload. */
   pendingSkills?: SkillSelectionDraft | undefined;
 }
-export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number; serviceProfile: AgentServiceProfile; a2aTokenConfigured: boolean }
+export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number; serviceProfile: AgentServiceProfile; a2aTokenConfigured: boolean; workspaceStatus?: WorkspaceStatus }
 export function validA2aCardUrl(raw: string): boolean {
   try { const url = new URL(raw.trim()); return url.protocol === "https:" || (url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost")); } catch { return false; }
 }
@@ -70,7 +98,7 @@ export function emptyAgentDraft(): AgentDraft {
     capabilityPacks: ["assistant"], codingExecutionMode: "background",
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
-    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [] };
+    kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories() };
 }
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
@@ -111,6 +139,7 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (value.dreamTime !== null && (typeof value.dreamTime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value.dreamTime))) return "自省时间必须为 HH:mm。";
   if (!Array.isArray(value.skills) || value.skills.length > 64 || value.skills.some(skill => !object(skill) || typeof skill.name !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || skill.name.length > 128 || typeof skill.digest !== "string" || !/^[a-f0-9]{64}$/.test(skill.digest))) return "技能绑定格式无效。";
   if (isNew && value.skills.length > 0) return "请先创建 Agent，再安装或选择技能。";
+  if (value.workspaceDirectories !== undefined) { const workspaceError = validateWorkspaceDirectories(value.workspaceDirectories); if (workspaceError) return workspaceError; }
   value = { ...value, a2aCardUrl: value.a2aCardUrl ?? "", a2aAuth: value.a2aAuth ?? "none", a2aSkills: value.a2aSkills ?? [] };
   if (!["none", "bearer"].includes(value.a2aAuth) || !Array.isArray(value.a2aSkills) || value.a2aSkills.length > 64 || value.a2aSkills.some(id => !bounded(id, 1, 200))) return "A2A 认证方式或技能标识无效。";
   if (value.a2aPublished === true && value.kind !== "local") return "只有本地 Agent 可以对外发布（A2A）。";
@@ -131,6 +160,16 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   return null;
 }
 
+export function parseWorkspaceStatus(value: unknown): WorkspaceStatus | null {
+  if (!object(value) || typeof value.reason !== "string" || typeof value.sandbox !== "string" || typeof value.writeAllowed !== "boolean" || !Array.isArray(value.directories)) return null;
+  const directories = value.directories.filter(object).map(item => ({
+    id: String(item.id ?? ""), kind: item.kind === "home" ? "home" as const : "path" as const, label: String(item.label ?? ""), path: String(item.path ?? ""),
+    configuredAccess: item.configuredAccess === "read_only" ? "read_only" as const : "read_write" as const,
+    effectiveAccess: item.effectiveAccess === "read_write" ? "read_write" as const : "read_only" as const,
+    isDefault: item.isDefault === true, exists: item.exists === true,
+  }));
+  return { sandbox: value.sandbox as WorkspaceStatus["sandbox"], writeAllowed: value.writeAllowed, override: value.override === true, shellSecretsSealed: value.shellSecretsSealed === true, reason: value.reason, directories };
+}
 export function parseAgent(payload: unknown): AgentRecord {
   if (!object(payload) || !bounded(payload.agentId, 1, 200) || !Number.isSafeInteger(payload.revision) || (payload.revision as number) < 1 || typeof payload.enabled !== "boolean") throw invalidResponse();
   const draft = emptyAgentDraft();
@@ -140,14 +179,14 @@ export function parseAgent(payload: unknown): AgentRecord {
     (draft as unknown as Record<string, unknown>)[key] = structuredClone(payload[key]);
   }
   if (!validServiceProfile(draft.serviceProfile) || validateAgentDraft(draft, false)) throw invalidResponse();
-  return { ...draft, serviceProfile: draft.serviceProfile!, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled, a2aTokenConfigured: payload.a2aTokenConfigured === true };
+  return { ...draft, serviceProfile: draft.serviceProfile!, agentId: payload.agentId, revision: payload.revision as number, enabled: payload.enabled, a2aTokenConfigured: payload.a2aTokenConfigured === true, ...(parseWorkspaceStatus(payload.workspaceStatus) ? { workspaceStatus: parseWorkspaceStatus(payload.workspaceStatus)! } : {}) };
 }
 export function agentDraft(agent: AgentRecord | AgentDraft): AgentDraft {
   // A persisted-field allowlist also excludes editor state from untyped callers.
   const draft = emptyAgentDraft();
   for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
     if (agent[key] === undefined && key.startsWith("a2a")) continue;
-    (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : agent[key]);
+    (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : key === "workspaceDirectories" && agent[key] === undefined ? defaultWorkspaceDirectories() : agent[key]);
   }
   return draft;
 }
@@ -198,7 +237,9 @@ export async function saveAgent(request: AgentRequest, original: AgentRecord | n
       try { applied = parseApply(payload); } catch { throw invalidResponse(); }
       const saved = parseAgent(payload.agent);
       if (saved.agentId !== original.agentId || applied.agentId !== saved.agentId || applied.revision !== saved.revision || saved.revision <= original.revision || !sameRefs(applied.skills, saved.skills)) throw invalidResponse();
-      return saved;
+      // skills/apply returns the stored definition; the workspace status is a separate read.
+      const status = parseWorkspaceStatus(await request(base + "/workspace-status").catch(() => null));
+      return status === null ? saved : { ...saved, workspaceStatus: status };
     } catch (error) {
       if (error instanceof ApiError) {
         // Transport details contain only bounded, validated refs. Keep this

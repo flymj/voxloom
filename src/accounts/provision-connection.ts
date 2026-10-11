@@ -7,6 +7,7 @@ import {
   type ProvisionsState,
   type SharedProviderProvision,
 } from "../config/provisions.ts";
+import { sealedSecret } from "../config/shell-secrets.ts";
 
 export interface ManagedProviderProvision {
   provision: SharedProviderProvision;
@@ -62,7 +63,7 @@ export function provisionModelProviderConnection(root: string) {
   // Capture this parent's connection once. Other parents can rewrite the shared
   // Runtime config, but cannot redirect this Runtime to their listener/token.
   const url = process.env.VOXLOOM_LLM_PROXY_URL?.trim().replace(/\/+$/u, "") ?? "";
-  const token = process.env.VOXLOOM_LLM_PROXY_TOKEN?.trim() ?? "";
+  const token = sealedSecret("VOXLOOM_LLM_PROXY_TOKEN")?.trim() ?? "";
   return (providerId: string): { baseUrl: string; apiKey: string } | undefined => {
     if (url === "" || token === "") return undefined;
     // Runtime starts before provisions are applied, so membership is resolved

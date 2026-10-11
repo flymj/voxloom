@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const close of cleanups.splice(0).reverse()) close(); });
@@ -126,7 +126,7 @@ test("Registry schema 61 upgrades account authority without changing existing us
   } finally { previous.close(); }
   const upgraded = Registry.open(path);
   cleanups.push(() => upgraded.close());
-  expect(upgraded.schemaVersion()).toBe(62);
+  expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
   const accounts = upgraded.accounts();
   expect(accounts.getUser("owner")?.enabled).toBe(true);
   expect(accounts.authorizationVersion()).toBe(0);

@@ -2,7 +2,7 @@ import { servicePortrait, serviceProfileSummary } from "./service-profile.ts";
 import type { FeaturePage } from "../types.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
-import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type Effort, type AgentDraft, type AgentRecord, type ModelChoices } from "./model.ts";
+import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory, sandboxLabel, validWorkspacePath } from "./model.ts";
 import { type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { createSkillTablePicker } from "../extensions/skill-table-picker.ts";
 import { parseCatalog } from "../extensions/model.ts";
@@ -12,6 +12,14 @@ import { loadTeams, teamsOfAgent } from "../teams/model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 
 const kindLabel = (kind: AgentDraft["kind"], long = false) => kind === "local" ? (long ? "本地 Agent" : "本地") : kind === "a2a" ? (long ? "外部 A2A Agent" : "A2A") : (long ? "QCA Agent" : "QCA");
+function workspaceRows(agent: AgentRecord): string[][] {
+  const status = agent.workspaceStatus;
+  if (agent.kind !== "local" || !Array.isArray(agent.workspaceDirectories)) return [];
+  const dir = status?.directories.find(item => item.isDefault);
+  const configured = agent.workspaceDirectories.find(item => item.isDefault);
+  const defaultPath = dir ? dir.path : configured?.kind === "home" ? "默认工作目录" : configured?.path ?? "";
+  return [["工作目录", agent.workspaceDirectories.length + " 个 · 默认 " + defaultPath], ...(status ? [["写入状态", status.reason]] : [])];
+}
 export interface ListFilters { search: string; kind: string; enabled: string }
 export function createAgentList(filters: ListFilters, actions: {
   knowledge?(path: string): Promise<unknown>; title?: string; remove?(agent: AgentRecord): void; create(): void; reload(): void; select(id: string | null): void;
@@ -93,7 +101,7 @@ export function createAgentList(filters: ListFilters, actions: {
     const content = el("div", "detail-body");
     const properties = el("dl", "properties");
     const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : agent.kind === "a2a" ? [["Agent Card", agent.a2aCardUrl], ["认证", agent.a2aAuth === "bearer" ? "Bearer 令牌" + (agent.a2aTokenConfigured ? "（已配置）" : "（未配置）") : "无"]] : [["模型", agent.modelId]];
-    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.length ? "已绑定 " + agent.knowloomKbs.length + " 个知识库" : "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"]] : []), ...(agent.kind === "local" && agent.a2aPublished ? [["Agent Card", `/a2a/agents/${agent.agentId}/.well-known/agent-card.json`]] : [])]) { const cell = el("dd", "", value); properties.append(el("dt", "", key), cell); if (key === "知识库" && actions.knowledge) renderKbNames(cell, agent.knowloomKbs, actions.knowledge, () => selected === agent.agentId); }
+    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.length ? "已绑定 " + agent.knowloomKbs.length + " 个知识库" : "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess], ...workspaceRows(agent), ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"]] : []), ...(agent.kind === "local" && agent.a2aPublished ? [["Agent Card", `/a2a/agents/${agent.agentId}/.well-known/agent-card.json`]] : [])]) { const cell = el("dd", "", value); properties.append(el("dt", "", key), cell); if (key === "知识库" && actions.knowledge) renderKbNames(cell, agent.knowloomKbs, actions.knowledge, () => selected === agent.agentId); }
     const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), actions.openWorkspace ? "button" : "button primary");
     if (actions.openWorkspace) {
       const workspace = button("打开工作区", () => actions.openWorkspace?.(agent.agentId), "button primary");
@@ -131,10 +139,12 @@ export function createAgentList(filters: ListFilters, actions: {
   };
 }
 
-const sections = [["basic", "基本信息"], ["profile", "服务介绍"], ["model", "模型与思考强度"], ["instructions", "指令"], ["resources", "知识与技能"], ["limits", "权限与限制"]] as const;
+const sections = [["basic", "基本信息"], ["profile", "服务介绍"], ["model", "模型与思考强度"], ["instructions", "指令"], ["resources", "知识与技能"], ["workspaces", "工作目录"], ["limits", "权限与限制"]] as const;
 const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: ModelChoices, modelMessage: string, actions: {
   compact?: boolean; bindings?: FeaturePage;
+  /** Resolved directories and write decision of the saved Agent (not part of the draft). */
+  workspaceStatus?(): AgentRecord["workspaceStatus"];
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
   confirmInstructionReset?(): Promise<boolean>;
   skills?: SkillPickerContext;
@@ -189,6 +199,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     const section = el("section", "config-section"); section.append(el("h2", "", label)); sectionNodes.set(id, section); contents.append(section);
   }
   const basic = sectionNodes.get("basic")!, models = sectionNodes.get("model")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("resources")!, limits = sectionNodes.get("limits")!;
+  const workspaces = sectionNodes.get("workspaces")!;
   const profile = sectionNodes.get("profile")!, portraitPreview = el("div");
   const portrait = select("field-service-portrait", [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]], (draft.serviceProfile ?? emptyServiceProfile()).portrait);
   const profileControls = new Map<keyof typeof serviceProfileLimits, HTMLInputElement | HTMLTextAreaElement>();
@@ -490,6 +501,55 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       } catch { if (!disposed) teamList.textContent = "团队信息读取失败"; }
     })();
   }
+  const wsTable = el("table", "agents-table fluid workspace-dirs"), wsHost = tableScroll(wsTable), wsHint = note("", "hint"), wsError = note("", "hint warning");
+  const wsPath = input("field-workspace-path", ""); wsPath.placeholder = "绝对路径，例如 /…/projects/repo"; wsPath.maxLength = 1024; wsPath.autocomplete = "off";
+  let wsKey = "";
+  const wsStatus = () => actions.workspaceStatus?.();
+  function setDirectories(next: WorkspaceDirectory[]) { change({ workspaceDirectories: next }); }
+  function renderWorkspaces(force = false) {
+    const list = draft.workspaceDirectories ?? [], status = wsStatus();
+    const key = JSON.stringify([list, status]);
+    if (!force && key === wsKey) return; wsKey = key;
+    const focusId = (document.activeElement as HTMLElement | null)?.id ?? "";
+    const head = el("tr"); for (const label of ["目录", "访问", "默认", "操作"]) { const th = el("th", "", label); th.setAttribute("scope", "col"); head.append(th); }
+    const thead = el("thead"); thead.append(head); const tbody = el("tbody");
+    list.forEach((entry, index) => {
+      const row = el("tr"), label = el("td");
+      if (entry.kind === "home") {
+        const resolved = status?.directories.find(item => item.kind === "home");
+        label.append(el("span", "", "默认工作目录（自动创建）"));
+        if (resolved) label.append(el("span", "agent-sub mono", resolved.path));
+      } else label.append(el("span", "mono", entry.path));
+      const access = select("workspace-access-" + index, [["read_write", "读写"], ["read_only", "只读"]], entry.access);
+      access.setAttribute("aria-label", "访问权限");
+      access.addEventListener("change", () => { if (access.value === "read_write" || access.value === "read_only") setDirectories(list.map((item, i) => i === index ? { ...item, access: access.value as WorkspaceDirectory["access"] } : item)); });
+      const radio = input("workspace-default-" + index, "", "radio"); radio.name = "field-workspace-default"; radio.checked = entry.isDefault; radio.setAttribute("aria-label", "设为默认");
+      radio.addEventListener("change", () => { if (radio.checked) setDirectories(list.map((item, i) => ({ ...item, isDefault: i === index }))); });
+      const actionsCell = el("td");
+      if (entry.kind === "path") actionsCell.append(button("删除", () => {
+        const rest = list.filter((_, i) => i !== index);
+        setDirectories(entry.isDefault ? rest.map(item => ({ ...item, isDefault: item.kind === "home" })) : rest);
+      }, "button small"));
+      const accessCell = el("td"), defaultCell = el("td"); accessCell.append(access); defaultCell.append(radio);
+      row.append(label, accessCell, defaultCell, actionsCell); tbody.append(row);
+    });
+    wsTable.replaceChildren(thead, tbody);
+    wsHint.textContent = status ? "沙箱：" + sandboxLabel(status.sandbox) + " · " + status.reason : "";
+    wsHint.hidden = !status;
+    if (focusId) { wsTable.querySelector<HTMLElement>("#" + focusId)?.focus(); }
+  }
+  function addWorkspace() {
+    const path = wsPath.value.trim().replace(/\/+$/u, "");
+    if (!validWorkspacePath(path)) { wsError.textContent = "请输入不含 .. 的绝对路径。"; wsError.hidden = false; return; }
+    if ((draft.workspaceDirectories ?? []).some(item => item.kind === "path" && item.path === path)) { wsError.textContent = "该目录已在列表中。"; wsError.hidden = false; return; }
+    if ((draft.workspaceDirectories ?? []).length >= 16) { wsError.textContent = "工作目录最多 16 个。"; wsError.hidden = false; return; }
+    wsError.hidden = true; wsPath.value = "";
+    setDirectories([...(draft.workspaceDirectories ?? []), { kind: "path", path, access: "read_write", isDefault: false }]);
+  }
+  wsError.hidden = true;
+  wsPath.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); addWorkspace(); } });
+  workspaces.append(note("每个 Agent 默认有一个自动创建的读写工作目录，可再添加其他目录并指定访问权限与默认目录；不存在的目录会自动创建。"), wsHost, wsHint, field("添加目录", wsPath, "绝对路径，不得包含 ..。"), wsError, button("添加目录", addWorkspace, "button small"));
+  renderWorkspaces(true);
   renderRemote(); renderCapabilities(); refreshModels(); renderSkills(); switchSection(activeSection);
   const bindingLock = el("fieldset", "agent-binding-lock"), bindingHint = note("", "hint");
   if (actions.compact) {
@@ -506,7 +566,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     // 能力说明 is what members and teams read about this Agent, so it sits with the basics; the other profile fields stay folded.
     if (introRow) basic.append(introRow);
     const common = el("div", "agent-common-grid");
-    for (const key of ["basic", "model", "resources"]) {
+    for (const key of ["basic", "model", "resources", "workspaces"]) {
       const section = sectionNodes.get(key)!; section.hidden = false; common.append(section);
     }
     const folds = el("div", "agent-config-folds");
@@ -559,6 +619,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
         const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
         for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
         renderSkills(); if (activeSection === "resources") { void loadSkills(); void loadKbs(); } }
+      renderWorkspaces();
       if (kbPicker) { if (JSON.stringify(kbPicker.selected()) !== JSON.stringify(draft.knowloomKbs)) kbPicker.setSelected(draft.knowloomKbs); kbPicker.setBusy(saving); }
       if (picker && pickerBusy !== saving) { pickerBusy = saving; picker.setBusy(saving); }
       for (const control of navButtons.values()) control.disabled = saving;

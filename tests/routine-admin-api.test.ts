@@ -171,3 +171,15 @@ test("strict schemas reject owner/source/creator authority and foreign targets",
   expect((await other.request("/routines/" + own.routineId, "GET", undefined, { "x-voxloom-account-id": "forged", "x-owner-id": "operator" })).status).toBe(404);
   expect((await other.request("/routines/targets?agentId=" + f.agent.agentId)).status).toBe(404);
 });
+
+test("routine create and PATCH carry workspaceWrite (default off)", async () => {
+  const f = await fixture(), delivery = await destination(f);
+  const input = { displayName: "写入开关", agentId: f.agent.agentId, message: "Read only", schedule: daily, delivery };
+  const plain = await (await f.request("/routines", "POST", { ...input, ...await previewFields(f) })).json() as any;
+  expect(plain.workspaceWrite).toBe(false);
+  const on = await f.request("/routines", "POST", { ...input, displayName: "写入开关2", workspaceWrite: true, ...await previewFields(f) }); expect(on.status).toBe(201);
+  const item = await on.json() as any; expect(item.workspaceWrite).toBe(true);
+  const off = await f.request("/routines/" + item.routineId, "PATCH", { expectedRevision: item.revision, workspaceWrite: false }); expect(off.status).toBe(200);
+  expect((await off.json() as any).workspaceWrite).toBe(false);
+  expect((await f.request("/routines/" + item.routineId, "PATCH", { expectedRevision: item.revision + 1, workspaceWrite: "x" })).status).toBe(400);
+});

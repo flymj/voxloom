@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -716,4 +716,36 @@ test("A2A tokens are write-only, scoped to a2a Agents and reported as configured
   expect(service.deleteA2aToken(remote.agentId)).toEqual({ a2aTokenConfigured: false });
   expect(credentials.getA2aToken(`platform/${remote.agentId}`)).toBeNull();
   registry.close();
+});
+
+test("agent working directories are ensured before the write, exposed in the view and never self-applied", () => {
+  const value = fixture();
+  const admin = new AdminService({ registry: value.registry, workspaces: value.workspaces, credentials: value.credentials, paths: value.paths });
+  const external = join(value.codeRoot, "ext", "repo");
+  const created = admin.createAgent({
+    displayName: "Dirs", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"],
+    workspaceDirectories: [{ kind: "path", path: external, access: "read_only" }],
+  });
+  expect(existsSync(external)).toBe(true);
+  expect(existsSync(join(value.paths.agentHomesDir, created.agentId))).toBe(true);
+  const view = admin.agentView(created);
+  expect(view.workspaceStatus).toMatchObject({ writeAllowed: false });
+  expect(view.workspaceStatus!.directories.map(item => [item.kind, item.configuredAccess, item.effectiveAccess, item.exists]))
+    .toEqual([["home", "read_write", "read_only", true], ["path", "read_only", "read_only", true]]);
+  expect(admin.agentWorkspaceStatus(created.agentId).directories).toHaveLength(2);
+  expect(admin.listAgentViews().every(item => item.workspaceStatus !== undefined)).toBe(true);
+  // A forbidden path prevents the write.
+  expect(() => admin.updateAgent(created.agentId, 1, { workspaceDirectories: [{ kind: "path", path: join(value.root, "control") }] })).toThrow();
+  expect(admin.agent(created.agentId).revision).toBe(1);
+  expect(() => admin.createAgent({ displayName: "Bad", modelId: "fixture:model", workspaceDirectories: [{ kind: "path", path: value.root }] })).toThrow();
+  // Classification: a new directory needs the key, narrowing does not.
+  const next = [...created.workspaceDirectories, { kind: "path" as const, path: join(value.codeRoot, "second"), access: "read_write" as const, isDefault: false }];
+  expect(() => admin.updateAgentConfirmed({ agentId: created.agentId, expectedRevision: 1, patch: { workspaceDirectories: next }, acknowledged: [] })).toThrow();
+  const applied = admin.updateAgentConfirmed({ agentId: created.agentId, expectedRevision: 1, patch: { workspaceDirectories: next }, acknowledged: [`workspaceDirectories+:${join(value.codeRoot, "second")}`] });
+  expect(applied.agent.workspaceDirectories).toHaveLength(3);
+  expect(existsSync(join(value.codeRoot, "second"))).toBe(true);
+  // An Agent cannot change its own working directories.
+  expect(() => admin.applyAgentAssistantPatch({
+    agentId: created.agentId, expectedRevision: 2, patch: { workspaceDirectories: [] }, acknowledged: [], source: "self",
+  })).toThrow("Agent 不能修改自己的工作目录");
 });

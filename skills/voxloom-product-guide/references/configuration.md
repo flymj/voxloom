@@ -86,6 +86,7 @@
 | `agents/<Agent ID>/skills/<技能名>/` | 该 Agent 已安装技能的当前副本。 |
 | `agents/<Agent ID>/skill-sources/` | 该 Agent 的技能来源数据。 |
 | `agents/<Agent ID>/skill-snapshots/<摘要>/<技能名>/` | 运行使用的固定技能快照，按摘要验证。 |
+| `agent-homes/<Agent ID>/` | Agent 默认工作目录（自动创建；可配置多个工作目录，各自读写/只读）。 |
 | `users/<账号 ID>/` | 平台下的账号数据根；账号 worker 不能因此访问其它账号。 |
 
 账号根下有自己的 `home/`、`tmp/`、`projects/` 和设置。Agent 的工作区不是整个账号根，宿主的技能目录也不一定在当前执行环境中可达；优先用授权的宿主操作，不自行推导真实路径。

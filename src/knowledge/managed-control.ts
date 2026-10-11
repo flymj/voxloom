@@ -1,5 +1,6 @@
 import { fetchDirectLoopback } from "@aerie/agent-core";
 import { accountJson, type AccountHttp } from "../accounts/http.ts";
+import { sealedSecret } from "../config/shell-secrets.ts";
 
 export const MANAGED_KNOWLEDGE_PREFIX = "/api/admin/v1/knowledge/manage";
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
@@ -85,7 +86,7 @@ function managedQuery(request: Request, suffix: string): string {
 
 function supervisorConfig(): { origin: string; token: string } {
   const raw = (process.env.VOXLOOM_KNOWLOOM_SUPERVISE_URL ?? "").trim();
-  const token = (process.env.VOXLOOM_KNOWLOOM_SUPERVISE_TOKEN ?? "").trim();
+  const token = (sealedSecret("VOXLOOM_KNOWLOOM_SUPERVISE_TOKEN") ?? "").trim();
   const match = /^http:\/\/127\.0\.0\.1(?::([1-9][0-9]{0,4}))?\/?$/u.exec(raw);
   if (match === null || Number(match[1] ?? 80) > 65535 || !/^[A-Za-z0-9_-]{32,}$/u.test(token)) {
     return fail(503, "managed_supervisor_unavailable");

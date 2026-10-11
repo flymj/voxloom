@@ -507,3 +507,31 @@ describe("routines production workflow", () => {
     await createDraft(h); const old = h.button("预览下次执行"); old.click(); await flush(); h.dispose(); pending.resolve(preview); await flush(); old.click(); await flush(); expect(h.page.node.textContent).toBe(""); expect(h.calls.filter(c => c.path === "/routines/preview")).toHaveLength(1);
   });
 });
+
+describe("routine workspace write switch", () => {
+  const posts = (h: Awaited<ReturnType<typeof setup>>) => h.calls.filter(c => c.options?.method === "POST" && c.path === "/routines");
+  const prepare = async (h: Awaited<ReturnType<typeof setup>>) => {
+    await createDraft(h); h.input("routine-target", target.targetId, "change"); h.button("预览下次执行").click(); await flush();
+  };
+  test("defaults off, asks before enabling, and sends workspaceWrite only when on", async () => {
+    const h = await setup();
+    try {
+      await prepare(h);
+      const box = h.byId("routine-workspace-write"); expect(box.checked).toBe(false);
+      box.checked = true; box.dispatch("change"); await flush();
+      expect(h.document.body.querySelector("dialog")!.textContent).toContain("定时任务将获得该 Agent 工作目录的写权限。确认？");
+      h.button("取消").click(); await flush(); expect(h.byId("routine-workspace-write").checked).toBe(false);
+      const again = h.byId("routine-workspace-write"); again.checked = true; again.dispatch("change"); await flush(); h.button("确认启用").click(); await flush();
+      expect(h.byId("routine-workspace-write").checked).toBe(true);
+      h.button("保存计划").click(); await flush(); h.button("确认保存").click(); await flush();
+      expect(posts(h)[0]?.options.body).toMatchObject({ workspaceWrite: true });
+    } finally { h.dispose(); }
+  });
+  test("unchanged switch is not part of the create or patch payload", async () => {
+    const h = await setup();
+    try {
+      await prepare(h); h.button("保存计划").click(); await flush(); h.button("确认保存").click(); await flush();
+      expect(posts(h)[0]?.options.body).not.toHaveProperty("workspaceWrite");
+    } finally { h.dispose(); }
+  });
+});

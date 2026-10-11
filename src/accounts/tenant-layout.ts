@@ -116,8 +116,11 @@ export function assertAccountResourcePath(paths: VoxLoomPaths, candidate: string
     // Service state and credentials share the tenant sandbox, but are never
     // user repository/knowledge roots. Compare against the literal projects
     // child so symlinking that child to private state cannot grant authority.
-    const projects = join(realpathSync(paths.root), "projects");
-    if (canonical !== projects && !canonical.startsWith(`${projects}/`)) {
+    const tenantRoot = realpathSync(paths.root);
+    const projects = join(tenantRoot, "projects");
+    const agentHomes = join(tenantRoot, "agent-homes");
+    const inside = (root: string) => canonical === root || canonical.startsWith(`${root}/`);
+    if (!inside(projects) && !inside(agentHomes)) {
       throw new Error("Resource path must be inside the account projects directory");
     }
   }

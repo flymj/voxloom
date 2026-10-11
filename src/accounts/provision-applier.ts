@@ -14,6 +14,7 @@ import {
 } from "../config/provisions.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
+import { sealedSecret } from "../config/shell-secrets.ts";
 
 export interface ProvisionProxyEndpoint {
   url: string;
@@ -491,7 +492,7 @@ function selfOwnedProvisionModels(
 
 function proxyFromEnvironment(): ProvisionProxyEndpoint | null {
   const url = process.env.VOXLOOM_LLM_PROXY_URL?.trim() ?? "";
-  const token = process.env.VOXLOOM_LLM_PROXY_TOKEN?.trim() ?? "";
+  const token = sealedSecret("VOXLOOM_LLM_PROXY_TOKEN")?.trim() ?? "";
   if (url === "" || token === "") return null;
   return { url, token };
 }

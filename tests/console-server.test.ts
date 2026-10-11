@@ -302,6 +302,50 @@ test("persists per-Agent path disclosure through the admin API", async () => {
   expect(misspelled.status).toBe(400);
 });
 
+test("round-trips Agent workspace directories, status and the no-sandbox setting through the admin API", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({ paths: value.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  stops.push(console.stop);
+  const base = `${console.origin}/api/admin/v1`;
+  const created = await (await fetch(`${base}/agents`, {
+    method: "POST", headers: headers(console.origin),
+    body: JSON.stringify({ displayName: "Dirs", modelId: "fixture:model", capabilityPacks: ["assistant", "coding"] }),
+  })).json() as { agentId: string; revision: number; workspaceDirectories: unknown[]; workspaceStatus: { directories: Array<{ kind: string; path: string }>; writeAllowed: boolean; reason: string } };
+  expect(created.workspaceDirectories).toEqual([{ kind: "home", path: "", access: "read_write", isDefault: true }]);
+  expect(created.workspaceStatus.directories[0]).toMatchObject({ kind: "home", path: join(value.paths.agentHomesDir, created.agentId) });
+  const extra = join(value.root, "projects", "repo-a");
+  const patched = await fetch(`${base}/agents/${created.agentId}`, {
+    method: "PATCH", headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: created.revision, workspaceDirectories: [
+      { kind: "home", path: "", access: "read_write", isDefault: false },
+      { kind: "path", path: extra, access: "read_only", isDefault: true },
+    ] }),
+  });
+  expect(patched.status).toBe(200);
+  const view = await patched.json() as { workspaceDirectories: Array<{ path: string; isDefault: boolean }> };
+  expect(view.workspaceDirectories.map((item) => item.isDefault)).toEqual([false, true]);
+  const listed = await (await fetch(`${base}/agents`, { headers: headers(console.origin) })).json() as Array<{ workspaceStatus: { directories: unknown[] } }>;
+  expect(listed[0]!.workspaceStatus.directories).toHaveLength(2);
+  const status = await fetch(`${base}/agents/${created.agentId}/workspace-status`, { headers: headers(console.origin) });
+  expect(status.status).toBe(200);
+  expect(await status.json()).toMatchObject({ writeAllowed: false, directories: [{ kind: "home" }, { kind: "path", path: extra, effectiveAccess: "read_only", isDefault: true }] });
+  const bad = await fetch(`${base}/agents/${created.agentId}`, {
+    method: "PATCH", headers: headers(console.origin),
+    body: JSON.stringify({ expectedRevision: created.revision + 1, workspaceDirectories: [{ kind: "path", path: "relative/x", access: "read_write", isDefault: true }] }),
+  });
+  expect(bad.status).toBe(400);
+
+  const before = await (await fetch(`${base}/settings`, { headers: headers(console.origin) })).json() as { workspaceWriteWithoutSandbox: boolean; workspaceSandbox: string };
+  expect(before.workspaceWriteWithoutSandbox).toBe(false);
+  expect(["active", "available", "unavailable", "off"]).toContain(before.workspaceSandbox);
+  const toggled = await fetch(`${base}/settings`, { method: "PATCH", headers: headers(console.origin), body: JSON.stringify({ workspaceWriteWithoutSandbox: true }) });
+  expect(toggled.status).toBe(200);
+  expect(await toggled.json()).toMatchObject({ workspaceWriteWithoutSandbox: true });
+  const after = await (await fetch(`${base}/agents/${created.agentId}/workspace-status`, { headers: headers(console.origin) })).json();
+  expect(after).toMatchObject({ writeAllowed: true, override: true });
+  expect((await fetch(`${base}/settings`, { method: "PATCH", headers: headers(console.origin), body: JSON.stringify({ workspaceWriteWithoutSandbox: "yes" }) })).status).toBe(400);
+});
+
 test("binds non-loopback listeners explicitly and enforces same-origin mutations", async () => {
   const value = fixture();
   const console = await startAdminConsole({

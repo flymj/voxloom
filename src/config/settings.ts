@@ -241,6 +241,7 @@ const settingsSchema = z
       .max(MAX_CONCURRENT_INBOX)
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
     webAccessEnabled: z.boolean().default(false),
+    workspaceWriteWithoutSandbox: z.boolean().default(false),
     personalRunEventStreaming: z.boolean().default(true),
     knowledgeSources: z
       .array(knowledgeSourceSchema)
@@ -336,6 +337,7 @@ export function writeSettings(
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
     webAccessEnabled?: boolean | undefined;
+    workspaceWriteWithoutSandbox?: boolean | undefined;
     personalRunEventStreaming?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
     mcpServers?: McpServerInput[] | undefined;
@@ -364,6 +366,9 @@ export function writeSettings(
   }
   if (patch.webAccessEnabled !== undefined) {
     next.webAccessEnabled = patch.webAccessEnabled;
+  }
+  if (patch.workspaceWriteWithoutSandbox !== undefined) {
+    next.workspaceWriteWithoutSandbox = patch.workspaceWriteWithoutSandbox;
   }
   if (patch.personalRunEventStreaming !== undefined) {
     next.personalRunEventStreaming = patch.personalRunEventStreaming;

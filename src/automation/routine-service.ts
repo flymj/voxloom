@@ -9,6 +9,8 @@ export type RoutineActor = { kind: "operator" } | {
 };
 export interface ScheduledRoutineInput {
   displayName: string; agentId: string; message: string; schedule: unknown; delivery: RoutineDelivery;
+  /** Operator-only: lets scheduled runs write the Agent's working directories. */
+  workspaceWrite?: boolean | undefined;
 }
 export type ScheduledRoutinePatch = Partial<ScheduledRoutineInput>;
 export type RoutineView = Omit<Routine, "schedule" | "nextRunAt"> & {
@@ -25,6 +27,7 @@ export class RoutineServiceError extends Error {
 const inputSchema = z.object({
   displayName: z.string().trim().min(1).max(120), agentId: z.string().uuid(),
   message: z.string().trim().min(1).max(4000), schedule: z.unknown(), delivery: routineDeliverySchema,
+  workspaceWrite: z.boolean().optional(),
 }).strict();
 const patchSchema = inputSchema.partial().strict();
 export interface RoutineProposal extends Omit<ScheduledRoutineInput, "schedule"> {
@@ -106,6 +109,9 @@ export class RoutineService {
   prepare(actor: RoutineActor, input: ScheduledRoutineInput, existing?: RoutineView, now = this.#now()): RoutineProposal {
     const parsed = inputSchema.parse(input);
     this.assertActor(actor, parsed.agentId); this.#agent(parsed.agentId);
+    if (actor.kind !== "operator" && parsed.workspaceWrite !== undefined) {
+      throw new RoutineServiceError("forbidden", "只有管理员可以设置定时任务的工作目录写权限。", 403);
+    }
     const unchangedSchedule = existing !== undefined && JSON.stringify(parsed.schedule) === JSON.stringify(existing.schedule);
     const schedule = unchangedSchedule ? existing.schedule : normalizeRoutineSchedule(parsed.schedule, now);
     let targetLabel = "不投递（旧任务）";
@@ -131,6 +137,7 @@ export class RoutineService {
     const owner: RoutineOwner = actor.kind === "operator" ? { kind: "operator" } : { kind: "conversation", installationId: actor.installationId, senderId: actor.senderId, senderDisplayName: actor.senderDisplayName };
     if (proposal.nextRunAt === null) throw new RoutineServiceError("schedule_finished", "任务没有未来执行时间。");
     return this.#view(this.#registry.createRoutine({ displayName: proposal.displayName, agentId: proposal.agentId, message: proposal.message, schedule: proposal.schedule, delivery: proposal.delivery, owner,
+      workspaceWrite: proposal.workspaceWrite === true,
       everySeconds: proposal.schedule.kind === "interval" ? proposal.schedule.everySeconds : 60, firstRunAt: proposal.nextRunAt, workspacePoolId: null }, now));
   }
   update(actor: RoutineActor, routineId: string, expectedRevision: number, patch: ScheduledRoutinePatch, expectedNextRunAt?: number | null): RoutineView {
@@ -138,11 +145,12 @@ export class RoutineService {
     const parsed = patchSchema.parse(patch);
     const current = this.#routine(actor, routineId, expectedRevision, true);
     const view = this.#view(current);
-    const proposal = this.prepare(actor, { displayName: parsed.displayName ?? current.displayName, agentId: parsed.agentId ?? current.agentId, message: parsed.message ?? current.message, schedule: Object.hasOwn(parsed, "schedule") ? parsed.schedule : view.schedule, delivery: parsed.delivery ?? current.delivery }, view, now);
+    const proposal = this.prepare(actor, { displayName: parsed.displayName ?? current.displayName, agentId: parsed.agentId ?? current.agentId, message: parsed.message ?? current.message, schedule: Object.hasOwn(parsed, "schedule") ? parsed.schedule : view.schedule, delivery: parsed.delivery ?? current.delivery, ...(parsed.workspaceWrite === undefined ? {} : { workspaceWrite: parsed.workspaceWrite }) }, view, now);
     this.#assertPreview(proposal.nextRunAt, expectedNextRunAt);
     const scheduleChanged = JSON.stringify(proposal.schedule) !== JSON.stringify(view.schedule);
     return this.#view(this.#registry.updateRoutine(routineId, expectedRevision, {
       displayName: proposal.displayName, agentId: proposal.agentId, message: proposal.message, delivery: proposal.delivery,
+      ...(parsed.workspaceWrite === undefined ? {} : { workspaceWrite: parsed.workspaceWrite }),
       ...(scheduleChanged ? { schedule: proposal.schedule, everySeconds: proposal.schedule.kind === "interval" ? proposal.schedule.everySeconds : 60, nextRunAt: proposal.nextRunAt ?? current.nextRunAt } : {}),
     }, now));
   }

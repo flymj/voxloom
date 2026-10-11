@@ -19,6 +19,7 @@ export const ASSISTANT_FIELDS = [
   "displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId",
   "thinkingEffort", "limits", "skills", "knowloomKbs", "capabilityPacks",
   "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "codingExecutionMode", "a2aPublished",
+  "workspaceDirectories",
 ] as const;
 export type AssistantField = (typeof ASSISTANT_FIELDS)[number];
 
@@ -50,6 +51,34 @@ function setItems<T>(
   }
   for (const [name, value] of beforeIds) {
     if (!afterIds.has(name)) items.push({ key: `${field}-:${name}`, field, tier: "direct", before: value, after: null });
+  }
+  return items;
+}
+
+/**
+ * Added entries confirm; changed entries confirm when access widens (read_only to read_write)
+ * or the entry becomes the default; removed entries are direct.
+ */
+function workspaceDirectoryItems(
+  before: AgentLike["workspaceDirectories"], after: AgentLike["workspaceDirectories"],
+): AgentChangeItem[] {
+  const field = "workspaceDirectories";
+  const id = (entry: AgentLike["workspaceDirectories"][number]) => entry.kind === "home" ? "home" : entry.path;
+  const items: AgentChangeItem[] = [];
+  const beforeIds = new Map(before.map(entry => [id(entry), entry]));
+  const afterIds = new Map(after.map(entry => [id(entry), entry]));
+  for (const [name, entry] of afterIds) {
+    const previous = beforeIds.get(name);
+    if (previous === undefined) items.push({ key: `${field}+:${name}`, field, tier: "confirm", before: null, after: entry });
+    else if (!same(previous, entry)) {
+      const widens = previous.access === "read_only" && entry.access === "read_write";
+      // The home becoming default again (after a default path entry was removed) never widens anything.
+      const becomesDefault = entry.kind !== "home" && !previous.isDefault && entry.isDefault;
+      items.push({ key: `${field}~:${name}`, field, tier: widens || becomesDefault ? "confirm" : "direct", before: previous, after: entry });
+    }
+  }
+  for (const [name, entry] of beforeIds) {
+    if (!afterIds.has(name)) items.push({ key: `${field}-:${name}`, field, tier: "direct", before: entry, after: null });
   }
   return items;
 }
@@ -88,6 +117,7 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
     ...setItems("knowloomKbs", before.knowloomKbs, after.knowloomKbs, ref => ref),
     ...setItems("capabilityPacks", before.capabilityPacks, after.capabilityPacks, pack => pack),
     ...setItems("skills", before.skills, after.skills, skill => skill.name),
+    ...workspaceDirectoryItems(before.workspaceDirectories, after.workspaceDirectories),
   );
   const forbidden = FORBIDDEN_AGENT_FIELDS.filter(field => !same(before[field], after[field]));
   return { items, forbidden };

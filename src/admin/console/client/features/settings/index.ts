@@ -100,7 +100,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), capability_checks: record(m.capability_checks), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
       } else {
         // Authenticated URLs are write-only drafts, never retained in page state.
-        settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs };
+        settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox) };
         await readKnowloom(ticket);
       }
       if (!current() || ticket !== loadEpoch || target !== category) return;
@@ -325,6 +325,24 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     if (!current() || busy()) return; acting = true; const ticket = ++loadEpoch;
     try { await readKnowloom(ticket); if (current() && ticket === loadEpoch) renderStatus(); } finally { acting = false; }
   }
+  async function setWorkspaceWrite(next: boolean) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", { workspaceWriteWithoutSandbox: next }, "PATCH", epoch, next ? "Agent 命令将以当前系统账号权限运行，可访问该账号能访问的一切。确认启用？" : undefined);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = error instanceof ApiError ? error.message : "操作结果未确认，请重新读取。"; render(); } }
+      finally { acting = false; }
+    });
+  }
+  const sandboxLabels: Record<string, string> = { active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" };
+  function workspaceWriteRow() {
+    const box = el("div", "settings-workspace-write");
+    const row = check("setting-workspace-write", "无沙箱时允许写入 Agent 工作目录", settings.workspaceWriteWithoutSandbox === true, value => { void setWorkspaceWrite(value); });
+    const state = sandboxLabels[string(settings.workspaceSandbox)];
+    box.append(row, note("沙箱：" + (state ?? "未知") + "。未启用沙箱时，Agent 命令将以当前系统账号权限运行；默认关闭，Agent 工作目录按只读生效。"));
+    return box;
+  }
   const connection = el("section", "panel");
   function renderStatus() { const title = el("div", "panel-title"); title.append(el("h2", "", "KnowLoom 连接状态")); connection.replaceChildren(title, note("地址：" + (string(knowloom.endpoint) || string(settings.endpoint) || "帐号知识服务")), note(knowloom.reachable ? "可连接" : "不可连接"), note("服务：" + string(knowloom.serverName) + " " + string(knowloom.serverVersion)), note("工具：" + strings(knowloom.tools).join("、")), note("详情：" + string(knowloom.detail)), button("测试连接", () => { void testConnection(); })); }
   function render() {
@@ -349,7 +367,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting(); })); renderStatus(); content.append(connection); if (!form) settingsForm();
+      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting(); })); content.append(workspaceWriteRow()); renderStatus(); content.append(connection); if (!form) settingsForm();
     }
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }

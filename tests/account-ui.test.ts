@@ -559,3 +559,19 @@ test("the 私有任务 switch shows for a signed-in owner only, explains itself,
   ui.state.operator = true; ui.renderTranscript();
   expect(node("#task-mode-toggle").hidden).toBe(true);
 });
+
+test("rail footer renders the workspace line per source", () => {
+  const { ui, node } = harness();
+  const agent = (workspace: unknown) => ({ agentId: "a", conversationId: "agent:a", displayName: "A", capabilityPacks: ["assistant", "coding"], workspace });
+  const render = (workspace: unknown) => { Object.assign(ui.state, { user, agents: [agent(workspace)], selectedAgentId: "a", messages: [] }); ui.renderTranscript(); return node("#workspace-row"); };
+  let row = render({ source: "agent", writeAllowed: true, sandbox: "active", reason: "沙箱已启用：工作目录可写", directories: [
+    { label: "默认工作目录", path: "/x", access: "read_write", isDefault: true }, { label: "repo-a", path: "/y", access: "read_only", isDefault: false }] });
+  expect(row.innerHTML).toBe("工作目录 · 默认工作目录（读写，默认） · repo-a（只读）"); expect(row.hidden).toBe(false);
+  row = render({ source: "agent", writeAllowed: false, sandbox: "off", reason: "未启用沙箱 <b>", directories: [{ label: "默认工作目录", path: "/x", access: "read_only", isDefault: true }] });
+  expect(row.innerHTML).toBe("工作目录 · 默认工作目录（只读，默认） · 未启用沙箱 &lt;b&gt;");
+  row = render({ source: "none", writeAllowed: false, sandbox: "", reason: "", directories: [] });
+  expect(row.innerHTML).toBe("工作目录 · 无（Agent 没有 coding 能力）");
+  row = render({ source: "bindings", writeAllowed: true, sandbox: "", reason: "", directories: [{ label: "repo-b", path: "/z", access: "read_write", isDefault: true }] });
+  expect(row.innerHTML).toBe("工作目录 · repo-b（读写，默认）");
+  row = render(undefined); expect(row.hidden).toBe(true);
+});

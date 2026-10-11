@@ -89,7 +89,7 @@ const item = (report: TrialReport, id: string): TrialItem => {
   return found;
 };
 const IDS = ["config_source", "executor_code", "executor_unit", "executor_console_config", "executor_link_dir", "executor_secret", "executor_session",
-  "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "model_provisions", "dws_account", "channel_users", "channel_installation", "channel_ledger", "personal_gate"];
+  "boundary_report", "dws_binary", "dws_version", "dws_run_mode", "workspace_write", "model_provisions", "dws_account", "channel_users", "channel_installation", "channel_ledger", "personal_gate"];
 
 describe("healthy installation", () => {
   test("every required item passes; the session is the one honest warning; ready", async () => {
@@ -333,6 +333,22 @@ describe("DWS", () => {
     expect(call.timeoutMs).toBeLessThanOrEqual(10_000);
     // The only other commands are the service-state query.
     expect(seen.map((c) => c.command).filter((c) => c !== r.dws)).toEqual(["systemctl"]);
+  });
+  test("workspace_write: skip by default, ok with an active sandbox, warn once the override is on", async () => {
+    const r = rig();
+    const check = async (env: Record<string, string> = {}) =>
+      item(await runTrialCheck(r.root, { ...r.deps, env: { ...r.env, ...env } }), "workspace_write");
+    const plain = await check();
+    expect(plain.status).toBe("skip");
+    expect(plain.detail).toContain("只读");
+    const sealed = await check({ VOXLOOM_ACCOUNT_SANDBOX_ACTIVE: "1" });
+    expect(sealed.status).toBe("ok");
+    expect(sealed.detail).toContain("沙箱已启用");
+    mkdirSync(r.root, { recursive: true });
+    writeFileSync(join(r.root, "settings.json"), JSON.stringify({ workspaceWriteWithoutSandbox: true }));
+    const risky = await check();
+    expect(risky.status).toBe("warn");
+    expect(risky.detail).toContain("当前系统账号权限");
   });
   test("run mode: unsandboxed default, sandboxed on macOS, not ready elsewhere or for an invalid value", async () => {
     const r = rig();

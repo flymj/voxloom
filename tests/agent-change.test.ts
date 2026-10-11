@@ -11,6 +11,7 @@ const base: AgentLike = {
   skills: [{ name: "alpha", digest }], knowloomKbs: ["kb1"], capabilityPacks: ["assistant"],
   discloseKnowledgeSources: false, discloseCodePaths: false, pzoneAccess: "registered",
   codingExecutionMode: "background", a2aPublished: false,
+  workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
   kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], enabled: true,
 };
 const tiers = (after: Partial<AgentLike>, before: AgentLike = base) =>
@@ -87,4 +88,21 @@ test("patchFromDefinition restores only differing allowed fields and lists skipp
   expect(skipped).toEqual(["kind", "enabled"]);
   expect(Object.keys(patch).every(key => (ASSISTANT_FIELDS as readonly string[]).includes(key))).toBe(true);
   expect(patchFromDefinition(base, { ...base })).toEqual({ patch: {}, skipped: [] });
+});
+
+test("workspaceDirectories: added confirms, widened or newly default confirms, narrowed and removed are direct", () => {
+  const home = { kind: "home" as const, path: "", access: "read_write" as const, isDefault: true };
+  const repo = { kind: "path" as const, path: "/srv/repo", access: "read_only" as const, isDefault: false };
+  expect(ASSISTANT_FIELDS).toContain("workspaceDirectories");
+  expect(tiers({ workspaceDirectories: [home, repo] })).toEqual({ "workspaceDirectories+:/srv/repo": "confirm" });
+  const withRepo = { ...base, workspaceDirectories: [home, repo] };
+  expect(tiers({ workspaceDirectories: [home, { ...repo, access: "read_write" }] }, withRepo))
+    .toEqual({ "workspaceDirectories~:/srv/repo": "confirm" });
+  expect(tiers({ workspaceDirectories: [{ ...home, isDefault: false }, { ...repo, isDefault: true }] }, withRepo))
+    .toEqual({ "workspaceDirectories~:home": "direct", "workspaceDirectories~:/srv/repo": "confirm" });
+  expect(tiers({ workspaceDirectories: [{ ...home, access: "read_only" }, repo] }, withRepo))
+    .toEqual({ "workspaceDirectories~:home": "direct" });
+  expect(tiers({ workspaceDirectories: [home] }, withRepo)).toEqual({ "workspaceDirectories-:/srv/repo": "direct" });
+  const writable = { ...base, workspaceDirectories: [home, { ...repo, access: "read_write" as const }] };
+  expect(tiers({ workspaceDirectories: [home, repo] }, writable)).toEqual({ "workspaceDirectories~:/srv/repo": "direct" });
 });

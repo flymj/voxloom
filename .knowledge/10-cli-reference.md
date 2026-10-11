@@ -20,10 +20,17 @@ voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config 
 voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]
 voxloom [--data-dir PATH] agent revision ID REV [--json]
 voxloom [--data-dir PATH] agent restore ID REV [--expected-revision N] [--ack KEY ...] [--json]
+voxloom [--data-dir PATH] agent workspace list --agent ID [--json]
+voxloom [--data-dir PATH] agent workspace add --agent ID --path PATH [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]  # 缺 --ack（workspaceDirectories+:PATH）：预览 + 退出码 3
+voxloom [--data-dir PATH] agent workspace set --agent ID (--path PATH | --home) [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]  # 放宽为读写或设为默认需 --ack workspaceDirectories~:PATH|home
+voxloom [--data-dir PATH] agent workspace remove --agent ID --path PATH --expected-revision N [--json]  # 直接生效
+voxloom [--data-dir PATH] agent add|update ... [--workspace-dirs JSON]  # 整体替换；JSON 为 {kind?,path?,access?,isDefault?} 数组
 voxloom [--data-dir PATH] coding-workspace add|list|show|enable|disable [options] [--json]
 voxloom [--data-dir PATH] node list|show|configure|enable|disable [options] [--json]
 voxloom [--data-dir PATH] workspace-pool add|list|show|configure|enable|disable [options] [--json]
 voxloom [--data-dir PATH] routine add|list|show|update|enable|disable|run-now [options] [--json]
+voxloom [--data-dir PATH] routine add|update ... [--workspace-write true|false] [--ack workspaceWrite]  # 默认 false（只读）；开启后定时任务可修改 Agent 的读写工作目录，必须 --ack workspaceWrite，否则预览 + 退出码 3
+voxloom [--data-dir PATH] config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]  # 无沙箱时允许写入 Agent 工作目录（命令以当前系统账号权限运行）；开启需 ack，关闭直接生效；config show 显示该开关与 workspaceSandbox
 voxloom [--data-dir PATH] job list|show|plan|cancel|retry [options] [--json]
 voxloom [--data-dir PATH] lease list [--job ID] [--json]
 voxloom [--data-dir PATH] skill-root list|add|sync|refresh [options] [--json]

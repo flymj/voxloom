@@ -123,6 +123,18 @@ export function createRoutinesPage(ctx: FeatureContext): FeaturePage {
     const target = select("routine-target", [["", original?.delivery.kind === "none" && original.agentId === draft.agentId ? "保留旧任务不投递" : "请选择结果目标（不默认选择）"], ...targets.map(t => [t.targetId, `${t.kind === "robot" ? "群机器人" : "会话"} · ${t.displayName} · ${t.targetId}`] as const)], draft.targetId);
     wire(target, () => { draft!.targetId = target.value; }); target.disabled = busy || targetsLoading;
     form.append(field("结果投递目标", target, targetsLoading ? "正在读取目标…" : targetsLoaded ? "仅列出当前 Agent 可用的会话和机器人；切换 Agent 会清空选择。" : "请先选择 Agent 并读取目标。"));
+    const writeRow = check("routine-workspace-write", "允许写入 Agent 工作目录", draft.workspaceWrite, value => {
+      if (!current() || busy || !draft || !writeRow.isConnected) return;
+      const box = writeRow.querySelector("input")!;
+      if (!value) { draft.workspaceWrite = false; syncForm(); return; }
+      box.checked = false;
+      void ask("允许写入 Agent 工作目录", "定时任务将获得该 Agent 工作目录的写权限。确认？", [["no", "取消"], ["yes", "确认启用"]], "no").then(answer => {
+        if (answer !== "yes" || !current() || busy || !draft || !box.isConnected) return;
+        draft.workspaceWrite = true; box.checked = true; syncForm();
+      }, () => {});
+    });
+    writeRow.querySelector("input")!.disabled = busy;
+    form.append(writeRow, note("默认关闭：定时任务只读运行。开启后可修改该 Agent 的读写工作目录（沙箱未启用时还需在设置中确认无沙箱写入）。"));
     const previewText = status(); previewText.id = "routine-preview-result";
     const previewButton = action("预览下次执行", previewTime, previewLoading), save = action("保存计划", saveDraft), buttons = el("div", "buttons"); buttons.append(action("重新读取目标", () => loadTargets(true), targetsLoading), previewButton, save); form.append(buttons, previewText);
     syncForm = () => {

@@ -116,9 +116,11 @@ import { ASSISTANT_MAX_HISTORY, ASSISTANT_MAX_TEXT } from "./agent-assistant.ts"
 import { RuntimeAgentAssistantPort, type AgentAssistantPort } from "./agent-assistant-port.ts";
 import { hostSkillsRoute } from "./host-skills-route.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+import { workspaceSandboxState } from "../workspaces/write-isolation.ts";
 import {
   AdminKnowledgeSourceError,
   AdminAssistantFieldError,
+  assertNoSelfWorkspaceChange,
   AdminAssistantUnavailableError,
   AdminConfirmationRequiredError,
   AdminRevisionConflictError,
@@ -270,6 +272,7 @@ const settingsPatchSchema = z.object({
   codingBriefTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
   maxConcurrentInbox: z.number().int().min(1).max(32).optional(),
+  workspaceWriteWithoutSandbox: z.boolean().optional(),
   // Partial: only the named limit changes; the ceilings are AGENT_CALL_LIMITS.
   agentCallLimits: z.object({
     maxChildrenPerTask: z.number().int().min(1).max(12).optional(),
@@ -383,6 +386,7 @@ const scheduledRoutineSchema = z.object({
   message: z.string().trim().min(1).max(4000),
   schedule: routineScheduleSchema,
   delivery: routineDeliverySchema,
+  workspaceWrite: z.boolean().optional(),
 }).strict();
 const scheduledRoutineCreateSchema = scheduledRoutineSchema.extend({ expectedNextRunAt: z.number().int().nonnegative() }).strict();
 const scheduledRoutinePatchSchema = scheduledRoutineSchema.partial().extend({ expectedRevision: z.number().int().positive(), expectedNextRunAt: z.number().int().nonnegative().optional() }).strict().refine(value => value.schedule === undefined || value.expectedNextRunAt !== undefined, { message: "Schedule changes require a previewed next occurrence." });
@@ -1519,6 +1523,10 @@ async function routeRequest(
       await requestBody(request),
     ))));
   }
+  const agentWorkspaceStatusMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/workspace-status$/u);
+  if (agentWorkspaceStatusMatch !== null && request.method === "GET") {
+    return jsonResponse(200, admin.agentWorkspaceStatus(decodeURIComponent(agentWorkspaceStatusMatch[1]!)));
+  }
   const agentSkillSources = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skill-sources(?:\/(browse|scan))?$/u);
   if (agentSkillSources !== null && request.method === "GET") {
     const agentId = decodeURIComponent(agentSkillSources[1]!);
@@ -1537,6 +1545,7 @@ async function routeRequest(
     let body: unknown;
     try { body = await requestBody(request); }
     catch { throw new AgentSkillCatalogAdminError("invalid_request"); }
+    // Raw definition on purpose: the Console editor reads workspaceStatus from the list record.
     return jsonResponse(200, await admin.applyAgentSkills(decodeURIComponent(agentSkillApply[1]!), body as AgentSkillApplyInput, request.signal));
   }
   const agentSkills = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills$/u);
@@ -1611,6 +1620,7 @@ async function routeRequest(
   const agentSelfApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/self-apply$/u);
   if (agentSelfApply !== null && request.method === "POST") {
     const body = selfApplySchema.parse(await requestBody(request));
+    assertNoSelfWorkspaceChange(body.patch);
     const disallowed = Object.keys(body.patch).filter(key => !SELF_APPLY_FIELDS.includes(key));
     if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
     const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
@@ -1656,11 +1666,11 @@ async function routeRequest(
   );
   if (agentAction !== null && request.method === "POST") {
     const body = revisionSchema.parse(await requestBody(request));
-    return jsonResponse(200, admin.setAgentEnabled(
+    return jsonResponse(200, admin.agentView(admin.setAgentEnabled(
       decodeURIComponent(agentAction[1]!),
       agentAction[2] === "enable",
       body.expectedRevision,
-    ));
+    )));
   }
   if (request.method === "GET" && path === "/api/admin/v1/channels") {
     return jsonResponse(200, admin.listChannels());
@@ -1744,7 +1754,7 @@ async function routeRequest(
   if (request.method === "GET" && path === "/api/admin/v1/settings") {
     const settings = admin.settings();
     // Live validation result per configured Skill root, so the settings page can flag roots that went stale.
-    return jsonResponse(200, { ...settings, ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
+    return jsonResponse(200, { ...settings, workspaceSandbox: workspaceSandboxState(), ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
       id: root.id, ...(() => { const code = skillRootFailure(dataRoot, root.path, { accountWorker, sharedRoot: true }); return code === null ? { ok: true } : { ok: false, error: code }; })(),
     })) });
   }

@@ -211,6 +211,7 @@ VoxLoom 单用户试用预检（只读，不会改动任何内容）
 | `dws_binary` | 路径、权限、祖先目录、哈希 | 见第 3 节 |
 | `dws_version` | `dws version` 是 1.0.62；commit 不同则 ⚠️ | 换成 v1.0.62 并更新哈希 |
 | `dws_run_mode` | 沙箱设置合法、平台支持、凭据根目录安全 | 去掉 `VOXLOOM_PERSONAL_PROVIDER_SANDBOX`，或先启动一次 Console |
+| `workspace_write` Agent 工作目录写入 | 沙箱启用为 ✅；已用 `voxloom config set --workspace-write-without-sandbox true` 确认无沙箱写入为 ⚠️（Agent 命令以当前系统账号权限运行）；两者都没有则 ➖，工作目录只读 | 不会 ❌；多人使用请启用账号沙箱，或用 `--workspace-write-without-sandbox false` 关闭 |
 | `model_provisions` 共享模型 | 平台已下发至少一个模型 | 见第 4 节 |
 | `dws_account` | 已连接 DWS 的用户数 | ⚠️ 即可，见第 7 节 |
 | `personal_gate` | 综合以上，个人任务是否会 unavailable | 先修复上面的 ❌ |

@@ -186,7 +186,11 @@ export class IntakeRouter {
       maxInboxAttempts?: number;
     } = {},
     delegateProbe?: QcaDelegateProbe,
-    private readonly options: { localExecutionDisabled?: boolean } = {},
+    private readonly options: {
+      localExecutionDisabled?: boolean;
+      /** The dispatcher runs unbound coding conversations against the Agent's own working directories. */
+      agentWorkspaces?: boolean;
+    } = {},
   ) {
     this.delegateProbe = delegateProbe;
   }
@@ -283,6 +287,8 @@ export class IntakeRouter {
       const workspace = this.registry.getCodingWorkspace(binding.codingWorkspaceId);
       return workspace === null || !workspace.enabled ? [] : [{ ...binding, workspace }];
     });
+    const agentWorkspaceAvailable = this.options.agentWorkspaces === true && coding && agent.kind === "local" &&
+      codingWorkspace === null && installation.repositoryBindings.length === 0;
     const pathPolicy = new PublicPathPolicy({
       roots: repositories.map(item => ({ path: item.workspace.rootPath, displayName: item.workspace.displayName })),
       systemRoots: machinePathRoots(this.registry),
@@ -317,10 +323,12 @@ export class IntakeRouter {
       message: inbox.event.text,
       currentTime: now,
       capabilityPacks: agent.capabilityPacks,
-      codingWorkspace: {
-        available: codingWorkspace !== null && codingWorkspace.enabled,
-        displayName: codingWorkspace?.displayName ?? "未绑定编程空间",
-      },
+      codingWorkspace: agentWorkspaceAvailable
+        ? { available: true, displayName: "Agent 默认工作目录" }
+        : {
+          available: codingWorkspace !== null && codingWorkspace.enabled,
+          displayName: codingWorkspace?.displayName ?? "未绑定编程空间",
+        },
       repositories: repositories.map(item => ({
         codingWorkspaceId: item.codingWorkspaceId,
         displayName: item.workspace.displayName,
@@ -428,6 +436,13 @@ export class IntakeRouter {
     // on another machine. Multi-user mode never runs model-controlled commands under the admin account.
     if (this.options.localExecutionDisabled === true) {
       return { kind: "refusal", message: LOCAL_EXECUTION_DISABLED_NOTICE, sourceForgetEpoch: decisionEpoch };
+    }
+    // No bound repository, but the Agent owns working directories: the
+    // conversation run itself carries that (write-capable) scope, so the
+    // request is answered inline instead of being refused or queued as a
+    // repository task.
+    if (agentWorkspaceAvailable) {
+      return { kind: "assistant" };
     }
     if (decision.schemaVersion === "voxloom.intake-decision.v3") {
       const selected = decision.repositories;

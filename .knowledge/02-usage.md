@@ -68,6 +68,7 @@ voxloom agent add --name "研发助手" --model MODEL_ID \
 - 省略 `--instructions` 时快照内置行为模板；既有 revision 不被后续模板变化改写。
 - `assistant` run 永远拿不到 coding 工具，即使 Agent 同时有 `coding`。
 - 更新/启停：`agent update|enable|disable --agent ID --expected-revision N`。
+- 工作目录：每个 Agent 有自动创建的默认工作目录（`agent-homes/<Agent ID>/`），可再配置多个目录（读写/只读，其一为默认）。`agent workspace list|add|set|remove --agent ID ...` 管理，`agent show` 的 `workspaceStatus` 显示各目录实际生效的读写权限与沙箱状态；`add` 需 `--ack workspaceDirectories+:路径`，`set` 放宽为读写或设为默认需 `--ack workspaceDirectories~:路径|home`，`remove` 直接生效；缺 ack 时预览 + 退出码 3。读写目录仅在沙箱启用，或已用 `config set --workspace-write-without-sandbox true --ack workspace-write-without-sandbox` 确认无沙箱写入时才真正可写。`routine add|update --workspace-write true --ack workspaceWrite` 允许定时任务写入这些目录（默认关闭）。
 - 版本与确认规则：`agent revisions ID [--limit N]`（新到旧：revision、时间、来源、改动 key）、`agent revision ID REV`（该版本定义）、`agent restore ID REV [--expected-revision N] [--ack KEY ...]`（旧版本的可配置字段作为新 revision 写回；kind/qca/a2a 连接/启停不恢复，列为 skipped）。`agent update` 与 `restore` 按服务端 `classifyAgentChange` 分级：扩大能力的"需确认"项（新增知识库/能力包/技能、PZone 放宽、发布 a2a、开启披露、改模型或执行模式、提高 effort 或限额）必须用 `--ack KEY` 逐项放行（可重复，无全部放行）；缺项时不写入，打印条目与应补的 `--ack` 参数并以退出码 3 结束（错误仍为 2）。`--dry-run` 只预览（退出码 0）。直接生效项照常即时写入；`agent update` 写入的审计来源为 `cli`，版本记录显示「CLI」。
 
 ## 4. 授权 coding workspace

@@ -94,6 +94,42 @@ items (key, field, before -> after) and the exact `--ack` flags to re-run with
 are printed, and the exit code is 3 (errors stay 2). `--dry-run` previews
 without writing (exit 0). `agent update` writes are audited with source `cli`.
 
+### Agent working directories
+
+Every Agent has an automatic default working directory (`agent-homes/<Agent ID>/`
+under the data root, created on demand) and may list more directories, each
+`read_write` or `read_only`, exactly one marked default. A configured path that
+does not exist is created. An unbound conversation with a `coding` Agent uses the
+default directory as its writable root; a conversation that binds repositories
+keeps using the bound set.
+
+```text
+voxloom --data-dir DATA agent workspace list --agent ID [--json]
+voxloom --data-dir DATA agent workspace add --agent ID --path PATH [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]
+voxloom --data-dir DATA agent workspace set --agent ID (--path PATH | --home) [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]
+voxloom --data-dir DATA agent workspace remove --agent ID --path PATH --expected-revision N [--json]
+voxloom --data-dir DATA agent add|update ... [--workspace-dirs JSON]
+voxloom --data-dir DATA routine add|update ... [--workspace-write true|false] [--ack workspaceWrite]
+voxloom --data-dir DATA config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]
+```
+
+`list` (and `agent show`, as its `workspaceStatus` field) prints each directory
+with its configured and effective access, the default marker, whether it exists,
+the sandbox state and why writes are or are not in effect. A `read_write`
+directory is only writable when the OS sandbox is active or the account has
+confirmed writes without a sandbox; otherwise it is read-only. These commands
+use the `agent update` confirmation rule (preview, `--ack`, exit 3). Ack keys:
+`workspaceDirectories+:<path>` (add), `workspaceDirectories~:<path|home>`
+(widen read_only to read_write, or become the default), `workspaceDirectories-:<path>`
+(remove; direct, no ack). `--workspace-dirs` replaces the whole list with a JSON
+array of `{kind?,path?,access?,isDefault?}`. A Routine's `--workspace-write true`
+lets its run modify the Agent's writable directories and needs `--ack workspaceWrite`;
+without it a preview is printed to stderr, nothing is written, and the exit code is 3.
+`config set --workspace-write-without-sandbox true` prints the risk (commands run
+with the system account's permissions) and needs
+`--ack workspace-write-without-sandbox`; disabling is direct. `config show` reports
+the setting and `workspaceSandbox`. An Agent cannot change its own directories.
+
 Coding-capable Agents accept:
 
 ```text

@@ -60,6 +60,7 @@ import {
   type ResourcePlan,
   type Routine,
   type RoutineCreate,
+  type RoutineCreateInput,
   type RoutineDelivery,
   type RoutineOwner,
   type RoutineRunGrant,
@@ -75,7 +76,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 62;
+export const REGISTRY_SCHEMA_VERSION = 63;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -287,6 +288,7 @@ CREATE TABLE IF NOT EXISTS agents(
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
   skills_json TEXT NOT NULL DEFAULT '[]',
+  workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
@@ -316,6 +318,7 @@ CREATE TABLE IF NOT EXISTS agent_revisions(
   disclose_knowledge_sources INTEGER NOT NULL DEFAULT 0,
   disclose_code_paths INTEGER NOT NULL DEFAULT 0,
   skills_json TEXT NOT NULL DEFAULT '[]',
+  workspace_directories_json TEXT NOT NULL DEFAULT '[]',
   enabled INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(agent_id, revision)
@@ -371,6 +374,7 @@ CREATE TABLE IF NOT EXISTS routines(
   schedule_json TEXT,
   owner_json TEXT NOT NULL DEFAULT '{"kind":"operator"}',
   delivery_json TEXT NOT NULL DEFAULT '{"kind":"none"}',
+  workspace_write INTEGER NOT NULL DEFAULT 0,
   deleted_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -1006,6 +1010,7 @@ interface AgentRow {
   pzone_access: AgentDefinition["pzoneAccess"];
   display_name: string;
   service_profile_json?: string;
+  workspace_directories_json?: string;
   instructions: string;
   model_id: string;
   thinking_effort: AgentDefinition["thinkingEffort"];
@@ -1073,6 +1078,7 @@ interface RoutineRow {
   schedule_json: string | null;
   owner_json: string;
   delivery_json: string;
+  workspace_write?: number;
   deleted_at: number | null;
   message_truncated?: number;
 }
@@ -1397,6 +1403,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     discloseKnowledgeSources: row.disclose_knowledge_sources === 1,
     discloseCodePaths: row.disclose_code_paths === 1,
     skills: JSON.parse(row.skills_json),
+    workspaceDirectories: JSON.parse(row.workspace_directories_json ?? "[]"),
   });
   return {
     agentId: row.agent_id,
@@ -1468,6 +1475,7 @@ function routineFromRow(row: RoutineRow): Routine {
     schedule: row.schedule_json === null ? null : JSON.parse(row.schedule_json) as RoutineSchedule,
     owner: JSON.parse(row.owner_json) as RoutineOwner,
     delivery: JSON.parse(row.delivery_json) as RoutineDelivery,
+    workspaceWrite: (row.workspace_write ?? 0) === 1,
     deletedAt: row.deleted_at,
     ...(row.message_truncated === undefined ? {} : { messageTruncated: row.message_truncated === 1 }),
   };
@@ -3051,6 +3059,14 @@ export class Registry {
           // and triggers on user/group tables, which older migrations never rebuild.
           current = 62;
         }
+        if (current === 62) {
+          // Agent working directories ('[]' parses to the default home entry) and the per-routine write switch.
+          for (const table of ["agents", "agent_revisions"] as const) {
+            addColumnIfMissing(db, table, "workspace_directories_json", "TEXT NOT NULL DEFAULT '[]'");
+          }
+          addColumnIfMissing(db, "routines", "workspace_write", "INTEGER NOT NULL DEFAULT 0");
+          current = 63;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3173,7 +3189,7 @@ export class Registry {
     this.db.transaction(() => {
       this.db
         .query(
-          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
+          "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
         )
         .run(
           agentId,
@@ -3200,6 +3216,7 @@ export class Registry {
           JSON.stringify(parsed.skills),
           parsed.pzoneAccess,
           JSON.stringify(parsed.serviceProfile),
+          JSON.stringify(parsed.workspaceDirectories),
           now,
           now,
         );
@@ -3354,6 +3371,7 @@ export class Registry {
           patch.discloseKnowledgeSources ?? current.discloseKnowledgeSources,
         discloseCodePaths: patch.discloseCodePaths ?? current.discloseCodePaths,
         skills: patch.skills ?? current.skills,
+        workspaceDirectories: patch.workspaceDirectories ?? current.workspaceDirectories,
       });
       if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
         throw new Error("only Agents that can front a conversation may publish chat access");
@@ -3367,7 +3385,7 @@ export class Registry {
           `UPDATE agents
            SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,capability_packs=?,coding_execution_mode=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_published=?,
-               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,
+               disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,
                revision=revision+1,updated_at=?
            WHERE agent_id=? AND revision=?`,
         )
@@ -3395,6 +3413,7 @@ export class Registry {
           JSON.stringify(parsed.skills),
           parsed.pzoneAccess,
           JSON.stringify(parsed.serviceProfile),
+          JSON.stringify(parsed.workspaceDirectories),
           now,
           agentId,
           expectedRevision,
@@ -3497,12 +3516,12 @@ export class Registry {
         `INSERT INTO agent_revisions(
            agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
+           kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,
            enabled,created_at
          )
          SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
-                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,
+                kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,
                 enabled,?
          FROM agents WHERE agent_id=?`,
       )
@@ -3813,7 +3832,7 @@ export class Registry {
     return this.getWorkspacePool(workspacePoolId)!;
   }
 
-  createRoutine(input: RoutineCreate, now = Date.now()): Routine {
+  createRoutine(input: RoutineCreateInput, now = Date.now()): Routine {
     return this.db.transaction(() => {
       const parsed = routineCreateSchema.parse({ ...input, schedule: input.schedule === undefined ? undefined : normalizeRoutineSchedule(input.schedule, now) });
       const agent = this.getAgent(parsed.agentId);
@@ -3831,14 +3850,14 @@ export class Registry {
         `INSERT INTO routines(
            routine_id,display_name,agent_id,message,every_seconds,
            workspace_pool_id,enabled,revision,next_run_at,last_enqueued_at,
-           schedule_json,owner_json,delivery_json,created_at,updated_at
-         ) VALUES(?,?,?,?,?,?,1,1,?,NULL,?,?,?,?,?)`,
+           schedule_json,owner_json,delivery_json,workspace_write,created_at,updated_at
+         ) VALUES(?,?,?,?,?,?,1,1,?,NULL,?,?,?,?,?,?)`,
       ).run(
         routineId, parsed.displayName, parsed.agentId, parsed.message,
         parsed.everySeconds, parsed.workspacePoolId, nextRunAt,
         parsed.schedule ? JSON.stringify(parsed.schedule) : null,
         JSON.stringify(parsed.owner ?? { kind: "operator" }),
-        JSON.stringify(parsed.delivery ?? { kind: "none" }), now, now,
+        JSON.stringify(parsed.delivery ?? { kind: "none" }), parsed.workspaceWrite ? 1 : 0, now, now,
       );
       this.audit("routine.create", "routine", routineId, { agentId: parsed.agentId, everySeconds: parsed.everySeconds });
       return this.getRoutine(routineId)!;
@@ -3871,7 +3890,7 @@ export class Registry {
     // evade exact matching. Summary lists omit task text instead of previewing it.
     const projection = input.summary
       ? `routine_id,display_name,agent_id,'' AS message,every_seconds,workspace_pool_id,
-         enabled,revision,next_run_at,last_enqueued_at,schedule_json,owner_json,delivery_json,
+         enabled,revision,next_run_at,last_enqueued_at,schedule_json,owner_json,delivery_json,workspace_write,
          deleted_at,created_at,updated_at,message!='' AS message_truncated`
       : "*";
     return (this.db.query(
@@ -3901,6 +3920,7 @@ export class Registry {
         // Do not revalidate a stored once/interval start against today's clock.
         schedule: patch.schedule === undefined ? undefined : normalizeRoutineSchedule(patch.schedule, now),
         delivery: patch.delivery ?? current.delivery,
+        workspaceWrite: patch.workspaceWrite ?? current.workspaceWrite,
       });
       const agent = this.getAgent(parsed.agentId);
       if (agent === null || !agent.enabled || !agent.capabilityPacks.includes("assistant")) {
@@ -3913,14 +3933,15 @@ export class Registry {
       if (nextRunAt === null) throw new Error("schedule has no future occurrence");
       const obsolete = scheduleChanged || parsed.agentId !== current.agentId || parsed.message !== current.message ||
         parsed.everySeconds !== current.everySeconds || parsed.workspacePoolId !== current.workspacePoolId ||
-        nextRunAt !== current.nextRunAt || JSON.stringify(parsed.delivery) !== JSON.stringify(current.delivery);
+        nextRunAt !== current.nextRunAt || JSON.stringify(parsed.delivery) !== JSON.stringify(current.delivery) ||
+        parsed.workspaceWrite !== current.workspaceWrite;
       const changed = this.db.query(
         `UPDATE routines SET display_name=?,agent_id=?,message=?,every_seconds=?,
-          workspace_pool_id=?,next_run_at=?,schedule_json=?,delivery_json=?,last_enqueued_at=?,
+          workspace_pool_id=?,next_run_at=?,schedule_json=?,delivery_json=?,workspace_write=?,last_enqueued_at=?,
           revision=revision+1,updated_at=? WHERE routine_id=? AND revision=? AND deleted_at IS NULL`,
       ).run(parsed.displayName, parsed.agentId, parsed.message, parsed.everySeconds,
         parsed.workspacePoolId, nextRunAt, schedule ? JSON.stringify(schedule) : null,
-        JSON.stringify(parsed.delivery), scheduleChanged ? null : current.lastEnqueuedAt,
+        JSON.stringify(parsed.delivery), parsed.workspaceWrite ? 1 : 0, scheduleChanged ? null : current.lastEnqueuedAt,
         now, routineId, expectedRevision);
       if (Number(changed.changes) !== 1) throw new RevisionConflictError("routine revision conflict");
       if (obsolete) this.#cancelQueuedRoutineJobs(routineId, "routine configuration changed", now);

@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   agentTeamCreateSchema,
   type AgentTeamCreate,
+  agentWorkspaceDirectoriesSchema,
   channelConnectionIdentity,
   normalizePzoneBaseUrl,
   type AgentCreateInput,
@@ -30,6 +31,13 @@ import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
+import {
+  agentWorkspaceStatus,
+  ensureAgentWorkspacePathEntries,
+  ensureAgentWorkspaces,
+  type AgentWorkspaceStatus,
+} from "../workspaces/agent-workspaces.ts";
+import { workspaceWriteDecision, type WorkspaceWriteDecision } from "../workspaces/write-isolation.ts";
 import { readAccountIntegrationSettings, writeAccountIntegrationSettings, type AccountIntegrationSettingsDTO, type AccountIntegrationSettingsPatch } from "../config/account-integrations.ts";
 import type { QcaReadinessReport } from "../qca/readiness.ts";
 import {
@@ -58,6 +66,7 @@ import type {
   AutomationJob,
   ExecutionNodeCreate,
   RoutineCreate,
+  RoutineCreateInput,
   WorkspacePoolCreate,
 } from "../automation/model.ts";
 import {
@@ -198,6 +207,14 @@ export class AdminKnowledgeSourceError extends Error {
     super(`Knowledge source ${sourceId} is not available to this account.`);
     this.name = "AdminKnowledgeSourceError";
   }
+}
+
+/** An Agent must not widen its own filesystem scope: self-applied patches never touch workspaceDirectories. */
+export function assertNoSelfWorkspaceChange(patch: Record<string, unknown>): void {
+  if (!Object.hasOwn(patch, "workspaceDirectories")) return;
+  const error = new AdminAssistantFieldError(["workspaceDirectories"]);
+  error.message = "Agent 不能修改自己的工作目录";
+  throw error;
 }
 
 export class AdminAssistantFieldError extends Error {
@@ -472,16 +489,28 @@ export class AdminService {
   }
 
   /** Agent plus whether a write-only A2A bearer token is stored; the token itself never leaves the store. */
-  agentView(agent: AgentDefinition): AgentDefinition & { a2aTokenConfigured: boolean } {
+  agentView(agent: AgentDefinition, decision?: WorkspaceWriteDecision): AgentDefinition & { a2aTokenConfigured: boolean; workspaceStatus?: AgentWorkspaceStatus } {
     let configured = false;
     if (agent.kind === "a2a") {
       try { configured = this.#credentials.getA2aToken(this.#a2aTokenRef(agent.agentId)) !== null; } catch { /* unreadable store */ }
     }
-    return { ...agent, a2aTokenConfigured: configured };
+    const paths = this.#paths;
+    return {
+      ...agent,
+      a2aTokenConfigured: configured,
+      ...(paths === null ? {} : { workspaceStatus: agentWorkspaceStatus(paths, agent, decision ?? workspaceWriteDecision(paths)) }),
+    };
   }
 
-  listAgentViews(): Array<AgentDefinition & { a2aTokenConfigured: boolean }> {
-    return this.listAgents().map((agent) => this.agentView(agent));
+  listAgentViews(): Array<AgentDefinition & { a2aTokenConfigured: boolean; workspaceStatus?: AgentWorkspaceStatus }> {
+    const decision = this.#paths === null ? undefined : workspaceWriteDecision(this.#paths);
+    return this.listAgents().map((agent) => this.agentView(agent, decision));
+  }
+
+  /** Working directories of one Agent with the write decision in effect (CLI `agent workspace list`, Console). */
+  agentWorkspaceStatus(agentId: string): AgentWorkspaceStatus {
+    const paths = this.#requirePaths();
+    return agentWorkspaceStatus(paths, this.agent(agentId), workspaceWriteDecision(paths));
   }
 
   #a2aAgent(agentId: string): AgentDefinition {
@@ -600,7 +629,15 @@ export class AdminService {
     }
     this.#assertKnowledgeSources(input.knowloomKbs ?? [], []);
     assertQcaSentinel(input.kind, input.modelId);
-    return this.#registry.createAgent(input);
+    const paths = this.#paths;
+    if (paths === null) return this.#registry.createAgent(input);
+    // Ensure before write: a path that is forbidden or cannot be created prevents the write.
+    // The home is keyed by the new agent id, so it is created right after the write (best effort;
+    // every run assembly ensures it again).
+    ensureAgentWorkspacePathEntries(paths, agentWorkspaceDirectoriesSchema.parse(input.workspaceDirectories));
+    const created = this.#registry.createAgent(input);
+    try { ensureAgentWorkspaces(paths, created); } catch { /* recreated lazily at run time */ }
+    return created;
   }
 
   /** Newly bound non-self KB refs must name a source this account can currently resolve.
@@ -648,6 +685,15 @@ export class AdminService {
     if (patch.kind === "qca" && this.agent(agentId).kind !== "qca") {
       assertQcaSentinel("qca", patch.modelId ?? this.agent(agentId).modelId);
     }
+    if (patch.workspaceDirectories !== undefined) {
+      const paths = this.#paths;
+      if (paths !== null) {
+        // Ensure before write: a forbidden or uncreatable directory prevents the write.
+        this.agent(agentId);
+        const normalized = agentWorkspaceDirectoriesSchema.parse(patch.workspaceDirectories);
+        ensureAgentWorkspaces(paths, { agentId, workspaceDirectories: normalized });
+      }
+    }
     return revisionChecked(
       () => this.#registry.updateAgent(agentId, expectedRevision, patch, audit),
       () => this.agent(agentId).revision,
@@ -687,6 +733,7 @@ export class AdminService {
       ...current,
       ...(Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as Partial<AgentLike>),
       limits: { ...current.limits, ...(patch.limits ?? {}) } as AgentLike["limits"],
+      ...(patch.workspaceDirectories === undefined ? {} : { workspaceDirectories: agentWorkspaceDirectoriesSchema.parse(patch.workspaceDirectories) }),
     };
     return classifyAgentChange(current, next);
   }
@@ -731,6 +778,7 @@ export class AdminService {
     restoredFrom?: number;
     actor?: string;
   }): AgentAssistantApplyResult {
+    if (input.source === "self") assertNoSelfWorkspaceChange(input.patch);
     const disallowed = Object.keys(input.patch).filter(key => !(ASSISTANT_FIELDS as readonly string[]).includes(key));
     if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
     const current = this.agent(input.agentId);
@@ -739,6 +787,7 @@ export class AdminService {
       ...current,
       ...(Object.fromEntries(Object.entries(input.patch).filter(([, value]) => value !== undefined)) as Partial<AgentLike>),
       limits: { ...current.limits, ...(input.patch.limits ?? {}) } as AgentLike["limits"],
+      ...(input.patch.workspaceDirectories === undefined ? {} : { workspaceDirectories: agentWorkspaceDirectoriesSchema.parse(input.patch.workspaceDirectories) }),
     };
     const { items } = classifyAgentChange(current, next);
     const missing = items.filter(item => item.tier === "confirm" && !input.acknowledged.includes(item.key));
@@ -1745,7 +1794,7 @@ export class AdminService {
     return this.#registry.getRoutine(routineId) ?? notFound("Routine");
   }
 
-  createRoutine(input: RoutineCreate) {
+  createRoutine(input: RoutineCreateInput) {
     return this.#registry.createRoutine(input);
   }
 
@@ -2406,6 +2455,9 @@ export class AdminService {
     codingBriefTimeoutMs?: number | undefined;
     codingBriefSettlementMarginMs?: number | undefined;
     maxConcurrentInbox?: number | undefined;
+    webAccessEnabled?: boolean | undefined;
+    /** Agent workspace writes without an OS sandbox; callers confirm the risk first (CLI --ack / Console dialog). */
+    workspaceWriteWithoutSandbox?: boolean | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   }): VoxLoomSettings {
