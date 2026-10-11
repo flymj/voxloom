@@ -7,6 +7,9 @@ import { PersonalControlStore } from '../src/accounts/personal-tools/control-sto
 import { createPersonalCredentialDirs } from '../src/accounts/personal-tools/credential-dirs.ts';
 import { PersonalProcessHost } from '../src/accounts/personal-tools/process-host.ts';
 import { PluginAccountHost } from '../src/plugins/account-host.ts';
+import { createCommandAdapter } from './fixtures/plugins/echo-work/commands/adapter.ts';
+import type { PluginCommandContext } from '../src/plugins/command-host.ts';
+import { pluginRunScope } from './helpers/plugin-run.ts';
 import { PluginCommandHost } from '../src/plugins/command-host.ts';
 import { parsePluginDefinition } from '../src/plugins/manifest.ts';
 import { verifyPluginPackage, verifyPluginPackageSync } from '../src/plugins/package-store.ts';
@@ -56,13 +59,33 @@ async function fixture() {
     }
     async function run(user: string, argv: string[]) {
         const account = store.accounts(user).find(a => a.provider === 'echo-work')!;
-        const claim = store.claimProvider(user, 'echo-work', 'operation');
+        // Existing helper supplies a synthetic manager admission with real opaque
+        // consumer handles; package preparation and subprocess execution remain real.
+        const runScope = pluginRunScope(store, user);
+        const consumer = store.assertRuntimeConnection(runScope.runtimeClaim, runScope.connection);
         try {
-            const capture = store.claimPluginResources(claim)!;
-            const launch = await commands.prepare({ userId: user, pluginId: 'echo-work', alias: 'echo-work', generation: account.generation, claim, selection: capture.selection, identity: account.identity, config: capture.config, purpose: 'command', signal: new AbortController().signal, deadline: Date.now() + 60000, argv });
-            return await commands.runPrepared(launch, () => store.armExec(claim, account.generation));
+            const snapshot = store.snapshots().get(consumer.requestId)!;
+            const transfers = await Promise.all(snapshot.entries.map(entry => buildPluginResourceTransfer(store.plugins().version(entry.ref).pkg)));
+            const preparation = { sessionId: randomUUID(), preparationId: randomUUID() };
+            const prepared = await preparePluginResources({ root: join(root, `prepared-${consumer.requestId}`), preparationId: preparation.preparationId, packages: transfers });
+            store.snapshots().recordPreparation(consumer.requestId, transfers, { ...preparation, receipts: prepared.receipts });
+            const bound = store.snapshots().prepared(consumer.requestId, preparation.sessionId, preparation.preparationId);
+            if (!bound?.entries.find(entry => entry.ref.pluginId === 'echo-work')?.preparation?.documentsReady)
+                throw Error('echo_work_fixture_preparation_missing');
+            const claim = store.claimProvider(user, 'echo-work', 'operation', undefined, runScope);
+            try {
+                const capture = store.claimPluginResources(claim)!;
+                const launch = await commands.prepare({ userId: user, pluginId: 'echo-work', alias: 'echo-work', generation: account.generation, claim, selection: capture.selection, identity: account.identity, config: capture.config, purpose: 'command', signal: new AbortController().signal, deadline: Date.now() + 60000, argv });
+                return await commands.runPrepared(launch, () => store.armExec(claim, account.generation, runScope));
+            } finally {
+                store.releaseClaim(claim);
+            }
         } finally {
-            store.releaseClaim(claim);
+            // The manager scope has no OS Runtime child. All real command intents
+            // must be positively closed before its consumer/snapshot can retire.
+            store.fenceRuntimeConsumers(runScope.runtimeClaim);
+            store.acknowledgeRuntimeClosed(runScope.runtimeClaim);
+            store.snapshots().release(consumer.requestId);
         }
     }
     return { root, store, registry, accounts, userA, userB, install, grant, until, login, run, async close() {
@@ -137,4 +160,17 @@ test('echo-work cancellation closes its pending current step and candidate', asy
         await expect(f.accounts.submitInput(f.userA, session.sessionId, step.id, step.revision, 'complete')).rejects.toThrow();
         expect(f.store.hasUnreleasedProviderClaim(f.userA, 'echo-work')).toBe(false);
     } finally { await f.close(); }
+});
+
+test('auth-required echo-work refuses nullable credential context before preparing a process', async () => {
+    for (const missing of ['root', 'generation'] as const) {
+        const context: PluginCommandContext = {
+            identity: { subjectId: 'echo-work:userA', displayName: 'userA', organizationId: null },
+            credentialGeneration: missing === 'generation' ? null : 1,
+            dependencies: {}, config: {}, signal: new AbortController().signal, deadline: Date.now() + 60000,
+            launchScope: { purpose: 'command', isolation: 'unsandboxed', credentialRoot: missing === 'root' ? null : '/private/tmp/unused-fixture-root', temporaryRoot: null,
+                prepare() { throw Error('unexpected_process_preparation'); } },
+        };
+        await expect(createCommandAdapter().prepare(context, ['whoami'])).rejects.toThrow('echo_work_identity_required');
+    }
 });
