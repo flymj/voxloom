@@ -68,6 +68,7 @@ import {
   DiagnosticDingTalkStreamClient,
   formatConnectionDiagnostic,
   type DingTalkConnectionDiagnostic,
+  type DingTalkStreamLiveness,
 } from "./stream-diagnostics.ts";
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;
@@ -82,6 +83,8 @@ export interface DingTalkStreamClient {
   connected: boolean;
   reconnecting: boolean;
   readonly lastConnectionDiagnostic?: DingTalkConnectionDiagnostic | undefined;
+  /** Frame-level liveness; clients without it are judged by `connected` only. */
+  liveness?(): DingTalkStreamLiveness;
   registerCallbackListener(
     topic: string,
     callback: (frame: DingTalkStreamFrame) => void | Promise<void>,
@@ -126,6 +129,20 @@ export interface DingTalkAdapterOptions {
   now?: () => number;
   onHealth?: HealthSink;
   /**
+   * Idle watchdog timers (default: global setInterval/clearInterval, unref'd).
+   * Handles are opaque so tests can inject a fake clock.
+   */
+  timers?: {
+    setInterval(callback: () => void, ms: number): unknown;
+    clearInterval(handle: unknown): void;
+  };
+  /**
+   * A connected stream with no inbound frame (including server ping) for this
+   * long is treated as dead and reconnected. Default 90_000, or
+   * VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS when set.
+   */
+  streamIdleTimeoutMs?: number;
+  /**
    * Advertise finalized result cards and feedback actions after the template
    * has been published and verified. This flag does not choose the outbound
    * transport: a resolved card template always uses sendFinalizedCard.
@@ -155,6 +172,29 @@ interface ConnectionState {
   connection: ChannelConnection;
   client: DingTalkStreamClient;
   clientSecret: string;
+  watchdog: unknown;
+  /** A forced reconnect is in flight; never start a second one. */
+  forcing: boolean;
+  /** Forced reconnects since the last frame that followed one. */
+  forcedAttempts: number;
+  nextForceAt: number;
+  lastForcedAt: number | null;
+  idle: boolean;
+}
+
+// Default idle threshold. The SDK's own client heartbeat is 8 s, and the
+// DingTalk gateway pushes ping/KEEPALIVE system frames on the order of tens
+// of seconds (not documented precisely; inferred, not measured here), so 90 s
+// without any frame means several missed server pings: well past jitter, yet
+// small enough that a dead stream loses little traffic.
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+const WATCHDOG_INTERVAL_MS = 10_000;
+const FORCE_BACKOFF_BASE_MS = 30_000;
+const FORCE_BACKOFF_MAX_MS = 5 * 60_000;
+
+function envIdleTimeoutMs(): number | undefined {
+  const value = Number(process.env.VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 interface CachedToken {
@@ -173,7 +213,7 @@ interface StreamMediaState {
   updatedAt: number;
 }
 
-function defaultClientFactory(
+export function defaultClientFactory(
   connection: ChannelConnection,
   clientSecret: string,
 ): DingTalkStreamClient {
@@ -182,6 +222,11 @@ function defaultClientFactory(
     clientId: connection.clientId,
     clientSecret,
     autoReconnect: true,
+    // Transport ping/pong: the SDK pings every heartbeat_interval (8 s) and
+    // terminates the socket when no pong arrived since the previous ping, so a
+    // half-open socket is dropped within 8-16 s and `close` triggers the SDK's
+    // own reconnect. The adapter's idle watchdog is the application-level net.
+    keepAlive: true,
     debug: false,
     maxPendingCallbackHandlers: 20,
     maxPendingEventHandlers: 20,
@@ -458,6 +503,8 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #localMediaRoots: readonly string[];
   readonly #mediaMaxBytes: number;
   readonly #onHealth: HealthSink | undefined;
+  readonly #timers: NonNullable<DingTalkAdapterOptions["timers"]>;
+  readonly #idleTimeoutMs: number;
   readonly #finalizedCardsEnabled: boolean;
   readonly #connections = new Map<string, ConnectionState>();
   readonly #tokens = new Map<string, CachedToken>();
@@ -482,6 +529,15 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#messageFileFetcher = options.messageFileFetcher ?? fetchDingTalkMessageFile;
     this.#now = options.now ?? Date.now;
     this.#onHealth = options.onHealth;
+    this.#timers = options.timers ?? {
+      setInterval: (callback, ms) => {
+        const handle = setInterval(callback, ms);
+        handle.unref?.();
+        return handle;
+      },
+      clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+    };
+    this.#idleTimeoutMs = options.streamIdleTimeoutMs ?? envIdleTimeoutMs() ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
     this.#finalizedCardsEnabled = options.finalizedCardsEnabled ?? false;
     this.#localMediaRoots = options.localMediaRoots !== undefined
       ? options.localMediaRoots.map(expandLocalPath)
@@ -515,7 +571,10 @@ export class DingTalkAdapter implements ChannelAdapter {
     let state: ConnectionState | null = null;
     try {
       const client = this.#clientFactory(connection, clientSecret);
-      state = { connection, client, clientSecret };
+      state = {
+        connection, client, clientSecret, watchdog: undefined, forcing: false,
+        forcedAttempts: 0, nextForceAt: 0, lastForcedAt: null, idle: false,
+      };
       this.#connections.set(connection.connectionId, state);
       this.#restoreTaskStreams(connection.connectionId);
       client.registerCallbackListener(TOPIC_ROBOT, async (frame) => {
@@ -560,6 +619,11 @@ export class DingTalkAdapter implements ChannelAdapter {
         });
       });
       client.registerAllEventListener(() => ({ status: EventAck.SUCCESS }));
+      const watched = state;
+      watched.watchdog = this.#timers.setInterval(
+        () => { void this.#watchdogTick(watched); },
+        WATCHDOG_INTERVAL_MS,
+      );
       await client.connect();
       // The SDK resolves connect() even when it has only scheduled a retry.
       if (this.#connections.get(connection.connectionId) === state) {
@@ -664,7 +728,10 @@ export class DingTalkAdapter implements ChannelAdapter {
 
   async disconnect(connectionId: string): Promise<void> {
     const state = this.#connections.get(connectionId);
-    if (state !== undefined) state.client.disconnect();
+    if (state !== undefined) {
+      this.#stopWatchdog(state);
+      state.client.disconnect();
+    }
     this.#connections.delete(connectionId);
     this.#tokens.delete(connectionId);
     // In-flight stream tasks are not cancelled here; their next generation
@@ -694,15 +761,34 @@ export class DingTalkAdapter implements ChannelAdapter {
   health(connectionId: string): ChannelHealth {
     const state = this.#connections.get(connectionId);
     if (state !== undefined) {
+      const live = state.client.liveness?.();
+      const idleMs = live === undefined ? null : this.#idleMs(live);
+      const since = live?.lastFrameAt == null
+        ? ""
+        : `last frame ${Math.round(Math.max(0, this.#now() - live.lastFrameAt) / 1000)}s ago`;
       if (state.client.connected === true) {
+        if (state.forcing) {
+          return { state: "connecting", detail: "stream idle; reconnecting", updatedAt: this.#now() };
+        }
+        if (idleMs !== null && idleMs > this.#idleTimeoutMs) {
+          return {
+            state: "degraded",
+            detail: `stream idle ${Math.round(idleMs / 1000)}s; reconnecting`,
+            updatedAt: this.#now(),
+          };
+        }
+        if (live?.registered === false) {
+          return { state: "connecting", detail: "registering", updatedAt: this.#now() };
+        }
         return { state: "ready", detail: "", updatedAt: this.#now() };
       }
       const diagnostic = formatConnectionDiagnostic(state.client.lastConnectionDiagnostic);
-      const reconnecting = state.client.reconnecting === true;
+      const reconnecting = state.client.reconnecting === true || state.forcing;
       const status = reconnecting ? "reconnecting" : "not connected";
+      const detail = [status, diagnostic, since].filter(part => part !== "").join("; ");
       return {
         state: reconnecting ? "connecting" : "degraded",
-        detail: diagnostic === "" ? status : `${status}; ${diagnostic}`,
+        detail,
         updatedAt: this.#now(),
       };
     }
@@ -1449,6 +1535,76 @@ export class DingTalkAdapter implements ChannelAdapter {
     });
     this.#rememberMediaId(cacheKey, mediaId);
     return mediaId;
+  }
+
+  #idleMs(live: DingTalkStreamLiveness): number | null {
+    if (!live.connected) return null;
+    const last = Math.max(live.lastFrameAt ?? 0, live.connectedAt ?? 0);
+    return last === 0 ? null : this.#now() - last;
+  }
+
+  #stopWatchdog(state: ConnectionState): void {
+    if (state.watchdog === undefined) return;
+    this.#timers.clearInterval(state.watchdog);
+    state.watchdog = undefined;
+  }
+
+  async #watchdogTick(state: ConnectionState): Promise<void> {
+    const { connection, client } = state;
+    const id = connection.connectionId;
+    if (this.#connections.get(id) !== state || state.forcing) return;
+    const live = client.liveness?.();
+    if (live === undefined || !live.connected) return;
+    const idleMs = this.#idleMs(live);
+    if (idleMs === null || idleMs <= this.#idleTimeoutMs) {
+      if (state.lastForcedAt !== null && (live.lastFrameAt ?? 0) > state.lastForcedAt) {
+        state.forcedAttempts = 0;
+      }
+      if (state.idle) {
+        state.idle = false;
+        const health = this.health(id);
+        this.#setHealth(id, health.state, health.detail);
+      }
+      return;
+    }
+    if (!state.idle) {
+      state.idle = true;
+      const health = this.health(id);
+      this.#setHealth(id, health.state, health.detail);
+    }
+    const now = this.#now();
+    if (now < state.nextForceAt) return;
+    state.forcing = true;
+    state.lastForcedAt = now;
+    state.nextForceAt = now + Math.min(
+      FORCE_BACKOFF_BASE_MS * 2 ** state.forcedAttempts,
+      FORCE_BACKOFF_MAX_MS,
+    );
+    state.forcedAttempts++;
+    try {
+      console.warn(JSON.stringify({ kind: "dingtalk_stream_idle", connectionId: id, idleMs }));
+    } catch {
+      // Diagnostics must never block recovery.
+    }
+    this.#setHealth(id, "connecting", "stream idle; reconnecting");
+    try {
+      // disconnect() disposes the stale socket and cancels SDK retry timers;
+      // connect() clears userDisconnect and opens a fresh socket with the
+      // already-registered listeners. If it fails the SDK schedules its own
+      // exponential retry.
+      client.disconnect();
+      await client.connect();
+    } catch (error) {
+      if (this.#connections.get(id) === state) {
+        this.#setHealth(id, "degraded", this.#redactError(error, state));
+      }
+    } finally {
+      state.forcing = false;
+    }
+    if (this.#connections.get(id) === state) {
+      const health = this.health(id);
+      this.#setHealth(id, health.state, health.detail);
+    }
   }
 
   #setHealth(

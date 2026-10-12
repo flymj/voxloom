@@ -12,6 +12,14 @@ const ERROR_CLASSES = [
   "URIError", "EvalError", "AggregateError",
 ] as const;
 
+export interface DingTalkStreamLiveness {
+  connected: boolean;
+  /** null when the client cannot observe REGISTERED. */
+  registered: boolean | null;
+  connectedAt: number | null;
+  lastFrameAt: number | null;
+}
+
 export interface DingTalkConnectionDiagnostic {
   phase: "endpoint" | "socket";
   code?: (typeof NETWORK_CODES)[number];
@@ -124,9 +132,33 @@ export function formatConnectionDiagnostic(value: unknown): string {
  */
 export class DiagnosticDingTalkStreamClient extends DWClient {
   #lastConnectionDiagnostic: DingTalkConnectionDiagnostic | undefined;
+  #connectedAt: number | null = null;
+  #lastFrameAt: number | null = null;
+  /** Test seam for the clock; production uses Date.now. */
+  protected now: () => number = Date.now;
 
   get lastConnectionDiagnostic(): DingTalkConnectionDiagnostic | undefined {
     return this.#lastConnectionDiagnostic;
+  }
+
+  /**
+   * Frame-level liveness. A half-open TCP socket emits neither close nor error,
+   * so the SDK flags alone cannot tell a silent stream from a healthy one.
+   */
+  liveness(): DingTalkStreamLiveness {
+    return {
+      connected: this.connected === true,
+      registered: this.registered,
+      connectedAt: this.#connectedAt,
+      lastFrameAt: this.#lastFrameAt,
+    };
+  }
+
+  // Every inbound frame of any type (SYSTEM incl. ping/KEEPALIVE, EVENT,
+  // CALLBACK) proves the stream is alive, so record before the SDK parses it.
+  override onDownStream(data: string, socket?: Parameters<DWClient["onDownStream"]>[1]): void {
+    this.#lastFrameAt = this.now();
+    super.onDownStream(data, socket);
   }
 
   // Keep the real base operations separate so offline fixtures can override them
@@ -152,6 +184,7 @@ export class DiagnosticDingTalkStreamClient extends DWClient {
     try {
       await this.openSocket();
       this.#lastConnectionDiagnostic = undefined;
+      this.#connectedAt = this.now();
     } catch (error) {
       this.#lastConnectionDiagnostic = sanitizeConnectionError("socket", error);
       throw error;
