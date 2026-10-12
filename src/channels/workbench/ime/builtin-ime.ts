@@ -8,7 +8,8 @@ import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "./
  * transport differs: the dictionaries are served over authenticated HTTP.
  *
  * Environment: VOXLOOM_WORKBENCH_BUILTIN_IME = on (default) | off | pinyin | wubi86;
- * VOXLOOM_WORKBENCH_PINYIN_DICTIONARY = rime-ice (default) | rime-pinyin-simp.
+ * VOXLOOM_WORKBENCH_PINYIN_DICTIONARY = rime-ice (default) | rime-pinyin-simp;
+ * VOXLOOM_WORKBENCH_PINYIN_FUZZY = off (default) | common | all | comma list of rule ids.
  */
 export const WORKBENCH_APP_CONFIG_SCHEMA = "aerie.app-config.v1";
 export type WorkbenchImeSchemeId = "pinyin" | "wubi86";
@@ -44,6 +45,30 @@ export function parseWorkbenchPinyinDictionary(
     throw new Error(`${WORKBENCH_PINYIN_DICTIONARY_ENV} must be one of: rime-ice, rime-pinyin-simp.`);
   }
   return value;
+}
+
+export const WORKBENCH_PINYIN_FUZZY_ENV = "VOXLOOM_WORKBENCH_PINYIN_FUZZY";
+
+/** Same ids and presets as FUZZY_RULE_IDS / FUZZY_PRESETS in Aerie's ime-core (a test keeps them in step). */
+export const WORKBENCH_PINYIN_FUZZY_RULES: readonly string[] = ["z-zh", "c-ch", "s-sh", "n-l", "f-h", "r-l", "an-ang", "en-eng", "in-ing"];
+const WORKBENCH_PINYIN_FUZZY_PRESETS: Record<string, readonly string[]> = {
+  off: [],
+  common: ["z-zh", "c-ch", "s-sh", "n-l", "an-ang", "en-eng", "in-ing"],
+  all: WORKBENCH_PINYIN_FUZZY_RULES,
+};
+
+/** A preset or a comma/space list of rule ids; unknown tokens are dropped; sorted and deduplicated. */
+export function parseWorkbenchPinyinFuzzy(
+  environment: Record<string, string | undefined> = process.env,
+): string[] {
+  const found = new Set<string>();
+  for (const raw of String(environment[WORKBENCH_PINYIN_FUZZY_ENV] ?? "off").split(/[\s,]+/)) {
+    const token = raw.trim().toLowerCase();
+    if (Object.hasOwn(WORKBENCH_PINYIN_FUZZY_PRESETS, token)) {
+      for (const id of WORKBENCH_PINYIN_FUZZY_PRESETS[token]!) found.add(id);
+    } else if (WORKBENCH_PINYIN_FUZZY_RULES.includes(token)) found.add(token);
+  }
+  return [...found].sort();
 }
 
 export function workbenchImeSchemes(mode: WorkbenchImeMode): readonly WorkbenchImeSchemeId[] {
@@ -93,6 +118,7 @@ export function loadWorkbenchPinyinDictionaryInfo(
 export type WorkbenchPinyinDictionaryConfig = {
   pinyin_dictionaries: readonly { id: WorkbenchPinyinDictionaryId; sha256: string; bytes: number; url: string }[];
   pinyin_dictionary_default: WorkbenchPinyinDictionaryId;
+  pinyin_fuzzy_default: readonly string[];
 };
 
 export type WorkbenchImeConfig = {
@@ -119,12 +145,13 @@ export function workbenchDictionaryUrl(base: string, id: WorkbenchPinyinDictiona
 async function pinyinDictionaryConfig(
   base: string,
   defaultDictionary: WorkbenchPinyinDictionaryId,
+  defaultFuzzy: readonly string[],
 ): Promise<WorkbenchPinyinDictionaryConfig> {
   const pinyin_dictionaries = await Promise.all(WORKBENCH_PINYIN_DICTIONARY_IDS.map(async (id) => {
     const info = await loadWorkbenchPinyinDictionaryInfo(id);
     return { id, sha256: info.sha256, bytes: info.bytes, url: workbenchDictionaryUrl(base, id, info.sha256) };
   }));
-  return { pinyin_dictionaries, pinyin_dictionary_default: defaultDictionary };
+  return { pinyin_dictionaries, pinyin_dictionary_default: defaultDictionary, pinyin_fuzzy_default: [...defaultFuzzy] };
 }
 
 /** Same shapes as Aerie's webAppConfig: wubi86 alone is not started active. */
@@ -132,6 +159,7 @@ export async function workbenchImeConfig(
   mode: WorkbenchImeMode,
   base: string,
   defaultDictionary: WorkbenchPinyinDictionaryId = DEFAULT_WORKBENCH_PINYIN_DICTIONARY,
+  defaultFuzzy: readonly string[] = [],
 ): Promise<WorkbenchImeConfig> {
   const schemes = workbenchImeSchemes(mode);
   if (schemes.length === 0) {
@@ -158,7 +186,7 @@ export async function workbenchImeConfig(
       mode: "on",
       active: entries[0]!.id,
       schemes: entries,
-      ...await pinyinDictionaryConfig(base, defaultDictionary),
+      ...await pinyinDictionaryConfig(base, defaultDictionary, defaultFuzzy),
     },
   };
 }
