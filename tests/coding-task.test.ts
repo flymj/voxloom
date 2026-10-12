@@ -1460,7 +1460,7 @@ test("protocol-v2 direct completion uses a titled feedback card", async () => {
     full: true,
     error: false,
     generationMeta: expect.stringMatching(
-      /^fixture:model · <0\.1 秒 · \d+ 字\/秒 · 生成于 \d{2}:\d{2}$/,
+      /^<0\.1 秒 · \d+ 字\/秒 · 生成于 \d{2}:\d{2}$/,
     ),
   });
   expect(value.registry.ensureMessageEffect(value.inbox.inboxId)).toMatchObject({

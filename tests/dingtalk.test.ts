@@ -637,7 +637,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
     full: true,
     final: true,
     error: false,
-    generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
+    generationMeta: "8.3 秒 · 124 字/秒 · 生成于 15:42",
   });
   const finalized = server.requests.at(-1)!;
   expect(finalized.method).toBe("PUT");
@@ -647,7 +647,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
     cardData: {
       cardParamMap: {
         content: "第一段第二段",
-        generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
+        generationMeta: "8.3 秒 · 124 字/秒 · 生成于 15:42",
         flowStatus: "3",
         config: JSON.stringify({ autoLayout: true }),
         sys_full_json_obj: JSON.stringify({ order: ["content"] }),
@@ -716,7 +716,7 @@ test("creates one non-streaming finalized card with a stable provider identity",
       body: "结论正文",
       responseId: "feedback-1",
       feedback: ["positive", "negative"],
-      generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
+      generationMeta: "8.3 秒 · 124 字/秒 · 生成于 15:42",
     },
   });
   expect(receipt).toBe("delivery-1");
@@ -727,7 +727,7 @@ test("creates one non-streaming finalized card with a stable provider identity",
       title: "代码分析完成",
       content: "结论正文",
       feedbackEnabled: "true",
-      generationMeta: "gpt-5.4 · 8.3 秒 · 124 字/秒 · 生成于 15:42",
+      generationMeta: "8.3 秒 · 124 字/秒 · 生成于 15:42",
       flowStatus: "3",
     } },
   });
