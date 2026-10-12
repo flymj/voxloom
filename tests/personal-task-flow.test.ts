@@ -86,10 +86,10 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
     async *execute(input) { driverCalls.push({ userId: input.userId, action: input.action }); yield { kind: "completed", payload: { ok: true } }; },
   };
   let host: RuntimeHost | null = null;
-  const runInputs: Array<{ requestedCapabilities: unknown; correlationId: string; sessionScopeId: string; message: string }> = [];
+  const runInputs: Array<{ requestedCapabilities: unknown; correlationId: string; sessionScopeId: string; message: string; limits: Parameters<RuntimeHost["run"]>[0]["limits"] }> = [];
   const runtimeObservations = { resolutions: 0, active: 0, statusWhileActive: 0 };
   const runResults: string[] = []; // runtimeRunId of every RuntimeHost.run
-  const hookResults: Array<{ runId: string; result: { binding: { admissionRef: string }; deadlineAt: number } | null; at: number }> = [];
+  const hookResults: Array<{ runId: string; result: { binding: { admissionRef: string }; deadlineAt: number | null } | null; at: number }> = [];
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search", "dws.todo.self.create"] }),
@@ -98,7 +98,7 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
       // Observation only: the input is forwarded untouched.
       inProcessForTests: { runtime: async () => { runtimeObservations.resolutions++; return ({
         run: async (...a: Parameters<RuntimeHost["run"]>) => {
-          runInputs.push({ requestedCapabilities: a[0].requestedCapabilities, correlationId: a[0].correlationId, sessionScopeId: a[0].sessionScopeId, message: a[0].message });
+          runInputs.push({ requestedCapabilities: a[0].requestedCapabilities, correlationId: a[0].correlationId, sessionScopeId: a[0].sessionScopeId, message: a[0].message, limits: a[0].limits });
           runtimeObservations.active++;
           try { const result = await host!.run(...a); runResults.push(result.runtimeRunId); return result; }
           finally { runtimeObservations.active--; }
