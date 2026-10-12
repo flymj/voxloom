@@ -87,6 +87,53 @@ function knowledgeSourceRef(sourceId: string): string {
   return `knowledge-source:${sourceId}`;
 }
 
+export const MCP_TOKEN_PATTERN = /^[\x21-\x7e]{8,8192}$/u;
+
+export type McpCredential =
+  | { kind: "bearer"; accessToken: string }
+  | {
+    kind: "oauth";
+    accessToken: string;
+    refreshToken?: string | undefined;
+    /** Epoch milliseconds. */
+    expiresAt?: number | undefined;
+    tokenType?: string | undefined;
+  };
+
+function mcpRef(serverId: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(serverId)) throw new Error("MCP server id is invalid");
+  return `mcp:${serverId}`;
+}
+
+/** Validate and normalize a credential; throws a message that never contains the token. */
+export function parseMcpCredential(value: unknown): McpCredential {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("MCP credential is invalid");
+  const record = value as Record<string, unknown>;
+  const token = (candidate: unknown, label: string): string => {
+    const text = typeof candidate === "string" ? candidate.trim() : "";
+    if (!MCP_TOKEN_PATTERN.test(text)) throw new Error(`MCP ${label} is invalid`);
+    return text;
+  };
+  const accessToken = token(record.accessToken, "access token");
+  if (record.kind === "bearer") return { kind: "bearer", accessToken };
+  if (record.kind !== "oauth") throw new Error("MCP credential kind is invalid");
+  const credential: McpCredential = { kind: "oauth", accessToken };
+  if (record.refreshToken !== undefined) credential.refreshToken = token(record.refreshToken, "refresh token");
+  if (record.expiresAt !== undefined) {
+    if (typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt) || record.expiresAt <= 0) {
+      throw new Error("MCP credential expiry is invalid");
+    }
+    credential.expiresAt = Math.trunc(record.expiresAt);
+  }
+  if (record.tokenType !== undefined) {
+    if (typeof record.tokenType !== "string" || !/^[A-Za-z][A-Za-z0-9._-]{0,31}$/u.test(record.tokenType)) {
+      throw new Error("MCP credential token type is invalid");
+    }
+    credential.tokenType = record.tokenType;
+  }
+  return credential;
+}
+
 export const A2A_TOKEN_PATTERN = /^[\x21-\x7e]{8,4096}$/u;
 
 function a2aRef(ref: string): string {
@@ -209,6 +256,40 @@ export class CredentialStore {
     });
   }
 
+  /** Generic MCP server credentials (JSON, see McpCredential) live under `mcp:<serverId>`. */
+  putMcpCredential(serverId: string, credential: McpCredential): number {
+    const ref = mcpRef(serverId);
+    const value = JSON.stringify(parseMcpCredential(credential));
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[ref]?.generation ?? 0) + 1;
+      document.values[ref] = { value, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+
+  /** null when none is stored; a stored but malformed credential also reads as null (callers re-authenticate). */
+  getMcpCredential(serverId: string): McpCredential | null {
+    const raw = this.read().values[mcpRef(serverId)]?.value;
+    if (raw === undefined) return null;
+    try {
+      return parseMcpCredential(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  }
+
+  deleteMcpCredential(serverId: string): void {
+    const ref = mcpRef(serverId);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(ref in document.values)) return;
+      delete document.values[ref];
+      this.writeDocument(document);
+    });
+  }
+
   /** External A2A Agent bearer tokens live under `a2a:<ownerAccountId>/<agentId>`. */
   putA2aToken(ref: string, token: string): number {
     const key = a2aRef(ref);
@@ -322,8 +403,10 @@ function structuredSecretFields(value: string): string[] {
   try {
     const parsed = JSON.parse(text) as unknown;
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
-    return ["accessToken", "secret"]
-      .map((key) => (parsed as Record<string, unknown>)[key])
+    // accessToken / refreshToken / any *_token / *Token field and "secret".
+    return Object.entries(parsed as Record<string, unknown>)
+      .filter(([key]) => key === "secret" || /(?:_token|Token)$/u.test(key))
+      .map(([, item]) => item)
       .filter((item): item is string => typeof item === "string" && item.trim().length >= 4)
       .map((item) => item.trim());
   } catch {

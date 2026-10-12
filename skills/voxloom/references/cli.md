@@ -160,6 +160,79 @@ remain hidden, and secret redaction is unconditional. A task delegated to a
 remote QCA Agent runs with code-path disclosure closed regardless of the
 setting.
 
+## MCP servers
+
+Generic remote MCP (Model Context Protocol) servers over streamable HTTP, with
+no authentication, a Bearer token or OAuth 2.1. They are configured only
+through these commands (there is no HTTP route or Console page yet); mounting
+them into Agent runs is a later step, so `mcp test` is currently how to see
+what a server would offer.
+
+```text
+voxloom --data-dir DATA mcp list [--json]
+voxloom --data-dir DATA mcp add --id ID --label TEXT --url URL [--auth none|bearer|oauth]
+    [--bearer-stdin | --bearer-file PATH]
+    [--oauth-resource URL] [--oauth-authorization-server URL] [--oauth-client-id ID] [--oauth-scope S ...]
+    [--headless-endpoint URL] [--headless-tool NAME] [--headless-code-arg NAME]
+    [--header NAME=VALUE ...] [--timeout-ms N]
+    [--allow-write --ack write] [--allow PATTERN ...] [--deny PATTERN ...] [--confirm PATTERN ...] [--json]
+voxloom --data-dir DATA mcp remove --id ID [--json]
+voxloom --data-dir DATA mcp auth --id ID
+    (--bearer-stdin | --bearer-file PATH | --code-stdin | --code-file PATH | --refresh | --browser) [--json]
+voxloom --data-dir DATA mcp test --id ID [--json]
+```
+
+- **Server entry.** `--id` is a lowercase slug (same rule as knowledge
+  sources); at most 32 servers. `--url` is HTTPS (HTTP only for loopback) with
+  no credentials, query or fragment; the path is kept as given. `--auth`
+  defaults to `none`, or to `bearer` when a bearer flag is present. `--header`
+  adds a static, **non-secret** request header (for example
+  `x-papertrading=true`); `Authorization`, `Cookie` and protocol headers are
+  refused. `--timeout-ms` is 1000-300000, default 30000. `mcp add` does not
+  overwrite: `mcp remove` first to change an entry.
+- **Secrets never go on argv.** Tokens and one-time codes are read from stdin
+  (`--bearer-stdin`, `--code-stdin`; a masked prompt on a TTY) or a file
+  (`--bearer-file`, `--code-file`). `--bearer`, `--code`, `--token` and
+  similar options are rejected without echoing their value. Tokens are stored
+  only in the credential store (`credentials.json`, mode 0600, key
+  `mcp:<id>`), never in `settings.json`; `mcp list` shows only
+  `credentialConfigured`, `auth.kind` and `readOnly`.
+- **Read-only by default.** A server is `readOnly: true`. Tools that do not
+  advertise `annotations.readOnlyHint: true` are write-tier and shown as
+  `write (confirm)` by `mcp test`. `--allow-write` (readOnly false) widens the
+  server and needs `--ack write`; without it the preview goes to stderr,
+  nothing is written and the exit code is 3 (`--json` prints
+  `{written:false, confirmationRequired:true, requiredAcks:["write"]}`).
+- **Tool filters.** `--allow` / `--deny` / `--confirm` take tool-name
+  patterns where `*` matches any characters (repeatable). A tool is usable
+  when no `--deny` matches and, if any `--allow` is set, one matches;
+  `--confirm` forces user confirmation for matching tools.
+- **Bearer servers.** `mcp add ... --bearer-stdin` stores the token with the
+  entry; `mcp auth --bearer-stdin|--bearer-file` replaces it.
+- **OAuth servers.** Endpoints are discovered from the protected-resource
+  metadata (RFC 9728, also via the `WWW-Authenticate` challenge of a 401) and
+  authorization-server metadata (RFC 8414); `--oauth-resource` and
+  `--oauth-authorization-server` override discovery. Access tokens refresh
+  automatically (60 s before expiry and once after a 401) when a refresh token
+  and token endpoint are known; `mcp auth --refresh` forces it.
+- **Headless sign-in** (no browser on the host): configure
+  `--headless-endpoint URL` (the server's auth MCP endpoint; `--headless-tool`
+  default `authenticate`, `--headless-code-arg` default `code`). Obtain a
+  one-time code from the provider's connect page in any browser, then run
+  `mcp auth --id ID --code-stdin` (or `--code-file`). VoxLoom calls the tool
+  with `{<code-arg>: <code>}` and stores the access token, refresh token and
+  expiry it returns (in `structuredContent` or as JSON text). A code is
+  single use: after a failure request a new one.
+- **Browser sign-in.** `mcp auth --id ID --browser` (needs
+  `--oauth-client-id`) prints an authorization URL with PKCE S256; sign in,
+  then paste the returned code (or the whole redirect URL) on stdin.
+- **`mcp test`** runs `initialize` and `tools/list` and prints each tool as
+  `read-only`, `write (confirm)` or `denied`. Exit codes: 0 ok; 1 the exchange
+  failed (unauthorized with the `Resource metadata` URL when the server sent
+  one, unreachable, invalid_response, not_authenticated); 2 usage or
+  validation errors; 3 confirmation required. `mcp auth` failures at the
+  remote end also exit 1.
+
 ## Background work and resources
 
 ```text

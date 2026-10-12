@@ -1,0 +1,407 @@
+import type { VoxLoomPaths } from "../config/paths.ts";
+import {
+  MAX_MCP_SERVERS,
+  MCP_SERVER_ID_PATTERN,
+  readSettings,
+  writeSettings,
+  type McpServerConfig,
+  type McpServerInput,
+} from "../config/settings.ts";
+import type { CredentialStore, McpCredential } from "../secrets/credential-store.ts";
+import { McpClient, McpError, type McpFetch, type McpTool, type TokenProvider } from "./client.ts";
+import {
+  buildAuthorizationUrl,
+  credentialTokenProvider,
+  discoverOAuthEndpoints,
+  exchangeAuthorizationCode,
+  headlessCodeExchange,
+  parseAuthorizationInput,
+  refreshStoredCredential,
+  type OAuthHttpOptions,
+} from "./oauth.ts";
+
+export class McpServerError extends Error {
+  constructor(readonly code: "invalid_request" | "not_found" | "already_exists" | "limit_reached" | "unsupported", message: string) {
+    super(message);
+    this.name = "McpServerError";
+  }
+}
+
+export interface McpListedServer {
+  serverId: string;
+  label: string;
+  url: string;
+  transport: "streamable-http";
+  auth: { kind: "none" | "bearer" | "oauth"; headless: boolean; clientId?: string };
+  headerNames: string[];
+  timeoutMs: number;
+  readOnly: boolean;
+  tools?: McpServerConfig["tools"];
+  credentialConfigured: boolean;
+  createdAt: string;
+}
+
+export interface McpTestedTool {
+  name: string;
+  readOnlyHint?: boolean;
+  /** The tool needs user confirmation at run time (matches `tools.confirm`, or write-tier on a read-only server). */
+  confirm: boolean;
+  /** False when `tools.deny` / `tools.allow` exclude it. */
+  allowed: boolean;
+}
+
+export type McpTestResult =
+  | { ok: true; serverInfo: { name: string; version: string } | null; tools: McpTestedTool[] }
+  | {
+    ok: false;
+    serverInfo: null;
+    tools: [];
+    reason: "unauthorized" | "unreachable" | "invalid_response" | "protocol_error" | "tool_error" | "not_authenticated";
+    detail?: string;
+    resourceMetadataUrl?: string;
+  };
+
+export interface McpServiceOptions extends OAuthHttpOptions {}
+
+function assertServerId(serverId: string): void {
+  if (!MCP_SERVER_ID_PATTERN.test(serverId)) throw new McpServerError("invalid_request", "MCP server id is invalid.");
+}
+
+function find(paths: VoxLoomPaths, serverId: string): McpServerConfig {
+  assertServerId(serverId);
+  const config = readSettings(paths).mcpServers.find((item) => item.serverId === serverId);
+  if (config === undefined) throw new McpServerError("not_found", "MCP server not found.");
+  return config;
+}
+
+export function getMcpServer(paths: VoxLoomPaths, serverId: string): McpServerConfig {
+  return find(paths, serverId);
+}
+
+function describe(config: McpServerConfig, store: CredentialStore): McpListedServer {
+  return {
+    serverId: config.serverId,
+    label: config.label,
+    url: config.url,
+    transport: config.transport,
+    auth: {
+      kind: config.auth.kind,
+      headless: config.auth.kind === "oauth" && config.auth.headless !== undefined,
+      ...(config.auth.kind === "oauth" && config.auth.clientId !== undefined ? { clientId: config.auth.clientId } : {}),
+    },
+    headerNames: Object.keys(config.headers ?? {}),
+    timeoutMs: config.timeoutMs,
+    readOnly: config.readOnly,
+    ...(config.tools === undefined ? {} : { tools: config.tools }),
+    credentialConfigured: store.getMcpCredential(config.serverId) !== null,
+    createdAt: config.createdAt,
+  };
+}
+
+/** Never returns tokens: only `credentialConfigured`. */
+export function listMcpServers(paths: VoxLoomPaths, store: CredentialStore): McpListedServer[] {
+  return readSettings(paths).mcpServers.map((config) => describe(config, store));
+}
+
+export interface AddMcpServerInput {
+  serverId: string;
+  label: string;
+  url: string;
+  auth?: McpServerInput["auth"] | undefined;
+  headers?: Record<string, string> | undefined;
+  timeoutMs?: number | undefined;
+  readOnly?: boolean | undefined;
+  tools?: McpServerInput["tools"] | undefined;
+  /** Bearer token to store with the server (kind `bearer` only). */
+  bearerToken?: string | undefined;
+}
+
+export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input: AddMcpServerInput): McpListedServer {
+  assertServerId(input.serverId);
+  const servers = readSettings(paths).mcpServers;
+  if (servers.some((item) => item.serverId === input.serverId)) {
+    throw new McpServerError("already_exists", "MCP server id already exists; remove it first to change its configuration.");
+  }
+  if (servers.length >= MAX_MCP_SERVERS) throw new McpServerError("limit_reached", "Too many MCP servers.");
+  const auth = input.auth ?? { kind: "none" as const };
+  if (input.bearerToken !== undefined && auth.kind !== "bearer") {
+    throw new McpServerError("invalid_request", "A bearer token only applies to --auth bearer.");
+  }
+  const candidate: McpServerInput = {
+    serverId: input.serverId,
+    label: input.label,
+    url: input.url,
+    transport: "streamable-http",
+    auth,
+    ...(input.headers === undefined || Object.keys(input.headers).length === 0 ? {} : { headers: input.headers }),
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
+    ...(input.tools === undefined ? {} : { tools: input.tools }),
+    createdAt: new Date().toISOString(),
+  };
+  const credential: McpCredential | null = input.bearerToken === undefined
+    ? null
+    : { kind: "bearer", accessToken: input.bearerToken };
+  if (credential !== null) {
+    try {
+      store.putMcpCredential(input.serverId, credential); // validates the token shape too
+    } catch (error) {
+      throw new McpServerError("invalid_request", (error as Error).message);
+    }
+  }
+  try {
+    writeSettings(paths, { mcpServers: [...servers, candidate] });
+  } catch (error) {
+    if (credential !== null) store.deleteMcpCredential(input.serverId);
+    throw error;
+  }
+  return describe(find(paths, input.serverId), store);
+}
+
+export function removeMcpServer(paths: VoxLoomPaths, store: CredentialStore, serverId: string): void {
+  find(paths, serverId);
+  const servers = readSettings(paths).mcpServers;
+  const previous = store.getMcpCredential(serverId);
+  store.deleteMcpCredential(serverId);
+  try {
+    writeSettings(paths, { mcpServers: servers.filter((item) => item.serverId !== serverId) });
+  } catch (error) {
+    if (previous !== null) store.putMcpCredential(serverId, previous);
+    throw error;
+  }
+}
+
+/** Store a credential for a configured server; its kind must match the server's `auth.kind`. */
+export function setMcpCredential(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  serverId: string,
+  credential: McpCredential,
+): McpListedServer {
+  const config = find(paths, serverId);
+  if (config.auth.kind === "none") throw new McpServerError("invalid_request", "This MCP server is configured without authentication.");
+  if (config.auth.kind !== credential.kind) {
+    throw new McpServerError("invalid_request", `This MCP server uses ${config.auth.kind} authentication.`);
+  }
+  try {
+    store.putMcpCredential(serverId, credential);
+  } catch (error) {
+    throw new McpServerError("invalid_request", (error as Error).message);
+  }
+  return describe(config, store);
+}
+
+function globToRegExp(pattern: string): RegExp {
+  return new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/gu, "\\$&")).join(".*")}$`, "u");
+}
+
+function matchesAny(patterns: readonly string[] | undefined, name: string): boolean {
+  return patterns?.some((pattern) => globToRegExp(pattern).test(name)) ?? false;
+}
+
+export interface McpToolClassification {
+  /** False when `deny` matches, or an `allow` list exists and nothing in it matches. */
+  allowed: boolean;
+  /** Needs user confirmation at run time. */
+  confirm: boolean;
+  readOnlyHint?: boolean;
+}
+
+/**
+ * Pure policy for one tool. `confirm` when the name matches `tools.confirm`, or the server is `readOnly` and the
+ * tool does not advertise `annotations.readOnlyHint === true` (write-tier default). Patterns allow `*`.
+ */
+export function classifyTool(
+  config: Pick<McpServerConfig, "readOnly" | "tools">,
+  tool: { name: string; annotations?: Record<string, unknown> | undefined },
+): McpToolClassification {
+  const hint = tool.annotations?.readOnlyHint;
+  const readOnlyHint = typeof hint === "boolean" ? hint : undefined;
+  const tools = config.tools;
+  const allowed = !matchesAny(tools?.deny, tool.name)
+    && (tools?.allow === undefined || tools.allow.length === 0 || matchesAny(tools.allow, tool.name));
+  const confirm = matchesAny(tools?.confirm, tool.name) || (config.readOnly && readOnlyHint !== true);
+  return { allowed, confirm, ...(readOnlyHint === undefined ? {} : { readOnlyHint }) };
+}
+
+/** Resolve (and cache) the token endpoint from the configured hints / discovery. */
+function tokenEndpointResolver(config: McpServerConfig, options: McpServiceOptions): () => Promise<string | undefined> {
+  let cached: Promise<string | undefined> | null = null;
+  return () => {
+    cached ??= config.auth.kind !== "oauth"
+      ? Promise.resolve(undefined)
+      : discoverOAuthEndpoints(config.url, {
+        resource: config.auth.resource,
+        authorizationServer: config.auth.authorizationServer,
+      }, options).then((found) => found.tokenEndpoint);
+    return cached;
+  };
+}
+
+export function mcpTokenProvider(
+  store: CredentialStore,
+  config: McpServerConfig,
+  options: McpServiceOptions = {},
+): TokenProvider | undefined {
+  if (config.auth.kind === "none") return undefined;
+  return credentialTokenProvider(store, config.serverId, {
+    ...options,
+    ...(config.auth.kind === "oauth"
+      ? { tokenEndpoint: tokenEndpointResolver(config, options), clientId: config.auth.clientId, resource: config.auth.resource }
+      : {}),
+  });
+}
+
+/** A client for a configured server (the run-mounting step builds on this). */
+export function createMcpClient(
+  store: CredentialStore,
+  config: McpServerConfig,
+  options: McpServiceOptions & { handshake?: "lazy" | "none" } = {},
+): McpClient {
+  return new McpClient({
+    url: config.url,
+    tokenProvider: mcpTokenProvider(store, config, options),
+    headers: config.headers,
+    timeoutMs: config.timeoutMs,
+    handshake: options.handshake ?? "lazy",
+    fetchImpl: options.fetchImpl as McpFetch | undefined,
+  });
+}
+
+function failure(error: unknown): Extract<McpTestResult, { ok: false }> {
+  if (error instanceof McpError) {
+    return {
+      ok: false,
+      serverInfo: null,
+      tools: [],
+      reason: error.code,
+      detail: error.message,
+      ...(error.resourceMetadataUrl === undefined ? {} : { resourceMetadataUrl: error.resourceMetadataUrl }),
+    };
+  }
+  return { ok: false, serverInfo: null, tools: [], reason: "invalid_response", detail: "unexpected failure" };
+}
+
+/** initialize + tools/list against a configured server. */
+export async function testMcpServer(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  serverId: string,
+  options: McpServiceOptions = {},
+): Promise<McpTestResult> {
+  const config = find(paths, serverId);
+  if (config.auth.kind !== "none" && store.getMcpCredential(serverId) === null) {
+    return { ok: false, serverInfo: null, tools: [], reason: "not_authenticated", detail: "No credential stored; run `voxloom mcp auth`." };
+  }
+  const client = createMcpClient(store, config, options);
+  try {
+    const info = await client.initialize();
+    const tools = await client.listTools();
+    return {
+      ok: true,
+      serverInfo: info?.serverInfo ?? null,
+      tools: tools.map((tool) => describeTool(config, tool)),
+    };
+  } catch (error) {
+    return failure(error);
+  } finally {
+    await client.close();
+  }
+}
+
+function describeTool(config: McpServerConfig, tool: McpTool): McpTestedTool {
+  const verdict = classifyTool(config, tool);
+  return {
+    name: tool.name,
+    ...(verdict.readOnlyHint === undefined ? {} : { readOnlyHint: verdict.readOnlyHint }),
+    confirm: verdict.confirm,
+    allowed: verdict.allowed,
+  };
+}
+
+/** Redeem a one-time code on the configured headless endpoint and store the resulting credential. */
+export async function authenticateMcpHeadless(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  serverId: string,
+  code: string,
+  options: McpServiceOptions = {},
+): Promise<McpListedServer> {
+  const config = find(paths, serverId);
+  if (config.auth.kind !== "oauth" || config.auth.headless === undefined) {
+    throw new McpServerError("unsupported", "This MCP server has no headless authentication endpoint (--headless-endpoint).");
+  }
+  const credential = await headlessCodeExchange({
+    endpoint: config.auth.headless.endpoint,
+    tool: config.auth.headless.tool,
+    codeArgument: config.auth.headless.codeArgument,
+    code,
+    headers: config.headers,
+    timeoutMs: config.timeoutMs,
+  }, options);
+  store.putMcpCredential(serverId, credential);
+  return describe(config, store);
+}
+
+/** Force a refresh-token grant now. */
+export async function refreshMcpCredential(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  serverId: string,
+  options: McpServiceOptions = {},
+): Promise<McpListedServer> {
+  const config = find(paths, serverId);
+  if (config.auth.kind !== "oauth") throw new McpServerError("unsupported", "Only OAuth servers have refresh tokens.");
+  const rotated = await refreshStoredCredential(store, serverId, {
+    ...options,
+    tokenEndpoint: tokenEndpointResolver(config, options),
+    clientId: config.auth.clientId,
+    resource: config.auth.resource,
+  });
+  if (rotated === null) throw new McpServerError("invalid_request", "No refresh token is stored; authenticate first.");
+  return describe(config, store);
+}
+
+/** Browser-capable flow: print `url`, then pass the pasted code (or redirect URL) to `finish`. */
+export async function beginMcpBrowserAuth(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  serverId: string,
+  options: McpServiceOptions = {},
+): Promise<{ url: string; finish(pasted: string): Promise<McpListedServer> }> {
+  const config = find(paths, serverId);
+  if (config.auth.kind !== "oauth") throw new McpServerError("unsupported", "Only OAuth servers support browser authentication.");
+  const clientId = config.auth.clientId;
+  if (clientId === undefined) {
+    throw new McpServerError("invalid_request", "Browser authentication needs a client id (--oauth-client-id when adding the server).");
+  }
+  const endpoints = await discoverOAuthEndpoints(config.url, {
+    resource: config.auth.resource,
+    authorizationServer: config.auth.authorizationServer,
+  }, options);
+  if (endpoints.authorizationEndpoint === undefined) {
+    throw new McpServerError("unsupported", "The authorization server publishes no authorization endpoint.");
+  }
+  const scopes = config.auth.scopes ?? endpoints.scopesSupported;
+  const request = buildAuthorizationUrl({
+    authorizationEndpoint: endpoints.authorizationEndpoint,
+    clientId,
+    scopes,
+    resource: endpoints.resource,
+  });
+  return {
+    url: request.url,
+    async finish(pasted: string) {
+      const code = parseAuthorizationInput(pasted, request.state);
+      const credential = await exchangeAuthorizationCode({
+        tokenEndpoint: endpoints.tokenEndpoint,
+        clientId,
+        code,
+        codeVerifier: request.codeVerifier,
+        resource: endpoints.resource,
+      }, options);
+      store.putMcpCredential(serverId, credential);
+      return describe(config, store);
+    },
+  };
+}
