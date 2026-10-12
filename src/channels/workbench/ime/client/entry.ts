@@ -1,11 +1,12 @@
 // Vanilla-DOM port of Aerie's components/web-ime.tsx. The engine
 // (@fly-family/ime-core) and the framework-free controller/adapter/helpers are
 // bundled unmodified from the sibling Aerie checkout; see scripts/build-workbench-ime.ts.
-import { parseImeIndex, PinyinScheme, WubiScheme } from "@fly-family/ime-core";
+import { parseImeIndex, PinyinDictionary, PinyinScheme, SmartPinyinScheme, WubiScheme } from "@fly-family/ime-core";
 import { WebImeAdapter } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/adapter";
 import { caretRect } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/caret-rect";
 import { WebImeController, type WebImeSnapshot } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/controller";
 import { defaultTextInserter, type EditableTarget } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/insert-text";
+import { resolvePinyinDictionary } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/dictionary-storage";
 import { readWebImeMode, writeWebImeMode } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/mode-storage";
 import { placePanel } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/panel-position";
 import { isSlashCommandContext } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/slash-policy";
@@ -13,6 +14,7 @@ import {
 	builtinImePlan,
 	type AppConfig,
 	type BuiltinImeSchemeConfig,
+	type PinyinDictionaryConfig,
 	type WebImeSchemeId,
 } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/types";
 
@@ -21,6 +23,7 @@ const INDEX_FORMAT: Record<WebImeSchemeId, { maxCodeLength: number; lastCodeChar
 	pinyin: { maxCodeLength: 24, lastCodeCharCode: 122 },
 };
 const MAX_INDEX_ATTEMPTS = 3;
+const MAX_DICTIONARY_ATTEMPTS = 3;
 
 /** The Workbench `api()` helper: relative `/ime/...` paths resolve under /api/workbench/v1. */
 export type WorkbenchApi = (path: string, options?: { stream?: boolean }) => Promise<unknown>;
@@ -62,6 +65,10 @@ async function sha256Hex(text: string): Promise<string | null> {
 	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function hex(buffer: ArrayBuffer): string {
+	return Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string): HTMLElementTagNameMap[K] {
 	const node = document.createElement(tag);
 	node.className = className;
@@ -74,6 +81,9 @@ class WorkbenchIme {
 	private attempt = 0;
 	private lastScheme: WebImeSchemeId | null | undefined;
 	private loading: WebImeSchemeId | null = null;
+	private dictionary: PinyinDictionaryConfig | null = null;
+	private dictionaryAttempt = 0;
+	private decoded: PinyinDictionary | null = null;
 	private armed = false;
 	private savedMode = "";
 	private frame = 0;
@@ -96,6 +106,8 @@ class WorkbenchIme {
 		if (plan.schemes.length === 0) return false; // mode off: nothing is attached or shown
 		this.adapter.attach();
 		this.schemes = plan.schemes;
+		// Chosen once at boot (the stored choice applies at the next launch).
+		this.dictionary = resolvePinyinDictionary(plan);
 		this.controller.arm(plan.schemes.map((scheme) => scheme.id), plan.startActive, readWebImeMode());
 		this.armed = true;
 		this.savedMode = JSON.stringify(this.controller.mode);
@@ -132,8 +144,30 @@ class WorkbenchIme {
 	private loadIndex(): void {
 		const schemeId = this.snapshot?.scheme;
 		const spec = this.schemes.find((scheme) => scheme.id === schemeId);
-		if (!schemeId || !spec || this.controller.hasScheme || this.attempt >= MAX_INDEX_ATTEMPTS) return;
+		if (!schemeId || !spec || this.controller.hasScheme) return;
 		if (this.loading === schemeId) return;
+		// Smart pinyin over the v2 dictionary; three failures fall back to the v1 text index.
+		if (schemeId === "pinyin" && this.dictionary && this.dictionaryAttempt < MAX_DICTIONARY_ATTEMPTS) {
+			const cached = this.decoded;
+			if (cached) {
+				this.controller.setScheme(new SmartPinyinScheme(cached));
+				return;
+			}
+			this.loading = schemeId;
+			void this.fetchDictionary(this.dictionary).then((decoded) => {
+				this.loading = null;
+				this.decoded = decoded;
+				if (this.snapshot?.scheme !== schemeId || this.controller.hasScheme) return;
+				this.controller.setScheme(new SmartPinyinScheme(decoded));
+			}).catch(() => {
+				this.loading = null;
+				this.dictionaryAttempt += 1;
+				if (this.snapshot?.scheme !== schemeId) return;
+				this.loadIndex();
+			});
+			return;
+		}
+		if (this.attempt >= MAX_INDEX_ATTEMPTS) return;
 		this.loading = schemeId;
 		void this.fetchIndex(schemeId, spec.index_sha256).then((text) => {
 			this.loading = null;
@@ -146,6 +180,31 @@ class WorkbenchIme {
 			this.attempt += 1;
 			this.loadIndex();
 		});
+	}
+
+	/** The digest header is always required; the bytes are re-hashed whenever SubtleCrypto exists. */
+	private async fetchDictionary(spec: PinyinDictionaryConfig): Promise<PinyinDictionary> {
+		// Not through api(): that helper fetches with cache "no-store", which would re-download
+		// the ~28 MB dictionary on every page load. The URL carries ?sha256=, so the default
+		// cache mode is safe; auth mirrors api() (same-origin cookie, or the operator bearer token).
+		const headers: Record<string, string> = {};
+		try {
+			const token = window.localStorage.getItem("voxloom.workbench.token");
+			if (token) headers.Authorization = `Bearer ${token}`;
+		} catch {
+			// No storage: the cookie session still authenticates an account.
+		}
+		const response = await fetch(`/api/workbench/v1/ime/dictionary/${spec.id}?sha256=${spec.sha256}`, {
+			credentials: "same-origin",
+			cache: "default",
+			headers,
+		});
+		if (!response.ok) throw new Error("dictionary unavailable");
+		if (response.headers.get("x-voxloom-ime-sha256") !== spec.sha256) throw new Error("dictionary digest mismatch");
+		const bytes = new Uint8Array(await response.arrayBuffer());
+		const subtle = globalThis.crypto?.subtle;
+		if (subtle && hex(await subtle.digest("SHA-256", bytes)) !== spec.sha256) throw new Error("dictionary digest mismatch");
+		return PinyinDictionary.decode(bytes);
 	}
 
 	private async fetchIndex(schemeId: WebImeSchemeId, expected: string): Promise<string> {
@@ -177,7 +236,7 @@ class WorkbenchIme {
 			document.body.append(this.panel);
 		}
 		const label = el("span", "wb-ime-muted");
-		label.textContent = `${snapshot.scheme === "pinyin" ? "拼音" : "五笔"} ${snapshot.preedit}`;
+		label.textContent = `${snapshot.scheme === "pinyin" ? "拼音" : "五笔"} ${snapshot.segmentedPreedit || snapshot.preedit}`;
 		const list = el("ol", "wb-ime-list");
 		snapshot.candidates.forEach((candidate, index) => {
 			const item = document.createElement("li");

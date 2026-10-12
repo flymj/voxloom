@@ -8,10 +8,13 @@ import { WorkbenchAdapter } from "../src/channels/workbench/adapter.ts";
 import { WORKBENCH_HTML, WORKBENCH_IME_JS, WORKBENCH_JS } from "../src/channels/workbench/assets.ts";
 import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
 import {
+  DEFAULT_WORKBENCH_PINYIN_DICTIONARY,
+  loadWorkbenchPinyinDictionaryInfo,
   parseWorkbenchBuiltinIme,
+  parseWorkbenchPinyinDictionary,
   workbenchImeConfig,
 } from "../src/channels/workbench/ime/builtin-ime.ts";
-import { WORKBENCH_IME_INDEX_PATHS } from "../src/channels/workbench/ime/indexes.ts";
+import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "../src/channels/workbench/ime/indexes.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -22,12 +25,24 @@ import { checkWorkbenchImeBundle } from "../scripts/build-workbench-ime.ts";
 const PINYIN_SHA256 = "ef6dc7badce4c847fc0a6aab3f669c0d345ea281a8c328b7b392f7696fe4589b";
 const WUBI_SHA256 = "8e413135247c59c4d2725856cda4837fd5f148f7e5c7611815fac2ec70533885";
 
+// Same pinned dictionaries as aerie packaging/pinyin-ice and packaging/pinyin.
+const DICTIONARIES = {
+  "rime-ice": { sha256: "a7742bf4d7b2033c93f5d052dabf09fd069939b042ba7cabb1b97af30a04aef6", bytes: 28_189_384 },
+  "rime-pinyin-simp": { sha256: "8f123aad877c25087ab824d861fffdaa5790dadf60037c50b595b91eb18e2022", bytes: 1_452_496 },
+} as const;
+const dictionaryEntries = (base: string) => (["rime-ice", "rime-pinyin-simp"] as const).map((id) => ({
+  id, ...DICTIONARIES[id], url: `${base}/ime/dictionary/${id}?sha256=${DICTIONARIES[id].sha256}`,
+}));
+
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function listening(builtinIme?: "on" | "off" | "pinyin" | "wubi86") {
+async function listening(
+  builtinIme?: "on" | "off" | "pinyin" | "wubi86",
+  pinyinDictionary?: "rime-ice" | "rime-pinyin-simp",
+) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-workbench-ime-"));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
@@ -41,6 +56,7 @@ async function listening(builtinIme?: "on" | "off" | "pinyin" | "wubi86") {
     registry,
     workspaces,
     ...(builtinIme === undefined ? {} : { builtinIme }),
+    ...(pinyinDictionary === undefined ? {} : { pinyinDictionary }),
   });
   await adapter.connect(connection);
   cleanups.push(async () => {
@@ -71,6 +87,8 @@ test("IME config and dictionaries are served with matching sha256, caching and a
         { id: "pinyin", index_sha256: PINYIN_SHA256 },
         { id: "wubi86", index_sha256: WUBI_SHA256 },
       ],
+      pinyin_dictionaries: dictionaryEntries("/api/workbench/v1"),
+      pinyin_dictionary_default: "rime-ice",
     },
   });
   for (const scheme of config.builtin_ime.schemes) {
@@ -84,6 +102,55 @@ test("IME config and dictionaries are served with matching sha256, caching and a
   }
   expect((await fetch(`${base}/index/unknown`, { headers })).status).toBe(404);
   expect((await fetch(`${base}/index/..%2Fconfig`, { headers })).status).toBe(404);
+});
+
+test("pinyin dictionaries need auth, 404 when unknown or disabled, and carry digest, caching, HEAD and 304", async () => {
+  const { origin, headers } = await listening("on");
+  const base = `${origin}/api/workbench/v1/ime/dictionary`;
+  const simp = DICTIONARIES["rime-pinyin-simp"];
+  expect((await fetch(`${base}/rime-pinyin-simp`)).status).toBe(401);
+  expect((await fetch(`${base}/rime-pinyin-simp`, { method: "HEAD" })).status).toBe(401);
+  expect((await fetch(`${base}/unknown`, { headers })).status).toBe(404);
+  expect((await fetch(`${base}/..%2Fconfig`, { headers })).status).toBe(404);
+  expect((await fetch(`${base}/rime-pinyin-simp`, { method: "POST", headers })).status).toBe(405);
+
+  const response = await fetch(`${base}/rime-pinyin-simp?sha256=${simp.sha256}`, { headers });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("application/octet-stream");
+  expect(response.headers.get("content-length")).toBe(String(simp.bytes));
+  expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+  expect(response.headers.get("x-voxloom-ime-sha256")).toBe(simp.sha256);
+  expect(response.headers.get("etag")).toBe(`"${simp.sha256}"`);
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  const body = new Uint8Array(await response.arrayBuffer());
+  expect(body.byteLength).toBe(simp.bytes);
+  expect(createHash("sha256").update(body).digest("hex")).toBe(simp.sha256);
+
+  const head = await fetch(`${base}/rime-pinyin-simp`, { method: "HEAD", headers });
+  expect(head.status).toBe(200);
+  expect(head.headers.get("x-voxloom-ime-sha256")).toBe(simp.sha256);
+  expect((await head.arrayBuffer()).byteLength).toBe(0);
+
+  const cached = await fetch(`${base}/rime-pinyin-simp`, { headers: { ...headers, "if-none-match": `"${simp.sha256}"` } });
+  expect(cached.status).toBe(304);
+  expect(cached.headers.get("etag")).toBe(`"${simp.sha256}"`);
+  expect((await fetch(`${base}/rime-pinyin-simp`, { headers: { ...headers, "if-none-match": '"other"' } })).status).toBe(200);
+
+  const wubi = await listening("wubi86");
+  expect((await fetch(`${wubi.origin}/api/workbench/v1/ime/dictionary/rime-ice`, { headers: wubi.headers })).status).toBe(404);
+  const off = await listening("off");
+  expect((await fetch(`${off.origin}/api/workbench/v1/ime/dictionary/rime-ice`, { headers: off.headers })).status).toBe(404);
+});
+
+test("the configured default dictionary is advertised and every pinyin shape carries the list", async () => {
+  const simp = await listening("on", "rime-pinyin-simp");
+  const config = await (await fetch(`${simp.origin}/api/workbench/v1/ime/config`, { headers: simp.headers })).json() as any;
+  expect(config.builtin_ime.pinyin_dictionary_default).toBe("rime-pinyin-simp");
+  expect(config.builtin_ime.pinyin_dictionaries).toEqual(dictionaryEntries("/api/workbench/v1"));
+  expect((await workbenchImeConfig("pinyin", "/x")).builtin_ime).toMatchObject({
+    pinyin_dictionaries: dictionaryEntries("/x"), pinyin_dictionary_default: "rime-ice",
+  });
+  expect(await workbenchImeConfig("wubi86", "/x")).not.toHaveProperty("builtin_ime.pinyin_dictionaries");
 });
 
 test("IME mode off serves an off config and no dictionary; single modes expose one scheme", async () => {
@@ -110,6 +177,23 @@ test("mode parsing follows aerie: default on, off disables, junk is rejected", (
   expect(parseWorkbenchBuiltinIme({ VOXLOOM_WORKBENCH_BUILTIN_IME: " OFF " })).toBe("off");
   expect(parseWorkbenchBuiltinIme({ VOXLOOM_WORKBENCH_BUILTIN_IME: "wubi86" })).toBe("wubi86");
   expect(() => parseWorkbenchBuiltinIme({ VOXLOOM_WORKBENCH_BUILTIN_IME: "maybe" })).toThrow(/on, off, pinyin, wubi86/);
+});
+
+test("dictionary parsing: default rime-ice, known ids accepted, junk is rejected", () => {
+  expect(DEFAULT_WORKBENCH_PINYIN_DICTIONARY).toBe("rime-ice");
+  expect(parseWorkbenchPinyinDictionary({})).toBe("rime-ice");
+  expect(parseWorkbenchPinyinDictionary({ VOXLOOM_WORKBENCH_PINYIN_DICTIONARY: " RIME-PINYIN-SIMP " })).toBe("rime-pinyin-simp");
+  expect(() => parseWorkbenchPinyinDictionary({ VOXLOOM_WORKBENCH_PINYIN_DICTIONARY: "other" }))
+    .toThrow(/rime-ice, rime-pinyin-simp/);
+});
+
+test("embedded v2 dictionaries are the pinned digests and sizes", async () => {
+  for (const id of ["rime-ice", "rime-pinyin-simp"] as const) {
+    expect(await loadWorkbenchPinyinDictionaryInfo(id)).toEqual(DICTIONARIES[id]);
+    const bytes = readFileSync(WORKBENCH_PINYIN_DICTIONARY_PATHS[id]);
+    expect(bytes.byteLength).toBe(DICTIONARIES[id].bytes);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(DICTIONARIES[id].sha256);
+  }
 });
 
 test("embedded dictionaries are the digests aerie pins, and the page loads the bundle", async () => {

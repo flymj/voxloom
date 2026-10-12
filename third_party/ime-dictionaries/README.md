@@ -1,15 +1,22 @@
 # Built-in IME dictionaries
 
-The Web workbench's built-in input method embeds two dictionary indexes in the
-compiled `voxloom` binary. Their canonical copies, generators and pinned
+The Web workbench's built-in input method embeds its dictionaries in the
+compiled `voxloom` binary: the v2 smart-pinyin dictionaries and the v1 text indexes. Their canonical copies, generators and pinned
 sources live in the sibling Aerie checkout (`aerie/packaging/pinyin` and
 `aerie/packaging/wubi`); the notices and licenses are copied here so that
 they ship with VoxLoom.
 
 | Index | Upstream | License |
 |---|---|---|
-| `pinyin.index` | `rime/rime-pinyin-simp` (`pinyin/SOURCE.json`) | Apache License 2.0 (`pinyin/LICENSE-Apache-2.0.txt`) |
+| `pinyin-ice/pinyin.dict` (default) | `iDvel/rime-ice` (`pinyin-ice/SOURCE.dict.json`, `dict.manifest.json`) | GNU GPL v3.0 (`pinyin-ice/LICENSE-GPL-3.0.txt`, `NOTICE.md`) |
+| `pinyin/pinyin.dict` (selectable) | `rime/rime-pinyin-simp` (`pinyin/SOURCE.dict.json`, `dict.manifest.json`) | Apache License 2.0 (`pinyin/LICENSE-Apache-2.0.txt`) |
+| `pinyin.index` (v1 fallback) | `rime/rime-pinyin-simp` (`pinyin/SOURCE.json`) | Apache License 2.0 (`pinyin/LICENSE-Apache-2.0.txt`) |
 | `wubi86.index` | `rime/rime-wubi` (`wubi/SOURCE.json`) | GNU LGPL v3.0 (`wubi/LICENSE-LGPL-3.0.txt`) |
 
-The indexes are data only. Set `VOXLOOM_WORKBENCH_BUILTIN_IME=off` to disable
+The smart-pinyin dictionary is served at
+`/api/workbench/v1/ime/dictionary/<id>` (`rime-ice` or `rime-pinyin-simp`; same
+authorization as the index routes) and `VOXLOOM_WORKBENCH_PINYIN_DICTIONARY`
+picks the default (`rime-ice`). A person's own choice is read from the browser's
+localStorage key shared with aerie-web and applies at the next launch. The
+indexes and dictionaries are data only. Set `VOXLOOM_WORKBENCH_BUILTIN_IME=off` to disable
 the built-in input method; the dictionaries are then never served.

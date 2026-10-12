@@ -1,0 +1,41 @@
+{
+  "schema_version": "aerie.pinyin-dict-source.v2",
+  "dictionary": {
+    "id": "rime-pinyin-simp",
+    "title": "rime-pinyin-simp",
+    "license": "Apache-2.0",
+    "license_file": "LICENSE-Apache-2.0.txt"
+  },
+  "upstream": {
+    "name": "rime/rime-pinyin-simp",
+    "url": "https://github.com/rime/rime-pinyin-simp",
+    "revision": "0c6861ef7420ee780270ca6d993d18d4101049d0"
+  },
+  "inputs": [
+    {
+      "path": "pinyin_simp.dict.yaml",
+      "sha256": "e341598343a0f0f2035bb1aafc34a7f3bb7887deeecb3f60796262aaa2983e6b",
+      "default_weight": 0,
+      "name": "pinyin_simp",
+      "version": "0.1",
+      "entries": 65125,
+      "skipped": {
+        "malformed": 0,
+        "invalidCode": 0,
+        "invalidWeight": 0
+      }
+    }
+  ],
+  "generator": {
+    "path": "scripts/ime/build-pinyin-dict.ts",
+    "command": "bun scripts/ime/build-pinyin-dict.ts --manifest packaging/pinyin/dict.manifest.json --source-root <checkout of upstream at revision> --expect-sha256 8f123aad877c25087ab824d861fffdaa5790dadf60037c50b595b91eb18e2022"
+  },
+  "output": {
+    "path": "pinyin.dict",
+    "format": "aerie.pinyin-dict.v2",
+    "sha256": "8f123aad877c25087ab824d861fffdaa5790dadf60037c50b595b91eb18e2022",
+    "bytes": 1452496,
+    "entries": 65125,
+    "syllables": 415
+  }
+}
