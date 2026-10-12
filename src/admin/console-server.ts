@@ -717,7 +717,7 @@ export async function startAdminConsole(options: {
   let stopServer: (() => Promise<void>) | null = null;
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
-    ...(options.accountWorker === true ? { sources: { paths: options.paths, credentials } } : {}),
+    sources: { paths: options.paths, credentials },
   };
   try {
     if (accountContext.worker) {
@@ -1318,6 +1318,9 @@ async function handleRequest(
       // User-added KB MCP sources live in the account; the root console never serves them.
       const sourcesResponse = await handleKnowledgeSourcesRequest(request, accounts.sources);
       if (sourcesResponse !== null) return sourcesResponse;
+    }
+    // Both the operator and account workers list their own authorized knowledge.
+    if (accounts.sources !== undefined) {
       const visibleResponse = await handleKnowledgeVisibleRequest(request, accounts.sources);
       if (visibleResponse !== null) return visibleResponse;
     }

@@ -187,14 +187,16 @@ describe("navigation convergence", () => {
     for (const [key, target, name] of expected) { h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); }
   });
 
-  test("operator: four primary destinations; complete secondary coverage of 用户与授权 and 运行与健康", async () => {
+  test("operator: four primary destinations; complete secondary coverage including platform knowledge", async () => {
     const h = await operatorHarness(path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : undefined);
     expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["用户与授权", "供给", "群接入", "运行与健康"]);
     expect(h.root.querySelectorAll("button").some(node => node.textContent === "我的账号")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     const found: string[] = [];
     for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["平台 Agent", "access/agents", "accessAgents"]]],
-      ["运行与健康", [["需要处理", "health", "healthExceptions"], ["运行记录", "health/runs", "healthRuns"], ["诊断", "health/diagnostics", "healthDiagnostics"], ["定时任务", "health/schedules", "healthSchedules"], ["主动广播", "health/announcements", "healthAnnouncements"]]]] as const) {
+      ["运行与健康", [["需要处理", "health", "healthExceptions"], ["运行记录", "health/runs", "healthRuns"], ["诊断", "health/diagnostics", "healthDiagnostics"], ["定时任务", "health/schedules", "healthSchedules"], ["主动广播", "health/announcements", "healthAnnouncements"]]],
+      ["供给", [["平台供给", "supply", "provisions"], ["知识库", "supply/knowledge", "platformKnowledge"]]],
+      ["群接入", [["会话管理", "rooms", "installations"], ["帐号接入概览", "rooms/inbox", "rooms"]]]] as const) {
       h.button(label).click(); await tick();
       const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === label + "视图")!;
       expect(subnav).toBeTruthy();
@@ -204,12 +206,7 @@ describe("navigation convergence", () => {
         expect(h.button(label).getAttribute("aria-current")).toBe("page");
       }
     }
-    // 供给 and 群接入 are single pages: no secondary navigation, one feature each.
-    for (const [label, target, key] of [["供给", "supply", "provisions"], ["群接入", "rooms", "rooms"]] as const) {
-      h.button(label).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]);
-      expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === label + "视图")).toBe(false); found.push(key);
-    }
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(10);
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(12);
   });
 
   test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#platform/user-groups", "#accounts", "#groups", "#provisions"])("personal %s is denied before platform reads", async hash => {
