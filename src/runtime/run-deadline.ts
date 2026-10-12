@@ -4,9 +4,9 @@ export function runDeadline(maxWallSeconds: number | null, cap: number | null = 
   return own === null ? cap : cap === null ? own : Math.min(own, cap);
 }
 
-/** The current Runtime personal-tools hook requires a safe integer, even though its backend supports no deadline. */
-export function personalToolsDeadline(deadlineAt: number | null): number {
-  return deadlineAt ?? Number.MAX_SAFE_INTEGER;
+/** The canonical Runtime accepts null as an unlimited personal-tools deadline. */
+export function personalToolsDeadline(deadlineAt: number | null): number | null {
+  return deadlineAt;
 }
 
 /** An absent deadline adds no timer; finite deadlines re-arm safely beyond the platform timer range. */

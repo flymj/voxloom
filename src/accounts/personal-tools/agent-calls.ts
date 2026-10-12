@@ -19,8 +19,8 @@ import { PersonalCollaborationError, type AgentCallRecord, type MessagePart, typ
 
 export interface CallableAgent {
   ownerAccountId: string; agentId: string; revision: number; name: string; summary: string;
-  /** Target's single-run time limit (definition value or the 300 s default). */
-  maxTaskRuntimeSeconds: number;
+  /** Target's single-run time limit; null means unlimited. */
+  maxTaskRuntimeSeconds: number | null;
   /** Absent means "local" (a personal Agent run as a child task). */
   kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer";
   /** Team role view (design 2026-10-08 §2.2): present only for a coordinator's team members; shown by agent_call.list. */
