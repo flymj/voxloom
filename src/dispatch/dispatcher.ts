@@ -1,3 +1,4 @@
+import { isPublicReadIntent, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
@@ -149,7 +150,7 @@ function resolveMaxConcurrentInbox(
   return Math.min(MAX_DISPATCH_CONCURRENCY, raw);
 }
 
-export interface RuntimePort extends UnifiedIntakePort {
+export interface RuntimePort extends UnifiedIntakePort, ChannelIntentCompletion {
   prepareForegroundReplay?(inboxId: string, currentForgetEpoch?: number,
     memory?: import("../knowledge/memory-profile.ts").ForegroundMemoryPort): Promise<import("../storage/registry.ts").InboxRunAdmission | null>;
   supportsImageInput?(modelId: string): Promise<boolean>;
@@ -648,9 +649,23 @@ export class Dispatcher {
         return;
       }
 
-      // Identity routing also supersedes legacy foreground replay. A persisted
-      // coding admission cannot reopen the old tool surface for a DingTalk guest.
-      if (this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event)) {
+      const channelConversation = this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event);
+      const ingressConnection = channelConversation ? this.#registry.getConnection(event.connectionId) : null;
+      const channelAgent = channelConversation ? this.#registry.resolveInstallationAgent(installation) : null;
+      const trustedChannel = channelConversation && installation.enabled && channelAgent?.enabled === true
+        && ingressConnection?.enabled === true && event.recipientClientId === ingressConnection.clientId
+        && (event.recipientRobotCode === undefined || event.recipientRobotCode === ingressConnection.robotCode);
+      const intentWorkspace = trustedChannel ? this.#workspaces?.open(installation) : undefined;
+      const publicReadConversation = trustedChannel && await isPublicReadIntent(this.#runtime, {
+        inboxId: inbox.inboxId,
+        modelId: channelAgent!.modelId,
+        message: event.text,
+        context: recentConversationContext(intentWorkspace, this.#pathPolicy(installation), inbox.inboxId,
+          intentWorkspace?.memory().learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId }).messages),
+      });
+      // Classify the requested operation independently of the installation mode.
+      // The public route has only shared read authority; personal actions retain identity checks.
+      if (channelConversation && !publicReadConversation) {
         const channelAgent = this.#registry.resolveInstallationAgent(installation);
         if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
           this.#registry.completeInbox(inbox.inboxId);
@@ -668,14 +683,14 @@ export class Dispatcher {
       // installation disabled, no streaming) still leaves them submitted.
       const replayPort = replayStore === undefined ? undefined
         : new ForegroundMemoryInjection(replayStore.memoryInjections(), planForegroundMemory({ entries: [], retrieval: [], senderId: event.senderId, now }));
-      const admission = await this.#runtime.prepareForegroundReplay?.(inbox.inboxId, replayEpoch, replayPort) ?? null;
+      const admission = publicReadConversation ? null : await this.#runtime.prepareForegroundReplay?.(inbox.inboxId, replayEpoch, replayPort) ?? null;
       const agent = admission === null ? this.#registry.resolveInstallationAgent(installation)
         : this.#registry.getAgentRevision(admission.agentId, admission.agentRevision);
       if (!installation.enabled || agent === null || !agent.enabled) {
         this.#registry.completeInbox(inbox.inboxId);
         return;
       }
-      if (installation.taskMode === "private_task" && admission === null) {
+      if (!publicReadConversation && installation.taskMode === "private_task" && admission === null) {
         await this.#handlePrivateTaskInbox(inbox, installation, agent, now);
         return;
       }
@@ -845,7 +860,7 @@ export class Dispatcher {
       // A clarification reply belongs to the suspended foreground Run. A new
       // intake can mistake the short answer for a different coding task.
       const hasPendingForegroundQuestion = roomPrompt === null && (await this.#runtime.hasPendingQuestion?.(
-        conversationSessionScopeId(installation.installationId, event.senderId),
+        conversationSessionScopeId(installation.installationId, event.senderId) + (publicReadConversation ? ":public-read" : ""),
         inbox.inboxId,
         // L3: a pre-forget session's pending question no longer counts.
         workspace?.memory().forgetEpoch(),
@@ -856,7 +871,7 @@ export class Dispatcher {
           (event.attachments ?? []).length === 0
         ? []
         : inboundAttachments;
-      if (admission === null && event.provider !== "chat" && agent.capabilityPacks.includes("coding") && !hasPendingForegroundQuestion) {
+      if (!publicReadConversation && admission === null && event.provider !== "chat" && agent.capabilityPacks.includes("coding") && !hasPendingForegroundQuestion) {
         if (this.#intake === null) {
           throw new Error("coding-capable intake requires installation workspaces");
         }
@@ -1210,17 +1225,21 @@ export class Dispatcher {
           : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
         const authority = conversationRunAuthority({
           localExecutionDisabled: this.#localExecutionDisabled,
-          hasCoding: event.provider !== "chat" && agent.capabilityPacks.includes("coding") && installation.repositoryBindings.length <= 1,
+          hasCoding: !publicReadConversation && event.provider !== "chat" && agent.capabilityPacks.includes("coding") && installation.repositoryBindings.length <= 1,
           codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
             ? codingWorkspace.rootPath
             : null,
         });
+        const publicRepositories = publicReadConversation ? installation.repositoryBindings.flatMap(binding => {
+          const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
+          return repository?.enabled ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: "read_only" as const }] : [];
+        }) : [];
         // Unbound conversation with a coding Agent: its configured working directories are the run scope.
         let agentWorkspaceScope: AgentWorkspaceRunScope | null = null;
         if (
           this.#paths !== undefined && codingWorkspace === null && installation.repositoryBindings.length === 0 &&
           event.provider !== "chat" && agent.kind === "local" && agent.capabilityPacks.includes("coding") &&
-          !this.#localExecutionDisabled
+          !this.#localExecutionDisabled && !publicReadConversation
         ) {
           try {
             const decision = workspaceWriteDecision(this.#paths);
@@ -1246,7 +1265,7 @@ export class Dispatcher {
               {
                 correlationId: inbox.inboxId,
                 ...(pluginResources === undefined ? {} : { pluginResources }),
-                ...(chatPushIntent !== null ? {
+                ...(publicReadConversation ? {} : chatPushIntent !== null ? {
                   hostGrant: {
                     source: "conversation" as const,
                     sourceId: inbox.inboxId,
@@ -1277,7 +1296,7 @@ export class Dispatcher {
                 sessionScopeId: conversationSessionScopeId(
                   installation.installationId,
                   event.senderId,
-                ),
+                ) + (publicReadConversation ? ":public-read" : ""),
                 workspaceId: installation.workspaceId,
                 instructionRevision: agent.revision,
                 agentId: agent.agentId,
@@ -1287,7 +1306,7 @@ export class Dispatcher {
                 },
                 // A push-intent turn carries no Agent Skills, knowledge bases or web access.
                 skills: chatPushIntent === null ? agent.skills : [],
-                requestedCapabilities: agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
+                requestedCapabilities: publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
                 ...(agentWorkspaceScope !== null ? {
                   repositoryRoot: agentWorkspaceScope.repositoryRoot,
                   defaultRepositoryId: agentWorkspaceScope.defaultRepositoryId,
@@ -1300,9 +1319,13 @@ export class Dispatcher {
                     defaultRepositoryId: codingWorkspace.codingWorkspaceId,
                     repositories: [{ repositoryId: codingWorkspace.codingWorkspaceId, rootPath: codingWorkspace.rootPath, accessMode: "read_only" as const }],
                   } : {}),
+                ...(publicReadConversation ? {
+                  ...(publicRepositories.length ? { repositoryRoot: publicRepositories[0]!.rootPath, defaultRepositoryId: publicRepositories[0]!.repositoryId, repositories: publicRepositories } : {}),
+                } : {}),
                 instructions:
                   [
                     agent.instructions,
+                    ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，请说明需在已授权的私有任务中执行。不要将普通知识或代码问题引导到帐号绑定。"] : []),
                     ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
                     ...this.#workbenchInstructions(event, agent),
                     ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
