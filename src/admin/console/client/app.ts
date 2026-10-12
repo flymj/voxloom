@@ -826,6 +826,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       editorUI?.dispose(); editorUI = null;
       const activeList = () => current(epoch) && listUI === list && route(currentHash).page === "list";
       const list = createAgentList(filters, {
+        knowledge: async path => { if (!activeList()) throw staleScope(); const result = await request(path); if (!activeList()) throw staleScope(); return result; },
         ...(audience === "operator" ? { title: "平台 Agent", remove: (target: AgentRecord) => { if (activeList()) void removeAgent(target); } } : {}),
         create: () => { if (activeList()) void navigate("#agents/new"); },
         reload: () => { if (activeList()) void reloadList(); },

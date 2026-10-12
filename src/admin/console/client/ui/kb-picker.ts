@@ -104,3 +104,18 @@ export function createKbPicker(kbs: readonly VisibleKb[], initial: readonly stri
     setBusy(next) { if (busy === next) return; busy = next; render(); },
   };
 }
+
+/** Resolve labels without displaying opaque refs or letting a late read reach another view. */
+export function renderKbNames(node: HTMLElement, refs: readonly string[], request: (path: string) => Promise<unknown>, current: () => boolean): void {
+  node.textContent = refs.length ? "正在读取知识库名称…" : "未关联";
+  if (!refs.length) return;
+  void request("/knowledge/visible").then(value => {
+    if (!current() || !node.isConnected) return;
+    const rows = parseVisibleKbs(value);
+    if (!rows) throw new Error("invalid catalog");
+    const names = new Map(rows.map(row => [row.ref, row.name]));
+    node.textContent = refs.map((ref, index) => names.get(ref) ?? "未列出知识库 " + (index + 1)).join("、");
+  }).catch(() => {
+    if (current() && node.isConnected) node.textContent = "已绑定 " + refs.length + " 个知识库（名称暂不可用）";
+  });
+}
