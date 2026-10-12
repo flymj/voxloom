@@ -88,6 +88,7 @@ import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
+import { createMcpMountHost, type McpMountHost } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
 import { handleKnowledgeVisibleRequest, listVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
@@ -719,6 +720,8 @@ export async function startAdminConsole(options: {
   const dedicatedVerifiers = new Map(poolUserIds.map((userId) => [userId, createDedicatedBoundaryVerifier({ adminRoot: options.paths.root, userId, userIds: () => poolUserIds })]));
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
+  // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
+  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials });
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     sources: { paths: options.paths, credentials },
@@ -772,7 +775,7 @@ export async function startAdminConsole(options: {
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
-        execution: { paths: options.paths,
+        execution: { paths: options.paths, mcp: mcpMount,
           knowledge: input => preparePersonalKnowledge({ ...input, platformPaths: options.paths,
             platformChannel: () => {
               if (input.source.provider !== "dingtalk") return null;
@@ -1039,6 +1042,7 @@ export async function startAdminConsole(options: {
         await scheduleHost?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
+        await mcpMount.close().catch(() => {});
         await accountContext.a2a?.close(); // stop projecting before the service goes away: a failing poll would mark the task failed
         await personalService?.drain().catch(() => {});
         personalService?.close();
@@ -1059,6 +1063,7 @@ export async function startAdminConsole(options: {
     await scheduleHost?.stop();
     executorLink?.stop();
     stopDedicatedLinks();
+    await mcpMount.close().catch(() => {});
     await accountContext.a2a?.close();
     await personalService?.drain().catch(() => {});
     personalService?.close();

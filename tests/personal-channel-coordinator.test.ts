@@ -1149,3 +1149,101 @@ test("two privately delivered group questions never pick the newest task implici
   expect(f.ledger.getIntake(dm)).toMatchObject({ outcome: "rejected", reason: "private_reply_ambiguous" });
   expect(w.admitted).toHaveLength(2);
 }, 60_000);
+
+describe("write-tier MCP confirmation by DingTalk reply", () => {
+  const WAITING = "上一个任务正在等你在 Console 确认一项操作。发送“取消”可以终止它。";
+  /** The real approval store behind a task parked in waiting_for_approval; the service's own status is stubbed like the approval notice test. */
+  async function parked(conversation: Partial<SubmitIntakeInput> = {}) {
+    const { McpApprovals } = await import("../src/accounts/personal-tools/mcp-approvals.ts");
+    const { mcpConfirmationGroupSafeText, mcpConfirmationText } = await import("../src/accounts/personal-tools/channel-messages.ts");
+    const f = await fixture({ "MARK-H": "hold" });
+    const w = watched(f);
+    const approvals = new McpApprovals();
+    let created: ReturnType<InstanceType<typeof McpApprovals>["create"]> | null = null;
+    const tasks = {
+      ...w.tasks,
+      channelTaskOutcome: async (u: string, id: string) => {
+        const outcome = await w.tasks.channelTaskOutcome(u, id);
+        const pending = approvals.firstPending(u, id);
+        if (pending === null) return outcome;
+        return { ...outcome, status: "waiting_for_approval" as const, mcpConfirmation: { approvalId: pending.approvalId, agentName: pending.agentName,
+          serverId: pending.serverId, tool: pending.tool, argsSummary: pending.argsSummary, code: pending.code, minutes: 4 } };
+      },
+      decideMcpConfirmation: async (u: string, id: string, code: string, decision: "approve" | "reject") => approvals.decideByCode(u, id, code, decision) !== null,
+    };
+    const c = fresh(f.ports({ tasks: tasks as never }));
+    const first = f.submit("MARK-H", conversation);
+    await f.pump(c, settled(f, first));
+    const requestId = f.ledger.getIntake(first)!.requestId!;
+    created = approvals.create({ userId: U1, requestId, agentName: "Assistant", serverId: "quotes", tool: "submit_order", argsSummary: '{"symbol":"AAPL"}' });
+    const text = mcpConfirmationText({ agentName: "Assistant", serverId: "quotes", tool: "submit_order", argsSummary: '{"symbol":"AAPL"}', code: created.view.code, minutes: 4 });
+    return { f, c, first, requestId, approvals, created, text, safe: mcpConfirmationGroupSafeText(requestId.slice(0, 8)) };
+  }
+
+  test("direct: the exact confirmation text goes to the requester; 确认 <code> approves and is acknowledged", async () => {
+    const p = await parked();
+    await p.f.pump(p.c, () => p.f.deliveries(p.first).some((d) => d.dedupeKey.startsWith("mcp:")));
+    const out = p.f.deliveries(p.first).filter((d) => d.dedupeKey.startsWith("mcp:"));
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ kind: "approval_needed", targetKind: "direct" });
+    expect(p.f.bodyOf(p.first, out[0]!.dedupeKey)).toBe(p.text);
+    expect(p.text).toContain(`回复「确认 ${p.created.view.code}」执行，回复「取消 ${p.created.view.code}」拒绝`);
+    // The generic Console notice is not sent on top of it.
+    expect(p.f.deliveries(p.first).some((d) => d.dedupeKey.startsWith("approval:"))).toBe(false);
+
+    const confirm = p.f.submit(`确认 ${p.created.view.code.toLowerCase()}`);
+    await p.f.pump(p.c, settled(p.f, confirm));
+    expect(p.f.ledger.getIntake(confirm)).toMatchObject({ outcome: "command", reason: "mcp_confirmed", userId: U1, requestId: p.requestId });
+    expect(p.f.bodyOf(confirm, "mcp_reply")).toBe("已确认，正在执行");
+    expect(await p.created.settled).toBe("approved");
+    expect(p.approvals.list(U1, p.requestId)[0]!.state).toBe("approved");
+    p.f.release();
+  }, 60_000);
+
+  test("取消 <code> rejects and is acknowledged", async () => {
+    const p = await parked();
+    const cancel = p.f.submit(`取消 ${p.created.view.code}`);
+    await p.f.pump(p.c, settled(p.f, cancel));
+    expect(p.f.ledger.getIntake(cancel)).toMatchObject({ outcome: "command", reason: "mcp_cancelled", requestId: p.requestId });
+    expect(p.f.bodyOf(cancel, "mcp_reply")).toBe("已取消");
+    expect(await p.created.settled).toBe("rejected");
+    // The task itself was not cancelled by the code-bearing 取消.
+    expect(await statusOf(p.f, U1, p.first)).not.toBe("cancelled");
+    p.f.release();
+  }, 60_000);
+
+  test("a wrong code is answered as unknown and decides nothing; an unrelated message keeps task_in_progress_approval", async () => {
+    const p = await parked();
+    const wrong = p.f.submit("确认 ZZZZZZ");
+    await p.f.pump(p.c, settled(p.f, wrong));
+    expect(p.f.ledger.getIntake(wrong)).toMatchObject({ outcome: "command", reason: "mcp_code_unknown" });
+    expect(p.approvals.list(U1, p.requestId)[0]!.state).toBe("pending");
+    const talk = p.f.submit("帮我再查一下");
+    await p.f.pump(p.c, settled(p.f, talk));
+    expect(p.f.ledger.getIntake(talk)).toMatchObject({ outcome: "rejected", reason: "task_in_progress" });
+    expect(p.f.bodyOf(talk, "rejected")).toBe(WAITING);
+    expect(p.approvals.list(U1, p.requestId)[0]!.state).toBe("pending");
+    p.f.release();
+  }, 60_000);
+
+  test("another sender cannot decide: the code from a different member of the conversation is ignored", async () => {
+    const p = await parked({ ...GROUP });
+    const other = p.f.submit(`确认 ${p.created.view.code}`, { ...GROUP, sender: ID2 });
+    await p.f.pump(p.c, settled(p.f, other));
+    expect(p.approvals.list(U1, p.requestId)[0]!.state).toBe("pending");
+    expect(p.f.ledger.getIntake(other)).not.toMatchObject({ reason: "mcp_confirmed" });
+    p.f.release();
+  }, 60_000);
+
+  test("group: the full text goes only to the requester directly; the group sees the content-free line", async () => {
+    const p = await parked({ ...GROUP });
+    await p.f.pump(p.c, () => p.f.deliveries(p.first).filter((d) => d.dedupeKey.startsWith("mcp:")).length >= 2);
+    const out = p.f.deliveries(p.first).filter((d) => d.dedupeKey.startsWith("mcp:"));
+    const direct = out.find((d) => d.targetKind === "direct")!;
+    const group = out.find((d) => d.targetKind === "conversation")!;
+    expect(p.f.bodyOf(p.first, direct.dedupeKey)).toBe(p.text);
+    expect(p.f.bodyOf(p.first, group.dedupeKey)).toBe(p.safe);
+    expect(p.safe).not.toContain(p.created.view.code);
+    p.f.release();
+  }, 60_000);
+});

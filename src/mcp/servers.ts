@@ -202,14 +202,18 @@ function matchesAny(patterns: readonly string[] | undefined, name: string): bool
 export interface McpToolClassification {
   /** False when `deny` matches, or an `allow` list exists and nothing in it matches. */
   allowed: boolean;
-  /** Needs user confirmation at run time. */
+  /**
+   * Write tier: the tool does not advertise `annotations.readOnlyHint === true`, or its name matches `tools.confirm`.
+   * A read-only mount hides and refuses write-tier tools; a writable mount holds every call for user confirmation.
+   */
   confirm: boolean;
   readOnlyHint?: boolean;
 }
 
 /**
- * Pure policy for one tool. `confirm` when the name matches `tools.confirm`, or the server is `readOnly` and the
- * tool does not advertise `annotations.readOnlyHint === true` (write-tier default). Patterns allow `*`.
+ * Pure policy for one tool. `confirm` (write tier) when the name matches `tools.confirm`, or the tool does not
+ * advertise `annotations.readOnlyHint === true`; independent of the server's `readOnly` switch, which only decides
+ * whether write-tier tools are hidden (`readOnly`) or confirmed per call. Patterns allow `*`.
  */
 export function classifyTool(
   config: Pick<McpServerConfig, "readOnly" | "tools">,
@@ -220,7 +224,7 @@ export function classifyTool(
   const tools = config.tools;
   const allowed = !matchesAny(tools?.deny, tool.name)
     && (tools?.allow === undefined || tools.allow.length === 0 || matchesAny(tools.allow, tool.name));
-  const confirm = matchesAny(tools?.confirm, tool.name) || (config.readOnly && readOnlyHint !== true);
+  const confirm = matchesAny(tools?.confirm, tool.name) || readOnlyHint !== true;
   return { allowed, confirm, ...(readOnlyHint === undefined ? {} : { readOnlyHint }) };
 }
 

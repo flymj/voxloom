@@ -2,6 +2,7 @@ import { z } from "zod";
 import { agentServiceProfileSchema, type AgentServiceProfile } from "../../domain.ts";
 import type { MessagePart } from "./collaboration-store.ts";
 import type { SelfApprovalView } from "./self-approvals.ts";
+import type { McpApprovalView } from "./mcp-approvals.ts";
 import type { PersonalAccountView, PersonalApprovalView, PersonalProvider, PersonalRequestAgent, PersonalTaskRequest } from "./model.ts";
 import { traceStepSchema, type TraceStep } from "../../trace/run-trace.ts";
 import type { TeamCheckResult } from "./team-check.ts";
@@ -43,6 +44,11 @@ export interface PersonalTaskView {
    * field diff. Detail views only; absent when there are none. Decided over the same approvals route as `approvals`.
    */
   selfApprovals?: SelfApprovalView[] | undefined;
+  /**
+   * Owner confirmations of write-tier MCP tool calls the Agent holds (server, tool, bounded argument summary, reply code).
+   * Detail views only; absent when there are none. Decided over the same approvals route as `approvals`.
+   */
+  mcpApprovals?: McpApprovalView[] | undefined;
   input: string;
   /** The Runtime's question, only while `status` is `waiting_for_input`; otherwise null. Never a ref or digest. */
   question: string | null;
@@ -334,6 +340,12 @@ const selfApproval = z.object({
   }).strict()).min(1).max(64),
   createdAt: integer, expiresAt: integer, outcome: z.string().min(1).max(200).nullable(),
 }).strict() satisfies z.ZodType<SelfApprovalView>;
+const mcpApproval = z.object({
+  approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.literal("mcp_tool"), agentName: z.string().max(120),
+  state: z.enum(["pending", "approved", "rejected", "expired"]), revision: positive,
+  serverId: z.string().min(1).max(64), tool: z.string().min(1).max(128), argsSummary: z.string().max(300), code: z.string().regex(/^[A-Z0-9]{6}$/u),
+  createdAt: integer, expiresAt: integer, outcome: z.string().min(1).max(200).nullable(),
+}).strict() satisfies z.ZodType<McpApprovalView>;
 const approval = z.object({
   operationId: personalUuidSchema, requestId: personalUuidSchema, actionId, digest, provider,
   bindingGeneration: positive.nullable(), approvalClass: z.enum(["admission", "caller_exact"]),
@@ -363,7 +375,7 @@ export const personalTaskSchema = z.object({
   request: taskRequest,
   status: z.enum(["waiting_for_account", "waiting_for_approval", "waiting_for_input", "queued", "running", "completed", "failed", "cancelled", "unknown", "unavailable"]),
   // Bounded owner-private review batch. Larger histories need a future explicit pagination contract.
-  approvals: z.array(approval).max(100), selfApprovals: z.array(selfApproval).max(20).optional(), input: taskInput,
+  approvals: z.array(approval).max(100), selfApprovals: z.array(selfApproval).max(20).optional(), mcpApprovals: z.array(mcpApproval).max(20).optional(), input: taskInput,
   question: z.string().min(1).max(6_000).nullable(),
   result: z.object({ text: z.string().min(1).max(RESULT_TEXT_MAX)
     .refine(value => value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)), completedAt: integer }).strict().nullable(),
@@ -385,6 +397,7 @@ export const personalTaskSchema = z.object({
   }).strict().optional(),
 }).strict().refine(value => value.approvals.every(item => item.requestId === value.request.requestId)
   && (value.selfApprovals ?? []).every(item => item.requestId === value.request.requestId)
+  && (value.mcpApprovals ?? []).every(item => item.requestId === value.request.requestId)
   && (value.question === null || value.status === "waiting_for_input")
   && (value.result === null || value.status === "completed")
   && (value.attention === taskAttention(value.status) || (value.attentionSource !== undefined && taskAttention(value.status) === null && value.attention !== null))) satisfies z.ZodType<PersonalTaskView>;

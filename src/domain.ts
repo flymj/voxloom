@@ -3,6 +3,7 @@ import { BUILTIN_AGENT_INSTRUCTIONS } from "./agent-instructions.ts";
 import { parseKbRef } from "./knowledge/kb-ref.ts";
 import { AGENT_CALL_LIMITS } from "./accounts/personal-tools/agent-call-limits.ts";
 import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories } from "./workspaces/agent-workspace-directories.ts";
+import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
@@ -173,6 +174,13 @@ export const agentWorkspaceDirectoriesSchema = z.array(agentWorkspaceDirectorySc
     }
   });
 
+export const MAX_AGENT_MCP_SERVERS = 16;
+export const agentMcpServersSchema = z
+  .array(z.string().regex(MCP_SERVER_ID_PATTERN))
+  .max(MAX_AGENT_MCP_SERVERS)
+  .refine((items) => new Set(items).size === items.length, { message: "MCP servers must be unique" })
+  .default([]);
+
 export const agentCreateObjectSchema = z
   .object({
     displayName: z.string().trim().min(1).max(120),
@@ -207,6 +215,8 @@ export const agentCreateObjectSchema = z
     skills: agentSkillsSchema,
     // Agent home plus configured working directories (normalized: home first, exactly one default).
     workspaceDirectories: agentWorkspaceDirectoriesSchema,
+    // Ids of settings `mcpServers` entries this Agent may mount (existence is checked where the write happens).
+    mcpServers: agentMcpServersSchema,
   })
   .strict();
 

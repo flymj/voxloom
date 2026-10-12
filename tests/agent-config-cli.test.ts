@@ -154,3 +154,33 @@ test("restore reports forbidden fields it skipped", async () => {
   expect(after.enabled).toBe(false);
   expect(after.revision).toBe(rev + 1);
 });
+
+test("--mcp-server mounts configured servers: unknown refused, add is confirm-tier, removal direct, catalog never exposes it", async () => {
+  const { dataDir, run, agent, show } = await setup();
+  const added = await run("mcp", "add", "--id", "quotes", "--label", "Quotes", "--url", "https://mcp.example.com/mcp", "--json");
+  expect(added.code).toBe(0);
+  expect(CLI_HELP).toContain("--mcp-server");
+
+  const unknown = await run("agent", "update", "--agent", agent.agentId, "--expected-revision", String(agent.revision), "--mcp-server", "nope", "--ack", "mcpServers+:nope", "--json");
+  expect(unknown.code).not.toBe(0);
+  expect((await show()).mcpServers).toEqual([]);
+
+  const preview = await run("agent", "update", "--agent", agent.agentId, "--expected-revision", String(agent.revision), "--mcp-server", "quotes", "--json");
+  expect(preview.code).toBe(3);
+  expect(preview.stdout).toContain("mcpServers+:quotes");
+  expect((await show()).mcpServers).toEqual([]);
+
+  const applied = await run("agent", "update", "--agent", agent.agentId, "--expected-revision", String(agent.revision), "--mcp-server", "quotes", "--ack", "mcpServers+:quotes", "--json");
+  expect(applied.code).toBe(0);
+  const mounted = await show();
+  expect(mounted.mcpServers).toEqual(["quotes"]);
+
+  const catalog = await import("../src/accounts/agent-catalog.ts");
+  const { resolvePaths } = await import("../src/config/paths.ts");
+  const rows = new catalog.AgentCatalog(resolvePaths(dataDir), { listUsers: () => [], getUser: () => null }).rows();
+  expect(JSON.stringify(rows)).not.toContain("mcpServers");
+
+  const removed = await run("agent", "update", "--agent", agent.agentId, "--expected-revision", String(mounted.revision), "--mcp-server", "none", "--json");
+  expect(removed.code).toBe(0);
+  expect((await show()).mcpServers).toEqual([]);
+});

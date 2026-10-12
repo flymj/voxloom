@@ -95,7 +95,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRuntimeSeconds?: number | null; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); nativeCliMultiUser?: boolean; userId?: string; actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRuntimeSeconds?: number | null; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; mcpServers?: string[]; mcpHost?: import("../src/mcp/mount-host.ts").McpMountHost; mcpTtlMs?: number; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); nativeCliMultiUser?: boolean; userId?: string; actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -127,7 +127,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
     mkdirSync(join(tenant.root, "knowloom"), { recursive: true });
     writeFileSync(join(tenant.root, "knowloom/endpoint.json"), JSON.stringify({ schema: "voxloom.knowloom.endpoint.v1", url: `http://127.0.0.1:${kb.port}/mcp/`, token: kbSecret }));
   }
-  const agent = agentRegistry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", limits: {maxTaskRuntimeSeconds: options.maxTaskRuntimeSeconds ?? null}, ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: options.knowloomKbs }) });
+  const agent = agentRegistry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", limits: {maxTaskRuntimeSeconds: options.maxTaskRuntimeSeconds ?? null}, ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: options.knowloomKbs }), ...(options.mcpServers === undefined ? {} : { mcpServers: options.mcpServers }) });
 
   const driverCalls: Array<{ userId: string; action: unknown }> = [];
   const driver: PersonalActionDriver = {
@@ -154,13 +154,14 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
   };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
+    ...(options.mcpTtlMs === undefined ? {} : { mcpConfirmationTtlMs: options.mcpTtlMs }),
     ...(options.machines === undefined ? {} : { machines: options.machines }),
     ...(options.invokeAgentSkills === undefined ? {} : { invokeAgentSkills: options.invokeAgentSkills }),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: (options.actionIds ?? ["dws.doc.search", "dws.todo.self.create"]) as PersonalActionId[] }),
     ...(options.nativeCliOwner !== undefined ? { nativeCliOwner: options.nativeCliOwner } : {}),
     ...(options.nativeCliMultiUser !== undefined ? { nativeCliMultiUser: options.nativeCliMultiUser } : {}),
     ...(options.dwsHost ? { dws: { create: (store: PersonalControlStore) => createDwsProviderRuntime({ platformRoot: root, store }) } } : {}),
-    execution: { paths,
+    execution: { paths, ...(options.mcpHost === undefined ? {} : { mcp: options.mcpHost }),
       ...(options.realKnowledge ? { knowledge: async (input: Parameters<NonNullable<import("../src/accounts/personal-tools/service.ts").PersonalExecutionWiring["knowledge"]>>[0]) => {
         const lease = await preparePersonalKnowledge({ ...input, platformPaths: paths });
         return options.knowledgeCloseFails ? { grant: lease.grant, close: async () => { await lease.close(); throw new Error("PRIVATE-CLEANUP-DETAIL"); } } : lease;
@@ -1432,6 +1433,110 @@ describe("cancelled executor execution closure",()=>{
     const r=record();r.executionVersion++;await expect(awaitExecutorExecution(r,async()=>"cancelled")).rejects.toThrow();
     r.executionVersion=r.currentVersion;r.cancelled=false;let reads=0;expect((await awaitExecutorExecution(r,async()=>{reads++;return "cancelled";})).closureStatus).toBeUndefined();expect(reads).toBe(0);
   });
+  describe("mounted MCP servers", () => {
+    const mount = async (readOnly: boolean) => {
+      const { startMockMcpServer } = await import("./fixtures/mcp-server.ts");
+      const { createMcpMountHost } = await import("../src/mcp/mount-host.ts");
+      const { CredentialStore } = await import("../src/secrets/credential-store.ts");
+      const { writeSettings } = await import("../src/config/settings.ts");
+      const mock = startMockMcpServer(); cleanups.push(() => mock.stop());
+      return { mock, make: (paths: ReturnType<typeof resolvePaths>) => {
+        writeSettings(paths, { mcpServers: [{ serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly, createdAt: new Date().toISOString() }] });
+        const store = CredentialStore.open(paths.credentialsFile);
+        store.putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
+        const host = createMcpMountHost({ paths, credentials: store, audit: () => {} });
+        cleanups.push(() => host.close());
+        return host;
+      } };
+    };
+    const order: Step = { tool: "named", match: /quotes__submit_order/u, args: () => ({ symbol: "AAPL", quantity: 1 }) };
+    const lateHost = (make: (p: ReturnType<typeof resolvePaths>) => import("../src/mcp/mount-host.ts").McpMountHost) => {
+      let real: import("../src/mcp/mount-host.ts").McpMountHost | null = null;
+      return { prepare: (input: Parameters<import("../src/mcp/mount-host.ts").McpMountHost["prepare"]>[0]) => real!.prepare(input), close: async () => {}, bind: (paths: ReturnType<typeof resolvePaths>) => { real = make(paths); } };
+    };
+
+    test("a read-only mount hands the executor a grant, the Runtime gets the run-scoped upsert, and write tools never appear", async () => {
+      const m = await mount(true);
+      const host = lateHost(m.make);
+      const f = await fixture({ mcpServers: ["quotes"], mcpHost: host, scripts: { "MARK-MCP-RO": [{ tool: "named", match: /quotes__get_quote/u, args: () => ({ symbol: "AAPL" }) }] } });
+      host.bind(f.paths);
+      const task = await f.service.createTask(A, f.input("MARK-MCP-RO"));
+      const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
+      expect(done.status).toBe("completed");
+      const grant = f.calls.dispatchArgs[0]!.mcp as { url: string; token: string; servers: Array<{ serverId: string; label: string; readOnly: boolean }> };
+      expect(grant.servers).toEqual([{ serverId: "quotes", label: "Quotes", readOnly: true }]);
+      expect(grant.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/u);
+      expect(grant.token).not.toBe(m.mock.accessToken);
+      expect([...f.upstream.log.toolNames].some(name => /quotes__get_quote/u.test(name))).toBe(true);
+      expect([...f.upstream.log.toolNames].some(name => /submit_order/u.test(name))).toBe(false);
+      expect(f.upstream.log.toolResults.join(" ")).toContain("123.45");
+      // The grant is revoked when the run ends.
+      const probe = await fetch(grant.url, { method: "POST", headers: { Authorization: `Bearer ${grant.token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }).catch(() => null);
+      expect(probe === null || probe.status === 401).toBe(true);
+      const trace = JSON.stringify(await f.service.trace(A, task.request.requestId, { after: 0, limit: 500 }));
+      expect(trace).not.toContain(grant.token); expect(trace).not.toContain(m.mock.accessToken);
+      noInProcessRuntime();
+    }, 180_000);
+
+    test("a write-tier call waits for the user, executes only after approval and never auto-approves", async () => {
+      const m = await mount(false);
+      const host = lateHost(m.make);
+      const f = await fixture({ mcpServers: ["quotes"], mcpHost: host, scripts: { "MARK-MCP-W": [order] } });
+      host.bind(f.paths);
+      const task = await f.service.createTask(A, f.input("MARK-MCP-W"));
+      const id = task.request.requestId;
+      const waiting = await f.until(id, v => v.status === "waiting_for_approval" && (v.mcpApprovals?.length ?? 0) === 1);
+      const approval = waiting.mcpApprovals![0]!;
+      expect(approval).toMatchObject({ kind: "mcp_tool", serverId: "quotes", tool: "submit_order", state: "pending" });
+      expect(approval.code).toMatch(/^[A-Z0-9]{6}$/u);
+      await Bun.sleep(300);
+      expect(m.mock.calls.some(call => call.tool === "submit_order")).toBe(false);
+      const decided = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+      expect(decided.mcpApprovals![0]!.state).toBe("approved");
+      const done = await f.until(id, v => ["completed", "failed"].includes(v.status));
+      expect(done.status).toBe("completed");
+      expect(m.mock.calls.filter(call => call.tool === "submit_order")).toHaveLength(1);
+      expect(f.upstream.log.toolResults.join(" ")).toContain("order accepted AAPL");
+    }, 180_000);
+
+    test("rejecting the confirmation (by code, as the channel does) returns a declined result and executes nothing", async () => {
+      const m = await mount(false);
+      const host = lateHost(m.make);
+      const f = await fixture({ mcpServers: ["quotes"], mcpHost: host, scripts: { "MARK-MCP-R": [order] } });
+      host.bind(f.paths);
+      const task = await f.service.createTask(A, f.input("MARK-MCP-R"));
+      const id = task.request.requestId;
+      const waiting = await f.until(id, v => (v.mcpApprovals?.length ?? 0) === 1);
+      expect(await f.service.decideMcpConfirmation(A, id, "ZZZZZZ", "approve")).toBe(false);
+      expect(await f.service.decideMcpConfirmation("22222222-2222-4222-8222-222222222222", id, waiting.mcpApprovals![0]!.code, "approve")).toBe(false);
+      expect(await f.service.decideMcpConfirmation(A, id, waiting.mcpApprovals![0]!.code.toLowerCase(), "reject")).toBe(true);
+      await f.until(id, v => ["completed", "failed"].includes(v.status));
+      expect(m.mock.calls.some(call => call.tool === "submit_order")).toBe(false);
+      expect(f.upstream.log.toolResults.join(" ")).toContain("mcp_tool_failed");
+    }, 180_000);
+
+    test("an unanswered confirmation expires and the call fails without executing", async () => {
+      const m = await mount(false);
+      const host = lateHost(m.make);
+      const f = await fixture({ mcpServers: ["quotes"], mcpHost: host, mcpTtlMs: 1500, scripts: { "MARK-MCP-X": [order] } });
+      host.bind(f.paths);
+      const task = await f.service.createTask(A, f.input("MARK-MCP-X"));
+      const id = task.request.requestId;
+      await f.until(id, v => (v.mcpApprovals?.length ?? 0) === 1);
+      await f.until(id, v => ["completed", "failed"].includes(v.status));
+      expect((await f.service.task(A, id)).mcpApprovals![0]!.state).toBe("expired");
+      expect(m.mock.calls.some(call => call.tool === "submit_order")).toBe(false);
+      expect(f.upstream.log.toolResults.join(" ")).toContain("mcp_tool_failed");
+    }, 180_000);
+
+    test("an Agent that lists MCP servers fails closed when the host cannot mount them", async () => {
+      const f = await fixture({ mcpServers: ["quotes"], spawn: false });
+      const task = await f.service.createTask(A, f.input("MARK-MCP-NONE"));
+      const done = await f.until(task.request.requestId, v => ["completed", "failed", "unavailable"].includes(v.status), 20_000).catch(() => null);
+      expect(done === null || done.status !== "completed").toBe(true);
+    }, 60_000);
+  });
+
 });
 
 test("service persists real plugin preparation without changing the captured snapshot",async()=>{

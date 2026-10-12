@@ -9,9 +9,10 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AgentDefinition } from "../../domain.ts";
 import type { EnqueueDeliveryInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { buildRegistrationGuide, buildRegistrationGroupReply } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
+import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
@@ -91,7 +92,7 @@ export interface ChannelTaskCoordinatorPorts {
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
-    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace">>;
+    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation">>;
   streaming?: ChannelStreamingPorts;
   personalRunEventStreaming?: () => boolean;
   /** Completion-only Q&A with host-scoped conversation knowledge. It MUST expose no execution tools. */
@@ -258,6 +259,17 @@ export class ChannelTaskCoordinator {
     const settle = (outcome: "command" | "reply", reason?: string, requestId?: string): void => {
       this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome, ...(reason === undefined ? {} : { reason }), userId, ...(requestId === undefined ? {} : { requestId }) });
     };
+    // 「确认 CODE」/「取消 CODE」 from the requester answers a held write-tier MCP call of their live task.
+    const mcpReply = images?.length ? null : parseMcpConfirmationReply(t);
+    if (mcpReply !== null && live !== null && live.status === "waiting_for_approval" && this.#p.tasks.decideMcpConfirmation !== undefined) {
+      let decided = false;
+      try { decided = await this.#p.tasks.decideMcpConfirmation(userId, live.requestId, mcpReply.code, mcpReply.decision); } catch { decided = false; }
+      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId: live.requestId, dedupeKey: "mcp_reply", kind: "notice", audience: "conversation", targetKind: "conversation",
+        text: !decided ? MCP_CONFIRMATION_UNKNOWN_TEXT : mcpReply.decision === "approve" ? MCP_CONFIRMED_TEXT : MCP_CANCELLED_TEXT });
+      if (decided) this.#step(userId, live.requestId, "channel.mcp_confirmation", mcpReply.decision === "approve" ? "你在对话中确认了一项写操作" : "你在对话中取消了一项写操作", { decision: mcpReply.decision });
+      settle("command", decided ? (mcpReply.decision === "approve" ? "mcp_confirmed" : "mcp_cancelled") : "mcp_code_unknown", live.requestId);
+      return true;
+    }
     if (cancel) {
       if (live === null) { this.#notice(intake, "nothing_to_cancel"); settle("command", "nothing_to_cancel"); return true; }
       try { await this.#p.tasks.cancelTask(userId, live.requestId); } catch { this.#reject(intake, "service_unavailable"); return true; }
@@ -510,6 +522,7 @@ export class ChannelTaskCoordinator {
     // A workbench conversation shows the running state and the approval cards; checked on every pass, not only on a change.
     if (w.intake.provider === "workbench") await this.#workbenchLive(w, outcome.status);
     if (outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
+    if (outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
       return false;
@@ -597,7 +610,7 @@ export class ChannelTaskCoordinator {
     } else if (status === "waiting_for_approval") {
       const { n, fresh } = next("approval");
       // A workbench conversation gets one card per approval from `#workbenchLive` instead of one numbered text.
-      if (fresh && w.intake.provider !== "workbench") queued = { key: `approval:${n}`, kind: "approval_needed", plans: plan("approval_needed", approvalNeededText(shortId), approvalNeededText(shortId)) };
+      if (fresh && w.intake.provider !== "workbench" && outcome.mcpConfirmation == null) queued = { key: `approval:${n}`, kind: "approval_needed", plans: plan("approval_needed", approvalNeededText(shortId), approvalNeededText(shortId)) };
       w.counts.approval = n;
     } else if (status === "waiting_for_account") {
       const { n, fresh } = next("account");
@@ -630,6 +643,38 @@ export class ChannelTaskCoordinator {
     if (terminal && this.#preview(w)) this.#closePreview(w.streamId);
     w.last = status;
     return terminal;
+  }
+
+  /**
+   * A held write-tier MCP call needs the requester: one delivery per confirmation, whatever the delivery mode. The full text
+   * (server, tool, arguments, reply code) goes to the requester; a group only sees that a confirmation is pending.
+   */
+  #mcpHint(w: Watch, mcp: NonNullable<Awaited<ReturnType<ChannelTaskCoordinatorPorts["tasks"]["channelTaskOutcome"]>>["mcpConfirmation"]>, usedPersonalData: boolean): void {
+    const dedupeKey = `mcp:${mcp.approvalId}`;
+    if (w.childHinted.has(dedupeKey)) return;
+    const shortId = w.requestId.slice(0, 8);
+    // The confirmation quotes tool arguments and carries the reply code, so a group only ever sees the content-free line and
+    // the full text goes to the requester directly (the generic plan would publish an approval text to the group as-is).
+    void usedPersonalData;
+    const full = mcpConfirmationText(mcp);
+    const addressable = w.intake.sender.subjectKind === "staff";
+    const plans: DeliveryPlan[] = w.intake.conversationKind === "direct"
+      ? [{ targetKind: "direct", audience: "initiator", text: full, dedupeSuffix: "" }]
+      : [{ targetKind: "conversation", audience: "conversation", text: mcpConfirmationGroupSafeText(shortId), dedupeSuffix: "" },
+        ...(addressable ? [{ targetKind: "direct" as const, audience: "initiator" as const, text: full, dedupeSuffix: ":private" as const }] : [])];
+    const decided = { plans };
+    try {
+      for (const p of [...decided.plans].reverse()) {
+        const { deliveryId } = this.#p.ledger.enqueueDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, dedupeKey: `${dedupeKey}${p.dedupeSuffix}`, kind: "approval_needed",
+          audience: p.audience, targetKind: p.targetKind, text: p.text, ...(p.robotId === undefined ? {} : { robotId: p.robotId }) });
+        this.#remember(deliveryId, { provider: w.intake.provider, intakeId: w.intake.intakeId, userId: w.userId, requestId: w.requestId, kind: "approval_needed" });
+      }
+      w.childHinted.add(dedupeKey);
+      this.#step(w.userId, w.requestId, "channel.delivery_queued", `已排队回复${channelLabel(w.intake.provider)}`, { kind: "approval_needed", approval_kind: "mcp_tool", target_kind: "mcp_confirmation" });
+    } catch (error) {
+      // Queued before a restart: the stored delivery stands; anything else is retried on the next pass.
+      if (error instanceof ChannelLedgerError && error.code === "CONFLICT") w.childHinted.add(dedupeKey);
+    }
   }
 
   /**

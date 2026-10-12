@@ -228,6 +228,7 @@ export function buildPersonalAgentRun(options: {
       modelId,
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,
+      mcpServers: definition.mcpServers,
       webAccessEnabled: readSettings(options.paths).webAccessEnabled,
       message: options.message,
       limits: maxWallSeconds === null ? {} : { max_wall_seconds: maxWallSeconds },

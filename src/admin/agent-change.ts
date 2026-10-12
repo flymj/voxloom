@@ -19,7 +19,7 @@ export const ASSISTANT_FIELDS = [
   "displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId",
   "thinkingEffort", "limits", "skills", "knowloomKbs", "capabilityPacks",
   "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "codingExecutionMode", "a2aPublished",
-  "workspaceDirectories",
+  "workspaceDirectories", "mcpServers",
 ] as const;
 export type AssistantField = (typeof ASSISTANT_FIELDS)[number];
 
@@ -117,6 +117,7 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
     ...setItems("knowloomKbs", before.knowloomKbs, after.knowloomKbs, ref => ref),
     ...setItems("capabilityPacks", before.capabilityPacks, after.capabilityPacks, pack => pack),
     ...setItems("skills", before.skills, after.skills, skill => skill.name),
+    ...setItems("mcpServers", before.mcpServers, after.mcpServers, id => id),
     ...workspaceDirectoryItems(before.workspaceDirectories, after.workspaceDirectories),
   );
   const forbidden = FORBIDDEN_AGENT_FIELDS.filter(field => !same(before[field], after[field]));
