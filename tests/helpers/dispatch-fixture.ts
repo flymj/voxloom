@@ -514,6 +514,11 @@ export function makeDispatchFixture(
       options: {
         capabilityPacks?: Array<"assistant" | "coding">;
         codingWorkspace?: boolean;
+        /** Multi-repository installation bindings; mutually exclusive with codingWorkspace. */
+        repositoryBindings?: Array<{
+          accessMode?: "read_only" | "controlled_write";
+          isDefault?: boolean;
+        }>;
         codingExecutionMode?: "background" | "foreground";
         conversationKind?: "group" | "direct";
         dreamTime?: string | null;
@@ -543,6 +548,9 @@ export function makeDispatchFixture(
           : { discloseCodePaths: options.discloseCodePaths }),
       });
       let codingWorkspaceId: string | undefined;
+      if (options.codingWorkspace === true && options.repositoryBindings !== undefined) {
+        throw new Error("codingWorkspace conflicts with repositoryBindings");
+      }
       if (options.codingWorkspace === true) {
         const repositoryRoot = join(root, "repositories", conversationId);
         mkdirSync(repositoryRoot, { recursive: true });
@@ -551,6 +559,19 @@ export function makeDispatchFixture(
           rootPath: repositoryRoot,
         }).codingWorkspaceId;
       }
+      const repositoryBindings = (options.repositoryBindings ?? []).map((binding, ordinal) => {
+        const repositoryRoot = join(root, "repositories", `${conversationId}-${ordinal}`);
+        mkdirSync(repositoryRoot, { recursive: true });
+        const boundWorkspaceId = registry.createCodingWorkspace({
+          displayName: `${conversationId} repository ${ordinal}`,
+          rootPath: repositoryRoot,
+        }).codingWorkspaceId;
+        return {
+          codingWorkspaceId: boundWorkspaceId,
+          ...(binding.accessMode === undefined ? {} : { accessMode: binding.accessMode }),
+          ...(binding.isDefault === undefined ? {} : { isDefault: binding.isDefault }),
+        };
+      });
       return registry.bindGroup(
         "c1",
         conversationId,
@@ -558,6 +579,7 @@ export function makeDispatchFixture(
         null,
         {
           ...(codingWorkspaceId === undefined ? {} : { codingWorkspaceId }),
+          ...(repositoryBindings.length === 0 ? {} : { repositoryBindings }),
           ...(options.dreamTimeOverride === undefined
             ? {}
             : { dreamTimeOverride: options.dreamTimeOverride }),
