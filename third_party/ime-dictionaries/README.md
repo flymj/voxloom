@@ -10,8 +10,16 @@ they ship with VoxLoom.
 |---|---|---|
 | `pinyin-ice/pinyin.dict` (default) | `iDvel/rime-ice` (`pinyin-ice/SOURCE.dict.json`, `dict.manifest.json`) | GNU GPL v3.0 (`pinyin-ice/LICENSE-GPL-3.0.txt`, `NOTICE.md`) |
 | `pinyin/pinyin.dict` (selectable) | `rime/rime-pinyin-simp` (`pinyin/SOURCE.dict.json`, `dict.manifest.json`) | Apache License 2.0 (`pinyin/LICENSE-Apache-2.0.txt`) |
+| `pinyin-bigram.bin` (sentence model) | `pleisto/wikipedia-cn-20230720-filtered` text, segmented with the rime-ice dictionary (`pinyin-bigram/SOURCE.bigram.json`) | CC BY-SA 4.0 corpus (`pinyin-bigram/NOTICE.md`) |
 | `pinyin.index` (v1 fallback) | `rime/rime-pinyin-simp` (`pinyin/SOURCE.json`) | Apache License 2.0 (`pinyin/LICENSE-Apache-2.0.txt`) |
 | `wubi86.index` | `rime/rime-wubi` (`wubi/SOURCE.json`) | GNU LGPL v3.0 (`wubi/LICENSE-LGPL-3.0.txt`) |
+
+The sentence language model is a word-bigram table served at
+`/api/workbench/v1/ime/bigram` (same authorization and headers as the dictionaries;
+advertised as `pinyin_bigram` in `/ime/config`). It is downloaded in the background
+after the dictionary, and a person's switch (localStorage key
+`aerie.web-ime.pinyin-bigram.v1`, shared with aerie-web, default on) applies
+immediately; any failure keeps the dictionary-only ranking.
 
 The smart-pinyin dictionary is served at
 `/api/workbench/v1/ime/dictionary/<id>` (`rime-ice` or `rime-pinyin-simp`; same

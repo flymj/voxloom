@@ -48,6 +48,7 @@ import {
   isWorkbenchImeScheme,
   isWorkbenchPinyinDictionary,
   loadWorkbenchImeIndex,
+  loadWorkbenchPinyinBigramInfo,
   loadWorkbenchPinyinDictionaryInfo,
   parseWorkbenchBuiltinIme,
   parseWorkbenchPinyinDictionary,
@@ -56,7 +57,7 @@ import {
   type WorkbenchImeMode,
   type WorkbenchPinyinDictionaryId,
 } from "./ime/builtin-ime.ts";
-import { WORKBENCH_PINYIN_DICTIONARY_PATHS } from "./ime/indexes.ts";
+import { WORKBENCH_PINYIN_BIGRAM_PATH, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "./ime/indexes.ts";
 import type { PrivateTaskDecisionInput, PrivateTaskDecisionRefusal } from "../../accounts/private-task-channel.ts";
 import { WorkbenchPrivateTasks } from "./private-task.ts";
 import { workbenchWorkspaceView, type WorkbenchWorkspaceView } from "./workspace-view.ts";
@@ -195,6 +196,10 @@ function textResponse(body: string, contentType: string): Response {
     status: 200,
     headers: { ...SECURITY_HEADERS, "content-type": contentType },
   });
+}
+
+function imeMethodNotAllowed(): Response {
+  return new Response("method not allowed", { status: 405, headers: { ...SECURITY_HEADERS, allow: "GET, HEAD" } });
 }
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -729,7 +734,9 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     const authResponse = await this.#accountHttp?.handle(request);
     if (authResponse != null) return authResponse;
     if (url.pathname.startsWith(IME_ROUTE_PREFIX)
-      && (request.method === "GET" || url.pathname.startsWith(`${IME_ROUTE_PREFIX}dictionary/`))) {
+      && (request.method === "GET"
+        || url.pathname.startsWith(`${IME_ROUTE_PREFIX}dictionary/`)
+        || url.pathname === `${IME_ROUTE_PREFIX}bigram`)) {
       // Static dictionaries: the root bearer or any signed-in account may read
       // them directly, with no per-account worker involved.
       if (!authorized(request, token) && this.#accountHttp?.user(request) == null) {
@@ -782,6 +789,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       return jsonResponse(200, await workbenchImeConfig(this.#builtinIme, "/api/workbench/v1", this.#pinyinDictionary, this.#pinyinFuzzy));
     }
     if (path.startsWith("dictionary/")) return await this.#imeDictionary(request, path.slice("dictionary/".length));
+    if (path === "bigram") return await this.#imeBigram(request);
     const match = path.match(/^index\/([a-z0-9]+)$/u);
     if (match === null || !isWorkbenchImeScheme(match[1]!) || !this.#imeEnabled(match[1])) {
       return jsonResponse(404, { code: "not_found", message: "Not found." });
@@ -801,13 +809,21 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   }
 
   async #imeDictionary(request: Request, id: string): Promise<Response> {
-    if (request.method !== "GET" && request.method !== "HEAD") {
-      return new Response("method not allowed", { status: 405, headers: { ...SECURITY_HEADERS, allow: "GET, HEAD" } });
-    }
+    if (request.method !== "GET" && request.method !== "HEAD") return imeMethodNotAllowed();
     if (!isWorkbenchPinyinDictionary(id) || !this.#imeEnabled("pinyin")) {
       return jsonResponse(404, { code: "not_found", message: "Not found." });
     }
-    const { sha256, bytes } = await loadWorkbenchPinyinDictionaryInfo(id);
+    return await this.#imeBinary(request, await loadWorkbenchPinyinDictionaryInfo(id), WORKBENCH_PINYIN_DICTIONARY_PATHS[id]);
+  }
+
+  async #imeBigram(request: Request): Promise<Response> {
+    if (request.method !== "GET" && request.method !== "HEAD") return imeMethodNotAllowed();
+    if (!this.#imeEnabled("pinyin")) return jsonResponse(404, { code: "not_found", message: "Not found." });
+    return await this.#imeBinary(request, await loadWorkbenchPinyinBigramInfo(), WORKBENCH_PINYIN_BIGRAM_PATH);
+  }
+
+  async #imeBinary(request: Request, info: { sha256: string; bytes: number }, path: string): Promise<Response> {
+    const { sha256, bytes } = info;
     const headers = {
       ...SECURITY_HEADERS,
       // The URL carries the digest (?sha256=...), so a cached copy is exact.
@@ -820,10 +836,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       return new Response(null, { status: 304, headers });
     }
     const full = { ...headers, "content-type": "application/octet-stream", "content-length": String(bytes) };
-    return new Response(request.method === "HEAD" ? null : Bun.file(WORKBENCH_PINYIN_DICTIONARY_PATHS[id]), {
-      status: 200,
-      headers: full,
-    });
+    return new Response(request.method === "HEAD" ? null : Bun.file(path), { status: 200, headers: full });
   }
 
   #imeEnabled(scheme: "pinyin" | "wubi86"): boolean {

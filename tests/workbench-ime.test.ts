@@ -9,6 +9,7 @@ import { WORKBENCH_HTML, WORKBENCH_IME_JS, WORKBENCH_JS } from "../src/channels/
 import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
 import {
   DEFAULT_WORKBENCH_PINYIN_DICTIONARY,
+  loadWorkbenchPinyinBigramInfo,
   loadWorkbenchPinyinDictionaryInfo,
   parseWorkbenchBuiltinIme,
   parseWorkbenchPinyinDictionary,
@@ -16,7 +17,7 @@ import {
   WORKBENCH_PINYIN_FUZZY_RULES,
   workbenchImeConfig,
 } from "../src/channels/workbench/ime/builtin-ime.ts";
-import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "../src/channels/workbench/ime/indexes.ts";
+import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_BIGRAM_PATH, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "../src/channels/workbench/ime/indexes.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -32,6 +33,12 @@ const DICTIONARIES = {
   "rime-ice": { sha256: "a7742bf4d7b2033c93f5d052dabf09fd069939b042ba7cabb1b97af30a04aef6", bytes: 28_189_384 },
   "rime-pinyin-simp": { sha256: "8f123aad877c25087ab824d861fffdaa5790dadf60037c50b595b91eb18e2022", bytes: 1_452_496 },
 } as const;
+// The sentence model's pin is the output record of Aerie's packaging/pinyin-bigram; the VoxLoom
+// copy under third_party must say the same (tests below compare both).
+const BIGRAM_SOURCE = JSON.parse(readFileSync(
+  join(import.meta.dir, "../../aerie/packaging/pinyin-bigram/SOURCE.bigram.json"), "utf8")) as { output: { sha256: string; bytes: number } };
+const BIGRAM = { sha256: BIGRAM_SOURCE.output.sha256, bytes: BIGRAM_SOURCE.output.bytes };
+const bigramEntry = (base: string) => ({ ...BIGRAM, url: `${base}/ime/bigram?sha256=${BIGRAM.sha256}` });
 const dictionaryEntries = (base: string) => (["rime-ice", "rime-pinyin-simp"] as const).map((id) => ({
   id, ...DICTIONARIES[id], url: `${base}/ime/dictionary/${id}?sha256=${DICTIONARIES[id].sha256}`,
 }));
@@ -91,6 +98,7 @@ test("IME config and dictionaries are served with matching sha256, caching and a
         { id: "pinyin", index_sha256: PINYIN_SHA256 },
         { id: "wubi86", index_sha256: WUBI_SHA256 },
       ],
+      pinyin_bigram: bigramEntry("/api/workbench/v1"),
       pinyin_dictionaries: dictionaryEntries("/api/workbench/v1"),
       pinyin_dictionary_default: "rime-ice",
       pinyin_fuzzy_default: [],
@@ -145,6 +153,59 @@ test("pinyin dictionaries need auth, 404 when unknown or disabled, and carry dig
   expect((await fetch(`${wubi.origin}/api/workbench/v1/ime/dictionary/rime-ice`, { headers: wubi.headers })).status).toBe(404);
   const off = await listening("off");
   expect((await fetch(`${off.origin}/api/workbench/v1/ime/dictionary/rime-ice`, { headers: off.headers })).status).toBe(404);
+});
+
+test("the sentence model needs auth, 404s when pinyin is disabled, and carries digest, caching, HEAD and 304", async () => {
+  const { origin, headers } = await listening("on");
+  const url = `${origin}/api/workbench/v1/ime/bigram`;
+  expect((await fetch(url)).status).toBe(401);
+  expect((await fetch(url, { method: "HEAD" })).status).toBe(401);
+  expect((await fetch(url, { method: "POST", headers })).status).toBe(405);
+  expect((await fetch(`${url}/extra`, { headers })).status).toBe(404);
+
+  const response = await fetch(`${url}?sha256=${BIGRAM.sha256}`, { headers });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("application/octet-stream");
+  expect(response.headers.get("content-length")).toBe(String(BIGRAM.bytes));
+  expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+  expect(response.headers.get("x-voxloom-ime-sha256")).toBe(BIGRAM.sha256);
+  expect(response.headers.get("etag")).toBe(`"${BIGRAM.sha256}"`);
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  const body = new Uint8Array(await response.arrayBuffer());
+  expect(body.byteLength).toBe(BIGRAM.bytes);
+  expect(createHash("sha256").update(body).digest("hex")).toBe(BIGRAM.sha256);
+
+  const head = await fetch(url, { method: "HEAD", headers });
+  expect(head.status).toBe(200);
+  expect(head.headers.get("x-voxloom-ime-sha256")).toBe(BIGRAM.sha256);
+  expect((await head.arrayBuffer()).byteLength).toBe(0);
+  const cached = await fetch(url, { headers: { ...headers, "if-none-match": `"${BIGRAM.sha256}"` } });
+  expect(cached.status).toBe(304);
+  expect((await fetch(url, { headers: { ...headers, "if-none-match": '"other"' } })).status).toBe(200);
+
+  const pinyin = await listening("pinyin");
+  expect((await fetch(`${pinyin.origin}/api/workbench/v1/ime/bigram`, { headers: pinyin.headers })).status).toBe(200);
+  const wubi = await listening("wubi86");
+  expect((await fetch(`${wubi.origin}/api/workbench/v1/ime/bigram`, { headers: wubi.headers })).status).toBe(404);
+  const off = await listening("off");
+  expect((await fetch(`${off.origin}/api/workbench/v1/ime/bigram`, { headers: off.headers })).status).toBe(404);
+});
+
+test("every pinyin config shape advertises the sentence model; wubi and off do not", async () => {
+  expect((await workbenchImeConfig("pinyin", "/x")).builtin_ime).toMatchObject({ pinyin_bigram: bigramEntry("/x") });
+  expect((await workbenchImeConfig("on", "/x")).builtin_ime).toMatchObject({ pinyin_bigram: bigramEntry("/x") });
+  expect(await workbenchImeConfig("wubi86", "/x")).not.toHaveProperty("builtin_ime.pinyin_bigram");
+  expect(await workbenchImeConfig("off", "/x")).not.toHaveProperty("builtin_ime.pinyin_bigram");
+});
+
+test("the embedded sentence model is the digest and size Aerie pins, and the third_party record matches", async () => {
+  expect(await loadWorkbenchPinyinBigramInfo()).toEqual(BIGRAM);
+  const bytes = readFileSync(WORKBENCH_PINYIN_BIGRAM_PATH);
+  expect(bytes.byteLength).toBe(BIGRAM.bytes);
+  expect(createHash("sha256").update(bytes).digest("hex")).toBe(BIGRAM.sha256);
+  const copy = readFileSync(join(import.meta.dir, "../third_party/ime-dictionaries/pinyin-bigram/SOURCE.bigram.json"), "utf8");
+  const origin = readFileSync(join(import.meta.dir, "../../aerie/packaging/pinyin-bigram/SOURCE.bigram.json"), "utf8");
+  expect(copy).toBe(origin);
 });
 
 test("the configured default dictionary is advertised and every pinyin shape carries the list", async () => {
