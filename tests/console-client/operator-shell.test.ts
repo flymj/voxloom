@@ -15,6 +15,13 @@ async function operator(hash: string, extra?: (path: string, init: any) => Promi
 }
 
 describe("operator shell", () => {
+  test.each(["#rooms", "#rooms/inbox", "#health", "#health/runs", "#access/agents"])("restoring an operator session preserves the direct link %s", async hash => {
+    const h = await harness({ hash, stored: { "voxloom.console.token": "fixture-operator", "voxloom.console.auth-mode": "operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : Promise.resolve(emptyRead(path)) });
+    await tick(); await tick();
+    expect(h.location.hash).toBe(hash);
+    expect(primary(h).textContent).toContain("群接入");
+    expect(h.root.textContent).not.toContain("未找到页面");
+  });
   test("the sidebar has exactly the four operator entries, in order, and none of the removed ones", async () => {
     const h = await operator("");
     const text = primary(h).textContent;

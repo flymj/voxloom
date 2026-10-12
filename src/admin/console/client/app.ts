@@ -115,7 +115,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   // True while currentHash is only the default landing, not something the person chose.
   let landingPending = window.location.hash === "" || window.location.hash === "#";
   let attentionBadge: HTMLElement | null = null, attentionEpoch = 0, roomsBadge: HTMLElement | null = null;
-  let currentHash = canonical(window.location.hash), returnHash = "#agents", listScroll = 0;
+  // Keep the incoming route until session restoration determines its audience.
+  // Pending parsing cannot recognise the operator's own navigation roots.
+  let currentHash = window.location.hash, returnHash = "#agents", listScroll = 0;
   let filters: ListFilters = { search: "", kind: "all", enabled: "all" };
   let editor: Editor | null = null, offEditor: (() => void) | null = null;
   let editorUI: ReturnType<typeof createAgentEditor> | null = null;
