@@ -278,6 +278,18 @@ test("smart pinyin partial select keeps composing and Backspace reverts it (real
   expect(controller.snapshot()).toMatchObject({ committedText: "", preedit: "woshiyigezhongguoren" });
 });
 
+test("smart pinyin Enter commits the raw letters while Space still commits the sentence (real dictionary)", async () => {
+  const raw = await realSimpController();
+  raw.type("hello");
+  expect(raw.controller.feedKey(raw.key("Enter"), raw.ctx)).toEqual({ handled: true, commit: "hello" });
+  expect(raw.controller.snapshot()).toMatchObject({ composing: false, preedit: "", candidates: [] });
+  const sentence = await realSimpController();
+  sentence.type("womenyiqiqu");
+  const commit = sentence.controller.feedKey(sentence.key(" "), sentence.ctx);
+  expect(commit.handled).toBe(true);
+  expect(commit.commit).toMatch(/^[\u4e00-\u9fff]+$/);
+});
+
 test("a PinyinLearningStore boost reorders bj on the real rime-pinyin-simp dictionary after two selections", async () => {
   const learning = new PinyinLearningStore({ dictionary: "rime-pinyin-simp" });
   const { controller, ctx, key, type } = await realSimpController(learning);
