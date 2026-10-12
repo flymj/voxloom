@@ -237,3 +237,43 @@ test("smart pinyin on the real rime-pinyin-simp dictionary: nh finds 你好, xi'
   expect(xian.candidates[0]).toBe("西安");
   expect(xian.segmentedPreedit || xian.preedit).toContain("xi");
 });
+
+async function realSimpController() {
+  const dictionary = PinyinDictionary.decode(
+    await Bun.file(WORKBENCH_PINYIN_DICTIONARY_PATHS["rime-pinyin-simp"]).arrayBuffer(),
+  );
+  const controller = new WebImeController();
+  controller.setScheme(new SmartPinyinScheme(dictionary));
+  controller.toggle();
+  const ctx = { text: "", caret: 0 };
+  const key = (value: string) => ({
+    key: value, ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0,
+  });
+  const type = (text: string) => {
+    for (const letter of text) expect(controller.feedKey(key(letter), ctx).handled).toBe(true);
+    return controller.snapshot();
+  };
+  return { controller, ctx, key, type };
+}
+
+test("smart pinyin sentence mode on the real rime-pinyin-simp dictionary: the whole sentence ranks first and Space commits it", async () => {
+  const { controller, ctx, key, type } = await realSimpController();
+  expect(type("woshiyigezhongguoren").candidates[0]).toBe("我是一个中国人");
+  expect(controller.feedKey(key(" "), ctx)).toEqual({ handled: true, commit: "我是一个中国人" });
+  expect(controller.snapshot()).toMatchObject({ composing: false, committedText: "" });
+});
+
+test("smart pinyin partial select keeps composing and Backspace reverts it (real dictionary)", async () => {
+  const { controller, ctx, key, type } = await realSimpController();
+  const snapshot = type("woshiyigezhongguoren");
+  const slot = snapshot.candidates.findIndex((candidate) => candidate !== "我是一个中国人" && "我是一个中国人".startsWith(candidate));
+  expect(slot).toBeGreaterThan(0);
+  const chosen = snapshot.candidates[slot]!;
+  expect(controller.feedKey(key(String(slot + 1)), ctx)).toEqual({ handled: true, commit: undefined });
+  const partial = controller.snapshot();
+  expect(partial.composing).toBe(true);
+  expect(partial.committedText).toBe(chosen);
+  expect(partial.segmentedPreedit.startsWith(chosen)).toBe(true);
+  expect(controller.feedKey(key("Backspace"), ctx)).toEqual({ handled: true });
+  expect(controller.snapshot()).toMatchObject({ committedText: "", preedit: "woshiyigezhongguoren" });
+});
