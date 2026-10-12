@@ -12,7 +12,7 @@ const installation: Installation & { workspaceId: string; knowloomKb: null } = {
 const routine: Routine = { routineId: "routine_one", agentId: agent.agentId, displayName: "团队例行总结", message: "Summarize", revision: 3, status: "paused", enabled: false, schedule: { kind: "daily", timezone: "Asia/Shanghai", time: "09:30" }, scheduleLabel: "每天 09:30", nextRunAt: null, delivery: { kind: "none" }, owner: { kind: "console" } };
 const base = "/api/admin/v1";
 const route = "#agents/" + agent.agentId;
-const initialData = (): Record<string, any> => ({ "/agents": [agent], "/channels": [connection], "/conversations/discovered": [conversation], "/installations": [], "/coding-workspaces": [], "/routines": [routine, { ...routine, routineId: "other", agentId: "other", displayName: "Other Agent schedule" }] });
+const initialData = (): Record<string, any> => ({ "/knowledge/visible": { kbs: [{ ref: "team-knowledge", source: "self", name: "团队知识库" }] }, "/agents": [agent], "/channels": [connection], "/conversations/discovered": [conversation], "/installations": [], "/coding-workspaces": [], "/routines": [routine, { ...routine, routineId: "other", agentId: "other", displayName: "Other Agent schedule" }] });
 function receipt(body: any) {
   const { expectedRevision, ...fields } = body;
   return { ...installation, ...fields, revision: (expectedRevision ?? 0) + 1, repositoryBindings: fields.repositoryBindings.map((r: any, ordinal: number) => ({ ...r, bindingId: "binding_" + ordinal, revision: 1, ordinal })), codingWorkspaceId: fields.repositoryBindings.find((r: any) => r.isDefault)?.codingWorkspaceId ?? null };
@@ -66,7 +66,7 @@ test("workspace entry keeps list selection and uses exact owned Agent list, save
   expect(h.page.textContent).toContain("Fake Agent"); expect(h.page.textContent).toContain("v3"); expect(h.page.textContent).toContain("fake-user");
   expect(h.page.textContent).toContain("调用者账号"); expect(h.page.textContent).toContain("尚未接入");
   expect(h.page.querySelectorAll("textarea")).toHaveLength(0); expect(h.page.querySelectorAll("button").some(n => /运行|Run|开始任务/.test(n.textContent) && !n.disabled)).toBe(false);
-  h.button("能力").click(); await tick(); expect(h.page.textContent).toContain("fake-model"); expect(h.page.textContent).toContain("team-knowledge"); expect(h.page.textContent).toContain("review-code"); expect(h.page.textContent).toContain("coding"); expect(h.page.textContent).toContain("所有使用位置");
+  h.button("能力").click(); await tick(); expect(h.page.textContent).toContain("fake-model"); expect(h.page.textContent).toContain("团队知识库"); expect(h.page.textContent).not.toContain("team-knowledge"); expect(h.page.textContent).toContain("review-code"); expect(h.page.textContent).toContain("coding"); expect(h.page.textContent).toContain("所有使用位置");
   h.button("完整配置").click(); await tick(); expect(h.location.hash).toBe(route + "/edit");
   expect(h.calls.some(c => c.path === base + "/agents/" + agent.agentId)).toBe(false); expect(writes(h)).toEqual([]);
   h.history.back(); await tick(); h.button("返回 Agents").click(); await tick(); expect(h.location.hash).toBe(route + "/edit");

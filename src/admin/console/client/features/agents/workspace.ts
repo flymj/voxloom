@@ -1,3 +1,4 @@
+import { renderKbNames } from "../../ui/kb-picker.ts";
 import { serviceProfileSummary } from "./service-profile.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { createWorkflowScope, type WorkflowResource } from "../../core/workflow.ts";
@@ -148,7 +149,7 @@ export function createAgentWorkspace(ctx: FeatureContext, agentId: string, compa
     fullConfig.disabled = !agent;
     publicProfile.replaceChildren(...(agent ? [serviceProfileSummary(agent.serviceProfile)] : []));
     capabilityDetails.replaceChildren();
-    if (agent) for (const [key, value] of [["模型", agent.modelId], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["允许的能力", agent.capabilityPacks.join(" · ")]]) capabilityDetails.append(el("dt", "", key), el("dd", "", value));
+    if (agent) for (const [key, value] of [["模型", agent.modelId], ["知识库", ""], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["允许的能力", agent.capabilityPacks.join(" · ")]]) { const cell = el("dd", "", value); capabilityDetails.append(el("dt", "", key), cell); if (key === "知识库") renderKbNames(cell, agent.knowloomKbs, local.request, current); }
   }
   function setOptions(control: HTMLSelectElement, values: Array<[string, string]>, selected: string) {
     control.replaceChildren();

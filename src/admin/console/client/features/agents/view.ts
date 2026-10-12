@@ -6,7 +6,7 @@ import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, 
 import { type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { createSkillTablePicker } from "../extensions/skill-table-picker.ts";
 import { parseCatalog } from "../extensions/model.ts";
-import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
+import { createKbPicker, parseVisibleKbs, renderKbNames, type KbPicker } from "../../ui/kb-picker.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
 import { loadTeams, teamsOfAgent } from "../teams/model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
@@ -14,7 +14,7 @@ import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
 const kindLabel = (kind: AgentDraft["kind"], long = false) => kind === "local" ? (long ? "本地 Agent" : "本地") : kind === "a2a" ? (long ? "外部 A2A Agent" : "A2A") : (long ? "QCA Agent" : "QCA");
 export interface ListFilters { search: string; kind: string; enabled: string }
 export function createAgentList(filters: ListFilters, actions: {
-  title?: string; remove?(agent: AgentRecord): void; create(): void; reload(): void; select(id: string | null): void;
+  knowledge?(path: string): Promise<unknown>; title?: string; remove?(agent: AgentRecord): void; create(): void; reload(): void; select(id: string | null): void;
   edit(id: string): void; toggle(agent: AgentRecord): void; openWorkspace?(id: string): void;
 }) {
   const node = el("section", "page"); node.dataset.design = "v2";
@@ -93,7 +93,7 @@ export function createAgentList(filters: ListFilters, actions: {
     const content = el("div", "detail-body");
     const properties = el("dl", "properties");
     const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : agent.kind === "a2a" ? [["Agent Card", agent.a2aCardUrl], ["认证", agent.a2aAuth === "bearer" ? "Bearer 令牌" + (agent.a2aTokenConfigured ? "（已配置）" : "（未配置）") : "无"]] : [["模型", agent.modelId]];
-    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.join("、") || "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"]] : []), ...(agent.kind === "local" && agent.a2aPublished ? [["Agent Card", `/a2a/agents/${agent.agentId}/.well-known/agent-card.json`]] : [])]) { properties.append(el("dt", "", key), el("dd", "", value)); }
+    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.length ? "已绑定 " + agent.knowloomKbs.length + " 个知识库" : "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess], ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"]] : []), ...(agent.kind === "local" && agent.a2aPublished ? [["Agent Card", `/a2a/agents/${agent.agentId}/.well-known/agent-card.json`]] : [])]) { const cell = el("dd", "", value); properties.append(el("dt", "", key), cell); if (key === "知识库" && actions.knowledge) renderKbNames(cell, agent.knowloomKbs, actions.knowledge, () => selected === agent.agentId); }
     const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), actions.openWorkspace ? "button" : "button primary");
     if (actions.openWorkspace) {
       const workspace = button("打开工作区", () => actions.openWorkspace?.(agent.agentId), "button primary");

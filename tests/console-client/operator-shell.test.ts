@@ -144,3 +144,11 @@ test("operator knowledge entry lists names and links to Agent configuration", as
   expect(h.root.textContent).not.toContain("kb_internal");
   expect(h.root.textContent).not.toContain("未找到页面");
 });
+
+test("Agent detail resolves knowledge labels instead of showing stored IDs", async () => {
+  const record = fakeAgent({ knowloomKbs: ["kb_internal"] });
+  const h = await operator("#access/agents", path => path.endsWith("/agents") ? Promise.resolve(Response.json([record])) : path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json({ kbs: [{ ref: "kb_internal", source: "self", name: "产品文档" }] })) : undefined);
+  h.button("Fake Agent").click(); await tick(); await tick();
+  expect(h.root.textContent).toContain("产品文档");
+  expect(h.root.textContent).not.toContain("kb_internal");
+});
