@@ -211,6 +211,23 @@ the agent uid cannot change the executor code and the admin cannot gain arbitrar
 this path. A console/executor protocol mismatch makes the executor exit and be restarted by the
 service manager, so refresh it right after the console deploy.
 
+## Link loss and reconnection
+
+If the executor link drops after start (parent restart, socket replaced, network-less stall), the executor process
+does not exit. It cancels its local runs (the parent already marks them `executor_disconnected`), keeps its Runtime,
+native CLI server and model relay, writes `agent-executor: executor_link_lost; reconnecting` to stderr once, and
+retries the connection with backoff (250 ms doubling to 5 s, plus jitter). When the handshake and the `model.config`
+fetch succeed it writes `agent-executor: executor_link_restored` and serves new runs; session workspaces and
+`runtime/executor-sessions.json` are untouched. While the parent still holds the old session it answers `link_busy`;
+the executor keeps retrying and the parent takes the stale session over as soon as its channel is closed or silent for
+a full heartbeat window.
+
+`VOXLOOM_EXECUTOR_RECONNECT_BUDGET_MS` (default `600000`, 10 minutes; `0` = unlimited) bounds the total time spent
+reconnecting. After it the executor exits 75 `executor_link_lost`, and the service manager (`Restart=always` /
+`KeepAlive`) remains the backstop that starts a fresh process. A refused secret (`link_auth_failed`) exits 78
+immediately; SIGTERM/SIGINT while reconnecting is a clean exit 0. The first connection after process start is
+unchanged: exit 76 if the parent is not reachable within 30 s.
+
 ## Uninstall
 
 ```bash

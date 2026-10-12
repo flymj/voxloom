@@ -98,14 +98,17 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
   const llm = fakeLlm(options.script, options.accept ?? (() => tokens[tokens.length - 1]!), options.bySession, options.slow);
   const fp = fakePort();
   const ended: string[] = [];
-  const server = await startExecutorLinkServer({
+  const startLinkServer = () => startExecutorLinkServer({
     linkDir, linkGroupGid: GID, secret: SECRET, parentPort: fp.port, endRun: (ref) => { ended.push(ref); },
     readiness: () => ({ state: "connected", capabilityReady: true, reason: null }),
     // The proxy's current origin travels with the token; `deadUrlFirst` simulates a proxy that moved.
     modelToken: () => { const n = tokenCalls++; return { token: tokens[Math.min(n, tokens.length - 1)]!, url: options.deadUrlFirst && n === 0 ? "http://127.0.0.1:1" : llm.url }; },
     heartbeat: { intervalMs: 200, missLimit: 3 },
   });
+  let server = await startLinkServer();
   cleanup.push(() => server.stop());
+  /** A new parent link server on the same socket path (after `server.stop()`), as a restarted parent would run. */
+  const restartServer = async () => { server = await startLinkServer(); cleanup.push(() => server.stop()); return server; };
   mkdirSync(join(root, "runtime"), { recursive: true });
   writeFileSync(join(root, "runtime", "runtime-models.json"), JSON.stringify({
     schema_version: "flyclaw.runtime.models.v1",
@@ -144,7 +147,7 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
     deadlineAt: Date.now() + 120_000,
     bind: async (ids: { runtimeRunId: string; executionRunId: string }) => { binds.push(ids); return ADMISSION; },
   });
-  return { server, root, linkDir, secretFile, llm, fp, ended, get proc() { return proc; }, restart, stderr, input, personal, args, env, tokenCalls: () => tokenCalls };
+  return { get server() { return server; }, restartServer, root, linkDir, secretFile, llm, fp, ended, get proc() { return proc; }, restart, stderr, input, personal, args, env, tokenCalls: () => tokenCalls };
 }
 /** awaitRun with a diagnostic on timeout (never prints secrets: ops and counts only). */
 async function finalOf(f: Awaited<ReturnType<typeof fixture>>, runRef: string, ms = 60_000) {
@@ -301,19 +304,47 @@ describe("agent-executor process", () => {
     expect(final.status).not.toBe("completed");
   }, 120_000);
 
-  test("link loss: the executor cancels its runs and exits non-zero within a bound", async () => {
+  test("link loss: the executor cancels its runs, keeps running, reconnects to a new link server and serves a fresh run", async () => {
     const f = await fixture({ script: [{ tool: "personal", args: READ }] });
     f.fp.state.hold = true;
-    await f.server.dispatchRun({ input: f.input(), personal: f.personal() });
+    const lostRun = await f.server.dispatchRun({ input: f.input(), personal: f.personal() });
     await until(() => f.fp.log.some((entry) => entry.op === "authorize"));
+    f.server.stop();
+    // No exit: the executor stays up and says so once.
+    expect(await exited(f.proc!, 3_000)).toBeNull();
+    expect(f.stderr.text).toContain("executor_link_lost; reconnecting");
+    expect(f.stderr.text.split("executor_link_lost; reconnecting").length - 1).toBe(1);
+    await until(() => f.fp.state.aborted >= 1, 10_000);
+    f.fp.state.hold = false;
+    const server = await f.restartServer();
+    await until(() => server.isLive(), 10_000);
+    await until(() => f.stderr.text.includes("executor_link_restored"), 5_000);
+    expect(await exited(f.proc!, 100)).toBeNull();
+    expect(lostRun.runRef).toBeDefined();
+    const started = await server.dispatchRun({ input: f.input(), personal: f.personal() });
+    expect((await finalOf(f, started.runRef)).status).toBe("completed");
+  }, 120_000);
+
+  test("link loss: after the reconnect budget the executor exits 75 so the service manager can restart it", async () => {
+    const f = await fixture({ script: [], env: { VOXLOOM_EXECUTOR_RECONNECT_BUDGET_MS: "1500" } });
+    // The Runtime must be up first: a link drop during startup is still the startup failure (76), not link loss.
+    expect((await finalOf(f, (await f.server.dispatchRun({ input: f.input(), personal: null })).runRef)).status).toBe("completed");
     const stopped = Date.now();
     f.server.stop();
     const code = await exited(f.proc!, 15_000);
-    expect(code).not.toBeNull();
-    expect(code).not.toBe(0);
     expect(code).toBe(75);
-    expect(Date.now() - stopped).toBeLessThan(15_000);
-    expect(f.stderr.text).toContain("executor_link_lost");
+    expect(Date.now() - stopped).toBeGreaterThanOrEqual(1_400);
+    expect(f.stderr.text).toContain("executor_link_lost; reconnecting");
+    expect(f.stderr.text).toContain("agent-executor: executor_link_lost\n");
+  }, 120_000);
+
+  test("link loss: SIGTERM while reconnecting is a clean exit 0", async () => {
+    const f = await fixture({ script: [] });
+    expect((await finalOf(f, (await f.server.dispatchRun({ input: f.input(), personal: null })).runRef)).status).toBe("completed");
+    f.server.stop();
+    await until(() => f.stderr.text.includes("reconnecting"), 10_000);
+    f.proc!.kill("SIGTERM");
+    expect(await exited(f.proc!, 10_000)).toBe(0);
   }, 120_000);
 });
 
