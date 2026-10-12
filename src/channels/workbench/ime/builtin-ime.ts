@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "./indexes.ts";
+import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_BIGRAM_PATH, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "./indexes.ts";
 
 /**
  * Server side of the Workbench built-in IME (pinyin + wubi86). Mirrors Aerie's
@@ -115,7 +115,27 @@ export function loadWorkbenchPinyinDictionaryInfo(
   return pending;
 }
 
+let bigramInfo: Promise<{ sha256: string; bytes: number }> | undefined;
+
+/** sha256 and size of the embedded sentence language model, hashed once per process (the body is not kept). */
+export function loadWorkbenchPinyinBigramInfo(): Promise<{ sha256: string; bytes: number }> {
+  if (bigramInfo === undefined) {
+    const pending = Bun.file(WORKBENCH_PINYIN_BIGRAM_PATH).arrayBuffer().then((bytes) => ({
+      sha256: createHash("sha256").update(new Uint8Array(bytes)).digest("hex"),
+      bytes: bytes.byteLength,
+    }));
+    pending.catch(() => { if (bigramInfo === pending) bigramInfo = undefined; });
+    bigramInfo = pending;
+  }
+  return bigramInfo;
+}
+
+export function workbenchBigramUrl(base: string, sha256: string): string {
+  return `${base}/ime/bigram?sha256=${sha256}`;
+}
+
 export type WorkbenchPinyinDictionaryConfig = {
+  pinyin_bigram: { sha256: string; bytes: number; url: string };
   pinyin_dictionaries: readonly { id: WorkbenchPinyinDictionaryId; sha256: string; bytes: number; url: string }[];
   pinyin_dictionary_default: WorkbenchPinyinDictionaryId;
   pinyin_fuzzy_default: readonly string[];
@@ -151,7 +171,9 @@ async function pinyinDictionaryConfig(
     const info = await loadWorkbenchPinyinDictionaryInfo(id);
     return { id, sha256: info.sha256, bytes: info.bytes, url: workbenchDictionaryUrl(base, id, info.sha256) };
   }));
-  return { pinyin_dictionaries, pinyin_dictionary_default: defaultDictionary, pinyin_fuzzy_default: [...defaultFuzzy] };
+  const model = await loadWorkbenchPinyinBigramInfo();
+  const pinyin_bigram = { sha256: model.sha256, bytes: model.bytes, url: workbenchBigramUrl(base, model.sha256) };
+  return { pinyin_bigram, pinyin_dictionaries, pinyin_dictionary_default: defaultDictionary, pinyin_fuzzy_default: [...defaultFuzzy] };
 }
 
 /** Same shapes as Aerie's webAppConfig: wubi86 alone is not started active. */

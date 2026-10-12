@@ -1,11 +1,12 @@
 // Vanilla-DOM port of Aerie's components/web-ime.tsx. The engine
 // (@fly-family/ime-core) and the framework-free controller/adapter/helpers are
 // bundled unmodified from the sibling Aerie checkout; see scripts/build-workbench-ime.ts.
-import { parseImeIndex, PinyinDictionary, PinyinScheme, SmartPinyinScheme, WubiScheme } from "@fly-family/ime-core";
+import { parseImeIndex, PinyinBigram, PinyinDictionary, PinyinScheme, SmartPinyinScheme, WubiScheme } from "@fly-family/ime-core";
 import { WebImeAdapter } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/adapter";
 import { caretRect } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/caret-rect";
 import { WebImeController, type WebImeSnapshot } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/controller";
 import { defaultTextInserter, type EditableTarget } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/insert-text";
+import { readPinyinBigramEnabled, subscribePinyinBigram } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/bigram-storage";
 import { resolvePinyinDictionary } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/dictionary-storage";
 import { resolvePinyinFuzzy, subscribePinyinFuzzy } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/fuzzy-storage";
 import {
@@ -22,6 +23,7 @@ import {
 	builtinImePlan,
 	type AppConfig,
 	type BuiltinImeSchemeConfig,
+	type PinyinBigramConfig,
 	type PinyinDictionaryConfig,
 	type WebImeSchemeId,
 } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/types";
@@ -32,6 +34,7 @@ const INDEX_FORMAT: Record<WebImeSchemeId, { maxCodeLength: number; lastCodeChar
 };
 const MAX_INDEX_ATTEMPTS = 3;
 const MAX_DICTIONARY_ATTEMPTS = 3;
+const MAX_BIGRAM_ATTEMPTS = 2;
 
 /** The Workbench `api()` helper: relative `/ime/...` paths resolve under /api/workbench/v1. */
 export type WorkbenchApi = (path: string, options?: { stream?: boolean }) => Promise<unknown>;
@@ -93,6 +96,12 @@ class WorkbenchIme {
 	private dictionaryAttempt = 0;
 	private decoded: PinyinDictionary | null = null;
 	private fuzzyDefault: readonly string[] = [];
+	// Sentence language model: fetched in the background once the scheme is usable, kept decoded
+	// so toggling the shared flag never downloads again. Any failure means unigram ranking.
+	private bigramSpec: PinyinBigramConfig | null = null;
+	private bigram: PinyinBigram | null = null;
+	private bigramLoading = false;
+	private bigramFailures = 0;
 	private smart: SmartPinyinScheme | null = null;
 	// User learning (browser-local IndexedDB; no UI here, the shared flag and clear event are honoured).
 	private learning: PinyinLearningBinding | null = null;
@@ -123,6 +132,13 @@ class WorkbenchIme {
 		this.dictionary = resolvePinyinDictionary(plan);
 		// Unlike the dictionary, fuzzy rules apply immediately when the stored choice changes.
 		this.fuzzyDefault = plan.pinyinFuzzyDefault;
+		this.bigramSpec = plan.pinyinBigram;
+		subscribePinyinBigram(() => {
+			if (!this.decoded || !this.smart || !this.controller.hasScheme) return;
+			// Cached model: rebuild right away. Otherwise the first enable starts the download.
+			if (!readPinyinBigramEnabled() || this.bigram) void this.installSmart(this.decoded);
+			else void this.ensureBigram();
+		});
 		subscribePinyinFuzzy(() => {
 			if (!this.smart) return;
 			this.smart.setFuzzyRules(resolvePinyinFuzzy({ pinyinFuzzyDefault: this.fuzzyDefault }).join(","));
@@ -190,8 +206,33 @@ class WorkbenchIme {
 		this.smart = new SmartPinyinScheme(decoded, {
 			fuzzy: resolvePinyinFuzzy({ pinyinFuzzyDefault: this.fuzzyDefault }).join(","),
 			...(binding ? { learning: binding.store } : {}),
+			...(readPinyinBigramEnabled() && this.bigram ? { bigram: this.bigram } : {}),
 		});
 		this.controller.setScheme(this.smart);
+		void this.ensureBigram();
+	}
+
+	/** Downloads the model (two attempts in all) and rebuilds the scheme with it; failure keeps unigram ranking. */
+	private async ensureBigram(): Promise<void> {
+		const spec = this.bigramSpec;
+		if (!spec || !readPinyinBigramEnabled() || this.bigram || this.bigramLoading) return;
+		if (this.bigramFailures >= MAX_BIGRAM_ATTEMPTS) return;
+		this.bigramLoading = true;
+		try {
+			while (this.bigramFailures < MAX_BIGRAM_ATTEMPTS) {
+				try {
+					this.bigram = await this.fetchBigram(spec);
+					break;
+				} catch {
+					this.bigramFailures += 1;
+				}
+			}
+		} finally {
+			this.bigramLoading = false;
+		}
+		if (this.bigram && readPinyinBigramEnabled() && this.decoded && this.smart && this.controller.hasScheme) {
+			await this.installSmart(this.decoded);
+		}
 	}
 
 	// The dictionary loads when a scheme is active so boot stays cheap while the
@@ -242,9 +283,9 @@ class WorkbenchIme {
 	}
 
 	/** The digest header is always required; the bytes are re-hashed whenever SubtleCrypto exists. */
-	private async fetchDictionary(spec: PinyinDictionaryConfig): Promise<PinyinDictionary> {
+	private async fetchVerified(url: string, expected: string, what: string): Promise<Uint8Array> {
 		// Not through api(): that helper fetches with cache "no-store", which would re-download
-		// the ~28 MB dictionary on every page load. The URL carries ?sha256=, so the default
+		// the large binary on every page load. The URL carries ?sha256=, so the default
 		// cache mode is safe; auth mirrors api() (same-origin cookie, or the operator bearer token).
 		const headers: Record<string, string> = {};
 		try {
@@ -253,17 +294,21 @@ class WorkbenchIme {
 		} catch {
 			// No storage: the cookie session still authenticates an account.
 		}
-		const response = await fetch(`/api/workbench/v1/ime/dictionary/${spec.id}?sha256=${spec.sha256}`, {
-			credentials: "same-origin",
-			cache: "default",
-			headers,
-		});
-		if (!response.ok) throw new Error("dictionary unavailable");
-		if (response.headers.get("x-voxloom-ime-sha256") !== spec.sha256) throw new Error("dictionary digest mismatch");
+		const response = await fetch(url, { credentials: "same-origin", cache: "default", headers });
+		if (!response.ok) throw new Error(`${what} unavailable`);
+		if (response.headers.get("x-voxloom-ime-sha256") !== expected) throw new Error(`${what} digest mismatch`);
 		const bytes = new Uint8Array(await response.arrayBuffer());
 		const subtle = globalThis.crypto?.subtle;
-		if (subtle && hex(await subtle.digest("SHA-256", bytes)) !== spec.sha256) throw new Error("dictionary digest mismatch");
-		return PinyinDictionary.decode(bytes);
+		if (subtle && hex(await subtle.digest("SHA-256", bytes)) !== expected) throw new Error(`${what} digest mismatch`);
+		return bytes;
+	}
+
+	private async fetchDictionary(spec: PinyinDictionaryConfig): Promise<PinyinDictionary> {
+		return PinyinDictionary.decode(await this.fetchVerified(`/api/workbench/v1/ime/dictionary/${spec.id}?sha256=${spec.sha256}`, spec.sha256, "dictionary"));
+	}
+
+	private async fetchBigram(spec: PinyinBigramConfig): Promise<PinyinBigram> {
+		return PinyinBigram.decode(await this.fetchVerified(`/api/workbench/v1/ime/bigram?sha256=${spec.sha256}`, spec.sha256, "bigram"));
 	}
 
 	private async fetchIndex(schemeId: WebImeSchemeId, expected: string): Promise<string> {

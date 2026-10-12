@@ -1,0 +1,47 @@
+{
+  "schema_version": "aerie.pinyin-bigram-source.v1",
+  "corpus": {
+    "name": "pleisto/wikipedia-cn-20230720-filtered",
+    "url": "https://huggingface.co/datasets/pleisto/wikipedia-cn-20230720-filtered",
+    "file": "wikipedia-cn-20230720-filtered.json",
+    "sha256": "3a4dcb0e1b37436358d6cc5de28300071d55367395381958eba9fd38b3d78e32",
+    "bytes": 524489333,
+    "license": "CC BY-SA 4.0 (Wikipedia text)"
+  },
+  "dictionary": {
+    "id": "rime-ice",
+    "path": "packaging/pinyin-ice/pinyin.dict",
+    "sha256": "a7742bf4d7b2033c93f5d052dabf09fd069939b042ba7cabb1b97af30a04aef6"
+  },
+  "parameters": {
+    "min_pair_count": 10,
+    "min_word_count": 1,
+    "requested_min_pair_count": 3,
+    "holdout_every": 100,
+    "max_docs": null,
+    "max_word_chars": 8,
+    "tokenizer": "forward maximum matching over all-CJK dictionary texts; uncovered characters are <unk> (counted, not stored)",
+    "smoothing": "Witten-Bell at runtime: lambda(a)=c(a)/(c(a)+T(a)), c and T taken before pruning"
+  },
+  "stats": {
+    "documents": 252001,
+    "heldOut": 2546,
+    "sentences": 20318386,
+    "characters": 137263931,
+    "tokens": 73535072,
+    "unknownTokens": 432,
+    "words": 469339,
+    "pairsBeforePrune": 19902689,
+    "pairsAfterPrune": 898913
+  },
+  "output": {
+    "path": "pinyin-bigram.bin",
+    "format": "aerie.pinyin-bigram.v1",
+    "sha256": "3a9cfb9e46f7b61651ac72b9c9acd25ca7f4d6e76b4210415eed299401d3032c",
+    "bytes": 19308796
+  },
+  "generator": {
+    "path": "scripts/ime/train-pinyin-bigram.ts",
+    "command": "bun scripts/ime/train-pinyin-bigram.ts --corpus <wikipedia-cn-20230720-filtered.json> --dictionary packaging/pinyin-ice/pinyin.dict --out packaging/pinyin-bigram/pinyin-bigram.bin --min-pair-count 3 --holdout-every 100"
+  }
+}
