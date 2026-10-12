@@ -24,6 +24,7 @@ import {
   type CodingTaskAttempt,
 } from "./task-attempt-model.ts";
 import { reduceCodingExecutorObservation } from "./task-result-reducer.ts";
+import { repositorySettlementStatus } from "./repository-evidence.ts";
 import { PublicPathPolicy } from "../presentation/public-path-policy.ts";
 import { machinePathRoots } from "../config/paths.ts";
 import { DEFAULT_WAITING_PROMPT_TTL_MS } from "./task-lineage.ts";
@@ -364,7 +365,7 @@ export class CodingTaskExecutionCoordinator {
         ? terminalDecisionFromOutcome(outcome)
         : null;
       const repositoryIncomplete = outcome.repositoryResults?.some((item) =>
-        item.status !== "completed"
+        repositorySettlementStatus(item) !== "completed"
       ) ?? false;
       const persistedStatus = terminalDecision === null
         ? outcome.status === "partial"
@@ -758,7 +759,9 @@ function terminalDecisionFromOutcome(
   if (outcome.codingResult !== undefined) {
     const decision = mapAerieCodingResult(outcome.codingResult);
     if (decision.lifecycle !== "completed") return decision;
-    if (outcome.repositoryResults?.some((item) => item.status !== "completed")) {
+    if (outcome.repositoryResults?.some((item) =>
+      repositorySettlementStatus(item) !== "completed"
+    )) {
       return {
         lifecycle: "failed",
         code: "coding_repository_incomplete",
@@ -775,6 +778,10 @@ function terminalDecisionFromOutcome(
             ...decision.result,
             repositoryResults: outcome.repositoryResults.map((item) => ({
               ...item,
+              // The settled projection records the settlement meaning; the
+              // Runtime's own per-repository verdict stays preserved in the
+              // receipt and the raw executor outcome.
+              status: repositorySettlementStatus(item),
               receipt: { ...item.receipt },
             })),
           },

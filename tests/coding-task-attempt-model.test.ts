@@ -147,6 +147,141 @@ describe("coding task attempt result reduction", () => {
     })).toEqual({ status: "failed", failure: "repository A incomplete" });
   });
 
+  test("governance denials are permission behavior, not repository failure evidence", () => {
+    const answer = "两仓库核对完成：holmes 侧实读源码验证，xtest 侧本轮仅能推断。";
+    // run 9cb2b60b shape: the read-only member refused every attempted effect
+    // (bash under a read-only member, out-of-boundary paths). The Runtime
+    // counts those `denied` calls as failures, so the member reports failed.
+    const deniedOnlyRepository = {
+      repositoryId: "repo-xtest",
+      status: "failed" as const,
+      summary: "0 recorded operations succeeded; 2 failed or were denied. This is operation evidence, not a verification verdict.",
+      receipt: {
+        scope_digest: "scope-1",
+        base_head: "3f9c1d2",
+        tool_call_count: 2,
+        completed_count: 0,
+        failed_count: 2,
+        tool_receipts: [
+          { tool_call_id: "call-bash", tool_id: "run_command", status: "denied" },
+          { tool_call_id: "call-write", tool_id: "write_file", status: "denied" },
+        ],
+      },
+    };
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "completed",
+      resultText: answer,
+      errorText: "",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: [deniedOnlyRepository],
+    })).toEqual({
+      status: "completed",
+      result: {
+        quality: "complete",
+        summary: answer,
+        facts: [],
+        evidence: [],
+        artifacts: [],
+        gaps: [],
+        // The settled projection upgrades the denied-only member to
+        // completed settlement semantics; the Runtime's own failed verdict
+        // and the refused receipts stay preserved inside the receipt.
+        repositoryResults: [{ ...deniedOnlyRepository, status: "completed" }],
+      },
+    });
+
+    // Succeeded reads plus a governance refusal still settle completed: the
+    // refusal is by-design permission behavior, not unfinished work.
+    const readsPlusDenialRepository = {
+      repositoryId: "repo-holmes",
+      status: "partial" as const,
+      summary: "3 recorded operations succeeded; 1 failed or were denied.",
+      receipt: {
+        scope_digest: "scope-1",
+        tool_call_count: 4,
+        completed_count: 3,
+        failed_count: 1,
+        tool_receipts: [
+          { tool_call_id: "call-read-1", tool_id: "read_file", status: "succeeded" },
+          { tool_call_id: "call-read-2", tool_id: "read_file", status: "succeeded" },
+          { tool_call_id: "call-read-3", tool_id: "grep", status: "succeeded" },
+          { tool_call_id: "call-bash", tool_id: "run_command", status: "denied" },
+        ],
+      },
+    };
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "completed",
+      resultText: answer,
+      errorText: "",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: [readsPlusDenialRepository],
+    })).toMatchObject({ status: "completed", result: { summary: answer } });
+  });
+
+  test("genuine tool failures still fail the repository settlement", () => {
+    const genuinelyFailedRepository = {
+      repositoryId: "repo-holmes",
+      status: "failed" as const,
+      summary: "0 recorded operations succeeded; 1 failed or were denied.",
+      receipt: {
+        scope_digest: "scope-1",
+        tool_call_count: 1,
+        completed_count: 0,
+        failed_count: 1,
+        tool_receipts: [
+          { tool_call_id: "call-command", tool_id: "run_command", status: "failed" },
+        ],
+      },
+    };
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "completed",
+      resultText: "有答案但命令真实失败",
+      errorText: "",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: [genuinelyFailedRepository],
+    })).toEqual({
+      status: "failed",
+      failure: "one or more repository outcomes are incomplete",
+    });
+
+    // A member that recorded no attributed operations keeps the Runtime's
+    // own verdict: unfinished evidence still blocks settlement.
+    const noOperationsRepository = {
+      repositoryId: "repo-untouched",
+      status: "partial" as const,
+      summary: "No repository operations recorded",
+      receipt: {
+        scope_digest: "scope-1",
+        tool_call_count: 0,
+        completed_count: 0,
+        failed_count: 0,
+        tool_receipts: [],
+      },
+    };
+    expect(reduceCodingExecutorObservation({
+      executorStatus: "completed",
+      resultText: "仅从上下文回答",
+      errorText: "",
+      missingEvidence: [],
+      facts: [],
+      evidence: [],
+      artifacts: [],
+      repositoryResults: [noOperationsRepository],
+    })).toEqual({
+      status: "failed",
+      failure: "one or more repository outcomes are incomplete",
+    });
+  });
+
   test("rejects result quality gaps and content digest contradictions", () => {
     const withoutGaps: CodingTaskResult = {
       resultId: "task-1:attempt:1:result",

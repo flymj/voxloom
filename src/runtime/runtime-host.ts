@@ -107,6 +107,7 @@ import type {
   HostRunGrant,
 } from "./coding-task-runtime.ts";
 export type { HostRunGrant } from "./coding-task-runtime.ts";
+import { repositorySettlementStatus } from "../coding/repository-evidence.ts";
 
 const PACK_ROOTS_ENV = "FLYCLAW_AGENT_PACK_ROOTS";
 
@@ -1680,8 +1681,8 @@ export class RuntimeHost implements CodingRuntimePort {
       // work, not an execution failure. Preserve that distinction so the main
       // Agent remembers the result and an operator can explicitly resume it.
       status: runtimeStatus === "cancelled" ? "cancelled" : result.waitingForInput === true || isHostInputWait(runtimeStatus) ? "waiting"
-        : result.status === "completed" && repositoryResults?.some(item => item.status !== "completed")
-        ? repositoryResults.some(item => item.status === "failed") ? "failed" : "partial"
+        : result.status === "completed" && repositoryResults?.some(item => repositorySettlementStatus(item) !== "completed")
+        ? repositoryResults.some(item => repositorySettlementStatus(item) === "failed") ? "failed" : "partial"
         : mapRuntimeRunStatus(result.status),
       runtimeTaskId,
       childRuns,
