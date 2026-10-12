@@ -5,7 +5,7 @@ import {
 } from "../accounts/machine-protocol.ts";
 
 export const MACHINE_PROVIDER_ID = "voxloom.machines";
-export const MACHINE_INSTRUCTION = "For configured remote machines use machines.list then machines.exec; these reuse your saved passwordless connection. Do not use bare local ssh or ask for sudo/additional keys.";
+export const MACHINE_INSTRUCTION = "For configured remote machines use machines.list then machines.exec; these reuse your saved passwordless connection. Each machine's timeoutMs is its saved per-command limit; a requested exec timeout can only narrow that limit and any task deadline. For longer work, use short commands and bounded polling, preserve partial output, and continue collecting and verifying results after a recoverable timeout. timedOut=true means this command reached a time limit; it does not establish SSH authentication or network failure. Do not use bare local ssh or ask for sudo/additional keys.";
 
 const messages: Record<MachineErrorCode, string> = {
   machine_invalid_input: "The machine operation has invalid arguments.",
@@ -53,11 +53,11 @@ export function createMachineCapabilityProvider(options: MachineCapabilityOption
     provider_id: MACHINE_PROVIDER_ID, revision: "1", namespace: "machines",
     operations: {
       list: {
-        description: "List your configured remote machines and their current configuration versions. Uses saved passwordless connections.",
+        description: "List your configured remote machines, current configuration versions and saved per-command timeoutMs limits. Uses saved passwordless connections.",
         parameters: { type: "object", properties: {}, additionalProperties: false },
       },
       exec: {
-        description: "Execute a command on a configured remote machine using its saved passwordless connection. Choose targetId and configVersion from machines.list.",
+        description: "Execute a command on a configured remote machine using its saved passwordless connection. Choose targetId and configVersion from machines.list. timeoutMs can only narrow the saved per-command limit and any task deadline. A timedOut result retains partial output; recover with shorter commands or bounded polling and collect the results. It does not by itself mean SSH authentication or network failure.",
         parameters: {
           type: "object", additionalProperties: false,
           properties: {

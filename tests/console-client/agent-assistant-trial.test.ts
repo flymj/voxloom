@@ -157,6 +157,24 @@ describe("试运行对比: failures, limits and disposal", () => {
     expect(text(h)).toContain("仍在运行，可在我的任务中查看"); expect(sl.pending).toBe(0);
     h.dispose();
   });
+  test("an unbounded task stays observed beyond five minutes until it completes", async () => {
+    let clock = 1_000_000;
+    const s = server({ current: () => agent({ limits: { ...agent().limits, maxTaskRuntimeSeconds: null } }) });
+    const sl = sleeper(); s.states.set(tid(1), dto(tid(1), "running"));
+    const h = await open(s.handler, { sleep: sl.sleep, now: () => clock, marginMs: 5000 });
+    try {
+      ask(h, "q"); h.button("记录改前回答").click(); await flush();
+      clock += 24 * 60 * 60 * 1000; sl.release(); await flush();
+      expect(text(h)).toContain("运行中");
+      expect(h.button("记录改前回答").disabled).toBe(true);
+      expect(sl.pending).toBe(1);
+
+      s.states.set(tid(1), done(tid(1), "长任务的最终回答")); sl.release(); await flush();
+      expect(text(h)).toContain("长任务的最终回答");
+      expect(text(h)).not.toContain("运行中");
+      expect(sl.pending).toBe(0);
+    } finally { h.dispose(); }
+  });
   test("repeated read failures end the cell instead of polling forever", async () => {
     const s = server(); s.states.set(tid(1), () => { throw Object.assign(new Error("x"), { status: 500, code: "server_error", message: "服务异常" }); });
     const sl = sleeper(); const h = await open(s.handler, { sleep: sl.sleep });

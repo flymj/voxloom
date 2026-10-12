@@ -141,7 +141,7 @@ describe("navigation convergence", () => {
     h.store.set("voxloom.console.logout-epoch", "focus-reset"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     const username = h.byId("auth-username"); username.focus(); await h.login(); const afterLogin = h.document.activeElement;
     question.dispatch("close"); await tick();
-    expect(h.location.hash).toBe("#agents"); expect(h.document.activeElement === afterLogin).toBe(true);
+    expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.document.activeElement === afterLogin).toBe(true);
     expect(h.document.activeElement === username).toBe(true); expect(h.root.textContent).not.toContain("Old account draft");
   });
 
@@ -180,10 +180,10 @@ describe("navigation convergence", () => {
     expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "个人资源", "我的账号"]);
     expect(h.button("我的账号").ancestors().some(node => node.className === "topbar")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
-    h.button("创建与配置 Agent").click(); await tick(); h.button("资源").click(); await tick();
-    const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "资源视图")!;
+    h.button("创建与配置 Agent").click(); await tick();
+    const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "创建与配置")!;
     const expected = mappings.filter(([, path]) => path.startsWith("resources/"));
-    expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(expected.map(([, , name]) => name));
+    expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(["Agents", "协作团队", ...expected.map(([, , name]) => name)]);
     for (const [key, target, name] of expected) { h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); }
   });
 
@@ -234,10 +234,9 @@ describe("navigation convergence", () => {
     expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);
   });
 
-  test.each(["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"])("valid encoded Agent ID %s keeps selected and edit links", async id => {
+  test.each(["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"])("valid encoded Agent ID %s opens the selected compact editor", async id => {
     const h = await harness({ hash: "#agents?selected=" + encodeURIComponent(id), stored: restored, agents: [fakeAgent({ agentId: id })] });
-    expect(h.location.hash).toBe("#agents?selected=" + encodeURIComponent(id));
-    h.button("完整配置").click(); await tick(); expect(h.location.hash).toBe("#agents/" + encodeURIComponent(id) + "/edit");
+    expect(h.location.hash).toBe("#agents/" + encodeURIComponent(id) + "/edit");
     expect(h.byId("field-displayName").value).toBe("Fake Agent");
   });
 
@@ -305,12 +304,12 @@ describe("navigation convergence", () => {
     const lateRobot = { robotId: "r_old", provider: "dingtalk_robot", createdAt: 0, updatedAt: 0, lastError: "", sendsLastMinute: 0, displayName: "Obsolete private robot", aliases: [], enabled: true, revision: 1, securityMode: "sign", credentialStatus: "ok", credentialGeneration: 1, ratePerMinute: 15, health: "unknown", blockedUntil: 0, bindingCount: 0 };
     const h = await harness({ transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId, username: userId, enabled: true } })) : path.endsWith("/login") ? Promise.resolve(Response.json({ userId })) : path.endsWith("/robots") ? pending.promise : undefined });
     await h.login(); h.location.hash = "#robots"; await tick(); const old = h.button("执行机器");
-    h.button("创建与配置 Agent").click(); await tick(); h.button("资源").click(); await tick(); h.button("入站连接").click(); await tick(); const before = h.calls.length; old.click(); await tick();
+    h.button("创建与配置 Agent").click(); await tick();  h.button("入站连接").click(); await tick(); const before = h.calls.length; old.click(); await tick();
     expect(h.location.hash).toBe("#resources/connections"); expect(h.calls.length).toBe(before);
     h.store.set("voxloom.console.logout-epoch", "new-owner"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     userId = "user_second"; await h.login(); const after = h.calls.length;
     old.click(); pending.resolve(Response.json([lateRobot])); await tick();
-    expect(pageCalls(h, after)).toEqual([]); expect(h.location.hash).toBe("#agents"); expect(h.root.textContent).not.toContain(lateRobot.displayName);
+    expect(pageCalls(h, after)).toEqual([]); expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.root.textContent).not.toContain(lateRobot.displayName);
     expect(h.calls.slice(before).filter(call => call.path.endsWith("/agents")).every(call => call.init.headers.get("x-voxloom-account-id") === "user_second")).toBe(true);
   });
 });

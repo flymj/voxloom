@@ -16,7 +16,7 @@ export type CellOutcome = "creating" | "running" | "completed" | "failed" | "can
 export interface TrialCell { question: string; outcome: CellOutcome; taskId: string | null; answer: string | null; reason: string; startedAt: number; endedAt: number | null }
 export interface TrialRun { revision: number; cells: TrialCell[] }
 
-export const TRIAL_MAX_QUESTIONS = 3, TRIAL_QUESTION_MAX = 4000, DEFAULT_TASK_SECONDS = 300, POLL_FAILURES_MAX = 3;
+export const TRIAL_MAX_QUESTIONS = 3, TRIAL_QUESTION_MAX = 4000, POLL_FAILURES_MAX = 3;
 const tasksPath = "/api/auth/v1/personal-tasks";
 export const UNAVAILABLE_TEXT = "仅本地、已启用并包含 assistant 能力的 Agent 支持试运行。";
 export const OPERATOR_TEXT = "平台操作者会话不能创建个人任务，请以参与者帐号登录后再试运行。";
@@ -104,7 +104,7 @@ export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, las
     message.textContent = "";
     const startedAt = now(), run: TrialRun = { revision: agent.revision, cells: questions.map(question => ({ question, outcome: "creating", taskId: null, answer: null, reason: "", startedAt, endedAt: null })) };
     if (kind === "before") { before = run; after = null; } else after = run;
-    const limit = (agent.limits.maxTaskRuntimeSeconds ?? DEFAULT_TASK_SECONDS) * 1000 + margin;
+    const limit = agent.limits.maxTaskRuntimeSeconds === null ? null : agent.limits.maxTaskRuntimeSeconds * 1000 + margin;
     const ref = { ownerAccountId: ownerId, agentId: agent.agentId, revision: agent.revision };
     renderCompare(); refreshButtons(); ensureTicker();
     await Promise.all(run.cells.map(cell => track(kind, run, cell, ref, limit)));
@@ -115,7 +115,7 @@ export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, las
     Object.assign(cell, result, { endedAt: now() });
     renderCompare(); refreshButtons();
   }
-  async function track(kind: "before" | "after", run: TrialRun, cell: TrialCell, ref: { ownerAccountId: string; agentId: string; revision: number }, limit: number) {
+  async function track(kind: "before" | "after", run: TrialRun, cell: TrialCell, ref: { ownerAccountId: string; agentId: string; revision: number }, limit: number | null) {
     let id: string;
     try {
       const created = await ctx.request(tasksPath, { method: "POST", body: { agent: ref, input: cell.question, idempotencyKey: newCommandId() } });
@@ -136,7 +136,7 @@ export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, las
         if (!currentRun(kind, run)) return;
         if (++failures >= POLL_FAILURES_MAX) { finish(kind, run, cell, { outcome: "error", reason: "读取任务状态失败：" + failureOf(error).text + " 可在「我的任务」中查看。" }); return; }
       }
-      if (now() - cell.startedAt >= limit) { finish(kind, run, cell, { outcome: "timeout", reason: "仍在运行，可在我的任务中查看。" }); return; }
+      if (limit !== null && now() - cell.startedAt >= limit) { finish(kind, run, cell, { outcome: "timeout", reason: "仍在运行，可在我的任务中查看。" }); return; }
       await sleep(pollMs);
     }
   }

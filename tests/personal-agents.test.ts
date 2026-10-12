@@ -140,7 +140,7 @@ test("each item has exactly the public fields, a revision, and leaks no configur
   }
   const mine = items.find(i => i.agentId === f.aliceMine.agentId)!;
   expect(mine).toEqual({ ownerAccountId: f.alice.user.userId, agentId: f.aliceMine.agentId, revision: f.aliceMine.revision,
-    name: "Alice private", access: "off", serviceProfile: profile, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: 300 });
+    name: "Alice private", access: "off", serviceProfile: profile, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, maxTaskRuntimeSeconds: null });
 });
 
 test("a disabled account is refused", async () => {

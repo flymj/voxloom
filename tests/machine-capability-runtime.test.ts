@@ -62,6 +62,78 @@ test("RuntimeHost makes host-supplied machine grants usable by the isolated Runt
   } finally { await host.close(); rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
 
+test("an unbounded Runtime run recovers from partial machine command timeout without repeating the command", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-machine-timeout-recovery-")));
+  const paths = resolvePaths(join(root, "data"));
+  mkdirSync(paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    schema_version: "flyclaw.runtime.models.v1", providers: { fixture: { label: "Fixture" } },
+    catalog: { "fixture:model": { id: "fixture:model", provider: "fixture", label: "Fixture", capabilities: ["text_generation"] } },
+  }));
+  const correlationId = "machine-timeout-recovery", clientRequestId = `voxloom:${correlationId}`;
+  const machineBinding = { ...binding, subject_id: `voxloom.personal:${clientRequestId}` };
+  const record = {
+    runRef: "admitted-machine-run", personal: {}, machinesEnabled: true, deadlineAt: null,
+    final: false, cancelled: false, machineBinding,
+  };
+  const commands: string[] = [], contexts: inProcess.HostCapabilityInvocationContext[] = [];
+  const requests: llmGateway.ModelRequest[] = [];
+  const provider = createMachineCapabilityProvider({
+    runForClientRequestId: id => id === clientRequestId ? record : undefined,
+    async invoke(runRef, operation, args, invocation) {
+      expect(runRef).toBe("admitted-machine-run");
+      expect(operation).toBe("exec");
+      expect(invocation.deadlineAt).toBeNull();
+      commands.push(String(args.command));
+      return args.command === "collect-all"
+        ? { exitCode: null, stdout: "sample-1\n", stderr: "", truncated: false, timedOut: true, cancelled: false }
+        : { exitCode: 0, stdout: "sample-2\n", stderr: "", truncated: false, timedOut: false, cancelled: false };
+    },
+  });
+  const host = await RuntimeHost.start({
+    paths, sessionStore: new ExecutorSessionStore(join(paths.runtimeDataDir, "sessions.json")),
+    hostCapabilities: [{ ...provider, async invoke(context, operation, args) {
+      contexts.push(context);
+      return await provider.invoke(context, operation, args);
+    } }],
+    modelGateway: { async *astream(request) {
+      requests.push(request);
+      const results = request.messages.filter(message => message.role === "tool").map(message => JSON.parse(String(message.content)));
+      if (results.length === 2) {
+        expect(results[1]).toMatchObject({ status: "completed", output: { timedOut: false, stdout: "sample-2\n" } });
+        yield { kind: "model.content.delta", payload: { delta: "Collected sample-1 and sample-2." } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
+      if (results.length === 1) {
+        expect(results[0]).toMatchObject({ status: "completed", output: { timedOut: true, stdout: "sample-1\n", cancelled: false } });
+      }
+      const callId = results.length === 0 ? "collect-all" : "collect-next";
+      const args = JSON.stringify({ targetId: "target-1", configVersion: 1,
+        command: results.length === 0 ? "collect-all" : "collect-next --after sample-1", timeoutMs: 1_000 });
+      yield { kind: "model.tool.request.started", payload: { index: 0, call_id: callId, name: "machines.exec" } };
+      yield { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: callId, delta: args } };
+      yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: callId, name: "machines.exec", arguments: args } };
+      yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+    } },
+  });
+  const started: string[] = [];
+  try {
+    const result = await host.run({
+      correlationId, sessionScopeId: correlationId, workspaceId: correlationId, instructionRevision: 1,
+      requestedCapabilities: ["read"], modelId: "fixture:model", instructions: ["Collect all samples, preserving partial results after a command timeout."],
+      message: "Collect and verify the samples from my machine.", limits: {}, hostCapabilityBinding: machineBinding,
+    }, { onStarted: async ({ runtimeRunId }) => { started.push(runtimeRunId); } });
+    expect(result.status).toBe("completed");
+    expect(result.resultText).toBe("Collected sample-1 and sample-2.");
+    expect(started).toEqual([result.runtimeRunId]);
+    expect(commands).toEqual(["collect-all", "collect-next --after sample-1"]);
+    expect(requests).toHaveLength(3);
+    expect(contexts.map(context => context.run_id)).toEqual([result.runtimeRunId, result.runtimeRunId]);
+    expect(contexts.map(context => context.client_request_id)).toEqual([clientRequestId, clientRequestId]);
+  } finally { await host.close(); rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
 test("RuntimeHost merges additional machine providers with its existing registry providers", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-machine-provider-merge-")));
   const paths = resolvePaths(join(root, "data"));

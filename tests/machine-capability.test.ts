@@ -38,6 +38,22 @@ test("machine provider routes a Runtime continuation through the admitted run an
   expect(calls).toHaveLength(1);
 });
 
+test("machine provider permits a run without a wall deadline and retains timed-out command output for recovery", async () => {
+  const record = run({ deadlineAt: null });
+  const timedOut = { ...result, exitCode: null, stdout: "sample-1\n", timedOut: true };
+  let calls = 0;
+  const provider = createMachineCapabilityProvider({
+    runForClientRequestId: () => record,
+    async invoke(_runRef, _operation, _args, invocation) {
+      expect(invocation.deadlineAt).toBeNull();
+      return ++calls === 1 ? timedOut : result;
+    },
+  });
+  expect(await provider.invoke(context(), "exec", args)).toEqual(timedOut);
+  expect(await provider.invoke(context(), "exec", args)).toEqual(result);
+  expect(calls).toBe(2);
+});
+
 test("machine provider rejects unknown, disabled, finished and conflicting run identities without calling the host", async () => {
   let calls = 0;
   const current = run();

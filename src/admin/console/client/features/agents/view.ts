@@ -456,11 +456,11 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     control.addEventListener("input", () => {
       const parsed = control.value === "" ? null : Number(control.value);
       // An incomplete native number (e.g. '-') has an empty value but is not
-      // an intentional inherited limit. Keep it invalid and JSON-dirty.
+      // an intentional blank limit. Keep it invalid and JSON-dirty.
       const value = control.validity.badInput || (parsed !== null && !Number.isFinite(parsed)) ? -1 : parsed;
       change({ limits: { ...draft.limits, [key]: value } });
     });
-    limits.append(field(limitLabels[key], control, "正整数，留空继承默认限制。"));
+    limits.append(field(limitLabels[key], control, key === "maxTaskRuntimeSeconds" ? "正整数；留空不设整轮执行时限。单次工具仍按各自超时设置执行。" : "正整数，留空继承默认限制。"));
   }
   const execution = select("field-codingExecutionMode", [["background", "后台任务"], ["foreground", "前台执行"]], draft.codingExecutionMode);
   execution.addEventListener("change", () => change({ codingExecutionMode: execution.value === "foreground" ? "foreground" : "background" }));

@@ -27,7 +27,8 @@ export interface AerieProcessInput {
   environment: Record<string, string>;
   stdin: string;
   signal?: AbortSignal;
-  timeoutMs?: number;
+  /** null leaves execution unbounded; omitted control calls keep their default. */
+  timeoutMs?: number | null;
   onRecord?: (record: AerieCliRecord) => Promise<void>;
 }
 
@@ -164,9 +165,12 @@ export class BunAerieProcessPort implements AerieProcessPort {
   }
 
   async execute(input: AerieProcessInput): Promise<AerieProcessResult> {
-    const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    const timeoutMs = input.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : input.timeoutMs;
+    if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)) {
       throw new Error("Aerie process timeout must be a positive integer");
+    }
+    if (input.signal?.aborted) {
+      throw new AerieProcessError("aerie_process_aborted", "Aerie process was aborted");
     }
     const child = Bun.spawn({
       cmd: [this.#binary, ...input.args],
@@ -196,10 +200,19 @@ export class BunAerieProcessPort implements AerieProcessPort {
         forceKillTimer.unref?.();
       }
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminate();
-    }, timeoutMs);
+    const deadlineAt = timeoutMs === null ? null : Date.now() + timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armDeadline = () => {
+      if (deadlineAt === null) return;
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) {
+        timedOut = true;
+        terminate();
+        return;
+      }
+      timer = setTimeout(armDeadline, Math.min(remaining, 2_147_483_647));
+    };
+    armDeadline();
     const onAbort = () => {
       aborted = true;
       terminate();

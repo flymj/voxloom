@@ -494,10 +494,10 @@ describe("private Runtime credential resolution", () => {
     expect(() => resolver.resolveConnection("lab-01", 1)).toThrow("unsafe_credential_path");
   });
 
-  test("caps Runtime connection limits without widening configured permissions", () => {
+  test("honors configured command timeouts above ten minutes while bounding output", () => {
     const f = fixture();
     f.admin.create(profile({ limits: { timeoutMs: 3600000, maxOutputBytes: 16777216, maxConcurrency: 32 } }));
-    expect(f.resolver.resolveConnection("lab-01", 1).limits).toEqual({ timeoutMs: 600000, maxOutputBytes: 1048576 });
+    expect(f.resolver.resolveConnection("lab-01", 1).limits).toEqual({ timeoutMs: 3600000, maxOutputBytes: 1048576 });
     f.admin.update("lab-01", 1, { limits: { timeoutMs: 3, maxOutputBytes: 17, maxConcurrency: 1 } });
     expect(f.resolver.resolveConnection("lab-01", 2).limits).toEqual({ timeoutMs: 3, maxOutputBytes: 17 });
   });

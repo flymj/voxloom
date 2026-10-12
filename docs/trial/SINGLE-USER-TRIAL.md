@@ -27,6 +27,8 @@ git rev-parse HEAD                   # 应与 sourceRevision 一致，sourceDirt
 
 若 `bun run compile` 报 Console generated bundle is stale，先 `bun run console:build` 再重新编译。
 
+任务时限调整使用执行器链接协议 v3。升级时应同时更新 Console 与执行服务；旧版执行服务会在连接阶段被拒绝，避免运行到一半才发现不支持无限时任务或续跑截止时间。
+
 首次创建 serve 和 console 两个 LaunchAgent（之后的升级不要重复执行，见下）：
 
 ```bash
@@ -404,7 +406,7 @@ voxloom trial check                     # 其中「钉钉私有任务」一节�
 | reason | 含义 | 怎么办 |
 |---|---|---|
 | `runtime_failed` | Agent 运行失败。往上看 `run.failed` / `model.error` 的 `code` 与 `message` | 多为模型供应商错误（鉴权、限流、超时）；看第 4 节 |
-| `runtime_partial` | 运行被截断，通常是超过了 Agent 的最长运行时间（默认 300 秒） | 看 `run.partial` 的详情；任务拆小，或调大 Agent 的任务运行时限 |
+| `runtime_partial` | 运行被截断，例如超过了明确配置的任务运行时限；未配置时不设整轮时限 | 看 `run.partial` 的详情；若原因是时限，按任务需要调整或清空 Agent 的任务运行时限 |
 | `executor_disconnected` | 执行服务断开或重启 | 看执行服务日志，`voxloom trial check` |
 | `executor_unavailable` / `run.gate_closed` | 派发时执行服务不在线，或隔离边界报告失效 | `voxloom trial check`，必要时重跑 `scripts/verify-agent-boundary.sh` |
 | `executor_run_failed` | 执行服务没能启动这次运行。往上看 `executor.*` 步骤里的 `error` | 按错误信息处理；常见为模型配置 |
