@@ -1850,7 +1850,8 @@ export class PersonalToolsService implements PersonalHttpService {
       // Re-execution of the same run: same binding, no re-bind. A different run id is never served the cached binding.
       if (run.runId !== tracked.runtimeRunId) throw new Error("personal_tools_unavailable");
       // The deadline is per execution: a resumed run gets a fresh one from the reply time (replyTask).
-      return { ...tracked.hook, deadlineAt: tracked.deadlineAt };
+      // prepareGeneralPersonalTools requires a finite future deadline; null wall-clock limit means unlimited.
+      return { ...tracked.hook, deadlineAt: tracked.deadlineAt ?? Number.MAX_SAFE_INTEGER };
     }
     if (tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
     const request = this.#store.readRequest(tracked.userId, tracked.requestId);
@@ -1859,7 +1860,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
       policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy), inspection }),
-      deadlineAt: tracked.deadlineAt };
+      deadlineAt: tracked.deadlineAt ?? Number.MAX_SAFE_INTEGER };
     return tracked.hook;
   }
 

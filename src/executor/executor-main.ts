@@ -396,7 +396,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         throw new Error("personal_tools_unavailable");
       }
       record.tracer.note("personal.hook.ready", "个人工具挂接参数已准备", { deadline_expired: (record.deadlineAt !== null && record.deadlineAt <= Date.now()), deadline_remaining_ms: record.deadlineAt === null ? null : Math.max(0, record.deadlineAt - Date.now()) });
-      return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: record.deadlineAt };
+      // prepareGeneralPersonalTools requires a finite future deadline; null wall-clock limit means unlimited.
+      return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: record.deadlineAt ?? Number.MAX_SAFE_INTEGER };
     };
 
     const nativeRun = (ref: string) => {
