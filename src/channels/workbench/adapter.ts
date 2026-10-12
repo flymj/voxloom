@@ -51,6 +51,7 @@ import {
   loadWorkbenchPinyinDictionaryInfo,
   parseWorkbenchBuiltinIme,
   parseWorkbenchPinyinDictionary,
+  parseWorkbenchPinyinFuzzy,
   workbenchImeConfig,
   type WorkbenchImeMode,
   type WorkbenchPinyinDictionaryId,
@@ -116,6 +117,8 @@ export interface WorkbenchAdapterOptions {
   builtinIme?: WorkbenchImeMode;
   /** Default smart-pinyin dictionary; from VOXLOOM_WORKBENCH_PINYIN_DICTIONARY, else "rime-ice". */
   pinyinDictionary?: WorkbenchPinyinDictionaryId;
+  /** Default fuzzy-syllable rules; from VOXLOOM_WORKBENCH_PINYIN_FUZZY (preset or list), else none. */
+  pinyinFuzzy?: readonly string[];
 }
 
 interface ConnectionState {
@@ -256,6 +259,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #privateTaskLedger: (() => ChannelTaskLedger | null) | undefined;
   readonly #builtinIme: WorkbenchImeMode;
   readonly #pinyinDictionary: WorkbenchPinyinDictionaryId;
+  readonly #pinyinFuzzy: readonly string[];
   #accountWorkers: AccountWorkerPool | null = null;
   #accountReconcile: Promise<void> | null = null;
   #knowledgeReconciler: KnowLoomTenantReconciler | null = null;
@@ -290,6 +294,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#privateTaskLedger = options.privateTaskLedger;
     this.#builtinIme = options.builtinIme ?? parseWorkbenchBuiltinIme();
     this.#pinyinDictionary = options.pinyinDictionary ?? parseWorkbenchPinyinDictionary();
+    this.#pinyinFuzzy = options.pinyinFuzzy ?? parseWorkbenchPinyinFuzzy();
   }
 
   openUrl(): string | null {
@@ -773,7 +778,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   async #imeRoute(request: Request, url: URL): Promise<Response> {
     const path = url.pathname.slice(IME_ROUTE_PREFIX.length);
     if (path === "config") {
-      return jsonResponse(200, await workbenchImeConfig(this.#builtinIme, "/api/workbench/v1", this.#pinyinDictionary));
+      return jsonResponse(200, await workbenchImeConfig(this.#builtinIme, "/api/workbench/v1", this.#pinyinDictionary, this.#pinyinFuzzy));
     }
     if (path.startsWith("dictionary/")) return await this.#imeDictionary(request, path.slice("dictionary/".length));
     const match = path.match(/^index\/([a-z0-9]+)$/u);

@@ -7,6 +7,7 @@ import { caretRect } from "../../../../../../aerie/aerie-desktop/webview/lib/ime
 import { WebImeController, type WebImeSnapshot } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/controller";
 import { defaultTextInserter, type EditableTarget } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/insert-text";
 import { resolvePinyinDictionary } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/dictionary-storage";
+import { resolvePinyinFuzzy, subscribePinyinFuzzy } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/fuzzy-storage";
 import { readWebImeMode, writeWebImeMode } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/mode-storage";
 import { placePanel } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/panel-position";
 import { isSlashCommandContext } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/slash-policy";
@@ -84,6 +85,8 @@ class WorkbenchIme {
 	private dictionary: PinyinDictionaryConfig | null = null;
 	private dictionaryAttempt = 0;
 	private decoded: PinyinDictionary | null = null;
+	private fuzzyDefault: readonly string[] = [];
+	private smart: SmartPinyinScheme | null = null;
 	private armed = false;
 	private savedMode = "";
 	private frame = 0;
@@ -108,6 +111,13 @@ class WorkbenchIme {
 		this.schemes = plan.schemes;
 		// Chosen once at boot (the stored choice applies at the next launch).
 		this.dictionary = resolvePinyinDictionary(plan);
+		// Unlike the dictionary, fuzzy rules apply immediately when the stored choice changes.
+		this.fuzzyDefault = plan.pinyinFuzzyDefault;
+		subscribePinyinFuzzy(() => {
+			if (!this.smart) return;
+			this.smart.setFuzzyRules(resolvePinyinFuzzy({ pinyinFuzzyDefault: this.fuzzyDefault }).join(","));
+			this.controller.refresh();
+		});
 		this.controller.arm(plan.schemes.map((scheme) => scheme.id), plan.startActive, readWebImeMode());
 		this.armed = true;
 		this.savedMode = JSON.stringify(this.controller.mode);
@@ -137,6 +147,11 @@ class WorkbenchIme {
 		this.renderHint();
 	}
 
+	private smartScheme(decoded: PinyinDictionary): SmartPinyinScheme {
+		this.smart = new SmartPinyinScheme(decoded, { fuzzy: resolvePinyinFuzzy({ pinyinFuzzyDefault: this.fuzzyDefault }).join(",") });
+		return this.smart;
+	}
+
 	// The dictionary loads when a scheme is active so boot stays cheap while the
 	// adapter is off. A failed fetch schedules another attempt; after a few
 	// failures while that scheme stays selected it stops, and the next
@@ -150,7 +165,7 @@ class WorkbenchIme {
 		if (schemeId === "pinyin" && this.dictionary && this.dictionaryAttempt < MAX_DICTIONARY_ATTEMPTS) {
 			const cached = this.decoded;
 			if (cached) {
-				this.controller.setScheme(new SmartPinyinScheme(cached));
+				this.controller.setScheme(this.smartScheme(cached));
 				return;
 			}
 			this.loading = schemeId;
@@ -158,7 +173,7 @@ class WorkbenchIme {
 				this.loading = null;
 				this.decoded = decoded;
 				if (this.snapshot?.scheme !== schemeId || this.controller.hasScheme) return;
-				this.controller.setScheme(new SmartPinyinScheme(decoded));
+				this.controller.setScheme(this.smartScheme(decoded));
 			}).catch(() => {
 				this.loading = null;
 				this.dictionaryAttempt += 1;

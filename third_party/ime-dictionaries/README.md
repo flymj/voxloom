@@ -17,6 +17,11 @@ The smart-pinyin dictionary is served at
 `/api/workbench/v1/ime/dictionary/<id>` (`rime-ice` or `rime-pinyin-simp`; same
 authorization as the index routes) and `VOXLOOM_WORKBENCH_PINYIN_DICTIONARY`
 picks the default (`rime-ice`). A person's own choice is read from the browser's
-localStorage key shared with aerie-web and applies at the next launch. The
+localStorage key shared with aerie-web and applies at the next launch.
+`VOXLOOM_WORKBENCH_PINYIN_FUZZY` (`off` default, `common`, `all`, or a comma list
+of rule ids such as `z-zh,n-l`) sets the default fuzzy-syllable rules advertised
+as `pinyin_fuzzy_default`; a person's choice (localStorage key
+`aerie.web-ime.pinyin-fuzzy.v1`, shared with aerie-web) wins and applies
+immediately. The
 indexes and dictionaries are data only. Set `VOXLOOM_WORKBENCH_BUILTIN_IME=off` to disable
 the built-in input method; the dictionaries are then never served.

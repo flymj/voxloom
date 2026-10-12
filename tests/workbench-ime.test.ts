@@ -12,6 +12,8 @@ import {
   loadWorkbenchPinyinDictionaryInfo,
   parseWorkbenchBuiltinIme,
   parseWorkbenchPinyinDictionary,
+  parseWorkbenchPinyinFuzzy,
+  WORKBENCH_PINYIN_FUZZY_RULES,
   workbenchImeConfig,
 } from "../src/channels/workbench/ime/builtin-ime.ts";
 import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "../src/channels/workbench/ime/indexes.ts";
@@ -42,6 +44,7 @@ afterEach(async () => {
 async function listening(
   builtinIme?: "on" | "off" | "pinyin" | "wubi86",
   pinyinDictionary?: "rime-ice" | "rime-pinyin-simp",
+  pinyinFuzzy?: readonly string[],
 ) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-workbench-ime-"));
   const paths = resolvePaths(root);
@@ -57,6 +60,7 @@ async function listening(
     workspaces,
     ...(builtinIme === undefined ? {} : { builtinIme }),
     ...(pinyinDictionary === undefined ? {} : { pinyinDictionary }),
+    ...(pinyinFuzzy === undefined ? {} : { pinyinFuzzy }),
   });
   await adapter.connect(connection);
   cleanups.push(async () => {
@@ -89,6 +93,7 @@ test("IME config and dictionaries are served with matching sha256, caching and a
       ],
       pinyin_dictionaries: dictionaryEntries("/api/workbench/v1"),
       pinyin_dictionary_default: "rime-ice",
+      pinyin_fuzzy_default: [],
     },
   });
   for (const scheme of config.builtin_ime.schemes) {
@@ -151,6 +156,33 @@ test("the configured default dictionary is advertised and every pinyin shape car
     pinyin_dictionaries: dictionaryEntries("/x"), pinyin_dictionary_default: "rime-ice",
   });
   expect(await workbenchImeConfig("wubi86", "/x")).not.toHaveProperty("builtin_ime.pinyin_dictionaries");
+});
+
+test("the fuzzy default is advertised on pinyin shapes only", async () => {
+  const fuzzy = await listening("on", undefined, ["z-zh", "n-l"]);
+  const config = await (await fetch(`${fuzzy.origin}/api/workbench/v1/ime/config`, { headers: fuzzy.headers })).json() as any;
+  expect(config.builtin_ime.pinyin_fuzzy_default).toEqual(["z-zh", "n-l"]);
+  expect((await workbenchImeConfig("pinyin", "/x", "rime-ice", ["an-ang"])).builtin_ime)
+    .toMatchObject({ pinyin_fuzzy_default: ["an-ang"] });
+  expect(await workbenchImeConfig("wubi86", "/x", "rime-ice", ["an-ang"])).not.toHaveProperty("builtin_ime.pinyin_fuzzy_default");
+  expect(await workbenchImeConfig("off", "/x", "rime-ice", ["an-ang"])).toEqual({
+    schema_version: "aerie.app-config.v1", builtin_ime: { mode: "off" },
+  });
+});
+
+test("fuzzy parsing: default off, presets, lists, junk dropped, ids and presets match Aerie's ime-core", async () => {
+  expect(parseWorkbenchPinyinFuzzy({})).toEqual([]);
+  expect(parseWorkbenchPinyinFuzzy({ VOXLOOM_WORKBENCH_PINYIN_FUZZY: "off" })).toEqual([]);
+  expect(parseWorkbenchPinyinFuzzy({ VOXLOOM_WORKBENCH_PINYIN_FUZZY: " Common " }))
+    .toEqual(["an-ang", "c-ch", "en-eng", "in-ing", "n-l", "s-sh", "z-zh"]);
+  expect(parseWorkbenchPinyinFuzzy({ VOXLOOM_WORKBENCH_PINYIN_FUZZY: "all" })).toHaveLength(9);
+  expect(parseWorkbenchPinyinFuzzy({ VOXLOOM_WORKBENCH_PINYIN_FUZZY: "z-zh, nope,n-l,z-zh" })).toEqual(["n-l", "z-zh"]);
+  const core = await import("../../aerie/packages/ime-core/src/pinyin-fuzzy.ts");
+  expect([...WORKBENCH_PINYIN_FUZZY_RULES]).toEqual([...core.FUZZY_RULE_IDS]);
+  for (const preset of ["off", "common", "all"] as const) {
+    expect(parseWorkbenchPinyinFuzzy({ VOXLOOM_WORKBENCH_PINYIN_FUZZY: preset }))
+      .toEqual(core.parseFuzzyRules(preset));
+  }
 });
 
 test("IME mode off serves an off config and no dictionary; single modes expose one scheme", async () => {
