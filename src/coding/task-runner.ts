@@ -25,6 +25,7 @@ import { canonicalDigest } from "./canonical-digest.ts";
 import { readInboundImages } from "../media/inbound-image-store.ts";
 import { readInboundFiles } from "../media/inbound-file-store.ts";
 import { CodingCommandService } from "./coding-command-service.ts";
+import { repositorySettlementStatus } from "./repository-evidence.ts";
 import { AUTHORIZED_CODING_AUTONOMY } from "./autonomy-policy.ts";
 import type {
   CodingArtifact,
@@ -1080,8 +1081,8 @@ function validateRepositoryResults(
     }
     seen.add(result.repositoryId);
   }
-  if (results.some((item) => item.status === "failed")) return "failed";
-  if (results.some((item) => item.status === "partial")) return "partial";
+  if (results.some((item) => repositorySettlementStatus(item) === "failed")) return "failed";
+  if (results.some((item) => repositorySettlementStatus(item) === "partial")) return "partial";
   return null;
 }
 

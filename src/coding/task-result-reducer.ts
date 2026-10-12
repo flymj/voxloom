@@ -5,6 +5,7 @@ import type {
   CodingRepositoryResult,
   CodingTaskResultDraft,
 } from "./task-attempt-model.ts";
+import { repositorySettlementStatus } from "./repository-evidence.ts";
 
 export interface CodingExecutorObservation {
   executorStatus: "completed" | "waiting" | "partial" | "failed" | "cancelled";
@@ -43,7 +44,9 @@ export function reduceCodingExecutorObservation(
       : { status: "waiting_user", prompt };
   }
 
-  if (observation.repositoryResults?.some((item) => item.status !== "completed")) {
+  if (observation.repositoryResults?.some((item) =>
+    repositorySettlementStatus(item) !== "completed"
+  )) {
     return {
       status: "failed",
       failure: errorText || "one or more repository outcomes are incomplete",
@@ -81,6 +84,10 @@ export function reduceCodingExecutorObservation(
         : {
             repositoryResults: observation.repositoryResults.map((item) => ({
               ...item,
+              // The settled projection records the settlement meaning; the
+              // Runtime's own per-repository verdict stays preserved in the
+              // receipt and the raw executor outcome.
+              status: repositorySettlementStatus(item),
               receipt: { ...item.receipt },
             })),
           }),
