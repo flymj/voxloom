@@ -41,3 +41,23 @@ describe("正式帐号管理", () => {
     const gate = deferred<unknown>(); const h2 = await harness((p, o) => p === "/invitations" && o?.method ? gate.promise : undefined); await h2.page.refresh(); await click(h2, "创建邀请码"); await click(h2, "保存"); expect(h2.page.isBusy()).toBe(true); h2.dispose(); gate.resolve({ code: "LATE" }); await flush(); expect(h2.document.body.textContent).not.toContain("LATE");
   });
 });
+
+test("DingTalk permission displays status and confirms granting and revoking", async () => {
+  let allowed = false;
+  const h = await harness((path, options) => {
+    if (path === "/users") return [{ ...users[0], channelTaskPermission: { mode: "allowlist", enabled: allowed } }];
+    if (path.endsWith("/channel-task-permission") && options?.method) { allowed = options.body.enabled; return { enabled: allowed }; }
+  });
+  await h.page.refresh();
+  expect(h.page.node.textContent).toContain("未开通");
+  await click(h, "开通任务 alice");
+  expect(writes(h)).toHaveLength(0);
+  await click(h, "确认");
+  expect(writes(h).at(-1)).toEqual({ path: "/users/u%2F1/channel-task-permission", options: { method: "POST", body: { enabled: true } } });
+  expect(h.page.node.textContent).toContain("已开通");
+  await click(h, "撤销任务 alice");
+  await click(h, "确认");
+  expect(writes(h).at(-1).options.body).toEqual({ enabled: false });
+  expect(h.page.node.textContent).toContain("未开通");
+  h.dispose();
+});

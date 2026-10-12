@@ -3430,6 +3430,26 @@ export class Registry {
     }));
   }
 
+  /** Remove only the live definition. Historical revisions and task records remain readable. */
+  deleteAgent(agentId: string, expectedRevision: number): void {
+    this.accounts();
+    this.db.transaction(() => {
+      const agent = this.getAgent(agentId);
+      if (agent === null || agent.revision !== expectedRevision) throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+      if (agent.enabled) throw new Error("agent_delete_enabled");
+      const references = [
+        "SELECT 1 FROM installations WHERE agent_id=? AND state IN ('active','paused') LIMIT 1",
+        "SELECT 1 FROM connections WHERE default_agent_id=? LIMIT 1",
+        "SELECT 1 FROM agent_teams WHERE coordinator_agent_id=? LIMIT 1",
+        "SELECT 1 FROM agent_team_members WHERE agent_id=? LIMIT 1",
+        "SELECT 1 FROM account_group_agents WHERE agent_id=? LIMIT 1",
+        "SELECT 1 FROM routines WHERE agent_id=? AND deleted_at IS NULL LIMIT 1",
+      ];
+      if (references.some(sql => this.db.query(sql).get(agentId) !== null)) throw new Error("agent_delete_referenced");
+      this.db.query("DELETE FROM agents WHERE agent_id=? AND revision=?").run(agentId, expectedRevision);
+    }).immediate();
+  }
+
   setAgentEnabled(
     agentId: string,
     enabled: boolean,

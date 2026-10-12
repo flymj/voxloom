@@ -45,7 +45,7 @@ describe("operator shell", () => {
     expect(mounted(h)).toContain("healthExceptions");
   });
   test.each([
-    ["#agents", "#access/agents", "accessAgents"], ["#groups", "#access/groups", "accessGroups"], ["#provisions", "#supply", "provisions"],
+    ["#groups", "#access/groups", "accessGroups"], ["#provisions", "#supply", "provisions"],
     ["#installations", "#rooms", "installations"], ["#overview", "#health", "healthExceptions"], ["#runs", "#health/runs", "healthRuns"],
   ])("the old operator link %s is replaced by %s", async (old, target, feature) => {
     const h = await operator(old);
@@ -108,12 +108,31 @@ describe("operator shell", () => {
 test("operator catalog opens platform agent management and its capability editor", async () => {
   const record = fakeAgent();
   const h = await operator("#access/agents", (path, init) => path.endsWith("/agents") && (!init.method || init.method === "GET") ? Promise.resolve(Response.json([record])) : undefined);
-  h.button("管理平台 Agent").click(); await tick(); await tick();
-  expect(h.location.hash).toBe("#access/agents/manage");
+  expect(h.location.hash).toBe("#access/agents");
+  expect(h.root.textContent).toContain("平台 Agent");
+  expect(h.button("创建 Agent")).toBeTruthy();
   expect(h.root.textContent).toContain("Fake Agent");
   h.location.hash = "#agents/" + record.agentId + "/edit"; await tick(); await tick();
   expect(h.byId("field-displayName").value).toBe("Fake Agent");
+  expect(h.byId("field-modelId")).toBeTruthy();
+  expect(h.byId("field-knowloomKbs")).toBeTruthy();
   expect(h.byId("field-capability-assistant").disabled).toBe(false);
   expect(h.byId("field-capability-exec").disabled).toBe(false);
   expect(h.button("保存配置")).toBeTruthy();
+});
+
+test("operator deletes only a disabled Agent after explicit confirmation", async () => {
+  const record = fakeAgent({ enabled: false });
+  const h = await operator("#access/agents", (path, init) => {
+    if (path.endsWith("/agents") && (!init.method || init.method === "GET")) return Promise.resolve(Response.json([record]));
+    if (path.endsWith("/agents/" + record.agentId) && init.method === "DELETE") return Promise.resolve(Response.json({ deleted: true }));
+  });
+  h.button("Fake Agent").click(); await tick();
+  h.button("删除 Agent").click(); await tick();
+  expect(h.calls.filter(call => call.init.method === "DELETE")).toHaveLength(0);
+  h.button("确认删除").click(); await tick(); await tick();
+  const deleted = h.calls.find(call => call.init.method === "DELETE");
+  expect(deleted?.path).toContain(record.agentId);
+  expect(JSON.parse(deleted?.init.body)).toEqual({ expectedRevision: 3 });
+  expect(h.root.textContent).toContain("Agent 已删除");
 });

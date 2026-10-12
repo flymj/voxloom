@@ -1,3 +1,6 @@
+import type { VoxLoomPaths } from "../config/paths.ts";
+import { readSettings } from "../config/settings.ts";
+import { runChannelUsers } from "./personal-tools/channel-cli.ts";
 import { z } from "zod";
 import type { Registry } from "../storage/registry.ts";
 import { accountFailure, accountJson, readAccountJson } from "./http.ts";
@@ -27,7 +30,7 @@ const emptySchema = z.object({}).strict();
 export async function handleAccountAdminRequest(
   request: Request,
   registry: Registry,
-  options: { onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog; health?: () => unknown; rooms?: () => unknown; workers?: AccountWorkerPool } = {},
+  options: { paths?: VoxLoomPaths; onAccountDisabled?: (userId: string) => void; onGroupMembersChanged?: (groupId: string) => void; catalog?: AgentCatalog; health?: () => unknown; rooms?: () => unknown; workers?: AccountWorkerPool } = {},
 ): Promise<Response | null> {
   const path = new URL(request.url).pathname;
   if (!/^\/api\/admin\/v1\/(users|invitations|groups|agent-catalog|platform)(?:\/|$)/u.test(path)) return null;
@@ -79,7 +82,10 @@ export async function handleAccountAdminRequest(
       return accountJson(200, { ...user, effectiveAgents });
     }
     if (request.method === "GET" && path === "/api/admin/v1/users") {
-      return accountJson(200, accounts.listUsers());
+      const settings = options.paths === undefined ? null : readSettings(options.paths);
+      return accountJson(200, accounts.listUsers().map(user => ({ ...user,
+        ...(settings === null ? {} : { channelTaskPermission: { mode: settings.channelTaskAccess, enabled: settings.channelTaskUsers.includes(user.userId) } }),
+      })));
     }
     if (path === "/api/admin/v1/invitations") {
       if (request.method === "GET") return accountJson(200, accounts.listInvitations());
@@ -145,6 +151,17 @@ export async function handleAccountAdminRequest(
       emptySchema.parse(await readAccountJson(request, 8 * 1024));
       accounts.revokeInvitation(decodeURIComponent(invitation[1]!));
       return accountJson(200, { revoked: true });
+    }
+    const permission = path.match(/^\/api\/admin\/v1\/users\/([^/]+)\/channel-task-permission$/u);
+    if (permission !== null) {
+      if (request.method !== "POST") return accountJson(405, { code: "method_not_allowed", message: "Method not allowed." });
+      const userId = decodeURIComponent(permission[1]!);
+      if (accounts.getUser(userId) === null) return accountJson(404, { code: "not_found", message: "Account not found." });
+      const body = z.object({ enabled: z.boolean() }).strict().parse(await readAccountJson(request, 8 * 1024));
+      if (options.paths === undefined) return accountJson(503, { code: "unavailable", message: "Channel task settings unavailable." });
+      if (readSettings(options.paths).channelTaskAccess !== "allowlist") return accountJson(409, { code: "channel_access_managed", message: "Task admission is managed by bound-user rules, not an allowlist." });
+      runChannelUsers({ paths: options.paths, action: body.enabled ? "add" : "remove", user: userId });
+      return accountJson(200, { userId, enabled: body.enabled });
     }
     const userMatch = path.match(/^\/api\/admin\/v1\/users\/([^/]+)\/(reset-password|enable|disable)$/u);
     if (userMatch !== null && request.method === "POST") {

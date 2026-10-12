@@ -193,14 +193,14 @@ describe("navigation convergence", () => {
     expect(h.root.querySelectorAll("button").some(node => node.textContent === "我的账号")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     const found: string[] = [];
-    for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["Agent 目录", "access/agents", "accessAgents"]]],
+    for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["平台 Agent", "access/agents", "accessAgents"]]],
       ["运行与健康", [["需要处理", "health", "healthExceptions"], ["运行记录", "health/runs", "healthRuns"], ["诊断", "health/diagnostics", "healthDiagnostics"], ["定时任务", "health/schedules", "healthSchedules"], ["主动广播", "health/announcements", "healthAnnouncements"]]]] as const) {
       h.button(label).click(); await tick();
       const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === label + "视图")!;
       expect(subnav).toBeTruthy();
       expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(views.map(([name]) => name));
       for (const [name, target, key] of views) {
-        h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); found.push(key);
+        h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual(key === "accessAgents" ? [] : [key]); found.push(key);
         expect(h.button(label).getAttribute("aria-current")).toBe("page");
       }
     }
@@ -325,7 +325,7 @@ const op = (hash: string) => canonicalHash(hash, "operator");
 /** [old or new spelling, canonical destination]. Every row of spec §4.6 plus the new roots themselves. */
 export const operatorMatrix: ReadonlyArray<readonly [string, string]> = [
   ["", "#health"], ["#", "#health"],
-  ["#agents", "#access/agents"], ["#agents/new", "#agents/new"], ["#agents/agent_one/edit", "#agents/agent_one/edit"], ["#agents/agent_one", "#agents/agent_one/edit"], ["#agents?selected=agent_one", "#access/agents/manage?selected=agent_one"], ["#access/agents/manage", "#access/agents/manage"],
+  ["#agents", "#access/agents"], ["#agents/new", "#agents/new"], ["#agents/agent_one/edit", "#agents/agent_one/edit"], ["#agents/agent_one", "#agents/agent_one/edit"], ["#agents?selected=agent_one", "#access/agents?selected=agent_one"], ["#access/agents/manage", "#access/agents"],
   ["#platform", "#access/accounts"], ["#platform/accounts", "#access/accounts"], ["#accounts", "#access/accounts"],
   ["#platform/user-groups", "#access/groups"], ["#groups", "#access/groups"],
   ["#platform/shared-resources", "#supply"], ["#provisions", "#supply"],
@@ -351,7 +351,7 @@ describe("operator route mapping", () => {
   test.each(operatorMatrix.map(row => [...row] as [string, string]))("%s -> %s", (hash, target) => {
     expect(op(hash)).toBe(target);
     expect(op(target)).toBe(target); // canonical hashes are stable
-    expect(parseRoute(hash, "operator").page).toBe(target === "#agents/new" ? "new" : target.startsWith("#agents/") ? "edit" : target.startsWith("#access/agents/manage") ? "list" : "feature");
+    expect(parseRoute(hash, "operator").page).toBe(target === "#agents/new" ? "new" : target.startsWith("#agents/") ? "edit" : target.startsWith("#access/agents") ? "list" : "feature");
   });
   test.each([...operatorNotFound])("%s is a recoverable not-found", (hash: string) => {
     expect(parseRoute(hash, "operator")).toEqual({ page: "not-found" });

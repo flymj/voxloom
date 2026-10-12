@@ -20,7 +20,7 @@ import { RobotSubscriptionSender } from "../ops/robot-sender.ts";
 import { readTargetCredential, TargetConnectionResolver } from "../ops/target-credentials.ts";
 import { parseRobotCredential } from "../notify/robot-credentials.ts";
 
-import type { VoxLoomPaths } from "../config/paths.ts";
+import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import {
   agentCreateObjectSchema,
   agentTeamCreateObjectSchema,
@@ -124,6 +124,7 @@ import {
   AdminRevisionConflictError,
   AdminService,
   AdminTeamError,
+  AdminAgentDeleteError,
   type RuntimeConfigDispatch,
 } from "./admin-service.ts";
 import {
@@ -1321,6 +1322,7 @@ async function handleRequest(
       if (visibleResponse !== null) return visibleResponse;
     }
     const accountResponse = accounts.worker ? null : await handleAccountAdminRequest(request, registry, {
+      paths: resolvePaths(dataRoot, {}),
       onAccountDisabled: (userId) => {
         revokeLlmProxyToken(provisionsRoot, userId);
         accounts.knowledge?.reconcile();
@@ -1347,7 +1349,7 @@ async function handleRequest(
     if (error instanceof AgentSkillCatalogAdminError) {
       return jsonResponse(error.status, error.toJSON());
     }
-    if (error instanceof AdminTeamError) {
+    if (error instanceof AdminTeamError || error instanceof AdminAgentDeleteError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
     if (error instanceof AdminKnowledgeSourceError) {
@@ -1640,6 +1642,11 @@ async function routeRequest(
       expectedRevision,
       patch,
     )));
+  }
+  if (agentMatch !== null && request.method === "DELETE") {
+    const body = revisionSchema.parse(await requestBody(request));
+    admin.deleteAgent(decodeURIComponent(agentMatch[1]!), body.expectedRevision);
+    return jsonResponse(200, { deleted: true });
   }
   const agentAction = path.match(
     /^\/api\/admin\/v1\/agents\/([^/]+)\/(enable|disable)$/u,

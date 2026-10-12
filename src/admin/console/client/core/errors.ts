@@ -19,6 +19,8 @@ export function staleScope(): DOMException {
 const messages = Object.freeze({
   unauthorized: "登录已失效，请重新登录。",
   account_changed: "帐号已在其他窗口切换，请重新登录。",
+  agent_delete_enabled: "请先停用 Agent，再删除。",
+  agent_delete_referenced: "Agent 仍被会话、连接、团队、用户组或定时任务引用，请先解除关联。",
   operator_required: "此操作仅供平台操作者使用。",
   revision_conflict: "内容已变化，请核对最新版本。",
   conflict: "内容已变化，请核对最新版本。",
