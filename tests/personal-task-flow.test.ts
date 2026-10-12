@@ -365,19 +365,19 @@ test("9 waiting for input: the answer resumes the SAME run with the same binding
   f.clean(waiting, done, f.modelResults("MARK-9"));
 }, 60_000);
 
-test("9b the hook deadline is refreshed from the reply time", async () => {
+test("9b an unlimited hook deadline stays unlimited after a reply", async () => {
   const f = await fixture({ scripts: { "MARK-9B": [ASK, SEARCH] } });
   const created = await f.service.createTask(A, f.input("MARK-9B"));
   const id = created.request.requestId;
   const waiting = await f.until(id, waitingInput);
   await Bun.sleep(300);
   const before = f.hookResults.length;
-  const repliedAt = Date.now();
   await f.service.replyTask(A, id, waiting.request.revision, "Project Orion");
   await f.until(id, (v) => v.status === "completed");
   const first = f.hookResults[0]!.result!.deadlineAt, resumed = f.hookResults[before]!.result!.deadlineAt;
-  expect(resumed).toBeGreaterThanOrEqual(repliedAt + 300_000);
-  expect(resumed).toBeGreaterThanOrEqual(first + 250);
+  expect(first).toBeNull();
+  expect(resumed).toBeNull();
+  expect(f.runInputs.every(input => input.limits?.max_wall_seconds === undefined)).toBe(true);
 }, 60_000);
 
 test("10 reply conflicts: not waiting, stale revision; another user sees NOT_FOUND", async () => {
