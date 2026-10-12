@@ -150,7 +150,7 @@ function addApplicationReadPaths(allowRead: (path: string, directory?: boolean) 
   }
   allowRead(resolve(application, "../aerie/agent-packs/aerie.coding"));
   // Source workers import the IME dictionaries; compiled workers embed them.
-  for (const dictionary of ["pinyin", "wubi"]) {
+  for (const dictionary of ["pinyin", "wubi", "pinyin-ice", "pinyin-bigram"]) {
     allowRead(resolve(application, "../aerie/packaging", dictionary));
   }
 }
