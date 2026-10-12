@@ -82,7 +82,7 @@ export function checkTeam(input: TeamCheckInput): TeamCheckResult {
   }
 
   // Budget: a coordinator that waits for members one after another needs more time than its own single-run limit allows.
-  if (coordinator !== undefined && available.size > 0) {
+  if (coordinator !== undefined && coordinator.maxTaskRuntimeSeconds !== null && available.size > 0) {
     const limits = effectiveCallLimits(input.globalLimits, team.policy);
     const shares = team.members.flatMap(member => {
       const found = available.get(key(member.ref));

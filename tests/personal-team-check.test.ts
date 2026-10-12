@@ -108,6 +108,12 @@ test("warning: budget is tight when the members' waits outgrow the coordinator's
   expect(codes(inherited.warnings)).toEqual(["budget_tight"]);
 });
 
+test("an unbounded coordinator has no tight runtime budget warning", () => {
+  const result = checkTeam(input({ usable: [view(A, "lead", { maxTaskRuntimeSeconds: null }), view(A, "analyst"), view(B, "shared")] }));
+  expect(result.status).toBe("ready");
+  expect(codes(result.warnings)).not.toContain("budget_tight");
+});
+
 test("warning: a coordinator of several enabled teams needs a selection on the old Agent-only entry (disabled teams do not count)", () => {
   const t = team();
   const other = team({ name: "另一个" });

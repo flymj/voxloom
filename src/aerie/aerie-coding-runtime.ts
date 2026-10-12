@@ -204,7 +204,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
   readonly #dataIdentity: string;
   readonly #dataDir: string;
   readonly #lease: AerieExecutionLease;
-  readonly #timeoutMs: number;
+  readonly #timeoutMs: number | null;
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator | undefined;
   readonly #activeRuns = new Map<string, AbortController>();
 
@@ -213,7 +213,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
     this.#dataIdentity = options.dataIdentity;
     this.#dataDir = options.dataDir;
     this.#lease = options.lease ?? new AerieExecutionLease();
-    this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.#timeoutMs = options.timeoutMs ?? null;
     this.#knowledgeScopes = options.knowledgeScopes;
   }
 
@@ -254,10 +254,13 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       const environment = { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir };
       const timeoutMs = input.limits.max_wall_seconds === undefined
         ? this.#timeoutMs
-        : Math.min(
-            this.#timeoutMs,
-            Math.max(1, input.limits.max_wall_seconds * 1_000 + TERMINAL_GRACE_MS),
-          );
+        : this.#timeoutMs === null
+          ? Math.max(1, input.limits.max_wall_seconds * 1_000 + TERMINAL_GRACE_MS)
+          : Math.min(
+              this.#timeoutMs,
+              Math.max(1, input.limits.max_wall_seconds * 1_000 + TERMINAL_GRACE_MS),
+            );
+      const controlTimeoutMs = Math.min(timeoutMs ?? DEFAULT_TIMEOUT_MS, this.#timeoutMs ?? DEFAULT_TIMEOUT_MS);
       let sessionId = input.existingSessionId ?? "";
       let repositoryId = "";
       // New tasks execute directly in the bound repository. Keep an existing
@@ -277,7 +280,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
           cwd: input.repositoryRoot,
           environment,
           stdin: "",
-          timeoutMs,
+          timeoutMs: controlTimeoutMs,
         });
         if (created.exitCode !== 0) throw new Error("Aerie session creation exit code is invalid");
         const record = created.records.find((item) => item.kind === "session_created");
@@ -291,7 +294,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       } else if (!input.existingRunId && prepared === null) {
         const listed = await this.#process.execute({
           args: ["session", "list", "--all", "--json"],
-          cwd: input.repositoryRoot, environment, stdin: "", timeoutMs,
+          cwd: input.repositoryRoot, environment, stdin: "", timeoutMs: controlTimeoutMs,
         });
         const record = listed.records.length === 1 ? listed.records[0] : undefined;
         if (listed.exitCode !== 0 || record?.kind !== "session_list") {
@@ -303,7 +306,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
       }
       if (prepared === null && this.#knowledgeScopes !== undefined) {
         if (!repositoryId?.trim()) throw new Error("Aerie session has no repository identity");
-        const adapter = this.#scopeAdapter(repositoryId, input.repositoryRoot, environment, timeoutMs);
+        const adapter = this.#scopeAdapter(repositoryId, input.repositoryRoot, environment, controlTimeoutMs);
         // Secret-free capability check: older CLIs/runtimes must fail BEFORE any
         // scoped bearer is issued or handed to a subprocess.
         const capability = await adapter.inventory([]);
@@ -610,7 +613,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         cwd: this.#dataDir,
         environment: { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir },
         stdin: "",
-        timeoutMs: this.#timeoutMs,
+        timeoutMs: this.#timeoutMs ?? DEFAULT_TIMEOUT_MS,
       });
       const receipt = execution.records.find((record) => record.kind === "worktree_merged");
       if (
@@ -641,7 +644,7 @@ export class AerieCodingRuntime implements CodingRuntimePort {
         cwd: this.#dataDir,
         environment: { VIBE_CODING_RUNTIME_DATA_DIR: this.#dataDir },
         stdin: "",
-        timeoutMs: this.#timeoutMs,
+        timeoutMs: this.#timeoutMs ?? DEFAULT_TIMEOUT_MS,
       });
       const outcome = terminal(result.records);
       if (outcome.command !== "cancel" || outcome.runId !== input.runtimeRunId) {

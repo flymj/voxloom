@@ -65,12 +65,23 @@ test("builds a read-only, grant-free general run from the owner's pinned definit
     requestedCapabilities: ["read"], modelId: "fixture:model", message: "hello", intentMode: "fast",
     instructions: ["Owner instructions.", PERSONAL_TASK_HOST_NOTE], limits: {},
   });
+  expect(maxWallSeconds).toBeNull();
   expect("hostGrant" in input).toBe(false);
   expect("knowledgeInstallationId" in input).toBe(false);
   expect(input.sessionScopeId).not.toMatch(/:foreground/);
   expect(PERSONAL_TASK_HOST_NOTE).not.toMatch(/ref|credential|digest|token/i);
   expect(statSync(input.workspaceRoot!).mode & 0o777).toBe(0o700);
   expect(input.workspaceRoot!.startsWith(f.paths.resourceWorkspacesDir)).toBe(true);
+});
+
+test("only an explicitly configured task duration adds a Runtime wall-clock limit", () => {
+  const f = fixture();
+  const tenant = Registry.open(join(f.root, "users", OWNER, "registry.sqlite"));
+  const agent = tenant.updateAgent(f.agent.agentId, f.agent.revision, { limits: { ...f.agent.limits, maxTaskRuntimeSeconds: 900 } });
+  tenant.close();
+  const built = f.build(agent.revision);
+  expect(built.maxWallSeconds).toBe(900);
+  expect(built.input.limits).toEqual({ max_wall_seconds: 900 });
 });
 
 test("a changed, missing, disabled or unsafe definition fails with a fixed code and creates no workspace", () => {

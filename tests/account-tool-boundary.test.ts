@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -68,11 +68,14 @@ test("root operator retains canonical external resource paths", () => {
 
 function copiedProgram(root: string) {
   const app = join(root, "shared-program");
-  for (const relative of ["src/accounts/tenant-layout.ts", "src/build-info.ts", "src/config/paths.ts", "src/config/account-integrations.ts"]) {
+  for (const relative of ["src/accounts/tenant-layout.ts", "src/accounts/shared-skill-roots.ts", "src/build-info.ts",
+    "src/config/paths.ts", "src/config/account-integrations.ts", "src/config/skill-roots.ts", "src/config/settings.ts"]) {
     const target = join(app, relative);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(join(import.meta.dir, "..", relative), target);
   }
+  // Shared-root settings must resolve inside the independent copied program too.
+  cpSync(join(import.meta.dir, "../node_modules/zod"), join(app, "node_modules/zod"), { recursive: true, dereference: true });
   const executable = join(root, "shared-bin", "bun");
   mkdirSync(dirname(executable));
   copyFileSync(process.execPath, executable);

@@ -60,6 +60,7 @@ test.skipIf(process.platform !== "darwin")("fixed private child refuses bad exis
   const root = realpathSync(mkdtempSync("/private/tmp/vox-fixed-existing-"));
   try {
     mkdirSync(join(root, "personal-runtime"), { mode: 0o755 });
+    chmodSync(join(root, "personal-runtime"), 0o755);
     expect(() => createFixedPersonalRuntimeLauncher(root)).toThrow();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

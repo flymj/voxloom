@@ -368,7 +368,7 @@ describe("self description compatibility", () => {
 });
 
 describe("account machine bridge", () => {
-  const result = { machines: [{ targetId: "machine-a", displayName: "GPU", configVersion: 1, host: "gpu.example", user: "alice", port: 22 }] };
+  const result = { machines: [{ targetId: "machine-a", displayName: "GPU", configVersion: 1, host: "gpu.example", user: "alice", port: 22, timeoutMs: 30_000 }] };
   test("only a live bound run can invoke its own account port", async () => {
     const { server, dir } = await startServer();
     const executor = await connectReady(server, dir);

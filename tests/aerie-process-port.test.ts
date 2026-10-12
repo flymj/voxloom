@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -147,6 +147,116 @@ describe("Bun Aerie process port", () => {
       stdin: "",
       timeoutMs: 50,
     })).rejects.toMatchObject({ code: "aerie_process_timeout" });
+  });
+
+  test("an explicitly unbounded process survives the default watchdog", async () => {
+    const item = fixture();
+    const port = new BunAerieProcessPort({ binary: item.executable });
+    const schedule = globalThis.setTimeout;
+    let clock = Date.now();
+    const wallClock = spyOn(Date, "now").mockImplementation(() => clock);
+    // Advance only the old thirty-minute watchdog without delaying the child
+    // or changing the timers used for process cleanup.
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...arguments_: unknown[]) => void, milliseconds?: number, ...args: unknown[]) =>
+      milliseconds === 1_800_000
+        ? schedule(() => { clock += milliseconds; callback(...args); }, 1)
+        : schedule(callback, milliseconds, ...args)) as typeof setTimeout);
+    try {
+      const result = await port.execute({
+        args: ["session", "create"],
+        cwd: item.project,
+        environment: { RECORD_PATH: item.record },
+        stdin: "",
+        timeoutMs: null,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.records[0]).toMatchObject({ kind: "session_created", sessionId: "session-1" });
+    } finally {
+      timer.mockRestore();
+      wallClock.mockRestore();
+    }
+  });
+
+  test("an explicit deadline beyond the timer range does not expire immediately", async () => {
+    const item = fixture();
+    const port = new BunAerieProcessPort({ binary: item.executable });
+    const result = await port.execute({
+      args: ["session", "create"],
+      cwd: item.project,
+      environment: { RECORD_PATH: item.record },
+      stdin: "",
+      timeoutMs: 3_000_000_000,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.records[0]).toMatchObject({ kind: "session_created", sessionId: "session-1" });
+  });
+
+  test("long explicit deadlines rearm within the timer range and still terminate on expiry", async () => {
+    const item = fixture();
+    const port = new BunAerieProcessPort({ binary: item.executable, terminationGraceMs: 20 });
+    const controller = new AbortController();
+    const schedule = globalThis.setTimeout;
+    const fallback = schedule(() => controller.abort(), 1_000);
+    let clock = Date.now();
+    const delays: number[] = [];
+    const wallClock = spyOn(Date, "now").mockImplementation(() => clock);
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...arguments_: unknown[]) => void, milliseconds?: number, ...args: unknown[]) => {
+      if (milliseconds !== undefined && milliseconds > 1_000_000) {
+        delays.push(milliseconds);
+        return schedule(() => { clock += milliseconds; callback(...args); }, 1);
+      }
+      return schedule(callback, milliseconds, ...args);
+    }) as typeof setTimeout);
+    try {
+      await expect(port.execute({
+        args: ["hang"], cwd: item.project, environment: {}, stdin: "",
+        timeoutMs: 3_000_000_000, signal: controller.signal,
+      })).rejects.toMatchObject({ code: "aerie_process_timeout" });
+      expect(delays).toEqual([2_147_483_647, 852_516_353]);
+    } finally {
+      controller.abort();
+      clearTimeout(fallback);
+      timer.mockRestore();
+      wallClock.mockRestore();
+    }
+  });
+
+  test("cancellation terminates and reaps an unbounded process", async () => {
+    const item = fixture();
+    const pidPath = join(item.dataDir, "cancel.pid");
+    const controller = new AbortController();
+    const port = new BunAerieProcessPort({ binary: item.executable, terminationGraceMs: 20 });
+    const pending = port.execute({
+      args: ["hang-hard"],
+      cwd: item.project,
+      environment: { PID_PATH: pidPath },
+      stdin: "",
+      timeoutMs: null,
+      signal: controller.signal,
+    });
+    const outcome = pending.then(() => null, (error: unknown) => error);
+    const readyDeadline = Date.now() + 2_000;
+    while (!existsSync(pidPath) && Date.now() < readyDeadline) await Bun.sleep(5);
+    controller.abort();
+    expect(await outcome).toMatchObject({ code: "aerie_process_aborted" });
+    const pid = Number(readFileSync(pidPath, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  test("a pre-cancelled unbounded call never starts the process", async () => {
+    const item = fixture();
+    const controller = new AbortController();
+    controller.abort();
+    const port = new BunAerieProcessPort({ binary: item.executable });
+    await expect(port.execute({
+      args: ["session", "create"],
+      cwd: item.project,
+      environment: { RECORD_PATH: item.record },
+      stdin: "",
+      timeoutMs: null,
+      signal: controller.signal,
+    })).rejects.toMatchObject({ code: "aerie_process_aborted" });
+    expect(existsSync(item.record)).toBe(false);
   });
 
   test("escalates from SIGTERM to SIGKILL and reaps an uncooperative child", async () => {

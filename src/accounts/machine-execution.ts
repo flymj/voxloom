@@ -116,7 +116,7 @@ export class MachineExecutionBroker implements MachineExecutionPort {
       this.#assertLive(context);
       if (parsed.data.operation === "list") {
         const result = { machines: this.#dependencies.registry.listTargets().filter(target => target.enabled && target.retiredAt === null)
-          .map(({ targetId, displayName, configVersion, host, user, port }) => ({ targetId, displayName, configVersion, host, user, port })) };
+          .map(({ targetId, displayName, configVersion, host, user, port, limits }) => ({ targetId, displayName, configVersion, host, user, port, timeoutMs: limits.timeoutMs })) };
         if (!machineResultSchema.safeParse(result).success) throw new MachineExecutionError("machine_unavailable");
         return result;
       }

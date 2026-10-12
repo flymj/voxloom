@@ -4,8 +4,7 @@ import { harness } from "./support/app-harness.ts";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 
 /**
- * Screenshot substitute for the 09 participant screens: pins the prototype class names and their
- * hierarchy (structure) and the prototype's key CSS values (layout.css / tokens.css).
+ * Participant screen structure, shared visual tokens and responsive workspace behavior.
  */
 const owner = "c59e39d3-9e1a-4fd4-9fb3-23c9d2399cdd", other = "7a1c1f0e-5e3b-4a39-8f5d-3a3a2c2c9b11";
 const ids = ["69e72947-4cc6-4ba9-a9ee-d9f6513906ae", "d3995b28-41da-4277-aa4b-ae7c2d6d11c3", "0b7c3a52-6f3e-4c1a-9a47-5d7c2f1e8b90"];
@@ -93,7 +92,7 @@ async function openTasks(tasks: any[], taskId?: string) {
 }
 
 describe("tasks structure", () => {
-  test("page-head, notice, task-tools(filters + search), task-workspace > task-list(table-head + task-row) + detail", async () => {
+  test("page-head, notice, task-workspace > task-list(tools + table-head + task-rows) + detail", async () => {
     const h = await openTasks([task(ids[0]!, "waiting_for_input", { attention: "reply", question: "Which project?" }), task(ids[2]!, "completed", { result: { text: "结果正文", completedAt: Date.now() } })], ids[0]);
     const page = h.page.node;
     expect(hasClass(page, "page") && hasClass(page, "participant-tasks")).toBe(true);
@@ -107,11 +106,12 @@ describe("tasks structure", () => {
     const workspace = first(page, "task-workspace");
     const list = first(workspace, "task-list"), detail = first(workspace, "detail");
     expect(list.parentNode).toBe(workspace); expect(detail.parentNode).toBe(workspace);
+    expect(tools.parentNode).toBe(list);
     expect(workspace.children.indexOf(list)).toBeLessThan(workspace.children.indexOf(detail));
     expect(childOf(first(list, "table-head"), "task-list")).toBe(true);
     const rows = byClass(list, "task-row"); expect(rows.length).toBe(2);
     for (const row of rows) { expect(within(row, "task-list")).toBe(true); expect(within(first(row, "task-row-title"), "task-row")).toBe(true); expect(within(first(row, "time"), "task-row")).toBe(true); }
-    expect(byClass(list, "active").length).toBe(1);
+    expect(rows.filter((row: any) => hasClass(row, "active")).length).toBe(1);
     // detail: top (badge + id), title, tabs, body
     expect(childOf(first(detail, "detail-top"), "detail")).toBe(true);
     expect(within(first(first(detail, "detail-top"), "badge"), "detail-top")).toBe(true);
@@ -226,12 +226,13 @@ describe("participant CSS matches the 09 prototype values", () => {
     // the shell padding override only applies above the 800px breakpoint, so narrow screens keep the shared compact padding
     expect(css).toMatch(/@media \(min-width: 801px\) \{[^@]*\.participant-shell \.page \{/);
   });
-  test("tasks and account geometry", () => {
-    has(".task-workspace", "grid-template-columns: minmax(330px, 1.1fr) minmax(380px, 1fr)");
-    has(".task-workspace", "min-height: 569px");
+  test("tasks keep a bounded workspace with independent list and detail scrolling", () => {
+    expect(declarations(".task-workspace")).toContain("height: clamp(");
+    has(".task-workspace", "min-height: 0");
+    has(".task-rows", "overflow: auto");
+    has(".task-body", "overflow: auto");
     has(".task-row.active", "box-shadow: inset 2px 0 var(--accent)");
     has(".task-row.active", "background: #edf4f5");
-    has(".participant-tasks .detail", "padding: 19px 21px 20px");
     has(".participant-tasks .notice", "background: #fbf8f1");
     has(".participant-tasks .notice", "border: 1px solid #e6dcc7");
     has(".action-needed", "border-left: 2px solid #c6a262");
@@ -241,8 +242,9 @@ describe("participant CSS matches the 09 prototype values", () => {
     has(".account-row", "padding: 11px 0");
     has(".account-aside", "border-left: 1px solid var(--line)");
   });
-  test("narrow screens collapse to one column without fixed minimum widths", () => {
-    expect(css).toMatch(/@media \(max-width: 800px\) \{[^@]*\.task-workspace \{ display: block; min-height: 0; \}/);
+  test("narrow screens stack the task list and detail and allow horizontal row scrolling", () => {
+    expect(css).toMatch(/@media \(max-width: 800px\) \{[^@]*\.task-workspace \{[^}]*grid-template-columns: minmax\(0, 1fr\);[^}]*grid-template-rows:/);
+    has(".task-list", "overflow-x: auto");
     expect(css).toMatch(/@media \(max-width: 800px\) \{[^@]*\.home-grid \{ grid-template-columns: minmax\(0, 1fr\)/);
     expect(css).toMatch(/@media \(max-width: 1100px\) \{ \.account-layout \{ grid-template-columns: minmax\(0, 1fr\)/);
     expect(css).toMatch(/@media \(max-width: 620px\) \{ \.account-row \{ grid-template-columns: 31px minmax\(0, 1fr\)/);

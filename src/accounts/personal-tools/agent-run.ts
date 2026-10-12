@@ -82,7 +82,7 @@ export function renderTeamInstruction(context: PersonalTeamContext): string {
     lines.push(`${index + 1}. 角色「${member.role}」 Agent：${identity(member.name, member.ref)}`,
       `   职责：${oneLine(member.effectiveBrief)}`, ...(factsLine(member) === null ? [] : [`   ${factsLine(member)}`]),
       `   何时调用：${oneLine(member.whenToCall) || "（未填写）"}`, `   期望产出：${oneLine(member.expectedOutputs) || "（未填写）"}`,
-      `   建议等待：${member.suggestedWaitSeconds === null ? "按 agent_call.list 给出的 max_task_runtime_seconds 自行设定" : `${member.suggestedWaitSeconds} 秒`}`);
+      `   建议等待：${member.suggestedWaitSeconds === null ? "参考 agent_call.list 的 max_task_runtime_seconds 选择有限观察窗口；null 表示任务不设时限，等待超时后继续观察同一调用" : `${member.suggestedWaitSeconds} 秒`}`);
   });
   lines.push("", "调用约定：",
     "- 先用 agent_call.list 确认可调用的成员；每次调用写清楚范围、完成标准和需要的产出。",

@@ -265,7 +265,7 @@ export class AutomationScheduler {
         knowloomKbs: agent.knowloomKbs,
         webAccessEnabled: source === null ? readSettings(this.#paths).webAccessEnabled : source.webAccessEnabled,
         message: job.message,
-        limits: { max_wall_seconds: agent.limits.maxTaskRuntimeSeconds ?? 300 },
+        limits: agent.limits.maxTaskRuntimeSeconds === null ? {} : { max_wall_seconds: agent.limits.maxTaskRuntimeSeconds },
         intentMode: "fast",
       });
       const latest = this.#registry.getAutomationJob(jobId);

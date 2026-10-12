@@ -18,7 +18,7 @@ export type MessagePart =
   | { kind: "artifact_ref"; revisionId: string; name: string | null; artifactKind: keyof typeof kindLabels | null; external: boolean };
 export interface CollabCall {
   callId: string; direction: "child" | "parent"; counterpartRequestId: string | null; agent: string; ownerAccountId: string; childKind: "personal" | "a2a";
-  state: CallState; depth: number; deadlineAt: number; reason: string | null; remoteTaskId: string | null; externalRefs: number;
+  state: CallState; depth: number; deadlineAt: number | null; reason: string | null; remoteTaskId: string | null; externalRefs: number;
 }
 export interface CollabMessage { messageId: string; callId: string; direction: "to_child" | "from_child"; purpose: keyof typeof purposeLabels; parts: MessagePart[]; seq: number; createdAt: number }
 export interface CollabArtifact {
@@ -43,7 +43,7 @@ export function collaborationDetail(value: unknown): CollabDetail {
     const row = record(item);
     return { callId: uuid(row.callId), direction: oneOf(row.direction, ["child", "parent"] as const), counterpartRequestId: nullableId(row.counterpartRequestId),
       agent: shown(row.targetAgentId, 200), ownerAccountId: shown(row.targetOwnerAccountId, 64), childKind: oneOf(row.childKind, ["personal", "a2a"] as const),
-      state: oneOf(row.state, callStates), depth: integer(row.depth), deadlineAt: integer(row.deadlineAt), reason: row.reason === null || row.reason === undefined ? null : shown(row.reason, 400),
+      state: oneOf(row.state, callStates), depth: integer(row.depth), deadlineAt: row.deadlineAt === null ? null : integer(row.deadlineAt), reason: row.reason === null || row.reason === undefined ? null : shown(row.reason, 400),
       remoteTaskId: row.remoteTaskId === undefined ? null : shown(row.remoteTaskId, 400), externalRefs: items(row.externalRefs, 64).length };
   });
   const messages = items(dto.messages, 6500).map((item): CollabMessage => {
@@ -243,7 +243,7 @@ export function collaborationPanel(load: () => Promise<unknown>, options: Collab
       li.style.marginLeft = level * 16 + "px";
       head.append(el("strong", "", (call.direction === "parent" ? "上游调用方 " : "") + nameOf(call)), el("span", tone ? "badge " + tone : "badge", label));
       if (call.childKind === "a2a") head.append(el("span", "badge", "外部 Agent"));
-      const facts = [`深度 ${call.depth}`, `截止 ${dateText(call.deadlineAt)}`];
+      const facts = [`深度 ${call.depth}`, call.deadlineAt === null ? "不限时" : `截止 ${dateText(call.deadlineAt)}`];
       if (call.reason) facts.push("原因 " + call.reason);
       if (call.remoteTaskId) facts.push("远端任务 " + call.remoteTaskId);
       if (call.externalRefs > 0) facts.push(`外部引用 ${call.externalRefs} 项`);

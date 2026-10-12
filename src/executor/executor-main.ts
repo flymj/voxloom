@@ -48,6 +48,7 @@ import { RuntimeHost, type GenericRunInput, type RuntimeRunResult } from "../run
 import { DURABLE_SESSION_PREFIX, ExecutorSessionStore } from "./session-store.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
+import { personalToolsDeadline } from "../runtime/run-deadline.ts";
 import { z } from "zod";
 import { EXECUTOR_HANDLER_CODES, EXECUTOR_METHODS, PARENT_METHODS, linkSchemas, type ExecutorModelConfig } from "./link-server.ts";
 import { bindRuntimeProxyEnvironment, startModelRelay, type ModelRelay } from "./model-connection.ts";
@@ -397,7 +398,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       }
       record.tracer.note("personal.hook.ready", "个人工具挂接参数已准备", { deadline_expired: (record.deadlineAt !== null && record.deadlineAt <= Date.now()), deadline_remaining_ms: record.deadlineAt === null ? null : Math.max(0, record.deadlineAt - Date.now()) });
       // prepareGeneralPersonalTools requires a finite future deadline; null wall-clock limit means unlimited.
-      return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: record.deadlineAt ?? Number.MAX_SAFE_INTEGER };
+      return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: personalToolsDeadline(record.deadlineAt) };
     };
 
     const nativeRun = (ref: string) => {

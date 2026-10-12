@@ -400,7 +400,7 @@ export class TargetConnectionResolver {
     if (!current || !current.enabled || current.configVersion !== expectedConfigVersion) throw new TargetRevisionConflictError("target revision conflict");
     return { targetId, configVersion: target.configVersion, host: target.host, user: target.user, port: target.port,
       ...files, knownHostsVerified: true, hostKeyPolicy: target.hostKeyPolicy, defaultCwd: target.defaultCwd,
-      // Current Runtime transport ceilings; never widen the owner's configured limits.
-      limits: { timeoutMs: Math.min(target.limits.timeoutMs, 600_000), maxOutputBytes: Math.min(target.limits.maxOutputBytes, 1_048_576) } };
+      // Honor the owner's command timeout; bound transport output without widening configured limits.
+      limits: { timeoutMs: target.limits.timeoutMs, maxOutputBytes: Math.min(target.limits.maxOutputBytes, 1_048_576) } };
   }
 }

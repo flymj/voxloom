@@ -29,6 +29,17 @@ function fixture() {
 const code = (fn: () => unknown): string | null => { try { fn(); return null; } catch (e) { return e instanceof PersonalCollaborationError ? e.code : "other"; } };
 
 describe("agent collaboration store", () => {
+  test("unbounded call deadlines round trip through an existing database and stay absent in reads", () => {
+    const { control, path, store, call } = fixture();
+    const { record } = call({ deadlineAt: null });
+    expect(record.deadlineAt).toBeNull();
+    expect(store.listByParent(A, "req-1")[0]!.deadlineAt).toBeNull();
+    control.close();
+    const reopened = PersonalControlStore.open(path, { isUserEnabled: () => true });
+    stores.push(reopened);
+    expect(reopened.collaboration().get(A, record.callId)!.deadlineAt).toBeNull();
+  });
+
   test("fresh database is v16", () => {
     const { control, path } = fixture();
     control.close();

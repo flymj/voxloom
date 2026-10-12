@@ -38,6 +38,7 @@ import { NATIVE_CLI_EXECUTOR_GUIDANCE } from "../../skills/default-provider-skil
 import { applyLegacyWrapperPolicy } from "./actions.ts";
 import { connectedAccountAwareness, connectedAccountContext } from "./account-awareness.ts";
 import type { DwsProviderRuntime } from "./provider-runtime.ts";
+import { personalToolsDeadline } from "../../runtime/run-deadline.ts";
 import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
 import { ParentEventSink } from "./run-events/parent-sink.ts";
@@ -1851,7 +1852,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (run.runId !== tracked.runtimeRunId) throw new Error("personal_tools_unavailable");
       // The deadline is per execution: a resumed run gets a fresh one from the reply time (replyTask).
       // prepareGeneralPersonalTools requires a finite future deadline; null wall-clock limit means unlimited.
-      return { ...tracked.hook, deadlineAt: tracked.deadlineAt ?? Number.MAX_SAFE_INTEGER };
+      return { ...tracked.hook, deadlineAt: personalToolsDeadline(tracked.deadlineAt) };
     }
     if (tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
     const request = this.#store.readRequest(tracked.userId, tracked.requestId);
@@ -1860,7 +1861,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
       policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy), inspection }),
-      deadlineAt: tracked.deadlineAt ?? Number.MAX_SAFE_INTEGER };
+      deadlineAt: personalToolsDeadline(tracked.deadlineAt) };
     return tracked.hook;
   }
 

@@ -40,7 +40,7 @@
 | `memoryModelId` | 经验整理等记忆操作优先使用的模型；为空时回退 `modelId`。 |
 | `capabilityPacks` | `assistant`、`coding`、`exec` 的非空组合；定义有某个包不代表当前运行获得所有工具。 |
 | `codingExecutionMode` | `background` 或 `foreground`；默认后台。 |
-| `limits` | 可选的并发任务数、子 Agent 数、任务/子任务时长、工具调用次数上限；实际执行还受宿主和各工具的限制。 |
+| `limits` | 可选的并发任务数、子 Agent 数、任务/子任务时长、工具调用次数上限。`maxTaskRuntimeSeconds` 留空时不设整轮执行时限；显式配置后按该时限执行。单次工具仍遵守各自的超时设置。 |
 | `knowloomKbs` | 绑定知识库列表；仍须通过当前账号和运行的资源授权。 |
 | `discloseKnowledgeSources`、`discloseCodePaths` | 知识来源和代码路径的披露选项；不能据此披露秘密或机器私有路径。 |
 | `dreamTime` | 每天的经验整理时间，格式 `HH:mm` 或空；不是用户的普通定时任务。 |

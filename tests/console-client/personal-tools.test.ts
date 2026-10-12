@@ -153,10 +153,11 @@ test("empty task list remains a successful read distinct from malformed or faile
   const h = await tasksHarness(async () => []); await h.page.refresh(); expect(h.page.node.textContent).toContain("还没有任务"); expect(h.page.node.textContent).not.toContain("读取失败"); h.dispose();
 });
 
-test("task detail back/forward mounts the owner lifecycle and old list buttons stay inert", async () => {
-  const h = await harness({ hash: "#tasks", stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks?limit=20") ? Promise.resolve(Response.json([task()])) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
-  await tick(); const oldList = h.document.body.querySelectorAll("a").find((b: any) => b.className.split(" ").includes("task-row")); oldList.click(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); expect(oldList.textContent).toBe("");
-  h.history.back(); await tick(); expect(h.location.hash).toBe("#tasks"); h.history.forward(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); oldList.dispatch("click"); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId);
+test("task selection replaces its list entry and Back/Forward keeps old rows inert", async () => {
+  const h = await harness({ hash: "#home", stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks?limit=20") ? Promise.resolve(Response.json([task()])) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
+  await tick(); h.button("我的任务").click(); await tick(); const oldList = h.document.body.querySelectorAll("a").find((b: any) => b.className.split(" ").includes("task-row")); oldList.click(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); expect(oldList.textContent).toBe("");
+  expect(h.history.entries.map(entry => entry.hash)).toEqual(["#home", "#tasks/" + taskId]);
+  h.history.back(); await tick(); expect(h.location.hash).toBe("#home"); h.history.forward(); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId); oldList.dispatch("click"); await tick(); expect(h.location.hash).toBe("#tasks/" + taskId);
   expect(h.calls.filter(c => c.path.includes("personal-tasks")).map(c => c.init.method).every(method => method === "GET")).toBe(true);
 });
 

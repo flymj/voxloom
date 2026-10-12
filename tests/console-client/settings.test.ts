@@ -118,7 +118,7 @@ describe("正式设置页", () => {
     // Real shell navigation / category transition and the actual scoped dialogs,
     // not the feature harness's unguarded fallback-only reset behavior.
     const h = await appHarness({ catalog: catalog() }); await h.login();
-    h.button("资源").click(); await tick(); h.button("模型与运行").click(); await tick();
+    h.button("知识库").click(); await tick(); h.button("模型与运行").click(); await tick();
     h.button("编辑供应商 private").click(); await tick();
     const secret = h.input("provider-apiKey", "old-secret"), label = h.input("provider-label", "keep-while-live");
     h.button(action).click(); await tick(); h.button("继续编辑").click(); await tick();
@@ -131,9 +131,9 @@ describe("正式设置页", () => {
     expect(secret.value).toBe(""); expect(label.value).toBe(""); expect(h.document.body.querySelector("dialog")).toBeNull();
     expect(h.document.getElementById("provider")).toBeNull(); expect(h.calls.length).toBe(before);
     await h.login(); question.dispatch("close"); await tick();
-    expect(h.location.hash).toBe("#agents"); expect(h.calls.some(call => call.init.method === "PUT")).toBe(false);
+    expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.calls.some(call => call.init.method === "PUT")).toBe(false);
     expect(h.calls.some(call => call.path.endsWith("/settings") || call.path.endsWith("/integrations"))).toBe(false);
-    h.button("资源").click(); await tick(); h.button("模型与运行").click(); await tick();
+    h.button("知识库").click(); await tick(); h.button("模型与运行").click(); await tick();
     h.button("编辑供应商 private").click(); await tick();
     expect(h.byId("provider-label").value).toBe("私人"); expect(h.byId("provider-apiKey").value).toBe("");
   });

@@ -19,7 +19,7 @@ import { handleRoutineCommand } from "../src/automation/routine-commands.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
-function fixture() {
+function fixture(maxTaskRuntimeSeconds: number | null = null) {
   const root = mkdtempSync(join(tmpdir(), "vox-routine-effects-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
@@ -28,7 +28,7 @@ function fixture() {
   const workspaces = new WorkspaceManager(paths.workspacesDir);
   cleanups.push(() => workspaces.close());
   const resources = ensureLocalAutomationResources(registry, paths, 10_000);
-  const agent = registry.createAgent({ displayName: "Report Agent", modelId: "fixture:model", knowloomKbs: ["fixture-kb"] });
+  const agent = registry.createAgent({ displayName: "Report Agent", modelId: "fixture:model", knowloomKbs: ["fixture-kb"], limits: { maxTaskRuntimeSeconds } });
   registry.createConnection({ connectionId: "fixture", displayName: "Fixture", clientId: "fixture", robotCode: "fixture", secretRef: "fixture", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "fixture", conversationId: "source", conversationKind: "group", displayName: "Source group", seenAt: 1 });
   const installation = registry.bindGroup("fixture", "source", agent.agentId, null);
@@ -137,8 +137,8 @@ test("a paused standing grant is rechecked immediately before announcement deliv
   expect(f.registry.announcements().get(f.registry.getAutomationJob(job.jobId)!.deliveryAnnouncementId)!.status).toBe("failed");
 });
 
-test("scheduled execution inherits Agent knowledge but receives no host control grant", async () => {
-  const f = fixture(); const routine = f.create(); const inputs: GenericRunInput[] = [];
+test.each([null, 900])("scheduled execution preserves the Agent's task duration (%s) and knowledge without a host control grant", async maxTaskRuntimeSeconds => {
+  const f = fixture(maxTaskRuntimeSeconds); const routine = f.create(); const inputs: GenericRunInput[] = [];
   const scheduler = new AutomationScheduler({ registry: f.registry, paths: f.paths, ...f.resources, workerId: "runner", leaseMs: 30_000, now: () => 10_000,
     runtime: { async run(input) { inputs.push(input); return { correlationId: input.correlationId, runtimeSessionId: "s", runtimeRunId: "r", status: "completed", resultText: "Done", errorText: "" }; } },
   });
@@ -153,7 +153,7 @@ test("scheduled execution inherits Agent knowledge but receives no host control 
   expect(inputs[0]).not.toHaveProperty("telemetry.taskId");
   expect(inputs[0]).not.toHaveProperty("telemetry.attemptId");
   expect(inputs[0]!.hostGrant).toBeUndefined();
-  expect(inputs[0]!.limits!.max_wall_seconds).toBeGreaterThan(0);
+  expect(inputs[0]!.limits).toEqual(maxTaskRuntimeSeconds === null ? {} : { max_wall_seconds: maxTaskRuntimeSeconds });
   expect(f.registry.listAutomationJobs({ routineId: routine.routineId })[0]!.status).toBe("completed");
   await scheduler.stop();
 });

@@ -36,6 +36,7 @@ export const machineInvocationSchema = z.discriminatedUnion("operation", [
 const machineSummarySchema = z.object({
   targetId: targetIdSchema, displayName: z.string().min(1).max(120), configVersion: targetRevisionSchema,
   host: z.string().min(1).max(253), user: z.string().min(1).max(65), port: z.number().int().min(1).max(65_535),
+  timeoutMs: z.number().int().min(1).max(3_600_000),
 }).strict();
 const machineListResultSchema = z.object({ machines: z.array(machineSummarySchema).max(1024) }).strict();
 export const machineExecResultSchema = z.object({

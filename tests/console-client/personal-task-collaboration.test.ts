@@ -49,6 +49,17 @@ const tab = (h: any, name: string) => cls(h, "detail-tabs")[0].querySelectorAll(
 const withCollab = { collaboration: summary([{ callId: callA, childRequestId: childId, state: "completed" }, { callId: callB, childRequestId: null, state: "input_required" }]) };
 
 describe("协作", () => {
+  test("an unbounded call shows no deadline without an invalid or far-future date", async () => {
+    const unbounded = { ...detail, calls: [call(callA, { deadlineAt: null })] };
+    const h = await open("completed", withCollab, { [collabPath(id)]: unbounded });
+    tab(h, "协作").click(); await flush();
+    const calls = cls(h, "collab-call");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].textContent).toContain("不限时");
+    expect(calls[0].textContent).not.toContain("截止");
+    h.dispose();
+  });
+
   test("a task without collaboration has no tab", async () => {
     const h = await open("completed", { result: { text: "完成", completedAt: Date.now() } });
     expect(tab(h, "协作")).toBeUndefined();

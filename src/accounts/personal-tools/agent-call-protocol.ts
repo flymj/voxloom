@@ -85,8 +85,8 @@ export type AgentCallInvocation = z.infer<typeof agentCallInvocationSchema>;
 const short = z.string().max(400);
 export const agentCallTargetViewSchema = z.object({
   agent_id: agentId, owner_account_id: accountId, name: short, summary: short,
-  /** How long one run of the target may take at most; the caller sizes wait_seconds from it. */
-  max_task_runtime_seconds: z.number().int().min(1),
+  /** How long one run of the target may take at most; null means no time limit. */
+  max_task_runtime_seconds: z.number().int().min(1).nullable(),
   /** Team role view; present only when the caller coordinates a team (design 2026-10-08 §2.2). */
   role: z.string().max(60).optional(), when_to_call: z.string().max(1000).optional(),
   expected_outputs: z.string().max(1000).optional(), suggested_wait_seconds: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional(),
@@ -131,6 +131,6 @@ export const AGENT_CALL_INSTRUCTION = [
   "agent_call.list 列出你当前可调用的 Agent；agent_call.call 把一项明确的任务交给某个 Agent 并等待结果（可设 wait_seconds）；",
   "返回 still_waiting 时用 agent_call.wait 继续等；返回 input_required 时先根据已有信息用 agent_call.send_input 回答它的问题，答不了再向用户提问；",
   "agent_call.submit 只提交不等待，之后用 agent_call.get / wait 取结果；agent_call.cancel 取消。",
-  "目标的 max_task_runtime_seconds 是它单次运行的时长上限；等待时据此设置 wait_seconds，必要时多次 wait。",
+  "目标的 max_task_runtime_seconds 是它单次运行的时长上限，null 表示不限时；wait_seconds 只是本次观察窗口，必要时多次 wait。",
   "每次调用都由系统按你的身份和权限独立检查，调用深度、次数和总预算有限，预算不足时会明确告知；请把子任务写清楚范围、截止要求和完成标准，不要把同一件事重复提交。",
 ].join("");

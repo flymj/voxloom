@@ -1005,6 +1005,39 @@ describe("Aerie coding Runtime adapter", () => {
     expect(process.calls[1]?.timeoutMs).toBe(100_000);
   });
 
+  test("follows an unbounded Run without an implicit process deadline", async () => {
+    const process = new ScriptedProcess([
+      [sessionRecord("request_approval")],
+      [acceptedRecord(), terminalRecord()],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data", knowledgeScopes: savedScopes() });
+    await runtime.runCodingTask(input() as never);
+
+    expect(process.calls[1]?.timeoutMs).toBeNull();
+    expect(process.calls[1]?.args).not.toContain("--max-wall-seconds");
+    expect(process.calls[0]?.timeoutMs).toBeGreaterThan(0);
+  });
+
+  test("preserves a requested Run deadline longer than thirty minutes", async () => {
+    const process = new ScriptedProcess([
+      [sessionRecord("request_approval")],
+      [acceptedRecord(), terminalRecord()],
+    ]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data", knowledgeScopes: savedScopes() });
+    await runtime.runCodingTask(input({ limits: { max_wall_seconds: 3600 } }) as never);
+
+    expect(process.calls[1]?.args).toEqual(expect.arrayContaining(["--max-wall-seconds", "3600"]));
+    expect(process.calls[1]?.timeoutMs).toBe(3_610_000);
+  });
+
+  test("resumes an unbounded Run without an implicit process deadline", async () => {
+    const process = new ScriptedProcess([[{ ...terminalRecord(), command: "resume" }]]);
+    const runtime = new AerieCodingRuntime({ process, dataIdentity: "identity-1", dataDir: "/aerie-data", knowledgeScopes: savedScopes() });
+    await runtime.runCodingTask(input({ existingSessionId: "session-1", existingRunId: "run-1" }) as never);
+
+    expect(process.calls[0]?.timeoutMs).toBeNull();
+  });
+
   test("recovers with an existing session or Run without duplicating durable work", async () => {
     const uncertain = new ScriptedProcess([[acceptedRecord(), terminalRecord("partial")]]);
     const runtime = new AerieCodingRuntime({ process: uncertain, dataIdentity: "identity-1", dataDir: "/aerie-data", knowledgeScopes: savedScopes() });

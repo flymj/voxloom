@@ -375,8 +375,8 @@ test("9b an unlimited hook deadline stays unlimited after a reply", async () => 
   await f.service.replyTask(A, id, waiting.request.revision, "Project Orion");
   await f.until(id, (v) => v.status === "completed");
   const first = f.hookResults[0]!.result!.deadlineAt, resumed = f.hookResults[before]!.result!.deadlineAt;
-  expect(first).toBeNull();
-  expect(resumed).toBeNull();
+  expect(first).toBe(Number.MAX_SAFE_INTEGER);
+  expect(resumed).toBe(Number.MAX_SAFE_INTEGER);
   expect(f.runInputs.every(input => input.limits?.max_wall_seconds === undefined)).toBe(true);
 }, 60_000);
 

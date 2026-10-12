@@ -90,8 +90,11 @@ describe("machine protocol", () => {
     const protocol = await import("../src/accounts/machine-protocol.ts").catch(() => null);
     expect(protocol).not.toBeNull();
     if (protocol === null) return;
-    expect(protocol.machineResultSchema.safeParse({ machines: [{ targetId: "lab-01", displayName: "Lab",
-      configVersion: 1, host: "lab.example.test", user: "reader", port: 22, credentialRef: "private:key" }] }).success).toBe(false);
+    const machine = { targetId: "lab-01", displayName: "Lab", configVersion: 1,
+      host: "lab.example.test", user: "reader", port: 22, timeoutMs: 30_000 };
+    expect(protocol.machineResultSchema.safeParse({ machines: [machine] }).success).toBe(true);
+    expect(protocol.machineResultSchema.safeParse({ machines: [{ ...machine, timeoutMs: 0 }] }).success).toBe(false);
+    expect(protocol.machineResultSchema.safeParse({ machines: [{ ...machine, credentialRef: "private:key" }] }).success).toBe(false);
     const result = { exitCode: 0, stdout: "ok", stderr: "", truncated: false, timedOut: false, cancelled: false };
     expect(protocol.machineResultSchema.safeParse(result).success).toBe(true);
     expect(protocol.machineResultSchema.safeParse({ ...result, stdout: "\u0001".repeat(12000) }).success).toBe(false);
@@ -101,7 +104,7 @@ describe("machine protocol", () => {
 
 describe("trusted account machine execution", () => {
   test("lists the owner's enabled profiles without requiring any Agent binding", async () => {
-    const Broker = await broker(), f = fixture(), other = fixture({ targetId: "other-owner" });
+    const Broker = await broker(), f = fixture({ limits: { timeoutMs: 45_000, maxOutputBytes: 1024, maxConcurrency: 1 } }), other = fixture({ targetId: "other-owner" });
     f.admin.create({ targetId: "disabled", displayName: "Disabled", transport: "ssh", host: "lab.example.test", user: "reader",
       defaultCwd: "/srv/app", enforcement: "supervised", privateKey, knownHosts, enabled: false });
     f.admin.create({ targetId: "retired", displayName: "Retired", transport: "ssh", host: "lab.example.test", user: "reader",
@@ -110,7 +113,7 @@ describe("trusted account machine execution", () => {
     const service = new Broker(f, { spawn() { throw new Error("list must not spawn"); } });
     const result = await service.invoke("list", {}, context());
     expect(result).toEqual({ machines: [{ targetId: "lab-01", displayName: "Lab", configVersion: 1,
-      host: "lab.example.test", user: "reader", port: 22 }] });
+      host: "lab.example.test", user: "reader", port: 22, timeoutMs: 45_000 }] });
     expect(other.registry.getTarget("other-owner")).not.toBeNull();
     expect(f.registry.listBindings()).toEqual([]);
   });
