@@ -1851,7 +1851,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // Re-execution of the same run: same binding, no re-bind. A different run id is never served the cached binding.
       if (run.runId !== tracked.runtimeRunId) throw new Error("personal_tools_unavailable");
       // The deadline is per execution: a resumed run gets a fresh one from the reply time (replyTask).
-      // prepareGeneralPersonalTools requires a finite future deadline; null wall-clock limit means unlimited.
+      // Preserve null through Runtime preparation and resumed execution.
       return { ...tracked.hook, deadlineAt: personalToolsDeadline(tracked.deadlineAt) };
     }
     if (tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
