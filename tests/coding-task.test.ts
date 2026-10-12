@@ -698,6 +698,269 @@ test("repository completeness never erases waiting or cancelled lifecycle", asyn
   }
 });
 
+test("read-only governance denials keep a Runtime-completed run and its answer", async () => {
+  const value = fixture("group-readonly-denial");
+  const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
+  roots.push(secondaryRoot);
+  const secondary = value.registry.createCodingWorkspace({
+    displayName: "Secondary",
+    rootPath: secondaryRoot,
+  });
+  const installation = {
+    ...value.installation,
+    repositoryBindings: [
+      {
+        bindingId: "binding-default",
+        codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+        ordinal: 0,
+        revision: 1,
+        accessMode: "read_only" as const,
+        isDefault: true,
+      },
+      {
+        bindingId: "binding-secondary",
+        codingWorkspaceId: secondary.codingWorkspaceId,
+        ordinal: 1,
+        revision: 1,
+        accessMode: "read_only" as const,
+        isDefault: false,
+      },
+    ],
+  };
+  const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
+  const task = new CodingTaskService(value.registry, value.workspaces, {
+    executorKind: "runtime",
+    executorIdentity: "embedded-runtime",
+    capabilities,
+  }).admit({
+    installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: secondary,
+    repositories: [
+      { codingWorkspaceId: value.codingWorkspace.codingWorkspaceId, accessMode: "read_only" },
+      { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
+    ],
+    defaultRepositoryId: secondary.codingWorkspaceId,
+    requiresWrite: false,
+    admittedAt: 20,
+  } as never);
+  const answer = "两仓库核对完成：holmes 侧实读源码验证，xtest 侧本轮仅能推断（治理层拒绝了全部写入尝试）。";
+  const runtime: CodingRuntimePort = {
+    capabilities,
+    async runCodingTask(input) {
+      await input.onStarted?.({
+        runtimeSessionId: "readonly-session",
+        runtimeRunId: "readonly-parent-run",
+      });
+      return {
+        correlationId: input.correlationId,
+        runtimeSessionId: "readonly-session",
+        runtimeRunId: "readonly-parent-run",
+        runtimeTaskId: "readonly-parent-run",
+        status: "completed",
+        resultText: answer,
+        errorText: "",
+        childRuns: [],
+        // The Runtime counts governance refusals (bash under a read-only
+        // member, out-of-boundary paths) as failed operations, so the
+        // untouched-by-effect member reports `failed` with denied receipts.
+        repositoryResults: [
+          {
+            repositoryId: value.codingWorkspace.codingWorkspaceId,
+            status: "completed",
+            summary: "2 recorded operations succeeded; 0 failed or were denied.",
+            receipt: {
+              scope_digest: "scope-readonly",
+              tool_call_count: 2,
+              completed_count: 2,
+              failed_count: 0,
+              tool_receipts: [
+                { tool_call_id: "call-read-1", tool_id: "read_file", status: "succeeded" },
+                { tool_call_id: "call-grep-1", tool_id: "grep", status: "succeeded" },
+              ],
+            },
+          },
+          {
+            repositoryId: secondary.codingWorkspaceId,
+            status: "failed",
+            summary: "0 recorded operations succeeded; 2 failed or were denied. This is operation evidence, not a verification verdict.",
+            receipt: {
+              scope_digest: "scope-readonly",
+              tool_call_count: 2,
+              completed_count: 0,
+              failed_count: 2,
+              tool_receipts: [
+                { tool_call_id: "call-bash-1", tool_id: "run_command", status: "denied" },
+                { tool_call_id: "call-write-1", tool_id: "write_file", status: "denied" },
+              ],
+            },
+          },
+        ],
+      };
+    },
+    async mergeCodingChild() {
+      throw new Error("scoped execution has no child Runs");
+    },
+    async cancelCodingTask() {},
+  };
+
+  const outcome = await new TaskRunner({
+    registry: value.registry,
+    workspaces: value.workspaces,
+    runtime,
+    integration: new IntegrationCoordinator({
+      registry: value.registry,
+      runtime,
+      workerId: "readonly-integration",
+      leaseMs: 1_000,
+      now: () => 30,
+    }),
+    now: () => 30,
+  }).execute({
+    schedule: value.registry.getCodingTaskSchedule(task.taskId)!,
+    installation,
+    task,
+  });
+
+  expect(outcome.status).toBe("completed");
+  expect(outcome.resultText).toBe(answer);
+  expect(outcome.repositoryResults?.map((item) => [item.repositoryId, item.status]))
+    .toEqual([
+      [value.codingWorkspace.codingWorkspaceId, "completed"],
+      [secondary.codingWorkspaceId, "failed"],
+    ]);
+});
+
+test("coordinator settles governance-denial repositories as succeeded with the answer preserved", async () => {
+  const scenarios = [
+    { name: "executor observation", codingResult: undefined },
+    {
+      name: "Aerie coding result",
+      codingResult: {
+        schemaVersion: "aerie.coding-result.v1" as const,
+        runId: "readonly-parent-run",
+        status: "completed" as const,
+        summary: "两仓库核对完成",
+        details: "两仓库核对完成：holmes 侧实读源码验证，xtest 侧本轮仅能推断。",
+        proposedQuality: "complete" as const,
+        facts: [],
+        evidence: [],
+        artifacts: [],
+        gaps: [],
+        waitingQuestion: null,
+        error: null,
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const value = fixture(`group-readonly-denial-settlement-${scenario.name}`);
+    const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));
+    roots.push(secondaryRoot);
+    const secondary = value.registry.createCodingWorkspace({
+      displayName: "Secondary",
+      rootPath: secondaryRoot,
+    });
+    const installation = {
+      ...value.installation,
+      repositoryBindings: [
+        {
+          bindingId: "binding-default",
+          codingWorkspaceId: value.codingWorkspace.codingWorkspaceId,
+          ordinal: 0,
+          revision: 1,
+          accessMode: "read_only" as const,
+          isDefault: true,
+        },
+        {
+          bindingId: "binding-secondary",
+          codingWorkspaceId: secondary.codingWorkspaceId,
+          ordinal: 1,
+          revision: 1,
+          accessMode: "read_only" as const,
+          isDefault: false,
+        },
+      ],
+    };
+    const capabilities = { repositoryScopeV1: { maxRepositories: 16 } };
+    const admitted = new CodingTaskService(value.registry, value.workspaces, {
+      executorKind: "runtime",
+      executorIdentity: "embedded-runtime",
+      capabilities,
+    }).admit({
+      installation,
+      inbox: value.inbox,
+      agent: value.agent,
+      codingWorkspace: secondary,
+      repositories: [
+        { codingWorkspaceId: value.codingWorkspace.codingWorkspaceId, accessMode: "read_only" },
+        { codingWorkspaceId: secondary.codingWorkspaceId, accessMode: "read_only" },
+      ],
+      defaultRepositoryId: secondary.codingWorkspaceId,
+      requiresWrite: false,
+      eventSourced: true,
+      admittedAt: 20,
+    } as never);
+    const store = value.workspaces.open(installation);
+    const attemptId = `${admitted.taskId}:attempt:1`;
+    const answer = scenario.codingResult === undefined
+      ? "两仓库核对完成：holmes 侧实读源码验证，xtest 侧本轮仅能推断。"
+      : scenario.codingResult.details;
+    const governanceDeniedRepository = {
+      repositoryId: secondary.codingWorkspaceId,
+      status: "failed" as const,
+      summary: "0 recorded operations succeeded; 1 failed or were denied.",
+      receipt: {
+        scope_digest: "scope-readonly",
+        tool_call_count: 1,
+        completed_count: 0,
+        failed_count: 1,
+        tool_receipts: [
+          { tool_call_id: "call-bash-1", tool_id: "run_command", status: "denied" },
+        ],
+      },
+    };
+    const workerId = "scheduler-readonly-denial";
+    const claimed = value.registry.claimCodingTask(workerId, 30, 1_000)!;
+    expect(claimed.taskId).toBe(admitted.taskId);
+    let executed = 0;
+
+    await new CodingTaskExecutionCoordinator({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      executor: {
+        execute: async () => {
+          executed += 1;
+          return {
+            status: "completed" as const,
+            resultText: answer,
+            errorText: "",
+            integrationState: "completed" as const,
+            completedAt: 40,
+            ...(scenario.codingResult === undefined ? {} : { codingResult: scenario.codingResult }),
+            repositoryResults: [governanceDeniedRepository],
+          };
+        },
+      },
+      now: () => 40,
+    }).executeClaimed({
+      schedule: value.registry.getCodingTaskSchedule(admitted.taskId)!,
+      installation,
+      task: store.getCodingTask(admitted.taskId)!,
+      workerId,
+      leaseMs: 1_000,
+    });
+    expect(executed).toBe(1);
+
+    const settledTask = store.getCodingTask(admitted.taskId)!;
+    expect(settledTask.status).toBe("completed");
+    expect(settledTask.resultText).toBe(answer);
+    expect(settledTask.errorText).toBe("");
+    expect(store.getCodingTaskAttempt(attemptId)?.status).toBe("completed");
+    expect(value.registry.getCodingTaskSchedule(admitted.taskId)?.status).toBe("completed");
+  }
+});
+
 test("a legacy writer contends on the Git common identity used by scoped writers", async () => {
   const value = fixture("group-legacy-repository-lease");
   const gitMetadataRoot = mkdtempSync(join(tmpdir(), "voxloom-git-common-"));

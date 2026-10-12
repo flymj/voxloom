@@ -87,6 +87,36 @@ test("VoxLoom consumer reads two actual Runtime repositories and replays the one
   } finally { await f.close(); }
 }, 30_000);
 
+test("a read-only scope settles completed when governance denials accompany a final answer", async () => {
+  // run 9cb2b60b shape: under a read-only member the Runtime refuses process
+  // and write effects by design (repository_scope_process_denied), yet the
+  // model still converges on a substantive answer. The refusal must not
+  // downgrade the completed run or discard that answer.
+  const f = await fixture(false, (a, b) => [
+    tool("bash", {
+      repository_id: a,
+      argv: [process.execPath, "-e", "console.log('never runs')"],
+      purpose: "Attempt to validate the repository with a command",
+    }, "bash-denied-alpha"),
+    tool("read_file", { repository_id: b, path: "value.json" }, "read-bravo"),
+  ]);
+  try {
+    const result = await f.host.runCodingTask(f.input);
+
+    expect(result.status).toBe("completed");
+    expect(result.resultText).toContain("Both repositories inspected");
+    const alpha = result.repositoryResults?.find(item => item.repositoryId === "alpha");
+    const bravo = result.repositoryResults?.find(item => item.repositoryId === "bravo");
+    // The Runtime keeps its raw per-repository evidence: the refused bash is
+    // attributed to alpha as a denied tool call.
+    expect(((alpha?.receipt as Record<string, unknown>)["tool_receipts"] as { status?: unknown }[])
+      ?.map(receipt => receipt.status)).toEqual(["denied"]);
+    expect(bravo?.status).toBe("completed");
+    expect(((bravo?.receipt as Record<string, unknown>)["tool_receipts"] as { status?: unknown }[])
+      ?.map(receipt => receipt.status)).toEqual(["succeeded"]);
+  } finally { await f.close(); }
+}, 30_000);
+
 test("one selected Agent Skill and two repositories execute in the same parent Run", async () => {
   const f = await fixture(false, (a, b) => [
     tool("host_skills.info", {}, "skill-own-info"),
