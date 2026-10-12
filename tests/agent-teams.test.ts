@@ -213,3 +213,15 @@ test("TeamResolver.teamsOfFresh bypasses the cache and throws on a failed read; 
   accounts.setUserEnabled(user, false);
   expect(() => resolver.teamsOfFresh(user)).toThrow();
 });
+
+test("registry: teams created in the same millisecond list in creation order", () => {
+  const registry = open(join(tmp("voxloom-teams-order-"), "registry.sqlite"));
+  const realNow = Date.now;
+  Date.now = () => 1_700_000_000_000; // force created_at ties
+  try {
+    const names = Array.from({ length: 12 }, (_, i) => `team-${i}`);
+    for (const name of names) registry.createTeam({ name, coordinator: ref("c"), members: [] });
+    expect(registry.listTeams().map(t => t.name)).toEqual(names);
+    expect(registry.teamsCoordinatedBy(U1, "c").map(t => t.name)).toEqual(names);
+  } finally { Date.now = realNow; }
+});
