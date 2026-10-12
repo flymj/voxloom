@@ -268,6 +268,12 @@ export class LinkChannel {
     }
   }
 
+  private lastReceivedAtMs = Date.now();
+  /** Wall-clock time (ms) of the last bytes received from the peer (any frame, so heartbeat pongs count). */
+  get lastReceivedAt(): number {
+    return this.lastReceivedAtMs;
+  }
+
   /** Resolves when the handshake completes; rejects with the closing code if it never does. */
   get ready(): Promise<{ sessionId: string }> {
     return this.readyDeferred.promise;
@@ -554,6 +560,7 @@ export class LinkChannel {
   /** Transport entry point: bytes arrived (any chunking). */
   receive(chunk: Uint8Array): void {
     if (this.isClosedFlag || this.closingCode) return;
+    this.lastReceivedAtMs = Date.now();
     try {
       this.decoder.push(chunk);
       for (;;) {

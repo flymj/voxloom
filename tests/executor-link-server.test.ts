@@ -485,6 +485,30 @@ describe("sessions", () => {
     expect(server.isLive()).toBe(true);
     expect(first.channel.isClosed).toBe(false);
   });
+  test("a new executor takes over a stale session whose channel is closed; the old runs are tombstoned", async () => {
+    const { server, dir, ended, dropped } = await startServer();
+    const first = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    // Close only the executor's side without letting the parent notice first is racy; the parent's admit must cope either way.
+    first.close();
+    const second = await connectExecutor(dir);
+    await expect(second.channel.ready).resolves.toBeDefined();
+    await until(() => server.isLive());
+    expect(dropped).toContain(runRef);
+    expect(server.failureOf(runRef)).toBe("executor_disconnected");
+  });
+  test("a genuinely live session with runs is not taken over: link_busy and its runs stay intact", async () => {
+    const { server, dir, dropped, ended } = await startServer();
+    const first = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    const second = await connectExecutor(dir);
+    await expect(second.channel.ready).rejects.toMatchObject({ code: "link_busy" });
+    expect(first.channel.isClosed).toBe(false);
+    expect(server.isLive()).toBe(true);
+    expect(dropped).toEqual([]);
+    expect(ended).toEqual([]);
+    expect(server.failureOf(runRef)).toBeNull();
+  });
   test("every parent API rejects executor_unavailable without a session", async () => {
     const { server } = await startServer();
     expect(server.isLive()).toBe(false);

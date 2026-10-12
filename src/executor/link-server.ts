@@ -892,7 +892,15 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     const channel = new LinkChannel({
       side: "server", secret: options.secret, transport, maxQueuedWriteBytes: MAX_FRAME_BYTES + 4,
       admit: () => {
-        if (current !== null && !current.ended) return "link_busy";
+        if (current !== null && !current.ended) {
+          // A new authenticated executor means the old process is gone or replaced: take over a session whose channel is
+          // already closed or that has been silent for a full heartbeat window. A genuinely live session still wins.
+          const stale = current;
+          const silentFor = stale.channel === null ? Number.POSITIVE_INFINITY : Date.now() - stale.channel.lastReceivedAt;
+          if (stale.channel !== null && !stale.channel.isClosed && !(stale.live && silentFor > heartbeat.intervalMs * heartbeat.missLimit)) return "link_busy";
+          endSession(stale);
+          try { stale.channel?.close(); } catch { /* already closed */ }
+        }
         current = session; session.admitted = true;
         return null;
       },

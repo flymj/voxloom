@@ -16,14 +16,25 @@ import { materializePluginCliBin } from "./native-cli-process.ts";
  *   executor_root_invalid     executorRoot missing, a symlink, not ours, or group/world-writable
  *   executor_link_dir_own_uid the link socket's directory is owned by our own uid (we would be the admin).
  *                             VOXLOOM_EXECUTOR_MODE=local permits same-user self-use; the test seam also relaxes this check.
- * Other exits: 76 executor_link_unavailable (cannot connect/authenticate), 75 executor_link_lost (link dropped
- * after start: every local run is cancelled first; the service manager restarts the process), 1 executor_failed.
+ * Other exits: 76 executor_link_unavailable (cannot connect/authenticate on the FIRST connection, 30 s budget),
+ * 75 executor_link_lost (the link dropped after start and could not be re-established within the reconnect budget),
+ * 1 executor_failed, 0 clean exit on SIGTERM/SIGINT (also while reconnecting).
+ *
+ * Link loss is survivable: when the link drops after start the executor does NOT exit. It cancels every local run (the
+ * parent tombstones them as `executor_disconnected` anyway) and forgets them, keeps RuntimeHost, the native CLI server
+ * and the model relay alive, writes `agent-executor: executor_link_lost; reconnecting` to stderr once, and reconnects
+ * with backoff (250 ms doubling to 5 s, plus jitter). Every capability closure reads the mutable `channel` binding, which
+ * is swapped to the new LinkChannel only after its handshake, `model.config` re-fetch (a rotated config is written
+ * again; failure keeps retrying) and heartbeat start succeeded; a stale channel is therefore never revived. Then
+ * `agent-executor: executor_link_restored` is written. `link_busy` (the parent still holds the stale session) and other
+ * transient failures keep retrying; `link_auth_failed` exits 78 `executor_link_refused` immediately. After a total
+ * budget (VOXLOOM_EXECUTOR_RECONNECT_BUDGET_MS, default 600000 ms, 0 = unlimited) it exits 75 so the service manager
+ * remains the backstop. Durable state (runtime/executor-sessions.json, session workspaces) is untouched.
  *
  * Model config: after authenticating, the executor fetches the parent's non-secret model config (`model.config`) and
  * writes it into its own root BEFORE RuntimeHost.start: runtime/runtime-models.json, provisions.json and
  * provisions-state.json - the same files an account worker gets, so RuntimeHost's existing managed-provider rule
- * resolves providers to the model relay. It is re-fetched on every process start (the executor exits on link loss and
- * the service manager restarts it). Fixed exit 76 `executor_model_config_unavailable` when the parent refuses to serve
+ * resolves providers to the model relay. It is re-fetched on every process start and on every reconnect. Fixed exit 76 `executor_model_config_unavailable` when the parent refuses to serve
  * it. A parent that does not register `model.config` at all (`link_method_unknown`, older parents and the E3 tests)
  * leaves whatever the root already holds in place.
  *
@@ -259,6 +270,18 @@ function legacyResultText(text: string | undefined): string | undefined {
   return text.slice(0, lower);
 }
 const HOOK_WAIT_MS = 10_000;
+/** Reconnect backoff after the link drops: 250 ms doubling to a 5 s cap, plus up to 25% jitter. */
+const RECONNECT_INITIAL_MS = 250;
+const RECONNECT_MAX_MS = 5_000;
+const RECONNECT_HANDSHAKE_MS = 10_000;
+export const RECONNECT_BUDGET_ENV = "VOXLOOM_EXECUTOR_RECONNECT_BUDGET_MS";
+const DEFAULT_RECONNECT_BUDGET_MS = 10 * 60_000;
+/** Total time a dropped link may stay unrecovered before exit 75; 0 means unlimited. Invalid values use the default. */
+function reconnectBudgetMs(): number {
+  const raw = process.env[RECONNECT_BUDGET_ENV];
+  if (raw === undefined || !/^\d+$/.test(raw.trim())) return DEFAULT_RECONNECT_BUDGET_MS;
+  return Number(raw.trim());
+}
 /** After a run's final result is delivered the parent may still ask for its projected status once; then it is forgotten. */
 const FINAL_RUN_GRACE_MS = 30_000;
 
@@ -627,9 +650,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     // ---- link
-    const lost = Promise.withResolvers<"lost">();
-    const handlers = bunLinkSocketHandlers((transport) => {
-      const created = new LinkChannel({ side: "client", secret, transport, maxQueuedWriteBytes:MAX_FRAME_BYTES+4, onClose: () => { lost.resolve("lost"); } });
+    // Built once per connection attempt: `onClose` is that connection's own one-shot "lost" signal and `adopt` receives
+    // the new channel (the first connection adopts it into `channel` at once; a reconnect adopts it only after `ready`).
+    const makeHandlers = (onClose: () => void, adopt: (created: LinkChannel) => void) => bunLinkSocketHandlers((transport) => {
+      const created = new LinkChannel({ side: "client", secret, transport, maxQueuedWriteBytes:MAX_FRAME_BYTES+4, onClose });
       const codes = [...EXECUTOR_HANDLER_CODES];
       created.register(EXECUTOR_METHODS.eventSupport, {
         params: linkSchemas.empty, result: linkSchemas.eventSupport, codes: [], handler: () => ({ supported: true as const }),
@@ -757,16 +781,19 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           };
         },
       });
-      channel = created;
+      adopt(created);
       return created;
     });
+
+    let connectionLost = Promise.withResolvers<"lost">();
+    const handlers = makeHandlers(() => { connectionLost.resolve("lost"); }, (created) => { channel = created; });
 
     const connected = await connectWithRetry(args["--link"], handlers, 30_000);
     if (connected === null || channel === null) return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable);
     const live: LinkChannel = channel;
     try { await live.ready; } catch { return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable); }
     live.startHeartbeat(2_000, 3);
-    // Fetched on every start, before the Runtime reads its model config.
+    // Fetched on every start (and on every reconnect), before the Runtime reads its model config.
     try {
       writeModelConfig(paths, linkSchemas.modelConfig.parse(await live.call(PARENT_METHODS.modelConfig, {}, { result: linkSchemas.modelConfig })));
     } catch (error) {
@@ -784,13 +811,72 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     hostReady.resolve(host);
 
     const signalled = Promise.withResolvers<"signal">();
-    process.once("SIGTERM", () => signalled.resolve("signal"));
-    process.once("SIGINT", () => signalled.resolve("signal"));
-    const reason = await Promise.race([lost.promise, signalled.promise]);
-    await cancelAll();
-    try { live.close(); } catch { /* already closed */ }
-    if (reason === "signal") return EXECUTOR_EXIT.ok;
-    return fatal("executor_link_lost", EXECUTOR_EXIT.linkLost);
+    let signalledFlag = false;
+    const onSignal = () => { signalledFlag = true; signalled.resolve("signal"); };
+    process.once("SIGTERM", onSignal);
+    process.once("SIGINT", onSignal);
+    const signalOrDone = <T,>(pending: Promise<T>) => Promise.race([pending, signalled.promise]);
+    const budgetMs = reconnectBudgetMs();
+    for (;;) {
+      const reason = await Promise.race([connectionLost.promise, signalled.promise]);
+      // The parent tombstones every run of the dropped session anyway; stop the local ones and forget them so a
+      // still-settling cancelled run cannot hold a session key against the next connection.
+      await cancelAll();
+      for (const record of [...runs.values()]) prune(record);
+      try { channel?.close(); } catch { /* already closed */ }
+      if (reason === "signal") return EXECUTOR_EXIT.ok;
+      process.stderr.write("agent-executor: executor_link_lost; reconnecting\n");
+      const outcome = await reconnect(budgetMs);
+      if (outcome.kind === "signal") return EXECUTOR_EXIT.ok;
+      if (outcome.kind === "refused") return fatal("executor_link_refused", EXECUTOR_EXIT.refused);
+      if (outcome.kind !== "connected") return fatal("executor_link_lost", EXECUTOR_EXIT.linkLost);
+      channel = outcome.channel;
+      connectionLost = outcome.lost;
+      // A drop between the handshake and here is seen at once by the next loop turn.
+      if (outcome.channel.isClosed) connectionLost.resolve("lost");
+      process.stderr.write("agent-executor: executor_link_restored\n");
+    }
+
+    type ReconnectOutcome = { kind: "connected"; channel: LinkChannel; lost: typeof connectionLost } | { kind: "signal" | "budget" | "refused" };
+    async function reconnect(totalMs: number): Promise<ReconnectOutcome> {
+      const end = totalMs === 0 ? Number.POSITIVE_INFINITY : Date.now() + totalMs;
+      let delay = RECONNECT_INITIAL_MS;
+      for (;;) {
+        if (signalledFlag) return { kind: "signal" };
+        const attemptLost = Promise.withResolvers<"lost">();
+        let pending: LinkChannel | null = null;
+        const attemptHandlers = makeHandlers(() => { attemptLost.resolve("lost"); }, (created) => { pending = created; });
+        let connectedSocket = false;
+        try { await Bun.connect({ unix: args["--link"], socket: attemptHandlers }); connectedSocket = true; } catch { /* parent not listening yet */ }
+        if (connectedSocket && pending !== null) {
+          const attempt: LinkChannel = pending;
+          const handshake = await signalOrDone(Promise.race([
+            attempt.ready.then(() => "ready" as const, (error: unknown) => error),
+            sleep(RECONNECT_HANDSHAKE_MS).then(() => "timeout" as const),
+          ]));
+          if (handshake === "signal") { try { attempt.close(); } catch { /* gone */ } return { kind: "signal" }; }
+          if (handshake === "ready") {
+            try {
+              attempt.startHeartbeat(2_000, 3);
+              // Adopt before the config fetch: the parent may dispatch as soon as the handshake is done.
+              channel = attempt;
+              try { writeModelConfig(paths, linkSchemas.modelConfig.parse(await attempt.call(PARENT_METHODS.modelConfig, {}, { result: linkSchemas.modelConfig }))); }
+              catch (error) { if (!(error instanceof LinkError && error.code === "link_method_unknown")) throw error; }
+              if (!attempt.isClosed) return { kind: "connected", channel: attempt, lost: attemptLost };
+            } catch { /* model.config unavailable or the link dropped again: keep retrying */ }
+          } else if (handshake instanceof LinkError && handshake.code === "link_auth_failed") {
+            try { attempt.close(); } catch { /* gone */ }
+            return { kind: "refused" };
+          }
+          // link_busy (the parent still holds the stale session), timeout, or any other failure: retry.
+          try { attempt.close(); } catch { /* gone */ }
+        }
+        if (Date.now() >= end) return { kind: "budget" };
+        const wait = Math.min(delay + Math.floor(Math.random() * (delay / 4 + 1)), Math.max(0, end - Date.now()));
+        await signalOrDone(sleep(wait));
+        delay = Math.min(delay * 2, RECONNECT_MAX_MS);
+      }
+    }
   } catch (error) {
     if (error instanceof Refusal) return fatal(error.code, error.exit);
     return fatal("executor_failed", EXECUTOR_EXIT.failed);
