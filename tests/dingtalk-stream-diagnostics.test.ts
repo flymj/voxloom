@@ -139,7 +139,7 @@ function hookFixture() {
     caught: unknown[] = [];
     socketStarted = Promise.withResolvers<void>();
     endpointOperation = async () => {};
-    socketOperation = async () => { this.connected = true; };
+    socketOperation = async () => { this.connected = true; this.registered = true; };
 
     // Only our protected base-operation seams are replaced. No SDK internals,
     // endpoint lookup, socket, timers, token request or message send is used.
@@ -343,7 +343,7 @@ describe("public SDK pre-connect hooks", () => {
     await client.connect();
     expect(await client.getEndpoint()).toBe(client);
     expect(client.lastConnectionDiagnostic).toEqual({ phase: "socket", code: "ETIMEDOUT" });
-    client.socketOperation = async () => { client.connected = true; };
+    client.socketOperation = async () => { client.connected = true; client.registered = true; };
     await client.connect();
     expect(client.lastConnectionDiagnostic).toBeUndefined();
     expect(client.connected).toBe(true);

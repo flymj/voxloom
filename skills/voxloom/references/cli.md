@@ -304,6 +304,15 @@ also auto-installs a thread when the bot is `@` mentioned, so a plaza bot does
 not need a bind per post. DingTalk and Feishu groups still use
 `conversation bind`.
 
+Stream liveness: the DingTalk Stream connection uses transport ping/pong and
+an idle watchdog. If a connected stream receives no frame (including server
+`ping`/`KEEPALIVE`) for 90 s, health becomes `degraded` with detail
+`stream idle <n>s; reconnecting`, a `dingtalk_stream_idle` log line is written,
+and the connection is reconnected automatically (repeat attempts back off from
+30 s up to 5 min until a frame arrives). `VOXLOOM_DINGTALK_STREAM_IDLE_TIMEOUT_MS`
+changes the threshold. A connected but not yet registered stream reports
+`connecting`; a lost one reports `last frame <n>s ago`.
+
 For live verification of DingTalk or Feishu, run the repository's live gate
 and retain its redacted receipt. Do not treat a local smoke response as
 provider acceptance. Open the workbench URL printed by `serve` to verify the
