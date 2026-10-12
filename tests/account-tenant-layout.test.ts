@@ -262,6 +262,26 @@ sandboxTest("wraps both source worker kinds in a sandbox without depending on cw
   }
 });
 
+sandboxTest("source workers can read the smart pinyin assets but cannot write them", () => {
+  const layout = prepareAccountTenant(fixture().paths, FIRST);
+  const assets = ["pinyin-bigram/pinyin-bigram.bin", "pinyin-ice/pinyin.dict"]
+    .map(asset => join(import.meta.dir, "../../aerie/packaging", asset));
+  const result = sandboxRun(layout, process.execPath, ["-e", `
+    const fs = require("node:fs");
+    for (const asset of ${JSON.stringify(assets)}) {
+      const fd = fs.openSync(asset, "r");
+      const bytes = fs.readSync(fd, Buffer.alloc(1), 0, 1, 0);
+      fs.closeSync(fd);
+      if (bytes !== 1) process.exit(2);
+      try { fs.closeSync(fs.openSync(asset, "a")); process.exit(3); } catch {}
+    }
+    process.stdout.write("read-only");
+  `]);
+  expect(result.error).toBeUndefined();
+  expect(result.status).toBe(0);
+  expect(result.stdout).toBe("read-only");
+});
+
 sandboxTest("allows own data but denies arbitrary outside coding paths and other tenants", () => {
   const { paths, outside, platformRoot } = fixture();
   const layout = prepareAccountTenant(paths, FIRST);
