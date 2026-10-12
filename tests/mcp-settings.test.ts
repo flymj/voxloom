@@ -74,9 +74,9 @@ test("classifyTool: read-only default, hints, patterns", () => {
   expect(classifyTool(readOnly, { name: "submit_order" })).toEqual({ allowed: true, confirm: true });
   expect(classifyTool(readOnly, { name: "x", annotations: { readOnlyHint: false } })).toEqual({ allowed: true, confirm: true, readOnlyHint: false });
   const writable = { readOnly: false };
-  expect(classifyTool(writable, { name: "submit_order" }).confirm).toBe(false);
+  expect(classifyTool(writable, { name: "submit_order" }).confirm).toBe(true);
   expect(classifyTool({ readOnly: false, tools: { confirm: ["submit_*"] } }, { name: "submit_order" }).confirm).toBe(true);
-  expect(classifyTool({ readOnly: false, tools: { confirm: ["submit_*"] } }, { name: "get_quote" }).confirm).toBe(false);
+  expect(classifyTool({ readOnly: false, tools: { confirm: ["submit_*"] } }, { name: "get_quote", annotations: { readOnlyHint: true } }).confirm).toBe(false);
   expect(classifyTool({ readOnly: true, tools: { confirm: ["get_*"] } }, { name: "get_quote", annotations: { readOnlyHint: true } }).confirm).toBe(true);
   const filtered = { readOnly: true, tools: { allow: ["get_*", "list_*"], deny: ["get_secret*"] } };
   expect(classifyTool(filtered, { name: "get_quote" }).allowed).toBe(true);

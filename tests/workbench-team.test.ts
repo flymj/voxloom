@@ -48,6 +48,7 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     a2aSkills: [],
     a2aPublished: false,
     workspaceDirectories: [{ kind: "home", path: "", access: "read_write", isDefault: true }],
+    mcpServers: [],
     thinkingEffort: null,
     capabilityPacks: ["assistant"] as AgentDefinition["capabilityPacks"],
     codingExecutionMode: "background" as const,

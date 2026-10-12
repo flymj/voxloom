@@ -28,7 +28,7 @@ import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limit
 import { isTerminalCallState } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
-import { buildPersonalAgentRun, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
+import { buildPersonalAgentRun, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore, type PersonalRunScope } from "./control-store.ts";
 import { catalogAction, fail, guarded } from "./control-validation.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
@@ -86,6 +86,9 @@ import { AGENT_CALL_INSTRUCTION } from "./agent-call-protocol.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "../../executor/agent-call-capability.ts";
 import type { inProcess } from "@aerie/agent-core";
 import type { PersonalKnowledgeLease } from "../../knowledge/personal-knowledge.ts";
+import type { McpMountHost, McpMountLease } from "../../mcp/mount-host.ts";
+import type { McpConfirmationPort } from "../../mcp/mount-server.ts";
+import { McpApprovalError, McpApprovals, type McpApprovalView } from "./mcp-approvals.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
@@ -115,6 +118,11 @@ export interface PersonalExecutionWiring {
     userId: string; agent: PersonalRequestAgent; source: PersonalRequestSource; requestedKbIds: readonly string[];
     isLive: () => boolean; beforeAccess: () => void | Promise<void>;
   }) => Promise<PersonalKnowledgeLease>;
+  /**
+   * Parent-owned MCP mounting: the Agent's `mcpServers` become one loopback proxy grant per run. Only that revocable grant
+   * crosses the executor link, never an upstream credential. Without it an Agent that lists MCP servers fails closed.
+   */
+  mcp?: McpMountHost;
   /**
    * Production execution: the Agent runs in the executor process behind the link. The link may be absent or not live
    * (not configured, not connected, session lost): tasks are then admitted but never started and report `unavailable`.
@@ -187,6 +195,8 @@ interface Tracked {
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
   knowledgeClosing?: Promise<void>;
+  mcp?: McpMountLease;
+  mcpClosing?: Promise<void>;
   userId: string; requestId: string; clientRequestId: string;
   claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number | null;
   runtimeRunId: string | null; ref: string | null; hook: GeneralPersonalToolsRequest | null;
@@ -258,6 +268,8 @@ export interface ChannelPublisherPort {
 }
 
 export interface PersonalToolsServiceOptions {
+  /** Confirmation window of a held write-tier MCP call; default {@link MCP_CONFIRMATION_TTL_MS}. Tests shorten it. */
+  mcpConfirmationTtlMs?: number;
   platformRoot: string;
   /** Optional here because the coordinator needs this service first; {@link PersonalToolsService.setChannelPublisher} wires it later. */
   channelPublisher?: ChannelPublisherPort;
@@ -447,6 +459,8 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
  * a ref, digest, binding or credential in a view or an error.
  */
 /** The descendant (agent_call child) behind a running task's aggregated attention, as a channel needs it. */
+/** The pending write-tier MCP confirmation a channel must put in front of the requester (owner-private; includes the reply code). */
+export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number }
 export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
 
 export class PersonalToolsService implements PersonalHttpService {
@@ -475,6 +489,9 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #invokeAgentSkills: PersonalToolsServiceOptions["invokeAgentSkills"];
   /** Owner approvals of capability-widening self changes (config / skills). In memory, like a held DWS approval. */
   readonly #selfApprovals = new SelfApprovals();
+  readonly #mcpApprovals: McpApprovals;
+  /** Held write-tier MCP calls ask the user here; the answer comes from the approvals route or the DingTalk reply. */
+  readonly #mcpConfirmation: McpConfirmationPort = { request: input => this.#confirmMcpTool(input) };
   readonly #detachedSinks = new Map<string, ParentEventSink>();
   readonly #eventBatch = new Map<string, number>();
   readonly #applyingBatch = new Map<string, number>();
@@ -504,6 +521,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Host locations that never appear in a trace step. */
   readonly #traceMasks: TraceMasks;
   constructor(options: PersonalToolsServiceOptions) {
+    this.#mcpApprovals = new McpApprovals(options.mcpConfirmationTtlMs === undefined ? {} : { ttlMs: options.mcpConfirmationTtlMs });
     this.#channelPublisher = options.channelPublisher ?? null;
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
@@ -1093,7 +1111,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
-  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null }> {
+  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null; mcpConfirmation?: ChannelMcpConfirmation | null }> {
     const view = this.#view(userId, taskId, false);
     // Durable: true as soon as the first operation was released, whatever the task's fate afterwards.
     const usedPersonalData = guarded(() => this.#store.countReleasedOperations(userId, taskId)) > 0;
@@ -1124,7 +1142,12 @@ export class PersonalToolsService implements PersonalHttpService {
       try { question = this.#view(userId, view.attentionSource.taskId, false, false).question; } catch { /* the question is optional */ }
       child = { ...view.attentionSource, attention: view.attention, question };
     }
-    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal, child };
+    const pendingMcp = view.status === "waiting_for_approval" ? this.#mcpApprovals.firstPending(userId, taskId) : null;
+    const mcpConfirmation: ChannelMcpConfirmation | null = pendingMcp === null ? null : {
+      approvalId: pendingMcp.approvalId, serverId: pendingMcp.serverId, tool: pendingMcp.tool, argsSummary: pendingMcp.argsSummary, code: pendingMcp.code,
+      agentName: pendingMcp.agentName, minutes: Math.max(1, Math.floor(this.#mcpApprovals.ttlMs / 60_000)),
+    };
+    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal, child, mcpConfirmation };
   }
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
@@ -1369,7 +1392,7 @@ export class PersonalToolsService implements PersonalHttpService {
       throw new Error("executor_unavailable");
     }
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
-    const { workspaceRoot: _root, workspaceId: _id, ...rest } = input;
+    const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, ...rest } = input;
     const wire = { ...rest, runRound: tracked.runRound };
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(tracked.userId, tracked.requestId);
@@ -1397,6 +1420,23 @@ export class PersonalToolsService implements PersonalHttpService {
           wire.instructions = wire.instructions.map(section => section.startsWith("关于你自己\n") ? selfContextSection(tracked.self!) : section);
         }
         this.#note(tracked, "knowledge.attached", "已接入本次任务获准的知识库", { count: wire.knowloomKbs.length });
+      }
+      if ((input.mcpServers?.length ?? 0) > 0 && !this.#rehearsal && request.agent.ownerAccountId === tracked.userId) {
+        // Only the Agent's owner mounts their own configured servers; a shared Agent never reaches the operator's MCP credentials.
+        const host = this.#execution?.mcp;
+        if (!host) throw new Error("personal_mcp_unavailable");
+        try {
+          if (request.source.provider === "dingtalk" || request.source.provider === "workbench") {
+            // Tool results are private by default: the task's reply is no longer published to a group as-is.
+            if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
+            this.#channelPublisher.protectKnowledge(tracked.userId, tracked.requestId);
+          }
+          const lease = await host.prepare({ runRef: tracked.requestId, serverIds: input.mcpServers!, confirmation: this.#mcpConfirmation });
+          if (lease !== null) tracked.mcp = lease;
+        } catch { throw new Error("personal_mcp_unavailable"); }
+        // Cancellation can race listener startup. Never dispatch a grant after the task ended.
+        if (tracked.retired || this.#revoked(tracked)) { await this.#closeScoped(tracked); return null; }
+        if (tracked.mcp) this.#note(tracked, "mcp.attached", "已接入本次任务获准的 MCP 服务", { count: tracked.mcp.grant.servers.length, write_enabled: tracked.mcp.grant.servers.some(server => !server.readOnly) });
       }
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = this.#nativeBridgeRefusal(tracked.userId, tracked.target) === null;
@@ -1445,6 +1485,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const dispatch = link.dispatchRun({
         ...(plugins===undefined?{}:{plugins}),
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
+        ...(tracked.mcp ? { mcp: tracked.mcp.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
           if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(tracked.userId)) throw new MachineExecutionError("machine_unavailable");
@@ -1748,7 +1789,7 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.retired = true;
     this.#fenceTracked(tracked);
     tracked.final=final;
-    await this.#closeKnowledge(tracked);
+    await this.#closeScoped(tracked);
     if (final !== "completed" && this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; }
     await this.#drainProducer(tracked);
     if ((tracked.producer?.pendingBatches().length ?? 0) > 0) this.#lostEvents(tracked);
@@ -1849,6 +1890,20 @@ export class PersonalToolsService implements PersonalHttpService {
   #revoked(tracked: Tracked): boolean {
     try { return this.#store.readRequest(tracked.userId, tracked.requestId).revokedAt !== null; } catch { return true; }
   }
+  /** Revoke everything the parent minted for the run's scoped Runtime access: the knowledge lease and the MCP mount grant. */
+  async #closeScoped(tracked: Tracked): Promise<void> {
+    await Promise.all([this.#closeKnowledge(tracked), this.#closeMcp(tracked)]);
+  }
+  #closeMcp(tracked: Tracked): Promise<void> {
+    const lease = tracked.mcp;
+    // A task that ends settles every held confirmation as expired before the grant goes away.
+    this.#mcpApprovals.expireTask(tracked.requestId);
+    if (!lease) return Promise.resolve();
+    return tracked.mcpClosing ??= (async () => {
+      try { await lease.close(); }
+      catch { this.#note(tracked, "mcp.cleanup_failed", "MCP 服务挂载清理未完成", undefined, "warn"); }
+    })();
+  }
   #closeKnowledge(tracked: Tracked): Promise<void> {
     const lease = tracked.knowledge;
     if (!lease) return Promise.resolve();
@@ -1860,7 +1915,7 @@ export class PersonalToolsService implements PersonalHttpService {
     })();
   }
   async #cancelRun(tracked: Tracked): Promise<void> {
-    await this.#closeKnowledge(tracked);
+    await this.#closeScoped(tracked);
     try {
       if (this.#inProcess !== null) {
         if (tracked.runtimeRunId === null) return;
@@ -1914,7 +1969,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.waitingForInput) return "waiting_for_input";
     const waiting = this.#waiters!.pending(request.requestId);
     if (waiting !== null) return waiting;
-    return approvals.some((a) => a.state === "pending") || this.#selfApprovals.hasPending(request.requestId) ? "waiting_for_approval" : "running";
+    return approvals.some((a) => a.state === "pending") || this.#selfApprovals.hasPending(request.requestId) || this.#mcpApprovals.hasPending(request.requestId) ? "waiting_for_approval" : "running";
   }
 
   /** A run of a previous process (or one that lost its tracker): fence its slot once and drop its open approvals. */
@@ -1954,6 +2009,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (text !== null) result = { text, completedAt: this.#runEventLog.terminal(taskId)?.at ?? 0 };
     }
     const selfApprovals = detail ? this.#selfApprovals.list(userId, taskId) : [];
+    const mcpApprovals = detail ? this.#mcpApprovals.list(userId, taskId) : [];
     // A running task whose own status needs nothing but whose unfinished agent_call child does surfaces that need (design §5).
     let attention = taskAttention(status);
     let attentionSource: PersonalTaskView["attentionSource"];
@@ -1966,6 +2022,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return { request, input, status, approvals: this.#store.listApprovals(userId, taskId, 100), question, result,
       attention, ...(attentionSource === undefined ? {} : { attentionSource }), title: taskTitle(input), ...(detail ? { operations: this.#operations.list(taskId) } : {}),
       ...(selfApprovals.length === 0 ? {} : { selfApprovals }),
+      ...(mcpApprovals.length === 0 ? {} : { mcpApprovals }),
       ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}),
       ...(this.#agentCalls === null ? {} : { collaboration: this.#collaborationView(userId, taskId) }) };
   }
@@ -2293,8 +2350,63 @@ export class PersonalToolsService implements PersonalHttpService {
     return guarded(() => this.#view(userId, taskId));
   }
 
+  /** A held write-tier MCP call: ask the requester, wait for the answer, and never default to yes. */
+  async #confirmMcpTool(input: Parameters<McpConfirmationPort["request"]>[0]): Promise<"approved" | "rejected" | "expired"> {
+    const tracked = this.#tracked.get(input.runRef);
+    if (!tracked || tracked.final !== null || tracked.retired || this.#revoked(tracked)) return "expired";
+    let agentName = "Agent";
+    try {
+      const request = this.#store.readRequest(tracked.userId, tracked.requestId);
+      const definition = this.#execution === null ? null : loadTenantAgentDefinition(this.#execution.paths, request.agent);
+      if (definition !== null) agentName = definition.displayName;
+    } catch { /* the generic name is enough */ }
+    const { view, settled } = this.#mcpApprovals.create({
+      userId: tracked.userId, requestId: tracked.requestId, agentName, serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary,
+    });
+    const onAbort = () => this.#mcpApprovals.abandon(view.approvalId);
+    if (input.signal.aborted) onAbort();
+    else input.signal.addEventListener("abort", onAbort, { once: true });
+    this.#note(tracked, "task.waiting_for_approval", "等待你确认一项写操作（MCP 工具）", { approval: view.approvalId, server_id: view.serverId, tool: view.tool, expires_at: view.expiresAt }, "warn");
+    try { this.#agentCalls?.onChildHold(tracked.requestId, "waiting_for_approval"); } catch { /* observation only */ }
+    try {
+      return await settled;
+    } finally {
+      input.signal.removeEventListener("abort", onAbort);
+      try { this.#agentCalls?.onChildResumed(tracked.requestId); } catch { /* observation only */ }
+    }
+  }
+
+  #decideMcpApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): PersonalTaskView {
+    return guarded(() => {
+      this.#sameMode(this.#store.readRequest(userId, taskId));
+      const live = this.#tracked.get(taskId);
+      if (!live || live.final !== null) fail("CONFLICT");
+      try { this.#mcpApprovals.decide(userId, taskId, approvalId, expectedRevision, decision); } catch (error) {
+        if (error instanceof McpApprovalError) fail(error.code === "not_found" ? "NOT_FOUND" : "CONFLICT");
+        throw error;
+      }
+      this.#note({ userId, requestId: taskId }, decision === "approve" ? "approval.approved" : "approval.rejected", decision === "approve" ? "你批准了一项写操作" : "你拒绝了一项写操作", { approval: approvalId }, decision === "approve" ? "info" : "warn");
+      return this.#view(userId, taskId);
+    });
+  }
+
+  /**
+   * The requester's channel reply 「确认 CODE」/「取消 CODE」: decides the task's pending MCP confirmation that carries this code.
+   * False when the task is not live, is not this user's, or no pending confirmation has the code.
+   */
+  async decideMcpConfirmation(userId: string, taskId: string, code: string, decision: "approve" | "reject"): Promise<boolean> {
+    try { guarded(() => this.#store.readRequest(userId, taskId)); } catch { return false; }
+    const live = this.#tracked.get(taskId);
+    if (!live || live.final !== null) return false;
+    const view = this.#mcpApprovals.decideByCode(userId, taskId, code, decision);
+    if (view === null) return false;
+    this.#note({ userId, requestId: taskId }, decision === "approve" ? "approval.approved" : "approval.rejected", decision === "approve" ? "你在对话中批准了一项写操作" : "你在对话中拒绝了一项写操作", { approval: view.approvalId }, decision === "approve" ? "info" : "warn");
+    return true;
+  }
+
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
     if (this.#selfApprovals.has(userId, taskId, approvalId)) return await this.#decideSelfApproval(userId, taskId, approvalId, expectedRevision, decision);
+    if (this.#mcpApprovals.has(userId, taskId, approvalId)) return this.#decideMcpApproval(userId, taskId, approvalId, expectedRevision, decision);
     return guarded(() => {
       this.#sameMode(this.#store.readRequest(userId, taskId));
       if (this.#execution === null) return fail("UNAVAILABLE");
@@ -2311,6 +2423,7 @@ export class PersonalToolsService implements PersonalHttpService {
   async cancelTask(userId: string, taskId: string): Promise<void> {
     this.#store.revokeRequest(userId, taskId);
     this.#selfApprovals.expireTask(taskId);
+    this.#mcpApprovals.expireTask(taskId);
     this.#note({ userId, requestId: taskId }, "task.cancel_requested", "你取消了任务", undefined, "warn");
     this.#waiters?.rejectAll(taskId, ownerRevoked);
     const tracked = this.#tracked.get(taskId);

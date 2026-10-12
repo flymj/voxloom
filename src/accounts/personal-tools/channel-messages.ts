@@ -72,6 +72,8 @@ const REASONS: Record<string, Reason> = {
   executor_run_unknown: { sentence: "执行服务找不到这次运行，任务被中断。", resumable: true },
   executor_call_failed: { sentence: "与执行服务通信失败，任务被中断。", resumable: true },
   executor_knowledge_unsupported: { sentence: "执行服务不支持本次知识库接入，请更新执行服务后重试。", resumable: false },
+  executor_mcp_unsupported: { sentence: "执行服务不支持本次 MCP 服务挂载，请更新执行服务后重试。", resumable: false },
+  personal_mcp_unavailable: { sentence: "本次任务的 MCP 服务挂载不可用，请检查 MCP 服务配置后重试。", resumable: false },
   personal_knowledge_unavailable: { sentence: "本次任务的知识库接入不可用，请检查知识库配置后重试。", resumable: false },
   personal_knowledge_agent_unavailable: { sentence: "这个 Agent 或你对它的访问权限已不可用，知识库接入被拒绝。", resumable: false },
   personal_knowledge_not_entitled: { sentence: "你的帐号未获准访问 Agent 绑定的知识库，请检查知识库共享范围。", resumable: false },
@@ -101,6 +103,20 @@ export function failureText(reason: string, taskShortId: string): string {
 
 export function questionText(question: string): string { return `任务需要你回复：\n${question}`; }
 export function approvalNeededText(taskShortId: string): string { return `任务需要你确认一项操作，请在 Console「我的任务」处理。${WHERE(taskShortId)}`; }
+/**
+ * A write-tier MCP tool call waiting for the requester: the exact reply forms are fixed, the code ties the reply to this call.
+ * `argsSummary` is already bounded and secret-scrubbed by the host; `minutes` is the real confirmation window.
+ */
+export function mcpConfirmationText(input: { agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number }): string {
+  return `${input.agentName} 请求执行 ${input.serverId} 的 ${input.tool}（写操作）：${input.argsSummary}。回复「确认 ${input.code}」执行，回复「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
+}
+/** The content-free variant a group sees in place of {@link mcpConfirmationText}. */
+export function mcpConfirmationGroupSafeText(taskShortId: string): string {
+  return `任务 ${taskShortId} 在等发起人确认一项写操作，详情已私信发给发起人。`;
+}
+export const MCP_CONFIRMED_TEXT = "已确认，正在执行";
+export const MCP_CANCELLED_TEXT = "已取消";
+export const MCP_CONFIRMATION_UNKNOWN_TEXT = "没有找到对应的待确认操作，可能已过期或已处理。";
 export function accountNeededText(taskShortId: string): string { return `任务需要先连接工作账号，请在 Console 完成连接后继续。${WHERE(taskShortId)}`; }
 /** Hints for a member sub-task (agent_call child) of a running task that needs the owner; `childTaskId` is the child's own id, where the action is taken. */
 export function childQuestionText(agentName: string, childTaskId: string, question: string): string {

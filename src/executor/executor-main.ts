@@ -58,6 +58,7 @@ import { LinkError } from "./link-protocol.ts";
 import { RuntimeHost, type GenericRunInput, type RuntimeRunResult } from "../runtime/runtime-host.ts";
 import { DURABLE_SESSION_PREFIX, ExecutorSessionStore } from "./session-store.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
+import { mcpMountInstruction, mcpMountServerName, type McpRunGrant } from "./mcp-mount.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
 import { personalToolsDeadline } from "../runtime/run-deadline.ts";
 import { z } from "zod";
@@ -216,6 +217,8 @@ interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRe
   sessionKey: string | null;
   /** Captured from authenticated dispatch, never accepted from run/resume input. */
   knowledge: PersonalKnowledgeGrant | null;
+  /** Captured from authenticated dispatch, never accepted from run/resume input. */
+  mcp: McpRunGrant | null;
   /** Parent-gated native CLI guidance; null while the parent bridge is unavailable. */
   pluginSnapshot: PluginRunSnapshot | null;
   pluginResources: PreparedPluginRunResources | null;
@@ -253,7 +256,7 @@ export async function awaitExecutorExecution(
   return settled;
 }
 
-const FORBIDDEN_INPUT = ["pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "knowledgeInstallationId"] as const;
+const FORBIDDEN_INPUT = ["pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId"] as const;
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
 /** Leave room for the old 1 MiB link envelope, including escaped text and other final fields. */
@@ -316,8 +319,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     // `run.trace` turns sending off for the session.
     let traceSupported = true;
     const traceMasks: TraceMasks = [[paths.root, "$EXECUTOR_ROOT"]];
-    const tracerFor = (runRef: string, knowledge: PersonalKnowledgeGrant | null): RunTracer => new RunTracer({
-      masks: knowledge === null ? traceMasks : [...traceMasks, [knowledge.token, "$KNOWLEDGE_SCOPE_TOKEN"]],
+    const tracerFor = (runRef: string, knowledge: PersonalKnowledgeGrant | null, mcp: McpRunGrant | null): RunTracer => new RunTracer({
+      masks: [...traceMasks, ...(knowledge === null ? [] : [[knowledge.token, "$KNOWLEDGE_SCOPE_TOKEN"] as const]), ...(mcp === null ? [] : [[mcp.token, "$MCP_MOUNT_TOKEN"] as const])],
       enabled: () => traceSupported && channel !== null && !channel.isClosed,
       send: async (steps: TraceWireStep[]) => {
         if (channel === null || channel.isClosed) throw new Error("link_closed");
@@ -454,6 +457,12 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     hostReady.promise.catch(() => {});
     const runtimeFor = (): Promise<RuntimeHost> => bounded(hostReady.promise, RUNTIME_START_WAIT_MS).catch(() => { throw new Error("run_failed"); });
 
+    // Retire the run-scoped Runtime entries this run created (knowledge scope and MCP mount); the parent's grant revocation is the access fence.
+    const releaseScoped = async (host: RuntimeHost, record: RunRecord): Promise<void> => {
+      if (record.knowledge !== null) await host.releaseExternalKnowledge(record.knowledge.serverId);
+      if (record.mcp !== null) await host.releaseExternalKnowledge(mcpMountServerName(record.mcp));
+    };
+
     // ---- run management
     const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
       const input: Record<string, unknown> = { ...raw };
@@ -472,6 +481,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       } else {
         input.externalKnowledge = record.knowledge;
         input.knowloomKbs = [...record.knowledge.kbIds];
+      }
+      if (record.mcp !== null) {
+        input.externalMcp = record.mcp;
+        input.instructions = [...(Array.isArray(input.instructions) ? input.instructions : []), mcpMountInstruction(record.mcp)];
       }
       record.machineBinding ??= machineBindingForDispatch({
         enabled: record.machinesEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
@@ -591,14 +604,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           waiting !== null || result.status === "partial" ? "warn" : result.status === "completed" ? "info" : "error");
         await record.tracer.flush();
         record.final = waiting === null && !result.status.startsWith("waiting_");
-        if (record.final && record.knowledge !== null) await runtime.releaseExternalKnowledge(record.knowledge.serverId);
+        if (record.final) await releaseScoped(runtime, record);
         return { ok: true as const, result, legacyParent: events.legacyParent,
           ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
       }, async (error) => {
         rejected = true;
         if(error instanceof Error && error.message === "plugin_skill_conflict") startFailure = "plugin_namespace_conflict";
         record.final = true;
-        if (record.knowledge !== null) await runtime.releaseExternalKnowledge(record.knowledge.serverId);
+        await releaseScoped(runtime, record);
         await events.flush();
         await traceFailure(record, "executor.run.rejected", "运行在执行服务内异常结束", error);
         return { ok: false as const };
@@ -681,7 +694,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           if (sessionKey !== null && p.personal === null) throw new Error("run_failed");
           const knowledge = p.knowledge ?? null;
           if (knowledge !== null && p.personal === null) throw new Error("run_failed");
-          const tracer = tracerFor(p.runRef, knowledge);
+          const mcp = p.mcp ?? null;
+          if (mcp !== null && p.personal === null) throw new Error("run_failed");
+          const tracer = tracerFor(p.runRef, knowledge, mcp);
           // One live run per session: a run that has not reached a final state (parked on a question included) holds it.
           if (sessionKey !== null && [...runs.values()].some((r) => r.sessionKey === sessionKey && !r.final)) {
             tracer.note("executor.session_busy", "同一私有会话已有运行未结束", undefined, "error");
@@ -707,7 +722,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: p.personal.deadlineAt === null ? null : Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
-            privateModel: p.privateModel ?? null, sessionKey, knowledge, final: false, tracer,
+            privateModel: p.privateModel ?? null, sessionKey, knowledge, mcp, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
             selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, skillsEnabled: p.skills === true && p.personal !== null,
@@ -756,7 +771,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const record = find(p.runRef);
           record.cancelled = true;
           record.tracer.note("executor.run.cancel", "执行服务收到取消请求", undefined, "warn");
-          if (record.knowledge !== null && host !== null) await host.releaseExternalKnowledge(record.knowledge.serverId);
+          if (host !== null) await releaseScoped(host, record);
           if (record.runtimeRunId === null) return {};
           const runtime = await runtimeFor();
           try { await runtime.cancelCodingTask({ runtimeRunId: record.runtimeRunId, operationId: `executor-cancel:${record.runRef}` }); } catch { throw new Error("run_failed"); }

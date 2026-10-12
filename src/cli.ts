@@ -9,6 +9,7 @@ import { parseRobotAccessToken } from "./notify/robot-credentials.ts";
 
 import { serveApp, waitForShutdownSignal } from "./app.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
+import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import {
   mutateProvisionsRoot,
   presentProvisions,
@@ -111,9 +112,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] plugin enable ID --version VERSION --expected-revision N [--json]
   voxloom [--data-dir PATH] plugin disable|remove ID --expected-revision N [--json]
   voxloom [--data-dir PATH] init [--json]
-  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
+  voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--instructions TEXT] [--capabilities assistant,coding] [--coding-execution-mode background|foreground] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
-  voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/pack/skill, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
+  voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/pack/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
   voxloom [--data-dir PATH] agent revision ID REV [--json]  # the stored definition of one revision
   voxloom [--data-dir PATH] agent restore ID REV [--expected-revision N] [--ack KEY ...] [--json]  # restore a revision's configuration as a new revision; same --ack rule (preview + exit 3 when confirmation is missing); kind/qca/a2a connection/enabled are never restored and are listed as skipped
@@ -284,6 +285,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--max-child-runtime-seconds",
   "--max-tool-calls",
   "--workspace-dirs",
+  "--mcp-server",
 ] as const;
 
 // A value rather than a bare flag, so `agent update` can tell "leave it alone"
@@ -309,6 +311,19 @@ function agentKnowloomKbs(options: ParsedOptions): string[] | undefined {
   const items = [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
   if (items.some((item) => item.length > 512)) {
     throw new Error("--knowloom-kb entries must be at most 512 characters");
+  }
+  return items;
+}
+
+// Settings `mcpServers` ids to mount on the Agent; "none" clears. Existence is checked where the write happens.
+function agentMcpServers(options: ParsedOptions): string[] | undefined {
+  const raw = options.values.get("--mcp-server");
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (value === "" || value === "none") return [];
+  const items = [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
+  if (items.some((item) => !MCP_SERVER_ID_PATTERN.test(item))) {
+    throw new Error("--mcp-server entries must be MCP server ids (lowercase letters, digits and hyphens)");
   }
   return items;
 }
@@ -576,6 +591,8 @@ async function agentCommand(
     if (discloseCodePaths !== undefined) input.discloseCodePaths = discloseCodePaths;
     const workspaceDirs = options.values.get("--workspace-dirs");
     if (workspaceDirs !== undefined) input.workspaceDirectories = parseWorkspaceDirsJson(workspaceDirs);
+    const mcpServers = agentMcpServers(options);
+    if (mcpServers !== undefined) input.mcpServers = mcpServers;
     return success(
       admin.createAgent(input),
       json,
@@ -639,6 +656,8 @@ async function agentCommand(
     if (discloseCodePaths !== undefined) patch.discloseCodePaths = discloseCodePaths;
     const workspaceDirs = options.values.get("--workspace-dirs");
     if (workspaceDirs !== undefined) patch.workspaceDirectories = parseWorkspaceDirsJson(workspaceDirs);
+    const mcpServers = agentMcpServers(options);
+    if (mcpServers !== undefined) patch.mcpServers = mcpServers;
     const agentId = required(options, "--agent");
     const dryRun = options.flags.has("--dry-run");
     if (dryRun && !options.values.has("--expected-revision")) {

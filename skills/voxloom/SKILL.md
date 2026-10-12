@@ -35,6 +35,10 @@ DingTalk recovery, and the current command groups.
 - For protocol-v2 group tasks, acceptance precedes independent group-summary
   and originator-direct completion effects. Successful foreground delivery
   must not also send those effects; recovered foreground work may use them.
+- Write-tier MCP tools (from `agent update --mcp-server` mounts) always wait for
+  the user's DingTalk reply `确认 <码>`; never try to bypass, pre-approve or
+  work around that confirmation, and do not mount a server with `--allow-write`
+  unless the operator asked for write access.
 - Treat an Agent announcement as a separate external-effect resource. Creating
   or editing its isolated draft does not authorize sending. Select each target
   explicitly, inspect the frozen Markdown and recipients, then require the

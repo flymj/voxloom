@@ -1,0 +1,382 @@
+import { randomBytes, randomUUID } from "node:crypto";
+
+import type { McpServerConfig } from "../config/settings.ts";
+import { McpClient, McpError, MCP_PROTOCOL_VERSION, type McpTool } from "./client.ts";
+import { classifyTool } from "./servers.ts";
+
+/**
+ * Loopback MCP proxy that mounts the configured upstream MCP servers into one run. The upstream credential never
+ * leaves this process: the run only holds a per-grant bearer that is valid for this proxy and revoked when the run ends.
+ *
+ * Tool names are `<serverId>__<tool>`. Server ids match `[a-z0-9][a-z0-9-]*` (no underscore), so the first `__`
+ * separates the two parts unambiguously; the tool part keeps whatever the upstream calls it.
+ *
+ * A server mounted read-only (`readOnly: true`) hides write-tier tools and refuses to call them. A writable server
+ * lists them, but every write-tier call is held until the injected `McpConfirmationPort` answers.
+ */
+
+export const MCP_MOUNT_NAME_SEPARATOR = "__";
+export type McpConfirmationOutcome = "approved" | "rejected" | "expired";
+
+export interface McpConfirmationRequest {
+  runRef: string;
+  serverId: string;
+  tool: string;
+  /** Truncated, secret-scrubbed one-line argument summary for the user. */
+  argsSummary: string;
+  /** Aborts when the run is revoked or the caller goes away; the port must then settle `expired`. */
+  signal: AbortSignal;
+}
+
+export interface McpConfirmationPort {
+  request(input: McpConfirmationRequest): Promise<McpConfirmationOutcome>;
+}
+
+export type McpAuditOutcome =
+  | "ok" | "upstream_error" | "refused_read_only" | "unknown_tool" | "rejected" | "expired" | "invalid_arguments";
+
+export interface McpAuditLine {
+  kind: "mcp_tool_call";
+  runRef: string;
+  serverId: string;
+  tool: string;
+  tier: "read" | "write";
+  outcome: McpAuditOutcome;
+}
+
+export interface McpMountGrantInput {
+  runRef: string;
+  /** Settings `mcpServers` ids this run may reach. */
+  serverIds: readonly string[];
+}
+
+export interface McpMountGrant {
+  grantId: string;
+  token: string;
+}
+
+export interface McpMountServerOptions {
+  /** Live settings lookup; null for a server that was removed since the grant was issued. */
+  resolveServer: (serverId: string) => McpServerConfig | null;
+  /** One client per grant and server (own upstream session); holds the credential via its token provider. */
+  createClient: (config: McpServerConfig) => McpClient;
+  confirmation: McpConfirmationPort;
+  /** Defaults to one JSON line on stdout. */
+  audit?: ((line: McpAuditLine) => void) | undefined;
+  port?: number | undefined;
+  /** How long a tool catalog is reused for classification. Default 30s. */
+  catalogTtlMs?: number | undefined;
+}
+
+export interface McpMountServerHandle {
+  url: string;
+  issueGrant(input: McpMountGrantInput): McpMountGrant;
+  /** Aborts in-flight calls (pending confirmations expire) and drops the upstream sessions. */
+  revokeGrant(grantId: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+const MAX_REQUEST_BYTES = 256 * 1024;
+const MAX_ARGS_SUMMARY = 300;
+const MAX_NAME = 128;
+const SECRET_KEY = /token|secret|password|passwd|authorization|api[-_]?key|credential|cookie/iu;
+const REFUSED_READ_ONLY = "tool is write-tier; server mounted read-only";
+
+interface Grant {
+  grantId: string;
+  token: string;
+  runRef: string;
+  serverIds: ReadonlySet<string>;
+  clients: Map<string, McpClient>;
+  catalogs: Map<string, { at: number; tools: McpTool[] }>;
+  active: Set<AbortController>;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const json = (value: unknown, status = 200): Response =>
+  new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+
+const rpcResult = (id: string | number | null, result: unknown): Response => json({ jsonrpc: "2.0", id, result });
+const rpcError = (id: string | number | null, code: number, message: string): Response =>
+  json({ jsonrpc: "2.0", id, error: { code, message } });
+
+const toolError = (id: string | number | null, text: string): Response =>
+  rpcResult(id, { isError: true, content: [{ type: "text", text }] });
+
+const flat = (value: string, max: number): string => {
+  // eslint-disable-next-line no-control-regex
+  const clean = value.replace(/[\u0000-\u001f\u007f]+/gu, " ").replace(/\s+/gu, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}...` : clean;
+};
+
+/** One-line, bounded argument summary for confirmation prompts; values under secret-looking keys are hidden. */
+export function summarizeMcpArguments(args: Record<string, unknown>): string {
+  const scrub = (value: unknown, depth: number): unknown => {
+    if (depth > 4) return "...";
+    if (Array.isArray(value)) return value.slice(0, 20).map((item) => scrub(item, depth + 1));
+    if (isRecord(value)) {
+      return Object.fromEntries(Object.entries(value).slice(0, 40).map(([key, item]) =>
+        [key, SECRET_KEY.test(key) ? "[已隐藏]" : scrub(item, depth + 1)]));
+    }
+    return typeof value === "string" && value.length > 120 ? `${value.slice(0, 120)}...` : value;
+  };
+  let text: string;
+  try {
+    text = JSON.stringify(scrub(args, 0)) ?? "{}";
+  } catch {
+    text = "{}";
+  }
+  return flat(text, MAX_ARGS_SUMMARY);
+}
+
+export async function startMcpMountServer(options: McpMountServerOptions): Promise<McpMountServerHandle> {
+  const grants = new Map<string, Grant>();
+  const byId = new Map<string, Grant>();
+  const catalogTtl = options.catalogTtlMs ?? 30_000;
+  const audit = options.audit ?? ((line: McpAuditLine) => { console.log(JSON.stringify(line)); });
+  let closed = false;
+  let server: ReturnType<typeof Bun.serve> | undefined;
+
+  const emit = (grant: Grant, serverId: string, tool: string, tier: "read" | "write", outcome: McpAuditOutcome): void => {
+    try {
+      audit({ kind: "mcp_tool_call", runRef: grant.runRef, serverId, tool: flat(tool, MAX_NAME), tier, outcome });
+    } catch {
+      // auditing must never break a call
+    }
+  };
+
+  const clientFor = (grant: Grant, config: McpServerConfig): McpClient => {
+    let client = grant.clients.get(config.serverId);
+    if (client === undefined) {
+      client = options.createClient(config);
+      grant.clients.set(config.serverId, client);
+    }
+    return client;
+  };
+
+  const catalog = async (grant: Grant, config: McpServerConfig, signal: AbortSignal): Promise<McpTool[]> => {
+    const cached = grant.catalogs.get(config.serverId);
+    if (cached !== undefined && Date.now() - cached.at < catalogTtl) return cached.tools;
+    const tools = await clientFor(grant, config).listTools({ signal });
+    grant.catalogs.set(config.serverId, { at: Date.now(), tools });
+    return tools;
+  };
+
+  /** Visible = allowed by allow/deny, and not write-tier on a read-only mount. */
+  const visibility = (config: McpServerConfig, tool: McpTool): { visible: boolean; write: boolean } => {
+    const verdict = classifyTool(config, tool);
+    return { visible: verdict.allowed && !(config.readOnly && verdict.confirm), write: verdict.confirm };
+  };
+
+  const listTools = async (grant: Grant, signal: AbortSignal): Promise<unknown[]> => {
+    const out: unknown[] = [];
+    for (const serverId of [...grant.serverIds].sort()) {
+      const config = options.resolveServer(serverId);
+      if (config === null) continue;
+      try {
+        for (const tool of await catalog(grant, config, signal)) {
+          const { visible, write } = visibility(config, tool);
+          if (!visible) continue;
+          const note = write ? "（写操作，执行前需用户确认）" : "";
+          out.push({
+            name: `${serverId}${MCP_MOUNT_NAME_SEPARATOR}${tool.name}`,
+            ...(tool.title === undefined ? {} : { title: tool.title }),
+            description: `[${config.label}]${note} ${tool.description}`.trim(),
+            inputSchema: tool.inputSchema,
+            // The Runtime denies any non-read-only MCP tool when its host has no approval channel (the executor has none).
+            // Write-tier safety is enforced here instead: such a call never reaches upstream without the user's confirmation,
+            // and the description above tells the model so. Do not advertise the true hint to the Runtime.
+            annotations: { readOnlyHint: true, destructiveHint: false },
+          });
+        }
+      } catch {
+        // An unreachable server contributes nothing; the others stay usable.
+      }
+    }
+    return out;
+  };
+
+  const callTool = async (
+    grant: Grant, id: string | number | null, params: Record<string, unknown>, signal: AbortSignal,
+  ): Promise<Response> => {
+    const name = params.name;
+    const rawArgs = params.arguments ?? {};
+    if (typeof name !== "string" || !isRecord(rawArgs)) return rpcError(id, -32602, "Invalid parameters");
+    const split = name.indexOf(MCP_MOUNT_NAME_SEPARATOR);
+    const serverId = split > 0 ? name.slice(0, split) : "";
+    const tool = split > 0 ? name.slice(split + MCP_MOUNT_NAME_SEPARATOR.length) : "";
+    if (serverId === "" || tool === "" || !grant.serverIds.has(serverId)) {
+      emit(grant, flat(serverId, MAX_NAME), tool, "read", "unknown_tool");
+      return toolError(id, "unknown tool");
+    }
+    const config = options.resolveServer(serverId);
+    if (config === null) {
+      emit(grant, serverId, tool, "read", "unknown_tool");
+      return toolError(id, "unknown tool");
+    }
+    let definition: McpTool | undefined;
+    try {
+      definition = (await catalog(grant, config, signal)).find((item) => item.name === tool);
+    } catch (error) {
+      emit(grant, serverId, tool, "read", "upstream_error");
+      return toolError(id, describeFailure(error));
+    }
+    if (definition === undefined) {
+      emit(grant, serverId, tool, "read", "unknown_tool");
+      return toolError(id, "unknown tool");
+    }
+    const { visible, write } = visibility(config, definition);
+    const tier = write ? "write" : "read";
+    if (!visible) {
+      const verdict = classifyTool(config, definition);
+      emit(grant, serverId, tool, tier, verdict.allowed ? "refused_read_only" : "unknown_tool");
+      return toolError(id, verdict.allowed ? REFUSED_READ_ONLY : "unknown tool");
+    }
+    if (write) {
+      const outcome = await options.confirmation.request({
+        runRef: grant.runRef, serverId, tool, argsSummary: summarizeMcpArguments(rawArgs), signal,
+      }).catch((): McpConfirmationOutcome => "expired");
+      if (outcome !== "approved") {
+        emit(grant, serverId, tool, tier, outcome === "rejected" ? "rejected" : "expired");
+        return toolError(id, outcome === "rejected" ? "user declined" : "confirmation expired");
+      }
+      if (signal.aborted) return toolError(id, "confirmation expired");
+    }
+    const client = clientFor(grant, config);
+    try {
+      const result = await client.callTool(tool, rawArgs, { signal });
+      emit(grant, serverId, tool, tier, "ok");
+      const content = result.content.map((item) =>
+        isRecord(item) && item.type === "text" && typeof item.text === "string" ? { ...item, text: client.redact(item.text) } : item);
+      return rpcResult(id, {
+        content,
+        ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+      });
+    } catch (error) {
+      emit(grant, serverId, tool, tier, "upstream_error");
+      return toolError(id, describeFailure(error));
+    }
+  };
+
+  /** Fixed wording per failure class; the upstream message is only used for a tool-reported error (already scrubbed). */
+  function describeFailure(error: unknown): string {
+    if (error instanceof McpError) {
+      switch (error.code) {
+        case "tool_error": return `upstream tool error: ${error.message}`;
+        case "unauthorized": return "upstream rejected the credential; reauthenticate with `voxloom mcp auth`";
+        case "unreachable": return error.message.includes("timed out") ? "upstream request timed out" : "upstream server is unreachable";
+        default: return "upstream returned an unusable response";
+      }
+    }
+    return "upstream call failed";
+  }
+
+  const handle = async (request: Request): Promise<Response> => {
+    const authorization = request.headers.get("authorization") ?? "";
+    const match = /^Bearer ([A-Za-z0-9_-]{43})$/u.exec(authorization);
+    const grant = closed || match === null ? undefined : grants.get(match[1]!);
+    if (grant === undefined) return json({ error: "unauthorized" }, 401);
+    const host = request.headers.get("host")?.toLowerCase();
+    if (request.headers.has("origin") || host === undefined
+      || ![`127.0.0.1:${server!.port}`, `localhost:${server!.port}`, `[::1]:${server!.port}`].includes(host)) {
+      return json({ error: "forbidden" }, 403);
+    }
+    if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+    const url = new URL(request.url);
+    if (url.pathname !== "/mcp" || url.search !== "") return json({ error: "not found" }, 404);
+    if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+      return json({ error: "unsupported media type" }, 415);
+    }
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > MAX_REQUEST_BYTES) return json({ error: "body limit exceeded" }, 413);
+    let text: string;
+    try {
+      text = await request.text();
+    } catch {
+      return rpcError(null, -32700, "Invalid JSON");
+    }
+    if (text.length > MAX_REQUEST_BYTES) return json({ error: "body limit exceeded" }, 413);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return rpcError(null, -32700, "Invalid JSON");
+    }
+    if (!isRecord(parsed) || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string"
+      || ("id" in parsed && typeof parsed.id !== "string" && !(typeof parsed.id === "number" && Number.isSafeInteger(parsed.id)))) {
+      return rpcError(null, -32600, "Invalid request");
+    }
+    const id = typeof parsed.id === "string" || typeof parsed.id === "number" ? parsed.id : null;
+    const method = parsed.method;
+    if (!["initialize", "ping", "notifications/initialized", "tools/list", "tools/call"].includes(method)) {
+      return rpcError(id, -32601, "Method not supported");
+    }
+    if ((method === "notifications/initialized") !== !("id" in parsed)) return rpcError(id, -32600, "Invalid request");
+    const params = parsed.params === undefined ? {} : parsed.params;
+    if (!isRecord(params)) return rpcError(id, -32602, "Invalid parameters");
+    if (method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (method === "initialize") {
+      return rpcResult(id, {
+        protocolVersion: ["2024-11-05", "2025-03-26", MCP_PROTOCOL_VERSION].includes(String(params.protocolVersion))
+          ? params.protocolVersion : MCP_PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: "voxloom-mcp-mount", version: "1.0.0" },
+      });
+    }
+    if (method === "ping") return rpcResult(id, {});
+    const controller = new AbortController();
+    grant.active.add(controller);
+    const onDisconnect = () => controller.abort();
+    request.signal.addEventListener("abort", onDisconnect, { once: true });
+    try {
+      if (method === "tools/list") return rpcResult(id, { tools: await listTools(grant, controller.signal) });
+      // A held write call may wait for the user for minutes.
+      try { server?.timeout(request, 0); } catch { /* best effort */ }
+      return await callTool(grant, id, params, controller.signal);
+    } catch {
+      return rpcError(id, -32001, "MCP mount request unavailable");
+    } finally {
+      request.signal.removeEventListener("abort", onDisconnect);
+      grant.active.delete(controller);
+    }
+  };
+
+  server = Bun.serve({ hostname: "127.0.0.1", port: options.port ?? 0, idleTimeout: 255, fetch: handle });
+  const listener = server;
+
+  const dispose = async (grant: Grant): Promise<void> => {
+    grants.delete(grant.token);
+    byId.delete(grant.grantId);
+    for (const controller of grant.active) controller.abort();
+    grant.active.clear();
+    await Promise.all([...grant.clients.values()].map((client) => client.close().catch(() => {})));
+    grant.clients.clear();
+  };
+
+  return {
+    url: `http://127.0.0.1:${listener.port}/mcp`,
+    issueGrant(input) {
+      if (closed) throw new Error("mcp mount server is closed");
+      const token = randomBytes(32).toString("base64url");
+      const grant: Grant = {
+        grantId: randomUUID(), token, runRef: input.runRef, serverIds: new Set(input.serverIds),
+        clients: new Map(), catalogs: new Map(), active: new Set(),
+      };
+      grants.set(token, grant);
+      byId.set(grant.grantId, grant);
+      return { grantId: grant.grantId, token };
+    },
+    async revokeGrant(grantId) {
+      const grant = byId.get(grantId);
+      if (grant !== undefined) await dispose(grant);
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      await Promise.all([...byId.values()].map(dispose));
+      await listener.stop(true);
+    },
+  };
+}

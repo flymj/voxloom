@@ -209,12 +209,27 @@ export class AdminKnowledgeSourceError extends Error {
   }
 }
 
-/** An Agent must not widen its own filesystem scope: self-applied patches never touch workspaceDirectories. */
+/** An Agent must not widen its own filesystem or MCP scope: self-applied patches never touch workspaceDirectories or mcpServers. */
 export function assertNoSelfWorkspaceChange(patch: Record<string, unknown>): void {
-  if (!Object.hasOwn(patch, "workspaceDirectories")) return;
-  const error = new AdminAssistantFieldError(["workspaceDirectories"]);
-  error.message = "Agent 不能修改自己的工作目录";
-  throw error;
+  if (Object.hasOwn(patch, "workspaceDirectories")) {
+    const error = new AdminAssistantFieldError(["workspaceDirectories"]);
+    error.message = "Agent 不能修改自己的工作目录";
+    throw error;
+  }
+  if (Object.hasOwn(patch, "mcpServers")) {
+    const error = new AdminAssistantFieldError(["mcpServers"]);
+    error.message = "Agent 不能修改自己挂载的 MCP 服务";
+    throw error;
+  }
+}
+
+export class AdminMcpServerError extends Error {
+  readonly status = 400;
+  readonly code = "mcp_server_unknown";
+  constructor(readonly serverId: string) {
+    super(`MCP server ${serverId} is not configured; add it with \`voxloom mcp add\` first.`);
+    this.name = "AdminMcpServerError";
+  }
 }
 
 export class AdminAssistantFieldError extends Error {
@@ -628,6 +643,7 @@ export class AdminService {
       throw new Error("Create the Agent before installing and selecting its skills");
     }
     this.#assertKnowledgeSources(input.knowloomKbs ?? [], []);
+    this.#assertMcpServers(input.mcpServers ?? [], []);
     assertQcaSentinel(input.kind, input.modelId);
     const paths = this.#paths;
     if (paths === null) return this.#registry.createAgent(input);
@@ -660,6 +676,14 @@ export class AdminService {
     for (const sourceId of needed) if (!known.has(sourceId)) throw new AdminKnowledgeSourceError(sourceId);
   }
 
+  /** Newly mounted MCP server ids must name a configured settings entry. Ids already on the Agent are not re-checked. */
+  #assertMcpServers(ids: readonly string[], existing: readonly string[]): void {
+    const fresh = ids.filter((id) => !existing.includes(id));
+    if (fresh.length === 0 || this.#paths === null) return;
+    const configured = new Set(readSettings(this.#paths).mcpServers.map((server) => server.serverId));
+    for (const id of fresh) if (!configured.has(id)) throw new AdminMcpServerError(id);
+  }
+
   updateAgent(
     agentId: string,
     expectedRevision: number,
@@ -680,6 +704,9 @@ export class AdminService {
     }
     if (patch.knowloomKbs !== undefined) {
       this.#assertKnowledgeSources(patch.knowloomKbs, this.agent(agentId).knowloomKbs);
+    }
+    if (patch.mcpServers !== undefined) {
+      this.#assertMcpServers(patch.mcpServers, this.agent(agentId).mcpServers);
     }
     // Only a conversion to qca is checked; existing qca Agents keep whatever modelId they were stored with.
     if (patch.kind === "qca" && this.agent(agentId).kind !== "qca") {

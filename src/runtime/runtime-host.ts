@@ -57,6 +57,7 @@ import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { resolveKnowLoomScopeConnection, type KnowLoomResolvedEndpoint } from "../knowledge/endpoint.ts";
 import { isScopeServerId } from "../knowledge/scope-grants.ts";
 import { prepareExecutorKnowledge, type PersonalKnowledgeGrant } from "../executor/knowledge.ts";
+import { prepareExecutorMcp, type McpRunGrant } from "../executor/mcp-mount.ts";
 import {
   appendWebAccessInstruction,
   warnWebAccessMcp,
@@ -204,6 +205,10 @@ export interface GenericRunInput {
   knowledgeInstallationId?: string;
   /** Trusted executor dispatch authority; stripped from untrusted run/resume input. */
   externalKnowledge?: PersonalKnowledgeGrant;
+  /** Trusted executor dispatch authority for the loopback MCP mount; stripped from untrusted run/resume input. */
+  externalMcp?: McpRunGrant;
+  /** The Agent's mounted MCP server ids, read by the parent to issue a grant; never forwarded to or honoured by a Runtime. */
+  mcpServers?: readonly string[];
   agentId?: string;
   skills?: readonly AgentSkillRef[];
   // Shared Chat uses completion-only execution: no repository, native tools,
@@ -2567,17 +2572,22 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     const saved = await this.#lookupKnowledge(identity);
     if (saved) return saved;
-    if (input.externalKnowledge !== undefined) {
+    if (input.externalKnowledge !== undefined || input.externalMcp !== undefined) {
       await this.#retireLegacyKnowloom(repositoryId, adapter);
-      const prepared = await prepareExecutorKnowledge(identity, input.externalKnowledge, {
+      const tracked = {
         ...adapter,
-        upsert: (name, config) => {
+        upsert: (name: string, config: Record<string, unknown>) => {
           const repositories = this.#externalKnowledgeServers.get(name) ?? new Set<string>();
           repositories.add(repositoryId);
           this.#externalKnowledgeServers.set(name, repositories);
           return adapter.upsert(name, config);
         },
-      }, input.webAccessEnabled === true);
+      };
+      let prepared = input.externalKnowledge === undefined ? null
+        : await prepareExecutorKnowledge(identity, input.externalKnowledge, tracked, input.webAccessEnabled === true);
+      // The MCP mount joins the knowledge scope of the same run instead of replacing it.
+      if (input.externalMcp !== undefined) prepared = await prepareExecutorMcp(identity, input.externalMcp, tracked, prepared, input.webAccessEnabled === true);
+      if (prepared === null) throw runtimeContractError("Executor scope is unavailable");
       this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared });
       return prepared;
     }

@@ -164,9 +164,9 @@ setting.
 
 Generic remote MCP (Model Context Protocol) servers over streamable HTTP, with
 no authentication, a Bearer token or OAuth 2.1. They are configured only
-through these commands (there is no HTTP route or Console page yet); mounting
-them into Agent runs is a later step, so `mcp test` is currently how to see
-what a server would offer.
+through these commands (there is no HTTP route or Console page yet). `mcp test`
+shows what a server would offer; `agent add|update --mcp-server` mounts it into
+an Agent's personal-task runs (see "Mounting MCP servers into Agents" below).
 
 ```text
 voxloom --data-dir DATA mcp list [--json]
@@ -199,7 +199,8 @@ voxloom --data-dir DATA mcp test --id ID [--json]
   `credentialConfigured`, `auth.kind` and `readOnly`.
 - **Read-only by default.** A server is `readOnly: true`. Tools that do not
   advertise `annotations.readOnlyHint: true` are write-tier and shown as
-  `write (confirm)` by `mcp test`. `--allow-write` (readOnly false) widens the
+  `write (confirm)` by `mcp test` (write tier is independent of `readOnly`: a
+  writable server marks the same tools, it just stops hiding them). `--allow-write` (readOnly false) widens the
   server and needs `--ack write`; without it the preview goes to stderr,
   nothing is written and the exit code is 3 (`--json` prints
   `{written:false, confirmationRequired:true, requiredAcks:["write"]}`).
@@ -465,3 +466,37 @@ Widening changes answer `confirmation_required`; the command lists
 **Exit codes.** 0 success; 1 a negative answer that is not an error (`team check`
 not ready, logout not completed); 2 error (not logged in, server refusal,
 revision conflict, bad arguments); 3 confirmation required.
+
+### Mounting MCP servers into Agents
+
+```text
+voxloom --data-dir DATA agent add|update ... [--mcp-server ID[,ID...]|none] [--ack mcpServers+:ID]
+```
+
+`--mcp-server` replaces the Agent's list (max 16, unique) of `mcp add` ids; an id
+that is not configured is refused at write time. Adding an id is confirm-tier
+(preview, `--ack mcpServers+:<id>`, exit 3); removing one or `none` is direct. An
+Agent cannot change its own list through `agent_self`, and the sanitized Agent
+catalog never exposes it.
+
+- **Where it applies.** Personal-task runs (DingTalk, Workbench, `my task`) of an
+  Agent run by its owner, through the agent executor. Other run paths
+  (in-process Runtime, scheduled routines, chat) do not mount MCP servers yet.
+- **Credential stays in the parent.** The parent starts a loopback proxy and
+  gives the run a per-run bearer that is revoked when the run ends. The upstream
+  token, its refresh and OAuth never reach the executor or the model.
+- **Tool names** are `<serverId>__<tool>` (server ids contain no underscore, so
+  the first `__` splits them); the Runtime shows them as `mcp.mcp.<serverId>__<tool>`.
+- **Read-only by default.** On a `readOnly` server, write-tier tools (no
+  `readOnlyHint: true`, or matching `--confirm`) are hidden and refused with
+  `tool is write-tier; server mounted read-only`. `tools.allow|deny` filter first.
+- **Write tier needs the user.** On a server added with `--allow-write`, every
+  write-tier call is held. DingTalk gets the Agent name, server, tool and a
+  scrubbed argument summary with a 6-character code; the requester replies
+  `确认 <码>` to execute or `取消 <码>` to refuse (only the requester's own reply
+  counts; other messages get the usual in-progress notice). The same approval
+  can be decided in the Console API / `voxloom my task approve|reject --task ID
+  --approval ID`. Declined: the call fails with `user declined`; unanswered
+  after the window (4 minutes, bounded by the Runtime's 300 s MCP timeout):
+  `confirmation expired`. Nothing is ever auto-approved, and the task's reply is
+  treated as private in group conversations.

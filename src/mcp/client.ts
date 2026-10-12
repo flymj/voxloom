@@ -390,6 +390,11 @@ export class McpClient {
     return envelope.result;
   }
 
+  /** `text` with the most recently sent credential (header and bare token) removed. */
+  redact(text: string): string {
+    return this.#scrub(text);
+  }
+
   #scrub(text: string): string {
     const header = this.#lastAuthorization;
     if (header === null) return text;

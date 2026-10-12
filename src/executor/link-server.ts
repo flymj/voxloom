@@ -44,6 +44,7 @@ import { resolvePrivateModelUpstream, type PrivateModelApiFormat, type PrivateMo
 import { LinkChannel, bunLinkSocketHandlers, type MethodContext } from "./link-channel.ts";
 import { LinkError, MAX_FRAME_BYTES } from "./link-protocol.ts";
 import { personalKnowledgeGrantSchema, type PersonalKnowledgeGrant } from "./knowledge.ts";
+import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
 import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
@@ -75,7 +76,7 @@ export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_name
 export type ExecutorLinkCode =
   | "executor_link_dir_invalid" | "executor_link_socket_invalid" | "executor_link_listen_failed"
   | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_call_failed"
-  | "executor_knowledge_unsupported" | "executor_plugin_namespace_conflict";
+  | "executor_knowledge_unsupported" | "executor_mcp_unsupported" | "executor_plugin_namespace_conflict";
 /** Message is exactly the fixed code. */
 /** Errors thrown by {@link ExecutorLinkServer.dispatchRun} before `run.dispatch` was sent: the executor never saw the run. */
 const dispatchNotSent = new WeakSet<object>();
@@ -141,6 +142,8 @@ export const linkSchemas = {
     session: z.object({ key: z.string().regex(/^[a-f0-9]{32,64}$/) }).strict().nullable().optional(),
     /** A parent-issued proxy grant, captured separately from model-controlled run input. */
     knowledge: personalKnowledgeGrantSchema.nullable().optional(),
+    /** A parent-issued grant for the loopback MCP mount proxy, captured separately from model-controlled run input. */
+    mcp: mcpRunGrantSchema.nullable().optional(),
   }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
   runRefParams: z.object({ runRef }).strict(),
@@ -436,6 +439,8 @@ export interface ExecutorLinkServer {
     session?: { key: string } | null;
     /** Scoped proxy authority for this personal run; older dispatch schemas fail `executor_knowledge_unsupported`. */
     knowledge?: PersonalKnowledgeGrant | null;
+    /** Mounted MCP servers behind the parent's loopback proxy; older dispatch schemas fail `executor_mcp_unsupported`. */
+    mcp?: McpRunGrant | null;
     /** User-owned model information: when present, a private proxy grant is minted and sent to the executor. */
     privateModel?: {
       route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model"> & Partial<Pick<PrivateModelRoute, "requestProfile">>;
@@ -954,7 +959,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     }
     return new ExecutorLinkError("executor_call_failed");
   }
-  async function rpc<T>(session: Session, method: string, params: unknown, schema: z.ZodType<T, z.ZodTypeDef, unknown>, incompatibleParams?: "executor_knowledge_unsupported"): Promise<T> {
+  async function rpc<T>(session: Session, method: string, params: unknown, schema: z.ZodType<T, z.ZodTypeDef, unknown>, incompatibleParams?: "executor_knowledge_unsupported" | "executor_mcp_unsupported"): Promise<T> {
     try { return schema.parse(await session.channel!.call(method, params, { result: schema })); }
     catch (error) {
       if (!session.ended && incompatibleParams !== undefined && error instanceof LinkError && error.code === "link_params_invalid") {
@@ -975,10 +980,12 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
-    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, session: privateSession, knowledge }) {
+    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, session: privateSession, knowledge, mcp }) {
       if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
+      const parsedMcp = mcp == null ? null : mcpRunGrantSchema.safeParse(mcp);
+      if (parsedMcp !== null && (personal === null || !parsedMcp.success)) throw new ExecutorLinkError("executor_call_failed");
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
         throw new ExecutorLinkError("executor_call_failed");
       }
@@ -1021,6 +1028,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
           ...(parsedKnowledge?.success === true ? { knowledge: parsedKnowledge.data } : {}),
+          ...(parsedMcp?.success === true ? { mcp: parsedMcp.data } : {}),
           privateModel: grantId === null || privateModel === undefined || privateModel === null ? null : {
             grantId,
             modelId: privateModel.route.modelId,
@@ -1032,12 +1040,13 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           },
         };
         const hasKnowledge = parsedKnowledge?.success === true;
+        const hasMcp = parsedMcp?.success === true;
         // A peer rejecting a locally valid knowledge dispatch has an incompatible
         // contract. Never retry by dropping the grant, or label malformed local fields as a version fault.
-        if ((hasKnowledge || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
+        if ((hasKnowledge || hasMcp || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
         dispatchSent = true;
         const started = await rpc(session, "run.dispatch", params, linkSchemas.dispatched,
-          hasKnowledge ? "executor_knowledge_unsupported" : undefined);
+          hasMcp ? "executor_mcp_unsupported" : hasKnowledge ? "executor_knowledge_unsupported" : undefined);
         return { runRef: ref, ...started };
       } catch (error) {
         if (!dispatchSent && typeof error === "object" && error !== null) dispatchNotSent.add(error);

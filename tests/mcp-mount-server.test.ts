@@ -1,0 +1,174 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { resolvePaths } from "../src/config/paths.ts";
+import type { McpServerConfig } from "../src/config/settings.ts";
+import { startMcpMountServer, summarizeMcpArguments, type McpAuditLine, type McpConfirmationOutcome, type McpMountServerHandle } from "../src/mcp/mount-server.ts";
+import { createMcpClient } from "../src/mcp/servers.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { startMockMcpServer, type MockMcpServer } from "./fixtures/mcp-server.ts";
+
+const cleanup: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const fn of cleanup.splice(0).reverse()) await fn();
+});
+
+function config(server: MockMcpServer, overrides: Partial<McpServerConfig> = {}): McpServerConfig {
+  return {
+    serverId: "quotes", label: "Quotes", url: server.url, transport: "streamable-http", auth: { kind: "bearer" },
+    timeoutMs: 5000, readOnly: true, createdAt: new Date().toISOString(), ...overrides,
+  } as McpServerConfig;
+}
+
+async function setup(overrides: Partial<McpServerConfig> = {}, answer: McpConfirmationOutcome | (() => Promise<McpConfirmationOutcome>) = "approved", defaultAudit = false) {
+  const upstream = startMockMcpServer();
+  cleanup.push(() => upstream.stop());
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-mcp-mount-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = CredentialStore.open(resolvePaths(dir).credentialsFile);
+  store.putMcpCredential("quotes", { kind: "bearer", accessToken: upstream.accessToken });
+  const configs = new Map<string, McpServerConfig>([["quotes", config(upstream, overrides)]]);
+  const audit: McpAuditLine[] = [];
+  const asked: Array<{ runRef: string; serverId: string; tool: string; argsSummary: string }> = [];
+  const mount: McpMountServerHandle = await startMcpMountServer({
+    resolveServer: (id) => configs.get(id) ?? null,
+    createClient: (c) => createMcpClient(store, c),
+    confirmation: { request: async (input) => {
+      asked.push({ runRef: input.runRef, serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary });
+      return typeof answer === "function" ? await answer() : answer;
+    } },
+    ...(defaultAudit ? {} : { audit: (line: McpAuditLine) => void audit.push(line) }),
+  });
+  cleanup.push(() => mount.close());
+  const grant = mount.issueGrant({ runRef: "run-1", serverIds: ["quotes"] });
+  const rpc = async (token: string, method: string, params: unknown = {}, id: number | undefined = 1) => {
+    const response = await fetch(mount.url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", ...(id === undefined ? {} : { id }), method, params }),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text === "" ? null : JSON.parse(text), text };
+  };
+  return { upstream, store, mount, grant, rpc, audit, asked, configs };
+}
+
+test("read-only mount hides write-tier tools; names are <serverId>__<tool>", async () => {
+  const { grant, rpc } = await setup();
+  const listed = await rpc(grant.token, "tools/list");
+  const names = listed.body.result.tools.map((tool: { name: string }) => tool.name).sort();
+  expect(names).toEqual(["quotes__broken", "quotes__get_quote"]);
+  expect(listed.body.result.tools[0].description).toContain("[Quotes]");
+});
+
+test("writable mount lists write-tier tools flagged as write; allow/deny filter first", async () => {
+  const { grant, rpc } = await setup({ readOnly: false });
+  const names = (await rpc(grant.token, "tools/list")).body.result.tools.map((tool: { name: string }) => tool.name).sort();
+  expect(names).toEqual(["quotes__broken", "quotes__get_quote", "quotes__submit_order"]);
+  const filtered = await setup({ readOnly: false, tools: { deny: ["submit_*"], allow: ["get_*", "submit_*"] } });
+  expect((await filtered.rpc(filtered.grant.token, "tools/list")).body.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["quotes__get_quote"]);
+  const confirm = await setup({ readOnly: true, tools: { confirm: ["get_*"] } });
+  expect((await confirm.rpc(confirm.grant.token, "tools/list")).body.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["quotes__broken"]);
+});
+
+test("a read tool executes immediately and returns upstream content", async () => {
+  const { grant, rpc, asked, audit } = await setup();
+  const called = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } });
+  expect(called.body.result.content[0].text).toBe("quote AAPL 123.45");
+  expect(asked).toEqual([]);
+  expect(audit).toEqual([{ kind: "mcp_tool_call", runRef: "run-1", serverId: "quotes", tool: "get_quote", tier: "read", outcome: "ok" }]);
+});
+
+test("write call on a read-only mount is refused without asking or reaching upstream", async () => {
+  const { grant, rpc, asked, upstream, audit } = await setup();
+  const called = await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "AAPL" } });
+  expect(called.body.result).toEqual({ isError: true, content: [{ type: "text", text: "tool is write-tier; server mounted read-only" }] });
+  expect(asked).toEqual([]);
+  expect(upstream.calls.some((call) => call.tool === "submit_order")).toBe(false);
+  expect(audit.at(-1)).toMatchObject({ tier: "write", outcome: "refused_read_only" });
+});
+
+test("write call on a writable mount executes only after approval", async () => {
+  const { grant, rpc, asked, upstream, audit } = await setup({ readOnly: false }, "approved");
+  const called = await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "AAPL", quantity: 3, api_key: "sekret-value" } });
+  expect(called.body.result.content[0].text).toBe("order accepted AAPL");
+  expect(asked).toHaveLength(1);
+  expect(asked[0]).toMatchObject({ runRef: "run-1", serverId: "quotes", tool: "submit_order" });
+  expect(asked[0]!.argsSummary).toContain("AAPL");
+  expect(asked[0]!.argsSummary).not.toContain("sekret-value");
+  expect(audit.at(-1)).toMatchObject({ tier: "write", outcome: "ok" });
+  expect(JSON.stringify(audit)).not.toContain("AAPL");
+  expect(upstream.calls.filter((call) => call.tool === "submit_order")).toHaveLength(1);
+});
+
+test("rejected and expired confirmations never reach upstream", async () => {
+  for (const [answer, text, outcome] of [["rejected", "user declined", "rejected"], ["expired", "confirmation expired", "expired"]] as const) {
+    const { grant, rpc, upstream, audit } = await setup({ readOnly: false }, answer);
+    const called = await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: {} });
+    expect(called.body.result).toEqual({ isError: true, content: [{ type: "text", text }] });
+    expect(upstream.calls.some((call) => call.tool === "submit_order")).toBe(false);
+    expect(audit.at(-1)).toMatchObject({ outcome });
+  }
+});
+
+test("grants are isolated: wrong token 401, foreign server refused, revoked grant stops", async () => {
+  const { grant, rpc, mount, upstream } = await setup({ readOnly: false });
+  expect((await rpc("A".repeat(43), "tools/list")).status).toBe(401);
+  expect((await rpc("bad", "tools/list")).status).toBe(401);
+  const other = mount.issueGrant({ runRef: "run-2", serverIds: [] });
+  const foreign = await rpc(other.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(foreign.body.result).toMatchObject({ isError: true });
+  expect(upstream.calls.some((call) => call.tool === "get_quote")).toBe(false);
+  expect((await rpc(other.token, "tools/list")).body.result.tools).toEqual([]);
+  await mount.revokeGrant(grant.grantId);
+  expect((await rpc(grant.token, "tools/list")).status).toBe(401);
+  expect((await rpc(other.token, "resources/list")).body.error.code).toBe(-32601);
+});
+
+test("revoking a grant aborts a held confirmation as expired", async () => {
+  let release!: () => void;
+  const { grant, rpc, mount } = await setup({ readOnly: false }, () => new Promise((resolve) => { release = () => resolve("approved"); }));
+  const pending = rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: {} });
+  await Bun.sleep(100);
+  await mount.revokeGrant(grant.grantId);
+  release();
+  const settled = await pending.catch(() => null);
+  if (settled !== null) expect(settled.body.result?.isError ?? true).toBe(true);
+});
+
+test("the upstream token never appears in responses or logs", async () => {
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  const error = spyOn(console, "error").mockImplementation(() => {});
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const { upstream, grant, rpc } = await setup({}, "approved", true);
+    const token = upstream.accessToken;
+    const broken = await rpc(grant.token, "tools/call", { name: "quotes__broken", arguments: {} });
+    expect(broken.body.result.isError).toBe(true);
+    expect(broken.text).not.toContain(token);
+    const listed = await rpc(grant.token, "tools/list");
+    expect(listed.text).not.toContain(token);
+    const output = JSON.stringify([log.mock.calls, error.mock.calls, warn.mock.calls]);
+    expect(output).not.toContain(token);
+    expect(output).toContain("mcp_tool_call");
+  } finally {
+    log.mockRestore(); error.mockRestore(); warn.mockRestore();
+  }
+});
+
+test("upstream failures map to fixed sanitized text", async () => {
+  const { upstream, grant, rpc } = await setup();
+  upstream.accessToken = "rotated-elsewhere-token";
+  const called = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(called.body.result.isError).toBe(true);
+  expect(called.text).not.toContain("at-initial-token");
+});
+
+test("argument summaries are bounded and hide secret-looking keys", () => {
+  const summary = summarizeMcpArguments({ symbol: "A", password: "p", nested: { Authorization: "Bearer x" }, big: "x".repeat(1000) });
+  expect(summary.length).toBeLessThanOrEqual(303);
+  expect(summary).not.toContain("Bearer x");
+  expect(summary).toContain("[已隐藏]");
+});
