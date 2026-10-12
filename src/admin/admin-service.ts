@@ -181,6 +181,14 @@ export class AdminRevisionConflictError extends Error {
   }
 }
 
+/** Fixed-code conflict when deleting an enabled or referenced Agent. */
+export class AdminAgentDeleteError extends Error {
+  readonly status = 409;
+  constructor(readonly code: "agent_delete_enabled" | "agent_delete_referenced") {
+    super(code === "agent_delete_enabled" ? "请先停用 Agent，再删除。" : "Agent 仍被会话、连接、团队、用户组或定时任务引用，请先解除关联再删除。");
+  }
+}
+
 /** Fixed-code 400 for a team whose coordinator or own-account member cannot be used. */
 export class AdminTeamError extends Error {
   readonly status = 400;
@@ -922,6 +930,16 @@ export class AdminService {
 
   selectAgentSkills(agentId: string, expectedRevision: number, names: readonly string[]): AgentDefinition {
     return this.updateAgent(agentId, expectedRevision, { skills: this.resolveAgentSkills(agentId, names) });
+  }
+
+  deleteAgent(agentId: string, expectedRevision: number): void {
+    this.agent(agentId);
+    try {
+      revisionChecked(() => this.#registry.deleteAgent(agentId, expectedRevision), () => this.agent(agentId).revision);
+    } catch (error) {
+      if (error instanceof Error && (error.message === "agent_delete_enabled" || error.message === "agent_delete_referenced")) throw new AdminAgentDeleteError(error.message);
+      throw error;
+    }
   }
 
   setAgentEnabled(

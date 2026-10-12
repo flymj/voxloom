@@ -22,14 +22,14 @@ function workspaceRows(agent: AgentRecord): string[][] {
 }
 export interface ListFilters { search: string; kind: string; enabled: string }
 export function createAgentList(filters: ListFilters, actions: {
-  create(): void; reload(): void; select(id: string | null): void;
+  title?: string; remove?(agent: AgentRecord): void; create(): void; reload(): void; select(id: string | null): void;
   edit(id: string): void; toggle(agent: AgentRecord): void; openWorkspace?(id: string): void;
 }) {
   const node = el("section", "page"); node.dataset.design = "v2";
   const header = el("header", "page-head");
   const titleWrap = el("div"); const titleLine = el("div", "title-line");
   const totalPill = el("span", "total-pill"); totalPill.hidden = true;
-  titleLine.append(el("h1", "", "Agents"), totalPill, el("span", "tag scope", "能力与行为"));
+  titleLine.append(el("h1", "", actions.title ?? "Agents"), totalPill, el("span", "tag scope", "能力与行为"));
   titleWrap.append(titleLine, note("配置能力与行为。保存配置不会运行 Agent 或发送消息。"));
   const headActions = el("div", "buttons");
   const create = button("创建 Agent", actions.create, "button primary");
@@ -110,6 +110,12 @@ export function createAgentList(filters: ListFilters, actions: {
     // Capture the displayed target; never read selection after confirmation.
     const toggle = button(agent.enabled ? "停用 Agent" : "启用 Agent", () => actions.toggle(structuredClone(agent)));
     edit.disabled = busy; toggle.disabled = busy; buttons.append(edit, toggle);
+    if (actions.remove) {
+      const remove = button("删除 Agent", () => actions.remove?.(structuredClone(agent)));
+      remove.disabled = busy || agent.enabled;
+      buttons.append(remove);
+      content.append(note("删除前请先停用，并解除会话、连接、团队、用户组和定时任务关联。历史记录与工作目录会保留。"));
+    }
     const instructionHead = el("div", "section-heading"); instructionHead.append(el("h3", "", "指令"));
     content.append(serviceProfileSummary(agent.serviceProfile), properties, instructionHead, el("pre", "instruction-summary", agent.instructions), buttons, note("启停为独立操作。修改仅在服务器确认保存后生效。"));
     detail.append(heading, content);

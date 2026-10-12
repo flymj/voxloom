@@ -325,6 +325,20 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     // while this action was in flight must not outlive it.
     finally { if (current(epoch) && action === actionEpoch) { actionBusy = false; notice(""); updateList(); if (editor) editorUI?.update(editor.view()); } }
   }
+  async function removeAgent(target: AgentRecord) {
+    if (!ready || actionBusy || target.enabled) return;
+    const epoch = generation, action = ++actionEpoch;
+    const confirmed = await dialogs.ask("删除 Agent", `删除 ${target.displayName}？历史执行记录和工作目录会保留；仍有关联时会拒绝删除。`, [["cancel", "取消"], ["confirm", "确认删除"]], "cancel");
+    if (confirmed !== "confirm" || !current(epoch) || action !== actionEpoch) return;
+    actionBusy = true; updateList();
+    try {
+      await request("/agents/" + encodeURIComponent(target.agentId), { method: "DELETE", body: { expectedRevision: target.revision } });
+      if (!current(epoch) || action !== actionEpoch) return;
+      records = records.filter(agent => agent.agentId !== target.agentId);
+      currentHash = listHash(null); replaceHash(currentHash); listMessage = "Agent 已删除。";
+    } catch (error) { if (current(epoch) && action === actionEpoch) listMessage = errorMessage(error) + " 请重新加载确认状态。"; }
+    finally { if (current(epoch) && action === actionEpoch) { actionBusy = false; updateList(); } }
+  }
   function dirtyQuestion() { return dialogs.ask("有未保存的更改", "所有配置分类共用一份草稿。请选择继续编辑、放弃草稿，或保存后离开。", [["stay", "继续编辑"], ["discard", "放弃并离开"], ["save", "保存并离开"]] as const, "stay"); }
   function rememberList(next: string) {
     if (route(currentHash).page === "list" && route(next).page !== "list") { returnHash = currentHash; listScroll = window.scrollY; }
@@ -810,6 +824,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       editorUI?.dispose(); editorUI = null;
       const activeList = () => current(epoch) && listUI === list && route(currentHash).page === "list";
       const list = createAgentList(filters, {
+        ...(audience === "operator" ? { title: "平台 Agent", remove: (target: AgentRecord) => { if (activeList()) void removeAgent(target); } } : {}),
         create: () => { if (activeList()) void navigate("#agents/new"); },
         reload: () => { if (activeList()) void reloadList(); },
         select: id => { if (activeList()) { currentHash = listHash(id); replaceHash(currentHash); updateList(); } },

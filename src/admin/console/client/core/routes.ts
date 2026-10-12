@@ -51,7 +51,7 @@ export const operatorRoutes = {
     views: [
       { view: "accounts", key: "accessAccounts", label: "帐号" },
       { view: "groups", key: "accessGroups", label: "用户组" },
-      { view: "agents", key: "accessAgents", label: "Agent 目录" },
+      { view: "agents", key: "accessAgents", label: "平台 Agent" },
     ],
   },
   supply: { label: "供给", defaultView: "offer", views: [{ view: "offer", key: "provisions", label: "平台供给" }] },
@@ -110,16 +110,17 @@ const sameWorkspaceView = (hash: string, root: "tasks", views: Record<string, Op
 };
 /** Operator audience: new roots, plus the deterministic mapping of every old operator spelling (spec §4.6). */
 function parseOperatorRoute(hash: string): Route {
+  if (hash === "#agents" || hash === "#access/agents") return { page: "list", selected: null };
   if (hash === "" || hash === "#") return operatorTarget("health", "exceptions");
   for (const root of Object.keys(operatorRoutes) as OperatorRoot[]) {
     const group = operatorRoutes[root];
     if (hash === "#" + root) return operatorTarget(root, group.defaultView);
     for (const child of group.views) if (hash === `#${root}/${child.view}`) return operatorTarget(root, child.view);
   }
-  if (hash === "#agents") return operatorTarget("access", "agents");
+
   if (hash === "#agents/new") return { page: "new" };
   if (hash === "#access/agents/manage") return { page: "list", selected: null };
-  const selected = /^(?:#agents|#access\/agents\/manage)\?selected=([^&#]+)$/.exec(hash);
+  const selected = /^(?:#agents|#access\/agents(?:\/manage)?)\?selected=([^&#]+)$/.exec(hash);
   if (selected) {
     const id = identifier(selected[1]!, true);
     return id === null ? notFound() : { page: "list", selected: id };
@@ -214,7 +215,7 @@ export const agentWorkspaceHash = (id: string): string => {
 export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"): string {
   switch (route.page) {
     case "home": return "#home";
-    case "list": return audience === "operator" ? "#access/agents/manage" + (route.selected ? "?selected=" + encodeURIComponent(route.selected) : "") : agentListHash(route.selected);
+    case "list": return audience === "operator" ? "#access/agents" + (route.selected ? "?selected=" + encodeURIComponent(route.selected) : "") : agentListHash(route.selected);
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
     case "feature": if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";

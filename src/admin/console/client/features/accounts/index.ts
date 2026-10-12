@@ -3,7 +3,7 @@ import { button, el, field, input, note, status, tableScroll } from "../../ui/do
 import { createFeatureForm, type FeatureFormDefinition } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 
-type User = { userId: string; username: string; displayName?: string; enabled: boolean };
+type User = { userId: string; username: string; displayName?: string; enabled: boolean; channelTaskPermission?: { mode: "allowlist" | "bound_users"; enabled: boolean } };
 type Invitation = { invitationId: string; maxUses: number; uses: number; expiresAt: number; revoked: boolean };
 
 export function createAccountsPage(ctx: FeatureContext): FeaturePage {
@@ -37,7 +37,7 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
       const [u, i] = await Promise.all([ctx.request("/users"), ctx.request("/invitations")]);
       if (!current() || ticket !== loadEpoch) return;
       if (!Array.isArray(u) || !Array.isArray(i)) throw new Error("Invalid response");
-      users = u.map((v: User) => ({ userId: v.userId, username: v.username, displayName: v.displayName ?? "", enabled: v.enabled }));
+      users = u.map((v: User) => ({ userId: v.userId, username: v.username, displayName: v.displayName ?? "", enabled: v.enabled, ...(v.channelTaskPermission === undefined ? {} : { channelTaskPermission: v.channelTaskPermission }) }));
       invitations = i.map((v: Invitation) => ({ invitationId: v.invitationId, maxUses: v.maxUses, uses: v.uses, expiresAt: v.expiresAt, revoked: v.revoked }));
       loaded = true; locked = false; message.textContent = ""; render();
     } catch { if (current() && ticket === loadEpoch) { locked = true; message.textContent = "帐号与邀请读取失败，请重新读取。"; } throw new Error("读取失败"); }
@@ -112,11 +112,11 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
       assertCurrent(epoch); await write("/users/" + encodeURIComponent(user.userId) + "/reset-password", { password: String(values.password) });
     } });
   }
-  async function action(path: string, text: string) {
+  async function action(path: string, text: string, body: object = {}) {
     await transition(async () => {
       if (locked) { message.textContent = "请先重新读取，核对上次操作结果。"; return; }
       const ticket = actionEpoch; acting = true;
-      try { if (!await confirm(text) || !current() || ticket !== actionEpoch) return; await write(path, {}); if (current() && ticket === actionEpoch) await load(); }
+      try { if (!await confirm(text) || !current() || ticket !== actionEpoch) return; await write(path, body); if (current() && ticket === actionEpoch) await load(); }
       catch { if (current()) message.textContent = "操作未完成，请重新读取并核对状态。"; }
       finally { acting = false; }
     });
@@ -126,13 +126,25 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
     const accountsPanel = el("section", "panel"), accountsTitle = el("div", "panel-title");
     accountsTitle.append(el("h2", "", "帐号")); accountsPanel.append(accountsTitle);
     const table = el("table", "agents-table fluid"), head = el("tr");
-    for (const title of ["帐号", "标识", "状态", "操作"]) head.append(el("th", "", title)); table.append(head);
+    for (const title of ["帐号", "标识", "状态", "钉钉任务", "操作"]) head.append(el("th", "", title)); table.append(head);
     for (const user of users) {
-      const row = el("tr"), actions = el("td");
+      const row = el("tr"), actions = el("td"), permission = el("td");
+      const access = user.channelTaskPermission;
+      permission.append(el("span", "", access?.mode === "bound_users" ? "按绑定规则" : access ? (access.enabled ? "已开通" : "未开通") : "不可用"));
+      if (access?.mode === "allowlist") {
+        const toggle = button((access.enabled ? "撤销任务 " : "开通任务 ") + user.username, () => {
+          void action("/users/" + encodeURIComponent(user.userId) + "/channel-task-permission",
+            access.enabled ? "撤销 " + user.username + " 发起新钉钉任务的权限？知识问答和共享代码读取仍可继续；已开始的任务不会因此取消。"
+              : "允许 " + user.username + " 在绑定钉钉身份后发起任务？个人插件和具体操作仍受现有权限与确认规则约束。",
+            { enabled: !access.enabled });
+        });
+        toggle.disabled = !user.enabled && !access.enabled;
+        permission.append(toggle);
+      }
       actions.append(button("有效 Agent " + user.username, () => { void transition(() => effectiveAgents(user)); }), button("重置密码 " + user.username, () => { void transition(() => resetForm(user)); }), button((user.enabled ? "停用 " : "启用 ") + user.username, () => { void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"), (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？"); }));
-      row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.enabled ? "已启用" : "已停用"), actions); table.append(row);
+      row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.enabled ? "已启用" : "已停用"), permission, actions); table.append(row);
     }
-    accountsPanel.append(tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，用户可在控制台或工作台直接注册。"));
+    accountsPanel.append(note("钉钉任务权限控制需要执行的操作；知识问答和读取会话已绑定的共享代码无需注册或开通。修改后立即生效。"), tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，用户可在控制台或工作台直接注册。"));
     const invitesPanel = el("section", "panel"), invitesTitle = el("div", "panel-title");
     invitesTitle.append(el("h2", "", "邀请记录")); invitesPanel.append(invitesTitle);
     const invites = el("table", "agents-table fluid"), titles = el("tr"); for (const title of ["邀请", "状态", "使用次数", "到期", "操作"]) titles.append(el("th", "", title)); invites.append(titles);
