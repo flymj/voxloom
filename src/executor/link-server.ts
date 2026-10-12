@@ -77,6 +77,16 @@ export type ExecutorLinkCode =
   | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_call_failed"
   | "executor_knowledge_unsupported" | "executor_plugin_namespace_conflict";
 /** Message is exactly the fixed code. */
+/** Errors thrown by {@link ExecutorLinkServer.dispatchRun} before `run.dispatch` was sent: the executor never saw the run. */
+const dispatchNotSent = new WeakSet<object>();
+/**
+ * True when a failed `dispatchRun` provably never reached the executor (preparation refused, revoked or the link lost
+ * before the dispatch frame), so no executor run exists whose closure could ever be observed.
+ */
+export function dispatchNeverReachedExecutor(error: unknown): boolean {
+  return typeof error === "object" && error !== null && dispatchNotSent.has(error);
+}
+
 export class ExecutorLinkError extends Error {
   readonly code: ExecutorLinkCode;
   constructor(code: ExecutorLinkCode) { super(code); this.name = "ExecutorLinkError"; this.code = code; }
@@ -973,6 +983,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       }
       const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
+      let dispatchSent = false;
       try {
         let pluginFields: {pluginPreparationId:string;pluginSnapshot:PluginRunSnapshot} | undefined;
         if (plugins !== undefined) {
@@ -1016,10 +1027,12 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         // A peer rejecting a locally valid knowledge dispatch has an incompatible
         // contract. Never retry by dropping the grant, or label malformed local fields as a version fault.
         if ((hasKnowledge || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
+        dispatchSent = true;
         const started = await rpc(session, "run.dispatch", params, linkSchemas.dispatched,
           hasKnowledge ? "executor_knowledge_unsupported" : undefined);
         return { runRef: ref, ...started };
       } catch (error) {
+        if (!dispatchSent && typeof error === "object" && error !== null) dispatchNotSent.add(error);
         entry.machineAbort.abort();
         if (entry.grantId !== null) {
           try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }

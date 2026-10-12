@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { LinkChannel, bunLinkSocketHandlers } from "../src/executor/link-channel.ts";
-import { linkSchemas, startExecutorLinkServer } from "../src/executor/link-server.ts";
+import { dispatchNeverReachedExecutor, linkSchemas, startExecutorLinkServer } from "../src/executor/link-server.ts";
 import { MAX_FRAME_BYTES, encodeMessageWithSizeError } from "../src/executor/link-protocol.ts";
 import { pluginResourcesDigest } from "../src/executor/plugin-resources.ts";
 import { materializeNativeCliBin, startNativeCliSocketServer } from "../src/executor/native-cli-process.ts";
@@ -49,6 +49,14 @@ test("digest mismatch never persists receipts or advertises documents",async()=>
 });
 test("disconnected preparation cannot persist or dispatch after its response",async()=>{
  const f=await fixture("held");const promise=f.server.dispatchRun(f.args);promise.catch(()=>{});await Bun.sleep(30);f.client.close();f.hold.resolve([receipt]);await expect(promise).rejects.toThrow();expect(f.saved).toEqual([]);expect(f.dispatches).toEqual([]);
+});
+test("a dispatch refused before run.dispatch was sent is marked as never having reached the executor",async()=>{
+ const f=await fixture();const refused={...f.args,plugins:{...f.args.plugins,prepared:()=>{throw Error("plugin_preparation_invalid");}}};
+ const error=await f.server.dispatchRun(refused).then(()=>null,(e:unknown)=>e);
+ expect(error).toBeInstanceOf(Error);expect(dispatchNeverReachedExecutor(error)).toBe(true);expect(f.dispatches).toEqual([]);
+ // A dispatch the executor did receive and then rejected is not provably closed.
+ const collided=await fixture("collision");const rejected=await collided.server.dispatchRun(collided.args).then(()=>null,(e:unknown)=>e);
+ expect(rejected).toBeInstanceOf(Error);expect(dispatchNeverReachedExecutor(rejected)).toBe(false);
 });
 test("plugins.execute requires this authenticated bound run and captured binding",async()=>{
  const f=await fixture();const started=await f.server.dispatchRun(f.args);
