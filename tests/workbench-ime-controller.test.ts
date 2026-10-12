@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "../src/channels/workbench/ime/indexes.ts";
-import { parseImeIndex, PinyinDictionary, PinyinScheme, SmartPinyinScheme, WubiScheme } from "../../aerie/packages/ime-core/src/index.ts";
+import { parseImeIndex, PinyinDictionary, PinyinLearningStore, PinyinScheme, SmartPinyinScheme, WubiScheme } from "../../aerie/packages/ime-core/src/index.ts";
 import { WebImeController, type WebImeKey } from "../../aerie/aerie-desktop/webview/lib/ime/controller.ts";
 
 const INDEX = "aaaa\t工 戈\naaab\t式 弋\n";
@@ -238,12 +238,12 @@ test("smart pinyin on the real rime-pinyin-simp dictionary: nh finds 你好, xi'
   expect(xian.segmentedPreedit || xian.preedit).toContain("xi");
 });
 
-async function realSimpController() {
+async function realSimpController(learning?: PinyinLearningStore) {
   const dictionary = PinyinDictionary.decode(
     await Bun.file(WORKBENCH_PINYIN_DICTIONARY_PATHS["rime-pinyin-simp"]).arrayBuffer(),
   );
   const controller = new WebImeController();
-  controller.setScheme(new SmartPinyinScheme(dictionary));
+  controller.setScheme(new SmartPinyinScheme(dictionary, learning ? { learning } : undefined));
   controller.toggle();
   const ctx = { text: "", caret: 0 };
   const key = (value: string) => ({
@@ -276,4 +276,24 @@ test("smart pinyin partial select keeps composing and Backspace reverts it (real
   expect(partial.segmentedPreedit.startsWith(chosen)).toBe(true);
   expect(controller.feedKey(key("Backspace"), ctx)).toEqual({ handled: true });
   expect(controller.snapshot()).toMatchObject({ committedText: "", preedit: "woshiyigezhongguoren" });
+});
+
+test("a PinyinLearningStore boost reorders bj on the real rime-pinyin-simp dictionary after two selections", async () => {
+  const learning = new PinyinLearningStore({ dictionary: "rime-pinyin-simp" });
+  const { controller, ctx, key, type } = await realSimpController(learning);
+  const initial = type("bj").candidates;
+  const slot = 1;
+  const chosen = initial[slot]!;
+  expect(initial[0]).not.toBe(chosen);
+  expect(controller.snapshot().learning).toEqual({ enabled: true, size: 0 });
+  for (let round = 0; round < 2; round += 1) {
+    const candidates = round === 0 ? initial : type("bj").candidates;
+    const index = candidates.indexOf(chosen);
+    expect(controller.feedKey(key(String(index + 1)), ctx)).toEqual({ handled: true, commit: chosen });
+  }
+  expect(learning.size).toBeGreaterThan(0);
+  expect(type("bj").candidates[0]).toBe(chosen);
+  controller.reset();
+  learning.clear();
+  expect(type("bj").candidates).toEqual(initial);
 });
