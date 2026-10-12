@@ -63,7 +63,16 @@ async function adapterFixture(observeBinding?: ObserveDingTalkBinding) {
   const groups: unknown[] = [];
   // Every OpenAPI call is intercepted; unexpected calls fail locally.
   const api = new DingTalkOpenApi(async () => { throw new Error("Unexpected network request"); });
-  api.sendDirect = async input => { client.order.push("reply"); direct.push(input); return "receipt"; };
+  // Binding hints are outbound replies. With a built-in card template they
+  // must use the card API, not oToMessages/batchSend.
+  api.sendFinalizedCard = async input => {
+    client.order.push("reply");
+    const text = input.presentation.kind === "text" ? input.presentation.text : input.presentation.body;
+    const format = input.presentation.kind === "text" ? input.presentation.format : "markdown" as const;
+    direct.push({ senderId: input.senderId, message: { format, text }, templateId: input.templateId });
+    return input.responseId;
+  };
+  api.sendDirect = async () => { throw new Error("oToMessages/batchSend is not used when a card template applies"); };
   api.sendGroup = async input => { groups.push(input); return "receipt"; };
   const options: DingTalkAdapterOptions = {
     credentials: { getDingTalkSecret: () => ({ value: "synthetic-secret", generation: 1 }) },
@@ -208,7 +217,7 @@ describe("DingTalk binding Stream intake", () => {
 
   test("reply failure stays silent after durable ACK; ordinary messages keep the original path", async () => {
     const f = await adapterFixture(async () => "observed");
-    f.api.sendDirect = async () => { throw new Error(`provider failure ${CODE}`); };
+    f.api.sendFinalizedCard = async () => { throw new Error(`provider failure ${CODE}`); };
     await f.client.receive();
     expect(f.client.acks).toHaveLength(1);
     await f.client.receive({ text: { content: "hello" } });

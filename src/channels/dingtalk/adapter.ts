@@ -125,7 +125,11 @@ export interface DingTalkAdapterOptions {
   messageFileFetcher?: MessageFileFetcher;
   now?: () => number;
   onHealth?: HealthSink;
-  /** Enable only after the configured template has been published and verified. */
+  /**
+   * Advertise finalized result cards and feedback actions after the template
+   * has been published and verified. This flag does not choose the outbound
+   * transport: a resolved card template always uses sendFinalizedCard.
+   */
   finalizedCardsEnabled?: boolean;
   // Local markdown image references are only read and uploaded while their
   // realpath stays inside one of these roots; every other reference stays
@@ -1065,6 +1069,84 @@ export class DingTalkAdapter implements ChannelAdapter {
   async send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
     const state = this.#activeState(target.connectionId);
     this.#assertExpectedBot(target, state);
+    // Dispatcher claimed outbound, binding hints, acknowledgements, and any
+    // other ChannelAdapter.send caller share this entry. A resolved template
+    // (explicit id or DingTalk built-in) is delivered only as a card.
+    if (effectiveStreamingCardTemplateId(state.connection) !== null) {
+      return await this.sendFinalized({
+        target,
+        idempotencyKey: plainOutboundCardKey(target, message),
+        replyToMessageId: target.inboundTransportEventId,
+        presentation: { kind: "text", format: message.format, text: message.text },
+      });
+    }
+    return await this.#sendSampleMessage(target, state, message);
+  }
+
+  async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
+    const state = this.#activeState(input.target.connectionId);
+    this.#assertExpectedBot(input.target, state);
+    const templateId = input.presentation.kind === "result_card"
+      ? effectiveCodingCardTemplateId(state.connection)
+      : effectiveStreamingCardTemplateId(state.connection);
+    if (templateId === null) {
+      // No card template resolves at all. sampleText / sampleMarkdown is the
+      // only remaining delivery path; see #sendSampleMessage.
+      return await this.#sendSampleMessage(
+        input.target,
+        state,
+        sampleOutbound(input.presentation),
+      );
+    }
+    const accessToken = await this.#accessToken(input.target.connectionId, state);
+    this.#assertExpectedBot(input.target, state);
+    const presentation = await this.#withUploadedAttachments(
+      input.target.connectionId,
+      state,
+      accessToken,
+      input.presentation,
+    );
+    this.#assertExpectedBot(input.target, state);
+    try {
+      const providerMessageId = await this.#openApi.sendFinalizedCard({
+        accessToken,
+        robotCode: state.connection.robotCode,
+        conversationId: input.target.conversationId,
+        conversationKind: input.target.conversationKind,
+        senderId: input.target.senderId,
+        responseId: input.idempotencyKey,
+        templateId,
+        contentKey: state.connection.streamingCardContentKey,
+        presentation,
+        attachments: presentation.kind === "result_card"
+          ? presentation.attachments ?? []
+          : [],
+      });
+      return { providerMessageId, mode: "proactive" };
+    } catch (error) {
+      // Card failure stays on the card API. sampleText / oToMessages/batchSend
+      // is not a fallback, including chatbotId.notAllow.sendOTO on the text port.
+      throw new ChannelSendError(
+        error instanceof DingTalkDeliveryError ? error.classification : "transient",
+        this.#redactError(error, state, [accessToken]),
+      );
+    }
+  }
+
+  /**
+   * sampleText / sampleMarkdown proactive send.
+   *
+   * Direct chats post `/v1.0/robot/oToMessages/batchSend`. Group chats post
+   * `/v1.0/robot/groupMessages/send`. DingTalk connections resolve either a
+   * configured template or a built-in one, so this path is not used for them.
+   * It remains for a connection whose effective card template is null.
+   * Callers that already have a template must not land here after a card error.
+   */
+  async #sendSampleMessage(
+    target: MessageTarget,
+    state: ConnectionState,
+    message: OutboundMessage,
+  ): Promise<SendReceipt> {
     // The short-lived sessionWebhook has no stable-key delivery contract, so
     // it is validated during normalization but deliberately not retained or
     // used. Proactive delivery is durable and at-least-once: Runtime work is
@@ -1096,70 +1178,6 @@ export class DingTalkAdapter implements ChannelAdapter {
         detail,
         error instanceof DingTalkDeliveryError && error.message.includes("chatbotId.notAllow.sendOTO")
           ? "dingtalk_oto_not_allowed" : undefined,
-      );
-    }
-  }
-
-  async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
-    const state = this.#activeState(input.target.connectionId);
-    this.#assertExpectedBot(input.target, state);
-    const templateId = input.presentation.kind === "result_card"
-      ? effectiveCodingCardTemplateId(state.connection)
-      : effectiveStreamingCardTemplateId(state.connection);
-    const preferText =
-      templateId === null ||
-      !this.#finalizedCardsEnabled;
-    if (preferText) {
-      // The text fallback has no card media surface; keep the original body
-      // (including image references) and skip uploads entirely.
-      const message = input.presentation.kind === "text"
-        ? { format: input.presentation.format, text: input.presentation.text }
-        : {
-            format: "markdown" as const,
-            text: `## ${input.presentation.title}\n\n${input.presentation.body}`,
-          };
-      try {
-        return await this.send(input.target, message);
-      } catch (error) {
-        if (
-          templateId === null ||
-          !(error instanceof ChannelSendError) ||
-          error.classification !== "permanent"
-        ) throw error;
-      }
-    }
-    if (templateId === null) {
-      throw new ChannelSendError("permanent", "DingTalk card template is not configured");
-    }
-    const accessToken = await this.#accessToken(input.target.connectionId, state);
-    this.#assertExpectedBot(input.target, state);
-    const presentation = await this.#withUploadedAttachments(
-      input.target.connectionId,
-      state,
-      accessToken,
-      input.presentation,
-    );
-    this.#assertExpectedBot(input.target, state);
-    try {
-      const providerMessageId = await this.#openApi.sendFinalizedCard({
-        accessToken,
-        robotCode: state.connection.robotCode,
-        conversationId: input.target.conversationId,
-        conversationKind: input.target.conversationKind,
-        senderId: input.target.senderId,
-        responseId: input.idempotencyKey,
-        templateId,
-        contentKey: state.connection.streamingCardContentKey,
-        presentation,
-        attachments: presentation.kind === "result_card"
-          ? presentation.attachments ?? []
-          : [],
-      });
-      return { providerMessageId, mode: "proactive" };
-    } catch (error) {
-      throw new ChannelSendError(
-        error instanceof DingTalkDeliveryError ? error.classification : "transient",
-        this.#redactError(error, state, [accessToken]),
       );
     }
   }
@@ -1461,6 +1479,33 @@ export class DingTalkAdapter implements ChannelAdapter {
 
 function templateDigest(templateId: string, contentKey: string): string {
   return `sha256:${createHash("sha256").update(`${templateId}\0${contentKey}`).digest("hex")}`;
+}
+
+function sampleOutbound(presentation: FinalizedPresentation): OutboundMessage {
+  if (presentation.kind === "text") {
+    return { format: presentation.format, text: presentation.text };
+  }
+  return {
+    format: "markdown",
+    text: `## ${presentation.title}\n\n${presentation.body}`,
+  };
+}
+
+// Stable across retries of the same plain outbound so DingTalk updates one
+// card (outTrackId) instead of opening a second sampleText message.
+function plainOutboundCardKey(target: MessageTarget, message: OutboundMessage): string {
+  const digest = createHash("sha256").update(JSON.stringify([
+    "dingtalk-plain-card",
+    target.connectionId,
+    target.conversationId,
+    target.conversationKind,
+    target.senderId,
+    target.inboundTransportEventId,
+    message.format,
+    message.text,
+    message.audience ?? "",
+  ])).digest("hex");
+  return `plain:${digest.slice(0, 58)}`;
 }
 
 // Compile-time conformance check for the official SDK shape. Keeping this in
