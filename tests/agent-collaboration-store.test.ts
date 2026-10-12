@@ -315,3 +315,13 @@ describe("agent collaboration store", () => {
 });
 
 function randomLike(): string { return "00000000-0000-4000-8000-000000000000"; }
+
+test("unlimited call deadline survives persistence without becoming an expired deadline", () => {
+  const f = fixture();
+  const {record} = f.call({deadlineAt: null});
+  expect(record.deadlineAt).toBeNull();
+  f.control.close();
+  const reopened = PersonalControlStore.open(f.path, {isUserEnabled: () => true});
+  stores.push(reopened);
+  expect(reopened.collaboration().get(A, record.callId)!.deadlineAt).toBeNull();
+});

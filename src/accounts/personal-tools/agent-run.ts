@@ -120,7 +120,7 @@ export interface PersonalAgentRun {
   /** The self-context inputs behind the injected section; `describe` re-derives ownership and source from the live request. */
   self?: SelfContextInput;
   input: GenericRunInput;
-  maxWallSeconds: number;
+  maxWallSeconds: number | null;
   privateRoute?: PrivateModelRoute | null;
 }
 
@@ -188,7 +188,7 @@ export function buildPersonalAgentRun(options: {
   const workspaceId = `personal-${options.requestId}`;
   const workspaceRoot = join(options.paths.resourceWorkspacesDir, "personal", options.requestId);
   if (options.adminWorkspace !== false) mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 });
-  const maxWallSeconds = definition.limits.maxTaskRuntimeSeconds ?? 300;
+  const maxWallSeconds = definition.limits.maxTaskRuntimeSeconds;
   let modelId = definition.modelId;
   let privateRoute: PrivateModelRoute | null = null;
   if (options.adminWorkspace === false) ({ modelId, privateRoute } = resolveDispatchModel(options.paths, options.agent.ownerAccountId, definition.modelId));
@@ -230,7 +230,7 @@ export function buildPersonalAgentRun(options: {
       knowloomKbs: definition.knowloomKbs,
       webAccessEnabled: readSettings(options.paths).webAccessEnabled,
       message: options.message,
-      limits: { max_wall_seconds: maxWallSeconds },
+      limits: maxWallSeconds === null ? {} : { max_wall_seconds: maxWallSeconds },
       intentMode: "fast",
     },
   };

@@ -185,7 +185,7 @@ interface Tracked {
   knowledge?: PersonalKnowledgeLease;
   knowledgeClosing?: Promise<void>;
   userId: string; requestId: string; clientRequestId: string;
-  claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number;
+  claim: PersonalRuntimeClaim; connection: object; maxWallSeconds: number | null;
   runtimeRunId: string | null; ref: string | null; hook: GeneralPersonalToolsRequest | null;
   /** Executor mode: the link's opaque run handle (the executor never sees the admissionRef). */
   runRef: string | null;
@@ -208,7 +208,7 @@ interface Tracked {
   /** The first run input; a reply re-submits it with the answer as the message. */
   input: GenericRunInput | null;
   /** Deadline served to the hook for the current execution; refreshed from the reply time on every resume. */
-  deadlineAt: number;
+  deadlineAt: number | null;
   /** The Runtime run is parked on a question (`waiting_user`) and awaits the owner's reply. Nothing is retired. */
   waitingForInput: boolean;
   /** The Runtime's suspension text while parked; cleared on reply and finish. */
@@ -479,7 +479,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #pluginBootstrap: BuiltinBootstrapResult[] = [];
   readonly #nativeCliOwner: string | null | (() => string | null);
   readonly #nativeCliMultiUser: boolean;
-  readonly #nativeCli: { execute(input: { userId: string; cli: string; bindingId?: string; preparation?: {sessionId:string;preparationId:string}; argv: readonly string[]; signal: AbortSignal; deadlineAt: number; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
+  readonly #nativeCli: { execute(input: { userId: string; cli: string; bindingId?: string; preparation?: {sessionId:string;preparationId:string}; argv: readonly string[]; signal: AbortSignal; deadlineAt: number | null; runTag: string; runScope: PersonalRunScope }): Promise<NativeCliOutcome>; reconcile(): Promise<void> } | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
@@ -1123,7 +1123,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number; requestId?: string; teamContext?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1169,7 +1169,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -1197,8 +1197,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const tracked: Tracked = {
       target: target === "required" ? null : target,
       userId, requestId: request.requestId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
-      maxWallSeconds: 300, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      input: null, deadlineAt: 0, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
+      maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
+      input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, projector: new RunTraceProjector(this.#traceMasks),
       deadlineCapAt: options?.deadlineCapAt ?? null,
@@ -1231,7 +1231,7 @@ export class PersonalToolsService implements PersonalHttpService {
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds;
       if (tracked.deadlineCapAt !== null) {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
-        tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
+        tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
       } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self ?? null;
       this.#note(ids, "run.prepared", "运行输入已准备", {
@@ -1367,7 +1367,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const wire = { ...rest, runRound: tracked.runRound };
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(tracked.userId, tracked.requestId);
-      tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
+      tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if ((input.knowloomKbs?.length ?? 0) > 0) {
         const prepare = this.#execution?.knowledge;
         if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
@@ -1854,7 +1854,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     if (tracked.final !== null || this.#revoked(tracked)) throw new Error("personal_tools_unavailable");
     const request = this.#store.readRequest(tracked.userId, tracked.requestId);
-    tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
+    tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
     const admissionRef = await this.#bind(tracked, { runtimeRunId: run.runId, executionRunId: run.taskId });
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
@@ -2204,8 +2204,8 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.replies += 1;
       this.#note(tracked, "task.reply", `收到你的回复（第 ${tracked.replies} 次）`, { text: answer });
       tracked.waitingForInput = false; tracked.question = null; // Synchronously: a second reply sees a running task and conflicts.
-      tracked.deadlineAt = Date.now() + tracked.maxWallSeconds * 1000;
-      if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt, tracked.deadlineCapAt);
+      tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
+      if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
       const { attachments: _initialImages, ...base } = tracked.input;
       void this.#execute(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);

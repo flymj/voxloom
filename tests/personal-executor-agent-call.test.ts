@@ -202,6 +202,7 @@ test("a) A calls B through the executor; B answers; A's next turn sees the resul
   expect(f.upstream.seen.ALPHA.results[0]).toContain("completed");
   const [call] = f.calls(aId);
   expect(call).toMatchObject({ state: "completed", resultText: "B-RESULT-TEXT", depth: 1, targetAgentId: f.agents.BETA.agentId });
+  expect(call!.deadlineAt).toBeNull();
   const bId = call!.childRequestId!;
   const b = await f.until(bId, v => v.status === "completed");
   expect(b.request.source.provider).toBe("agent");

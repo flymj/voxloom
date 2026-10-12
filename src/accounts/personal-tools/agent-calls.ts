@@ -28,7 +28,7 @@ export interface CallableAgent {
 }
 /** Outbound side for remote (A2A) Agents. Implementations record every state change in the store and call back through `wake`. */
 export interface RemoteAgentCalls {
-  start(input: { userId: string; callId: string; target: { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }; message: string; deadlineAt: number;
+  start(input: { userId: string; callId: string; target: { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }; message: string; deadlineAt: number | null;
     attachments?: RemoteAttachment[] }): Promise<void>;
   sendInput(callId: string, message: string, attachments?: RemoteAttachment[]): Promise<void>;
   cancel(callId: string): Promise<void>;
@@ -75,7 +75,7 @@ export interface AgentCallCoordinatorOptions {
   callableAgents: (userId: string, parent: AgentCallParentIdentity) => CallableAgent[];
   /** The administrator's global limits (settings `agentCallLimits`), read on every call so a settings change applies at once. Absent: the defaults. */
   globalLimits?: () => { maxChildrenPerTask: number; maxDepth: number };
-  startChild(input: { userId: string; parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number }; callId: string; target: AgentKey; message: string;
+  startChild(input: { userId: string; parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number | null }; callId: string; target: AgentKey; message: string;
     /** Pre-assigned id the child task must be admitted under (so input grants exist before it runs). */ requestId: string }): Promise<{ childRequestId: string }>;
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
   cancelChild(userId: string, childRequestId: string): Promise<void>;
@@ -88,7 +88,7 @@ export interface AgentCallCoordinatorOptions {
 export interface AgentCallParentIdentity { agent: AgentKey; team: TeamSnapshot | null; role: TeamRole | null }
 export interface AgentCallParent extends AgentCallParentIdentity {
   userId: string; requestId: string;
-  deadlineAt: () => number; runRound: () => number; isLive: () => boolean;
+  deadlineAt: () => number | null; runRound: () => number; isLive: () => boolean;
 }
 /** The member entry of the frozen team that this directory row stands for, when the row's current revision no longer matches it. */
 function changedMember(team: TeamSnapshot | null, agent: CallableAgent): boolean {
@@ -343,7 +343,7 @@ export class AgentCallCoordinator {
     } catch { /* the call result stays as recorded; artifacts are then simply not listed */ }
   }
 
-  #callInput(parent: AgentCallParent, target: AgentKey, chainId: string, depth: number, path: string[], deadlineAt: number, toolCallId: string, remote = false) {
+  #callInput(parent: AgentCallParent, target: AgentKey, chainId: string, depth: number, path: string[], deadlineAt: number | null, toolCallId: string, remote = false) {
     return { userId: parent.userId, parentRequestId: parent.requestId, parentToolCallId: toolCallId, callerOwnerAccountId: parent.agent.ownerAccountId,
       callerAgentId: parent.agent.agentId, target, chainId, depth, path, deadlineAt, now: this.#now(), ...(remote ? { childKind: "a2a" as const } : {}) };
   }
@@ -376,7 +376,7 @@ export class AgentCallCoordinator {
     if (settled(record.state)) return this.#status(record);
     const requested = Math.min(waitSeconds ?? AGENT_CALL_LIMITS.defaultWaitSeconds, AGENT_CALL_LIMITS.maxWaitSeconds) * 1000;
     // The parent's own clock wins: a wait never outlives the task that is blocked on it.
-    const bound = Math.min(requested, Math.max(0, parent.deadlineAt() - this.#now() - DEADLINE_MARGIN_MS));
+    const bound = Math.min(requested, Math.max(0, (parent.deadlineAt() ?? Infinity) - this.#now() - DEADLINE_MARGIN_MS));
     if (bound <= 0) return this.#status(record, true);
     const started = this.#now();
     const waiter = this.#guard(() => this.#o.store.createWaiter({ callId: record.callId, parentRequestId: parent.requestId, parentRunRound: parent.runRound(),

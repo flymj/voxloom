@@ -26,7 +26,7 @@ export interface MachineCapabilityRun {
   runRef: string;
   personal: unknown | null;
   machinesEnabled: boolean;
-  deadlineAt: number;
+  deadlineAt: number | null;
   final: boolean;
   cancelled: boolean;
   machineBinding: inProcess.HostCapabilityBinding | null;
@@ -82,7 +82,7 @@ export function createMachineCapabilityProvider(options: MachineCapabilityOption
         throw refusal("machine_unavailable");
       }
       if (record.cancelled) throw refusal("machine_cancelled");
-      if (record.deadlineAt <= Date.now()) throw refusal("machine_timed_out");
+      if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw refusal("machine_timed_out");
       const invocation = machineInvocationSchema.safeParse({ operation, args });
       if (!invocation.success) throw refusal("machine_invalid_input");
       if (!record.machineBinding.grants.some(grant => grant.provider_id === MACHINE_PROVIDER_ID && grant.operations.includes(operation))) throw refusal("machine_unavailable");
