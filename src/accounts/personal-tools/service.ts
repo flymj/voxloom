@@ -20,6 +20,7 @@ import {
 } from "@aerie/agent-core/general-personal-tools";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
+import { dispatchNeverReachedExecutor } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import type { AgentTeam } from "../../domain.ts";
@@ -45,6 +46,7 @@ import { ParentEventSink } from "./run-events/parent-sink.ts";
 import { RunEventProducer } from "./run-events/producer.ts";
 import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
+import type { UserRunEvent } from "./run-events/model.ts";
 import { generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
@@ -197,6 +199,9 @@ interface Tracked {
   pluginPreparation?: PluginPreparationFact;
   runtimeClosureProven?: boolean;
   executionAttempted?: boolean;
+  /** Model-output ids already shown in this round / in earlier rounds. The Runtime replays earlier turns when a parked run resumes. */
+  outputsThisRound?: Set<string>;
+  outputsEarlier?: Set<string>;
   /** Original owner only; retained after business retirement until positive closure and reference release. */
   ownerLink?: PersonalExecutorLink;
   /** Test-only in-process owner and exact execution settlement, never a newly resolved host. */
@@ -1557,7 +1562,14 @@ export class PersonalToolsService implements PersonalHttpService {
         } : null,
       });
       tracked.dispatching = dispatch.then(() => undefined, () => undefined);
-      const started = await dispatch;
+      let started: Awaited<typeof dispatch>;
+      try { started = await dispatch; }
+      catch (error) {
+        // Refused or revoked while the executor was still preparing: no run was ever dispatched, so there is nothing whose
+        // closure could be observed. Without this the slot would stay cleanup_pending (no runRef to await) until a restart.
+        if (dispatchNeverReachedExecutor(error)) tracked.executionAttempted = false;
+        throw error;
+      }
       tracked.runRef = started.runRef; tracked.runtimeRunId ??= started.runtimeRunId;
       this.#byRunRef.set(started.runRef, tracked);
       this.#note(tracked, "run.dispatched", "执行服务已开始运行", { run_id: started.runtimeRunId });
@@ -1584,6 +1596,8 @@ export class PersonalToolsService implements PersonalHttpService {
   #openRunRound(tracked: Tracked): void {
     this.#eventBatch.delete(tracked.requestId);
     this.#applyingBatch.delete(tracked.requestId);
+    if (tracked.outputsThisRound !== undefined) { tracked.outputsEarlier ??= new Set(); for (const id of tracked.outputsThisRound) tracked.outputsEarlier.add(id); }
+    tracked.outputsThisRound = new Set();
     const sink = new ParentEventSink({ log: this.#runEventLog, taskId: tracked.requestId, userId: tracked.userId, isTerminal: () => tracked.final !== null });
     const checkpoint = tracked.producer?.checkpoint() ?? null;
     const producer = new RunEventProducer({
@@ -1599,13 +1613,28 @@ export class PersonalToolsService implements PersonalHttpService {
     void this.#drainProducer(tracked);
   }
 
+  /**
+   * A resumed run replays the Runtime events of its earlier turns (same output ids). Showing them again would put the
+   * previous turn's text back in front of the user after the question that replaced it, so body events of an output
+   * already shown in an earlier round are dropped. Stage events stay: they only clear the live text.
+   */
+  #freshEvents(tracked: Tracked, events: UserRunEvent[]): UserRunEvent[] {
+    return events.filter((event) => {
+      if (!event.kind.startsWith("body.")) return true;
+      const id = (event as { outputId: string }).outputId;
+      if (tracked.outputsEarlier?.has(id)) return false;
+      (tracked.outputsThisRound ??= new Set()).add(id);
+      return true;
+    });
+  }
+
   #pushOutput(tracked: Tracked, event: RuntimeOutputEvent): void {
-    try { tracked.producer?.push(projectOutputEvent(event)); }
+    try { tracked.producer?.push(this.#freshEvents(tracked, projectOutputEvent(event))); }
     catch { this.#lostEvents(tracked); }
   }
 
   #pushEnvelope(tracked: Tracked, envelope: Record<string, unknown>): void {
-    try { tracked.producer?.push(projectRunEnvelope(envelope)); }
+    try { tracked.producer?.push(this.#freshEvents(tracked, projectRunEnvelope(envelope))); }
     catch { this.#lostEvents(tracked); }
   }
 
@@ -1619,7 +1648,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const parsed = parseRunUserEventsEnvelope(envelope);
     if (parsed === null || parsed.taskId !== tracked.requestId || parsed.runRound !== tracked.runRound) return;
     // The executor is an output source. Only the parent owns task status, questions and terminal authority.
-    tracked.producer?.push(parsed.events.filter(event => event.kind === "stage" || event.kind.startsWith("body.")));
+    tracked.producer?.push(this.#freshEvents(tracked, parsed.events.filter(event => event.kind === "stage" || event.kind.startsWith("body."))));
   }
 
   /** One drain at a time per task. A failed write leaves the batch unacked and is retried up to three times. */
