@@ -1,7 +1,9 @@
 import type { VoxLoomPaths } from "../config/paths.ts";
 import {
+  MAX_KNOWLEDGE_SOURCES,
   MAX_MCP_SERVERS,
   MCP_SERVER_ID_PATTERN,
+  normalizeKnowledgeSourceUrl,
   readSettings,
   writeSettings,
   type McpServerConfig,
@@ -36,6 +38,9 @@ export interface McpListedServer {
   headerNames: string[];
   timeoutMs: number;
   readOnly: boolean;
+  /** `knowloom`: a KnowLoom knowledge source, reached through the knowledge scope rather than mounted into runs. */
+  profile?: "knowloom";
+  migratedFrom?: "knowledgeSources";
   tools?: McpServerConfig["tools"];
   credentialConfigured: boolean;
   createdAt: string;
@@ -92,6 +97,8 @@ function describe(config: McpServerConfig, store: CredentialStore): McpListedSer
     headerNames: Object.keys(config.headers ?? {}),
     timeoutMs: config.timeoutMs,
     readOnly: config.readOnly,
+    ...(config.profile === undefined ? {} : { profile: config.profile }),
+    ...(config.migratedFrom === undefined ? {} : { migratedFrom: config.migratedFrom }),
     ...(config.tools === undefined ? {} : { tools: config.tools }),
     credentialConfigured: store.getMcpCredential(config.serverId) !== null,
     createdAt: config.createdAt,
@@ -112,6 +119,8 @@ export interface AddMcpServerInput {
   timeoutMs?: number | undefined;
   readOnly?: boolean | undefined;
   tools?: McpServerInput["tools"] | undefined;
+  /** `knowloom` registers a KnowLoom knowledge source: bearer auth, read-only, URL ending in /mcp. */
+  profile?: "knowloom" | undefined;
   /** Bearer token to store with the server (kind `bearer` only). */
   bearerToken?: string | undefined;
 }
@@ -122,8 +131,19 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
   if (servers.some((item) => item.serverId === input.serverId)) {
     throw new McpServerError("already_exists", "MCP server id already exists; remove it first to change its configuration.");
   }
-  if (servers.length >= MAX_MCP_SERVERS) throw new McpServerError("limit_reached", "Too many MCP servers.");
-  const auth = input.auth ?? { kind: "none" as const };
+  const sameKind = servers.filter((item) => (item.profile === "knowloom") === (input.profile === "knowloom")).length;
+  if (sameKind >= (input.profile === "knowloom" ? MAX_KNOWLEDGE_SOURCES : MAX_MCP_SERVERS)) {
+    throw new McpServerError("limit_reached", input.profile === "knowloom" ? "Too many knowledge sources." : "Too many MCP servers.");
+  }
+  if (input.profile === "knowloom") {
+    if (input.auth !== undefined && input.auth.kind !== "bearer") {
+      throw new McpServerError("invalid_request", "A knowloom MCP server uses bearer authentication.");
+    }
+    if (input.readOnly === false || input.tools !== undefined || (input.headers !== undefined && Object.keys(input.headers).length > 0)) {
+      throw new McpServerError("invalid_request", "A knowloom MCP server is read-only and takes no tool policy or extra headers.");
+    }
+  }
+  const auth = input.auth ?? (input.profile === "knowloom" ? { kind: "bearer" as const } : { kind: "none" as const });
   if (input.bearerToken !== undefined && auth.kind !== "bearer") {
     throw new McpServerError("invalid_request", "A bearer token only applies to --auth bearer.");
   }
@@ -137,8 +157,16 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
     ...(input.tools === undefined ? {} : { tools: input.tools }),
+    ...(input.profile === undefined ? {} : { profile: input.profile }),
     createdAt: new Date().toISOString(),
   };
+  if (input.profile === "knowloom") {
+    try {
+      candidate.url = normalizeKnowledgeSourceUrl(input.url);
+    } catch (error) {
+      throw new McpServerError("invalid_request", (error as Error).message);
+    }
+  }
   const credential: McpCredential | null = input.bearerToken === undefined
     ? null
     : { kind: "bearer", accessToken: input.bearerToken };

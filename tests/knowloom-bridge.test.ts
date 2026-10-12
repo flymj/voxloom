@@ -234,3 +234,74 @@ test("sends a bearer token when authorization is configured", async () => {
   await bridge.listKbs();
   expect(server.calls[0]!.headers.authorization).toBe("Bearer tenant-secret-token-value-32chars!");
 });
+
+function initializedThen(onCall: (payload: { id?: number; method: string }) => ReturnType<FetchLike>): FetchLike {
+  return async (_url, init) => {
+    const payload = JSON.parse(init.body) as { id?: number; method: string };
+    if (payload.method === "initialize") return jsonResponse({ jsonrpc: "2.0", id: payload.id, result: { serverInfo: { name: "knowloom", version: "1" } } });
+    if (payload.id === undefined) return { ok: true, status: 202, headers: { get: () => null }, text: async () => "" };
+    return onCall(payload);
+  };
+}
+
+test("keeps the bridge's error vocabulary on top of the generic client", async () => {
+  const rpcError = new KnowLoomBridge({
+    endpoint: "http://127.0.0.1:8100/mcp/",
+    fetchFn: initializedThen(async (payload) => jsonResponse({ jsonrpc: "2.0", id: payload.id, error: { code: -32000, message: "kb is locked" } })),
+  });
+  await expect(rpcError.query({ question: "q", kb: "kb" })).rejects.toThrow("KnowLoom MCP tools/call failed: kb is locked");
+  const refused = new KnowLoomBridge({
+    endpoint: "http://127.0.0.1:8100/mcp/",
+    authorization: "tenant-secret-token-value-32chars!",
+    fetchFn: async () => ({ ok: false, status: 401, headers: { get: () => null }, text: async () => "denied" }),
+  });
+  await expect(refused.listKbs()).rejects.toThrow("KnowLoom MCP endpoint answered status 401");
+  const down = new KnowLoomBridge({
+    endpoint: "http://127.0.0.1:8100/mcp/",
+    authorization: "tenant-secret-token-value-32chars!",
+    fetchFn: async () => {
+      throw new Error("connect refused for Bearer tenant-secret-token-value-32chars!");
+    },
+  });
+  const status = await down.status();
+  expect(status.reachable).toBe(false);
+  expect(status.detail).toContain("KnowLoom MCP endpoint is unreachable: connect refused");
+  expect(status.detail).not.toContain("tenant-secret-token-value-32chars!");
+  const empty = new KnowLoomBridge({
+    endpoint: "http://127.0.0.1:8100/mcp/",
+    fetchFn: initializedThen(async (payload) => jsonResponse({ jsonrpc: "2.0", id: payload.id, result: { content: [] } })),
+  });
+  await expect(empty.listKbs()).rejects.toThrow("KnowLoom tool returned no text content");
+  const invalid = new KnowLoomBridge({ endpoint: "not a url", fetchFn: fakeMcpServer().fetchFn });
+  expect((await invalid.status()).reachable).toBe(false);
+});
+
+test("tool errors keep their full multi-line text; SSE bodies without a content type are understood", async () => {
+  const text = `KB not found: nope\n${"detail ".repeat(100)}`;
+  const failing = new KnowLoomBridge({
+    endpoint: "http://127.0.0.1:8100/mcp/",
+    fetchFn: initializedThen(async (payload) => jsonResponse({ jsonrpc: "2.0", id: payload.id, result: { isError: true, content: [{ type: "text", text }] } })),
+  });
+  await expect(failing.query({ question: "q", kb: "nope" })).rejects.toThrow(text);
+  const sse = new KnowLoomBridge({
+    endpoint: "http://127.0.0.1:8100/mcp/",
+    fetchFn: initializedThen(async (payload) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: payload.id, result: { content: [{ type: "text", text: "streamed" }] } })}\n\n`,
+    })),
+  });
+  expect(await sse.query({ question: "q", kb: "kb" })).toBe("streamed");
+});
+
+test("redirects only fail credentialed requests", async () => {
+  const seen: Array<string | undefined> = [];
+  const fetchFn: FetchLike = async (_url, init) => {
+    seen.push(init.redirect);
+    return { ok: false, status: 500, headers: { get: () => null }, text: async () => "" };
+  };
+  await new KnowLoomBridge({ endpoint: "http://127.0.0.1:8100/mcp/", fetchFn }).status();
+  await new KnowLoomBridge({ endpoint: "http://127.0.0.1:8100/mcp/", authorization: "tenant-secret-token-value-32chars!", fetchFn }).status();
+  expect(seen).toEqual(["follow", "error"]);
+});

@@ -1,13 +1,16 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
 
-// Streamable-HTTP MCP client for a locally running `knowloom mcp serve`
-// daemon. KnowLoom serves stateless JSON responses, so each JSON-RPC call is
-// one POST; the session header is still echoed for stateful servers.
-const MCP_PROTOCOL_VERSION = "2025-06-18";
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+import { MCP_RESPONSE_TOO_LARGE, McpClient, McpError, type McpFetch, type McpTool } from "../mcp/client.ts";
+
+// KnowLoom-specific wrapper over the generic MCP client (src/mcp/client.ts): it
+// owns argument validation, the kb-table parser and the error vocabulary the
+// console and tests pin; transport, handshake, session and parsing live in
+// McpClient. KnowLoom serves stateless JSON, so the session header is simply
+// not issued; a stateful server's is still echoed by the client.
 const KNOWN_QUERY_MODES = new Set(["fast", "answer", "deep", "research"]);
+const BRIDGE_CLIENT_INFO = { name: "voxloom", version: "0.1.4" } as const;
+const BRIDGE_TIMEOUT_MS = 60_000;
 
 export type FetchLike = (
   url: string,
@@ -77,30 +80,35 @@ export interface KnowLoomDiscovery {
   tools: KnowLoomToolDescriptor[];
 }
 
-type KnowLoomInitialization = Omit<KnowLoomDiscovery, "tools"> & { serverName: string; serverVersion: string };
-
-interface JsonRpcEnvelope {
-  jsonrpc?: string;
-  id?: number | string | null;
-  result?: unknown;
-  error?: { code?: number; message?: string };
+/** Callers and tests may inject a minimal `fetch` that answers `{ ok, status, headers.get, text() }`. */
+export function adaptFetchLike(fetchLike: FetchLike): McpFetch {
+  return async (url, init) => {
+    const response = await fetchLike(url, {
+      method: String(init.method ?? "POST"),
+      headers: init.headers as Record<string, string>,
+      body: String(init.body ?? ""),
+      ...(init.signal === null || init.signal === undefined ? {} : { signal: init.signal }),
+      ...(init.redirect === undefined ? {} : { redirect: init.redirect }),
+    });
+    const text = await response.text();
+    const headers = new Headers();
+    for (const name of ["mcp-session-id", "content-type", "www-authenticate"]) {
+      const value = response.headers.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+    if (!headers.has("content-type")) {
+      // A bare fetch double has no content type: recognise a JSON body or SSE frames from the payload.
+      const body = text.trimStart();
+      if (body.startsWith("{")) headers.set("content-type", "application/json");
+      else if (/^\s*data:/mu.test(text)) headers.set("content-type", "text/event-stream");
+    }
+    const nullBody = response.status === 204 || response.status === 205 || response.status === 304;
+    return new Response(nullBody ? null : text, { status: response.status, headers });
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-// json_response=True answers plain JSON; a stateful server may answer SSE.
-function parseRpcBody(body: string): JsonRpcEnvelope {
-  const text = body.trim();
-  if (text.startsWith("{")) return JSON.parse(text) as JsonRpcEnvelope;
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("data:")) {
-      return JSON.parse(trimmed.slice("data:".length).trim()) as JsonRpcEnvelope;
-    }
-  }
-  throw new Error("KnowLoom MCP returned an unrecognized response body");
 }
 
 function markdownCell(value: string): string {
@@ -133,18 +141,35 @@ export function parseKbTable(markdown: string): KnowLoomKb[] {
   return rows;
 }
 
-function textContent(result: unknown): string {
-  if (!isRecord(result)) throw new Error("KnowLoom tool returned an invalid result");
-  const content = result.content;
-  if (!Array.isArray(content)) {
-    throw new Error("KnowLoom tool returned no content");
+/** Legacy error vocabulary of the bridge, derived from the typed client error. */
+function bridgeError(error: unknown): Error {
+  if (!(error instanceof McpError)) return error instanceof Error ? error : new Error(String(error));
+  if (error.status !== undefined) return new Error(`KnowLoom MCP endpoint answered status ${error.status}`);
+  switch (error.code) {
+    case "unreachable":
+      return new Error(`KnowLoom MCP endpoint is unreachable: ${error.details.detail ?? error.message}`);
+    case "protocol_error":
+      return error.details.method === undefined
+        ? new Error(`KnowLoom MCP endpoint is unreachable: ${error.message}`)
+        : new Error(`KnowLoom MCP ${error.details.method} failed: ${error.message}`);
+    case "tool_error":
+      return new Error(error.message);
+    case "invalid_response":
+      if (error.message === MCP_RESPONSE_TOO_LARGE) return new Error("KnowLoom MCP response exceeds the size limit");
+      if (error.message === "MCP tools/call returned an unexpected shape") return new Error("KnowLoom tool returned no content");
+      return new Error(`KnowLoom MCP response is invalid: ${error.message}`);
+    default:
+      return new Error(error.message);
   }
-  const parts = content
-    .filter((item): item is Record<string, unknown> => isRecord(item))
-    .filter((item) => item.type === "text")
-    .map((item) => String(item.text ?? ""));
-  if (parts.length === 0) throw new Error("KnowLoom tool returned no text content");
-  return parts.join("\n");
+}
+
+function descriptor(tool: McpTool): KnowLoomToolDescriptor {
+  return {
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.inputSchema,
+    ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
+  };
 }
 
 export interface KnowLoomBridgeOptions {
@@ -157,11 +182,9 @@ export interface KnowLoomBridgeOptions {
 export class KnowLoomBridge {
   readonly endpoint: string;
   readonly #authorization: string | null;
-  readonly #fetch: FetchLike;
+  readonly #fetchFn: FetchLike | undefined;
   readonly #timeoutMs: number;
-  #requestId = 0;
-  #sessionId: string | null = null;
-  #initialized: KnowLoomInitialization | null = null;
+  #client: McpClient | null = null;
 
   constructor(options: KnowLoomBridgeOptions) {
     const endpoint = options.endpoint.trim();
@@ -169,53 +192,67 @@ export class KnowLoomBridge {
     this.endpoint = endpoint;
     const authorization = options.authorization?.trim() ?? "";
     this.#authorization = authorization === "" ? null : authorization;
-    this.#fetch = options.fetchFn ?? ((url, init) =>
-      isLoopbackHttpUrl(url) ? fetchDirectLoopback(url, init) : fetch(url, init));
-    this.#timeoutMs = options.timeoutMs ?? 60_000;
+    this.#fetchFn = options.fetchFn;
+    this.#timeoutMs = options.timeoutMs ?? BRIDGE_TIMEOUT_MS;
+  }
+
+  /** Built on first use so an invalid endpoint surfaces as a call failure (status() reports it), as before. */
+  #mcp(): McpClient {
+    if (this.#client !== null) return this.#client;
+    const token = this.#authorization;
+    try {
+      this.#client = new McpClient({
+        url: this.endpoint,
+        tokenProvider: token === null ? undefined : { header: async () => `Bearer ${token}` },
+        timeoutMs: this.#timeoutMs,
+        clientInfo: BRIDGE_CLIENT_INFO,
+        ...(this.#fetchFn === undefined ? {} : { fetchImpl: adaptFetchLike(this.#fetchFn) }),
+        // Redirects only fail a credentialed request; an anonymous one keeps following them.
+        redirect: token === null ? "follow" : "error",
+        verbatimToolErrors: true,
+        networkDetail: true,
+      });
+    } catch (error) {
+      throw bridgeError(error instanceof McpError ? new McpError("unreachable", error.message, { detail: error.message }) : error);
+    }
+    return this.#client;
   }
 
   async listTools(): Promise<KnowLoomToolDescriptor[]> {
-    await this.#ensureInitialized();
-    const listed = await this.#rpc("tools/list", {});
-    const raw = isRecord(listed) && Array.isArray(listed.tools) ? listed.tools : [];
-    return raw.flatMap((item) => {
-      if (!isRecord(item)) return [];
-      const name = String(item.name ?? "").trim();
-      if (name === "") return [];
-      const schema = isRecord(item.inputSchema)
-        ? item.inputSchema
-        : isRecord(item.input_schema)
-          ? item.input_schema
-          : { type: "object", properties: {} };
-      return [{
-        name,
-        description: String(item.description ?? ""),
-        inputSchema: schema,
-        ...(isRecord(item.annotations) ? { annotations: item.annotations } : {}),
-      }];
-    });
+    try {
+      return (await this.#mcp().listTools()).map(descriptor);
+    } catch (error) {
+      throw bridgeError(error);
+    }
   }
 
   async discover(): Promise<KnowLoomDiscovery> {
-    const initialized = await this.#ensureInitialized();
-    return {
-      protocolVersion: initialized.protocolVersion,
-      serverInfo: initialized.serverInfo,
-      capabilities: initialized.capabilities,
-      instructions: initialized.instructions,
-      tools: await this.listTools(),
-    };
+    try {
+      const client = this.#mcp();
+      const info = await client.initialize();
+      const tools = (await client.listTools()).map(descriptor);
+      return {
+        protocolVersion: info?.protocolVersion ?? "",
+        serverInfo: info?.serverInfo ?? { name: "", version: "" },
+        capabilities: info?.capabilities ?? {},
+        instructions: info?.instructions ?? "",
+        tools,
+      };
+    } catch (error) {
+      throw bridgeError(error);
+    }
   }
 
   async status(): Promise<KnowLoomStatus> {
     try {
-      const initialized = await this.#ensureInitialized();
-      const tools = (await this.listTools()).map((tool) => tool.name).sort();
+      const client = this.#mcp();
+      const info = await client.initialize();
+      const tools = (await client.listTools()).map((tool) => tool.name).sort();
       return {
         endpoint: this.endpoint,
         reachable: true,
-        serverName: initialized.serverName,
-        serverVersion: initialized.serverVersion,
+        serverName: info?.serverInfo.name ?? "",
+        serverVersion: info?.serverInfo.version ?? "",
         tools,
         detail: "",
       };
@@ -226,7 +263,7 @@ export class KnowLoomBridge {
         serverName: "",
         serverVersion: "",
         tools: [],
-        detail: error instanceof Error ? error.message : String(error),
+        detail: bridgeError(error).message,
       };
     }
   }
@@ -273,106 +310,15 @@ export class KnowLoomBridge {
   }
 
   async #tool(name: string, args: Record<string, unknown>): Promise<string> {
-    await this.#ensureInitialized();
-    const result = await this.#rpc("tools/call", { name, arguments: args });
-    if (isRecord(result) && result.isError === true) {
-      throw new Error(textContent(result));
-    }
-    return textContent(result);
-  }
-
-  async #ensureInitialized(): Promise<KnowLoomInitialization> {
-    if (this.#initialized !== null) return this.#initialized;
-    const result = await this.#rpc("initialize", {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: "voxloom", version: "0.1.4" },
-    });
-    const serverInfo = isRecord(result) && isRecord(result.serverInfo)
-      ? result.serverInfo
-      : {};
-    await this.#notify("notifications/initialized");
-    this.#initialized = {
-      serverName: String(serverInfo.name ?? ""),
-      serverVersion: String(serverInfo.version ?? ""),
-      protocolVersion: isRecord(result) ? String(result.protocolVersion ?? "") : "",
-      serverInfo: { name: String(serverInfo.name ?? ""), version: String(serverInfo.version ?? "") },
-      instructions: isRecord(result) ? String(result.instructions ?? "") : "",
-      capabilities: isRecord(result) && isRecord(result.capabilities) ? result.capabilities : {},
-    };
-    return this.#initialized;
-  }
-
-  async #notify(method: string): Promise<void> {
+    let result;
     try {
-      await this.#post({ jsonrpc: "2.0", method });
-    } catch {
-      // A stateless server may reject bare notifications; initialization has
-      // already succeeded, so tool calls proceed either way.
-    }
-  }
-
-  async #rpc(method: string, params: Record<string, unknown>): Promise<unknown> {
-    this.#requestId += 1;
-    const body = await this.#post({
-      jsonrpc: "2.0",
-      id: this.#requestId,
-      method,
-      params,
-    });
-    const envelope = parseRpcBody(body);
-    if (envelope.error !== undefined) {
-      throw new Error(
-        `KnowLoom MCP ${method} failed: ${envelope.error.message ?? "unknown error"}`,
-      );
-    }
-    return envelope.result;
-  }
-
-  async #post(payload: Record<string, unknown>): Promise<string> {
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-      "mcp-protocol-version": MCP_PROTOCOL_VERSION,
-    };
-    if (this.#authorization !== null) headers.authorization = `Bearer ${this.#authorization}`;
-    if (this.#sessionId !== null) headers["mcp-session-id"] = this.#sessionId;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
-    let response: Awaited<ReturnType<FetchLike>>;
-    let text: string;
-    try {
-      response = await this.#fetch(this.endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-        ...(this.#authorization === null ? {} : { redirect: "error" as const }),
-      });
-      text = await response.text();
-      if (this.#authorization !== null) text = text.replaceAll(this.#authorization, "[redacted]");
+      result = await this.#mcp().callTool(name, args);
     } catch (error) {
-      let detail = error instanceof Error ? error.message : String(error);
-      if (this.#authorization !== null) detail = detail.replaceAll(this.#authorization, "[redacted]");
-      throw new Error(
-        `KnowLoom MCP endpoint is unreachable: ${detail}`,
-      );
-    } finally {
-      clearTimeout(timer);
+      throw bridgeError(error);
     }
-    const session = response.headers.get("mcp-session-id");
-    if (session !== null && session !== "") this.#sessionId = session;
-    if (text.length > MAX_RESPONSE_BYTES) {
-      throw new Error("KnowLoom MCP response exceeds the size limit");
-    }
-    if (!response.ok && text.trim() === "") {
-      throw new Error(`KnowLoom MCP endpoint answered status ${response.status}`);
-    }
-    if (payload.id === undefined) return text;
-    if (text.trim() === "") {
-      throw new Error(`KnowLoom MCP endpoint answered status ${response.status} without a body`);
-    }
-    return text;
+    const hasText = result.content.some((item) => isRecord(item) && item.type === "text");
+    if (!hasText) throw new Error("KnowLoom tool returned no text content");
+    return result.text;
   }
 }
 

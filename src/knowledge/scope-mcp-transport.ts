@@ -1,4 +1,7 @@
+import { MCP_RESPONSE_TOO_LARGE, McpClient, McpError, type McpFetch } from "../mcp/client.ts";
+
 // Bounded, request-fenced HTTP/SSE transport. No discovery, redirects or fallback transports.
+const MAX_UPSTREAM_BYTES = 4 * 1024 * 1024;
 export type ScopeFetch = (url: string, init: RequestInit) => Promise<Response>;
 export type JsonObject = Record<string, unknown>;
 export const isObject = (value: unknown): value is JsonObject =>
@@ -80,59 +83,11 @@ export async function readBoundedText(
   }
 }
 
-function rpcResult(value: unknown, id: string): JsonObject {
-  if (!isObject(value) || value.jsonrpc !== "2.0" || value.id !== id
-    || "error" in value || !isObject(value.result)) throw new Error("invalid upstream RPC response");
-  return value.result;
-}
-
-async function readSse(response: Response, id: string, maximum: number, fence: RequestFence): Promise<JsonObject> {
-  fence.check();
-  checkLength(response.headers, maximum);
-  if (!response.body) throw new Error("missing SSE body");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let pending = "";
-  let data: string[] = [];
-  let skipLf = false;
-  let bytes = 0;
-  try {
-    while (true) {
-      const chunk = await fence.wait(() => reader.read());
-      fence.check();
-      if (chunk.done) throw new Error("missing SSE response");
-      bytes += chunk.value.byteLength;
-      if (bytes > maximum) throw new BodyLimitError("body limit exceeded");
-      let decoded = decoder.decode(chunk.value, { stream: true });
-      if (skipLf && decoded.startsWith("\n")) decoded = decoded.slice(1);
-      skipLf = false;
-      if (decoded.length === 0) continue;
-      skipLf = decoded.endsWith("\r");
-      pending += decoded;
-      let match: RegExpExecArray | null;
-      while ((match = /\r\n|[\r\n]/.exec(pending)) !== null) {
-        const line = pending.slice(0, match.index);
-        pending = pending.slice(match.index + match[0].length);
-        if (line !== "") {
-          if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-          continue;
-        }
-        const payload = data.join("\n");
-        data = [];
-        if (!payload) continue; // heartbeat/comment
-        const value: unknown = JSON.parse(payload);
-        if (isObject(value) && value.jsonrpc === "2.0" && !("id" in value)
-          && typeof value.method === "string" && !("result" in value) && !("error" in value)) continue;
-        const result = rpcResult(value, id);
-        fence.check();
-        return result;
-      }
-    }
-  } finally {
-    void reader.cancel().catch(() => {});
-  }
-}
-
+/**
+ * One stateless `tools/call` through the generic MCP client: no `initialize`, the response must carry exactly
+ * `options.id`, notifications are skipped and anything else on the wire is rejected. The request fence guards the
+ * fetch and every body chunk, and a redirected response is refused.
+ */
 export async function postScopeRpc(options: {
   url: string;
   token: string | null;
@@ -144,36 +99,59 @@ export async function postScopeRpc(options: {
   signal: AbortSignal;
 }): Promise<JsonObject> {
   const { fence } = options;
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
-    "mcp-protocol-version": "2025-06-18",
-  };
-  if (options.token !== null) headers.authorization = `Bearer ${options.token}`;
-  const response = await fence.wait(() => options.fetchImpl(options.url, {
-    method: "POST", headers, redirect: "error", signal: options.signal,
-    body: JSON.stringify({ jsonrpc: "2.0", id: options.id, method: "tools/call", params: { name: options.name, arguments: options.args } }),
-  }));
-  fence.check();
-  try {
-    if (!response.ok || response.redirected || (response.url && response.url !== new URL(options.url).href)) {
+  const expectedUrl = new URL(options.url).href;
+  const fencedFetch: McpFetch = async (url, init) => {
+    const response = await fence.wait(() => options.fetchImpl(url, init));
+    fence.check();
+    if (response.redirected || (response.url && response.url !== expectedUrl)) {
+      void response.body?.cancel().catch(() => {});
       throw new Error("upstream transport failed");
     }
-    const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-    let result: JsonObject;
-    if (type === "application/json") {
-      const text = await readBoundedText(response, 4 * 1024 * 1024, fence);
-      fence.check();
-      result = rpcResult(JSON.parse(text), options.id);
-    } else if (type === "text/event-stream") {
-      result = await readSse(response, options.id, 4 * 1024 * 1024, fence);
-      fence.check();
-    } else {
-      throw new Error("unsupported upstream response");
-    }
-    fence.check();
-    return result;
-  } finally {
-    if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
+    if (response.body === null) return response;
+    const reader = response.body.getReader();
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          fence.check();
+          const chunk = await fence.wait(() => reader.read());
+          fence.check();
+          if (chunk.done) controller.close();
+          else controller.enqueue(chunk.value);
+        } catch (error) {
+          void reader.cancel().catch(() => {});
+          controller.error(error);
+        }
+      },
+      cancel() {
+        void reader.cancel().catch(() => {});
+      },
+    });
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+  const token = options.token;
+  const client = new McpClient({
+    url: options.url,
+    tokenProvider: token === null ? undefined : { header: async () => `Bearer ${token}` },
+    handshake: "none",
+    strictResponses: true,
+    fetchImpl: fencedFetch,
+    // The request deadline belongs to the caller's signal.
+    timeoutMs: 300_000,
+    maxResponseBytes: MAX_UPSTREAM_BYTES,
+  });
+  fence.check();
+  let result: unknown;
+  try {
+    result = await client.request(
+      "tools/call",
+      { name: options.name, arguments: options.args },
+      { id: options.id, signal: options.signal },
+    );
+  } catch (error) {
+    if (error instanceof McpError && error.message === MCP_RESPONSE_TOO_LARGE) throw new BodyLimitError("body limit exceeded");
+    throw error;
   }
+  fence.check();
+  if (!isObject(result)) throw new Error("invalid upstream RPC response");
+  return result;
 }

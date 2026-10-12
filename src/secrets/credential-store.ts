@@ -100,6 +100,20 @@ export type McpCredential =
     tokenType?: string | undefined;
   };
 
+/** The access token of a stored bearer credential value, or null. */
+function bearerToken(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && (parsed as { kind?: unknown }).kind === "bearer"
+      && typeof (parsed as { accessToken?: unknown }).accessToken === "string"
+      ? (parsed as { accessToken: string }).accessToken
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function mcpRef(serverId: string): string {
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(serverId)) throw new Error("MCP server id is invalid");
   return `mcp:${serverId}`;
@@ -242,8 +256,15 @@ export class CredentialStore {
     });
   }
 
+  /**
+   * The bearer token of a knowledge source: the `mcp:<id>` bearer credential (the current home, since knowledge
+   * sources are generic MCP servers with the `knowloom` profile), else a legacy `knowledge-source:<id>` token.
+   * Read-only: use `getMcpCredential` to also move a legacy token.
+   */
   getKnowledgeSourceToken(sourceId: string): string | null {
-    return this.read().values[knowledgeSourceRef(sourceId)]?.value ?? null;
+    const values = this.read().values;
+    const modern = bearerToken(values[mcpRef(sourceId)]?.value);
+    return modern ?? values[knowledgeSourceRef(sourceId)]?.value ?? null;
   }
 
   deleteKnowledgeSourceToken(sourceId: string): void {
@@ -269,9 +290,13 @@ export class CredentialStore {
     });
   }
 
-  /** null when none is stored; a stored but malformed credential also reads as null (callers re-authenticate). */
+  /**
+   * null when none is stored; a stored but malformed credential also reads as null (callers re-authenticate).
+   * A legacy `knowledge-source:<id>` token is moved to `mcp:<id>` (as a bearer credential) on first access.
+   */
   getMcpCredential(serverId: string): McpCredential | null {
-    const raw = this.read().values[mcpRef(serverId)]?.value;
+    const ref = mcpRef(serverId);
+    const raw = this.read().values[ref]?.value ?? this.#adoptLegacyKnowledgeToken(serverId);
     if (raw === undefined) return null;
     try {
       return parseMcpCredential(JSON.parse(raw));
@@ -280,14 +305,43 @@ export class CredentialStore {
     }
   }
 
+  /** Also drops a not-yet-moved legacy `knowledge-source:<id>` token of the same id. */
   deleteMcpCredential(serverId: string): void {
     const ref = mcpRef(serverId);
+    const legacy = knowledgeSourceRef(serverId);
     withCredentialLock(this.path, () => {
       const document = this.read();
-      if (!(ref in document.values)) return;
+      if (!(ref in document.values) && !(legacy in document.values)) return;
       delete document.values[ref];
+      delete document.values[legacy];
       this.writeDocument(document);
     });
+  }
+
+  /** Move `knowledge-source:<id>` to `mcp:<id>`; returns the stored value, or undefined when there is nothing to move. */
+  #adoptLegacyKnowledgeToken(serverId: string): string | undefined {
+    const ref = mcpRef(serverId);
+    const legacyRef = knowledgeSourceRef(serverId);
+    if (this.read().values[legacyRef] === undefined) return undefined;
+    const bearer = (token: string) => JSON.stringify({ kind: "bearer", accessToken: token });
+    try {
+      return withCredentialLock(this.path, () => {
+        const document = this.read();
+        const existing = document.values[ref]?.value;
+        if (existing !== undefined) return existing;
+        const legacy = document.values[legacyRef];
+        if (legacy === undefined) return undefined;
+        const value = bearer(legacy.value);
+        document.values[ref] = { value, generation: legacy.generation };
+        delete document.values[legacyRef];
+        this.writeDocument(document);
+        return value;
+      });
+    } catch {
+      // A read-only credentials file still serves the legacy token; the move happens on the next writable access.
+      const legacy = this.read().values[legacyRef];
+      return legacy === undefined ? undefined : bearer(legacy.value);
+    }
   }
 
   /** External A2A Agent bearer tokens live under `a2a:<ownerAccountId>/<agentId>`. */

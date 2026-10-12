@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -71,6 +72,7 @@ const knowledgeSourceSchema = z
   .strict();
 
 export const MCP_SERVER_ID_PATTERN = KNOWLEDGE_SOURCE_ID_PATTERN;
+/** Cap of generic MCP servers; `knowloom`-profile servers are capped separately at MAX_KNOWLEDGE_SOURCES. */
 export const MAX_MCP_SERVERS = 32;
 export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
 const MAX_MCP_HEADERS = 16;
@@ -184,9 +186,60 @@ const mcpServerSchema = z
       })
       .strict()
       .optional(),
+    /**
+     * `knowloom`: a KnowLoom knowledge source (bearer token, URL ending in /mcp). Reached through the knowledge scope
+     * (`u:<serverId>`), never mounted into runs as a generic MCP server.
+     */
+    profile: z.literal("knowloom").optional(),
+    /** Set on entries moved here from the legacy `knowledgeSources` list. */
+    migratedFrom: z.literal("knowledgeSources").optional(),
     createdAt: z.string().max(40).refine((value) => !Number.isNaN(Date.parse(value)), "createdAt must be a timestamp"),
   })
-  .strict();
+  .strict()
+  .superRefine((server, context) => {
+    if (server.profile !== "knowloom") return;
+    if (server.auth.kind !== "bearer") context.addIssue({ code: "custom", message: "a knowloom MCP server uses bearer authentication" });
+    if (!server.readOnly) context.addIssue({ code: "custom", message: "a knowloom MCP server is read-only" });
+    try {
+      if (normalizeKnowledgeSourceUrl(server.url) !== server.url) throw new Error("not normalized");
+    } catch (error) {
+      context.addIssue({ code: "custom", message: `a knowloom MCP server URL must be a KnowLoom endpoint (${(error as Error).message})` });
+    }
+  });
+
+/** Settings entry for a legacy knowledge source (`createdAt` is when the migration first saw it). */
+function knowledgeSourceAsMcpServer(source: KnowledgeSourceSetting, createdAt: string): McpServerConfig {
+  return {
+    serverId: source.sourceId,
+    label: source.label,
+    url: source.url,
+    transport: "streamable-http",
+    auth: { kind: "bearer" },
+    timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
+    readOnly: true,
+    profile: "knowloom",
+    migratedFrom: "knowledgeSources",
+    createdAt,
+  };
+}
+
+/** The knowledge-source view of the `knowloom`-profile MCP servers. */
+function knowledgeSourcesOf(servers: readonly McpServerConfig[]): KnowledgeSourceSetting[] {
+  return servers
+    .filter((server) => server.profile === "knowloom")
+    .map((server) => ({ sourceId: server.serverId, label: server.label, url: server.url }));
+}
+
+const mcpServerListSchema = z
+  .array(mcpServerSchema)
+  .max(MAX_MCP_SERVERS + MAX_KNOWLEDGE_SOURCES)
+  .default([])
+  .refine(
+    (items) => new Set(items.map((item) => item.serverId)).size === items.length,
+    "MCP server ids must be unique",
+  )
+  .refine((items) => items.filter((item) => item.profile !== "knowloom").length <= MAX_MCP_SERVERS, "too many MCP servers")
+  .refine((items) => items.filter((item) => item.profile === "knowloom").length <= MAX_KNOWLEDGE_SOURCES, "too many knowledge sources");
 
 export type McpServerConfig = z.output<typeof mcpServerSchema>;
 export type McpServerInput = z.input<typeof mcpServerSchema>;
@@ -243,6 +296,10 @@ const settingsSchema = z
     webAccessEnabled: z.boolean().default(false),
     workspaceWriteWithoutSandbox: z.boolean().default(false),
     personalRunEventStreaming: z.boolean().default(true),
+    /**
+     * Legacy key. Read forever, but migrated into `mcpServers` (profile `knowloom`) as soon as it is read, and never
+     * written back. In a read result it is the derived view of the `knowloom`-profile servers.
+     */
     knowledgeSources: z
       .array(knowledgeSourceSchema)
       .max(MAX_KNOWLEDGE_SOURCES)
@@ -252,14 +309,7 @@ const settingsSchema = z
         "knowledge source ids must be unique",
       ),
     /** Generic remote MCP servers (streamable HTTP); tokens live in the CredentialStore (`mcp:<serverId>`), never here. */
-    mcpServers: z
-      .array(mcpServerSchema)
-      .max(MAX_MCP_SERVERS)
-      .default([])
-      .refine(
-        (items) => new Set(items.map((item) => item.serverId)).size === items.length,
-        "MCP server ids must be unique",
-      ),
+    mcpServers: mcpServerListSchema,
     /**
      * Shared Skill source roots offered to every Agent in this settings scope (as `cfg-<id>`). Account workers
      * permit only their own projects tree; platform settings permit external roots. Revalidated on every use.
@@ -315,6 +365,20 @@ function requireLoopbackHttpUrl(value: string): string {
   return normalized;
 }
 
+/**
+ * Fold legacy `knowledgeSources` into `mcpServers` and derive the `knowledgeSources` view. An id that already names an
+ * MCP server wins over the legacy entry.
+ */
+function migrateKnowledgeSources(settings: VoxLoomSettings, createdAt: () => string): VoxLoomSettings {
+  const known = new Set(settings.mcpServers.map((server) => server.serverId));
+  const stamp = settings.knowledgeSources.length === 0 ? "" : createdAt();
+  const migrated = settings.knowledgeSources
+    .filter((source) => !known.has(source.sourceId))
+    .map((source) => knowledgeSourceAsMcpServer(source, stamp));
+  const mcpServers = [...settings.mcpServers, ...migrated];
+  return { ...settings, mcpServers, knowledgeSources: knowledgeSourcesOf(mcpServers) };
+}
+
 export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
   const path = settingsPath(paths);
   if (!existsSync(path)) return settingsSchema.parse({});
@@ -326,7 +390,8 @@ export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
   }
   const parsed = settingsSchema.safeParse(payload);
   if (!parsed.success) throw new Error("VoxLoom settings file is invalid");
-  return parsed.data;
+  // Legacy entries have no creation time; the settings file's own is the best stand-in and is stable across reads.
+  return migrateKnowledgeSources(parsed.data, () => statSync(path).mtime.toISOString());
 }
 
 export function writeSettings(
@@ -374,11 +439,27 @@ export function writeSettings(
     next.personalRunEventStreaming = patch.personalRunEventStreaming;
   }
   if (patch.knowledgeSources !== undefined) {
-    next.knowledgeSources = patch.knowledgeSources;
+    // Legacy patch: replaces the set of knowloom-profile servers; every other MCP server is untouched.
+    const sources = z
+      .array(knowledgeSourceSchema)
+      .max(MAX_KNOWLEDGE_SOURCES)
+      .refine((items) => new Set(items.map((item) => item.sourceId)).size === items.length, "knowledge source ids must be unique")
+      .parse(patch.knowledgeSources);
+    const existing = new Map(next.mcpServers.filter((server) => server.profile === "knowloom").map((server) => [server.serverId, server]));
+    const createdAt = new Date().toISOString();
+    next.mcpServers = [
+      ...next.mcpServers.filter((server) => server.profile !== "knowloom"),
+      ...sources.map((source) => {
+        const previous = existing.get(source.sourceId);
+        return previous === undefined
+          ? knowledgeSourceAsMcpServer(source, createdAt)
+          : { ...previous, label: source.label, url: source.url };
+      }),
+    ];
   }
   if (patch.mcpServers !== undefined) {
     // Parsed here so defaults and URL normalization apply before the whole document is validated.
-    next.mcpServers = z.array(mcpServerSchema).max(MAX_MCP_SERVERS).parse(patch.mcpServers);
+    next.mcpServers = mcpServerListSchema.parse(patch.mcpServers);
   }
   if (patch.channelTaskUsers !== undefined) {
     next.channelTaskUsers = patch.channelTaskUsers;
@@ -401,11 +482,13 @@ export function writeSettings(
     assertSkillRoots(paths.root, roots, options);
     next.skillRoots = roots;
   }
+  next.knowledgeSources = knowledgeSourcesOf(next.mcpServers);
   const validated = settingsSchema.parse(next);
   const path = settingsPath(paths);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${crypto.randomUUID().replaceAll("-", "")}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(validated, null, 2)}\n`, {
+  // The legacy key is dropped: `mcpServers` holds the knowledge sources from now on.
+  writeFileSync(temporary, `${JSON.stringify({ ...validated, knowledgeSources: undefined }, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });

@@ -680,7 +680,7 @@ export class AdminService {
   #assertMcpServers(ids: readonly string[], existing: readonly string[]): void {
     const fresh = ids.filter((id) => !existing.includes(id));
     if (fresh.length === 0 || this.#paths === null) return;
-    const configured = new Set(readSettings(this.#paths).mcpServers.map((server) => server.serverId));
+    const configured = new Set(readSettings(this.#paths).mcpServers.filter((server) => server.profile !== "knowloom").map((server) => server.serverId));
     for (const id of fresh) if (!configured.has(id)) throw new AdminMcpServerError(id);
   }
 

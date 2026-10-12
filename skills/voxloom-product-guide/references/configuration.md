@@ -16,8 +16,8 @@
 | --- | --- |
 | `schemaVersion` | 设置结构版本，当前为 `1`。 |
 | `knowloomMcpUrl` | 默认 KnowLoom MCP endpoint；普通数据根默认是本机回环服务地址，新账号初始化为空以使用账号 endpoint。设置地址不会启动服务。 |
-| `knowledgeSources` | 额外知识源，默认空，最多 32 项；每项 `sourceId`、`label`、`url`，ID 唯一。URL 不含凭证、查询或片段，路径以 `/mcp` 结尾；仅回环地址允许 HTTP，其余要求 HTTPS。 |
-| `mcpServers` | 远程 MCP 服务器（streamable HTTP），默认空，最多 32 项，仅通过 `voxloom mcp add\|remove` 配置。每项 `serverId`、`label`、`url`（HTTPS，仅回环允许 HTTP，不含凭证、查询或片段）、`transport`（`streamable-http`）、`auth`（`none`、`bearer`，或 `oauth` 及可选 `resource`、`authorizationServer`、`clientId`、`scopes`、`headless`）、可选静态非机密 `headers`、`timeoutMs`（默认 `30000`，`1000–300000`）、`readOnly`（默认 `true`；改为 `false` 需 `--ack write`）、可选 `tools.allow/deny/confirm` 模式（支持 `*`）与 `createdAt`。令牌绝不写入设置，保存在凭据库 `mcp:<serverId>`（文件权限 0600）。 |
+| `knowledgeSources` | 旧版字段（兼容保留）：额外知识源，每项 `sourceId`、`label`、`url`。现在知识源是 `mcpServers` 中 `profile: "knowloom"` 的条目：读取设置时旧条目自动按 `{serverId: sourceId, label, url, auth: {kind: "bearer"}, readOnly: true, profile: "knowloom", migratedFrom: "knowledgeSources"}` 呈现（同名 `mcpServers` 条目优先），任意一次设置写入会把迁移后的形式落盘并删除该旧键；旧键永远仍可读取。令牌从 `knowledge-source:<id>` 在首次访问时移到 `mcp:<id>`，旧位置仍可读取。读取结果中的 `knowledgeSources` 只是 `knowloom` 条目的派生视图。URL 规则不变（不含凭证、查询或片段，路径以 `/mcp` 结尾；仅回环允许 HTTP），最多 32 项，与普通 MCP 服务器分别计数。 |
+| `mcpServers` | 远程 MCP 服务器（streamable HTTP），默认空，最多 32 项，仅通过 `voxloom mcp add\|remove` 配置。每项 `serverId`、`label`、`url`（HTTPS，仅回环允许 HTTP，不含凭证、查询或片段）、`transport`（`streamable-http`）、`auth`（`none`、`bearer`，或 `oauth` 及可选 `resource`、`authorizationServer`、`clientId`、`scopes`、`headless`）、可选静态非机密 `headers`、`timeoutMs`（默认 `30000`，`1000–300000`）、`readOnly`（默认 `true`；改为 `false` 需 `--ack write`）、可选 `tools.allow/deny/confirm` 模式（支持 `*`）、可选 `profile`（仅 `knowloom`：KnowLoom 知识源，要求 `bearer` 与只读，URL 路径以 `/mcp` 结尾，通过 `mcp add --profile knowloom` 或兼容别名 `knowledge source add` 配置；它们走知识范围（`u:<id>`），不会挂载到 Agent 运行中，也不计入 32 项上限）、`migratedFrom` 与 `createdAt`。令牌绝不写入设置，保存在凭据库 `mcp:<serverId>`（文件权限 0600）。 |
 | `skillRoots` | 技能来源目录，默认空，最多 16 项；每项 `id`、`label`、`path`，ID 与路径分别唯一。目录用于发现、导入，不会自动安装或启用技能。 |
 | `webAccessEnabled` | 网页访问开关，默认 `false`；实际工具仍受当前运行授权约束。 |
 | `maxConcurrentInbox` | 入口并发数，默认 `4`，允许 `1–32`。 |

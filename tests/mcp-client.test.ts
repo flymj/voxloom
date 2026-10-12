@@ -226,3 +226,82 @@ test("session loss (404) re-initializes once", async () => {
   await client.ping();
   expect(initializes).toBe(2);
 });
+
+function rpcReply(id: unknown, result: unknown = { ok: true }): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, result });
+}
+
+function jsonFetch(handler: (body: { id?: unknown; method: string }, init: RequestInit) => string | Response): { fetchImpl: (url: string, init: RequestInit) => Promise<Response>; inits: RequestInit[] } {
+  const inits: RequestInit[] = [];
+  return {
+    inits,
+    fetchImpl: async (_url, init) => {
+      inits.push(init);
+      const out = handler(JSON.parse(String(init.body)) as { id?: unknown; method: string }, init);
+      return typeof out === "string" ? new Response(out, { headers: { "content-type": "application/json" } }) : out;
+    },
+  };
+}
+
+test("request() pins the id, skips the handshake and returns the raw result", async () => {
+  const double = jsonFetch((body) => rpcReply(body.id, { content: [], extra: 1 }));
+  const client = new McpClient({ url: "http://127.0.0.1:1/mcp/", handshake: "none", fetchImpl: double.fetchImpl });
+  expect(await client.request("tools/call", { name: "x", arguments: {} }, { id: "req-7" })).toEqual({ content: [], extra: 1 });
+  expect(JSON.parse(String(double.inits[0]?.body))).toMatchObject({ id: "req-7", method: "tools/call" });
+  // Without a pinned id the counter is used, and the response must still match exactly.
+  const wrong = jsonFetch((body) => rpcReply(`${String(body.id)}-x`));
+  const error = await failureOf(new McpClient({ url: "http://127.0.0.1:1/mcp/", handshake: "none", fetchImpl: wrong.fetchImpl }).request("ping"));
+  expect(error.code).toBe("invalid_response");
+});
+
+test("strictResponses rejects foreign responses, batches and server requests but skips notifications", async () => {
+  const make = (handler: Parameters<typeof jsonFetch>[0], strictResponses: boolean) =>
+    new McpClient({ url: "http://127.0.0.1:1/mcp/", handshake: "none", strictResponses, fetchImpl: jsonFetch(handler).fetchImpl });
+  const notification = JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: {} });
+  const sse = (...events: string[]) => new Response(events.map((event) => `data: ${event}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  // Lenient (default): a foreign response is skipped and the right one is found, also inside a batch.
+  expect(await make((body) => sse(rpcReply("other"), rpcReply(body.id, 1)), false).request("ping")).toBe(1);
+  expect(await make((body) => `[${rpcReply("other")},${rpcReply(body.id, 2)}]`, false).request("ping")).toBe(2);
+  // Strict: notifications are still skipped, everything else that is not our response is invalid.
+  expect(await make((body) => sse(notification, rpcReply(body.id, 3)), true).request("ping")).toBe(3);
+  expect((await failureOf(make((body) => sse(rpcReply("other"), rpcReply(body.id, 1)), true).request("ping"))).code).toBe("invalid_response");
+  expect((await failureOf(make((body) => sse(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "sampling/createMessage" }), rpcReply(body.id)), true).request("ping"))).code).toBe("invalid_response");
+  expect((await failureOf(make((body) => `[${rpcReply(body.id)}]`, true).request("ping"))).code).toBe("invalid_response");
+});
+
+test("verbatimToolErrors keeps the full multi-line text; the default summarizes", async () => {
+  const text = `line one\nline two ${"x".repeat(400)}`;
+  const double = jsonFetch((body) => rpcReply(body.id, { isError: true, content: [{ type: "text", text }] }));
+  const options = { url: "http://127.0.0.1:1/mcp/", handshake: "none" as const, fetchImpl: double.fetchImpl };
+  const summary = await failureOf(new McpClient(options).callTool("t"));
+  expect(summary.code).toBe("tool_error");
+  expect(summary.message).not.toContain("\n");
+  expect(summary.message.length).toBeLessThan(text.length);
+  expect((await failureOf(new McpClient({ ...options, verbatimToolErrors: true }).callTool("t"))).message).toBe(text);
+});
+
+test("networkDetail keeps a scrubbed transport failure text, off by default", async () => {
+  const secret = "S".repeat(40);
+  const fetchImpl = async () => {
+    throw new Error(`connect ECONNREFUSED 127.0.0.1:1 with Bearer ${secret}`);
+  };
+  const options = { url: "http://127.0.0.1:1/mcp/", handshake: "none" as const, tokenProvider: bearer(() => secret), fetchImpl };
+  const quiet = await failureOf(new McpClient(options).ping());
+  expect(quiet.code).toBe("unreachable");
+  expect(quiet.details.detail).toBeUndefined();
+  const detailed = await failureOf(new McpClient({ ...options, networkDetail: true }).ping());
+  expect(detailed.details.detail).toContain("ECONNREFUSED");
+  expect(detailed.details.detail).not.toContain(secret);
+  expect(detailed.message).not.toContain("ECONNREFUSED");
+  expect(detailed.details.method).toBe("ping");
+});
+
+test("redirect policy defaults to error and can be relaxed; rpc failures name their method", async () => {
+  const double = jsonFetch((body) => JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32000, message: "nope" } }));
+  const base = { url: "http://127.0.0.1:1/mcp/", handshake: "none" as const, fetchImpl: double.fetchImpl };
+  const failure = await failureOf(new McpClient(base).callTool("t"));
+  expect(failure.code).toBe("protocol_error");
+  expect(failure.details.method).toBe("tools/call");
+  await failureOf(new McpClient({ ...base, redirect: "follow" }).callTool("t"));
+  expect(double.inits.map((init) => init.redirect)).toEqual(["error", "follow"]);
+});

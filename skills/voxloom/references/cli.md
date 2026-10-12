@@ -60,7 +60,15 @@ voxloom --data-dir DATA agent add|list|show|update|enable|disable --json
 voxloom --data-dir DATA coding-workspace add|list|show|enable|disable --json
 voxloom --data-dir DATA knowledge import|list|show|disable|search --json
 voxloom --data-dir DATA knowledge candidate list|show|edit|confirm|reject --json
+voxloom --data-dir DATA knowledge source list|remove|test [--id ID] [--json]
+voxloom --data-dir DATA knowledge source add --id ID --label TEXT --url URL (--token-file PATH | --token TOKEN) [--json]
 ```
+
+`knowledge source ...` (user KnowLoom knowledge sources) is a deprecated alias
+of the generic MCP registry below: it reads and writes `mcp` servers with
+`--profile knowloom` and prints a one-line deprecation note on stderr. Output
+shapes are unchanged. Prefer `mcp add --profile knowloom` (`--token` on argv is
+only in the alias; `mcp` takes secrets via `--bearer-stdin|--bearer-file`).
 
 Agent changes are revisioned. Knowledge candidates stay scoped to the
 conversation Installation until the Bot/Thread migration promotes that scope.
@@ -175,7 +183,8 @@ voxloom --data-dir DATA mcp add --id ID --label TEXT --url URL [--auth none|bear
     [--oauth-resource URL] [--oauth-authorization-server URL] [--oauth-client-id ID] [--oauth-scope S ...]
     [--headless-endpoint URL] [--headless-tool NAME] [--headless-code-arg NAME]
     [--header NAME=VALUE ...] [--timeout-ms N]
-    [--allow-write --ack write] [--allow PATTERN ...] [--deny PATTERN ...] [--confirm PATTERN ...] [--json]
+    [--allow-write --ack write] [--allow PATTERN ...] [--deny PATTERN ...] [--confirm PATTERN ...]
+    [--profile knowloom] [--json]
 voxloom --data-dir DATA mcp remove --id ID [--json]
 voxloom --data-dir DATA mcp auth --id ID
     (--bearer-stdin | --bearer-file PATH | --code-stdin | --code-file PATH | --refresh | --browser) [--json]
@@ -197,6 +206,15 @@ voxloom --data-dir DATA mcp test --id ID [--json]
   only in the credential store (`credentials.json`, mode 0600, key
   `mcp:<id>`), never in `settings.json`; `mcp list` shows only
   `credentialConfigured`, `auth.kind` and `readOnly`.
+- **`--profile knowloom`.** Registers a KnowLoom knowledge source (what
+  `knowledge source add` did): bearer auth (the default under this profile),
+  read-only, URL path ending in `/mcp` (normalized to `/mcp/`; HTTP only on
+  loopback), no `--allow-write`, tool filters or `--header`; at most 32 such
+  servers, counted apart from the 32 generic ones. The source is offered to
+  knowledge scopes as `u:<id>` (federated retrieval); it is never mounted into
+  Agent runs by `--mcp-server` and not accepted there. `mcp list` shows the
+  `PROFILE` column (`profile` in `--json`). Sources saved by older versions in
+  the `knowledgeSources` setting appear here automatically (`migratedFrom`).
 - **Read-only by default.** A server is `readOnly: true`. Tools that do not
   advertise `annotations.readOnlyHint: true` are write-tier and shown as
   `write (confirm)` by `mcp test` (write tier is independent of `readOnly`: a

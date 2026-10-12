@@ -1,4 +1,3 @@
-import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
 import { z } from "zod";
 
 import {
@@ -14,12 +13,13 @@ import {
   normalizeKnowledgeSourceUrl,
   readSettings,
   writeSettings,
+  type McpServerConfig,
+  type McpServerInput,
 } from "../config/settings.ts";
+import { McpClient, McpError } from "../mcp/client.ts";
 import { KNOWLEDGE_SOURCE_TOKEN_PATTERN, type CredentialStore } from "../secrets/credential-store.ts";
-import { parseKbTable, type FetchLike } from "./knowloom-bridge.ts";
+import { adaptFetchLike, parseKbTable, type FetchLike } from "./knowloom-bridge.ts";
 
-const MCP_PROTOCOL_VERSION = "2025-06-18";
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const TEST_TIMEOUT_MS = 15_000;
 const ROUTE = /^\/api\/admin\/v1\/knowledge\/sources(?:\/([^/]+)(\/test)?)?$/u;
 
@@ -58,15 +58,20 @@ function assertSourceId(sourceId: string): void {
   }
 }
 
+/** The `knowloom`-profile MCP servers: the user's knowledge sources (migrated from the legacy list on read). */
+function profileServers(paths: VoxLoomPaths): McpServerConfig[] {
+  return readSettings(paths).mcpServers.filter((server) => server.profile === "knowloom");
+}
+
 export function listUserKnowledgeSources(
   paths: VoxLoomPaths,
   credentials: CredentialStore,
 ): UserKnowledgeSource[] {
-  return readSettings(paths).knowledgeSources.map((source) => ({
-    sourceId: source.sourceId,
+  return profileServers(paths).map((source) => ({
+    sourceId: source.serverId,
     label: source.label,
     url: source.url,
-    tokenConfigured: credentials.getKnowledgeSourceToken(source.sourceId) !== null,
+    tokenConfigured: credentials.getMcpCredential(source.serverId) !== null,
   }));
 }
 
@@ -86,8 +91,12 @@ export function upsertUserKnowledgeSource(
   } catch (error) {
     throw new KnowledgeSourceError(400, "invalid_request", (error as Error).message);
   }
-  const sources = readSettings(paths).knowledgeSources;
-  const existing = sources.find((source) => source.sourceId === input.sourceId);
+  const servers = readSettings(paths).mcpServers;
+  const sources = servers.filter((server) => server.profile === "knowloom");
+  const existing = sources.find((source) => source.serverId === input.sourceId);
+  if (existing === undefined && servers.some((server) => server.serverId === input.sourceId)) {
+    throw new KnowledgeSourceError(400, "invalid_request", "Knowledge source id is used by another MCP server.");
+  }
   const token = input.token?.trim();
   if (token !== undefined && !KNOWLEDGE_SOURCE_TOKEN_PATTERN.test(token)) {
     throw new KnowledgeSourceError(400, "invalid_request", "Knowledge source token is invalid.");
@@ -100,17 +109,30 @@ export function upsertUserKnowledgeSource(
       throw new KnowledgeSourceError(400, "limit_reached", "Too many knowledge sources.");
     }
   }
-  const previousToken = credentials.getKnowledgeSourceToken(input.sourceId);
-  if (token !== undefined) credentials.putKnowledgeSourceToken(input.sourceId, token);
-  const next = existing === undefined
-    ? [...sources, { sourceId: input.sourceId, label, url }]
-    : sources.map((source) => (source.sourceId === input.sourceId ? { sourceId: input.sourceId, label, url } : source));
+  const previousToken = credentials.getMcpCredential(input.sourceId);
+  if (token !== undefined) credentials.putMcpCredential(input.sourceId, { kind: "bearer", accessToken: token });
+  const entry: McpServerInput = existing === undefined
+    ? {
+      serverId: input.sourceId,
+      label,
+      url,
+      transport: "streamable-http",
+      auth: { kind: "bearer" },
+      readOnly: true,
+      profile: "knowloom",
+      createdAt: new Date().toISOString(),
+    }
+    : { ...existing, label, url };
   try {
-    writeSettings(paths, { knowledgeSources: next });
+    writeSettings(paths, {
+      mcpServers: existing === undefined
+        ? [...servers, entry]
+        : servers.map((server) => (server.serverId === input.sourceId ? entry : server)),
+    });
   } catch (error) {
     if (token !== undefined) {
-      if (previousToken === null) credentials.deleteKnowledgeSourceToken(input.sourceId);
-      else credentials.putKnowledgeSourceToken(input.sourceId, previousToken);
+      if (previousToken === null) credentials.deleteMcpCredential(input.sourceId);
+      else credentials.putMcpCredential(input.sourceId, previousToken);
     }
     throw error;
   }
@@ -118,7 +140,7 @@ export function upsertUserKnowledgeSource(
     sourceId: input.sourceId,
     label,
     url,
-    tokenConfigured: credentials.getKnowledgeSourceToken(input.sourceId) !== null,
+    tokenConfigured: credentials.getMcpCredential(input.sourceId) !== null,
   };
 }
 
@@ -128,67 +150,33 @@ export function removeUserKnowledgeSource(
   sourceId: string,
 ): void {
   assertSourceId(sourceId);
-  const sources = readSettings(paths).knowledgeSources;
-  if (!sources.some((source) => source.sourceId === sourceId)) {
+  const servers = readSettings(paths).mcpServers;
+  if (!servers.some((server) => server.serverId === sourceId && server.profile === "knowloom")) {
     throw new KnowledgeSourceError(404, "not_found", "Knowledge source not found.");
   }
-  writeSettings(paths, { knowledgeSources: sources.filter((source) => source.sourceId !== sourceId) });
-  credentials.deleteKnowledgeSourceToken(sourceId);
+  writeSettings(paths, { mcpServers: servers.filter((server) => server.serverId !== sourceId) });
+  credentials.deleteMcpCredential(sourceId);
 }
 
 export function resolveUserKnowledgeSources(
   paths: VoxLoomPaths,
   credentials: CredentialStore,
 ): ResolvedUserKnowledgeSource[] {
-  return readSettings(paths).knowledgeSources.flatMap((source) => {
-    const token = credentials.getKnowledgeSourceToken(source.sourceId);
-    return token === null ? [] : [{ sourceId: source.sourceId, label: source.label, url: source.url, token }];
+  // Read-only on purpose: callers fence on the credentials file's identity, so resolving must not rewrite it.
+  return profileServers(paths).flatMap((source) => {
+    const token = credentials.getKnowledgeSourceToken(source.serverId);
+    return token === null ? [] : [{ sourceId: source.serverId, label: source.label, url: source.url, token }];
   });
-}
-
-class TestFailure extends Error {
-  constructor(readonly reason: "unauthorized" | "unreachable" | "invalid_response") {
-    super(reason);
-  }
-}
-
-function defaultFetch(): FetchLike {
-  return (url, init) => (isLoopbackHttpUrl(url) ? fetchDirectLoopback(url, init) : fetch(url, init));
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseEnvelope(body: string): Record<string, unknown> {
-  const text = body.trim();
-  try {
-    if (text.startsWith("{")) {
-      const parsed: unknown = JSON.parse(text);
-      if (isRecord(parsed)) return parsed;
-    } else {
-      for (const line of text.split("\n")) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith("data:")) {
-          const parsed: unknown = JSON.parse(trimmed.slice(5).trim());
-          if (isRecord(parsed)) return parsed;
-        }
-      }
-    }
-  } catch {
-    // fall through
-  }
-  throw new TestFailure("invalid_response");
 }
 
 export async function testUserKnowledgeSource(
   paths: VoxLoomPaths,
   credentials: CredentialStore,
   sourceId: string,
-  fetchImpl: FetchLike = defaultFetch(),
+  fetchImpl?: FetchLike,
 ): Promise<KnowledgeSourceTestResult> {
   assertSourceId(sourceId);
-  const source = readSettings(paths).knowledgeSources.find((item) => item.sourceId === sourceId);
+  const source = profileServers(paths).find((item) => item.serverId === sourceId);
   if (source === undefined) {
     throw new KnowledgeSourceError(404, "not_found", "Knowledge source not found.");
   }
@@ -197,81 +185,30 @@ export async function testUserKnowledgeSource(
   return await probeKnowledgeSource({ url: source.url, token }, fetchImpl);
 }
 
-/** initialize + list_kbs against one MCP endpoint with a bounded per-request timeout. */
+/** initialize + list_kbs against one MCP endpoint with a bounded per-request timeout. Failures carry only a reason. */
 export async function probeKnowledgeSource(
   source: { url: string; token: string | null },
-  fetchImpl: FetchLike = defaultFetch(),
+  fetchImpl?: FetchLike,
 ): Promise<KnowledgeSourceTestResult> {
   const token = source.token;
-  let sessionId: string | null = null;
-  let requestId = 0;
-
-  const post = async (payload: Record<string, unknown>): Promise<string> => {
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-      "mcp-protocol-version": MCP_PROTOCOL_VERSION,
-    };
-    if (token !== null) headers.authorization = `Bearer ${token}`;
-    if (sessionId !== null) headers["mcp-session-id"] = sessionId;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS);
-    let response: Awaited<ReturnType<FetchLike>>;
-    let text: string;
-    try {
-      response = await fetchImpl(source.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-        redirect: "error",
-      });
-      text = await response.text();
-    } catch {
-      throw new TestFailure("unreachable");
-    } finally {
-      clearTimeout(timer);
-    }
-    if (response.status === 401 || response.status === 403) throw new TestFailure("unauthorized");
-    if (response.status >= 500) throw new TestFailure("unreachable");
-    const session = response.headers.get("mcp-session-id");
-    if (session !== null && session !== "") sessionId = session;
-    if (text.length > MAX_RESPONSE_BYTES) throw new TestFailure("invalid_response");
-    if (payload.id === undefined) return text;
-    if (!response.ok || text.trim() === "") throw new TestFailure("invalid_response");
-    return text;
-  };
-
-  const rpc = async (method: string, params: Record<string, unknown>): Promise<unknown> => {
-    requestId += 1;
-    const envelope = parseEnvelope(await post({ jsonrpc: "2.0", id: requestId, method, params }));
-    if (envelope.error !== undefined || !("result" in envelope)) throw new TestFailure("invalid_response");
-    return envelope.result;
-  };
-
+  let client: McpClient;
   try {
-    await rpc("initialize", {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
+    client = new McpClient({
+      url: source.url,
+      tokenProvider: token === null ? undefined : { header: async () => `Bearer ${token}` },
+      timeoutMs: TEST_TIMEOUT_MS,
       clientInfo: { name: "voxloom", version: "0.1.4" },
+      ...(fetchImpl === undefined ? {} : { fetchImpl: adaptFetchLike(fetchImpl) }),
     });
-    try {
-      await post({ jsonrpc: "2.0", method: "notifications/initialized" });
-    } catch (error) {
-      if (error instanceof TestFailure && error.reason === "unauthorized") throw error;
-    }
-    const result = await rpc("tools/call", { name: "list_kbs", arguments: {} });
-    if (!isRecord(result) || result.isError === true || !Array.isArray(result.content)) {
-      throw new TestFailure("invalid_response");
-    }
-    const text = result.content
-      .filter((item): item is Record<string, unknown> => isRecord(item) && item.type === "text")
-      .map((item) => String(item.text ?? ""))
-      .join("\n");
-    if (text === "") throw new TestFailure("invalid_response");
+  } catch {
+    return { ok: false, reason: "unreachable" };
+  }
+  try {
+    const result = await client.callTool("list_kbs", {});
+    if (result.text === "") return { ok: false, reason: "invalid_response" };
     return {
       ok: true,
-      kbs: parseKbTable(text).map((kb) => ({
+      kbs: parseKbTable(result.text).map((kb) => ({
         kbId: kb.kbId,
         name: kb.name,
         queryable: kb.queryable,
@@ -279,7 +216,8 @@ export async function probeKnowledgeSource(
       })),
     };
   } catch (error) {
-    return { ok: false, reason: error instanceof TestFailure ? error.reason : "invalid_response" };
+    const code = error instanceof McpError ? error.code : "invalid_response";
+    return { ok: false, reason: code === "unauthorized" || code === "unreachable" ? code : "invalid_response" };
   }
 }
 

@@ -52,8 +52,8 @@ voxloom knowledge import --installation ID \
 
 ## KnowLoom MCP 联邦契约（知识库实现契约）
 
-联邦检索客户端 `KnowLoomBridge`（src/knowledge/knowloom-bridge.ts:157）是通用
-Streamable-HTTP MCP JSON-RPC 客户端：只认下面的接口契约，不认实现。后端可以是
+联邦检索客户端 `KnowLoomBridge`（src/knowledge/knowloom-bridge.ts）是通用
+Streamable-HTTP MCP 客户端（src/mcp/client.ts）之上的薄封装：只认下面的接口契约，不认实现。后端可以是
 KnowLoom、LLM wiki、RAG 或任何 MCP server；VoxLoom 只消费返回的 markdown 文本。
 知识库实现方只需满足本节契约即可接入。
 
@@ -96,6 +96,19 @@ KnowLoom、LLM wiki、RAG 或任何 MCP server；VoxLoom 只消费返回的 mark
 - 带 token 时：发 `Authorization: Bearer`、禁 redirect（`redirect: "error"`）、
   响应与错误消息中脱敏 token；无 token 时远端 URL 只能裸连或由网络层
   （VPN/网关/mTLS）代为认证。
+
+### 客户端统一与来源配置
+
+- 联邦的三条路径共用同一个 MCP 客户端实现（`McpClient`）：`KnowLoomBridge`
+  （控制台目录、channel guest、`app.ts` 检索）、`probeKnowledgeSource`
+  （来源测试与可见 KB 探测）、`postScopeRpc`（范围代理的无状态上游 `tools/call`，
+  `handshake: "none"`、响应 id 必须与请求逐字相同）。契约不变：握手、
+  60s/15s 超时、4 MiB 上限、带 token 禁 redirect、错误文案与探测原因映射
+  （401/403→unauthorized，≥500 或连接失败→unreachable，其余→invalid_response）均由封装层保持。
+- 用户来源现在是 `mcpServers` 中 `profile: "knowloom"` 的条目（令牌在 `mcp:<id>`），
+  `resolveKnowLoomScopeSources` 由此派生 `u:<id>` 来源；旧 `knowledgeSources` 设置在读取时自动迁移，
+  旧令牌位置 `knowledge-source:<id>` 仍可读取。平台自有的 `knowloomMcpUrl` 与租户 endpoint（`self`）不变，
+  provisions 的 `p:` 来源（含 `kbIds` 白名单）不属于此迁移。`profile: "knowloom"` 的服务器不会被 `--mcp-server` 挂载。
 
 ### 消费方式与实现方边界
 
