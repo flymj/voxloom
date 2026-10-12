@@ -116,7 +116,7 @@ export const linkSchemas = {
     artifacts: z.boolean().optional(),
     /** Presence grants the forwarded host_skills.* tools; the parent retains the actual port. */
     skills: z.boolean().optional(),
-    personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite() }).strict().nullable(),
+    personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite().nullable() }).strict().nullable(),
     privateModel: z.object({
       grantId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
       modelId: z.string().min(1).max(128),
@@ -395,7 +395,7 @@ export interface ExecutorLinkServer {
      * The admissionRef never leaves the parent.
      */
     personal: {
-      policyInput: Record<string, unknown>; deadlineAt: number;
+      policyInput: Record<string, unknown>; deadlineAt: number | null;
       bind: (ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>;
     } | null;
     /**
@@ -434,7 +434,7 @@ export interface ExecutorLinkServer {
     } | null;
   }): Promise<{ runRef: string; runtimeRunId: string; taskId: string }>;
   /** Continue a parked run (same runRef/admission). */
-  resumeRun(runRef: string, input: Record<string, unknown>, deadlineAt?: number): Promise<{ runtimeRunId: string; taskId: string }>;
+  resumeRun(runRef: string, input: Record<string, unknown>, deadlineAt?: number | null): Promise<{ runtimeRunId: string; taskId: string }>;
   runStatus(runRef: string): Promise<{ status: string }>;
   cancelRun(runRef: string): Promise<void>;
   awaitRun(runRef: string): Promise<ExecutorFinal>;
@@ -581,35 +581,35 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       async handler(p, ctx) {
         const entry = lookup(session, p.runRef);
         if (!entry || entry.refused || entry.bound === null || entry.machines === null || entry.machineAbort.signal.aborted) throw new MachineExecutionError("machine_unavailable");
-        if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new MachineExecutionError("machine_timed_out");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new MachineExecutionError("machine_timed_out");
         const expiry = new AbortController();
-        const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
-        timer.unref?.();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
         const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
         try {
           const result = await entry.machines.invoke(p.operation, p.args, { signal, deadlineAt: entry.deadlineAt });
           if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new MachineExecutionError("machine_cancelled");
-          if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new MachineExecutionError("machine_timed_out");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new MachineExecutionError("machine_timed_out");
           return linkSchemas.machineResult.parse(result);
         } catch (error) {
           if (error instanceof MachineExecutionError) throw new MachineExecutionError(error.code);
           throw new MachineExecutionError("machine_execution_failed");
-        } finally { clearTimeout(timer); }
+        } finally { if (timer !== null) clearTimeout(timer); }
       },
     });
     // New describe fields are negotiated by method availability, preserving v2 peers' strict legacy result.
     const invokeSelf = async (p: z.output<typeof linkSchemas.selfParams>, ctx: MethodContext, extendedDescribe: boolean) => {
       const entry = lookup(session, p.runRef);
       if (!entry || entry.refused || entry.bound === null || entry.self === null || entry.machineAbort.signal.aborted) throw new SelfExecutionError("self_unavailable");
-      if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
+      if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
       const expiry = new AbortController();
-      const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
-      timer.unref?.();
+      const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+      timer?.unref?.();
       const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
       try {
         const result = await entry.self.invoke(p.operation, p.args, { signal, deadlineAt: entry.deadlineAt });
         if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new SelfExecutionError("self_cancelled");
-        if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
+        if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new SelfExecutionError("self_timed_out");
         if (p.operation === "describe") {
           const checked = selfDescribeResultSchema.parse(result);
           if (extendedDescribe) return checked;
@@ -620,7 +620,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       } catch (error) {
         if (error instanceof SelfExecutionError) throw new SelfExecutionError(error.code);
         throw new SelfExecutionError("self_failed");
-      } finally { clearTimeout(timer); }
+      } finally { if (timer !== null) clearTimeout(timer); }
     };
     channel.register(PARENT_METHODS.selfInvoke, {
       params: linkSchemas.selfParams, result: linkSchemas.selfResult, codes: [...SELF_ERROR_CODES],
@@ -635,20 +635,20 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       async handler(p, ctx) {
         const entry = lookup(session, p.runRef);
         if (!entry || entry.refused || entry.bound === null || entry.agents === null || entry.machineAbort.signal.aborted) throw new AgentCallError("agent_call_unavailable");
-        if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new AgentCallError("agent_call_timed_out");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new AgentCallError("agent_call_timed_out");
         const expiry = new AbortController();
-        const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
-        timer.unref?.();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
         const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
         try {
           const result = await entry.agents.invoke(p.operation, p.args, { toolCallId: p.toolCallId, signal, deadlineAt: entry.deadlineAt });
           if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new AgentCallError("agent_call_cancelled");
-          if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new AgentCallError("agent_call_timed_out");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new AgentCallError("agent_call_timed_out");
           return linkSchemas.agentsResult.parse(result);
         } catch (error) {
           if (error instanceof AgentCallError) throw new AgentCallError(error.code);
           throw new AgentCallError("agent_call_failed");
-        } finally { clearTimeout(timer); }
+        } finally { if (timer !== null) clearTimeout(timer); }
       },
     });
     channel.register(PARENT_METHODS.artifactsInvoke, {
@@ -656,22 +656,22 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       async handler(p, ctx) {
         const entry = lookup(session, p.runRef);
         if (!entry || entry.refused || entry.bound === null || entry.artifacts === null || entry.machineAbort.signal.aborted) throw new AgentArtifactError("agent_artifact_unavailable");
-        if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new AgentArtifactError("agent_artifact_timed_out");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new AgentArtifactError("agent_artifact_timed_out");
         // Reject a malformed or oversized file payload here so it never reaches the port.
         if (p.operation === "publish" && !agentArtifactLinkPublishSchema.safeParse({ operation: p.operation, args: p.args }).success) throw new AgentArtifactError("agent_artifact_invalid_input");
         const expiry = new AbortController();
-        const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
-        timer.unref?.();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
         const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
         try {
           const result = await entry.artifacts.invoke(p.operation, p.args, { toolCallId: p.toolCallId, signal, deadlineAt: entry.deadlineAt });
           if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new AgentArtifactError("agent_artifact_cancelled");
-          if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new AgentArtifactError("agent_artifact_timed_out");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new AgentArtifactError("agent_artifact_timed_out");
           return linkSchemas.artifactsResult.parse(result);
         } catch (error) {
           if (error instanceof AgentArtifactError) throw new AgentArtifactError(error.code);
           throw new AgentArtifactError("agent_artifact_failed");
-        } finally { clearTimeout(timer); }
+        } finally { if (timer !== null) clearTimeout(timer); }
       },
     });
     channel.register(PARENT_METHODS.skillsInvoke, {
@@ -679,21 +679,21 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       async handler(p, ctx) {
         const entry = lookup(session, p.runRef);
         if (!entry || entry.refused || entry.bound === null || entry.skills === null || entry.machineAbort.signal.aborted) throw new SelfExecutionError("self_unavailable");
-        if (entry.deadlineAt === null || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
         const expiry = new AbortController();
-        const timer = setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
-        timer.unref?.();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
         const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
         try {
           // Identity (subject, revision, session) is never taken from the executor: the parent derives it from the tracked run.
           const result = await entry.skills.invoke(p.operation, p.args, { signal, deadlineAt: entry.deadlineAt, runId: p.context.run_id, callId: p.context.call_id });
           if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new SelfExecutionError("self_cancelled");
-          if (expiry.signal.aborted || entry.deadlineAt <= Date.now()) throw new SelfExecutionError("self_timed_out");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new SelfExecutionError("self_timed_out");
           return linkSchemas.skillsResult.parse(result);
         } catch (error) {
           if (error instanceof SelfExecutionError) throw new SelfExecutionError(error.code);
           throw new SelfExecutionError("self_failed");
-        } finally { clearTimeout(timer); }
+        } finally { if (timer !== null) clearTimeout(timer); }
       },
     });
     channel.register("personal.bindRun", {
@@ -1038,7 +1038,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async resumeRun(ref, input, deadlineAt) {
       const { session, entry } = ownRun(ref);
       // The deadline is per execution: the parent refreshes it at each reply (the executor restarts its own clock).
-      if (deadlineAt !== undefined && entry.deadlineAt !== null) entry.deadlineAt = deadlineAt;
+      if (deadlineAt !== undefined) entry.deadlineAt = deadlineAt;
       return await rpc(session, "run.resume", { runRef: ref, input }, linkSchemas.dispatched);
     },
     async runStatus(ref) {

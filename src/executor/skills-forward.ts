@@ -19,13 +19,13 @@ export interface SkillsForwardRun {
   personal: unknown | null;
   skillsEnabled: boolean;
   runtimeRunId: string | null;
-  deadlineAt: number;
+  deadlineAt: number | null;
   final: boolean;
   cancelled: boolean;
 }
 export interface SkillsForwardOptions {
   runForRuntimeRunId(runId: string): SkillsForwardRun | undefined;
-  invoke(runRef: string, context: inProcess.HostSkillInvocationContext, operation: SkillsOperation, args: Record<string, unknown>, deadlineAt: number): Promise<Record<string, unknown>>;
+  invoke(runRef: string, context: inProcess.HostSkillInvocationContext, operation: SkillsOperation, args: Record<string, unknown>, deadlineAt: number | null): Promise<Record<string, unknown>>;
 }
 
 /** Trusted binding for a personal run the parent gave a skills port. subject_id equals the run's agentId by construction. */
@@ -48,7 +48,7 @@ export function createHostSkillForwardingPort(options: SkillsForwardOptions): in
       const record = options.runForRuntimeRunId(context.run_id);
       if (!record || record.personal === null || !record.skillsEnabled || record.final) throw new HostSkillCallError("self_unavailable");
       if (record.cancelled) throw new HostSkillCallError("self_cancelled");
-      if (record.deadlineAt <= Date.now()) throw new HostSkillCallError("self_timed_out");
+      if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw new HostSkillCallError("self_timed_out");
       try {
         const result = await options.invoke(record.runRef, context, operation, args, record.deadlineAt);
         if (context.signal.aborted || record.cancelled) throw new HostSkillCallError("self_cancelled");

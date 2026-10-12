@@ -110,7 +110,7 @@ export interface AgentCallRecord {
   childKind: "personal" | "a2a"; childRequestId: string | null; remoteTaskId: string | null; remoteContextId: string | null;
   callerOwnerAccountId: string; callerAgentId: string; targetOwnerAccountId: string; targetAgentId: string;
   depth: number; path: string[]; state: AgentCallState; reason: string | null; resultText: string | null; question: string | null;
-  deadlineAt: number; createdAt: number; updatedAt: number;
+  deadlineAt: number | null; createdAt: number; updatedAt: number;
   /** Remote artifacts this call saw but did not import (v13); never backed by a store revision. */
   externalRefs: ExternalArtifactRef[];
   /** Where the remote Agent card lives and how to authenticate (v14); null before the target was recorded. */
@@ -159,7 +159,7 @@ const callRecord = (r: CallRow): AgentCallRecord => ({
   childKind: r.child_kind, childRequestId: r.child_request_id, remoteTaskId: r.remote_task_id, remoteContextId: r.remote_context_id,
   callerOwnerAccountId: r.caller_owner_account_id, callerAgentId: r.caller_agent_id, targetOwnerAccountId: r.target_owner_account_id,
   targetAgentId: r.target_agent_id, depth: r.depth, path: JSON.parse(r.path_json) as string[], state: r.state, reason: r.reason,
-  resultText: r.result_text, question: r.question, deadlineAt: r.deadline_at, createdAt: r.created_at, updatedAt: r.updated_at,
+  resultText: r.result_text, question: r.question, deadlineAt: r.deadline_at === 0 ? null : r.deadline_at, createdAt: r.created_at, updatedAt: r.updated_at,
   externalRefs: parseRefs(r.external_refs_json),
   remoteCardUrl: r.remote_card_url ?? null, remoteAuth: r.remote_auth ?? null,
   remoteReconciledAt: r.remote_reconciled_at ?? null, remoteReconcileReason: r.remote_reconcile_reason ?? null,
@@ -239,13 +239,14 @@ export class PersonalCollaborationStore {
 
   createCall(input: {
     userId: string; parentRequestId: string; parentToolCallId: string; callerOwnerAccountId: string; callerAgentId: string;
-    target: { ownerAccountId: string; agentId: string }; chainId: string; depth: number; path: string[]; deadlineAt: number; now: number;
+    target: { ownerAccountId: string; agentId: string }; chainId: string; depth: number; path: string[]; deadlineAt: number | null; now: number;
     childKind?: "personal" | "a2a";
   }): { record: AgentCallRecord; created: boolean } {
     const userId = text(input.userId), parentRequestId = text(input.parentRequestId), parentToolCallId = text(input.parentToolCallId);
     const callerOwner = text(input.callerOwnerAccountId), callerAgent = text(input.callerAgentId);
     const targetOwner = text(input.target?.ownerAccountId), targetAgent = text(input.target?.agentId), chainId = text(input.chainId);
-    const depth = int(input.depth, 1), deadlineAt = int(input.deadlineAt), now = int(input.now);
+    // Keep the existing NOT NULL integer schema: zero encodes an unlimited chain.
+    const depth = int(input.depth, 1), deadlineAt = input.deadlineAt === null ? 0 : int(input.deadlineAt, 1), now = int(input.now);
     if (depth > 16 || !Array.isArray(input.path) || input.path.length > 17) return fail("invalid_input");
     const path = input.path.map(entry => text(entry, 400));
     const childKind = input.childKind ?? "personal";

@@ -17,7 +17,7 @@ export interface NativeCliExecInput {
     /** Model/general-exec argv WITHOUT the CLI name; the host prepends its own identity selector. */
     argv: readonly string[];
     signal: AbortSignal;
-    deadlineAt: number;
+    deadlineAt: number | null;
     runTag: string;
     runScope: PersonalRunScope;
 }
@@ -104,7 +104,7 @@ export function createNativeCliHost(options: NativeCliHostOptions): {
                     host = new PluginCommandHost(store, runtime ? { dirs: runtime.dirs, processHost: runtime.host, policy: runtime.policy } : {});
                     hosts.set(provider, host);
                 }
-                const launch = await host.prepare({ userId: input.userId, pluginId: provider, generation: authless?null:account!.generation, claim, selection: capture.selection, config: capture.config, identity: authless?null:account!.identity, purpose: 'command', signal, deadline: Math.min(input.deadlineAt, (options.clock ?? Date.now)() + (options.lifetimeMs ?? 120000)), argv: input.argv, alias: input.cli });
+                const launch = await host.prepare({ userId: input.userId, pluginId: provider, generation: authless?null:account!.generation, claim, selection: capture.selection, config: capture.config, identity: authless?null:account!.identity, purpose: 'command', signal, deadline: Math.min(input.deadlineAt ?? Infinity, (options.clock ?? Date.now)() + (options.lifetimeMs ?? 120000)), argv: input.argv, alias: input.cli });
                 pending.set(claim,{host,launch});
                 const outcome = await host.runPrepared(launch, () => { const intent = store.armExec(claim, authless?null:account!.generation, input.runScope); armed = true; return intent; }, undefined, NATIVE_CLI_MAX_OUTPUT_BYTES);
                 if (outcome.cleanup !== 'confirmed')

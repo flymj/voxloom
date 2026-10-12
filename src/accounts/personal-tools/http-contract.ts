@@ -89,7 +89,7 @@ export interface PersonalCollaborationCall {
   direction: "child" | "parent";
   counterpartRequestId: string | null;
   targetAgentId: string; targetOwnerAccountId: string;
-  childKind: "personal" | "a2a"; state: string; depth: number; deadlineAt: number; reason: string | null;
+  childKind: "personal" | "a2a"; state: string; depth: number; deadlineAt: number | null; reason: string | null;
   remoteTaskId?: string | undefined; createdAt: number; updatedAt: number;
   externalRefs: Array<{ id: string; name: string; mediaType: string; sizeBytes: number }>;
 }
@@ -407,7 +407,7 @@ const messagePart = z.discriminatedUnion("kind", [
 export const personalCollaborationDetailSchema = z.object({
   calls: z.array(z.object({
     callId: personalUuidSchema, direction: z.enum(["child", "parent"]), counterpartRequestId: personalUuidSchema.nullable(), targetAgentId: label(200),
-    targetOwnerAccountId: label(64), childKind: z.enum(["personal", "a2a"]), state: callState, depth: integer, deadlineAt: integer, reason: z.string().max(400).nullable(),
+    targetOwnerAccountId: label(64), childKind: z.enum(["personal", "a2a"]), state: callState, depth: integer, deadlineAt: integer.nullable(), reason: z.string().max(400).nullable(),
     remoteTaskId: label(400).optional(), createdAt: integer, updatedAt: integer,
     externalRefs: z.array(z.object({ id: label(400), name: label(400), mediaType: label(200), sizeBytes: integer }).strict()).max(64),
   }).strict()).max(65),

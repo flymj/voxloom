@@ -95,7 +95,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); nativeCliMultiUser?: boolean; userId?: string; actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRuntimeSeconds?: number | null; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); nativeCliMultiUser?: boolean; userId?: string; actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -127,14 +127,14 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
     mkdirSync(join(tenant.root, "knowloom"), { recursive: true });
     writeFileSync(join(tenant.root, "knowloom/endpoint.json"), JSON.stringify({ schema: "voxloom.knowloom.endpoint.v1", url: `http://127.0.0.1:${kb.port}/mcp/`, token: kbSecret }));
   }
-  const agent = agentRegistry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: options.knowloomKbs }) });
+  const agent = agentRegistry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", limits: {maxTaskRuntimeSeconds: options.maxTaskRuntimeSeconds ?? null}, ...(options.knowloomKbs === undefined ? {} : { knowloomKbs: options.knowloomKbs }) });
 
   const driverCalls: Array<{ userId: string; action: unknown }> = [];
   const driver: PersonalActionDriver = {
     async *execute(input) { driverCalls.push({ userId: input.userId, action: input.action }); yield { kind: "completed", payload: { ok: true } }; },
   };
   let server: ExecutorLinkServer | null = null;
-  const calls = { dispatch: [] as Array<Record<string, unknown>>, dispatchArgs: [] as Array<Record<string, unknown>>, resume: 0, cancel: 0, runRefs: [] as string[] };
+  const calls = { dispatch: [] as Array<Record<string, unknown>>, dispatchArgs: [] as Array<Record<string, unknown>>, resume: 0, resumeDeadlines: [] as Array<number | null | undefined>, cancel: 0, runRefs: [] as string[] };
   // Observation only: forwards to the real link server.
   const observed: PersonalExecutorLink = {
     isLive: () => server?.isLive() === true,
@@ -146,7 +146,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; connect?: Pe
       void dispatched.then((r) => { calls.runRefs.push(r.runRef); }, () => { /* refused dispatches are asserted by the tests */ });
       return dispatched;
     },
-    resumeRun: (ref, input) => { calls.resume += 1; return server!.resumeRun(ref, input); },
+    resumeRun: (ref, input, deadline) => { calls.resume += 1; calls.resumeDeadlines.push(deadline); return server!.resumeRun(ref, input, deadline); },
     runStatus: (ref) => server!.runStatus(ref),
     cancelRun: (ref) => { calls.cancel += 1; return server!.cancelRun(ref); },
     awaitRun: (ref) => server!.awaitRun(ref),
@@ -671,9 +671,26 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(done.question).toBeNull();
     expect(f.calls.dispatch).toHaveLength(1);
     expect(f.calls.resume).toBe(1);
+    expect(f.calls.dispatch[0]!.limits).toEqual({});
+    expect((f.calls.dispatchArgs[0]!.personal as {deadlineAt: unknown}).deadlineAt).toBeNull();
+    expect(f.calls.resumeDeadlines).toEqual([null]);
     expect(slotCount(f.root, id)).toBe(1);
     expect(f.driverCalls).toHaveLength(1);
     expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("finite task deadline remains finite and refreshes on a question reply", async () => {
+    const f = await fixture({ scripts: { "FINITE-REPLY": [ASK, SEARCH] }, maxTaskRuntimeSeconds: 30 });
+    const created = await f.service.createTask(A, f.input("FINITE-REPLY"));
+    const waiting = await f.until(created.request.requestId, waitingInput);
+    const initial = (f.calls.dispatchArgs[0]!.personal as {deadlineAt: number}).deadlineAt;
+    expect(f.calls.dispatch[0]!.limits).toEqual({max_wall_seconds: 30});
+    expect(initial).toBeGreaterThan(Date.now());
+    await f.service.replyTask(A, created.request.requestId, waiting.request.revision, "Project Orion");
+    await f.until(created.request.requestId, v => v.status === "completed");
+    expect(f.calls.resumeDeadlines[0]).toBeGreaterThan(initial);
+    expect(f.driverCalls).toHaveLength(1);
     noInProcessRuntime();
   }, 180_000);
 
