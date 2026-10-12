@@ -162,10 +162,10 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
-  voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]
+  voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]  # alias of "mcp list|remove|test" for --profile knowloom servers
   voxloom [--data-dir PATH] knowledge source add --id ID --label TEXT --url URL (--token TOKEN | --token-file PATH) [--json]
   voxloom [--data-dir PATH] mcp list|remove|test [--id ID] [--json]  # generic remote MCP servers (streamable HTTP, bearer or OAuth); read-only by default
-  voxloom [--data-dir PATH] mcp add --id ID --label TEXT --url URL [--auth none|bearer|oauth] [--bearer-stdin | --bearer-file PATH] [--oauth-resource URL] [--oauth-authorization-server URL] [--oauth-client-id ID] [--oauth-scope S ...] [--headless-endpoint URL] [--headless-tool NAME] [--headless-code-arg NAME] [--header NAME=VALUE ...] [--timeout-ms N] [--allow-write --ack write] [--allow PATTERN ...] [--deny PATTERN ...] [--confirm PATTERN ...] [--json]  # secrets only via stdin or file, never argv; --allow-write (readOnly=false) needs --ack write (preview on stderr, nothing written, exit 3 otherwise)
+  voxloom [--data-dir PATH] mcp add --id ID --label TEXT --url URL [--auth none|bearer|oauth] [--bearer-stdin | --bearer-file PATH] [--oauth-resource URL] [--oauth-authorization-server URL] [--oauth-client-id ID] [--oauth-scope S ...] [--headless-endpoint URL] [--headless-tool NAME] [--headless-code-arg NAME] [--header NAME=VALUE ...] [--timeout-ms N] [--profile knowloom] [--allow-write --ack write] [--allow PATTERN ...] [--deny PATTERN ...] [--confirm PATTERN ...] [--json]  # --profile knowloom registers a KnowLoom knowledge source (bearer, read-only, URL ending /mcp; replaces "knowledge source add"); secrets only via stdin or file, never argv; --allow-write (readOnly=false) needs --ack write (preview on stderr, nothing written, exit 3 otherwise)
   voxloom [--data-dir PATH] mcp auth --id ID (--bearer-stdin | --bearer-file PATH | --code-stdin | --code-file PATH | --refresh | --browser) [--json]  # store a bearer token, redeem a one-time code at the headless endpoint, force a refresh, or print a PKCE URL and read the returned code from stdin
   voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject|retire|supersede|restore|forget|promote [options] [--json]
   voxloom [--data-dir PATH] knowledge candidate confirm --installation ID --candidate ID --expected-revision N [--use profile|retrieval] [--json]
@@ -2145,7 +2145,19 @@ function memoryTier(value: string): MemoryTier {
   return value as MemoryTier;
 }
 
+const KNOWLEDGE_SOURCE_DEPRECATION = "note: `knowledge source` is an alias for `voxloom mcp ... --profile knowloom` (see `voxloom mcp list`); prefer `voxloom mcp`.\n";
+
 async function knowledgeSourceCommand(
+  paths: VoxLoomPaths,
+  credentials: CredentialStore,
+  args: readonly string[],
+  json: boolean,
+): Promise<CliResult> {
+  const result = await knowledgeSourceAlias(paths, credentials, args, json);
+  return { ...result, stderr: `${KNOWLEDGE_SOURCE_DEPRECATION}${result.stderr}` };
+}
+
+async function knowledgeSourceAlias(
   paths: VoxLoomPaths,
   credentials: CredentialStore,
   args: readonly string[],

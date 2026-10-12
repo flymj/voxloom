@@ -34,7 +34,7 @@ export interface McpCliDeps extends McpServiceOptions {
 
 const ADD_VALUE_OPTIONS = [
   "--id", "--label", "--url", "--auth", "--bearer-file", "--oauth-resource", "--oauth-authorization-server", "--oauth-client-id",
-  "--headless-endpoint", "--headless-tool", "--headless-code-arg", "--timeout-ms", "--ack",
+  "--headless-endpoint", "--headless-tool", "--headless-code-arg", "--timeout-ms", "--profile", "--ack",
 ] as const;
 const REPEATABLE_ADD_OPTIONS = ["--oauth-scope", "--header", "--confirm", "--allow", "--deny"] as const;
 
@@ -115,8 +115,9 @@ function table(rows: string[][]): string {
 
 function renderList(servers: McpListedServer[]): string {
   if (servers.length === 0) return "No MCP servers configured.";
+  const profiles = servers.some((server) => server.profile !== undefined);
   return table([
-    ["ID", "LABEL", "URL", "AUTH", "MODE", "CREDENTIAL"],
+    ["ID", "LABEL", "URL", "AUTH", "MODE", "CREDENTIAL", ...(profiles ? ["PROFILE"] : [])],
     ...servers.map((server) => [
       server.serverId,
       server.label,
@@ -124,6 +125,7 @@ function renderList(servers: McpListedServer[]): string {
       server.auth.kind,
       server.readOnly ? "read-only" : "write-allowed",
       server.auth.kind === "none" ? "-" : server.credentialConfigured ? "configured" : "missing",
+      ...(profiles ? [server.profile ?? "-"] : []),
     ]),
   ]);
 }
@@ -166,7 +168,9 @@ async function addCommand(
   const oauthOptions = ["--oauth-resource", "--oauth-authorization-server", "--oauth-client-id", "--headless-endpoint", "--headless-tool", "--headless-code-arg"]
     .filter((name) => options.values.has(name));
   const scopes = repeated.values.get("--oauth-scope");
-  const kind = options.values.get("--auth") ?? (hasBearer ? "bearer" : "none");
+  const profile = options.values.get("--profile");
+  if (profile !== undefined && profile !== "knowloom") throw new Error("--profile must be knowloom");
+  const kind = options.values.get("--auth") ?? (hasBearer || profile !== undefined ? "bearer" : "none");
   if (kind !== "none" && kind !== "bearer" && kind !== "oauth") throw new Error("--auth must be none, bearer or oauth");
   if (hasBearer && kind !== "bearer") throw new Error("--bearer-stdin / --bearer-file only apply to --auth bearer");
   if (kind !== "oauth" && (oauthOptions.length > 0 || scopes !== undefined)) {
@@ -179,6 +183,7 @@ async function addCommand(
 
   // Confirmation gate first: nothing is read or written without --ack write.
   const allowWrite = options.flags.has("--allow-write");
+  if (profile !== undefined && allowWrite) throw new Error("--profile knowloom servers are read-only; --allow-write does not apply");
   const ack = options.values.get("--ack");
   if (ack !== undefined && ack !== MCP_WRITE_ACK) {
     throw new Error(`--ack ${ack} does not match a confirm-tier change in this request; acknowledge each key explicitly (no blanket ack)`);
@@ -225,6 +230,7 @@ async function addCommand(
     ...(headers === undefined ? {} : { headers }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     readOnly: !allowWrite,
+    ...(profile === undefined ? {} : { profile }),
     ...(tools === undefined ? {} : { tools }),
     ...(bearerToken === undefined ? {} : { bearerToken }),
   });
@@ -276,7 +282,7 @@ async function authCommand(
   return success(await flow.finish(pasted), json);
 }
 
-/** `voxloom mcp list|add|remove|auth|test`. Secrets only via stdin/file; output is redacted. */
+/** `voxloom mcp list|add|remove|auth|test` (`add --profile knowloom` registers a KnowLoom knowledge source). Secrets only via stdin/file; output is redacted. */
 export async function mcpCommand(
   paths: VoxLoomPaths,
   store: CredentialStore,

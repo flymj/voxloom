@@ -23,6 +23,8 @@ export interface McpMountHost {
 }
 
 /**
+ * Servers with the `knowloom` profile are knowledge sources reached through the knowledge scope (grants, KB allowlists),
+ * so they are never mounted here.
  * Starts the loopback mount proxy on first use. Server configuration is re-read from settings on every call, so removing
  * a server (or flipping it back to read-only) takes effect for runs already in flight.
  */
@@ -35,7 +37,7 @@ export function createMcpMountHost(options: {
   let starting: Promise<McpMountServerHandle> | null = null;
   const server = (confirmation: McpConfirmationPort): Promise<McpMountServerHandle> => {
     starting ??= startMcpMountServer({
-      resolveServer: (serverId) => readSettings(options.paths).mcpServers.find((item) => item.serverId === serverId) ?? null,
+      resolveServer: (serverId) => readSettings(options.paths).mcpServers.find((item) => item.serverId === serverId && item.profile !== "knowloom") ?? null,
       createClient: (config) => createMcpClient(options.credentials, config, options.service ?? {}),
       confirmation,
       audit: options.audit,
@@ -47,7 +49,7 @@ export function createMcpMountHost(options: {
   };
   return {
     async prepare({ runRef, serverIds, confirmation }) {
-      const configured = readSettings(options.paths).mcpServers.filter((item) => serverIds.includes(item.serverId));
+      const configured = readSettings(options.paths).mcpServers.filter((item) => item.profile !== "knowloom" && serverIds.includes(item.serverId));
       if (configured.length === 0) return null;
       const handle = await server(confirmation);
       const issued = handle.issueGrant({ runRef, serverIds: configured.map((item) => item.serverId) });

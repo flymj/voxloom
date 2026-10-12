@@ -3,6 +3,8 @@ import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 export const MCP_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MCP_DEFAULT_TIMEOUT_MS = 30_000;
+/** Message of the `invalid_response` raised when a response exceeds `maxResponseBytes`. */
+export const MCP_RESPONSE_TOO_LARGE = "MCP response is too large";
 const MAX_TOOL_PAGES = 10;
 const MAX_ERROR_TEXT = 300;
 const FORBIDDEN_STATIC_HEADERS = new Set(["authorization", "mcp-session-id", "mcp-protocol-version", "content-type", "accept", "host", "content-length"]);
@@ -14,7 +16,15 @@ export class McpError extends Error {
   constructor(
     readonly code: McpErrorCode,
     message: string,
-    readonly details: { status?: number | undefined; resourceMetadataUrl?: string | undefined; rpcCode?: number | undefined } = {},
+    readonly details: {
+      status?: number | undefined;
+      resourceMetadataUrl?: string | undefined;
+      rpcCode?: number | undefined;
+      /** JSON-RPC method of the failed request (protocol_error and transport failures of a request). */
+      method?: string | undefined;
+      /** Scrubbed transport failure text; only set with the `networkDetail` option. */
+      detail?: string | undefined;
+    } = {},
   ) {
     super(message);
     this.name = "McpError";
@@ -50,6 +60,17 @@ export interface McpClientOptions {
   fetchImpl?: McpFetch | undefined;
   clientInfo?: { name: string; version: string } | undefined;
   maxResponseBytes?: number | undefined;
+  /** `fetch` redirect policy for requests. Default `error` (a redirect never carries a credential elsewhere). */
+  redirect?: "error" | "follow" | "manual" | undefined;
+  /**
+   * Exact-response mode: anything on the wire that is neither a notification nor the response with the request's id
+   * (a response with another id, a server request, a JSON batch) is `invalid_response` instead of being skipped.
+   */
+  strictResponses?: boolean | undefined;
+  /** `isError` tool results throw `tool_error` with the full, unmodified text instead of a truncated single-line summary. */
+  verbatimToolErrors?: boolean | undefined;
+  /** Keep the scrubbed transport failure text (for example `connection refused`) in `McpError.details.detail`. */
+  networkDetail?: boolean | undefined;
 }
 
 export interface McpServerInfo {
@@ -121,16 +142,24 @@ async function readBoundedText(response: Response, maximum: number): Promise<str
   }
 }
 
+type RequestId = number | string;
+
 /** Is this value a JSON-RPC response (result or error) with the expected id? */
-function isResponseFor(value: unknown, id: number): value is Record<string, unknown> {
+function isResponseFor(value: unknown, id: RequestId): value is Record<string, unknown> {
   return isRecord(value) && value.jsonrpc === "2.0" && value.id === id && ("result" in value || "error" in value);
+}
+
+/** A JSON-RPC notification: a method without an id. */
+function isNotification(value: unknown): boolean {
+  return isRecord(value) && value.jsonrpc === "2.0" && !("id" in value) && typeof value.method === "string"
+    && !("result" in value) && !("error" in value);
 }
 
 /**
  * Strict SSE read: events are separated by blank lines, `data:` lines are joined; the first JSON-RPC response with
  * the expected id wins. Notifications and server requests are skipped; malformed event data is invalid_response.
  */
-async function readSseResponse(response: Response, id: number, maximum: number): Promise<Record<string, unknown>> {
+async function readSseResponse(response: Response, id: RequestId, maximum: number, strict: boolean): Promise<Record<string, unknown>> {
   const declared = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maximum) throw new BodyTooLarge();
   if (response.body === null) throw new McpError("invalid_response", "MCP server returned an empty event stream");
@@ -150,7 +179,9 @@ async function readSseResponse(response: Response, id: number, maximum: number):
     } catch {
       throw new McpError("invalid_response", "MCP server sent a malformed event");
     }
-    return isResponseFor(value, id) ? value : null;
+    if (isResponseFor(value, id)) return value;
+    if (strict && !isNotification(value)) throw new McpError("invalid_response", "MCP server sent an unexpected message");
+    return null;
   };
   try {
     while (true) {
@@ -206,6 +237,10 @@ export class McpClient {
   readonly #fetch: McpFetch;
   readonly #clientInfo: { name: string; version: string };
   readonly #maxBytes: number;
+  readonly #redirect: "error" | "follow" | "manual";
+  readonly #strict: boolean;
+  readonly #verbatimErrors: boolean;
+  readonly #networkDetail: boolean;
   #id = 0;
   #sessionId: string | null = null;
   #info: McpServerInfo | null = null;
@@ -233,6 +268,10 @@ export class McpClient {
     this.#fetch = options.fetchImpl ?? defaultFetch;
     this.#clientInfo = options.clientInfo ?? { name: "voxloom", version: "0.1" };
     this.#maxBytes = options.maxResponseBytes ?? MCP_MAX_RESPONSE_BYTES;
+    this.#redirect = options.redirect ?? "error";
+    this.#strict = options.strictResponses ?? false;
+    this.#verbatimErrors = options.verbatimToolErrors ?? false;
+    this.#networkDetail = options.networkDetail ?? false;
   }
 
   /** Server details after the handshake; null before it (or in `handshake: "none"` mode). */
@@ -274,6 +313,18 @@ export class McpClient {
     return tools;
   }
 
+  /**
+   * One raw JSON-RPC request; resolves to the unmodified `result`. `id` pins the request id (default: a counter); the
+   * response must carry exactly that id. In `handshake: "none"` mode no `initialize` is sent.
+   */
+  async request(
+    method: string,
+    params: Record<string, unknown> = {},
+    options: { signal?: AbortSignal; id?: number | string } = {},
+  ): Promise<unknown> {
+    return await this.#request(method, params, options.signal, options.id);
+  }
+
   /** Call a tool. `isError` results throw `tool_error` with the joined text. */
   async callTool(name: string, args: Record<string, unknown> = {}, options: { signal?: AbortSignal } = {}): Promise<McpToolResult> {
     const result = await this.#request("tools/call", { name, arguments: args }, options.signal);
@@ -285,7 +336,8 @@ export class McpClient {
       .map((item) => item.text as string)
       .join("\n");
     if (result.isError === true) {
-      throw new McpError("tool_error", truncate(this.#scrub(text)) || "MCP tool reported an error");
+      const scrubbed = this.#scrub(text);
+      throw new McpError("tool_error", (this.#verbatimErrors ? scrubbed : truncate(scrubbed)) || "MCP tool reported an error");
     }
     return {
       text,
@@ -359,32 +411,40 @@ export class McpClient {
     return info;
   }
 
-  async #request(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  async #request(method: string, params: Record<string, unknown>, signal?: AbortSignal, id?: RequestId): Promise<unknown> {
     if (this.#handshake === "lazy") await this.#ensureInitialized(signal);
     try {
-      return await this.#send(method, params, signal);
+      return await this.#send(method, params, signal, id);
     } catch (error) {
       // An expired session is a 404 once a session id was issued: re-initialize and retry exactly once.
       if (error instanceof McpError && error.status === 404 && this.#sessionId !== null && this.#handshake === "lazy") {
         this.#sessionId = null;
         this.#info = null;
         await this.#ensureInitialized(signal);
-        return await this.#send(method, params, signal);
+        return await this.#send(method, params, signal, id);
       }
       throw error;
     }
   }
 
-  async #send(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  async #send(method: string, params: Record<string, unknown>, signal?: AbortSignal, pinnedId?: RequestId): Promise<unknown> {
     this.#id += 1;
-    const id = this.#id;
-    const envelope = await this.#post({ jsonrpc: "2.0", id, method, params }, signal, true);
+    const id = pinnedId ?? this.#id;
+    let envelope: Record<string, unknown> | null;
+    try {
+      envelope = await this.#post({ jsonrpc: "2.0", id, method, params }, signal, true);
+    } catch (error) {
+      if (error instanceof McpError && error.details.method === undefined) {
+        throw new McpError(error.code, error.message, { ...error.details, method });
+      }
+      throw error;
+    }
     if (envelope === null) throw new McpError("invalid_response", "MCP server returned no response");
     if ("error" in envelope && envelope.error !== undefined) {
       const rpc = isRecord(envelope.error) ? envelope.error : {};
       const message = typeof rpc.message === "string" ? rpc.message : "request failed";
       const rpcCode = typeof rpc.code === "number" ? rpc.code : undefined;
-      throw new McpError("protocol_error", truncate(this.#scrub(message)), { rpcCode });
+      throw new McpError("protocol_error", truncate(this.#scrub(message)), { rpcCode, method });
     }
     if (!("result" in envelope)) throw new McpError("invalid_response", "MCP response has neither result nor error");
     return envelope.result;
@@ -475,10 +535,14 @@ export class McpClient {
           headers,
           body: JSON.stringify(payload),
           signal: controller.signal,
-          redirect: "error",
+          redirect: this.#redirect,
         });
-      } catch {
-        throw new McpError("unreachable", timedOut ? "MCP request timed out" : signal?.aborted === true ? "MCP request aborted" : "MCP server is unreachable");
+      } catch (cause) {
+        const message = timedOut ? "MCP request timed out" : signal?.aborted === true ? "MCP request aborted" : "MCP server is unreachable";
+        const detail = this.#networkDetail
+          ? this.#scrub(cause instanceof Error ? cause.message : String(cause))
+          : undefined;
+        throw new McpError("unreachable", message, detail === undefined ? {} : { detail });
       }
       const status = response.status;
       if (status === 401 || status === 403) {
@@ -503,9 +567,9 @@ export class McpClient {
         return null;
       }
       const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-      const id = payload.id as number;
+      const id = payload.id as RequestId;
       try {
-        if (type === "text/event-stream") return await readSseResponse(response, id, this.#maxBytes);
+        if (type === "text/event-stream") return await readSseResponse(response, id, this.#maxBytes, this.#strict);
         if (type !== "application/json") {
           void response.body?.cancel().catch(() => {});
           throw new McpError("invalid_response", "MCP server returned an unsupported content type");
@@ -517,13 +581,16 @@ export class McpClient {
         } catch {
           throw new McpError("invalid_response", "MCP server returned malformed JSON");
         }
+        if (this.#strict && !isResponseFor(value, id)) {
+          throw new McpError("invalid_response", "MCP server returned no matching response");
+        }
         const candidates = Array.isArray(value) ? value : [value];
         const found = candidates.find((item) => isResponseFor(item, id));
         if (found === undefined) throw new McpError("invalid_response", "MCP server returned no matching response");
         return found as Record<string, unknown>;
       } catch (error) {
         if (error instanceof McpError) throw error;
-        if (error instanceof BodyTooLarge) throw new McpError("invalid_response", "MCP response is too large");
+        if (error instanceof BodyTooLarge) throw new McpError("invalid_response", MCP_RESPONSE_TOO_LARGE);
         throw new McpError(timedOut || signal?.aborted === true ? "unreachable" : "invalid_response", timedOut ? "MCP request timed out" : "MCP response could not be read");
       }
     } finally {
