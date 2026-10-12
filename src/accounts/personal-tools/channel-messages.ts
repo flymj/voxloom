@@ -49,6 +49,8 @@ export const PENDING_BINDING_TEXT = "当前操作需要确认你的 VoxLoom 身�
 export const BINDING_EXPIRED_TEXT = "绑定没有在 15 分钟内完成，这条请求已作废。绑定后请重新发送。";
 
 export function rejectionText(code: string): string {
+  if (code === "private_reply_ambiguous") return "你有多个群任务正在私聊等待回复，请回到对应群里 @机器人回复，避免接错任务。";
+  if (code === "private_reply_inactive") return "之前的群任务当前已不在等待回复，请回到原群查看任务状态；这条消息没有创建新任务。";
   return Object.hasOwn(REJECTIONS, code) ? REJECTIONS[code as ChannelRejectionCode] : `无法处理这条消息（${code}）。`;
 }
 

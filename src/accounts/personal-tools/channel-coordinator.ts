@@ -314,8 +314,38 @@ export class ChannelTaskCoordinator {
     ]);
   }
 
+  /** The private chat's default Agent is not the owner of a group task's clarification. */
+  async #privateQuestionReply(intake: IntakeView, userId: string, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
+    if (intake.provider !== "dingtalk" || intake.conversationKind !== "direct" || ["新会话", "新对话"].includes(text.trim())) return false;
+    const candidates = this.#p.ledger.findPrivateQuestionIntakes(intake);
+    if (!candidates.length) return false;
+    const live: IntakeView[] = [];
+    for (const source of candidates) {
+      if (source.userId !== userId || source.requestId === null) continue;
+      if ((await this.#p.tasks.channelTaskOutcome(userId, source.requestId)).status === "waiting_for_input") live.push(source);
+    }
+    const direct = await this.#liveTask(intake, userId);
+    if (live.length !== 1 || direct !== null) {
+      this.#reject(intake, live.length > 1 || direct !== null ? "private_reply_ambiguous" : "private_reply_inactive");
+      return true;
+    }
+    const source = live[0]!;
+    // Recheck current grants against the original Agent and conversation, never the direct chat's default Agent.
+    const gate = await this.#p.admission({ userId, intake: source });
+    if (!gate.allowed) { this.#reject(intake, gate.reason); return true; }
+    const agent = this.#p.loadAgent({ ownerAccountId: source.agentOwnerId, agentId: source.agentId });
+    if (agent === null || !agent.enabled) { this.#reject(intake, "agent_unavailable"); return true; }
+    if (images?.length) { this.#reject(intake, "reply_refused", "question_images_unsupported"); return true; }
+    try { await this.#p.tasks.replyChannelTask(userId, source.requestId!, text); }
+    catch { this.#reject(intake, "reply_refused"); return true; }
+    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "reply", userId, requestId: source.requestId! });
+    this.#step(userId, source.requestId!, "channel.reply", "私聊回复已送回群中原任务", { chars: Array.from(text).length });
+    return true;
+  }
+
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
   async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    if (await this.#privateQuestionReply(intake, who.userId, text, images)) return;
     const gate = await this.#p.admission({ userId: who.userId, intake });
     if (!gate.allowed) {
       // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.

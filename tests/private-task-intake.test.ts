@@ -318,3 +318,15 @@ test("private intake freezes only the authenticated receiver robot code and neve
   const legacy = decidePrivateTaskIntake(ctx()); expect(legacy.action).toBe("submit");
   if (legacy.action === "submit") expect(legacy.input.ingressRobotCode).toBeUndefined();
 });
+
+test("a delivered private task question bypasses fresh Q&A classification", async () => {
+  const f = taskFixture();
+  let classified = 0;
+  const dependencies = f.dependencies({ ...createLedgerIntakePort(f.ledger), hasPrivateQuestion: () => true });
+  Object.assign(dependencies.runtime, { completePrompt: async () => { classified++; return '{"intent":"public_read"}'; } });
+  f.accept("private-question-answer", { text: "Master" });
+  await new Dispatcher(dependencies).tick();
+  expect(classified).toBe(0);
+  expect(f.claim()).toHaveLength(1);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+});

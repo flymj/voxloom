@@ -29,7 +29,7 @@ export interface AgentArtifactCapabilityRun {
   runRef: string;
   personal: unknown | null;
   artifactsEnabled: boolean;
-  deadlineAt: number;
+  deadlineAt: number | null;
   final: boolean;
   cancelled: boolean;
   artifactsBinding: inProcess.HostCapabilityBinding | null;
@@ -190,7 +190,7 @@ export function createAgentArtifactCapabilityProvider(options: AgentArtifactCapa
         throw refusal("agent_artifact_unavailable");
       }
       if (record.cancelled) throw refusal("agent_artifact_cancelled");
-      if (record.deadlineAt <= Date.now()) throw refusal("agent_artifact_timed_out");
+      if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw refusal("agent_artifact_timed_out");
       const invocation = agentArtifactInvocationSchema.safeParse({ operation, args });
       if (!invocation.success) {
         // A bad workspace path (absolute, "..") is reported as such; the same call with a plain path would have been valid.

@@ -1292,6 +1292,20 @@ export class ChannelTaskLedger {
         AND NOT EXISTS (SELECT 1 FROM outbox receipt WHERE receipt.intake_id=d.intake_id AND receipt.dedupe_key='registration_help:receipt')
       ORDER BY d.created_at, d.rowid LIMIT ?`).all(bound).map(row => ({ intakeId: row.intake_id, sent: row.state === "sent" })));
   }
+  /** Only questions actually delivered privately to this exact authenticated sender can bridge back to a group task. */
+  findPrivateQuestionIntakes(input: { sender: ChannelSender; hostAccountId: string; connectionId: string }): IntakeView[] {
+    const s = input.sender;
+    if (s.subjectKind !== "staff") return [];
+    const args = [uuid(input.hostAccountId), ident(input.connectionId), ident(s.clientId), ident(s.corpId, true), ident(s.subjectId)];
+    return this.#read(() => this.#db.query<IntakeRow, string[]>(`
+      SELECT i.* FROM intake i WHERE i.provider='dingtalk' AND i.conversation_kind='group' AND i.outcome='task'
+        AND i.host_account_id=? AND i.connection_id=? AND i.client_id=? AND i.corp_id=? AND i.subject_kind='staff' AND i.subject_id=?
+        AND EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.kind='question'
+          AND o.target_kind='direct' AND o.state='sent' AND o.recipient_subject_kind='staff' AND o.recipient_subject_id=i.subject_id)
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.kind IN ('result','failure'))
+      ORDER BY i.received_at DESC LIMIT 20`).all(...args).map(intakeView));
+  }
+
   /** The most recent settled intake rows (up to 20, newest first) for exactly this sender, conversation and Agent. */
   findOpenIntakeBySender(input: FindSenderInput): IntakeView[] {
     const f = obj(input, ["clientId", "corpId", "subjectKind", "subjectId", "conversationId", "agentOwnerId", "agentId"]);

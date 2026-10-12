@@ -7,7 +7,6 @@ export interface GenerationMetadataInput {
 }
 
 export function formatGenerationMetadata(input: GenerationMetadataInput): string {
-  const model = input.modelId.trim() || "未知模型";
   const elapsedMs = Math.max(0, input.completedAt - input.startedAt);
   const duration = elapsedMs < 100
     ? "<0.1 秒"
@@ -23,5 +22,5 @@ export function formatGenerationMetadata(input: GenerationMetadataInput): string
     ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
   }).format(new Date(input.completedAt));
 
-  return `${model} · ${duration} · ${speed} 字/秒 · 生成于 ${generatedAt}`;
+  return `${duration} · ${speed} 字/秒 · 生成于 ${generatedAt}`;
 }

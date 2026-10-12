@@ -29,7 +29,7 @@ export interface SelfCapabilityRun {
   runRef: string;
   personal: unknown | null;
   selfEnabled: boolean;
-  deadlineAt: number;
+  deadlineAt: number | null;
   final: boolean;
   cancelled: boolean;
   selfBinding: inProcess.HostCapabilityBinding | null;
@@ -108,7 +108,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         throw refusal("self_unavailable");
       }
       if (record.cancelled) throw refusal("self_cancelled");
-      if (record.deadlineAt <= Date.now()) throw refusal("self_timed_out");
+      if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw refusal("self_timed_out");
       const invocation = selfInvocationSchema.safeParse({ operation, args });
       if (!invocation.success) throw refusal("self_invalid_input");
       if (!record.selfBinding.grants.some(grant => grant.provider_id === SELF_PROVIDER_ID && grant.operations.includes(operation))) throw refusal("self_unavailable");

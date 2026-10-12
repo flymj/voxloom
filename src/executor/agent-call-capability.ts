@@ -29,7 +29,7 @@ export interface AgentCallCapabilityRun {
   runRef: string;
   personal: unknown | null;
   agentsEnabled: boolean;
-  deadlineAt: number;
+  deadlineAt: number | null;
   final: boolean;
   cancelled: boolean;
   agentsBinding: inProcess.HostCapabilityBinding | null;
@@ -110,7 +110,7 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
         throw refusal("agent_call_unavailable");
       }
       if (record.cancelled) throw refusal("agent_call_cancelled");
-      if (record.deadlineAt <= Date.now()) throw refusal("agent_call_timed_out");
+      if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw refusal("agent_call_timed_out");
       const invocation = agentCallInvocationSchema.safeParse({ operation, args });
       if (!invocation.success) throw refusal("agent_call_invalid_input");
       if (!record.agentsBinding.grants.some(grant => grant.provider_id === AGENT_CALL_PROVIDER_ID && grant.operations.includes(operation))) throw refusal("agent_call_unavailable");

@@ -36,10 +36,19 @@ export type PrivateTaskIntakeDecision =
 export interface PrivateTaskIntakePort {
   /** Throws on failure. `created: false` means the same message was already taken. */
   submit(input: SubmitIntakeInput): Promise<{ created: boolean }>;
+  /** A host-recorded private question takes precedence over fresh intent classification. */
+  hasPrivateQuestion?(event: ChannelEvent, hostAccountId: string): boolean;
 }
 
 export function createLedgerIntakePort(ledger: ChannelTaskLedger): PrivateTaskIntakePort {
-  return { submit: async input => ({ created: ledger.submitIntake(input).created }) };
+  return {
+    submit: async input => ({ created: ledger.submitIntake(input).created }),
+    hasPrivateQuestion: (event, hostAccountId) => event.provider === "dingtalk" && event.conversationKind === "direct"
+      && event.recipientClientId !== undefined && event.senderCorpId !== undefined && event.senderSubjectKind === "staff"
+      && ledger.findPrivateQuestionIntakes({ hostAccountId, connectionId: event.connectionId, sender: {
+        clientId: event.recipientClientId, corpId: event.senderCorpId, subjectKind: "staff", subjectId: event.senderId, displayName: event.senderDisplayName,
+      } }).length > 0,
+  };
 }
 
 export interface PrivateTaskIntakeContext {

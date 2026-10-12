@@ -25,7 +25,7 @@ export interface A2aTarget { ownerAccountId: string; agentId: string; cardUrl: s
  */
 export type A2aAttachment = { kind: "text"; name: string; text: string } | { kind: "json"; name: string; data: Record<string, unknown> }
   | { kind: "url"; name: string; mediaType: string; url: string } | { kind: "file"; name: string; mediaType: string; bytes: Uint8Array };
-export interface A2aStartInput { userId: string; callId: string; target: A2aTarget; message: string; deadlineAt: number; attachments?: A2aAttachment[] }
+export interface A2aStartInput { userId: string; callId: string; target: A2aTarget; message: string; deadlineAt: number | null; attachments?: A2aAttachment[] }
 export interface A2aAdapterOptions {
   store: PersonalCollaborationStore;
   /** Where content a remote peer returned is saved; without it nothing is imported and every artifact stays a reference. */
@@ -75,7 +75,7 @@ export function validateCardUrl(raw: string, allowInsecureLoopback: boolean): UR
 type Failure = "unreachable" | "card_invalid";
 type Reason = "remote_unreachable" | "remote_card_invalid" | "remote_auth_missing";
 interface Entry {
-  callId: string; userId: string; target: A2aTarget; client: Client; deadlineAt: number;
+  callId: string; userId: string; target: A2aTarget; client: Client; deadlineAt: number | null;
   taskId: string | null; contextId: string | null;
   artifacts: Map<string, string[]>;
   /** Remote artifacts being assembled (parts per event) and the ones already queued for import; imports run one after another. */
@@ -267,7 +267,7 @@ export class A2aCallAdapter {
     const state = this.#state(entry);
     if (state === null || isTerminalCallState(state)) { this.#release(entry); note(null); return "settled"; }
     if (expired()) { await this.#expire(entry); note(null); return "settled"; }
-    entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, entry.deadlineAt - this.#now()));
+    entry.timer = entry.deadlineAt === null ? undefined : setTimeout(() => void this.#expire(entry), Math.max(0, entry.deadlineAt - this.#now()));
     if (state === "input_required" || state === "auth_required") { note(null); return "settled"; }
     // Same follow-up as a live stream: a lost stream falls back to polling inside #drain.
     void this.#drain(entry, entry.client.resubscribeTask({ tenant: "", id: entry.taskId! }, { signal: entry.abort.signal })[Symbol.asyncIterator]());
@@ -595,7 +595,7 @@ export class A2aCallAdapter {
   #track(input: Pick<A2aStartInput, "callId" | "userId" | "target" | "deadlineAt">, client: Client, armTimer = true): Entry {
     const entry: Entry = { callId: input.callId, userId: input.userId, target: input.target, client, deadlineAt: input.deadlineAt, taskId: null, contextId: null,
       artifacts: new Map(), pending: new Map(), queued: new Set(), deferred: new Map(), chain: Promise.resolve(), importing: 0, abort: new AbortController(), timer: undefined, cancelRequested: false, timedOut: false, done: false, staleGuard: false, streaming: false };
-    if (armTimer) entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, input.deadlineAt - this.#now()));
+    if (armTimer && input.deadlineAt !== null) entry.timer = setTimeout(() => void this.#expire(entry), Math.max(0, input.deadlineAt - this.#now()));
     this.#entries.set(input.callId, entry);
     return entry;
   }

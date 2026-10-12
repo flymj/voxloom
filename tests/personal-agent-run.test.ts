@@ -63,7 +63,7 @@ test("builds a read-only, grant-free general run from the owner's pinned definit
   expect(input).toMatchObject({
     correlationId: "corr-1", sessionScopeId: "personal:req-1", agentId: f.agent.agentId, instructionRevision: f.agent.revision,
     requestedCapabilities: ["read"], modelId: "fixture:model", message: "hello", intentMode: "fast",
-    instructions: ["Owner instructions.", PERSONAL_TASK_HOST_NOTE], limits: { max_wall_seconds: maxWallSeconds },
+    instructions: ["Owner instructions.", PERSONAL_TASK_HOST_NOTE], limits: {},
   });
   expect("hostGrant" in input).toBe(false);
   expect("knowledgeInstallationId" in input).toBe(false);
@@ -135,3 +135,19 @@ test("trusted delivery hint explains host routing without exposing source identi
   expect(web).toContain("web");
   expect(web).toContain("machines.list");
 });
+
+ test("null task runtime stays unlimited instead of acquiring a default deadline", () => {
+  const f = fixture();
+  const built = f.build();
+  expect(built.maxWallSeconds).toBeNull();
+  expect(built.input.limits).toEqual({});
+ });
+ test("explicit task runtime is forwarded unchanged", () => {
+  const f = fixture();
+  const tenant = Registry.open(join(f.root, "users", OWNER, "registry.sqlite"));
+  const agent = tenant.updateAgent(f.agent.agentId, f.agent.revision, {limits: {...f.agent.limits, maxTaskRuntimeSeconds: 17}});
+  tenant.close();
+  const built = f.build(agent.revision);
+  expect(built.maxWallSeconds).toBe(17);
+  expect(built.input.limits).toEqual({max_wall_seconds: 17});
+ });
