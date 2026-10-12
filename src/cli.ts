@@ -145,6 +145,9 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]
   voxloom [--data-dir PATH] knowledge source add --id ID --label TEXT --url URL (--token TOKEN | --token-file PATH) [--json]
+  voxloom [--data-dir PATH] mcp list|remove|test [--id ID] [--json]  # generic remote MCP servers (streamable HTTP, bearer or OAuth); read-only by default
+  voxloom [--data-dir PATH] mcp add --id ID --label TEXT --url URL [--auth none|bearer|oauth] [--bearer-stdin | --bearer-file PATH] [--oauth-resource URL] [--oauth-authorization-server URL] [--oauth-client-id ID] [--oauth-scope S ...] [--headless-endpoint URL] [--headless-tool NAME] [--headless-code-arg NAME] [--header NAME=VALUE ...] [--timeout-ms N] [--allow-write --ack write] [--allow PATTERN ...] [--deny PATTERN ...] [--confirm PATTERN ...] [--json]  # secrets only via stdin or file, never argv; --allow-write (readOnly=false) needs --ack write (preview on stderr, nothing written, exit 3 otherwise)
+  voxloom [--data-dir PATH] mcp auth --id ID (--bearer-stdin | --bearer-file PATH | --code-stdin | --code-file PATH | --refresh | --browser) [--json]  # store a bearer token, redeem a one-time code at the headless endpoint, force a refresh, or print a PKCE URL and read the returned code from stdin
   voxloom [--data-dir PATH] knowledge candidate list|show|edit|confirm|reject|retire|supersede|restore|forget|promote [options] [--json]
   voxloom [--data-dir PATH] knowledge candidate confirm --installation ID --candidate ID --expected-revision N [--use profile|retrieval] [--json]
   voxloom [--data-dir PATH] knowledge candidate promote --installation ID --candidate ID [--use profile|retrieval] [--json]
@@ -2846,6 +2849,7 @@ export async function runCli(
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);
       }
+      if (command === "mcp") return await (await import("./mcp/cli.ts")).mcpCommand(invocation.paths, credentials, args, invocation.json);
       if (command === "knowledge" && args[0] === "source") {
         return await knowledgeSourceCommand(invocation.paths, credentials, args.slice(1), invocation.json);
       }

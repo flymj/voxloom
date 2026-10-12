@@ -1,6 +1,6 @@
 ---
 name: voxloom
-description: Configure and operate a VoxLoom Agent host through its CLI, including models, Agents, DingTalk channels and group robots, workspace resources, scheduled routines, jobs, knowledge, and recovery; also the robot_push contract (list/send, confirmation, refusal codes) for Agents and hosts such as Aerie that push to DingTalk groups through VoxLoom. Use for VoxLoom setup, administration, health checks, background-work operations, or group robot pushes; not for changing VoxLoom source code.
+description: Configure and operate a VoxLoom Agent host through its CLI, including models, Agents, DingTalk channels and group robots, workspace resources, scheduled routines, jobs, knowledge, and recovery; also the robot_push contract (list/send, confirmation, refusal codes) for Agents and hosts such as Aerie that push to DingTalk groups through VoxLoom. Use for VoxLoom setup, administration, health checks, background-work operations, or group robot pushes, and remote MCP server setup (`voxloom mcp`); not for changing VoxLoom source code.
 ---
 
 # VoxLoom operations
@@ -53,6 +53,13 @@ DingTalk recovery, and the current command groups.
 - Keep model API keys and DingTalk secrets out of output, files, and chat.
   Supply them only through supported credential inputs. Never echo or export
   stored credentials.
+- Never pass MCP tokens or one-time codes on the command line. `voxloom mcp`
+  reads them from stdin or a file (`--bearer-stdin`, `--code-stdin`,
+  `--bearer-file`, `--code-file`) and keeps them in the credential store, never
+  in `settings.json`, output or chat. MCP servers are read-only by default;
+  `mcp add --allow-write` needs `--ack write`, and write-tier tools (no
+  `readOnlyHint`, or matching `--confirm`) always need the user's confirmation
+  at run time. Do not acknowledge on the user's behalf.
 - Treat `provisions` as the only registry for platform-level provider and
   DingTalk channel credentials. It is managed on the platform root only;
   account workers reject it. Every mutation bumps one revision, and listings

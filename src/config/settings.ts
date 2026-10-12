@@ -70,6 +70,127 @@ const knowledgeSourceSchema = z
   })
   .strict();
 
+export const MCP_SERVER_ID_PATTERN = KNOWLEDGE_SOURCE_ID_PATTERN;
+export const MAX_MCP_SERVERS = 32;
+export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
+const MAX_MCP_HEADERS = 16;
+const MAX_MCP_TOOL_PATTERNS = 64;
+const FORBIDDEN_MCP_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "host",
+  "content-length",
+  "content-type",
+  "accept",
+  "mcp-session-id",
+  "mcp-protocol-version",
+  "transfer-encoding",
+  "connection",
+  "upgrade",
+]);
+
+/**
+ * Normalize a generic MCP server (or auth) URL. https only, except loopback hosts which may use http;
+ * no credentials, query or fragment. The path is kept as given.
+ */
+export function normalizeMcpServerUrl(value: string, what = "MCP server URL"): string {
+  let url: URL;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new Error(`${what} must be a valid URL`);
+  }
+  const host = url.hostname.replace(/^\[|\]$/gu, "");
+  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  if (url.protocol === "http:") {
+    if (!loopback) throw new Error(`${what} must use https unless it is loopback`);
+  } else if (url.protocol !== "https:") {
+    throw new Error(`${what} must use http or https`);
+  }
+  if (url.username !== "" || url.password !== "") throw new Error(`${what} must not contain credentials`);
+  if (url.search !== "" || url.hash !== "") throw new Error(`${what} must not contain a query or fragment`);
+  return url.toString();
+}
+
+const mcpUrlSchema = (what: string) =>
+  z.string().max(2_000).transform((value, context) => {
+    try {
+      return normalizeMcpServerUrl(value, what);
+    } catch (error) {
+      context.addIssue({ code: "custom", message: (error as Error).message });
+      return z.NEVER;
+    }
+  });
+
+const mcpToolPatternSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:*-]+$/u);
+const mcpToolPatternsSchema = z.array(mcpToolPatternSchema).max(MAX_MCP_TOOL_PATTERNS);
+
+const mcpAuthSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("none") }).strict(),
+  z.object({ kind: z.literal("bearer") }).strict(),
+  z
+    .object({
+      kind: z.literal("oauth"),
+      resource: mcpUrlSchema("OAuth resource").optional(),
+      authorizationServer: mcpUrlSchema("OAuth authorization server").optional(),
+      clientId: z.string().trim().min(1).max(256).optional(),
+      scopes: z.array(z.string().regex(/^[\x21-\x7e]{1,128}$/u)).max(32).optional(),
+      headless: z
+        .object({
+          endpoint: mcpUrlSchema("headless endpoint"),
+          tool: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/u).default("authenticate"),
+          codeArgument: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/u).default("code"),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict(),
+]);
+
+const mcpHeadersSchema = z
+  .record(z.string(), z.string())
+  .superRefine((headers, context) => {
+    const entries = Object.entries(headers);
+    if (entries.length > MAX_MCP_HEADERS) context.addIssue({ code: "custom", message: "too many MCP headers" });
+    for (const [name, value] of entries) {
+      if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/u.test(name)) {
+        context.addIssue({ code: "custom", message: "MCP header name is invalid" });
+      } else if (FORBIDDEN_MCP_HEADERS.has(name.toLowerCase())) {
+        context.addIssue({ code: "custom", message: `MCP header ${name} is managed by VoxLoom` });
+      }
+      if (value.length > 256 || /[\x00-\x1f\x7f]/u.test(value)) {
+        context.addIssue({ code: "custom", message: "MCP header value is invalid" });
+      }
+    }
+  });
+
+const mcpServerSchema = z
+  .object({
+    serverId: z.string().regex(MCP_SERVER_ID_PATTERN),
+    label: z.string().trim().min(1).max(200),
+    url: mcpUrlSchema("MCP server URL"),
+    transport: z.literal("streamable-http").default("streamable-http"),
+    auth: mcpAuthSchema.default({ kind: "none" }),
+    headers: mcpHeadersSchema.optional(),
+    timeoutMs: z.number().int().min(1_000).max(300_000).default(DEFAULT_MCP_TIMEOUT_MS),
+    readOnly: z.boolean().default(true),
+    tools: z
+      .object({
+        allow: mcpToolPatternsSchema.optional(),
+        deny: mcpToolPatternsSchema.optional(),
+        confirm: mcpToolPatternsSchema.optional(),
+      })
+      .strict()
+      .optional(),
+    createdAt: z.string().max(40).refine((value) => !Number.isNaN(Date.parse(value)), "createdAt must be a timestamp"),
+  })
+  .strict();
+
+export type McpServerConfig = z.output<typeof mcpServerSchema>;
+export type McpServerInput = z.input<typeof mcpServerSchema>;
+
 export const MAX_SKILL_ROOTS = 16;
 
 const skillRootSchema = z
@@ -128,6 +249,15 @@ const settingsSchema = z
       .refine(
         (items) => new Set(items.map((item) => item.sourceId)).size === items.length,
         "knowledge source ids must be unique",
+      ),
+    /** Generic remote MCP servers (streamable HTTP); tokens live in the CredentialStore (`mcp:<serverId>`), never here. */
+    mcpServers: z
+      .array(mcpServerSchema)
+      .max(MAX_MCP_SERVERS)
+      .default([])
+      .refine(
+        (items) => new Set(items.map((item) => item.serverId)).size === items.length,
+        "MCP server ids must be unique",
       ),
     /**
      * Shared Skill source roots offered to every Agent in this settings scope (as `cfg-<id>`). Account workers
@@ -208,6 +338,7 @@ export function writeSettings(
     webAccessEnabled?: boolean | undefined;
     personalRunEventStreaming?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
+    mcpServers?: McpServerInput[] | undefined;
     channelTaskUsers?: string[] | undefined;
     localExecution?: "allowed" | "disabled" | undefined;
     channelTaskAccess?: "allowlist" | "bound_users" | undefined;
@@ -239,6 +370,10 @@ export function writeSettings(
   }
   if (patch.knowledgeSources !== undefined) {
     next.knowledgeSources = patch.knowledgeSources;
+  }
+  if (patch.mcpServers !== undefined) {
+    // Parsed here so defaults and URL normalization apply before the whole document is validated.
+    next.mcpServers = z.array(mcpServerSchema).max(MAX_MCP_SERVERS).parse(patch.mcpServers);
   }
   if (patch.channelTaskUsers !== undefined) {
     next.channelTaskUsers = patch.channelTaskUsers;
