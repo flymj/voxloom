@@ -211,7 +211,7 @@ test("adds generation metadata only when a streamed answer completes", async () 
 
   expect(fixture.channel.starts[0]?.generationMeta).toBe("");
   expect(fixture.channel.updates.at(-1)?.generationMeta).toBe(
-    "gpt-5.4 · 2.0 秒 · 2 字/秒 · 生成于 15:42",
+    "2.0 秒 · 2 字/秒 · 生成于 15:42",
   );
 });
 
