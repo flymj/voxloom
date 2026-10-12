@@ -174,7 +174,7 @@ test("rejections: not allowed, Agent disabled, Agent revision changed", async ()
     expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "rejected", targetKind: "conversation", audience: "conversation" });
     expect(f.bodyOf(id, "rejected")).toMatch(text);
   };
-  expectRejected(denied, "sender_not_allowed", /多人使用尚未开放/);
+  expectRejected(denied, "sender_not_allowed", /钉钉任务权限/);
   expectRejected(stale, "agent_changed", /请重发/);
   const disabled = f.registry.setAgentEnabled(f.agent.agentId, false, f.agent.revision);
   const gone = f.submit("d", { agentRevision: disabled.revision });
@@ -824,7 +824,7 @@ test("claimed after binding but not allowed: rejected with the admission reason 
   expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed" });
   expect(rowBody(f.root, id)).toBeNull();
   expect(f.deliveries(id).map((d) => d.dedupeKey).sort()).toEqual(["registration_help:private", "rejected"]);
-  expect(f.bodyOf(id, "rejected")).toMatch(/多人使用尚未开放/);
+  expect(f.bodyOf(id, "rejected")).toMatch(/钉钉任务权限/);
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
 });
 
@@ -1100,3 +1100,52 @@ describe("workbench intake through the coordinator", () => {
     expect(f.bodyOf(fresher, "rejected")).toContain("已开始新会话");
   }, 90_000);
 });
+
+test("a private answer resumes the group task across the default direct Agent after restart", async () => {
+  const f = await fixture({ "TAINT-DM-RESUME": "ask" }, { "TAINT-DM-RESUME": "RESUMED-GROUP" });
+  const w = watched(f);
+  const c = fresh(f.ports({ tasks: w.tasks }));
+  const group = f.submit("TAINT-DM-RESUME", GROUP);
+  await f.pump(c, () => f.deliveries(group).some(d => d.kind === "question" && d.targetKind === "direct"));
+  expect(f.bodyOf(group, "question:1:private")).toContain("Which project?");
+  const requestId = f.ledger.getIntake(group)!.requestId!;
+  const other = f.registry.createAgent({ displayName: "Default DM", modelId: "fixture:model", instructions: "Different Agent" });
+  const dm = f.submit("直接实现，用 Master 分支", { conversationId: "private-chat", agentId: other.agentId, agentRevision: other.revision });
+  const restarted = fresh(f.ports({ tasks: w.tasks }));
+  await restarted.tick();
+  expect(f.ledger.getIntake(dm)).toMatchObject({ outcome: "reply", requestId, userId: U1 });
+  expect(w.admitted).toHaveLength(1);
+  expect((await f.service.task(U1, requestId)).request.source.conversationId).toBe("grp");
+}, 60_000);
+
+test("private group replies require the exact sender and still honor original grants", async () => {
+  const f = await fixture({ "TAINT-IDENTITY": "ask" });
+  const w = watched(f); const c = fresh(f.ports({ tasks: w.tasks }));
+  const group = f.submit("TAINT-IDENTITY", GROUP);
+  await f.pump(c, () => f.deliveries(group).some(d => d.kind === "question" && d.targetKind === "direct"));
+  f.bodyOf(group, "question:1:private");
+  const source = f.ledger.getIntake(group)!;
+  expect(f.ledger.findPrivateQuestionIntakes(source)).toHaveLength(1);
+  for (const sender of [{ ...source.sender, subjectId: "other" }, { ...source.sender, corpId: "other" }, { ...source.sender, clientId: "other" }]) {
+    expect(f.ledger.findPrivateQuestionIntakes({ ...source, sender })).toHaveLength(0);
+  }
+  f.allowed.delete(U1);
+  const dm = f.submit("Master", { conversationId: "private-chat" });
+  await c.tick();
+  expect(f.ledger.getIntake(dm)).toMatchObject({ outcome: "rejected", reason: "sender_not_allowed" });
+  expect((await f.service.task(U1, source.requestId!)).status).toBe("waiting_for_input");
+  expect(w.admitted).toHaveLength(1);
+}, 60_000);
+
+test("two privately delivered group questions never pick the newest task implicitly", async () => {
+  const f = await fixture({ "TAINT-MULTI": "ask" });
+  const w = watched(f); const c = fresh(f.ports({ tasks: w.tasks }));
+  const a = f.submit("TAINT-MULTI", { ...GROUP, conversationId: "group-a" });
+  const b = f.submit("TAINT-MULTI", { ...GROUP, conversationId: "group-b" });
+  await f.pump(c, () => [a, b].every(id => f.deliveries(id).some(d => d.kind === "question" && d.targetKind === "direct")));
+  f.bodyOf(a, "question:1:private"); f.bodyOf(b, "question:1:private");
+  const dm = f.submit("Master", { conversationId: "private-chat" });
+  await c.tick();
+  expect(f.ledger.getIntake(dm)).toMatchObject({ outcome: "rejected", reason: "private_reply_ambiguous" });
+  expect(w.admitted).toHaveLength(2);
+}, 60_000);

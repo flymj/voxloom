@@ -646,7 +646,8 @@ export class Dispatcher {
         && ingressConnection?.enabled === true && event.recipientClientId === ingressConnection.clientId
         && (event.recipientRobotCode === undefined || event.recipientRobotCode === ingressConnection.robotCode);
       const intentWorkspace = trustedChannel ? this.#workspaces?.open(installation) : undefined;
-      const publicReadConversation = trustedChannel && await isPublicReadIntent(this.#runtime, {
+      const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
+      const publicReadConversation = trustedChannel && !privateQuestionReply && await isPublicReadIntent(this.#runtime, {
         inboxId: inbox.inboxId,
         modelId: channelAgent!.modelId,
         message: event.text,
