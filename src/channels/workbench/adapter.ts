@@ -46,11 +46,16 @@ import {
 } from "./assets.ts";
 import {
   isWorkbenchImeScheme,
+  isWorkbenchPinyinDictionary,
   loadWorkbenchImeIndex,
+  loadWorkbenchPinyinDictionaryInfo,
   parseWorkbenchBuiltinIme,
+  parseWorkbenchPinyinDictionary,
   workbenchImeConfig,
   type WorkbenchImeMode,
+  type WorkbenchPinyinDictionaryId,
 } from "./ime/builtin-ime.ts";
+import { WORKBENCH_PINYIN_DICTIONARY_PATHS } from "./ime/indexes.ts";
 import type { PrivateTaskDecisionInput, PrivateTaskDecisionRefusal } from "../../accounts/private-task-channel.ts";
 import { WorkbenchPrivateTasks } from "./private-task.ts";
 import { workbenchWorkspaceView, type WorkbenchWorkspaceView } from "./workspace-view.ts";
@@ -110,6 +115,8 @@ export interface WorkbenchAdapterOptions {
   privateTaskLedger?: () => ChannelTaskLedger | null;
   /** Built-in pinyin/wubi86 IME for the page; default from VOXLOOM_WORKBENCH_BUILTIN_IME, else "on". */
   builtinIme?: WorkbenchImeMode;
+  /** Default smart-pinyin dictionary; from VOXLOOM_WORKBENCH_PINYIN_DICTIONARY, else "rime-ice". */
+  pinyinDictionary?: WorkbenchPinyinDictionaryId;
 }
 
 interface ConnectionState {
@@ -249,6 +256,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   readonly #providedAccountWorkers: AccountWorkerPool | undefined;
   readonly #privateTaskLedger: (() => ChannelTaskLedger | null) | undefined;
   readonly #builtinIme: WorkbenchImeMode;
+  readonly #pinyinDictionary: WorkbenchPinyinDictionaryId;
   #accountWorkers: AccountWorkerPool | null = null;
   #accountReconcile: Promise<void> | null = null;
   #knowledgeReconciler: KnowLoomTenantReconciler | null = null;
@@ -282,6 +290,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     this.#providedAccountWorkers = options.accountWorkers;
     this.#privateTaskLedger = options.privateTaskLedger;
     this.#builtinIme = options.builtinIme ?? parseWorkbenchBuiltinIme();
+    this.#pinyinDictionary = options.pinyinDictionary ?? parseWorkbenchPinyinDictionary();
   }
 
   openUrl(): string | null {
@@ -714,13 +723,14 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (chatResponse != null) return chatResponse;
     const authResponse = await this.#accountHttp?.handle(request);
     if (authResponse != null) return authResponse;
-    if (request.method === "GET" && url.pathname.startsWith(IME_ROUTE_PREFIX)) {
+    if (url.pathname.startsWith(IME_ROUTE_PREFIX)
+      && (request.method === "GET" || url.pathname.startsWith(`${IME_ROUTE_PREFIX}dictionary/`))) {
       // Static dictionaries: the root bearer or any signed-in account may read
       // them directly, with no per-account worker involved.
       if (!authorized(request, token) && this.#accountHttp?.user(request) == null) {
         return jsonResponse(401, { code: "unauthorized", message: "Workbench authorization is required." });
       }
-      return await this.#imeRoute(url);
+      return await this.#imeRoute(request, url);
     }
     if (!/^\/api\/workbench\/v1(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(404, { code: "not_found", message: "Not found." });
@@ -761,11 +771,12 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     return await this.#route(request, url, connectionId);
   }
 
-  async #imeRoute(url: URL): Promise<Response> {
+  async #imeRoute(request: Request, url: URL): Promise<Response> {
     const path = url.pathname.slice(IME_ROUTE_PREFIX.length);
     if (path === "config") {
-      return jsonResponse(200, await workbenchImeConfig(this.#builtinIme, "/api/workbench/v1"));
+      return jsonResponse(200, await workbenchImeConfig(this.#builtinIme, "/api/workbench/v1", this.#pinyinDictionary));
     }
+    if (path.startsWith("dictionary/")) return await this.#imeDictionary(request, path.slice("dictionary/".length));
     const match = path.match(/^index\/([a-z0-9]+)$/u);
     if (match === null || !isWorkbenchImeScheme(match[1]!) || !this.#imeEnabled(match[1])) {
       return jsonResponse(404, { code: "not_found", message: "Not found." });
@@ -781,6 +792,32 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         etag: `"${sha256}"`,
         "x-voxloom-ime-sha256": sha256,
       },
+    });
+  }
+
+  async #imeDictionary(request: Request, id: string): Promise<Response> {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("method not allowed", { status: 405, headers: { ...SECURITY_HEADERS, allow: "GET, HEAD" } });
+    }
+    if (!isWorkbenchPinyinDictionary(id) || !this.#imeEnabled("pinyin")) {
+      return jsonResponse(404, { code: "not_found", message: "Not found." });
+    }
+    const { sha256, bytes } = await loadWorkbenchPinyinDictionaryInfo(id);
+    const headers = {
+      ...SECURITY_HEADERS,
+      // The URL carries the digest (?sha256=...), so a cached copy is exact.
+      "cache-control": "private, max-age=31536000, immutable",
+      etag: `"${sha256}"`,
+      "x-voxloom-ime-sha256": sha256,
+    };
+    const supplied = request.headers.get("if-none-match");
+    if (supplied !== null && supplied.split(",").some((tag) => tag.trim().replace(/^W\//u, "") === `"${sha256}"`)) {
+      return new Response(null, { status: 304, headers });
+    }
+    const full = { ...headers, "content-type": "application/octet-stream", "content-length": String(bytes) };
+    return new Response(request.method === "HEAD" ? null : Bun.file(WORKBENCH_PINYIN_DICTIONARY_PATHS[id]), {
+      status: 200,
+      headers: full,
     });
   }
 

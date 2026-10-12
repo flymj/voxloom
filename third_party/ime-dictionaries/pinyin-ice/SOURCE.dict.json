@@ -1,0 +1,93 @@
+{
+  "schema_version": "aerie.pinyin-dict-source.v2",
+  "dictionary": {
+    "id": "rime-ice",
+    "title": "rime-ice",
+    "license": "GPL-3.0-only",
+    "license_file": "LICENSE-GPL-3.0.txt"
+  },
+  "upstream": {
+    "name": "iDvel/rime-ice",
+    "url": "https://github.com/iDvel/rime-ice",
+    "revision": "da1fbe602e38f26db846fa10120ee64c2b0324c0"
+  },
+  "inputs": [
+    {
+      "path": "cn_dicts/8105.dict.yaml",
+      "sha256": "1f9a42b91dea6982baee2551981780271aeffd78876662b9c9f324e56b37b120",
+      "default_weight": 0,
+      "name": "8105",
+      "version": "2026-08-16",
+      "entries": 8757,
+      "skipped": {
+        "malformed": 0,
+        "invalidCode": 0,
+        "invalidWeight": 0
+      }
+    },
+    {
+      "path": "cn_dicts/41448.dict.yaml",
+      "sha256": "39102601365554433396fa64947010f5a15e7a2c27d22f6cce4d80775919e7bc",
+      "default_weight": 0,
+      "name": "41448",
+      "version": "2026-07-01",
+      "entries": 46019,
+      "skipped": {
+        "malformed": 0,
+        "invalidCode": 0,
+        "invalidWeight": 0
+      }
+    },
+    {
+      "path": "cn_dicts/base.dict.yaml",
+      "sha256": "0418d5103d8e40c8fff4b686a873ad03e9836cd0419ecae0b7e1e2526312dba0",
+      "default_weight": 0,
+      "name": "base",
+      "version": "2026-09-20",
+      "entries": 543118,
+      "skipped": {
+        "malformed": 0,
+        "invalidCode": 0,
+        "invalidWeight": 0
+      }
+    },
+    {
+      "path": "cn_dicts/ext.dict.yaml",
+      "sha256": "8e49a0294c0139e63c815cc33a2d438cc144eb7889297d30cec899a368697c06",
+      "default_weight": 0,
+      "name": "ext",
+      "version": "2026-09-20",
+      "entries": 339186,
+      "skipped": {
+        "malformed": 0,
+        "invalidCode": 0,
+        "invalidWeight": 0
+      }
+    },
+    {
+      "path": "cn_dicts/others.dict.yaml",
+      "sha256": "c7475d773e619f61b88d47fa8ec789aba02aa0d1c98edaed309e53487b048b32",
+      "default_weight": 0,
+      "name": "others",
+      "version": "2026-08-08",
+      "entries": 633,
+      "skipped": {
+        "malformed": 272,
+        "invalidCode": 0,
+        "invalidWeight": 0
+      }
+    }
+  ],
+  "generator": {
+    "path": "scripts/ime/build-pinyin-dict.ts",
+    "command": "bun scripts/ime/build-pinyin-dict.ts --manifest packaging/pinyin-ice/dict.manifest.json --source-root <checkout of upstream at revision> --expect-sha256 a7742bf4d7b2033c93f5d052dabf09fd069939b042ba7cabb1b97af30a04aef6"
+  },
+  "output": {
+    "path": "pinyin.dict",
+    "format": "aerie.pinyin-dict.v2",
+    "sha256": "a7742bf4d7b2033c93f5d052dabf09fd069939b042ba7cabb1b97af30a04aef6",
+    "bytes": 28189384,
+    "entries": 928950,
+    "syllables": 416
+  }
+}

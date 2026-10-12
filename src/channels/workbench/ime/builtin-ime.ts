@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { WORKBENCH_IME_INDEX_PATHS } from "./indexes.ts";
+import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "./indexes.ts";
 
 /**
  * Server side of the Workbench built-in IME (pinyin + wubi86). Mirrors Aerie's
@@ -7,7 +7,8 @@ import { WORKBENCH_IME_INDEX_PATHS } from "./indexes.ts";
  * `aerie.app-config.v1` config shape and the same default (`on`). Only the
  * transport differs: the dictionaries are served over authenticated HTTP.
  *
- * Environment: VOXLOOM_WORKBENCH_BUILTIN_IME = on (default) | off | pinyin | wubi86.
+ * Environment: VOXLOOM_WORKBENCH_BUILTIN_IME = on (default) | off | pinyin | wubi86;
+ * VOXLOOM_WORKBENCH_PINYIN_DICTIONARY = rime-ice (default) | rime-pinyin-simp.
  */
 export const WORKBENCH_APP_CONFIG_SCHEMA = "aerie.app-config.v1";
 export type WorkbenchImeSchemeId = "pinyin" | "wubi86";
@@ -21,6 +22,26 @@ export function parseWorkbenchBuiltinIme(
   const value = String(environment[WORKBENCH_IME_ENV] || "on").trim().toLowerCase();
   if (value !== "off" && value !== "on" && value !== "pinyin" && value !== "wubi86") {
     throw new Error(`${WORKBENCH_IME_ENV} must be one of: on, off, pinyin, wubi86.`);
+  }
+  return value;
+}
+
+export type WorkbenchPinyinDictionaryId = "rime-ice" | "rime-pinyin-simp";
+export const WORKBENCH_PINYIN_DICTIONARY_IDS: readonly WorkbenchPinyinDictionaryId[] = ["rime-ice", "rime-pinyin-simp"];
+export const DEFAULT_WORKBENCH_PINYIN_DICTIONARY: WorkbenchPinyinDictionaryId = "rime-ice";
+export const WORKBENCH_PINYIN_DICTIONARY_ENV = "VOXLOOM_WORKBENCH_PINYIN_DICTIONARY";
+
+export function isWorkbenchPinyinDictionary(value: string): value is WorkbenchPinyinDictionaryId {
+  return value === "rime-ice" || value === "rime-pinyin-simp";
+}
+
+export function parseWorkbenchPinyinDictionary(
+  environment: Record<string, string | undefined> = process.env,
+): WorkbenchPinyinDictionaryId {
+  const value = String(environment[WORKBENCH_PINYIN_DICTIONARY_ENV] || DEFAULT_WORKBENCH_PINYIN_DICTIONARY)
+    .trim().toLowerCase();
+  if (!isWorkbenchPinyinDictionary(value)) {
+    throw new Error(`${WORKBENCH_PINYIN_DICTIONARY_ENV} must be one of: rime-ice, rime-pinyin-simp.`);
   }
   return value;
 }
@@ -51,6 +72,29 @@ export function loadWorkbenchImeIndex(scheme: WorkbenchImeSchemeId): Promise<{ t
   return pending;
 }
 
+const dictionaryCache = new Map<WorkbenchPinyinDictionaryId, Promise<{ sha256: string; bytes: number }>>();
+
+/** sha256 and size of an embedded v2 dictionary, hashed once per process (the 28 MB body is not kept). */
+export function loadWorkbenchPinyinDictionaryInfo(
+  id: WorkbenchPinyinDictionaryId,
+): Promise<{ sha256: string; bytes: number }> {
+  let pending = dictionaryCache.get(id);
+  if (pending === undefined) {
+    pending = Bun.file(WORKBENCH_PINYIN_DICTIONARY_PATHS[id]).arrayBuffer().then((bytes) => ({
+      sha256: createHash("sha256").update(new Uint8Array(bytes)).digest("hex"),
+      bytes: bytes.byteLength,
+    }));
+    pending.catch(() => dictionaryCache.delete(id));
+    dictionaryCache.set(id, pending);
+  }
+  return pending;
+}
+
+export type WorkbenchPinyinDictionaryConfig = {
+  pinyin_dictionaries: readonly { id: WorkbenchPinyinDictionaryId; sha256: string; bytes: number; url: string }[];
+  pinyin_dictionary_default: WorkbenchPinyinDictionaryId;
+};
+
 export type WorkbenchImeConfig = {
   schema_version: string;
   builtin_ime:
@@ -60,7 +104,7 @@ export type WorkbenchImeConfig = {
       mode: "on";
       active: WorkbenchImeSchemeId;
       schemes: readonly { id: WorkbenchImeSchemeId; index_sha256: string }[];
-    };
+    } & WorkbenchPinyinDictionaryConfig;
 };
 
 /** `base` is the Workbench API prefix the client resolves index URLs against. */
@@ -68,8 +112,27 @@ export function workbenchIndexUrl(base: string, scheme: WorkbenchImeSchemeId, sh
   return `${base}/ime/index/${scheme}?sha256=${sha256}`;
 }
 
+export function workbenchDictionaryUrl(base: string, id: WorkbenchPinyinDictionaryId, sha256: string): string {
+  return `${base}/ime/dictionary/${id}?sha256=${sha256}`;
+}
+
+async function pinyinDictionaryConfig(
+  base: string,
+  defaultDictionary: WorkbenchPinyinDictionaryId,
+): Promise<WorkbenchPinyinDictionaryConfig> {
+  const pinyin_dictionaries = await Promise.all(WORKBENCH_PINYIN_DICTIONARY_IDS.map(async (id) => {
+    const info = await loadWorkbenchPinyinDictionaryInfo(id);
+    return { id, sha256: info.sha256, bytes: info.bytes, url: workbenchDictionaryUrl(base, id, info.sha256) };
+  }));
+  return { pinyin_dictionaries, pinyin_dictionary_default: defaultDictionary };
+}
+
 /** Same shapes as Aerie's webAppConfig: wubi86 alone is not started active. */
-export async function workbenchImeConfig(mode: WorkbenchImeMode, base: string): Promise<WorkbenchImeConfig> {
+export async function workbenchImeConfig(
+  mode: WorkbenchImeMode,
+  base: string,
+  defaultDictionary: WorkbenchPinyinDictionaryId = DEFAULT_WORKBENCH_PINYIN_DICTIONARY,
+): Promise<WorkbenchImeConfig> {
   const schemes = workbenchImeSchemes(mode);
   if (schemes.length === 0) {
     return { schema_version: WORKBENCH_APP_CONFIG_SCHEMA, builtin_ime: { mode: "off" } };
@@ -91,6 +154,11 @@ export async function workbenchImeConfig(mode: WorkbenchImeMode, base: string): 
   }
   return {
     schema_version: WORKBENCH_APP_CONFIG_SCHEMA,
-    builtin_ime: { mode: "on", active: entries[0]!.id, schemes: entries },
+    builtin_ime: {
+      mode: "on",
+      active: entries[0]!.id,
+      schemes: entries,
+      ...await pinyinDictionaryConfig(base, defaultDictionary),
+    },
   };
 }

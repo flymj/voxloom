@@ -1,8 +1,8 @@
 // Ported unchanged from aerie-desktop/webview/lib/ime/controller.test.ts: the Workbench bundles the same controller.
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { WORKBENCH_IME_INDEX_PATHS } from "../src/channels/workbench/ime/indexes.ts";
-import { parseImeIndex, PinyinScheme, WubiScheme } from "../../aerie/packages/ime-core/src/index.ts";
+import { WORKBENCH_IME_INDEX_PATHS, WORKBENCH_PINYIN_DICTIONARY_PATHS } from "../src/channels/workbench/ime/indexes.ts";
+import { parseImeIndex, PinyinDictionary, PinyinScheme, SmartPinyinScheme, WubiScheme } from "../../aerie/packages/ime-core/src/index.ts";
 import { WebImeController, type WebImeKey } from "../../aerie/aerie-desktop/webview/lib/ime/controller.ts";
 
 const INDEX = "aaaa\t工 戈\naaab\t式 弋\n";
@@ -216,3 +216,24 @@ test("typing pinyin on the real dictionary yields candidates and space commits",
   expect(controller.snapshot().composing).toBe(false);
 });
 
+
+test("smart pinyin on the real rime-pinyin-simp dictionary: nh finds 你好, xi'an puts 西安 first", async () => {
+  const dictionary = PinyinDictionary.decode(
+    await Bun.file(WORKBENCH_PINYIN_DICTIONARY_PATHS["rime-pinyin-simp"]).arrayBuffer(),
+  );
+  const controller = new WebImeController();
+  controller.setScheme(new SmartPinyinScheme(dictionary));
+  controller.toggle();
+  const key = (value: string) => ({
+    key: value, ctrlKey: false, shiftKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0,
+  });
+  const type = (text: string) => {
+    for (const letter of text) expect(controller.feedKey(key(letter), { text: "", caret: 0 }).handled).toBe(true);
+    return controller.snapshot();
+  };
+  expect(type("nh").candidates.slice(0, 3)).toContain("你好");
+  controller.feedKey(key("Escape"), { text: "", caret: 0 });
+  const xian = type("xi'an");
+  expect(xian.candidates[0]).toBe("西安");
+  expect(xian.segmentedPreedit || xian.preedit).toContain("xi");
+});
