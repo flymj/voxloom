@@ -3276,7 +3276,7 @@ export class Registry {
   }
 
   listTeams(): AgentTeam[] {
-    return (this.db.query("SELECT * FROM agent_teams ORDER BY created_at,team_id").all() as TeamRow[]).map(row => this.#teamFromRow(row));
+    return (this.db.query("SELECT * FROM agent_teams ORDER BY created_at,rowid").all() as TeamRow[]).map(row => this.#teamFromRow(row));
   }
 
   /** Compare-and-swap on `revision`; a stale or unknown team throws RevisionConflictError. `members`, when given, replaces the whole list. */
@@ -3311,8 +3311,8 @@ export class Registry {
   /** Teams (enabled or not, creation order) that the Agent coordinates. `ownerAccountId` omitted = any owner (single-tenant callers). */
   teamsCoordinatedBy(ownerAccountId: string | undefined, agentId: string): AgentTeam[] {
     const rows = ownerAccountId === undefined
-      ? this.db.query("SELECT * FROM agent_teams WHERE coordinator_agent_id=? ORDER BY created_at,team_id").all(agentId)
-      : this.db.query("SELECT * FROM agent_teams WHERE coordinator_owner_account_id=? AND coordinator_agent_id=? ORDER BY created_at,team_id").all(ownerAccountId, agentId);
+      ? this.db.query("SELECT * FROM agent_teams WHERE coordinator_agent_id=? ORDER BY created_at,rowid").all(agentId)
+      : this.db.query("SELECT * FROM agent_teams WHERE coordinator_owner_account_id=? AND coordinator_agent_id=? ORDER BY created_at,rowid").all(ownerAccountId, agentId);
     return (rows as TeamRow[]).map(row => this.#teamFromRow(row));
   }
 
