@@ -459,10 +459,14 @@ async function kbEditor(refs: string[], kbs: (path: string) => Promise<unknown> 
 }
 const kbBoxes = (h: any) => h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
 const kbBox = (h: any, ref: string) => kbBoxes(h).find((n: TestNode) => n.value === ref)!;
-test("KB picker groups visible KBs by source with badges and reflects the draft", async () => {
+const kbChip = (h: any, ref: string) => h.document.body.querySelectorAll("label").find((n: TestNode) => n.children.includes(kbBox(h, ref)))!;
+test("KB picker groups compact KB chips by source and keeps metadata in tooltips", async () => {
   const h = await kbEditor(["own"]);
   const text = h.document.body.textContent;
-  for (const word of ["本账号", "平台共享", "我的来源", "Own KB", "4 篇", "共享 · Platform docs", "不可检索", "共享 · My KL"]) expect(text).toContain(word);
+  for (const word of ["本账号", "平台共享", "我的来源", "Own KB", "Shared KB", "Remote KB"]) expect(text).toContain(word);
+  expect(text).not.toContain("4 篇");
+  expect(kbChip(h, "own").title).toContain("4 篇");
+  expect(kbChip(h, "p:k1/shared").title).toContain("不可检索");
   expect(kbBox(h, "own").checked).toBe(true); expect(kbBox(h, "p:k1/shared").checked).toBe(false);
   expect(h.document.body.querySelector("#field-knowloomKbs")).toBeNull();
 });
@@ -474,7 +478,7 @@ test("toggling KB rows updates the draft with refs in listing order", async () =
 });
 test("refs missing from the listing render as unavailable and stay removable", async () => {
   const h = await kbEditor(["p:gone/old", "own"]);
-  expect(h.document.body.textContent).toContain("不可用（来源已撤销或未列出）");
+  expect(kbChip(h, "p:gone/old").title).toContain("不可用（来源已撤销或未列出）");
   expect(kbBox(h, "p:gone/old").checked).toBe(true);
   const box = kbBox(h, "p:gone/old"); box.checked = false; box.dispatch("change"); expect(h.draft().knowloomKbs).toEqual(["own"]);
 });

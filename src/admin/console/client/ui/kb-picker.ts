@@ -63,11 +63,11 @@ export function createKbPicker(kbs: readonly VisibleKb[], initial: readonly stri
     manual.value = ""; message.textContent = ""; emit([...selected, value]);
   }
   function row(ref: string, name: string, extra: ReadonlyArray<[string, string]>) {
-    const label = el("label", "check-row kb-row"), box = el("input"); box.type = "checkbox"; box.name = "kb-ref"; box.value = ref;
+    const label = el("label", "kb-chip"), box = el("input"); box.type = "checkbox"; box.name = "kb-ref"; box.value = ref;
     box.checked = selected.includes(ref); box.disabled = busy || (!box.checked && selected.length >= MAX_KB_BINDINGS);
     box.addEventListener("change", () => toggle(ref, box.checked));
     label.append(box, el("span", "", name));
-    for (const [cls, text] of extra) label.append(el("span", cls, text));
+    label.title = [name, ...extra.map(([, text]) => text)].join(" · ");
     return label;
   }
   function render() {
@@ -96,7 +96,7 @@ export function createKbPicker(kbs: readonly VisibleKb[], initial: readonly stri
   }
   manual.addEventListener("keydown", event => { if ((event as KeyboardEvent).key === "Enter") { event.preventDefault(); addManual(); } });
   const adder = el("details"); adder.append(el("summary", "", "高级：手动添加"), manual, add);
-  node.append(list, count, adder, message, note("按名称勾选知识库，保存配置后生效。暂未列出的已有绑定会保留，可取消勾选移除。"));
+  node.append(list, count, adder, message, note("点击选择或取消，保存配置后生效。"));
   render();
   return {
     node, selected: () => [...selected],
