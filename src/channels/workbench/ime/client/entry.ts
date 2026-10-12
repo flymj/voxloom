@@ -8,6 +8,13 @@ import { WebImeController, type WebImeSnapshot } from "../../../../../../aerie/a
 import { defaultTextInserter, type EditableTarget } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/insert-text";
 import { resolvePinyinDictionary } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/dictionary-storage";
 import { resolvePinyinFuzzy, subscribePinyinFuzzy } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/fuzzy-storage";
+import {
+	openPinyinLearning,
+	readPinyinLearningEnabled,
+	resolveLearningStorage,
+	subscribePinyinLearning,
+	type PinyinLearningBinding,
+} from "../../../../../../aerie/aerie-desktop/webview/lib/ime/learning-storage";
 import { readWebImeMode, writeWebImeMode } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/mode-storage";
 import { placePanel } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/panel-position";
 import { isSlashCommandContext } from "../../../../../../aerie/aerie-desktop/webview/lib/ime/slash-policy";
@@ -87,6 +94,9 @@ class WorkbenchIme {
 	private decoded: PinyinDictionary | null = null;
 	private fuzzyDefault: readonly string[] = [];
 	private smart: SmartPinyinScheme | null = null;
+	// User learning (browser-local IndexedDB; no UI here, the shared flag and clear event are honoured).
+	private learning: PinyinLearningBinding | null = null;
+	private learningGeneration = 0;
 	private armed = false;
 	private savedMode = "";
 	private frame = 0;
@@ -118,6 +128,19 @@ class WorkbenchIme {
 			this.smart.setFuzzyRules(resolvePinyinFuzzy({ pinyinFuzzyDefault: this.fuzzyDefault }).join(","));
 			this.controller.refresh();
 		});
+		subscribePinyinLearning((event) => {
+			if (event.type === "enabled") {
+				if (this.decoded && this.smart && this.controller.hasScheme) void this.installSmart(this.decoded);
+				return;
+			}
+			void (async () => {
+				await this.learning?.clear();
+				const storage = resolveLearningStorage();
+				if (storage) for (const entry of plan.pinyinDictionaries) await storage.clear(entry.id).catch(() => {});
+				this.controller.refresh();
+			})();
+		});
+		window.addEventListener("pagehide", () => void this.learning?.dispose());
 		this.controller.arm(plan.schemes.map((scheme) => scheme.id), plan.startActive, readWebImeMode());
 		this.armed = true;
 		this.savedMode = JSON.stringify(this.controller.mode);
@@ -147,9 +170,28 @@ class WorkbenchIme {
 		this.renderHint();
 	}
 
-	private smartScheme(decoded: PinyinDictionary): SmartPinyinScheme {
-		this.smart = new SmartPinyinScheme(decoded, { fuzzy: resolvePinyinFuzzy({ pinyinFuzzyDefault: this.fuzzyDefault }).join(",") });
-		return this.smart;
+	/** Builds the smart scheme for the current learning choice and makes it the controller's scheme. */
+	private async installSmart(decoded: PinyinDictionary): Promise<void> {
+		const generation = ++this.learningGeneration;
+		const previous = this.learning;
+		this.learning = null;
+		await previous?.dispose();
+		let binding: PinyinLearningBinding | null = null;
+		if (readPinyinLearningEnabled() && this.dictionary) {
+			binding = await openPinyinLearning(this.dictionary.id, resolveLearningStorage());
+			if (generation !== this.learningGeneration || this.snapshot?.scheme !== "pinyin") {
+				await binding.dispose();
+				return;
+			}
+		} else if (generation !== this.learningGeneration || this.snapshot?.scheme !== "pinyin") {
+			return;
+		}
+		this.learning = binding;
+		this.smart = new SmartPinyinScheme(decoded, {
+			fuzzy: resolvePinyinFuzzy({ pinyinFuzzyDefault: this.fuzzyDefault }).join(","),
+			...(binding ? { learning: binding.store } : {}),
+		});
+		this.controller.setScheme(this.smart);
 	}
 
 	// The dictionary loads when a scheme is active so boot stays cheap while the
@@ -165,15 +207,17 @@ class WorkbenchIme {
 		if (schemeId === "pinyin" && this.dictionary && this.dictionaryAttempt < MAX_DICTIONARY_ATTEMPTS) {
 			const cached = this.decoded;
 			if (cached) {
-				this.controller.setScheme(this.smartScheme(cached));
+				void this.installSmart(cached).then(() => {
+					this.loading = null;
+				});
+				this.loading = schemeId;
 				return;
 			}
 			this.loading = schemeId;
-			void this.fetchDictionary(this.dictionary).then((decoded) => {
-				this.loading = null;
+			void this.fetchDictionary(this.dictionary).then(async (decoded) => {
 				this.decoded = decoded;
-				if (this.snapshot?.scheme !== schemeId || this.controller.hasScheme) return;
-				this.controller.setScheme(this.smartScheme(decoded));
+				if (this.snapshot?.scheme === schemeId && !this.controller.hasScheme) await this.installSmart(decoded);
+				this.loading = null;
 			}).catch(() => {
 				this.loading = null;
 				this.dictionaryAttempt += 1;
