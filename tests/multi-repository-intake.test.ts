@@ -48,12 +48,22 @@ test("legacy ambiguous intake never silently executes just the first repository"
   expect(f.channel.sent.map(item => item.message.text).join(" ")).toContain("多个仓库");
 });
 
-test("sync answers in a multi-repository conversation receive no implicit default-repository authority", async () => {
+test("sync answers in a multi-repository conversation anchor on the default repository through the fenced aggregate scope", async () => {
   const { f } = fixture();
   f.runtime.intakeDecision = { schemaVersion: "voxloom.intake-decision.v2", status: "ready", route: "sync_answer", confidence: 1, source: "model" };
   f.acceptMention("alpha", "hello", "你好");
   await new Dispatcher(f.dependencies).tick(1000);
   expect(f.runtime.calls).toHaveLength(1);
-  expect(f.runtime.calls[0]!.repositoryRoot).toBeUndefined();
-  expect(f.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
+  const call = f.runtime.calls[0]!;
+  // The aggregate anchor restores the single-binding shape for a bound coding
+  // chat: a write-eligible session anchored on the default repository, with
+  // every member carried and fenced by its binding access mode. Writes can
+  // never reach a read-only member, so no implicit authority escapes the
+  // explicit bindings, and read-only MCP tools resolve through the default
+  // repository's server group again.
+  expect(call.repositoryRoot).toBeDefined();
+  expect(call.requestedCapabilities).toEqual(["read", "write"]);
+  expect(call.defaultRepositoryId).toBeDefined();
+  expect(call.repositories!.map(item => item.accessMode)).toEqual(["controlled_write", "read_only"]);
+  expect(call.repositories!.find(item => item.repositoryId === call.defaultRepositoryId)!.accessMode).toBe("controlled_write");
 });

@@ -1236,7 +1236,11 @@ export class Dispatcher {
           : this.#registry.getCodingWorkspace(installation.codingWorkspaceId);
         const authority = conversationRunAuthority({
           localExecutionDisabled: this.#localExecutionDisabled,
-          hasCoding: !publicReadConversation && event.provider !== "chat" && agent.capabilityPacks.includes("coding") && installation.repositoryBindings.length <= 1,
+          // Multi-repository installations keep the run a coding run instead of
+          // collapsing it to an unbound read-only session that resolves no MCP
+          // servers; the run anchors on the default binding through
+          // repositoryScopeMembers below.
+          hasCoding: !publicReadConversation && event.provider !== "chat" && agent.capabilityPacks.includes("coding"),
           codingWorkspaceRoot: codingWorkspace !== null && codingWorkspace.enabled
             ? codingWorkspace.rootPath
             : null,
@@ -1263,6 +1267,20 @@ export class Dispatcher {
             }
           }
         }
+        // Multi-repository aggregate anchor: the foreground run binds to the
+        // default repository and carries every enabled member, so read-only
+        // MCP tools and cross-repository reads resolve through the same
+        // registered scope the background coding run already uses. Single-
+        // binding runs keep their exact legacy shape (single root, or the
+        // fenced read-only scope at submission below).
+        const repositoryScopeMembers = !publicReadConversation && installation.repositoryBindings.length >= 2
+          ? installation.repositoryBindings.flatMap(binding => {
+            const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
+            return repository?.enabled
+              ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: binding.accessMode }]
+              : [];
+          })
+          : null;
         if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const savedFiles = workspace === undefined ? null : readInboundFiles(workspace.paths.root, inbox.inboxId);
         let result: Awaited<ReturnType<RuntimePort["run"]>> | undefined;
@@ -1325,7 +1343,11 @@ export class Dispatcher {
                 } : authority.repositoryRoot === undefined
                   ? {}
                   : { repositoryRoot: authority.repositoryRoot }),
-                ...(authority.repositoryRoot !== undefined && codingWorkspace !== null &&
+                ...(authority.repositoryRoot !== undefined && repositoryScopeMembers !== null && codingWorkspace !== null ? {
+                  defaultRepositoryId: codingWorkspace.codingWorkspaceId,
+                  repositories: repositoryScopeMembers,
+                } : {}),
+                ...(authority.repositoryRoot !== undefined && repositoryScopeMembers === null && codingWorkspace !== null &&
                   installation.repositoryBindings[0]?.accessMode === "read_only" ? {
                     defaultRepositoryId: codingWorkspace.codingWorkspaceId,
                     repositories: [{ repositoryId: codingWorkspace.codingWorkspaceId, rootPath: codingWorkspace.rootPath, accessMode: "read_only" as const }],
