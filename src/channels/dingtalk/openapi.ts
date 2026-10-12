@@ -288,6 +288,8 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     return { status: response.status, payload: isRecord(payload) ? payload : {} };
   }
 
+  // sampleMarkdown / sampleText for a group. DingTalkAdapter uses this only
+  // when no card template resolves; card delivery does not fall back here.
   async sendGroup(input: ProactiveGroupSend): Promise<string> {
     const response = await this.#post(
       "/v1.0/robot/groupMessages/send",
@@ -346,6 +348,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     return receipt;
   }
 
+  // sampleMarkdown / sampleText via oToMessages/batchSend.
+  // DingTalkAdapter calls this only when no card template resolves.
+  // Configured ids and DingTalk built-ins never fall back here after a card error.
   async sendDirect(input: ProactiveDirectSend): Promise<string> {
     const response = await this.#post(
       "/v1.0/robot/oToMessages/batchSend",

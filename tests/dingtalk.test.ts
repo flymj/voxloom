@@ -263,9 +263,12 @@ test("persists a callback before ACK and uses durable proactive delivery", async
       return { inboxId: "inbox-1", duplicate: false };
     },
     openApi: fakeOpenApi({
-      sendGroup: async (input) => {
+      sendGroup: async () => {
+        throw new Error("group sample send is not used when a card template applies");
+      },
+      sendFinalizedCard: async (input) => {
         proactive.push(input);
-        return "proactive-id";
+        return input.responseId;
       },
     }),
     clientFactory: () => client,
@@ -300,7 +303,13 @@ test("persists a callback before ACK and uses durable proactive delivery", async
     { format: "text", text: "处理好了" },
   );
   expect(receipt.mode).toBe("proactive");
-  expect(proactive).toHaveLength(1);
+  expect(proactive).toEqual([
+    expect.objectContaining({
+      templateId: DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+      conversationKind: "group",
+      presentation: { kind: "text", format: "text", text: "处理好了" },
+    }),
+  ]);
 });
 
 test("persists Stream card feedback before acknowledging the callback", async () => {
@@ -342,10 +351,10 @@ test("persists Stream card feedback before acknowledging the callback", async ()
   });
 });
 
-test("falls back to proactive delivery and caches access tokens", async () => {
+test("delivers plain sends as cards and caches access tokens", async () => {
   const client = new FakeStreamClient();
-  const proactive: unknown[] = [];
-  const direct: unknown[] = [];
+  const cards: unknown[] = [];
+  let sampleCalls = 0;
   const tokenRequests: unknown[] = [];
   const adapter = new DingTalkAdapter({
     credentials: {
@@ -353,13 +362,17 @@ test("falls back to proactive delivery and caches access tokens", async () => {
     },
     acceptInbound: async () => ({ inboxId: "inbox-1", duplicate: true }),
     openApi: fakeOpenApi({
-      sendGroup: async (input) => {
-        proactive.push(input);
-        return `query-${proactive.length}`;
+      sendGroup: async () => {
+        sampleCalls += 1;
+        return "group-query";
       },
-      sendDirect: async (input) => {
-        direct.push(input);
+      sendDirect: async () => {
+        sampleCalls += 1;
         return "direct-query";
+      },
+      sendFinalizedCard: async (input) => {
+        cards.push(input);
+        return input.responseId;
       },
     }),
     clientFactory: () => client,
@@ -398,10 +411,19 @@ test("falls back to proactive delivery and caches access tokens", async () => {
   expect(tokenRequests).toEqual([
     { clientId: "client-id", clientSecret: "client-secret" },
   ]);
-  expect(proactive).toHaveLength(2);
-  expect(direct).toHaveLength(1);
-  expect(direct[0]).toMatchObject({ senderId: "staff-1" });
-  expect(JSON.stringify(proactive)).not.toContain("client-secret");
+  expect(sampleCalls).toBe(0);
+  expect(cards).toHaveLength(3);
+  expect(cards[0]).toMatchObject({
+    conversationKind: "group",
+    templateId: DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+    presentation: { kind: "text", format: "markdown", text: "**完成**" },
+  });
+  expect(cards[2]).toMatchObject({
+    conversationKind: "direct",
+    senderId: "staff-1",
+    presentation: { kind: "text", format: "text", text: "单聊完成" },
+  });
+  expect(JSON.stringify(cards)).not.toContain("client-secret");
 });
 
 test("builds the official proactive group request and checks its receipt", async () => {
@@ -741,8 +763,9 @@ test("creates one non-streaming finalized card with a stable provider identity",
   });
 });
 
-test("preserves permanent direct-send classification through the adapter", async () => {
+test("preserves permanent card-send classification without sampleText fallback", async () => {
   const client = new FakeStreamClient();
+  let sampleCalls = 0;
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
@@ -750,7 +773,15 @@ test("preserves permanent direct-send classification through the adapter", async
     acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
     openApi: fakeOpenApi({
       sendDirect: async () => {
-        throw new DingTalkDeliveryError("permanent", "recipient unavailable");
+        sampleCalls += 1;
+        return "unexpected-direct";
+      },
+      sendGroup: async () => {
+        sampleCalls += 1;
+        return "unexpected-group";
+      },
+      sendFinalizedCard: async () => {
+        throw new DingTalkDeliveryError("permanent", "card template rejected");
       },
     }),
     clientFactory: () => client,
@@ -776,6 +807,7 @@ test("preserves permanent direct-send classification through the adapter", async
 
   expect(failure).toBeInstanceOf(ChannelSendError);
   expect(failure).toMatchObject({ classification: "permanent" });
+  expect(sampleCalls).toBe(0);
 });
 
 test("fails closed when DingTalk returns no card delivery result", async () => {
@@ -947,23 +979,23 @@ test("sends finalized results without opening or updating a stream", async () =>
   expect(streamCalls).toBe(0);
 });
 
-test("sends plain finalized notifications as text even when a card template is configured", async () => {
+test("sends plain finalized notifications as cards when a template is configured", async () => {
   const client = new FakeStreamClient();
-  const direct: unknown[] = [];
-  let cardCalls = 0;
+  const cards: unknown[] = [];
+  let sampleCalls = 0;
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
     },
     acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
     openApi: fakeOpenApi({
-      sendDirect: async (input) => {
-        direct.push(input);
-        return "direct-notification";
+      sendDirect: async () => {
+        sampleCalls += 1;
+        return "unexpected-direct";
       },
-      sendFinalizedCard: async () => {
-        cardCalls += 1;
-        return "unexpected-card";
+      sendFinalizedCard: async (input) => {
+        cards.push(input);
+        return input.responseId;
       },
     }),
     clientFactory: () => client,
@@ -989,19 +1021,22 @@ test("sends plain finalized notifications as text even when a card template is c
   });
 
   expect(receipt).toEqual({
-    providerMessageId: "direct-notification",
+    providerMessageId: "delivery-notification-1",
     mode: "proactive",
   });
-  expect(direct).toEqual([
+  expect(sampleCalls).toBe(0);
+  expect(cards).toEqual([
     expect.objectContaining({
+      templateId: "template-1",
       senderId: "staff-1",
-      message: {
+      responseId: "delivery-notification-1",
+      presentation: {
+        kind: "text",
         format: "markdown",
         text: "收到，任务已经进入后台。",
       },
     }),
   ]);
-  expect(cardCalls).toBe(0);
 });
 
 test("unconfigured connections fall back to the built-in card templates", async () => {
@@ -1127,23 +1162,23 @@ test("uses the verified finalized card for plain task acknowledgements", async (
   })]);
 });
 
-test("keeps finalized result cards disabled until their template is verified", async () => {
+test("keeps finalized-result capability off until verified and still delivers the card", async () => {
   const client = new FakeStreamClient();
-  const direct: unknown[] = [];
-  let cardCalls = 0;
+  const cards: unknown[] = [];
+  let sampleCalls = 0;
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
     },
     acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
     openApi: fakeOpenApi({
-      sendDirect: async (input) => {
-        direct.push(input);
-        return "direct-result";
+      sendDirect: async () => {
+        sampleCalls += 1;
+        return "unexpected-direct";
       },
-      sendFinalizedCard: async () => {
-        cardCalls += 1;
-        return "unexpected-card";
+      sendFinalizedCard: async (input) => {
+        cards.push(input);
+        return input.responseId;
       },
     }),
     clientFactory: () => client,
@@ -1174,21 +1209,24 @@ test("keeps finalized result cards disabled until their template is verified", a
     },
   });
 
-  expect(receipt.providerMessageId).toBe("direct-result");
-  expect(direct).toEqual([
+  expect(receipt.providerMessageId).toBe("delivery-result-1");
+  expect(sampleCalls).toBe(0);
+  expect(cards).toEqual([
     expect.objectContaining({
-      message: {
-        format: "markdown",
-        text: "## 代码分析完成\n\n结论正文",
-      },
+      templateId: "template-1",
+      presentation: expect.objectContaining({
+        kind: "result_card",
+        title: "代码分析完成",
+        body: "结论正文",
+      }),
     }),
   ]);
-  expect(cardCalls).toBe(0);
 });
 
-test("falls back to a finalized card when proactive direct text is unavailable", async () => {
+test("delivers finalized text as a card without trying sampleText", async () => {
   const client = new FakeStreamClient();
   const cards: unknown[] = [];
+  let sampleCalls = 0;
   const adapter = new DingTalkAdapter({
     credentials: {
       getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
@@ -1196,6 +1234,7 @@ test("falls back to a finalized card when proactive direct text is unavailable",
     acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
     openApi: fakeOpenApi({
       sendDirect: async () => {
+        sampleCalls += 1;
         throw new DingTalkDeliveryError("permanent", "robot direct send disabled");
       },
       sendFinalizedCard: async (input) => {
@@ -1226,6 +1265,7 @@ test("falls back to a finalized card when proactive direct text is unavailable",
   });
 
   expect(receipt.providerMessageId).toBe("delivery-fallback-1");
+  expect(sampleCalls).toBe(0);
   expect(cards).toEqual([
     expect.objectContaining({
       responseId: "delivery-fallback-1",
@@ -1235,6 +1275,83 @@ test("falls back to a finalized card when proactive direct text is unavailable",
       }),
     }),
   ]);
+});
+
+test("plain send uses a card for configured and built-in templates and does not fall back to batchSend", async () => {
+  const client = new FakeStreamClient();
+  const cards: unknown[] = [];
+  let sampleCalls = 0;
+  const adapter = new DingTalkAdapter({
+    credentials: {
+      getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }),
+    },
+    acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+    openApi: fakeOpenApi({
+      sendDirect: async () => {
+        sampleCalls += 1;
+        throw new DingTalkDeliveryError("permanent", "chatbotId.notAllow.sendOTO");
+      },
+      sendGroup: async () => {
+        sampleCalls += 1;
+        return "unexpected-group";
+      },
+      sendFinalizedCard: async (input) => {
+        cards.push(input);
+        if (input.presentation.kind === "text" && input.presentation.text === "card-failed") {
+          throw new DingTalkDeliveryError("transient", "DingTalk finalized card delivery failed");
+        }
+        return input.responseId;
+      },
+    }),
+    clientFactory: () => client,
+    accessTokenFetcher: defaultTokenFetcher,
+  });
+  const target = {
+    connectionId: "c1",
+    conversationId: "cid-direct-1",
+    conversationKind: "direct" as const,
+    senderId: "staff-1",
+    inboundTransportEventId: "msg-direct-1",
+  };
+  await adapter.connect({
+    ...connection,
+    streamingCardTemplateId: "template-1",
+    codingCardTemplateId: "coding-template-1",
+  });
+
+  const first = await adapter.send(target, { format: "text", text: "收到" });
+  const retry = await adapter.send(target, { format: "text", text: "收到" });
+  expect(first.providerMessageId).toBe(retry.providerMessageId);
+  expect(first.providerMessageId.startsWith("plain:")).toBe(true);
+  expect(cards[0]).toMatchObject({
+    templateId: "template-1",
+    conversationKind: "direct",
+    presentation: { kind: "text", format: "text", text: "收到" },
+  });
+
+  await adapter.disconnect("c1");
+  cards.length = 0;
+  await adapter.connect(connection);
+  const builtin = await adapter.send(
+    { ...target, conversationKind: "group", conversationId: "cid-group-1" },
+    { format: "markdown", text: "群回复" },
+  );
+  expect(builtin.mode).toBe("proactive");
+  expect(cards[0]).toMatchObject({
+    templateId: DINGTALK_BUILTIN_QA_CARD_TEMPLATE_ID,
+    conversationKind: "group",
+    presentation: { kind: "text", format: "markdown", text: "群回复" },
+  });
+
+  let failure: unknown;
+  try {
+    await adapter.send(target, { format: "text", text: "card-failed" });
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(ChannelSendError);
+  expect(failure).toMatchObject({ classification: "transient" });
+  expect(sampleCalls).toBe(0);
 });
 
 test("does not advertise reactions without tenant emotion configuration", async () => {
@@ -2416,7 +2533,7 @@ test("ChannelEvent still parses stored events without identity fields and stays 
   expect(channelEventSchema.safeParse({ ...stored, senderCorpId: "c".repeat(257) }).success).toBe(false);
 });
 
-test("disabled proactive OTO is permanent so finalized delivery can use its card fallback", async () => {
+test("disabled proactive OTO is a permanent direct-send error", async () => {
  const api = new DingTalkOpenApi(async () => ({status:400,text:async()=>JSON.stringify({code:"chatbotId.notAllow.sendOTO",message:"robot disabled"})}));
  try {
   await api.sendDirect({accessToken:"token",robotCode:"robot",senderId:"staff",message:{format:"text",text:"answer"}});
