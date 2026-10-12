@@ -17,6 +17,7 @@ import { createAnnouncementsPage } from "./features/announcements/index.ts";
 import { createConnectionsPage } from "./features/connections/index.ts";
 import { createInstallationsPage } from "./features/installations/index.ts";
 import { createRobotsPage } from "./features/robots/index.ts";
+import { createPlatformKnowledgePage } from "./features/knowledge/platform.ts";
 import { createKnowledgePage } from "./features/knowledge/index.ts";
 import { createManagedKnowledgePage } from "./features/managed-knowledge/index.ts";
 import { createWorkspacesPage } from "./features/workspaces/index.ts";
@@ -51,6 +52,7 @@ const features = {
   telemetry: { label: "遥测", create: createTelemetryPage, operatorOnly: false },
   announcements: { label: "主动广播", create: createAnnouncementsPage, operatorOnly: false },
   library: { label: "个人知识库", create: createManagedKnowledgePage, operatorOnly: false },
+  platformKnowledge: { label: "知识库", create: createPlatformKnowledgePage, operatorOnly: true },
   knowledge: { label: "知识与经验", create: createKnowledgePage, operatorOnly: false },
   workspaces: { label: "工作区", create: createWorkspacesPage, operatorOnly: false },
   extensions: { label: "技能", create: createExtensionsPage, operatorOnly: false },
@@ -751,7 +753,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       // deep link, inside the configuration area. Resource views use the flat config navigation.
       const operatorRoot = value.root in operatorRoutes;
       const subnav = value.root === "account" || value.root === "teams" || value.root === "home" || value.root === "agents" || (audience === "participant" && (value.root === "tasks" || value.root === "resources"))
-        || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length === 1);
+        || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length < 2);
       workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root as never, (value as { view: string }).view, hash => { if (live()) void navigate(hash); });
       const config = audience === "participant" && (value.root === "resources" || value.root === "agents" || value.root === "teams") ? [configNavigation(value.root === "agents" ? "agents" : value.root === "teams" ? "teams" : "resources/" + (value as { view: string }).view)] : [];
       pageHost.replaceChildren(...config, ...(workspaceNavigation ? [workspaceNavigation] : []), page.node);

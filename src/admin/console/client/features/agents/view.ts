@@ -383,20 +383,26 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const knowledge = el("textarea"); knowledge.id = "field-knowloomKbs"; knowledge.value = draft.knowloomKbs.join("\n"); knowledge.rows = 5;
   knowledge.addEventListener("input", () => change({ knowloomKbs: knowledge.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) }));
   const knowledgeHost = el("div"), knowledgeNote = note("", "hint warning");
-  knowledgeHost.append(field("知识库标识", knowledge, "每行一个已授权知识库引用，最多 16 个，不可重复；这里只保存明确填写的绑定。"), knowledgeNote);
+  knowledge.hidden = true;
+  knowledgeHost.append(el("h3", "", "知识库"), knowledge, knowledgeNote);
+  const refreshKbs = button("刷新知识库", () => { kbLoaded = false; void loadKbs(); }, "button small");
+  knowledgeHost.append(refreshKbs);
   let kbPicker: KbPicker | null = null, kbLoaded = false;
   async function loadKbs() {
     const ctx = actions.kbs;
     if (!ctx || kbLoaded || disposed || !node.isConnected) return;
-    kbLoaded = true;
+    kbLoaded = true; refreshKbs.disabled = true;
     try {
-      ctx.guard(); const rows = parseVisibleKbs(await ctx.request("/knowledge/visible")); ctx.guard();
+      ctx.guard(); const payload = await ctx.request("/knowledge/visible"); const rows = parseVisibleKbs(payload); ctx.guard();
+      const awaitedSourcesUnavailable = (payload as { sources?: Array<{ available: boolean }> }).sources?.some(source => !source.available) ?? false;
       if (disposed || !ctx.isCurrent()) return;
       if (!rows) throw new Error("invalid");
       const created = createKbPicker(rows, draft.knowloomKbs, refs => change({ knowloomKbs: refs }));
       created.setBusy(fields.disabled); kbPicker = created;
-      knowledgeHost.replaceChildren(el("h3", "", "知识库"), created.node);
-    } catch { if (!disposed && ctx.isCurrent()) knowledgeNote.textContent = "可绑定知识库列表读取失败；可继续在文本框中手动填写，每行一个引用。"; }
+      knowledgeHost.replaceChildren(el("h3", "", "知识库"), refreshKbs, created.node, knowledgeNote);
+      knowledgeNote.textContent = (awaitedSourcesUnavailable ? "部分知识来源暂不可用；已选知识库仍保留。" : "");
+    } catch { if (!disposed && ctx.isCurrent()) { kbLoaded = false; knowledgeNote.textContent = "知识库列表读取失败；已有绑定已保留，请点击刷新知识库重试。"; } }
+    finally { if (!disposed && ctx.isCurrent()) refreshKbs.disabled = fields.disabled; }
   }
   resources.append(knowledgeHost);
   if (!actions.compact) resources.append(el("h3", "", "已绑定技能"));

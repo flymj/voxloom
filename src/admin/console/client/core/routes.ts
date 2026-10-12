@@ -54,7 +54,7 @@ export const operatorRoutes = {
       { view: "agents", key: "accessAgents", label: "平台 Agent" },
     ],
   },
-  supply: { label: "供给", defaultView: "offer", views: [{ view: "offer", key: "provisions", label: "平台供给" }] },
+  supply: { label: "供给", defaultView: "offer", views: [{ view: "offer", key: "provisions", label: "平台供给" }, { view: "knowledge", key: "platformKnowledge", label: "知识库" }] },
   rooms: { label: "群接入", defaultView: "manage", views: [{ view: "manage", key: "installations", label: "会话管理" }, { view: "inbox", key: "rooms", label: "帐号接入概览" }] },
   health: {
     label: "运行与健康", defaultView: "exceptions",
@@ -219,7 +219,7 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "new": return "#agents/new";
     case "edit": return agentEditHash(route.id);
     case "feature": if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
-      if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : root === "supply" || (root === "rooms" && route.view === "manage") ? "#" + root : `#${root}/${route.view}`; }
+      if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : (root === "supply" && route.view === "offer") || (root === "rooms" && route.view === "manage") ? "#" + root : `#${root}/${route.view}`; }
       return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? (route.key === "agentAssistant" ? agentAssistantHash(route.id) : agentWorkspaceHash(route.id)) : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id + (route.tab === "collab" ? "/collab" : "");
     case "not-found": return "#not-found";

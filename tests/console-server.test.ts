@@ -1376,3 +1376,15 @@ test("deletes a channel from the console with revision guard", async () => {
   });
   expect(missing.status).toBe(404);
 });
+
+test("operator can load the knowledge picker catalog without an account worker", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({ paths: value.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  stops.push(console.stop);
+  const response = await fetch(`${console.origin}/api/admin/v1/knowledge/visible`, { headers: headers(console.origin) });
+  expect(response.status).toBe(200);
+  const catalog = await response.json() as { kbs: unknown[]; sources: unknown[] };
+  expect(Array.isArray(catalog.kbs)).toBe(true);
+  expect(Array.isArray(catalog.sources)).toBe(true);
+  expect((await fetch(`${console.origin}/api/admin/v1/knowledge/visible`)).status).toBe(401);
+});

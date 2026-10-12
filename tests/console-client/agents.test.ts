@@ -539,3 +539,15 @@ test("Agent workspace directory validation and omitted-field handling", async ()
   expect(m.validateWorkspaceDirectories(Array.from({ length: 17 }, (_, i) => ({ kind: "path", path: "/p" + i, access: "read_write", isDefault: false })))).toContain("16");
   expect(m.agentDraft({ ...m.emptyAgentDraft(), workspaceDirectories: undefined } as unknown as AgentDraft).workspaceDirectories).toEqual([home]);
 });
+
+test("knowledge listing can recover after failure without dropping saved bindings", async () => {
+  let calls = 0, unavailable = true;
+  const h = await kbEditor(["own"], async () => { calls++; if (unavailable) throw new Error("unavailable"); return { kbs: kbRows, sources: [] }; });
+  expect(h.draft().knowloomKbs).toEqual(["own"]);
+  expect(h.document.body.textContent).toContain("已有绑定已保留");
+  unavailable = false; const before = calls;
+  h.button("刷新知识库").click(); await flush();
+  expect(calls).toBe(before + 1);
+  expect(h.document.body.textContent).toContain("Own KB");
+  expect(kbBox(h, "own").checked).toBe(true);
+});

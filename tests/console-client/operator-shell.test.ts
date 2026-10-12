@@ -136,3 +136,11 @@ test("operator deletes only a disabled Agent after explicit confirmation", async
   expect(JSON.parse(deleted?.init.body)).toEqual({ expectedRevision: 3 });
   expect(h.root.textContent).toContain("Agent 已删除");
 });
+
+test("operator knowledge entry lists names and links to Agent configuration", async () => {
+  const h = await operator("#supply/knowledge", path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json({ kbs: [{ ref: "kb_internal", source: "self", name: "产品文档", docs: 8, queryable: true }], sources: [] })) : undefined);
+  expect(h.root.textContent).toContain("产品文档");
+  expect(h.root.textContent).toContain("配置 Agent");
+  expect(h.root.textContent).not.toContain("kb_internal");
+  expect(h.root.textContent).not.toContain("未找到页面");
+});

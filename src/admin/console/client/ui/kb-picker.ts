@@ -87,7 +87,7 @@ export function createKbPicker(kbs: readonly VisibleKb[], initial: readonly stri
     const missing = selected.filter(ref => !known.has(ref));
     if (missing.length) {
       const group = el("div", "kb-group"); group.setAttribute("data-source", "unavailable"); group.append(el("h4", "", "未列出"));
-      for (const ref of missing) group.append(row(ref, ref, [["tag warn", "不可用（来源已撤销或未列出）"]]));
+      for (const [index, ref] of missing.entries()) group.append(row(ref, "已绑定知识库 " + (index + 1), [["tag warn", "不可用（来源已撤销或未列出）"]]));
       list.append(group);
     }
     if (!list.children.length) list.append(note("没有可绑定的知识库。可在下方手动添加本账号知识库标识。"));
@@ -95,8 +95,8 @@ export function createKbPicker(kbs: readonly VisibleKb[], initial: readonly stri
     manual.disabled = busy; add.disabled = busy;
   }
   manual.addEventListener("keydown", event => { if ((event as KeyboardEvent).key === "Enter") { event.preventDefault(); addManual(); } });
-  const adder = el("div", "buttons"); adder.append(manual, add);
-  node.append(list, count, adder, message, note("勾选只修改草稿；共享来源的知识库以「来源/标识」形式绑定，来源撤销后会标记为不可用。"));
+  const adder = el("details"); adder.append(el("summary", "", "高级：手动添加"), manual, add);
+  node.append(list, count, adder, message, note("按名称勾选知识库，保存配置后生效。暂未列出的已有绑定会保留，可取消勾选移除。"));
   render();
   return {
     node, selected: () => [...selected],
