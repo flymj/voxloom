@@ -17,3 +17,17 @@ test("intent classification is completion-only and includes follow-up context", 
 test("missing classifier never grants a public route", async () => {
   expect(await isPublicReadIntent({}, input)).toBe(false);
 });
+
+test.each(['{"needs_personal_capability":true}', '{"needs_personal_capability":false}', '{}', 'not json', '{"needs_personal_capability":true,"user_id":"forged"}'])("capability recovery accepts only a strict routing signal: %s", async result => {
+  const { needsPersonalCapability } = await import("../src/dispatch/channel-intent.ts");
+  expect(await needsPersonalCapability({ completePrompt: async request => {
+    expect(request.requestId).toBe("voxloom:channel-capability:inbox");
+    expect(JSON.parse(request.message)).toMatchObject({ request: input.message, bound: true });
+    return result;
+  } }, { inboxId: "inbox", modelId: "model", message: input.message, answer: "需要个人Code能力", bound: true })).toBe(result === '{"needs_personal_capability":true}');
+});
+test("capability recovery failure cannot invent a grant or hide the existing answer", async () => {
+  const { needsPersonalCapability } = await import("../src/dispatch/channel-intent.ts");
+  expect(await needsPersonalCapability({ completePrompt: async () => { throw new Error("offline"); } },
+    { inboxId: "inbox", modelId: "model", message: input.message, answer: "回答", bound: false })).toBe(false);
+});

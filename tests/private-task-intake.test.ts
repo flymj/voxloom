@@ -330,3 +330,43 @@ test("a delivered private task question bypasses fresh Q&A classification", asyn
   expect(f.claim()).toHaveLength(1);
   expect(f.fixture.runtime.calls).toHaveLength(0);
 });
+
+test("a bound sender's capability directory is checked before shared-code intent and kept in the run", async () => {
+  const f = taskFixture(); const calls: string[] = [];
+  const context = { bound: true, personalExecution: true, services: [{ provider: "a1" as const, connection: "connected", capabilities: ["a1", "acode"] }] };
+  const port = Object.assign(createLedgerIntakePort(f.ledger), { inspectSender: () => { calls.push("identity"); return context; } });
+  const dependencies = f.dependencies(port);
+  Object.assign(dependencies.runtime, { completePrompt: async (request: { requestId: string; message: string }) => {
+    calls.push("classification");
+    if (request.requestId.startsWith("voxloom:channel-intent:")) {
+      expect(JSON.parse(request.message).sender_context).toEqual(context);
+      return '{"intent":"public_read"}';
+    }
+    return '{"needs_personal_capability":false}';
+  } });
+  f.accept("bound-read", { text: "解释已绑定仓库代码" });
+  await new Dispatcher(dependencies).tick();
+  expect(calls[0]).toBe("identity");
+  expect(f.claim()).toHaveLength(0);
+  expect(f.fixture.runtime.calls).toHaveLength(1);
+  expect(f.fixture.runtime.calls[0]!.instructions.join("\n")).toContain('"connection":"connected"');
+});
+
+test("a public read that discovers a personal capability need hands the original request to the identity flow", async () => {
+  const f = taskFixture();
+  const port = Object.assign(createLedgerIntakePort(f.ledger), { inspectSender: () => ({ bound: false, personalExecution: false }) });
+  const dependencies = f.dependencies(port);
+  Object.assign(dependencies.runtime, { completePrompt: async (request: { requestId: string }) =>
+    request.requestId.startsWith("voxloom:channel-intent:") ? '{"intent":"public_read"}' : '{"needs_personal_capability":true}' });
+  f.fixture.runtime.runResultText = "当前只读工具没有个人 Code 账号入口，无法读取这个 MR。";
+  const text = "请审查我的项目里这个修改";
+  f.accept("capability-handoff", { text });
+  const dispatcher = new Dispatcher(dependencies);
+  await dispatcher.tick();
+  const rows = f.claim();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ text, messageId: "capability-handoff" });
+  expect(f.fixture.runtime.calls).toHaveLength(1);
+  await dispatcher.tick();
+  expect(f.claim()).toHaveLength(0);
+});

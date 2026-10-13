@@ -12,6 +12,8 @@ import {
 } from "../config/provisions.ts";
 import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
 import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
+import { readSettings } from "../config/settings.ts";
+import { inspectChannelSender } from "./channel-sender-context.ts";
 import type { AccountStore } from "./store.ts";
 import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts";
 import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
@@ -366,6 +368,7 @@ export class AccountWorkerManager implements AccountWorkerPool {
         });
         worker.privateTask = new PrivateTaskParentLink({
           streams: worker.privateStreams,
+          inspectSender: input => inspectChannelSender(input, this.#accounts, readSettings(this.#paths), this.#paths.root),
           accountId: worker.userId, layout: prepared, ledger, ingressIsolated: this.#localExecutionDisabled,
           allowed: () => !this.#closed && !worker.stopped && this.#workers.get(worker.userId) === worker
             && this.#enabled(worker.userId) && typeof worker.child?.send === "function",

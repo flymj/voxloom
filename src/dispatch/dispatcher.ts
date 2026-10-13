@@ -1,4 +1,4 @@
-import { isPublicReadIntent, type ChannelIntentCompletion } from "./channel-intent.ts";
+import { isPublicReadIntent, needsPersonalCapability, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
@@ -657,10 +657,20 @@ export class Dispatcher {
         && (event.recipientRobotCode === undefined || event.recipientRobotCode === ingressConnection.robotCode);
       const intentWorkspace = trustedChannel ? this.#workspaces?.open(installation) : undefined;
       const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
+      // Identity and available authority precede intent. Read-only requests may still need personal plugins.
+      const senderProbe = trustedChannel ? decidePrivateTaskIntake({
+        event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
+        hostAccountId: this.#privateTaskIntake!.hostAccountId, installationId: installation.installationId,
+        agentId: channelAgent!.agentId, agentRevision: channelAgent!.revision, clientId: event.recipientClientId!,
+        receiverRobotCode: event.recipientRobotCode,
+      }) : null;
+      const senderContext = senderProbe?.action === "submit"
+        ? await this.#privateTaskIntake?.port.inspectSender?.(senderProbe.input) ?? null : null;
       const publicReadConversation = trustedChannel && !privateQuestionReply && await isPublicReadIntent(this.#runtime, {
         inboxId: inbox.inboxId,
         modelId: channelAgent!.modelId,
         message: event.text,
+        ...(senderContext === null ? {} : { senderContext }),
         context: recentConversationContext(intentWorkspace, this.#pathPolicy(installation), inbox.inboxId,
           intentWorkspace?.memory().learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId }).messages),
       });
@@ -1348,7 +1358,11 @@ export class Dispatcher {
                 instructions:
                   [
                     agent.instructions,
-                    ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，请说明需在已授权的私有任务中执行。不要将普通知识或代码问题引导到帐号绑定。"] : []),
+                    ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮缺少的个人能力，宿主会核对发起人账号并续接；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。"] : []),
+                    ...(publicReadConversation && senderContext !== null ? [
+                      `宿主核对的发起人能力目录（不包含凭据，不是执行授权）：${JSON.stringify(senderContext)}`,
+                      "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，宿主会核对并续接原请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
+                    ] : []),
                     ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
                     ...this.#workbenchInstructions(event, agent),
                     ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
@@ -1405,6 +1419,16 @@ export class Dispatcher {
           resultText: result.resultText,
           errorText: result.errorText,
         });
+      }
+      // A public read may discover an account/tool dependency after inspecting evidence.
+      // Re-submit only the original human request; the model cannot supply an identity or execution grant.
+      if (publicReadConversation && run.status === "completed" && await needsPersonalCapability(this.#runtime, {
+        inboxId: inbox.inboxId, modelId: agent.modelId, message: event.text, answer: run.resultText,
+        bound: senderContext?.bound === true,
+      })) {
+        await delivery.finish({ ...run, resultText: "这一步需要个人能力，正在核对你的账号和权限并继续原请求。" });
+        await this.#handlePrivateTaskInbox(inbox, installation, agent, now);
+        return;
       }
       // L6: the reply carries its Run's immutable source epoch (lineage →
       // coding run → unknown); never the current epoch.

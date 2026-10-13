@@ -516,3 +516,34 @@ test("legacy Q&A intake without frozen bot is admitted but cannot deliver onboar
   link.startPump(); await link.tick();
   expect(forwarded).toEqual([]); expect(f.ledger.listDeliveries({ intakeId: intake.intakeId })[0]).toMatchObject({ state: "failed", errorCode: "send_rejected" });
 });
+
+describe("sender inspection over the worker IPC", () => {
+  test("host-validated inspection returns readiness without creating a task", async () => {
+    const f = fixture(); let inspected = 0;
+    let worker: ReturnType<typeof createWorkerIntakePort>;
+    const parent = new PrivateTaskParentLink({ ...f.ctx(),
+      inspectSender: () => { inspected++; return { bound: true, personalExecution: true }; },
+      send: message => { worker.receive(message); },
+    });
+    worker = createWorkerIntakePort(message => { parent.handle(message); });
+    cleanups.push(() => { worker.close(); parent.stop(); });
+    expect(await worker.port.inspectSender!(f.input())).toEqual({ bound: true, personalExecution: true });
+    expect(inspected).toBe(1);
+    expect(f.ledger.listIntake({ limit: 10 })).toEqual([]);
+  });
+  test("a forged host or receiving client never obtains sender readiness", async () => {
+    const f = fixture(); let inspected = 0;
+    let worker: ReturnType<typeof createWorkerIntakePort>;
+    const parent = new PrivateTaskParentLink({ ...f.ctx(),
+      inspectSender: () => { inspected++; return { bound: true, personalExecution: true }; },
+      send: message => { worker.receive(message); },
+    });
+    worker = createWorkerIntakePort(message => { parent.handle(message); });
+    cleanups.push(() => { worker.close(); parent.stop(); });
+    for (const input of [f.input({ hostAccountId: OTHER }), f.input({ sender: { ...sender, clientId: "another-app" } })]) {
+      await expect(worker.port.inspectSender!(input)).rejects.toThrow("sender_context_unavailable");
+    }
+    expect(inspected).toBe(0);
+    expect(f.ledger.listIntake({ limit: 10 })).toEqual([]);
+  });
+});
