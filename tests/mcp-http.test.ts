@@ -208,6 +208,39 @@ test("agents: mounting a server needs mcpServers+:<id>; removal does not; in_use
   expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(204);
 });
 
+test("operator: group-shared tools block delete (in_use lists installations) and show a live status", async () => {
+  const f = await operator();
+  const up = mock();
+  await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: up.accessToken }));
+  const agent = await (await f.call("/agents", "POST", { displayName: "Ana", modelId: "fixture.model", instructions: "x" })).json() as { agentId: string };
+  const registry = Registry.open(f.paths.registryDb);
+  cleanups.push(() => registry.close());
+  registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "g1", seenAt: 1 });
+  const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
+  const put = (payload: unknown) => f.call(`/installations/${installation.installationId}/shared-mcp`, "PUT", payload);
+  const servers = [{ serverId: "quotes", tools: ["get_quote"] }];
+  const needsAck = await put({ servers, expectedRevision: installation.revision });
+  expect(needsAck.status).toBe(409);
+  expect(await needsAck.json()).toMatchObject({ code: "confirmation_required", details: { preview: expect.stringContaining("本群") } });
+  const writeTool = await put({ servers: [{ serverId: "quotes", tools: ["submit_order"] }], expectedRevision: installation.revision, acknowledged: ["group_share"] });
+  expect(writeTool.status).toBe(400);
+  expect(await writeTool.json()).toMatchObject({ code: "shared_mcp_tool_not_read_only" });
+  const ok = await put({ servers, expectedRevision: installation.revision, acknowledged: ["group_share"] });
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toMatchObject({ sharedMcp: [{ serverId: "quotes", tools: ["get_quote"], status: "active" }] });
+  const stale = await put({ servers: [], expectedRevision: installation.revision });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "revision_conflict" });
+  const listed = await (await f.call("/installations")).json() as Array<{ sharedMcp: Array<{ status: string }> }>;
+  expect(listed[0]!.sharedMcp[0]!.status).toBe("active");
+  const inUse = await f.call("/mcp/servers/quotes", "DELETE", {});
+  expect(inUse.status).toBe(409);
+  expect(await inUse.json()).toMatchObject({ code: "in_use", agents: [], installations: [installation.installationId] });
+  expect((await put({ servers: [], expectedRevision: installation.revision + 1 })).status).toBe(200);
+  expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(204);
+});
+
 async function accounts() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-http-accounts-")));
   cleanups.push(() => removeAccountTestRoot(root));

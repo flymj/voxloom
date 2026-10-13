@@ -23,6 +23,7 @@ import {
   type ChannelEvent,
   type CodingWorkspaceDefinition,
   type ConversationInstallation,
+  type InstallationSharedMcpServer,
   type InstallationRepositoryBinding,
   type DiscoveredConversation,
   type MessageEffectRecord,
@@ -76,7 +77,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 64;
+export const REGISTRY_SCHEMA_VERSION = 65;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -483,6 +484,7 @@ CREATE TABLE IF NOT EXISTS installations(
   reply_mode TEXT NOT NULL DEFAULT 'mention_only',
   task_mode TEXT NOT NULL DEFAULT 'conversation',
   web_access_enabled INTEGER NOT NULL DEFAULT 0,
+  shared_mcp_json TEXT NOT NULL DEFAULT '[]',
   dream_time_override TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
@@ -1196,6 +1198,7 @@ interface InstallationRow {
   reply_mode: string;
   task_mode: string;
   web_access_enabled: number;
+  shared_mcp_json: string;
   dream_time_override: string | null;
   enabled: number;
   revision: number;
@@ -1610,10 +1613,30 @@ function installationFromRow(
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccessEnabled: row.web_access_enabled === 1,
+    sharedMcp: parseSharedMcp(row.shared_mcp_json),
     dreamTimeOverride: row.dream_time_override,
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
+}
+
+function parseSharedMcp(raw: string | null | undefined): InstallationSharedMcpServer[] {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const servers: InstallationSharedMcpServer[] = [];
+    for (const item of parsed as unknown[]) {
+      if (typeof item !== "object" || item === null) continue;
+      const { serverId, tools, fingerprint, confirmedAt } = item as Record<string, unknown>;
+      if (typeof serverId !== "string" || typeof fingerprint !== "string" || typeof confirmedAt !== "number") continue;
+      if (!Array.isArray(tools) || !tools.every((tool) => typeof tool === "string")) continue;
+      servers.push({ serverId, tools: tools as string[], fingerprint, confirmedAt });
+    }
+    return servers;
+  } catch {
+    return [];
+  }
 }
 
 function parseAllowedPathLiterals(raw: string | null): string[] | null {
@@ -3077,6 +3100,11 @@ export class Registry {
             addColumnIfMissing(db, table, "mcp_servers_json", "TEXT NOT NULL DEFAULT '[]'");
           }
           current = 64;
+        }
+        if (current === 64) {
+          // Group-shared MCP tools per installation ('[]' = none shared).
+          addColumnIfMissing(db, "installations", "shared_mcp_json", "TEXT NOT NULL DEFAULT '[]'");
+          current = 65;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5078,7 +5106,7 @@ export class Registry {
             `UPDATE installations
              SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                  pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-                 revision=revision+1,updated_at=?
+                 shared_mcp_json='[]',revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
           )
           .run(
@@ -5242,6 +5270,35 @@ export class Registry {
     }).immediate();
   }
 
+  setInstallationSharedMcp(
+    installationId: string,
+    servers: readonly InstallationSharedMcpServer[],
+    expectedRevision: number,
+  ): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET shared_mcp_json=?,revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(JSON.stringify(servers), Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit("installation.shared_mcp", "installation", installationId, {
+        servers: servers.map((server) => ({ serverId: server.serverId, tools: server.tools })),
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
   rebindInstallation(
     installationId: string,
     agentId: string,
@@ -5279,7 +5336,7 @@ export class Registry {
           `UPDATE installations
            SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-               revision=revision+1,updated_at=?
+               shared_mcp_json='[]',revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(
@@ -7902,7 +7959,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE installations
-           SET state=?,enabled=?,revision=revision+1,updated_at=?
+           SET state=?,enabled=?,${state === "unbound_retained" ? "shared_mcp_json='[]'," : ""}revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(
