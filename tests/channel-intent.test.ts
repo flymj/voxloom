@@ -14,6 +14,21 @@ test("intent classification is completion-only and includes follow-up context", 
     return '{"intent":"public_read"}';
   } }, { ...input, context: "历史" });
 });
+test("shared tools add one rule and shared_tools; without them prompt and message are unchanged", async () => {
+  const seen: Array<{ systemPrompt: string; message: string }> = [];
+  const runtime = { completePrompt: async (request: { systemPrompt: string; message: string }) => { seen.push(request); return '{"intent":"public_read"}'; } };
+  await isPublicReadIntent(runtime, input);
+  await isPublicReadIntent(runtime, { ...input, sharedTools: [] });
+  const sharedTools = [{ server: "crm", tools: ["lookup"] }];
+  await isPublicReadIntent(runtime, { ...input, sharedTools });
+  expect(seen[1]).toEqual(seen[0]!);
+  expect(seen[0]!.message).toBe(JSON.stringify({ request: input.message, recent_conversation: null }));
+  expect(seen[0]!.systemPrompt).not.toContain("shared_tools");
+  const rule = "本群另有群所有者共享的只读工具（shared_tools）；能用这些工具只读查询回答的请求属于 public_read；明确要求用本人账号、写入或执行的请求仍是 personal_operation；shared_tools 只用于判断意图，不授予权限。";
+  expect(seen[2]!.systemPrompt.split("\n")).toContain(rule);
+  expect(seen[2]!.systemPrompt.replace(`${rule}\n`, "")).toBe(seen[0]!.systemPrompt);
+  expect(JSON.parse(seen[2]!.message)).toEqual({ request: input.message, recent_conversation: null, shared_tools: sharedTools });
+});
 test("missing classifier never grants a public route", async () => {
   expect(await isPublicReadIntent({}, input)).toBe(false);
 });

@@ -2508,9 +2508,10 @@ export class RuntimeHost implements CodingRuntimePort {
 
   async #lookupKnowledge(identity: RunKnowledgeScopeIdentity): Promise<PreparedRunKnowledgeScope | null> {
     const coordinator = await this.#knowledgeCoordinator();
-    if (coordinator) return coordinator.lookup(identity);
     const saved = this.#publicScopes.get(JSON.stringify([identity.sessionScopeId, identity.correlationId]));
     if (saved && saved.identity !== JSON.stringify(identity)) throw runtimeContractError("Knowledge scope identity changed");
+    // A coordinator scope merged with a run mount is held here; the coordinator alone knows only its own selection.
+    if (coordinator) return saved?.prepared ?? coordinator.lookup(identity);
     return saved?.prepared ?? null;
   }
 
@@ -2559,30 +2560,35 @@ export class RuntimeHost implements CodingRuntimePort {
         repository_id: repositoryId, include_inventory: true, inventory_run_scoped_ids: [...runScopedIds],
       })).inventory,
     };
+    const tracked = {
+      ...adapter,
+      upsert: (name: string, config: Record<string, unknown>) => {
+        const repositories = this.#externalKnowledgeServers.get(name) ?? new Set<string>();
+        repositories.add(repositoryId);
+        this.#externalKnowledgeServers.set(name, repositories);
+        return adapter.upsert(name, config);
+      },
+    };
     if (coordinator) {
       // The embedded Runtime keeps its own per-repository MCP store, so the
       // legacy account-wide knowloom bearer written there before scoping is a
       // separate at-rest copy from the Aerie one and needs its own pass.
       await this.#retireLegacyKnowloom(repositoryId, adapter);
-      return coordinator.prepare({
+      const base = await coordinator.prepare({
         ...identity,
         ...(input.knowloomKbs === undefined ? {} : { requestedKbIds: input.knowloomKbs }),
         webAccessEnabled: input.webAccessEnabled === true,
       }, adapter);
+      if (input.externalMcp === undefined) return base;
+      // The run-scoped mount joins the coordinator's selection; the merged scope is what the Run is later checked against.
+      const merged = await prepareExecutorMcp(identity, input.externalMcp, tracked, base, input.webAccessEnabled === true);
+      this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared: merged });
+      return merged;
     }
     const saved = await this.#lookupKnowledge(identity);
     if (saved) return saved;
     if (input.externalKnowledge !== undefined || input.externalMcp !== undefined) {
       await this.#retireLegacyKnowloom(repositoryId, adapter);
-      const tracked = {
-        ...adapter,
-        upsert: (name: string, config: Record<string, unknown>) => {
-          const repositories = this.#externalKnowledgeServers.get(name) ?? new Set<string>();
-          repositories.add(repositoryId);
-          this.#externalKnowledgeServers.set(name, repositories);
-          return adapter.upsert(name, config);
-        },
-      };
       let prepared = input.externalKnowledge === undefined ? null
         : await prepareExecutorKnowledge(identity, input.externalKnowledge, tracked, input.webAccessEnabled === true);
       // The MCP mount joins the knowledge scope of the same run instead of replacing it.
@@ -2646,6 +2652,7 @@ export class RuntimeHost implements CodingRuntimePort {
       throw runtimeContractError("Run has no saved knowledge scope; start a new request instead of replying or resuming");
     }
     const coordinator = this.#knowledgeScopes;
+    const mergedScope = this.#publicScopes.has(JSON.stringify([identity.sessionScopeId, identity.correlationId]));
     // Legacy unscoped Runs may only be read back, never replied to or resubmitted.
     // A scoped Run without its saved selection is not treated as legacy.
     const check = (actual: unknown): void => {
@@ -2654,7 +2661,7 @@ export class RuntimeHost implements CodingRuntimePort {
         if (value.client_request_id !== clientRequestId || value.run_id !== run.run_id || value.session_id !== run.session_id) {
           throw runtimeContractError("Runtime knowledge scope Run identity changed");
         }
-        if (coordinator) coordinator.assertReturned(identity, value);
+        if (coordinator && !mergedScope) coordinator.assertReturned(identity, value);
         else if (JSON.stringify(normalizeReturnedRunScope(value)) !== JSON.stringify(prepared.mcp_scope)) {
           throw runtimeContractError("Runtime returned a different knowledge scope");
         }

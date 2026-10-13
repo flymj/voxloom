@@ -19,6 +19,7 @@ import { ChannelSupervisor } from "./channels/supervisor.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
+import { createMcpMountHost, type McpMountHost } from "./mcp/mount-host.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
 import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
@@ -655,6 +656,7 @@ export class AppHost {
   readonly #streamPump: StreamDeliveryPump | null;
   readonly #deliveryPump: PrivateTaskDeliveryPump | null;
   readonly #privateTaskWorker: { close(): void } | null;
+  readonly #sharedMcpHost: McpMountHost | null;
   #closed = false;
 
   private constructor(options: {
@@ -681,6 +683,7 @@ export class AppHost {
     streamPump?: StreamDeliveryPump | null;
     deliveryPump?: PrivateTaskDeliveryPump | null;
     privateTaskWorker?: { close(): void } | null;
+    sharedMcpHost?: McpMountHost | null;
     workbenchOpenUrl?: string | null;
   }) {
     this.#registry = options.registry;
@@ -703,6 +706,7 @@ export class AppHost {
     this.#streamPump = options.streamPump ?? null;
     this.#deliveryPump = options.deliveryPump ?? null;
     this.#privateTaskWorker = options.privateTaskWorker ?? null;
+    this.#sharedMcpHost = options.sharedMcpHost ?? null;
     this.#knowledgeScopes = options.knowledgeScopes;
     this.#bindingChannel = options.bindingChannel;
     this.readiness = options.readiness;
@@ -733,6 +737,7 @@ export class AppHost {
     let reconcileTimer: ReturnType<typeof setInterval> | null = null;
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
     let webAccessServer: WebAccessServerHandle | null = null;
+    let sharedMcpHost: McpMountHost | null = null;
     let knowledgeScopes: RunKnowledgeScopeCoordinator | null = null;
     const bindingChannel = createDingTalkBindingChannel({
       accountWorker: options.accountWorker === true, chatWorker: options.chatWorker === true,
@@ -744,6 +749,9 @@ export class AppHost {
     const localExecutionDisabled = resolveLocalExecution(paths, process.env).disabled;
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
+      // Group-shared MCP tools resolve against this process's own settings and credentials (a worker's paths are its tenant root);
+      // the loopback proxy only starts on the first shared run.
+      sharedMcpHost = createMcpMountHost({ paths, credentials });
       // Opened before the workbench adapter so its serve-kind account workers can lend it to the private-task IPC. An
       // account worker never opens it: it hands intake up to this process and sends deliveries it is handed.
       if (options.accountWorker !== true) {
@@ -956,6 +964,7 @@ export class AppHost {
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         paths,
+        sharedMcp: { host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID },
         ...(channelLedger === null ? {} : {
           privateTaskIntake: { port: createLedgerIntakePort(channelLedger, input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root)), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
         }),
@@ -1155,6 +1164,7 @@ export class AppHost {
         streamPump,
         deliveryPump,
         privateTaskWorker,
+        sharedMcpHost,
         workbenchOpenUrl: workbenchAdapter.openUrl(),
       });
     } catch (error) {
@@ -1168,6 +1178,7 @@ export class AppHost {
       if (reconcileTimer !== null) clearInterval(reconcileTimer);
       if (maintenanceTimer !== null) clearInterval(maintenanceTimer);
       if (dispatcher !== null) await dispatcher.stop();
+      await (sharedMcpHost as McpMountHost | null)?.close().catch(() => {});
       if (taskScheduler !== null) await taskScheduler.stop();
       if (notificationScheduler !== null) await notificationScheduler.stop();
       if (automationScheduler !== null) await automationScheduler.stop();
@@ -1197,6 +1208,7 @@ export class AppHost {
     await this.#workbench.stopListening();
     const steps: Array<() => Promise<void>> = [
       () => this.#dispatcher.stop(),
+      async () => { await this.#sharedMcpHost?.close(); },
       () => this.#taskScheduler.stop(),
       () => this.#notificationScheduler.stop(),
       () => this.#automationScheduler.stop(),
