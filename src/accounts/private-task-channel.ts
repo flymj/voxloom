@@ -31,7 +31,7 @@ import {
   type PrivateTaskDeliveryPumpPorts,
   type PrivateTaskConnectionResolver,
 } from "../dispatch/private-task-delivery.ts";
-import type { PrivateTaskIntakePort } from "../dispatch/private-task-intake.ts";
+import type { ChannelSenderContext, PrivateTaskIntakePort } from "../dispatch/private-task-intake.ts";
 import {
   CHANNEL_CARD_MAX_BYTES,
   CHANNEL_INTAKE_BODY_MAX_BYTES,
@@ -45,6 +45,8 @@ import type { DingTalkBindingIpcPort } from "./dingtalk-binding-channel.ts";
 import { parseRunUserEventsEnvelope, personalRunUserEventsSchema, RUN_USER_EVENTS_ENVELOPE_TYPE } from "./personal-tools/parent-port.ts";
 import type { AccountTenantLayout } from "./tenant-layout.ts";
 
+const INSPECT = "private_task_sender_context";
+const INSPECT_RESULT = "private_task_sender_context_result";
 const INTAKE = "private_task_intake";
 const INTAKE_RESULT = "private_task_intake_result";
 const DELIVERY = "private_task_delivery";
@@ -57,7 +59,7 @@ const STREAM_CAPABILITIES = "private_task_stream_capabilities";
 const DECISION = "private_task_decision";
 const DECISION_RESULT = "private_task_decision_result";
 const TYPES: readonly unknown[] = [
-  INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, DECISION, DECISION_RESULT, STREAM_FINALIZED, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
+  INSPECT, INSPECT_RESULT, INTAKE, INTAKE_RESULT, DELIVERY, DELIVERY_RESULT, DECISION, DECISION_RESULT, STREAM_FINALIZED, STREAM_START, STREAM_UPDATE, STREAM_RESULT, STREAM_CAPABILITIES,
   RUN_USER_EVENTS_ENVELOPE_TYPE,
 ];
 const MAX_PENDING = 64;
@@ -90,6 +92,10 @@ const intakeInput = z.strictObject({
   ingressIsolated: z.boolean().optional(),
 });
 const intakeRequest = z.strictObject({ type: z.literal(INTAKE), requestId: REQUEST_ID, input: intakeInput });
+const inspectionRequest = z.strictObject({ type: z.literal(INSPECT), requestId: REQUEST_ID, input: intakeInput });
+const senderContextSchema = z.strictObject({ bound: z.boolean(), personalExecution: z.boolean(), services: z.array(z.strictObject({ provider: z.enum(["a1", "dws", "github"]), connection: z.string().max(40), capabilities: z.array(z.string().max(80)).max(4) })).max(3).optional() })
+  .refine(value => value.bound || !value.personalExecution);
+const inspectionResult = z.strictObject({ type: z.literal(INSPECT_RESULT), requestId: REQUEST_ID, context: senderContextSchema.nullable() });
 const intakeResult = z.union([
   z.strictObject({ type: z.literal(INTAKE_RESULT), requestId: REQUEST_ID, result: z.literal("ok"), created: z.boolean() }),
   z.strictObject({
@@ -218,6 +224,12 @@ export function createWorkerIntakePort(
 ): { port: PrivateTaskIntakePort; receive(message: unknown): boolean; close(): void } {
   const timeoutMs = Math.max(1, options.timeoutMs ?? INTAKE_TIMEOUT_MS);
   const pending = new Map<string, PendingIntake>();
+  const inspections = new Map<string, { timer: ReturnType<typeof setTimeout>; resolve(value: ChannelSenderContext): void; reject(error: Error): void }>();
+  const finishInspection = (id: string, value: ChannelSenderContext | null): void => {
+    const entry = inspections.get(id); if (entry === undefined) return;
+    clearTimeout(entry.timer); inspections.delete(id);
+    if (value === null) entry.reject(new Error("sender_context_unavailable")); else entry.resolve(value);
+  };
   let closed = false;
   const finish = (id: string, outcome: boolean | Error): void => {
     const entry = pending.get(id);
@@ -228,6 +240,13 @@ export function createWorkerIntakePort(
   };
   return {
     port: {
+      inspectSender: input => new Promise<ChannelSenderContext>((resolve, reject) => {
+        if (closed || inspections.size + pending.size >= MAX_PENDING) return reject(new Error("sender_context_unavailable"));
+        const id = randomUUID();
+        const timer = setTimeout(() => finishInspection(id, null), timeoutMs);
+        inspections.set(id, { timer, resolve, reject });
+        try { send({ type: INSPECT, requestId: id, input }); } catch { finishInspection(id, null); }
+      }),
       submit: input => new Promise<{ created: boolean }>((resolveSubmit, reject) => {
         if (closed || pending.size >= MAX_PENDING) return reject(new Error("private_task_unavailable"));
         const id = randomUUID();
@@ -237,6 +256,11 @@ export function createWorkerIntakePort(
       }),
     },
     receive(message) {
+      if (typeOf(message) === INSPECT_RESULT) {
+        const parsed = inspectionResult.safeParse(message);
+        if (parsed.success) finishInspection(parsed.data.requestId, parsed.data.context);
+        return true;
+      }
       if (typeOf(message) !== INTAKE_RESULT) return false;
       const parsed = intakeResult.safeParse(message);
       if (!parsed.success) return true;
@@ -246,6 +270,7 @@ export function createWorkerIntakePort(
     },
     close() {
       closed = true;
+      for (const id of [...inspections.keys()]) finishInspection(id, null);
       for (const id of [...pending.keys()]) finish(id, new Error("intake_unavailable"));
     },
   };
@@ -584,12 +609,34 @@ function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, i
 export interface PrivateTaskIntakeContext {
   /** The account of the worker that sent the message, as known by the manager. */
   accountId: string;
+  inspectSender?: (input: SubmitIntakeInput) => ChannelSenderContext;
   layout: AccountTenantLayout;
   allowed(): boolean;
   /** The serve ROOT's own resolved `localExecution` flag (disabled at its start). Whatever the worker sends is overwritten. Default false. */
   ingressIsolated?: boolean;
   ledger: () => Pick<ChannelTaskLedger, "submitIntake"> | null;
   send(message: unknown): void;
+}
+
+function handleSenderInspection(message: unknown, context: PrivateTaskIntakeContext): boolean {
+  if (typeOf(message) !== INSPECT) return false;
+  const id = requestIdOf(message); if (id === null) return true;
+  let answer: ChannelSenderContext | null = null;
+  try {
+    const parsed = inspectionRequest.safeParse(message);
+    if (parsed.success && context.allowed() && context.inspectSender !== undefined) {
+      const input = parsed.data.input as SubmitIntakeInput;
+      if (input.hostAccountId === context.accountId && input.agentOwnerId === context.accountId) {
+        const belongs = intakeBelongsToTenant(context.layout, context.accountId, input);
+        if (belongs !== "connection" && belongs !== "installation" && context.allowed()) {
+          const result = senderContextSchema.safeParse(context.inspectSender(input));
+          if (result.success) answer = result.data;
+        }
+      }
+    }
+  } catch { /* No account state is invented when the host cannot verify it. */ }
+  try { context.send({ type: INSPECT_RESULT, requestId: id, context: answer }); } catch { /* worker times out */ }
+  return true;
 }
 
 /** Handles one intake request from a worker. Returns true when the message was ours (valid or not). */
@@ -690,6 +737,7 @@ export class PrivateTaskParentLink {
   /** Returns true when the message belonged to this channel. */
   handle(message: unknown): boolean {
     if (!ours(message)) return false;
+    if (typeOf(message) === INSPECT) return handleSenderInspection(message, this.#o);
     if (typeOf(message) === INTAKE) return handlePrivateTaskIntake(message, this.#o);
     if (typeOf(message) === DECISION) return handlePrivateTaskDecision(message, this.#o);
     if (typeOf(message) === DELIVERY_RESULT) {

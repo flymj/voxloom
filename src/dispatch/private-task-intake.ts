@@ -33,15 +33,24 @@ export type PrivateTaskIntakeDecision =
   | { action: "refuse"; code: PrivateTaskRefusalCode; text: string }
   | { action: "submit"; input: SubmitIntakeInput };
 
+export interface ChannelSenderContext {
+  bound: boolean;
+  /** Routing readiness only; execution still rechecks all current grants. */
+  personalExecution: boolean;
+  services?: Array<{ provider: "a1" | "dws" | "github"; connection: string; capabilities: string[] }> | undefined;
+}
+
 export interface PrivateTaskIntakePort {
+  inspectSender?(input: SubmitIntakeInput): ChannelSenderContext | Promise<ChannelSenderContext>;
   /** Throws on failure. `created: false` means the same message was already taken. */
   submit(input: SubmitIntakeInput): Promise<{ created: boolean }>;
   /** A host-recorded private question takes precedence over fresh intent classification. */
   hasPrivateQuestion?(event: ChannelEvent, hostAccountId: string): boolean;
 }
 
-export function createLedgerIntakePort(ledger: ChannelTaskLedger): PrivateTaskIntakePort {
+export function createLedgerIntakePort(ledger: ChannelTaskLedger, inspectSender?: PrivateTaskIntakePort["inspectSender"]): PrivateTaskIntakePort {
   return {
+    ...(inspectSender === undefined ? {} : { inspectSender }),
     submit: async input => ({ created: ledger.submitIntake(input).created }),
     hasPrivateQuestion: (event, hostAccountId) => event.provider === "dingtalk" && event.conversationKind === "direct"
       && event.recipientClientId !== undefined && event.senderCorpId !== undefined && event.senderSubjectKind === "staff"

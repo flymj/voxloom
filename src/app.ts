@@ -20,6 +20,7 @@ import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
+import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
 import { CHANNEL_DELIVERY_CODES, createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
 import { StreamDeliveryPump, type StreamDeliveryPumpPorts, type StreamSendPort } from "./dispatch/stream-pump.ts";
@@ -956,7 +957,7 @@ export class AppHost {
         localExecutionDisabled,
         paths,
         ...(channelLedger === null ? {} : {
-          privateTaskIntake: { port: createLedgerIntakePort(channelLedger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
+          privateTaskIntake: { port: createLedgerIntakePort(channelLedger, input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root)), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
         }),
         ...(privateTaskWorker === null || workerAccountId === undefined ? {} : {
           privateTaskIntake: { port: privateTaskWorker.port, hostAccountId: workerAccountId, ingressIsolated: localExecutionDisabled, workbenchAccountId: workerAccountId },
