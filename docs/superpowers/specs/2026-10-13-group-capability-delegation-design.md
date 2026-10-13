@@ -1,181 +1,210 @@
-# 群共享只读工具设计（群授权能力，修订版）
+# 群能力共享设计（群授权能力，第二次修订）
 
-日期：2026-10-13。状态：已修订，按 `docs/superpowers/plans/2026-10-13-group-shared-mcp-tools.md` 实施。
+日期：2026-10-13，2026-10-14 第二次修订。状态：模式 A 的只读部分已实现（`8196ce5`）；本次修订增加模式 A 的写工具和模式 B，实施计划见 `docs/superpowers/plans/2026-10-14-group-sharing-modes.md`。
 
-修订说明：初稿设计了一个跨账号委托体系，包括群查询专用运行模板、能力代理、a1/dws 操作适配器、委托 claim、五张新表、六个专用 API 和授权人/安装管理员双方确认。按第一性原理复核后，初稿的大部分机制可以由现有边界直接承担：
+## 0. 修订记录
 
-- 安装宿主即资源所有者；
-- 共享只读会话；
-- 通用 MCP 挂载代理；
-- 发起人私人任务与钉钉确认。
-
-本修订只保留一个新概念：**安装宿主把自己 MCP 范围内的若干只读工具共享给这个群**。初稿删除的内容和原因见第 9 节。
+- **第一次修订（2026-10-13）**：把初稿的跨账号委托体系收敛为“安装宿主把自己 MCP 范围内的只读工具共享给群”。
+- **第二次修订（2026-10-14）**，按新需求作两项调整：
+  1. 群共享 MCP 不再限于只读。每个工具标「读」或「写」，由宿主选择；写工具每次调用都要发起人在群里确认，并有审计和额度。
+  2. 新增并列模式「群管理员」：为群指定一个已绑定账号作为管理员，群里的个人能力请求一律以管理员身份运行，只能使用管理员选定共享的插件（a1、dws、github 等，可多选）。
 
 ## 1. 目标
 
-一个研发群里，任何成员（无需注册或绑定 VoxLoom）@机器人，都可以查询群所有者明确共享的代码、CI 流水线、产物等只读信息。机器人本身没有 a1/dws 身份，查询使用群所有者在 VoxLoom 中配置的 MCP 服务凭据。需要个人身份的操作和一切写操作，仍走发起人本人的私人任务和既有确认，行为不变。
+一个钉钉群按需要选择以下三种共享方式之一（**每个群只能选一种**）：
 
-## 2. 核心决策
+| 模式 | 适合 | 谁的凭据 | 能做什么 |
+|---|---|---|---|
+| 不共享（默认） | 现状 | 成员本人 | 共享只读问答；个人操作走成员自己的私人任务 |
+| A 选定 MCP 能力共享 | 精确控制到工具 | 安装宿主的 MCP 服务凭据 | 宿主勾选的 MCP 工具：读工具直接用，写工具逐次确认 |
+| B 群管理员能力共享 | 想省事，“这个群就用我的 a1” | 群管理员账号的插件凭据 | 管理员选定的插件；群里的个人能力请求都以管理员身份运行 |
 
-| 编号 | 决策 | 理由 |
+两种模式下，群成员都无需注册或绑定 VoxLoom。模式互斥，是因为一个群里同时存在两套“默认身份”时，成员无法判断某个结果用的是谁的权限；单一模式让每次运行只有一个权限来源。
+
+## 2. 共同原则
+
+| 编号 | 原则 |
+|---|---|
+| P1 | **一次运行只有一个权限来源**：模式 A 是宿主的 MCP grant，模式 B 是管理员账号，未共享时是成员本人。不同来源不在同一次运行里拼接。 |
+| P2 | **凭据所有者主动选择、主动确认**：模式 A 由宿主在自己的范围里勾选；模式 B 由宿主指定管理员，再由管理员本人选择要共享的插件。任何人都不能替别人共享凭据。 |
+| P3 | **结果属于本群**：共享运行的结果直接发到本群，不再按“含个人数据”改为私信。共享时的预览写明“结果公开在本群”。 |
+| P4 | **发起人始终可追溯**：真实发起人（钉钉 sender）贯穿确认、审计和投递；凭据所有者在 Console 中能看到每一次使用。 |
+| P5 | **撤销即刻影响后续调用**：持久配置是唯一权威，每次调用或准入都重新读取，已公开的消息无法撤回。 |
+| P6 | **复用既有路径**：模式 A 走共享只读会话（前台运行）加 MCP 挂载代理；模式 B 走私人任务（异步，ledger → coordinator → 个人运行）。都不新建执行器。 |
+
+## 3. 模式 A：选定 MCP 能力共享
+
+### 3.1 授权人与共享单位
+
+授权人是**安装宿主**，即拥有该机器人连接、Agent 和群 installation 的账号（平台安装的宿主是操作者）。宿主从自己 MCP 范围的服务中多选服务，每个服务再多选工具。每个工具标「读」或「写」：
+
+- `mcpToolTier({...config, readOnly: false}, tool)` 的结果为 `read` 时标「读」，为 `write` 时标「写」，为 `denied` 时不列出（被服务的 deny 或 allow 规则排除）。
+- 服务本身是 `readOnly: true` 时，它的写工具显示但不可勾选，提示“该服务为只读，需先在「MCP 服务」中开启写入”。服务级写开关仍然是宿主的总闸。
+- 保存的条目为 `{ serverId, tools: [{ name, access: "read" | "write" }], fingerprint, confirmedAt }`。旧格式里的字符串工具一律读作 `access: "read"`。
+
+### 3.2 运行（沿用第一次修订，改动部分）
+
+资格、挂载、guard、关闭联网、lease 关闭和 runtime scope 合并都与已实现的版本相同。改动如下：
+
+- grant 的 restriction 由“强制只读”改为**逐工具声明访问级别**：`tools: Map<serverId, Map<tool, "read" | "write">>`。
+  - 标「读」的工具若在当前目录中变成写工具（失去 `readOnlyHint`，或被加入 `confirm`），立即不可见，不会被当作读工具执行。
+  - 标「写」的工具需要服务当前 `readOnly === false`，并且每次调用都必须确认。
+- 新增每次运行的写调用上限：`maxWriteCalls = 4`，包含在总上限 16 之内。
+- 运行指令列出“只读”和“写操作（需发起人在群里确认）”两组工具，写明拒绝或超时即失败、不得重试或绕过。
+- 意图分类的 `shared_tools` 带上访问级别。能用共享工具完成的请求（含需确认的写）属于 `public_read`，即共享路径。
+
+### 3.3 写工具的安全设计
+
+**确认**
+
+- 每次写调用都暂停，在群里发一条宿主文本。文本 @ 发起人，内容是：服务名、工具名、脱敏后的参数摘要（沿用 `summarizeMcpArguments`）、“使用 <宿主> 共享的账号执行”、确认码，以及“回复「@机器人 确认 CODE」执行、「@机器人 取消 CODE」拒绝，4 分钟内有效”。
+- **只有同一发起人**（同一 connection、群、sender）的回复有效，其他成员的回复会被忽略并提示。
+- 拒绝、超时、运行结束或撤销，都会让该次调用失败。
+- 群里发全文，因为结果本来就公开在本群；也不能依赖私信，部分企业禁止机器人单聊（`chatbotId.notAllow.sendOTO`）。
+- 确认没有“记住选择”，每次调用都单独确认。
+- 宿主本人在群里发起时同样需要确认。确认针对的是模型的具体动作，不是身份。
+
+**回复截获**
+
+- 确认回复在 dispatcher `#dispatchClaimedInbox` 中、进入 per-sender 前台 lane 之前就被截获，否则会排在被阻塞的运行后面形成死锁。
+- 截获条件：可信入口、群消息、@ 了机器人、人类触发、正文匹配 `parseMcpConfirmationReply`，并且该 sender 有待确认记录。命中后决定该记录，标记 inbox 完成，并回一条简短结果（“已确认，正在执行” / “已取消”），不占运行槽位。
+- 码不属于该 sender 的待确认记录时，消息照常往下走，所以私人任务的「确认 CODE」流程不受影响。
+
+**确认端口**
+
+- 一个 dispatcher 进程只有一个 mount host。它的确认端口改为**进程级路由器**：按 `runRef`（即 inboxId）找到该运行登记的群上下文 `{installationId, conversation, senderId, hostLabel}`，创建记录（复用 `McpApprovals`，TTL 改为 240 秒，低于 Runtime 的 300 秒上限），再发出群提示。
+- 没有登记的 `runRef` 一律拒绝。
+
+**审计（持久）**
+
+每次写调用的各个结果都写一行 registry 审计，action 为 `installation.shared_mcp.write`，entity 为 installation。
+
+- 结果包括：`requested`、`approved`、`rejected`、`expired`、`ok`、`upstream_error`、`budget_exceeded`、`hourly_limit`。
+- 字段包括：`senderId`、`serverId`、`tool`、`argsSummary`、`inboxId`。不含凭据和完整参数。
+- 读调用仍按既有方式输出 stdout 审计行。
+- Console 的会话编辑页显示最近 20 条写调用记录；CLI 用 `voxloom installation shared-mcp-audit --installation ID`。
+
+**额度**
+
+- 每次运行最多 4 次写调用。
+- 每个 installation 每滚动 1 小时最多 20 次**获准**的写调用，按审计表计数（为该查询加索引）。超限时直接失败（`hourly_limit`），不发确认。
+- 每次结果最多 32 KiB。
+
+**共享确认**
+
+- 新增服务或工具需要 `acknowledged` 包含 `"group_share"`。
+- **新增任何写工具**还需要包含 `"group_share_write"`，预览单独列出写工具并写明“群内任何成员都可以发起这些写操作，每次需发起人确认，使用你的凭据执行”。
+- 与 MCP 服务 `readOnly: false` 需要 `["write"]` 的方式一致。
+
+## 4. 模式 B：群管理员能力共享
+
+### 4.1 角色与配置
+
+- **宿主**（installation 所有者）指定一个**群管理员账号** `groupAdminAccountId`：
+  - 平台安装：操作者可以从“在该机器人连接上有钉钉绑定的已启用账号”中选择，即“选他绑定的账号”；
+  - 账号自有安装：只能指定宿主本人。账号 worker 不能代表别人，coordinator 会复核这一点。
+- **管理员本人**在 Console「我管理的群」中看到指定给自己的群，从自己**已安装的插件**中多选要共享的（例如只选 a1）。预览写明：
+  > 本群任何成员（含未绑定成员）@机器人提出需要个人能力的请求时，都会以你的账号运行，并可使用你选中的插件「a1」执行它支持的任何操作（包括写入），与你本人在私人任务中能做的相同。结果公开在本群。每次运行都会出现在你的「我的任务」中。
+
+  确认后保存，并记录共享时的插件授权 generation。
+- **生效条件**：installation 的模式为 `admin` 且 `groupAdminAccountId = X`，同时存在 X 本人对该 `(host, installation, bindingEpoch)` 的有效共享记录，X 的账号已启用，且至少选了一个插件。任一条件不满足，群里按“不共享”处理，并在 Console 显示原因。
+- **撤销**：
+  - 管理员随时移除插件或整份共享；
+  - 宿主随时改换或清除管理员，也可以切换模式；
+  - 改绑（bindingEpoch 变化）使原共享失效，需要管理员重新确认。
+
+### 4.2 存储
+
+| 数据 | 位置 | 理由 |
 |---|---|---|
-| D1 | **授权人 = 安装宿主账号**：拥有该机器人连接、Agent 和群 installation 的账号。平台安装的宿主是平台（操作者），账号自有安装的宿主是该账号。 | installation、连接和 Agent 都存放在宿主的 registry 中（`agentOwnerId = hostAccountId`）。宿主本来就决定机器人在这个群里能做什么，再用自己的凭据共享数据，不需要第二方接纳，也不存在“替别人授权”。跨账号出借凭据（A 的凭据给 B 的机器人用）不在本期，见第 10 节。 |
-| D2 | **共享单位 = 宿主 MCP 范围里的服务器 + 显式工具名单**。a1/dws 的原生 CLI 不直接共享。 | MCP 挂载代理已经能让上游凭据不离开宿主进程，并支持每次运行签发和撤销 grant、工具分级与审计。a1/dws 原生 CLI 走 shell 中的自由 argv，凭据目录与个人运行强绑定（`native-cli-host.ts` 要求运行用户一致）。不重写就无法证明“只能读、只能读这些”。要共享 a1/dws 的查询，先做成 MCP 服务（第 10 节）。 |
-| D3 | **执行路径 = 现有共享只读会话**（dispatcher 的 `public_read` 前台运行）。不新建运行模板、broker 或私人任务。 | 现有共享只读会话就是“本群成员不需要个人账号即可使用的能力”：读取已绑定的共享仓库、知识库问答，回复直接进群。群共享工具只是这条路径上多一类只读资源，和 `repositoryBindings` 的只读仓库同类。 |
-| D4 | **强制只读，永不产生确认**。即使服务器本身可写，群共享 grant 也只暴露 tier 为 `read` 且在名单内的工具。 | 写操作的确认人必须是凭据所有者或其授权的发起人，而群成员都不是，所以群共享不可能有合理的写确认人。写操作留给发起人自己的私人任务，沿用钉钉确认码。 |
-| D5 | **范围 = 凭据可读范围 ∩ 工具名单**。宿主不做参数级或资源级过滤。 | 参数过滤无法可靠证明子资源归属（流水线属于哪个项目、搜索结果混入别的仓库），还会给人虚假的安全感。需要项目级隔离时，宿主应为该项目单独配置一个 MCP 服务，并使用只覆盖该项目的凭据（项目级 token），由上游强制。授权预览如实说明这一点。 |
-| D6 | **数据只发往本群**：挂载了群共享工具的运行强制关闭联网（`webAccessEnabled=false`），不能推送到其他机器人，不能写私人数据。 | 防止上游返回内容中的提示注入把数据带出群。群共享运行本就没有个人插件和 shell，关闭联网后剩下的出口只有本群回复。 |
-| D7 | **撤销即刻生效于后续调用**：每次 `tools/list` 和 `tools/call` 都重新读取 installation 配置。已公开的群消息无法撤回。 | 持久配置是唯一权威，不需要另外的运行状态机。 |
-| D8 | **不新增运行持久状态**。配置作为 installation 的一个字段，审计写进既有 MCP 审计行。 | 群共享运行就是一次前台运行，崩溃或重启时 lease 随进程消失，现有 inbox 重试语义不变。 |
+| `groupShareMode: "none" \| "mcp" \| "admin"`、`groupAdminAccountId` | installation（宿主 registry，schema +1） | 宿主的决定，跟随 installation 的 CAS 和改绑清理 |
+| 管理员的插件选择 `group_admin_shares(host_account_id, installation_id, binding_epoch, admin_user_id, plugin_ids_json, confirmed_at, revision)` | 平台控制库 `control/personal-tools.sqlite`（root 进程） | 管理员对自己凭据的同意，只能由管理员本人的登录会话写入，宿主无法伪造 |
 
-## 3. 与现有机制的关系
+迁移：已有 `sharedMcp` 非空的 installation，模式设为 `mcp`，其余设为 `none`。
 
-| 现有机制 | 现状（源码） | 本设计 |
-|---|---|---|
-| 意图分流 | `isPublicReadIntent`（`src/dispatch/channel-intent.ts`）把请求分为 `public_read` 和 `personal_operation`，拿不准时选 `personal_operation`。 | 分类输入新增 `shared_tools`：本群共享工具的服务器名、工具名和简短描述。能用这些工具回答的查询属于 `public_read`。明确说“用我的账号”或涉及写入、执行的请求仍是 `personal_operation`。分类只决定路由，不授予权限。 |
-| 共享只读会话（同步） | 群聊和单聊里的 `public_read` 都是前台运行，按发送者分 session（`<installation>:<sender>:public-read`），挂载只读仓库、知识库，联网由 installation 开关控制。回复走 AI 卡片：群里不流式发正文，结束后发最终卡片。 | 只在**群** installation 的这条路径上额外挂载群共享工具。单聊 installation 不受影响：单聊的对方要么就是宿主本人（走自己的私人任务），要么不应拿到宿主凭据。 |
-| 私人任务（异步） | `personal_operation` 进入 intake ledger：确认收到 → coordinator 准入 → 以发起人身份运行。群里只发安全状态，含个人数据的完整结果私信给发起人。 | 不变。群共享工具从不挂载进私人任务。私人任务里的 MCP 仍只在“发起人 = Agent 所有者”时挂载其自己的服务器（`service.ts` 的既有 gate）。个人路径被拒时不会退回群共享重试。 |
-| 回退续接 | 共享只读回答完成后，`needsPersonalCapability` 若判定缺少个人能力，就把原请求转入私人任务。 | 不变。群共享工具不够用时同样转入私人任务，以发起人本人身份重新准入。 |
-| 访客（未绑定）问答 | 私人任务路径上的未绑定发送者只得到 completion-only 的访客回答，没有工具。 | 不变。未绑定成员使用群共享工具的入口是共享只读会话（与读取共享仓库相同），不是访客路径。 |
-| 通用 MCP 挂载 | `McpMountHost.prepare` 签发每次运行的 loopback grant，凭据留在宿主进程。按 `readOnly`、`tools.allow/deny/confirm` 和 `readOnlyHint` 分级，写工具调用 `McpConfirmationPort`。 | 复用。grant 增加四项可选限制：强制只读、按服务器的工具名单、每次请求的有效性 guard、每次运行的调用上限。同时补足共享只读会话进程内的挂载（第 5.3 节）。 |
-| 钉钉确认 | 写工具调用会暂停，发起人回复「确认/取消 CODE」。群里只发一行安全提示，详情私信。 | 群共享 grant 不可能请求确认（D4）。确认端口固定拒绝，作为纵深防御。 |
-| 钉钉 AI 卡片 | 有卡片模板时，回复只用 AI 卡片发出；卡片回调只承载点赞/点踩反馈。 | 不变。群共享查询的结果就是普通的共享会话回复卡片，不新增卡片类型和按钮。 |
+### 4.3 运行
 
-## 4. 数据模型
+- **路由**：模式 B 的群里，共享只读问答照旧，不带个人凭据。`personal_operation` 请求进入私人任务路径。dispatcher 在 intake 中附带 `groupAdmin: { accountId, bindingEpoch }`，它来自宿主侧的可信 installation，不是模型输出。意图分类的 `sender_context` 改为管理员共享的插件服务状态，经 `inspectSender`（root 进程）解析。
+- **身份**（coordinator）：
+  - intake 带有 `groupAdmin` 且生效条件成立时，**运行账号 = 管理员**，绑定和未绑定成员都一样；未绑定成员不再进入绑定等待。
+  - 宿主不是平台时，`groupAdmin.accountId` 必须等于 `hostAccountId`。
+  - 准入照常对管理员执行 `decideChannelAdmission`，包括个人执行白名单或 `bound_users`，以及跨账号 Agent 的操作者批准。管理员没有个人执行权时，群里回复稳定原因，例如“群管理员的账号当前不能运行任务”。
+- **成员隔离**：会话 scope 的 `conversationId` 追加 `#member:<subjectId>`，每个成员在管理员账号下有独立会话。`#liveTask`、追问、取消、「确认 CODE」继续按 sender 匹配，所以成员只能接续自己的任务。
+- **委托运行（delegation）**：`admitChannelTask` 带 `delegation: { kind: "group_admin", requester, installationId, pluginIds }`，service 据此：
+  - 插件快照 `capture(requestId, admin, { pluginIds })` 只包含选中的插件；policy 只保留这些插件 provider 的动作，并**移除需要 Console 审批的写动作**（`caller_exact`，例如 `dws.todo.self.create`），因为发起人无法在管理员的 Console 里审批；
+  - 不挂载 MCP、不准备个人知识、不提供 machines，不允许 agent_self 修改、计划任务和 agent_call 子任务，只读的 describe 除外；
+  - 指令改用群管理员的说明：“本轮以群管理员 <名> 的账号运行，发起人是 <成员>；只可使用共享插件 <列表>；结果公开在本群”。它取代“使用共享 Agent 也不会切换到其所有者的账号”那段文本。
+- **投递**：委托运行的结果视为本群公开（P3），全文发到本群，不做私信改投。需要发起人回答的问题也在群里 @ 发起人。
+- **原生 CLI**：沿用管理员账号的 native bridge 规则，包括单用户 pin 或 `VOXLOOM_NATIVE_CLI_MULTI_USER`，以及 provider claim 互斥。CLI 没有逐命令写确认（现状如此，argv 无法可靠分类），所以预览明确说“包括写入”。管理员通过「我的任务」审计每一次运行，并可随时撤销。
+- **额度**：每个群同时最多 2 个委托任务，每个发起人同时 1 个（已有任务时作为追问处理）。超出时回复“本群共享任务较多，请稍后再试”。管理员账号原有的每用户并发和 provider 互斥照旧生效。
+- **审计**：任务归管理员所有，出现在管理员的「我的任务」中，并标注发起人（显示名和 subjectId 的后 4 位）；任务 trace 记录插件调用。
 
-`installations` 新增列 `shared_mcp_json TEXT NOT NULL DEFAULT '[]'`（registry schema 版本 +1），领域类型为：
+## 5. 管理面
 
-```ts
-interface InstallationSharedMcpServer {
-  serverId: string;          // 宿主 MCP 范围内的 serverId（同一 registry 所有者）
-  tools: string[];           // 显式工具名，1..64，去重排序；没有通配符，空数组无效
-  fingerprint: string;       // sha256(serverId \0 url \0 auth.kind) 的前 16 位十六进制
-  confirmedAt: number;
-}
-// ConversationInstallation.sharedMcp: InstallationSharedMcpServer[]，最多 8 个服务器
-```
+**API**
 
-- 写入沿用 installation 的 `revision` CAS。
-- `rebind`、`unbind` 时清空，因为它们会改变 `bindingEpoch` 或绑定对象。
-- `pause` 和 `disable` 保留配置，但运行时不挂载。
-- `fingerprint` 记录确认时的上游地址和认证方式。宿主之后修改 URL 或认证方式，该条目自动失效，需重新确认；只轮换凭据（URL 和方式不变）不失效。
-- 不保存任何凭据和工具描述。
+| 接口 | 说明 |
+|---|---|
+| `PUT /api/admin/v1/installations/:id/shared-mcp` | 请求体 `{ servers: [{ serverId, tools: [{ name, access }] }], expectedRevision, acknowledged? }`；`tools` 也接受字符串数组（视为读）。新增写工具需要 `group_share_write` |
+| `GET /api/admin/v1/mcp/servers/:id/tools` | 每个工具增加 `share: "read" \| "write" \| "denied"` |
+| `PUT /api/admin/v1/installations/:id/group-sharing` | 请求体 `{ mode, adminAccountId?, expectedRevision }`，宿主专用。设为 `admin` 时校验账号（平台安装：已启用、在该连接 clientId 上有钉钉绑定；账号安装：必须是本人）。设为 `mcp` 不会清除 sharedMcp 配置，但只有在 `mcp` 模式下才生效 |
+| `GET /api/admin/v1/installations/:id/shared-mcp/audit` | 最近写调用记录 |
+| `GET /api/auth/v1/group-admin-shares` | 登录用户被指定管理的群（root 进程汇总平台 registry 和本人 tenant registry），附各群当前共享的插件和状态 |
+| `PUT /api/auth/v1/group-admin-shares/:hostAccountId/:installationId` | 请求体 `{ pluginIds, expectedRevision?, acknowledged: ["group_admin_share"] }`，只能由被指定的管理员本人调用；`pluginIds` 必须是本人已安装的插件。空数组表示撤销 |
 
-**有效条目**必须同时满足：
+**CLI**
 
-- 服务器仍在宿主 MCP 范围内；
-- 不是 `knowloom` profile；
-- 需要认证时凭据已配置；
-- fingerprint 一致。
+- `voxloom installation shared-mcp … --servers '[{"serverId":"x","tools":[{"name":"t","access":"write"}]}]' [--ack] [--ack-write]`
+- `voxloom installation group-sharing --installation ID --mode none|mcp|admin [--admin ACCOUNT_ID] --expected-revision N`
+- `voxloom installation shared-mcp-audit --installation ID [--json]`
+- `voxloom my group-admin list|share --host H --installation I --plugins a1,dws --ack|revoke --host H --installation I`
 
-每个工具在**调用时**还必须：
+**Console**
 
-- 在名单内；
-- 在当前上游目录中存在；
-- 按“强制只读”分级为 `read`。
+- 会话编辑页的「群共享」区块：先选模式（不共享 / 选定 MCP 能力 / 群管理员能力）。
+  - MCP 模式：服务和工具多选，每个工具后标「读」或「写」；写工具需要额外勾选「我已了解写操作风险」；显示最近写调用记录。
+  - 管理员模式：从候选账号中选择管理员，显示管理员是否已确认、共享了哪些插件。
+- 个人 Console 新增「我管理的群」：列出群、宿主和状态，多选本人的插件，阅读预览后确认，可随时撤销。
 
-上游新增的工具不会自动出现。工具失去 `readOnlyHint`、被 deny 或被加入 confirm 后，立即不可见、不可调用。
-
-## 5. 运行时
-
-### 5.1 资格
-
-dispatcher 只在以下条件全部成立时挂载群共享工具：
-
-- `provider = dingtalk`，`event.conversationKind = group`；
-- 人类触发；
-- 通过既有 `trustedChannel` 校验（接收 clientId、robotCode、连接、installation 和 Agent 均启用）；
-- installation `state=active`；
-- 本轮被路由为 `public_read`；
-- 至少一个有效条目。
-
-dispatcher 不读取群成员名单，以“经认证的入站事件证明此人在该群发了这条消息”为准。群内外部成员同样是群成员，授权预览会写明。
-
-### 5.2 一次运行
-
-1. `prepare({ runRef: inboxId, serverIds, ownerAccountId: <宿主范围>, confirmation: refuseAll, restrict })`。`restrict` 的内容：
-   - `readOnly: true`；
-   - `tools: { [serverId]: string[] }`；
-   - `guard`：重新读取 installation，核对 enabled、active、bindingEpoch 和条目仍在；条目在，还要求名单包含被调用的工具、fingerprint 一致；
-   - `maxCalls: 16`；
-   - `maxResultChars: 32_768`，超出部分截断并标注；
-   - `context: { installationId, senderId }`，写入审计。
-2. 运行输入带 `externalMcp: grant`，并设置 `webAccessEnabled: false`。指令追加一段宿主文本：
-   > 本群共享只读工具（由本群机器人所有者授权，使用其账号只读访问）：<清单>。结果会公开在本群。只用于回答本条请求，回答中注明使用了本群共享能力。不得尝试写操作或调用未列出的工具。
-3. 运行结束（含失败或取消）后，在 `finally` 中执行 `lease.close()`，在途调用随之中止。
-4. 挂载失败（上游不可达、grant 签发失败）不阻断回答：本轮按无共享工具运行，并记录一条 warn。
-
-### 5.3 进程与范围
-
-dispatcher 在自己的 serve 进程内持有一个 `McpMountHost`，范围是**本进程自己的数据根**：
-
-- 平台 serve 进程使用平台 settings 和凭据；
-- 账号 serve worker 使用其租户 settings 和 `credentials.json`。
-
-这正好是 D1 的宿主范围，不需要跨租户解析。in-process RuntimeHost 在知识 coordinator 分支里，当前会忽略 `externalMcp`；本设计要求两个分支都把 MCP mount 合入同一 `mcp_scope`（`prepareExecutorMcp(…, base)`）。
-
-### 5.4 审计
-
-`McpAuditLine` 增加可选字段 `installationId`、`senderId`，以及 outcome `revoked` 和 `budget_exceeded`。审计行与既有 MCP 审计同路输出。上游只看到宿主凭据，不能识别具体群成员，这一点在 Console 中说明。
-
-## 6. 管理面
-
-API 沿用 installation 现有的设置模式（参照 `web-access`），都在宿主自己的范围内（操作者在平台根，账号用户经 worker 代理）：
-
-- `GET /api/admin/v1/installations`：返回 `sharedMcp`，每条附带 `status: active | needs_reconfirm | unavailable`。
-- `PUT /api/admin/v1/installations/:id/shared-mcp`：请求体为 `{ servers: [{ serverId, tools }], expectedRevision, acknowledged?: ["group_share"] }`。
-  - **新增服务器或新增工具时**必须带 `acknowledged: ["group_share"]`，否则返回 409 `confirmation_required`，并附预览文本。与 MCP `readOnly:false` 的确认方式一致。
-  - **只减少或清空时**不需要确认。
-  - 校验：服务器存在于本范围且不是 knowloom；每个工具在当前 `tools/list` 中且强制只读后为 `read`。失败返回 `shared_mcp_server_unknown`、`shared_mcp_tool_not_read_only`、`shared_mcp_tool_unknown`、`shared_mcp_upstream_unavailable` 或 `shared_mcp_direct_conversation`（已发现的会话类型为单聊）。
-  - 写入时用当前配置计算 fingerprint。
-- MCP 服务 `DELETE` 的 `in_use` 冲突除了 Agent，也列出引用它的 installation。
-- CLI：`voxloom installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--json]`。不带 `--ack` 新增时，打印预览并以非零状态退出。
-- Console 的会话（installation）编辑页新增「群共享只读工具」：
-  - 选择本范围的 MCP 服务，勾选该服务当前的只读工具；
-  - 显示预览：“本群任何成员（含外部成员，无需绑定）@机器人时，可以用你在「<服务名>」的凭据调用以下只读工具，结果会公开在本群；这些对话将不能联网；范围由该服务凭据的可读范围决定”；
-  - 勾选“我已了解”后保存；
-  - 条目失效时显示“需重新确认”。
-
-## 7. 安全论证
+## 6. 安全论证（增量）
 
 | 威胁 | 处理 |
 |---|---|
-| 伪造发送者、其他群、同一机器人的其他 installation、单聊 | 共享工具只挂到群 installation 自己的前台运行，资格条件见 5.1，配置挂在 installation 上，换群或改绑会清空。 |
-| 模型或提示注入调用写工具、未选工具或伪造工具名 | 代理按 grant 的名单和强制只读判定，拒绝的调用不会到达上游（测试用计数上游证明）。 |
-| 凭据泄漏给执行器或模型 | 沿用 loopback 代理：执行器只拿到每次运行的 grant token，上游凭据始终在宿主进程内，结果文本经过 `client.redact`。 |
-| 数据外泄到群外 | 运行强制关闭联网；共享只读运行没有 shell、个人插件、机器人推送和写工具；回复只回本群。 |
-| 宿主修改服务器 URL 或认证方式 | fingerprint 失效，条目停用，需要宿主重新确认。 |
-| 撤销与竞态 | 每次调用都过 guard。撤销后不再发生新的上游调用；已到达上游的读取和已发出的群消息无法撤回，预览写明。 |
-| 滥用和额度 | 每次运行最多 16 次调用，每次结果最多 32 KiB；并发沿用 `maxConcurrentInbox`。上游按宿主凭据限流，Console 提醒宿主。 |
-| 个人数据与群数据混合 | 群共享只出现在共享只读运行中，私人任务从不挂载；两条路径的 session scope 本来就不同。 |
-| 数据留存 | 回答像其他群回复一样进入本群会话历史，可能进入本群记忆或知识候选，仅本群可见。撤销不会清除已有历史，需要时用既有的 forget 命令清除。 |
+| 提示注入诱导写操作 | 每次写调用都要真实发起人确认，并看到具体参数摘要；同时有每次运行和每小时的额度。 |
+| 其他成员替发起人确认 | 确认只匹配同一 sender，截获逻辑校验可信入口和人类触发。 |
+| 读工具悄悄变成写工具 | 访问级别逐次调用实时判定，标「读」的工具一旦变成写就不可见。 |
+| 宿主替别人共享凭据 | 模式 B 的插件选择只能由管理员本人的登录会话写入，宿主只能“指定人选”。 |
+| 账号 worker 伪造管理员 | coordinator 复核：非平台宿主只能指定本人。 |
+| 管理员凭据被群成员用于管理员的私人数据 | 委托运行不挂 MCP、个人知识、machines，也不允许自修改、计划任务和子任务，只有选中的插件。插件本身能读到的数据就是管理员同意共享的范围。 |
+| 成员之间串话 | 每个成员有独立会话 scope，追问和取消按 sender 匹配。 |
+| 审批无法完成 | 委托运行移除需要 Console 审批的动作；模式 A 的写确认在群内完成。 |
+| 已公开的数据 | 无法撤回，预览写明。 |
 
-## 8. 验收
+## 7. 验收（增量）
 
-- 未绑定和已绑定成员在同一群都能通过共享只读会话调用名单内的工具；单聊、其他群、未 @ 机器人、installation 暂停或配置为空时，不挂载共享工具。
-- 只有名单内、强制只读后为 `read` 的工具可见、可调用。写工具、名单外工具、上游新增工具、失去 `readOnlyHint` 的工具一律被拒，且不到达上游。
-- 群共享运行不能联网，没有确认请求。私人任务路径和既有 MCP 所有者 gate 的行为不变（回归测试覆盖）。
-- 撤销、修改名单、修改 URL 或认证方式、改绑以后，后续调用立即被拒。
-- 调用超过上限返回 `budget_exceeded`，过长结果被截断。
-- 新增需要确认，缩减不需要；CAS 冲突返回 409；校验错误码稳定；服务 `DELETE` 时报告 installation 引用；CLI 与 Console 等价。
-- 执行器输入、日志、审计行中不出现上游凭据。
-- 仓库默认验证（`bun test` 中受影响的套件、`bun run typecheck`）不出现退化。
+**模式 A 写工具**
 
-## 9. 相对初稿删除的内容
+- 读和写分别标注；勾选写工具需要两级确认；只读服务的写工具不可勾选。
+- 写调用在群里提示，只有同一发起人的确认有效；确认后到达上游，拒绝、超时或运行结束时不到达。
+- 确认回复不会被前台 lane 阻塞，测试证明存在待确认时同一 sender 的回复会被即时处理。
+- 每次运行 4 次、每小时 20 次的额度生效；各结果都有持久审计；读工具变成写后不可调用。
+- 私人任务的 MCP 确认流程不受影响。
 
-| 初稿内容 | 删除理由 |
-|---|---|
-| 授权人与安装管理员两方确认、`accept` API | D1：授权人就是 installation 所有者，没有第二方。 |
-| 五张新表（grants/sources/rules/runs/audit）和专用 HTTP 模块 | 配置只是 installation 的一个字段，运行就是一次前台运行，审计使用既有 MCP 审计行。 |
-| 群查询专用 Runtime 模板、GroupQueryCoordinator、GroupCapabilityBroker | 共享只读会话已经满足“无个人能力”；MCP 代理就是 broker。 |
-| a1/dws 委托 claim 与 CLI 操作适配器（初稿 P3/P4） | 自由 argv 不可证明只读；改动 `native-cli-host` 的用户一致性不变量风险大。改为“先做成 MCP 服务”（第 10 节）。 |
-| 参数和资源级规则（resourceIds、字段过滤、项目别名解析） | D5：范围交给凭据，由上游强制。宿主侧过滤无法证明子资源归属。 |
-| 群查询会话 key、ledger 新 outcome、outbox 再校验、群查询运行状态 | 前台运行不经过私人任务 ledger。 |
-| 多级预算（每群、每发送者、每提供者并发）和 120 秒限时 | 保留每次运行调用上限和结果大小；并发沿用既有 `maxConcurrentInbox`，时限沿用 Agent 运行时限。 |
-| `expiresAt`、suspended/expired 状态机 | 撤销即删除条目，失效由 fingerprint 和 guard 实时判定。需要定时失效时再加。 |
+**模式 B**
 
-## 10. 后续（不在本期）
+- 宿主指定、管理员确认、两边任一撤销后立即失效；改绑后失效；账号安装只能指定本人。
+- 未绑定和已绑定成员的个人能力请求都以管理员身份运行，只能使用选中插件，未选插件的动作和 skill 不出现。
+- MCP、个人知识、machines、自修改、计划任务、子任务均不可用；需审批的动作被移除。
+- 结果发到群；成员会话隔离，他人无法接续；每群和每发起人的并发额度生效。
+- 管理员的「我的任务」显示发起人。
+- 模式互斥：模式 B 下 sharedMcp 不挂载；模式 A 下 intake 不带 groupAdmin。
 
-- **跨账号出借**：一个不是宿主的已绑定账号把自己的服务共享到他人机器人所在的群。需要宿主接纳，并在 grant 中记录出借人范围（`ownerAccountId = lender`）。挂载机制本身不变，增加的只是 installation 上的 `lenderAccountId` 和宿主接纳流程。
-- **a1/dws 查询**：做成宿主侧只读 MCP 服务（固定操作、结构化参数、固定 argv），以宿主自己的认证运行，然后按本设计共享。不改个人运行不变量。
-- **参数固定**：当上游缺少项目级凭据时，可以给单个工具增加“参数必须等于常量”的简单约束。只用于直接参数，不承诺子资源归属。
+**通用**
+
+- 受影响套件与基线相比没有退化，typecheck 通过，`console:check` 通过，编译后的 smoke 测试通过。
+
+## 8. 不在本期
+
+- 跨账号出借 MCP（模式 A 的服务来自非宿主账号）。
+- 原生 CLI 的逐命令写确认。需要 a1/dws 的结构化写操作清单后，才能可靠地区分读写。
+- 模式 B 下成员显式切换回“用我自己的账号”。成员可在单聊中使用本人能力。
