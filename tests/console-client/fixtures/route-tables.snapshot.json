@@ -1572,5 +1572,54 @@
    },
    "canonical": "#not-found"
   }
+ },
+ "#resources/mcp": {
+  "participant": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "mcp",
+    "key": "personalMcp"
+   },
+   "canonical": "#resources/mcp"
+  },
+  "pending": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "mcp",
+    "key": "personalMcp"
+   },
+   "canonical": "#resources/mcp"
+  },
+  "default": {
+   "route": {
+    "page": "feature",
+    "root": "resources",
+    "view": "mcp",
+    "key": "personalMcp"
+   },
+   "canonical": "#resources/mcp"
+  }
+ },
+ "#supply/mcp": {
+  "participant": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "pending": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  },
+  "default": {
+   "route": {
+    "page": "not-found"
+   },
+   "canonical": "#not-found"
+  }
  }
 }

@@ -21,6 +21,7 @@ export const workspaceRoutes = {
       { view: "destinations", key: "installations", label: "Agent 会话" },
       { view: "repositories", key: "workspaces", label: "代码仓库" },
       { view: "skills", key: "extensions", label: "技能" },
+      { view: "mcp", key: "personalMcp", label: "我的 MCP" },
       { view: "models", key: "settings", label: "模型与运行" },
     ],
   },
@@ -54,7 +55,7 @@ export const operatorRoutes = {
       { view: "agents", key: "accessAgents", label: "平台 Agent" },
     ],
   },
-  supply: { label: "供给", defaultView: "offer", views: [{ view: "offer", key: "provisions", label: "平台供给" }, { view: "knowledge", key: "platformKnowledge", label: "知识库" }] },
+  supply: { label: "供给", defaultView: "offer", views: [{ view: "offer", key: "provisions", label: "平台供给" }, { view: "knowledge", key: "platformKnowledge", label: "知识库" }, { view: "mcp", key: "platformMcp", label: "MCP 服务" }] },
   rooms: { label: "群接入", defaultView: "manage", views: [{ view: "manage", key: "installations", label: "会话管理" }, { view: "inbox", key: "rooms", label: "帐号接入概览" }] },
   health: {
     label: "运行与健康", defaultView: "exceptions",

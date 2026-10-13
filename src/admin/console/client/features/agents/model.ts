@@ -48,7 +48,7 @@ export interface AgentDraft {
 
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
   capabilityPacks: Array<"assistant" | "coding" | "exec">; codingExecutionMode: "background" | "foreground";
-  limits: AgentLimits; knowloomKbs: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
+  limits: AgentLimits; knowloomKbs: string[]; mcpServers: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
   dreamTime: string | null; kind: "local" | "qca" | "a2a"; qcaAgentId: string; qcaEnvironmentId: string;
   a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aSkills: string[];
   /** Inbound A2A: only a local Agent may be published behind the A2A server. */
@@ -97,7 +97,7 @@ export function emptyAgentDraft(): AgentDraft {
   return { serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", thinkingEffort: null,
     capabilityPacks: ["assistant"], codingExecutionMode: "background",
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
-    knowloomKbs: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
+    knowloomKbs: [], mcpServers: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
     kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories() };
 }
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
@@ -135,6 +135,7 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (!["background", "foreground"].includes(value.codingExecutionMode)) return "编程执行方式无效。";
   if (!object(value.limits) || limitKeys.some(key => value.limits[key] !== null && (!Number.isSafeInteger(value.limits[key]) || value.limits[key]! <= 0))) return "限制必须为空或正整数。";
   if (!Array.isArray(value.knowloomKbs) || value.knowloomKbs.length > 16 || value.knowloomKbs.some(id => !bounded(id, 1, 512)) || new Set(value.knowloomKbs).size !== value.knowloomKbs.length) return "知识库标识无效或重复（最多 16 个）。";
+  if (value.mcpServers !== undefined && (!Array.isArray(value.mcpServers) || value.mcpServers.length > 32 || value.mcpServers.some(id => !bounded(id, 1, 64)) || new Set(value.mcpServers).size !== value.mcpServers.length)) return "MCP 服务标识无效或重复。";
   if (typeof value.discloseKnowledgeSources !== "boolean" || typeof value.discloseCodePaths !== "boolean") return "披露选项无效。";
   if (value.dreamTime !== null && (typeof value.dreamTime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value.dreamTime))) return "自省时间必须为 HH:mm。";
   if (!Array.isArray(value.skills) || value.skills.length > 64 || value.skills.some(skill => !object(skill) || typeof skill.name !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || skill.name.length > 128 || typeof skill.digest !== "string" || !/^[a-f0-9]{64}$/.test(skill.digest))) return "技能绑定格式无效。";
@@ -186,7 +187,7 @@ export function agentDraft(agent: AgentRecord | AgentDraft): AgentDraft {
   const draft = emptyAgentDraft();
   for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
     if (agent[key] === undefined && key.startsWith("a2a")) continue;
-    (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : key === "workspaceDirectories" && agent[key] === undefined ? defaultWorkspaceDirectories() : agent[key]);
+    (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : key === "mcpServers" && agent[key] === undefined ? [] : key === "workspaceDirectories" && agent[key] === undefined ? defaultWorkspaceDirectories() : agent[key]);
   }
   return draft;
 }
@@ -200,6 +201,21 @@ export async function loadAgents(request: AgentRequest): Promise<AgentRecord[]> 
 export interface AgentSaveOptions {
   guard?(): void;
   confirmReplacement?(names: string[]): Promise<boolean>;
+  /** Asked when the server demands acknowledgement for newly added MCP services; resolve true to retry with `acknowledged`. */
+  confirmMcp?(serverIds: string[]): Promise<boolean>;
+}
+/** Runs a save; when the server demands acknowledgement for newly added MCP services, asks once and retries with `acknowledged`. */
+async function withMcpAck(run: (acknowledged?: string[]) => Promise<unknown>, options: AgentSaveOptions): Promise<unknown> {
+  try { return await run(); }
+  catch (error) {
+    const added = error instanceof ApiError && error.status === 409 && error.code === "confirmation_required" && Array.isArray(error.extra?.changes)
+      ? (error.extra.changes as unknown[]).filter((c): c is string => typeof c === "string" && c.startsWith("mcpServers+:")) : [];
+    if (!added.length) throw error;
+    options.guard?.();
+    if (!(await options.confirmMcp?.(added.map(c => c.slice("mcpServers+:".length))))) throw new ApiError(0, "cancelled", "未确认添加 MCP 服务，草稿已保留。");
+    options.guard?.();
+    return run(added);
+  }
 }
 export async function saveAgent(request: AgentRequest, original: AgentRecord | null, draft: AgentDraft, options: AgentSaveOptions = {}): Promise<AgentRecord> {
   const error = validateAgentDraft(draft, original === null);
@@ -208,6 +224,7 @@ export async function saveAgent(request: AgentRequest, original: AgentRecord | n
   normalized.displayName = normalized.displayName.trim(); normalized.modelId = normalized.modelId.trim(); normalized.instructions = normalized.instructions.trim();
   const body: Record<string, unknown> = original === null ? { ...normalized } : { expectedRevision: original.revision };
   if (original === null && normalized.instructions === "") delete body.instructions;
+  if (original === null && normalized.mcpServers.length === 0) delete body.mcpServers;
   if (original !== null) for (const key of Object.keys(normalized) as Array<keyof AgentDraft>) {
     if (JSON.stringify(normalized[key]) !== JSON.stringify(original[key])) body[key] = normalized[key];
   }
@@ -230,7 +247,7 @@ export async function saveAgent(request: AgentRequest, original: AgentRecord | n
         }
       }
       options.guard?.();
-      const payload = await request(base + "/skills/apply", { method: "POST", body: { expectedRevision: original.revision, sources: selection.sources, retained: selection.retained, agentPatch, ...(replaceNames.length ? { replaceNames } : {}) } });
+      const payload = await withMcpAck(acknowledged => request(base + "/skills/apply", { method: "POST", body: { expectedRevision: original.revision, sources: selection.sources, retained: selection.retained, agentPatch, ...(replaceNames.length ? { replaceNames } : {}), ...(acknowledged ? { acknowledged } : {}) } }), options);
       options.guard?.();
       if (!object(payload)) throw invalidResponse();
       let applied: ReturnType<typeof parseApply>;
@@ -252,7 +269,8 @@ export async function saveAgent(request: AgentRequest, original: AgentRecord | n
       throw new ApiError(0, "request_failed", "Agent 已存在；技能应用尚未确认，元数据与选择草稿已保留。请检查后重试。");
     }
   }
-  const payload = await request(original === null ? "/agents" : "/agents/" + encodeURIComponent(original.agentId), { method: original === null ? "POST" : "PATCH", body });
+  const target = original === null ? "/agents" : "/agents/" + encodeURIComponent(original.agentId), method = original === null ? "POST" : "PATCH";
+  const payload = await withMcpAck(acknowledged => request(target, { method, body: acknowledged ? { ...body, acknowledged } : body }), options);
   const saved = parseAgent(payload);
   if (original !== null && (saved.agentId !== original.agentId || saved.revision < original.revision)) throw invalidResponse();
   return saved;

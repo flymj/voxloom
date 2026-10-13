@@ -100,12 +100,44 @@ function assistantError(status: number, payload: unknown): ApiError | null {
   const extra: Record<string, unknown> = {};
   if (Array.isArray(row.items)) extra.items = structuredClone(row.items.slice(0, 200));
   if (Array.isArray(row.fields)) extra.fields = row.fields.filter((item): item is string => typeof item === "string").slice(0, 50);
+  if (Array.isArray(row.changes)) extra.changes = row.changes.filter((item): item is string => typeof item === "string" && item.length <= 300).slice(0, 50);
   return new ApiError(status, row.code, assistantMessages[row.code as keyof typeof assistantMessages], undefined, undefined, Object.freeze(extra));
+}
+
+/** MCP service codes. Server text is never shown; `agents` names the Agents blocking a delete. */
+const mcpMessages = Object.freeze({
+  in_use: "该 MCP 服务仍被助手使用，请先在助手中取消关联。",
+  flow_expired: "授权流程已过期，请重新开始授权。",
+  already_exists: "该标识的 MCP 服务已存在。",
+  limit_reached: "MCP 服务数量已达上限。",
+  unsupported: "该 MCP 服务不支持此操作（例如没有配置无头授权端点）。",
+  mcp_server_unknown: "所选 MCP 服务不存在或不可用，请刷新后重新选择。",
+  headless_code_rejected: "授权码被拒绝，请确认授权码有效且未被使用过。",
+  headless_response_unrecognised: "授权服务的响应无法识别，请检查无头授权端点配置。",
+  invalid_code: "授权码无效，请重新开始授权。",
+  unreachable: "无法连接到 MCP 服务，请检查地址和网络。",
+});
+function mcpError(status: number, payload: unknown): ApiError | null {
+  if (status < 400 || status > 599 || status === 401 || !payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const row = payload as Record<string, unknown>;
+  if (typeof row.code !== "string") return null;
+  if (Object.hasOwn(mcpMessages, row.code)) {
+    const extra: Record<string, unknown> = {};
+    if (Array.isArray(row.agents)) extra.agents = row.agents.slice(0, 50).map(item => {
+      const agent = item as { displayName?: unknown; agentId?: unknown } | null;
+      return String(typeof item === "string" ? item : agent?.displayName || agent?.agentId || "").slice(0, 200);
+    }).filter(Boolean);
+    return new ApiError(status, row.code, mcpMessages[row.code as keyof typeof mcpMessages], undefined, undefined, Object.freeze(extra));
+  }
+  if (status === 422 && /^[a-z_]{1,48}$/u.test(row.code)) return new ApiError(422, row.code, "凭证验证失败，请检查后重试。");
+  return null;
 }
 
 export function responseError(status: number, payload: unknown): ApiError {
   const assistant = assistantError(status, payload);
   if (assistant !== null) return assistant;
+  const mcp = mcpError(status, payload);
+  if (mcp !== null) return mcp;
   const skillError = skillMutationError(status, payload);
   if (skillError !== null) return skillError;
   const raw = payload !== null && typeof payload === "object" ? (payload as { code?: unknown }).code : undefined;

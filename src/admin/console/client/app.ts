@@ -21,6 +21,7 @@ import { createPlatformKnowledgePage } from "./features/knowledge/platform.ts";
 import { createKnowledgePage } from "./features/knowledge/index.ts";
 import { createManagedKnowledgePage } from "./features/managed-knowledge/index.ts";
 import { createWorkspacesPage } from "./features/workspaces/index.ts";
+import { createMcpPage } from "./features/mcp/index.ts";
 import { createExtensionsPage } from "./features/extensions/index.ts";
 import { createOpsPage } from "./features/ops/index.ts";
 import { createExecutionTargetsPage } from "./features/execution-targets/index.ts";
@@ -56,6 +57,8 @@ const features = {
   knowledge: { label: "知识与经验", create: createKnowledgePage, operatorOnly: false },
   workspaces: { label: "工作区", create: createWorkspacesPage, operatorOnly: false },
   extensions: { label: "技能", create: createExtensionsPage, operatorOnly: false },
+  personalMcp: { label: "我的 MCP", create: createMcpPage, operatorOnly: false },
+  platformMcp: { label: "MCP 服务", create: createMcpPage, operatorOnly: true },
   ops: { label: "任务看板", create: createOpsPage, operatorOnly: false },
   targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
@@ -865,6 +868,11 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         assert(); loadEpoch++; loading = false;
         const saved = await saveAgent(request, original, input.value, {
           guard: assert,
+          async confirmMcp(ids) {
+            assert();
+            const decision = await dialogs.ask("添加 MCP 服务？", `该助手将可调用这些 MCP 服务的工具：${ids.join("、")}。写操作仍需你在钉钉里确认。`, [["cancel", "保留草稿"], ["confirm", "确认添加并保存"]], "cancel");
+            assert(); return decision === "confirm";
+          },
           async confirmReplacement(names) {
             assert();
             const decision = await dialogs.ask("替换已安装技能？", `以下同名技能的已安装内容将被替换：${names.join("、")}。已有固定快照仍保留；仅本次顶部保存会安装并应用新选择，不会运行 Agent。`, [["cancel", "保留草稿"], ["confirm", "确认替换并保存"]], "cancel");
@@ -924,6 +932,9 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         guard(); const result = await request(path, options); guard(); return result;
       } },
       kbs: { isCurrent: live, guard, request: async (path, options) => {
+        guard(); const result = await request(path, options); guard(); return result;
+      } },
+      mcp: { isCurrent: live, guard, request: async (path, options) => {
         guard(); const result = await request(path, options); guard(); return result;
       } },
       change: draft => { if (valid()) { instance.change(draft); notice(""); } },

@@ -336,3 +336,19 @@ test("mount host is owner-scoped: a platform-only id is not mounted for a user-o
   expect(platformLease!.grant.servers.map(s => s.serverId)).toEqual(["platform-only"]);
   await platformLease!.close();
 });
+
+test("operator: GET then PUT with the listed auth is a no-op for a full OAuth server", async () => {
+  const f = await operator();
+  const up = mock();
+  const created = await f.call("/mcp/servers/full", "PUT", { label: "Full", url: up.url, readOnly: true, auth: {
+    kind: "oauth", clientId: "cid", resource: up.url, authorizationServer: "https://auth.example.com", scopes: ["read", "write"],
+    headless: { endpoint: up.agentUrl, tool: "redeem", codeArgument: "otp" } } });
+  expect(created.status).toBe(201);
+  const before = readSettings(f.paths).mcpServers[0]!;
+  const listed = (await (await f.call("/mcp/servers")).json() as { servers: Array<Record<string, any>> }).servers[0]!;
+  expect(listed.auth).toEqual({ kind: "oauth", headless: true, clientId: "cid", resource: up.url, authorizationServer: "https://auth.example.com/", scopes: ["read", "write"], headlessConfig: { endpoint: up.agentUrl, tool: "redeem", codeArgument: "otp" } });
+  const { headless: _flag, headlessConfig, ...rest } = listed.auth;
+  const put = await f.call("/mcp/servers/full", "PUT", { label: listed.label, url: listed.url, readOnly: listed.readOnly, auth: { ...rest, headless: headlessConfig } });
+  expect(put.status).toBe(200);
+  expect(readSettings(f.paths).mcpServers[0]).toEqual(before);
+});

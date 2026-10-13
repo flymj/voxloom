@@ -183,7 +183,7 @@ test("QCA report parser rejects malformed identities instead of inventing ready 
 });
 
 let editorBundle: Promise<string> | undefined;
-async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }, kbs?: (path: string) => Promise<unknown>) {
+async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }, kbs?: (path: string) => Promise<unknown>, mcp?: (path: string) => Promise<unknown>) {
   editorBundle ??= (async () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-agent-editor-"));
     try {
@@ -215,6 +215,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
     save() { saves++; if (persistence) pendingSave = controller.save(); }, back() {}, reload() {}, reloadModels() {}, confirmInstructionReset,
     workspaceStatus: () => original?.workspaceStatus,
     ...(kbs ? { kbs: { isCurrent: () => true, guard() {}, request: kbs } } : {}),
+    ...(mcp ? { mcp: { isCurrent: () => true, guard() {}, request: mcp } } : {}),
   });
   document.body.append(ui.node); controller.subscribe(state => { if (state.draft) draft = structuredClone(state.draft); ui.update(state); });
   const byId = (id: string): TestNode => { const node = document.body.querySelector("#" + id); expect(node, id).toBeTruthy(); return node!; };
@@ -553,4 +554,69 @@ test("Agent workspace directory validation and omitted-field handling", async ()
   expect(m.validateWorkspaceDirectories([home, { ...home, kind: "path", path: "/a/../b", isDefault: false }])).toContain("绝对路径");
   expect(m.validateWorkspaceDirectories(Array.from({ length: 17 }, (_, i) => ({ kind: "path", path: "/p" + i, access: "read_write", isDefault: false })))).toContain("16");
   expect(m.agentDraft({ ...m.emptyAgentDraft(), workspaceDirectories: undefined } as unknown as AgentDraft).workspaceDirectories).toEqual([home]);
+});
+
+test("knowledge listing can recover after failure without dropping saved bindings", async () => {
+  let calls = 0, unavailable = true;
+  const h = await kbEditor(["own"], async () => { calls++; if (unavailable) throw new Error("unavailable"); return { kbs: kbRows, sources: [] }; });
+  expect(h.draft().knowloomKbs).toEqual(["own"]);
+  expect(h.document.body.textContent).toContain("已有绑定已保留");
+  unavailable = false; const before = calls;
+  h.button("刷新知识库").click(); await flush();
+  expect(calls).toBe(before + 1);
+  expect(h.document.body.textContent).toContain("Own KB");
+  expect(kbBox(h, "own").checked).toBe(true);
+});
+
+// --- MCP picker and write acknowledgement ---
+const mcpAvailable = { servers: [
+  { serverId: "docs", label: "Docs", readOnly: true, credentialConfigured: true },
+  { serverId: "crm", label: "CRM", readOnly: false, credentialConfigured: false },
+] };
+async function mcpEditor(selected: string[], list: (path: string) => Promise<unknown> = async () => mcpAvailable) {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", mcpServers: selected }, undefined, true, undefined, undefined, undefined, list);
+  h.button("知识与技能").click(); await flush(); return h;
+}
+test("MCP picker lists available services with read/write badges and a credential warning", async () => {
+  const paths: string[] = [];
+  const h = await mcpEditor(["docs"], async path => { paths.push(path); return mcpAvailable; });
+  expect(paths).toEqual(["/mcp/available"]);
+  const text = h.document.body.textContent;
+  expect(text).toContain("MCP 服务"); expect(text).toContain("Docs"); expect(text).toContain("CRM"); expect(text).toContain("只读"); expect(text).toContain("可写");
+  expect(text).toContain("凭证未配置");
+  expect(h.byId("field-mcp-docs").checked).toBe(true); expect(h.byId("field-mcp-crm").checked).toBe(false);
+  h.byId("field-mcp-crm").checked = true; h.byId("field-mcp-crm").dispatch("change");
+  expect(h.draft().mcpServers).toEqual(["docs", "crm"]);
+  h.byId("field-mcp-docs").checked = false; h.byId("field-mcp-docs").dispatch("change");
+  expect(h.draft().mcpServers).toEqual(["crm"]);
+});
+test("a bound MCP service that is no longer listed stays visible and removable; a failed listing keeps bindings", async () => {
+  const h = await mcpEditor(["gone"]);
+  expect(h.document.body.textContent).toContain("gone（已不可用）"); expect(h.byId("field-mcp-gone").checked).toBe(true);
+  h.byId("field-mcp-gone").checked = false; h.byId("field-mcp-gone").dispatch("change"); expect(h.draft().mcpServers).toEqual([]);
+  const failed = await mcpEditor(["docs"], async () => { throw new Error("down"); });
+  expect(failed.document.body.textContent).toContain("MCP 服务列表读取失败"); expect(failed.draft().mcpServers).toEqual(["docs"]);
+});
+test("adding MCP services needs acknowledgement: the 409 is confirmed once, then retried with acknowledged", async () => {
+  const m = await model(); const calls: any[] = [];
+  const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 2, displayName: "A", modelId: "fixture:model", instructions: "I" });
+  const request = async (path: string, options?: any) => {
+    calls.push({ path, options });
+    if (!options.body.acknowledged) { throw (await import("../../src/admin/console/client/core/errors.ts")).responseError(409, { code: "confirmation_required", changes: ["mcpServers+:crm"] }); }
+    return { ...original, ...options.body, revision: 3 };
+  };
+  const asked: string[][] = [];
+  const saved = await m.saveAgent(request as any, original, { ...m.agentDraft(original), mcpServers: ["crm"] }, { async confirmMcp(ids) { asked.push(ids); return true; } });
+  expect(asked).toEqual([["crm"]]);
+  expect(calls.map(c => c.options.body)).toEqual([{ expectedRevision: 2, mcpServers: ["crm"] }, { expectedRevision: 2, mcpServers: ["crm"], acknowledged: ["mcpServers+:crm"] }]);
+  expect(saved.mcpServers).toEqual(["crm"]);
+  calls.length = 0;
+  await expect(m.saveAgent(request as any, original, { ...m.agentDraft(original), mcpServers: ["crm"] }, { async confirmMcp() { return false; } })).rejects.toHaveProperty("code", "cancelled");
+  expect(calls).toHaveLength(1);
+});
+test("saving without MCP changes sends no mcpServers or acknowledged keys", async () => {
+  const m = await model(); const bodies: any[] = [];
+  const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 2, displayName: "A", modelId: "fixture:model", instructions: "I", mcpServers: ["docs"] });
+  await m.saveAgent((async (_p: string, o: any) => { bodies.push(o.body); return { ...original, displayName: "B", revision: 3 }; }) as any, original, { ...m.agentDraft(original), displayName: "B" });
+  expect(bodies).toEqual([{ expectedRevision: 2, displayName: "B" }]);
 });
