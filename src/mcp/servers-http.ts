@@ -7,6 +7,7 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSettings } from "../config/settings.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { McpError } from "./client.ts";
+import type { McpScopeToolsResult } from "./mount-host.ts";
 import {
   addMcpServer,
   authenticateMcpHeadless,
@@ -22,7 +23,7 @@ import {
   type McpServiceOptions,
 } from "./servers.ts";
 
-const ROUTE = /^\/api\/admin\/v1\/mcp\/(?:(available)|servers(?:\/([^/]+)(?:\/(test|credential|oauth\/begin|oauth\/finish))?)?)$/u;
+const ROUTE = /^\/api\/admin\/v1\/mcp\/(?:(available)|servers(?:\/([^/]+)(?:\/(test|tools|credential|oauth\/begin|oauth\/finish))?)?)$/u;
 const FLOW_TTL_MS = 10 * 60_000;
 const MAX_FLOWS = 16;
 
@@ -34,6 +35,8 @@ export interface McpHttpContext {
   agentsUsing: (serverId: string) => string[];
   /** Ids of the installations in this scope whose group-shared tools come from `serverId`. */
   installationsSharing?: ((serverId: string) => string[]) | undefined;
+  /** Live `tools/list` of one server in this scope with run-time tiers (the mount host's `tools`). */
+  tools?: ((serverId: string) => Promise<McpScopeToolsResult>) | undefined;
   /** Who OAuth flows are bound to: "operator" on the root console, the account id in a worker. */
   principal: string;
   service?: McpServiceOptions | undefined;
@@ -237,6 +240,15 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
           return new Response(null, { status: 204 });
         }
         return notAllowed();
+      }
+      if (action === "tools") {
+        if (method !== "GET") return notAllowed();
+        require(serverId);
+        if (ctx.tools === undefined) return fail(404, "unknown_server", "Tool listing is not available.");
+        const listed = await ctx.tools(serverId);
+        if (listed.ok) return accountJson(200, { server: listed.server, tools: listed.tools });
+        const status = { unknown_server: 404, not_authenticated: 409, unauthorized: 409, unreachable: 502, failed: 502 }[listed.reason];
+        return fail(status, listed.reason, "The MCP server's tools could not be listed.");
       }
       if (method !== "POST") return notAllowed();
       if (action === "test") {

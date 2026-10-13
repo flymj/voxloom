@@ -133,7 +133,33 @@ function mcpError(status: number, payload: unknown): ApiError | null {
   return null;
 }
 
+/** Group-shared MCP tool codes. A confirmation carries the server's preview text as inert data. */
+const sharedMcpMessages = Object.freeze({
+  shared_mcp_invalid: "共享设置无效，请检查所选服务与工具。",
+  shared_mcp_server_unknown: "所选 MCP 服务不存在或不可共享，请刷新后重选。",
+  shared_mcp_not_authenticated: "所选 MCP 服务尚未授权，请先在 MCP 页面完成授权。",
+  shared_mcp_upstream_unavailable: "无法读取该服务当前的工具列表，请稍后重试。",
+  shared_mcp_tool_unknown: "所选工具已不在该服务的工具列表中，请重新读取工具。",
+  shared_mcp_tool_not_read_only: "只能共享只读工具；所选工具不是只读。",
+  shared_mcp_direct_conversation: "单聊不能启用群共享工具。",
+  shared_mcp_provider_unsupported: "仅钉钉群会话支持群共享工具。",
+});
+function sharedMcpError(status: number, payload: unknown): ApiError | null {
+  if (status < 400 || status > 599 || status === 401 || !payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const row = payload as Record<string, unknown>;
+  if (typeof row.code !== "string") return null;
+  if (Object.hasOwn(sharedMcpMessages, row.code)) return new ApiError(status, row.code, sharedMcpMessages[row.code as keyof typeof sharedMcpMessages]);
+  const details = row.details as Record<string, unknown> | null | undefined;
+  if (row.code === "confirmation_required" && status === 409 && details && typeof details === "object" && typeof details.preview === "string") {
+    const changes = Array.isArray(details.changes) ? details.changes.filter((item): item is string => typeof item === "string" && item.length <= 300).slice(0, 50) : [];
+    return new ApiError(409, "confirmation_required", "需要先确认群共享的影响。", undefined, undefined, Object.freeze({ preview: details.preview.slice(0, 2000), changes }));
+  }
+  return null;
+}
+
 export function responseError(status: number, payload: unknown): ApiError {
+  const shared = sharedMcpError(status, payload);
+  if (shared !== null) return shared;
   const assistant = assistantError(status, payload);
   if (assistant !== null) return assistant;
   const mcp = mcpError(status, payload);

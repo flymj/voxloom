@@ -752,6 +752,7 @@ export async function startAdminConsole(options: {
       paths: options.paths,
       credentials,
       principal: options.accountWorker === true ? `account:${basename(options.paths.root)}` : "operator",
+      tools: (serverId) => mcpMount.tools(PLATFORM_OWNER_ACCOUNT_ID, serverId),
       agentsUsing: (serverId) => admin.listAgents().filter((agent) => agent.mcpServers.includes(serverId)).map((agent) => agent.agentId),
       installationsSharing: (serverId) => admin.listInstallations()
         .filter((installation) => installation.sharedMcp.some((entry) => entry.serverId === serverId))
