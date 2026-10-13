@@ -8,6 +8,7 @@ import {
   startMcpMountServer,
   type McpAuditLine,
   type McpConfirmationPort,
+  type McpGrantRestriction,
   type McpMountServerHandle,
 } from "./mount-server.ts";
 import { McpError, type McpTool } from "./client.ts";
@@ -59,6 +60,8 @@ export interface McpMountHost {
      * any other account from its own tenant (`users/<id>`). The two are never mixed.
      */
     ownerAccountId: string;
+    /** Group-shared grant: read tools in the allow list only, with guard and budgets; see `McpGrantRestriction`. */
+    restrict?: McpGrantRestriction | undefined;
   }): Promise<McpMountLease | null>;
   close(): Promise<void>;
 }
@@ -161,20 +164,25 @@ export function createMcpMountHost(options: {
         return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
       }
     },
-    async prepare({ runRef, serverIds, confirmation, ownerAccountId }) {
+    async prepare({ runRef, serverIds, confirmation, ownerAccountId, restrict }) {
       const scope = scopeOf(ownerAccountId);
       const configured = readSettings(scope.paths).mcpServers.filter((item) => mountable(item) && serverIds.includes(item.serverId));
       if (configured.length === 0) return null;
       const handle = await server(confirmation);
-      const issued = handle.issueGrant({ runRef, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId });
+      const issued = handle.issueGrant({ runRef, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict });
       // Tool tiers for the run instruction. Best effort: an unreachable server is listed without tools, never blocks the run.
       const signal = AbortSignal.timeout(GRANT_TOOLS_TIMEOUT_MS);
       const servers = await Promise.all(configured.map(async (item) => {
-        const base = { serverId: item.serverId, label: item.label, readOnly: item.readOnly };
+        const base = { serverId: item.serverId, label: item.label, readOnly: restrict !== undefined || item.readOnly };
+        // Restricted: tiers are judged as read-only and only allow-listed tools are named.
+        const judged = restrict === undefined ? item : { ...item, readOnly: true };
+        const allowed = restrict?.tools.get(item.serverId);
         try {
           const visible = (await fetchTools(ownerAccountId, scope, item, signal))
-            .map((tool) => ({ name: tool.name, tier: mcpToolTier(item, tool) }))
-            .filter((tool): tool is { name: string; tier: "read" | "write" } => tool.tier !== "denied" && GRANT_TOOL_NAME.test(tool.name))
+            .filter((tool) => restrict === undefined || allowed?.has(tool.name) === true)
+            .map((tool) => ({ name: tool.name, tier: mcpToolTier(judged, tool) }))
+            .filter((tool): tool is { name: string; tier: "read" | "write" } => tool.tier !== "denied" && GRANT_TOOL_NAME.test(tool.name)
+              && (restrict === undefined || tool.tier === "read"))
             .sort((a, b) => (a.tier === b.tier ? 0 : a.tier === "read" ? -1 : 1) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
           return { ...base, tools: visible.slice(0, MCP_INSTRUCTION_TOOLS_PER_SERVER), more: Math.max(0, visible.length - MCP_INSTRUCTION_TOOLS_PER_SERVER) };
         } catch {

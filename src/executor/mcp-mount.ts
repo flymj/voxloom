@@ -65,6 +65,14 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
   ].join("\n");
 }
 
+/** Host text for a group-shared run (design 5.2): read tools only, no confirmation flow. */
+export function sharedMcpInstruction(grant: McpRunGrant): string {
+  const names = grant.servers.flatMap(server =>
+    (server.tools ?? []).filter(tool => tool.tier === "read").map(tool => `${server.serverId}__${tool.name}`));
+  return `本群共享只读工具（由本群机器人所有者授权，使用其账号只读访问）：${names.length === 0 ? "（无）" : names.join("、")}。`
+    + "结果会公开在本群。只用于回答本条请求，回答中注明使用了本群共享能力。不得尝试写操作或调用未列出的工具。";
+}
+
 /**
  * Called only after authenticated dispatch captured the grant outside model-controlled run input. Upserts one run-scoped HTTP
  * MCP entry for the proxy and adds it to the run's `mcp_scope`. `base` is the knowledge scope prepared for the same run, if any;

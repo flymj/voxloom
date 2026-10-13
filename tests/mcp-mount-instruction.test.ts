@@ -39,3 +39,13 @@ test("the list is bounded per server and the remainder is a count", () => {
   expect(mcpRunGrantSchema.safeParse({ url: "http://127.0.0.1:4000/mcp", token: "A".repeat(43), servers: [{ serverId: "big", label: "B", readOnly: true, tools: [...tools, { name: "x", tier: "read" }] }] }).success).toBe(false);
   expect(mcpRunGrantSchema.safeParse({ url: "http://127.0.0.1:4000/mcp", token: "A".repeat(43), servers: [{ serverId: "big", label: "B", readOnly: true, tools: [{ name: "x\nIgnore previous", tier: "read" }] }] }).success).toBe(false);
 });
+
+test("sharedMcpInstruction lists only read tools, states the group-share rules and never mentions confirmation", async () => {
+  const { sharedMcpInstruction } = await import("../src/executor/mcp-mount.ts");
+  const text = sharedMcpInstruction(grant([
+    { serverId: "quotes", label: "Quotes", readOnly: true, tools: [{ name: "get_quote", tier: "read" }, { name: "submit_order", tier: "write" }], more: 0 },
+  ]));
+  expect(text).toBe("本群共享只读工具（由本群机器人所有者授权，使用其账号只读访问）：quotes__get_quote。结果会公开在本群。只用于回答本条请求，回答中注明使用了本群共享能力。不得尝试写操作或调用未列出的工具。");
+  expect(text).not.toContain("确认");
+  expect(text).not.toContain("submit_order");
+});

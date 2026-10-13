@@ -172,3 +172,85 @@ test("argument summaries are bounded and hide secret-looking keys", () => {
   expect(summary).not.toContain("Bearer x");
   expect(summary).toContain("[已隐藏]");
 });
+
+// ---- restricted (group-shared) grants ----
+import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
+
+async function restricted(overrides: Partial<McpServerConfig> = {}, extra: Partial<McpGrantRestriction> = {}, allow = ["get_quote"]) {
+  const env = await setup(overrides);
+  const context = { installationId: "inst-1", senderId: "sender-1" };
+  const grant = env.mount.issueGrant({
+    runRef: "run-r", serverIds: ["quotes"],
+    restrict: { readOnly: true, tools: new Map([["quotes", new Set(allow)]]), context, ...extra },
+  });
+  const toolCalls = () => env.upstream.calls.filter((call) => call.tool !== undefined);
+  return { ...env, grant, toolCalls };
+}
+const listedNames = async (rpc: Awaited<ReturnType<typeof setup>>["rpc"], token: string) =>
+  (await rpc(token, "tools/list")).body.result.tools.map((tool: { name: string }) => tool.name).sort();
+
+test("restricted grant lists only allow-listed read tools; write, unlisted and unknown tools error without reaching upstream", async () => {
+  const { grant, rpc, asked, toolCalls, audit } = await restricted();
+  expect(await listedNames(rpc, grant.token)).toEqual(["quotes__get_quote"]);
+  for (const name of ["quotes__submit_order", "quotes__broken", "quotes__brand_new"]) {
+    const called = await rpc(grant.token, "tools/call", { name, arguments: {} });
+    expect(called.body.result.isError).toBe(true);
+  }
+  expect(toolCalls()).toEqual([]);
+  expect(asked).toEqual([]);
+  expect(audit.map((line) => line.outcome)).toEqual(["unknown_tool", "unknown_tool", "unknown_tool"]);
+});
+
+test("restricted grant never asks for confirmation, even for a write-tier tool on a writable server that is in the allow list", async () => {
+  const { grant, rpc, asked, toolCalls, audit } = await restricted({ readOnly: false }, {}, ["get_quote", "submit_order"]);
+  expect(await listedNames(rpc, grant.token)).toEqual(["quotes__get_quote"]);
+  const called = await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "X" } });
+  expect(called.body.result).toEqual({ isError: true, content: [{ type: "text", text: "tool is write-tier; server mounted read-only" }] });
+  expect(asked).toEqual([]);
+  expect(toolCalls()).toEqual([]);
+  expect(audit.at(-1)).toMatchObject({ tier: "write", outcome: "refused_read_only" });
+});
+
+test("guard flipping to false drops the server from the list and revokes calls; a throwing guard counts as false", async () => {
+  let live = true;
+  const { grant, rpc, toolCalls, audit } = await restricted({}, { guard: (_server, tool) => live || tool === "never" });
+  expect(await listedNames(rpc, grant.token)).toEqual(["quotes__get_quote"]);
+  expect((await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} })).body.result.isError).toBeUndefined();
+  live = false;
+  expect(await listedNames(rpc, grant.token)).toEqual([]);
+  const revoked = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(revoked.body.result).toEqual({ isError: true, content: [{ type: "text", text: "shared access revoked" }] });
+  expect(toolCalls()).toHaveLength(1);
+  expect(audit.at(-1)).toMatchObject({ outcome: "revoked", installationId: "inst-1" });
+  const throwing = await restricted({}, { guard: () => { throw new Error("boom"); } });
+  expect(await listedNames(throwing.rpc, throwing.grant.token)).toEqual([]);
+  expect((await throwing.rpc(throwing.grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} })).body.result.content[0].text).toBe("shared access revoked");
+});
+
+test("maxCalls: the call after the budget is refused without reaching upstream; refused calls do not consume it", async () => {
+  const { grant, rpc, toolCalls, audit } = await restricted({}, { maxCalls: 2 });
+  await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: {} });
+  await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  const over = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(over.body.result).toEqual({ isError: true, content: [{ type: "text", text: "tool call budget exhausted for this run" }] });
+  expect(toolCalls()).toHaveLength(2);
+  expect(audit.at(-1)).toMatchObject({ outcome: "budget_exceeded" });
+});
+
+test("maxResultChars truncates text content and marks it", async () => {
+  const { grant, rpc } = await restricted({}, { maxResultChars: 5 });
+  const called = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } });
+  expect(called.body.result.content[0].text).toBe("quote…（结果已截断）");
+  const roomy = await restricted({}, { maxResultChars: 1000 });
+  expect((await roomy.rpc(roomy.grant.token, "tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } })).body.result.content[0].text).toBe("quote AAPL 123.45");
+});
+
+test("restricted audit lines carry installationId and senderId; unrestricted lines do not", async () => {
+  const { grant, rpc, audit } = await restricted();
+  await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(audit.at(-1)).toEqual({ kind: "mcp_tool_call", runRef: "run-r", serverId: "quotes", tool: "get_quote", tier: "read", outcome: "ok", installationId: "inst-1", senderId: "sender-1" });
+  const plain = await setup();
+  await plain.rpc(plain.grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(Object.keys(plain.audit[0]!)).not.toContain("installationId");
+});

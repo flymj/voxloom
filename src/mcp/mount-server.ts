@@ -33,7 +33,8 @@ export interface McpConfirmationPort {
 }
 
 export type McpAuditOutcome =
-  | "ok" | "upstream_error" | "refused_read_only" | "unknown_tool" | "rejected" | "expired" | "invalid_arguments";
+  | "ok" | "upstream_error" | "refused_read_only" | "unknown_tool" | "rejected" | "expired" | "invalid_arguments"
+  | "revoked" | "budget_exceeded";
 
 export interface McpAuditLine {
   kind: "mcp_tool_call";
@@ -42,6 +43,26 @@ export interface McpAuditLine {
   tool: string;
   tier: "read" | "write";
   outcome: McpAuditOutcome;
+  /** Only on restricted (group-shared) grants, from `McpGrantRestriction.context`. */
+  installationId?: string;
+  senderId?: string;
+}
+
+/**
+ * Narrows a grant for group-shared use: read tools only, an explicit per-server tool allow list, a live revocation guard,
+ * and per-grant call / result-size budgets. A restricted grant never asks for confirmation.
+ */
+export interface McpGrantRestriction {
+  readOnly: true;
+  /** serverId -> explicit tool names; a tool (or server) not listed is invisible and uncallable. */
+  tools: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Re-evaluated on every tools/list (tool = null, per server) and tools/call. False or a throw means revoked. */
+  guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
+  /** Upper bound on upstream-bound tools/call in this grant. */
+  maxCalls?: number | undefined;
+  /** Upper bound on the total text characters of one result. */
+  maxResultChars?: number | undefined;
+  context?: { installationId: string; senderId: string } | undefined;
 }
 
 export interface McpMountGrantInput {
@@ -50,6 +71,7 @@ export interface McpMountGrantInput {
   serverIds: readonly string[];
   /** Opaque configuration scope (the owning account); handed back to `resolveServer` / `createClient` for this grant. */
   scope?: string | undefined;
+  restrict?: McpGrantRestriction | undefined;
 }
 
 export interface McpMountGrant {
@@ -83,6 +105,7 @@ const MAX_ARGS_SUMMARY = 300;
 const MAX_NAME = 128;
 const SECRET_KEY = /token|secret|password|passwd|authorization|api[-_]?key|credential|cookie/iu;
 const REFUSED_READ_ONLY = "tool is write-tier; server mounted read-only";
+const TRUNCATED_MARK = "…（结果已截断）";
 
 interface Grant {
   grantId: string;
@@ -93,6 +116,8 @@ interface Grant {
   clients: Map<string, McpClient>;
   catalogs: Map<string, { at: number; tools: McpTool[] }>;
   active: Set<AbortController>;
+  restrict: McpGrantRestriction | undefined;
+  calls: number;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -144,7 +169,11 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
 
   const emit = (grant: Grant, serverId: string, tool: string, tier: "read" | "write", outcome: McpAuditOutcome): void => {
     try {
-      audit({ kind: "mcp_tool_call", runRef: grant.runRef, serverId, tool: flat(tool, MAX_NAME), tier, outcome });
+      const context = grant.restrict?.context;
+      audit({
+        kind: "mcp_tool_call", runRef: grant.runRef, serverId, tool: flat(tool, MAX_NAME), tier, outcome,
+        ...(context === undefined ? {} : { installationId: context.installationId, senderId: context.senderId }),
+      });
     } catch {
       // auditing must never break a call
     }
@@ -168,19 +197,56 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
   };
 
   /** Visible = allowed by allow/deny, and not write-tier on a read-only mount. */
-  const visibility = (config: McpServerConfig, tool: McpTool): { visible: boolean; write: boolean } => {
+  const visibility = (grant: Grant, config: McpServerConfig, tool: McpTool): { visible: boolean; write: boolean; listed: boolean } => {
     const verdict = classifyTool(config, tool);
-    return { visible: verdict.allowed && !(config.readOnly && verdict.confirm), write: verdict.confirm };
+    const restrict = grant.restrict;
+    if (restrict === undefined) return { visible: verdict.allowed && !(config.readOnly && verdict.confirm), write: verdict.confirm, listed: true };
+    // Restricted: always evaluated as read-only, and only the explicit allow list is visible.
+    const listed = restrict.tools.get(config.serverId)?.has(tool.name) === true;
+    return { visible: verdict.allowed && !verdict.confirm && listed, write: verdict.confirm, listed };
+  };
+
+  /** Restricted grants re-check their guard each time; a throwing guard counts as revoked. */
+  const guarded = (grant: Grant, serverId: string, tool: string | null): boolean => {
+    const guard = grant.restrict?.guard;
+    if (guard === undefined) return true;
+    try {
+      return guard(serverId, tool) === true;
+    } catch {
+      return false;
+    }
+  };
+
+  /** Caps the total size of a result; non-text items count by their JSON size and are dropped once they do not fit. */
+  const truncateContent = (content: unknown[], max: number): { content: unknown[]; cut: boolean } => {
+    let left = max;
+    let cut = false;
+    const out: unknown[] = [];
+    for (const item of content) {
+      if (!(isRecord(item) && item.type === "text" && typeof item.text === "string")) {
+        const size = (JSON.stringify(item) ?? "").length;
+        if (size <= left) { left -= size; out.push(item); } else cut = true;
+        continue;
+      }
+      if (item.text.length <= left) { left -= item.text.length; out.push(item); continue; }
+      cut = true;
+      if (left > 0) out.push({ ...item, text: `${item.text.slice(0, left)}${TRUNCATED_MARK}` });
+      left = 0;
+    }
+    if (cut && !out.some((item) => isRecord(item) && typeof item.text === "string" && item.text.endsWith(TRUNCATED_MARK))) {
+      out.push({ type: "text", text: TRUNCATED_MARK });
+    }
+    return { content: out, cut };
   };
 
   const listTools = async (grant: Grant, signal: AbortSignal): Promise<unknown[]> => {
     const out: unknown[] = [];
     for (const serverId of [...grant.serverIds].sort()) {
       const config = options.resolveServer(serverId, grant.scope);
-      if (config === null) continue;
+      if (config === null || !guarded(grant, serverId, null)) continue;
       try {
         for (const tool of await catalog(grant, config, signal)) {
-          const { visible, write } = visibility(config, tool);
+          const { visible, write } = visibility(grant, config, tool);
           if (!visible) continue;
           const note = write ? "（写操作，执行前需用户确认）" : "";
           out.push({
@@ -214,6 +280,10 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       emit(grant, flat(serverId, MAX_NAME), tool, "read", "unknown_tool");
       return toolError(id, "unknown tool");
     }
+    if (!guarded(grant, serverId, tool)) {
+      emit(grant, serverId, tool, "read", "revoked");
+      return toolError(id, "shared access revoked");
+    }
     const config = options.resolveServer(serverId, grant.scope);
     if (config === null) {
       emit(grant, serverId, tool, "read", "unknown_tool");
@@ -230,12 +300,26 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       emit(grant, serverId, tool, "read", "unknown_tool");
       return toolError(id, "unknown tool");
     }
-    const { visible, write } = visibility(config, definition);
+    const { visible, write, listed } = visibility(grant, config, definition);
     const tier = write ? "write" : "read";
     if (!visible) {
       const verdict = classifyTool(config, definition);
-      emit(grant, serverId, tool, tier, verdict.allowed ? "refused_read_only" : "unknown_tool");
-      return toolError(id, verdict.allowed ? REFUSED_READ_ONLY : "unknown tool");
+      const refused = verdict.allowed && listed;
+      emit(grant, serverId, tool, tier, refused ? "refused_read_only" : "unknown_tool");
+      return toolError(id, refused ? REFUSED_READ_ONLY : "unknown tool");
+    }
+    const restrict = grant.restrict;
+    if (restrict !== undefined) {
+      // Defense in depth: a restricted grant must never reach the confirmation branch.
+      if (write) {
+        emit(grant, serverId, tool, tier, "refused_read_only");
+        return toolError(id, REFUSED_READ_ONLY);
+      }
+      if (restrict.maxCalls !== undefined && grant.calls >= restrict.maxCalls) {
+        emit(grant, serverId, tool, tier, "budget_exceeded");
+        return toolError(id, "tool call budget exhausted for this run");
+      }
+      grant.calls += 1;
     }
     if (write) {
       const outcome = await options.confirmation.request({
@@ -253,10 +337,13 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       emit(grant, serverId, tool, tier, "ok");
       const content = result.content.map((item) =>
         isRecord(item) && item.type === "text" && typeof item.text === "string" ? { ...item, text: client.redact(item.text) } : item);
-      return rpcResult(id, {
-        content,
-        ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
-      });
+      const max = restrict?.maxResultChars;
+      const capped = max === undefined ? { content, cut: false } : truncateContent(content, max);
+      // Structured content bypasses the text cap, so a restricted result keeps it only while it fits.
+      const structured = result.structuredContent === undefined
+        || (max !== undefined && (capped.cut || (JSON.stringify(result.structuredContent) ?? "").length > max))
+        ? {} : { structuredContent: result.structuredContent };
+      return rpcResult(id, { content: capped.content, ...structured });
     } catch (error) {
       emit(grant, serverId, tool, tier, "upstream_error");
       return toolError(id, describeFailure(error));
@@ -365,7 +452,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       const token = randomBytes(32).toString("base64url");
       const grant: Grant = {
         grantId: randomUUID(), token, runRef: input.runRef, serverIds: new Set(input.serverIds), scope: input.scope,
-        clients: new Map(), catalogs: new Map(), active: new Set(),
+        clients: new Map(), catalogs: new Map(), active: new Set(), restrict: input.restrict, calls: 0,
       };
       grants.set(token, grant);
       byId.set(grant.grantId, grant);
