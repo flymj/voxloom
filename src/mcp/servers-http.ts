@@ -1,0 +1,259 @@
+import { randomUUID } from "node:crypto";
+
+import { z } from "zod";
+
+import { accountJson, AccountHttpError, readAccountJson } from "../accounts/http.ts";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import { readSettings } from "../config/settings.ts";
+import type { CredentialStore } from "../secrets/credential-store.ts";
+import { McpError } from "./client.ts";
+import {
+  addMcpServer,
+  authenticateMcpHeadless,
+  beginMcpBrowserAuth,
+  clearMcpCredential,
+  listMcpServers,
+  McpServerError,
+  removeMcpServer,
+  setMcpCredential,
+  testMcpServer,
+  updateMcpServer,
+  type McpListedServer,
+  type McpServiceOptions,
+} from "./servers.ts";
+
+const ROUTE = /^\/api\/admin\/v1\/mcp\/(?:(available)|servers(?:\/([^/]+)(?:\/(test|credential|oauth\/begin|oauth\/finish))?)?)$/u;
+const FLOW_TTL_MS = 10 * 60_000;
+const MAX_FLOWS = 16;
+
+export interface McpHttpContext {
+  /** The scope's settings (platform for the operator, the tenant for an account worker). */
+  paths: VoxLoomPaths;
+  credentials: CredentialStore;
+  /** Ids of the Agents in this scope that mount `serverId`. */
+  agentsUsing: (serverId: string) => string[];
+  /** Who OAuth flows are bound to: "operator" on the root console, the account id in a worker. */
+  principal: string;
+  service?: McpServiceOptions | undefined;
+  now?: (() => number) | undefined;
+}
+
+const authSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("none") }).strict(),
+  z.object({ kind: z.literal("bearer") }).strict(),
+  z.object({
+    kind: z.literal("oauth"),
+    resource: z.string().max(2_000).optional(),
+    authorizationServer: z.string().max(2_000).optional(),
+    clientId: z.string().max(256).optional(),
+    scopes: z.array(z.string().max(128)).max(32).optional(),
+    headless: z.object({
+      endpoint: z.string().max(2_000),
+      tool: z.string().max(128).optional(),
+      codeArgument: z.string().max(128).optional(),
+    }).strict().optional(),
+  }).strict(),
+]);
+const putBodySchema = z.object({
+  label: z.string().max(200),
+  url: z.string().max(2_000),
+  auth: authSchema,
+  headers: z.record(z.string().max(64), z.string().max(512)).optional(),
+  timeoutMs: z.number().int().optional(),
+  readOnly: z.boolean(),
+  tools: z.object({
+    allow: z.array(z.string().max(128)).max(64).optional(),
+    deny: z.array(z.string().max(128)).max(64).optional(),
+    confirm: z.array(z.string().max(128)).max(64).optional(),
+  }).strict().optional(),
+  bearer: z.string().max(8_192).optional(),
+  acknowledged: z.array(z.string().max(500)).max(200).default([]),
+}).strict();
+const credentialBodySchema = z.union([
+  z.object({ bearer: z.string().max(8_192) }).strict(),
+  z.object({ code: z.string().min(1).max(8_192) }).strict(),
+  z.object({ clear: z.literal(true) }).strict(),
+]);
+const finishBodySchema = z.object({ flowId: z.string().max(100), code: z.string().min(1).max(8_192) }).strict();
+
+const fail = (status: number, code: string, message: string, extra: Record<string, unknown> = {}): Response =>
+  accountJson(status, { code, message, ...extra });
+
+async function readOptionalBody(request: Request): Promise<void> {
+  const text = (await request.text()).trim();
+  if (text === "") return;
+  z.object({}).strict().parse(JSON.parse(text));
+}
+
+/** Stable, secret-free failure of an upstream exchange. */
+function exchangeFailure(error: McpError, headless: boolean): Response {
+  const code = headless
+    ? (error.code === "tool_error" ? "headless_code_rejected" : error.code === "invalid_response" ? "headless_response_unrecognised" : error.code)
+    : (error.code === "invalid_response" ? "invalid_code" : error.code);
+  return fail(422, code, "The server did not accept the sign-in.");
+}
+
+function zodMessage(error: z.ZodError): string {
+  const issue = error.issues[0];
+  return issue === undefined ? "One or more fields are invalid." : `${issue.path.join(".") || "request"}: ${issue.message}`.slice(0, 300);
+}
+
+interface Flow {
+  principal: string;
+  serverId: string;
+  expiresAt: number;
+  finish: (pasted: string) => Promise<McpListedServer>;
+}
+
+/**
+ * `/api/admin/v1/mcp/*` for one scope (the operator on the root console, one user inside their account worker).
+ * Returns null for any other path. Entries with the `knowloom` profile are knowledge sources and never appear here.
+ */
+export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) => Promise<Response | null> {
+  const flows = new Map<string, Flow>();
+  const now = ctx.now ?? Date.now;
+  const visible = (): McpListedServer[] => listMcpServers(ctx.paths, ctx.credentials).filter((server) => server.profile !== "knowloom");
+  const exists = (serverId: string): boolean => visible().some((server) => server.serverId === serverId);
+  const require = (serverId: string): void => {
+    if (!exists(serverId)) throw new McpServerError("not_found", "MCP server not found.");
+  };
+  const prune = (): void => {
+    for (const [id, flow] of flows) if (flow.expiresAt <= now()) flows.delete(id);
+  };
+
+  async function put(request: Request, serverId: string): Promise<Response> {
+    const body = putBodySchema.parse(await readAccountJson(request));
+    const all = readSettings(ctx.paths).mcpServers;
+    const stored = all.find((item) => item.serverId === serverId);
+    if (stored?.profile === "knowloom") return fail(409, "already_exists", "This id is used by a knowledge source.");
+    if (!body.readOnly && (stored === undefined || stored.readOnly) && !body.acknowledged.includes("write")) {
+      return fail(409, "confirmation_required", "Allowing write tools needs explicit confirmation.", { changes: ["write"] });
+    }
+    const common = {
+      serverId,
+      label: body.label.trim(),
+      url: body.url,
+      auth: body.auth,
+      timeoutMs: body.timeoutMs,
+      readOnly: body.readOnly,
+      tools: body.tools,
+      bearerToken: body.bearer,
+    };
+    if (stored === undefined) {
+      const created = addMcpServer(ctx.paths, ctx.credentials, { ...common, headers: body.headers });
+      return accountJson(201, created);
+    }
+    const updated = updateMcpServer(ctx.paths, ctx.credentials, {
+      ...common, headers: body.headers, keepHeaders: true, keepTimeout: true,
+    });
+    return accountJson(200, updated);
+  }
+
+  async function credential(request: Request, serverId: string): Promise<Response> {
+    const body = credentialBodySchema.parse(await readAccountJson(request));
+    require(serverId);
+    if ("bearer" in body) return accountJson(200, setMcpCredential(ctx.paths, ctx.credentials, serverId, { kind: "bearer", accessToken: body.bearer }));
+    if ("clear" in body) return accountJson(200, clearMcpCredential(ctx.paths, ctx.credentials, serverId));
+    try {
+      return accountJson(200, await authenticateMcpHeadless(ctx.paths, ctx.credentials, serverId, body.code, ctx.service ?? {}));
+    } catch (error) {
+      if (error instanceof McpError) return exchangeFailure(error, true);
+      throw error;
+    }
+  }
+
+  async function begin(request: Request, serverId: string): Promise<Response> {
+    await readOptionalBody(request);
+    require(serverId);
+    let started: Awaited<ReturnType<typeof beginMcpBrowserAuth>>;
+    try {
+      started = await beginMcpBrowserAuth(ctx.paths, ctx.credentials, serverId, ctx.service ?? {});
+    } catch (error) {
+      if (error instanceof McpError) return exchangeFailure(error, false);
+      throw error;
+    }
+    prune();
+    while (flows.size >= MAX_FLOWS) flows.delete(flows.keys().next().value as string); // oldest first
+    const flowId = randomUUID();
+    flows.set(flowId, { principal: ctx.principal, serverId, expiresAt: now() + FLOW_TTL_MS, finish: started.finish });
+    return accountJson(200, { flowId, url: started.url });
+  }
+
+  async function finish(request: Request, serverId: string): Promise<Response> {
+    const body = finishBodySchema.parse(await readAccountJson(request));
+    require(serverId);
+    prune();
+    const flow = flows.get(body.flowId);
+    if (flow === undefined || flow.serverId !== serverId || flow.principal !== ctx.principal) {
+      return fail(410, "flow_expired", "The sign-in expired; start again.");
+    }
+    flows.delete(body.flowId); // single use
+    try {
+      return accountJson(200, await flow.finish(body.code));
+    } catch (error) {
+      if (error instanceof McpError) return exchangeFailure(error, false);
+      throw error;
+    }
+  }
+
+  return async (request) => {
+    const match = ROUTE.exec(new URL(request.url).pathname);
+    if (match === null) return null;
+    const method = request.method;
+    const notAllowed = () => fail(405, "method_not_allowed", "Method not allowed.");
+    try {
+      if (match[1] !== undefined) {
+        if (method !== "GET") return notAllowed();
+        return accountJson(200, {
+          servers: visible().map((server) => ({
+            serverId: server.serverId, label: server.label, readOnly: server.readOnly, credentialConfigured: server.credentialConfigured,
+          })),
+        });
+      }
+      if (match[2] === undefined) {
+        if (method !== "GET") return notAllowed();
+        return accountJson(200, { servers: visible() });
+      }
+      let serverId: string;
+      try {
+        serverId = decodeURIComponent(match[2]);
+      } catch {
+        return fail(400, "invalid_request", "MCP server id is invalid.");
+      }
+      const action = match[3];
+      if (action === undefined) {
+        if (method === "PUT") return await put(request, serverId);
+        if (method === "DELETE") {
+          await readOptionalBody(request);
+          require(serverId);
+          const agents = ctx.agentsUsing(serverId);
+          if (agents.length > 0) return fail(409, "in_use", "Agents still use this MCP server.", { agents });
+          removeMcpServer(ctx.paths, ctx.credentials, serverId);
+          return new Response(null, { status: 204 });
+        }
+        return notAllowed();
+      }
+      if (method !== "POST") return notAllowed();
+      if (action === "test") {
+        await readOptionalBody(request);
+        require(serverId);
+        return accountJson(200, await testMcpServer(ctx.paths, ctx.credentials, serverId, ctx.service ?? {}));
+      }
+      if (action === "credential") return await credential(request, serverId);
+      if (action === "oauth/begin") return await begin(request, serverId);
+      return await finish(request, serverId);
+    } catch (error) {
+      if (error instanceof AccountHttpError) return fail(error.status, error.code, error.message);
+      if (error instanceof McpServerError) {
+        const status = { invalid_request: 400, not_found: 404, already_exists: 409, limit_reached: 400, unsupported: 422 }[error.code];
+        return fail(status, error.code, error.message);
+      }
+      if (error instanceof z.ZodError) return fail(400, "invalid_request", zodMessage(error));
+      if (error instanceof SyntaxError) return fail(400, "invalid_request", "The request body is not valid JSON.");
+      if (error instanceof McpError) return fail(502, error.code, "The MCP server could not be reached.");
+      // Settings validation failures carry field messages; anything else is generic. Never echo secrets.
+      if (error instanceof Error && error.name === "ZodError") return fail(400, "invalid_request", zodMessage(error as z.ZodError));
+      return fail(400, "invalid_request", "The request could not be completed.");
+    }
+  };
+}

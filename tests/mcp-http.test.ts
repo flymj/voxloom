@@ -1,0 +1,338 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { readSettings, writeSettings } from "../src/config/settings.ts";
+import { createMcpMountHost } from "../src/mcp/mount-host.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { Registry } from "../src/storage/registry.ts";
+import { startMockMcpServer, type MockMcpServer } from "./fixtures/mcp-server.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
+
+const TOKEN = "operator-bearer-SECRET-0001";
+const noQca = async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }) as never;
+const mock = (options: Parameters<typeof startMockMcpServer>[0] = {}): MockMcpServer => {
+  const server = startMockMcpServer(options);
+  cleanups.push(() => server.stop());
+  return server;
+};
+const body = (upstream: MockMcpServer, extra: Record<string, unknown> = {}) => ({
+  label: "Quotes", url: upstream.url, auth: { kind: "bearer" }, readOnly: true, ...extra,
+});
+
+async function operator() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-http-")));
+  cleanups.push(() => removeAccountTestRoot(root));
+  const paths = resolvePaths(join(root, "platform"));
+  const host = await startAdminConsole({ paths, port: 0, token: "platform-console-token", qcaReadiness: noQca });
+  cleanups.push(() => host.stop());
+  const call = (path: string, method = "GET", payload?: unknown) => fetch(host.origin + "/api/admin/v1" + path, {
+    method, headers: { authorization: "Bearer platform-console-token", origin: host.origin, "content-type": "application/json" },
+    ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+  });
+  return { root, paths, host, call, store: () => CredentialStore.open(paths.credentialsFile) };
+}
+
+test("operator: create, ack for write, update in place, list, delete; bearer is never returned", async () => {
+  const f = await operator();
+  const up = mock();
+  expect((await f.call("/mcp/servers")).status).toBe(200);
+  // read-only create with a bearer
+  const created = await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: TOKEN }));
+  expect(created.status).toBe(201);
+  const text = await created.text();
+  expect(text).not.toContain(TOKEN);
+  expect(JSON.parse(text)).toMatchObject({ serverId: "quotes", readOnly: true, credentialConfigured: true, auth: { kind: "bearer" } });
+  expect(f.store().getMcpCredential("quotes")).toMatchObject({ accessToken: TOKEN });
+  // flipping to writable needs the "write" acknowledgement and writes nothing without it
+  const refused = await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: false }));
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toMatchObject({ code: "confirmation_required", changes: ["write"] });
+  expect(readSettings(f.paths).mcpServers[0]!.readOnly).toBe(true);
+  // a new writable server needs it as well
+  expect((await f.call("/mcp/servers/other", "PUT", body(up, { readOnly: false }))).status).toBe(409);
+  expect(readSettings(f.paths).mcpServers).toHaveLength(1);
+  // acknowledged update: in place, bearer omitted keeps the credential, createdAt preserved
+  const createdAt = readSettings(f.paths).mcpServers[0]!.createdAt;
+  const updated = await f.call("/mcp/servers/quotes", "PUT", body(up, { label: "Quotes 2", readOnly: false, acknowledged: ["write"] }));
+  expect(updated.status).toBe(200);
+  expect(await updated.json()).toMatchObject({ label: "Quotes 2", readOnly: false, credentialConfigured: true });
+  expect(readSettings(f.paths).mcpServers[0]!.createdAt).toBe(createdAt);
+  expect(f.store().getMcpCredential("quotes")).toMatchObject({ accessToken: TOKEN });
+  // flipping back to read-only needs no acknowledgement
+  expect((await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: true }))).status).toBe(200);
+  // validation errors
+  const bad = await f.call("/mcp/servers/bad", "PUT", body(up, { url: "http://example.com/mcp" }));
+  expect(bad.status).toBe(400);
+  expect(await bad.json()).toMatchObject({ code: "invalid_request" });
+  expect((await f.call("/mcp/servers/Bad Id", "PUT", body(up))).status).toBe(400);
+  expect((await f.call("/mcp/servers/x", "PUT", { ...body(up), extra: 1 })).status).toBe(400);
+  const listed = await (await f.call("/mcp/servers")).text();
+  expect(listed).not.toContain(TOKEN);
+  expect((await f.call("/mcp/available")).status).toBe(200);
+  expect(await (await f.call("/mcp/available")).json()).toEqual({ servers: [{ serverId: "quotes", label: "Quotes", readOnly: true, credentialConfigured: true }] });
+  expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(204);
+  expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(404);
+  expect(f.store().getMcpCredential("quotes")).toBeNull();
+});
+
+test("operator: mutations keep the origin and JSON content-type checks", async () => {
+  const f = await operator();
+  const up = mock();
+  const foreign = await fetch(f.host.origin + "/api/admin/v1/mcp/servers/q", {
+    method: "PUT", headers: { authorization: "Bearer platform-console-token", origin: "https://evil.example", "content-type": "application/json" }, body: JSON.stringify(body(up)),
+  });
+  expect(foreign.status).toBe(403);
+  const plain = await fetch(f.host.origin + "/api/admin/v1/mcp/servers/q", {
+    method: "PUT", headers: { authorization: "Bearer platform-console-token", origin: f.host.origin, "content-type": "text/plain" }, body: JSON.stringify(body(up)),
+  });
+  expect(plain.status).toBe(415);
+  expect(readSettings(f.paths).mcpServers).toEqual([]);
+});
+
+test("operator: test, credential (bearer, headless code, clear) and failures without secret material", async () => {
+  const f = await operator();
+  const up = mock();
+  await f.call("/mcp/servers/quotes", "PUT", body(up));
+  const missing = await (await f.call("/mcp/servers/quotes/test", "POST", {})).json() as { ok: boolean; reason?: string };
+  expect(missing).toMatchObject({ ok: false, reason: "not_authenticated" });
+  const set = await f.call("/mcp/servers/quotes/credential", "POST", { bearer: up.accessToken });
+  expect(set.status).toBe(200);
+  expect(await set.text()).not.toContain(up.accessToken);
+  const tested = await f.call("/mcp/servers/quotes/test", "POST", {});
+  expect(tested.status).toBe(200);
+  expect(await tested.json()).toMatchObject({ ok: true, tools: expect.arrayContaining([expect.objectContaining({ name: "get_quote", confirm: false }), expect.objectContaining({ name: "submit_order", confirm: true })]) });
+  const wrong = await f.call("/mcp/servers/quotes/credential", "POST", { bearer: "x" });
+  expect(wrong.status).toBe(400);
+  expect((await f.call("/mcp/servers/quotes/credential", "POST", { bearer: "aaaaaaaa", clear: true })).status).toBe(400);
+  expect((await f.call("/mcp/servers/quotes/credential", "POST", {})).status).toBe(400);
+  const cleared = await f.call("/mcp/servers/quotes/credential", "POST", { clear: true });
+  expect(await cleared.json()).toMatchObject({ credentialConfigured: false });
+  expect(f.store().getMcpCredential("quotes")).toBeNull();
+  // a bad token is reported by the test as ok:false but still 200
+  await f.call("/mcp/servers/quotes/credential", "POST", { bearer: "wrong-token-123" });
+  const rejected = await f.call("/mcp/servers/quotes/test", "POST", {});
+  expect(rejected.status).toBe(200);
+  expect(await rejected.json()).toMatchObject({ ok: false, reason: "unauthorized" });
+  // headless
+  await f.call("/mcp/servers/hl", "PUT", { label: "HL", url: up.url, readOnly: true, auth: { kind: "oauth", headless: { endpoint: up.agentUrl } } });
+  const bad = await f.call("/mcp/servers/hl/credential", "POST", { code: "WRONG-CODE" });
+  expect(bad.status).toBe(422);
+  const badBody = await bad.text();
+  expect(badBody).not.toContain("WRONG-CODE");
+  expect(JSON.parse(badBody).code).toMatch(/^(headless_code_rejected|headless_response_unrecognised|unauthorized)$/u);
+  const good = await f.call("/mcp/servers/hl/credential", "POST", { code: "ONE-TIME-CODE" });
+  expect(good.status).toBe(200);
+  const goodText = await good.text();
+  expect(goodText).not.toContain(up.accessToken);
+  expect(JSON.parse(goodText)).toMatchObject({ serverId: "hl", credentialConfigured: true });
+  expect(f.store().getMcpCredential("hl")?.kind).toBe("oauth");
+  // headless on a server with none configured
+  expect((await f.call("/mcp/servers/quotes/credential", "POST", { code: "ONE-TIME-CODE" })).status).toBe(422);
+  expect((await f.call("/mcp/servers/ghost/test", "POST", {})).status).toBe(404);
+});
+
+test("operator: oauth begin/finish is single use, bound to a flow and expires with 410", async () => {
+  const f = await operator();
+  const up = mock();
+  await f.call("/mcp/servers/oa", "PUT", { label: "OA", url: up.url, readOnly: true, auth: { kind: "oauth", clientId: "client-1" } });
+  const begun = await f.call("/mcp/servers/oa/oauth/begin", "POST", {});
+  expect(begun.status).toBe(200);
+  const { flowId, url } = await begun.json() as { flowId: string; url: string };
+  expect(url).toContain("/oauth2/authorize");
+  expect((await f.call("/mcp/servers/oa/oauth/finish", "POST", { flowId: "nope", code: "ONE-TIME-CODE" })).status).toBe(410);
+  const finished = await f.call("/mcp/servers/oa/oauth/finish", "POST", { flowId, code: "ONE-TIME-CODE" });
+  expect(finished.status).toBe(200);
+  expect(await finished.json()).toMatchObject({ serverId: "oa", credentialConfigured: true });
+  const again = await f.call("/mcp/servers/oa/oauth/finish", "POST", { flowId, code: "ONE-TIME-CODE" });
+  expect(again.status).toBe(410);
+  expect(await again.json()).toMatchObject({ code: "flow_expired" });
+  // a flow cannot be finished against another server
+  await f.call("/mcp/servers/ob", "PUT", { label: "OB", url: up.url, readOnly: true, auth: { kind: "oauth", clientId: "client-1" } });
+  const second = await (await f.call("/mcp/servers/oa/oauth/begin", "POST", {})).json() as { flowId: string };
+  expect((await f.call("/mcp/servers/ob/oauth/finish", "POST", { flowId: second.flowId, code: "ONE-TIME-CODE" })).status).toBe(410);
+  // begin without a client id is refused
+  await f.call("/mcp/servers/oc", "PUT", { label: "OC", url: up.url, readOnly: true, auth: { kind: "oauth" } });
+  expect((await f.call("/mcp/servers/oc/oauth/begin", "POST", {})).status).toBe(400);
+});
+
+test("operator: knowloom-profile entries are hidden from every route", async () => {
+  const f = await operator();
+  const up = mock();
+  writeSettings(f.paths, { mcpServers: [{ serverId: "kb", label: "KB", url: "https://kb.example.internal/mcp/", transport: "streamable-http", auth: { kind: "bearer" }, readOnly: true, profile: "knowloom", createdAt: new Date().toISOString() }] });
+  await f.call("/mcp/servers/quotes", "PUT", body(up));
+  expect((await (await f.call("/mcp/servers")).json() as { servers: Array<{ serverId: string }> }).servers.map(s => s.serverId)).toEqual(["quotes"]);
+  expect((await (await f.call("/mcp/available")).json() as { servers: Array<{ serverId: string }> }).servers.map(s => s.serverId)).toEqual(["quotes"]);
+  expect((await f.call("/mcp/servers/kb", "DELETE", {})).status).toBe(404);
+  expect((await f.call("/mcp/servers/kb/test", "POST", {})).status).toBe(404);
+  expect((await f.call("/mcp/servers/kb/credential", "POST", { clear: true })).status).toBe(404);
+  expect((await f.call("/mcp/servers/kb", "PUT", body(up))).status).toBe(409);
+  expect(readSettings(f.paths).mcpServers.map(s => s.serverId).sort()).toEqual(["kb", "quotes"]);
+});
+
+test("agents: mounting a server needs mcpServers+:<id>; removal does not; in_use blocks delete", async () => {
+  const f = await operator();
+  const up = mock();
+  await f.call("/mcp/servers/quotes", "PUT", body(up));
+  await f.call("/mcp/servers/other", "PUT", body(up));
+  const agentBody = { displayName: "Ana", modelId: "fixture.model", instructions: "x" };
+  const noAck = await f.call("/agents", "POST", { ...agentBody, mcpServers: ["quotes"] });
+  expect(noAck.status).toBe(409);
+  expect(await noAck.json()).toMatchObject({ code: "confirmation_required", changes: ["mcpServers+:quotes"] });
+  expect(await (await f.call("/agents")).json()).toEqual([]);
+  const made = await f.call("/agents", "POST", { ...agentBody, mcpServers: ["quotes"], acknowledged: ["mcpServers+:quotes"] });
+  expect(made.status).toBe(201);
+  const agent = await made.json() as { agentId: string; revision: number; mcpServers: string[] };
+  expect(agent.mcpServers).toEqual(["quotes"]);
+  expect((await (await f.call("/agents/" + agent.agentId, "PATCH", { expectedRevision: 1, displayName: "Ana2" })).json() as { mcpServers: string[] }).mcpServers).toEqual(["quotes"]);
+  const add = await f.call("/agents/" + agent.agentId, "PATCH", { expectedRevision: 2, mcpServers: ["quotes", "other"] });
+  expect(add.status).toBe(409);
+  expect(await add.json()).toMatchObject({ code: "confirmation_required", changes: ["mcpServers+:other"] });
+  expect((await f.call("/agents/" + agent.agentId, "PATCH", { expectedRevision: 2, mcpServers: ["quotes", "other"], acknowledged: ["mcpServers+:quotes"] })).status).toBe(409);
+  const acked = await f.call("/agents/" + agent.agentId, "PATCH", { expectedRevision: 2, mcpServers: ["quotes", "other"], acknowledged: ["mcpServers+:other"] });
+  expect(acked.status).toBe(200);
+  const inUse = await f.call("/mcp/servers/quotes", "DELETE", {});
+  expect(inUse.status).toBe(409);
+  expect(await inUse.json()).toMatchObject({ code: "in_use", agents: [agent.agentId] });
+  expect(readSettings(f.paths).mcpServers).toHaveLength(2);
+  // removals are free, then the server can go
+  expect((await f.call("/agents/" + agent.agentId, "PATCH", { expectedRevision: 3, mcpServers: [] })).status).toBe(200);
+  expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(204);
+});
+
+async function accounts() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-http-accounts-")));
+  cleanups.push(() => removeAccountTestRoot(root));
+  const paths = resolvePaths(join(root, "platform"));
+  const registry = Registry.open(paths.registryDb);
+  cleanups.push(() => registry.close());
+  const users = registry.accounts();
+  const invitation = users.createInvitation({ maxUses: 2 });
+  const leaves = new Map<string, { origin: string; token: string }>();
+  const sessions = [];
+  const leafPaths = new Map<string, ReturnType<typeof resolvePaths>>();
+  for (const username of ["alice", "bobby"]) {
+    const session = await users.register({ invitationCode: invitation.code, username, password: "Account-password-123" });
+    sessions.push(session);
+    const leaf = resolvePaths(join(root, username));
+    mkdirSync(leaf.root, { recursive: true });
+    writeFileSync(join(leaf.root, "settings.json"), JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" }));
+    leafPaths.set(session.user.userId, leaf);
+    const worker = await startAdminConsole({ paths: leaf, port: 0, accountWorker: true, token: `private-${username}-token`, qcaReadiness: noQca,
+      runtimeConfig: async (method) => method === "runtime.config.get" ? { config: { providers: {}, catalog: { "self:model": { provider: "self" } } } } : { ok: true } });
+    cleanups.push(() => worker.stop());
+    leaves.set(session.user.userId, { origin: worker.origin, token: worker.token });
+  }
+  const pool = { ensure: async (id: string) => leaves.get(id)!, reconcile: async () => {}, close: async () => {} };
+  const parent = await startAdminConsole({ paths, port: 0, accountWorkers: pool, token: "platform-console-token", qcaReadiness: noQca });
+  cleanups.push(() => parent.stop());
+  const [alice, bob] = sessions;
+  const as = (session: NonNullable<typeof alice>) => (path: string, method = "GET", payload?: unknown) => fetch(parent.origin + "/api/admin/v1" + path, {
+    method, headers: { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin: parent.origin, "content-type": "application/json" },
+    ...(method === "GET" || method === "HEAD" ? {} : { body: JSON.stringify(payload ?? {}) }),
+  });
+  const root_ = (path: string, method = "GET", payload?: unknown) => fetch(parent.origin + "/api/admin/v1" + path, {
+    method, headers: { authorization: "Bearer platform-console-token", origin: parent.origin, "content-type": "application/json" },
+    ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+  });
+  return { paths, parent, alice: as(alice!), bob: as(bob!), root: root_, aliceId: alice!.user.userId, leafPaths };
+}
+
+test("account workers: each user manages only their own servers behind the gateway; platform servers stay invisible", async () => {
+  const f = await accounts();
+  const up = mock();
+  expect((await f.root("/mcp/servers/platform-only", "PUT", body(up, { bearer: TOKEN }))).status).toBe(201);
+  const mine = await f.alice("/mcp/servers/mine", "PUT", body(up, { bearer: up.accessToken }));
+  expect(mine.status).toBe(201);
+  expect(await mine.text()).not.toContain(up.accessToken);
+  const aliceView = await (await f.alice("/mcp/servers")).json() as { servers: Array<{ serverId: string }> };
+  expect(aliceView.servers.map(s => s.serverId)).toEqual(["mine"]);
+  expect(await (await f.bob("/mcp/servers")).json()).toEqual({ servers: [] });
+  expect(await (await f.bob("/mcp/available")).json()).toEqual({ servers: [] });
+  expect((await f.bob("/mcp/servers/mine/test", "POST")).status).toBe(404);
+  expect((await f.bob("/mcp/servers/mine", "DELETE")).status).toBe(404);
+  expect((await f.bob("/mcp/servers/platform-only", "DELETE")).status).toBe(404);
+  expect((await f.alice("/mcp/servers/platform-only/credential", "POST", { clear: true })).status).toBe(404);
+  const rootView = await (await f.root("/mcp/servers")).json() as { servers: Array<{ serverId: string }> };
+  expect(rootView.servers.map(s => s.serverId)).toEqual(["platform-only"]);
+  // the proxy path works end to end for test, oauth and write acknowledgement
+  expect((await (await f.alice("/mcp/servers/mine/test", "POST")).json() as { ok: boolean }).ok).toBe(true);
+  expect((await f.alice("/mcp/servers/mine", "PUT", body(up, { readOnly: false }))).status).toBe(409);
+  expect((await f.alice("/mcp/servers/mine", "PUT", body(up, { readOnly: false, acknowledged: ["write"] }))).status).toBe(200);
+  expect((await f.alice("/mcp/servers/mine", "DELETE")).status).toBe(204);
+});
+
+test("account workers: a cookie user never reaches the root's platform MCP routes", async () => {
+  const f = await accounts();
+  const up = mock();
+  await f.root("/mcp/servers/platform-only", "PUT", body(up));
+  // Without the operator bearer a cookie is served by the worker, never by the root handler.
+  const viaCookie = await f.alice("/mcp/servers");
+  expect((await viaCookie.json() as { servers: unknown[] }).servers).toEqual([]);
+  // A user cannot mutate platform servers by id either.
+  expect((await f.alice("/mcp/servers/platform-only", "DELETE")).status).toBe(404);
+  expect(readSettings(f.paths).mcpServers.map(s => s.serverId)).toEqual(["platform-only"]);
+  // No credentials at all is unauthorized.
+  expect((await fetch(f.parent.origin + "/api/admin/v1/mcp/servers")).status).toBe(401);
+  // An agent in a user's account cannot mount a server that only exists on the platform.
+  const attempt = await f.alice("/agents", "POST", { displayName: "A", modelId: "self:model", mcpServers: ["platform-only"], acknowledged: ["mcpServers+:platform-only"] });
+  expect(attempt.status).toBe(400);
+  expect(await attempt.json()).toMatchObject({ code: "mcp_server_unknown" });
+});
+
+test("mount host is owner-scoped: a platform-only id is not mounted for a user-owned agent, the user's own server is, with the user's credential", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-scope-")));
+  cleanups.push(() => removeAccountTestRoot(root));
+  const platform = resolvePaths(join(root, "platform"));
+  mkdirSync(platform.root, { recursive: true });
+  const operatorUp = mock({ accessToken: "operator-upstream-token" });
+  const userUp = mock({ accessToken: "user-upstream-token" });
+  const userId = "11111111-1111-4111-8111-111111111111";
+  const otherId = "22222222-2222-4222-8222-222222222222";
+  const now = new Date().toISOString();
+  const entry = (serverId: string, url: string) => ({ serverId, label: serverId, url, transport: "streamable-http" as const, auth: { kind: "bearer" as const }, readOnly: true, createdAt: now });
+  writeSettings(platform, { mcpServers: [entry("platform-only", operatorUp.url), entry("shared-id", operatorUp.url)] });
+  const platformStore = CredentialStore.open(platform.credentialsFile);
+  platformStore.putMcpCredential("platform-only", { kind: "bearer", accessToken: operatorUp.accessToken });
+  platformStore.putMcpCredential("shared-id", { kind: "bearer", accessToken: operatorUp.accessToken });
+  const tenant = prepareAccountTenant(platform, userId).paths;
+  writeSettings(tenant, { mcpServers: [entry("mine", userUp.url), entry("shared-id", userUp.url)] });
+  const tenantStore = CredentialStore.open(tenant.credentialsFile);
+  tenantStore.putMcpCredential("mine", { kind: "bearer", accessToken: userUp.accessToken });
+  tenantStore.putMcpCredential("shared-id", { kind: "bearer", accessToken: userUp.accessToken });
+  prepareAccountTenant(platform, otherId);
+  const host = createMcpMountHost({ paths: platform, credentials: platformStore, audit: () => {} });
+  cleanups.push(() => host.close());
+  const confirmation = { request: async () => "denied" as never };
+  // an id that exists only on the platform is not mounted for the user's agent
+  expect(await host.prepare({ runRef: "r1", serverIds: ["platform-only"], confirmation, ownerAccountId: userId })).toBeNull();
+  // another user cannot see the first user's server
+  expect(await host.prepare({ runRef: "r2", serverIds: ["mine"], confirmation, ownerAccountId: otherId })).toBeNull();
+  // a malformed owner fails closed
+  await expect(host.prepare({ runRef: "r3", serverIds: ["mine"], confirmation, ownerAccountId: "../x" })).rejects.toThrow();
+  // the user's own servers mount, using the tenant's credential
+  const lease = await host.prepare({ runRef: "r4", serverIds: ["mine", "platform-only", "shared-id"], confirmation, ownerAccountId: userId });
+  expect(lease!.grant.servers.map(s => s.serverId).sort()).toEqual(["mine", "shared-id"]);
+  const rpc = (method: string, params: unknown = {}) => fetch(lease!.grant.url, {
+    method: "POST", headers: { authorization: `Bearer ${lease!.grant.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  }).then(r => r.json()) as Promise<{ result?: { tools?: Array<{ name: string }> } }>;
+  const listed = await rpc("tools/list");
+  expect(listed.result!.tools!.map(t => t.name)).toEqual(expect.arrayContaining(["mine__get_quote", "shared-id__get_quote"]));
+  expect(operatorUp.calls.some(c => c.tool !== undefined || c.rpc === "tools/list")).toBe(false);
+  expect(userUp.rpcCalls("tools/list").length).toBeGreaterThan(0);
+  expect(userUp.calls.every(c => c.status !== 401)).toBe(true);
+  await lease!.close();
+  // the platform owner still resolves from the platform settings and credential
+  const platformLease = await host.prepare({ runRef: "r5", serverIds: ["platform-only", "mine"], confirmation, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID });
+  expect(platformLease!.grant.servers.map(s => s.serverId)).toEqual(["platform-only"]);
+  await platformLease!.close();
+});

@@ -124,6 +124,11 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
   return { items, forbidden };
 }
 
+/** The `mcpServers` items of a change to one id list (create passes an empty `before`). */
+export function mcpServerChangeItems(before: readonly string[], after: readonly string[]): AgentChangeItem[] {
+  return setItems("mcpServers", before, after, id => id);
+}
+
 export function confirmationKeys(items: readonly AgentChangeItem[]): string[] {
   return items.filter(item => item.tier === "confirm").map(item => item.key);
 }
