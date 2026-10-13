@@ -1,11 +1,14 @@
 import { pluginAwarenessSchema } from "../../skills/plugin-skills.ts";
 import { z } from "zod";
 import { agentCreateObjectSchema } from "../../domain.ts";
+import { MCP_SERVER_ID_PATTERN } from "../../config/settings.ts";
 import { connectedAccountAwarenessSchema } from "./account-awareness.ts";
 
 export const SCHEDULE_OPERATIONS = ["schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const;
 export type ScheduleOperation = (typeof SCHEDULE_OPERATIONS)[number];
-export type SelfOperation = "describe" | "update_config" | ScheduleOperation;
+export const MCP_OPERATIONS = ["mcp_list", "mcp_tools"] as const;
+export type McpOperation = (typeof MCP_OPERATIONS)[number];
+export type SelfOperation = "describe" | "update_config" | ScheduleOperation | McpOperation;
 export interface SelfExecutionPort {
   invoke(operation: SelfOperation, args: Record<string, unknown>, context: {
     signal: AbortSignal; deadlineAt: number | null;
@@ -14,7 +17,7 @@ export interface SelfExecutionPort {
 
 export const SELF_ERROR_CODES = [
   "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable",
-  "self_unavailable", "self_schedule_limit", "self_cancelled", "self_timed_out", "self_failed",
+  "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
 ] as const;
 export type SelfErrorCode = (typeof SELF_ERROR_CODES)[number];
 
@@ -25,9 +28,9 @@ export class SelfExecutionError extends Error {
 
 export const selfDescribeArgsSchema = z.object({}).strict();
 /** Only these Agent fields may be changed by the Agent itself; every other key is rejected. */
-export const SELF_CONFIG_KEYS = ["displayName", "serviceProfile", "instructions", "modelId", "thinkingEffort", "knowloomKbs"] as const;
+export const SELF_CONFIG_KEYS = ["displayName", "serviceProfile", "instructions", "modelId", "thinkingEffort", "knowloomKbs", "mcpServers"] as const;
 export const selfConfigPatchSchema = agentCreateObjectSchema
-  .pick({ displayName: true, serviceProfile: true, instructions: true, modelId: true, thinkingEffort: true, knowloomKbs: true })
+  .pick({ displayName: true, serviceProfile: true, instructions: true, modelId: true, thinkingEffort: true, knowloomKbs: true, mcpServers: true })
   .partial().strict()
   .refine(value => Object.values(value).some(entry => entry !== undefined), "empty_patch");
 export const selfUpdateConfigArgsSchema = z.object({
@@ -51,6 +54,7 @@ export const scheduleUpdateArgsSchema = z.object({
 }).strict();
 export const scheduleRevisionArgsSchema = z.object({ schedule_id: scheduleId, expected_revision: expectedRevision }).strict();
 export const scheduleHistoryArgsSchema = z.object({ schedule_id: scheduleId, limit: z.number().int().min(1).max(20).optional() }).strict();
+export const mcpToolsArgsSchema = z.object({ server_id: z.string().regex(MCP_SERVER_ID_PATTERN) }).strict();
 export const selfInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("schedule_create"), args: scheduleCreateArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_list"), args: z.object({}).strict() }).strict(),
@@ -59,6 +63,8 @@ export const selfInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("schedule_resume"), args: scheduleRevisionArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_delete"), args: scheduleRevisionArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_history"), args: scheduleHistoryArgsSchema }).strict(),
+  z.object({ operation: z.literal("mcp_list"), args: selfDescribeArgsSchema }).strict(),
+  z.object({ operation: z.literal("mcp_tools"), args: mcpToolsArgsSchema }).strict(),
   z.object({ operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
   z.object({ operation: z.literal("update_config"), args: selfUpdateConfigArgsSchema }).strict(),
 ]);
@@ -76,11 +82,25 @@ export const selfDescribeResultSchema = z.object({
   skills: z.object({ enabled: z.array(short).max(256), default_provider: z.boolean().nullable() }).strict(),
   connected_accounts: connectedAccountAwarenessSchema.optional(),
   plugins: pluginAwarenessSchema.optional(),
-  resources: z.object({ knowledge_bases: z.number().int().min(0), knowledge_attached: z.boolean(), machines_available: z.boolean() }).strict(),
+  resources: z.object({
+    knowledge_bases: z.number().int().min(0), knowledge_attached: z.boolean(), machines_available: z.boolean(),
+    /** MCP servers in the owner's scope (knowledge-profile servers excluded); `mounted` = mounted on this Agent. Owner runs only. */
+    mcp_servers: z.array(z.object({ id: short, label: short, read_only: z.boolean(), mounted: z.boolean() }).strict()).max(32).optional(),
+  }).strict(),
   source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a"]) }).strict(),
   available_operations: z.array(short).max(64),
   unavailable: z.array(z.object({ op: short, code: z.enum(SELF_ERROR_CODES) }).strict()).max(64),
 }).strict().refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= SELF_RESULT_MAX_BYTES, "self_result_too_large");
+export const mcpListResultSchema = z.object({
+  servers: z.array(z.object({ id: short, label: short, read_only: z.boolean(), credential_configured: z.boolean(), mounted: z.boolean() }).strict()).max(32),
+}).strict();
+export const MCP_TOOLS_RESULT_MAX = 80;
+export const mcpToolsResultSchema = z.object({
+  server: z.object({ id: short, label: short, read_only: z.boolean() }).strict(),
+  /** read: runs freely; write: held for the user's DingTalk confirmation; denied: hidden, cannot be called. */
+  tools: z.array(z.object({ name: short, tier: z.enum(["read", "write", "denied"]), description: z.string().max(200) }).strict()).max(MCP_TOOLS_RESULT_MAX),
+  truncated: z.boolean(),
+}).strict();
 const selfUpdateConfigAppliedSchema = z.object({
   agent_revision: z.number().int().min(1),
   effective: z.literal("future_run"),
@@ -115,7 +135,7 @@ export const scheduleResultSchemas = {
   schedule_create: scheduleCreateResultSchema, schedule_list: scheduleListResultSchema, schedule_update: scheduleStateResultSchema, schedule_pause: scheduleStateResultSchema,
   schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
 } as const;
-export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema]);
+export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
 export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;

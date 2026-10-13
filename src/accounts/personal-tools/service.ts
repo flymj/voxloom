@@ -65,10 +65,11 @@ import { MachineExecutionError, type MachineExecutionPort } from "../machine-pro
 import { describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
+import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
 import { SelfApprovalError, SelfApprovals, type FrozenSelfChange } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
-import { SCHEDULE_OPERATIONS } from "./self-protocol.ts";
+import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
 import { invokeAgentSkills, isSkillsPending, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-protocol.ts";
 import { A2aCallAdapter } from "./a2a-client.ts";
@@ -675,6 +676,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #implementedSelfOperations(): ReadonlySet<string> {
     const ops = new Set<string>(["describe", ...SCHEDULE_OPERATIONS]);
     if (this.#updateAgent !== undefined) ops.add("update_config");
+    if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
     return ops;
   }
@@ -1492,7 +1494,7 @@ export class PersonalToolsService implements PersonalHttpService {
           return await this.#machines!(tracked.userId).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
-        self: { invoke: async (operation, args) => {
+        self: { invoke: async (operation, args, context) => {
           const live = () => this.#store.readRequest(tracked.userId, tracked.requestId);
           const usable = () => this.#selfUsable(tracked);
           const execution = this.#execution;
@@ -1533,13 +1535,27 @@ export class PersonalToolsService implements PersonalHttpService {
               throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
             }
           }
+          if ((MCP_OPERATIONS as readonly string[]).includes(operation)) {
+            if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
+            try {
+              return await runMcpOperation({ host: execution?.mcp, request: live(), userId: tracked.userId, operation: operation as McpOperation, args,
+                mountedIds: tracked.self.mcpServerIds ?? [], signal: context.signal });
+            } catch (error) { throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed"); }
+          }
           if (!(await usable())) throw new SelfExecutionError("self_unavailable");
           if (operation !== "describe" || tracked.self === null) throw new SelfExecutionError("self_unavailable");
           const request = live();
           const owned = request.agent.ownerAccountId === tracked.userId;
           const sourceProvider = request.source.provider;
+          let mcpServers: SelfContextInput["mcpServers"];
+          if (owned && execution?.mcp !== undefined) {
+            try {
+              const mounted = new Set(tracked.self.mcpServerIds ?? []);
+              mcpServers = execution.mcp.list(request.agent.ownerAccountId).slice(0, 32).map(server => ({ id: server.serverId, label: server.label, readOnly: server.readOnly, mounted: mounted.has(server.serverId) }));
+            } catch { /* the owner scope is unreadable: describe stays without the MCP list */ }
+          }
           return describeSelf({
-            ...tracked.self, owned, sourceProvider,
+            ...tracked.self, owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
             connectedAccounts: accountAwareness(),plugins:this.#runPluginAwareness(tracked),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
@@ -2311,7 +2327,12 @@ export class PersonalToolsService implements PersonalHttpService {
    * the model gets is fixed host text: no approval id, no token, and no path from the model to approve.
    */
   #proposeSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange): SelfAwaitingApproval {
-    const approval = this.#selfApprovals.create({ userId: tracked.userId, requestId: tracked.requestId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, change });
+    let labels = new Map<string, string>();
+    if (change.items.some(item => item.field === "mcpServers")) {
+      try { labels = new Map(this.#execution?.mcp?.list(request.agent.ownerAccountId).map(server => [server.serverId, server.label]) ?? []); } catch { /* ids are shown as is */ }
+    }
+    const approval = this.#selfApprovals.create({ userId: tracked.userId, requestId: tracked.requestId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId,
+      change: { ...change, items: annotateMcpApprovalItems(change.items, id => labels.get(id)) } });
     const fields = [...new Set(change.items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
     this.#note(tracked, "task.self_approval", "Agent 提议的变更会扩大它的能力，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, fields, expires_at: approval.expiresAt }, "warn");
     return { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needs_approval: fields };

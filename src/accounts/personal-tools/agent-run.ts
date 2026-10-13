@@ -202,7 +202,7 @@ export function buildPersonalAgentRun(options: {
       ...(scheduleId === undefined ? {} : { scheduleId }),
       displayName: definition.displayName, agentId: definition.agentId, revision: definition.revision, modelId,
       thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
-      knowledgeBaseCount: definition.knowloomKbs.length, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
+      knowledgeBaseCount: definition.knowloomKbs.length, mcpServerIds: definition.mcpServers, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
       sourceProvider, machinesAvailable: options.self.machinesAvailable, defaultProviderSkills,
       operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }) }),
     };

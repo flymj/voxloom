@@ -13,11 +13,12 @@ export interface SelfOperationStatus { op: string; available: boolean; code: Sel
 export const ALL_SELF_OPERATIONS = [
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
+  "mcp_list", "mcp_tools",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
 /** Never available to a run another Agent (agent_call) or an external A2A caller started. */
 const CONFIG_WRITES = new Set(["update_config", "host_skills.install", "host_skills.enable"]);
-const OWNER_ONLY = new Set(["update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
+const OWNER_ONLY = new Set(["update_config", "mcp_list", "mcp_tools", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
 
 export function selfOperationStatuses(input: {
   owned: boolean; sourceProvider: SelfSourceProvider; implemented?: ReadonlySet<string>;
@@ -43,6 +44,10 @@ export interface SelfContextInput {
   skillNames: readonly string[];
   knowledgeBaseCount: number;
   knowledgeAttached?: boolean;
+  /** Ids of the MCP servers mounted on this Agent for the run. */
+  mcpServerIds?: readonly string[];
+  /** In-scope MCP servers for the describe projection (owner runs only; filled by the host at call time). */
+  mcpServers?: readonly { id: string; label: string; readOnly: boolean; mounted: boolean }[];
   owned: boolean;
   ownerDisplayName: string | null;
   sourceProvider: SelfSourceProvider;
@@ -85,7 +90,8 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
     skills: { enabled: [...input.skillNames], default_provider: input.defaultProviderSkills },
     ...(input.connectedAccounts === undefined ? {} : { connected_accounts: input.connectedAccounts }),
     ...(input.plugins===undefined?{}:{plugins:input.plugins}),
-    resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: input.knowledgeAttached === true, machines_available: input.machinesAvailable },
+    resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: input.knowledgeAttached === true, machines_available: input.machinesAvailable,
+      ...(input.mcpServers === undefined ? {} : { mcp_servers: input.mcpServers.map(server => ({ id: server.id, label: server.label.slice(0, 400), read_only: server.readOnly, mounted: server.mounted })) }) },
     source: { provider: input.sourceProvider },
     available_operations: input.operations.filter(row => row.available).map(row => row.op),
     unavailable: input.operations.filter(row => !row.available).map(row => ({ op: row.op, code: row.code ?? "self_unavailable" })),
@@ -107,6 +113,7 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 技能：${skills.length === 0 ? "无" : skills.join("、")}。`,
     ...(input.plugins===undefined?[]:[`- 本轮插件：${JSON.stringify(input.plugins)}。插件资料独立提供，不占 Agent 自选技能。`]),
     `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
+    ...(input.mcpServerIds === undefined ? [] : [`- MCP 服务：已挂载 ${input.mcpServerIds.length} 个${available.includes("mcp_list") ? "；agent_self.mcp_list 列出所有者范围内可挂载的服务，mcp_tools 查看某服务工具的分级（只读 / 写操作需确认 / 已禁用）。新增挂载只能通过 update_config 提议并由所有者批准" : ""}。`]),
     `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider]}`,
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(input.sourceProvider === "routine" && input.scheduleId !== undefined ? [`- 本次运行由定时任务 ${input.scheduleId} 触发；定时触发的运行不能修改自己或管理定时任务。`] : []),

@@ -1,6 +1,6 @@
 import { inProcess } from "@aerie/agent-core";
 import {
-  SCHEDULE_OPERATIONS, SELF_ERROR_CODES, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
+  MCP_OPERATIONS, SCHEDULE_OPERATIONS, SELF_ERROR_CODES, mcpListResultSchema, mcpToolsResultSchema, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
   type SelfErrorCode, type SelfOperation,
 } from "../accounts/personal-tools/self-protocol.ts";
 
@@ -16,6 +16,9 @@ const messages: Record<SelfErrorCode, string> = {
   self_model_unavailable: "所选模型当前不可用。",
   self_unavailable: "自我管理在本次运行中不可用。",
   self_schedule_limit: "定时任务数量已达上限（20 个），请先删除不用的。",
+  self_mcp_server_unknown: "该 MCP 服务不在所有者的范围内。",
+  self_mcp_not_authenticated: "该 MCP 服务尚未配置凭据，请所有者先在 Console 中完成认证。",
+  self_mcp_upstream_unavailable: "该 MCP 服务暂时无法访问，稍后再试。",
   self_cancelled: "自我管理操作已取消。",
   self_timed_out: "自我管理操作超时。",
   self_failed: "自我管理操作失败。",
@@ -47,7 +50,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS] }],
   };
 }
 
@@ -60,7 +63,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", properties: {}, additionalProperties: false },
       },
       update_config: {
-        description: "修改你自己的配置（仅所有者、仅交互式任务可用）。先调用 describe 获取当前版本，把它作为 expected_revision 传入；patch 只能包含 displayName、serviceProfile、instructions、modelId、thinkingEffort、knowloomKbs 中的字段，至少一个。修改只对之后的新运行生效，不影响当前这次运行。会扩大能力的变更（更换模型、提高思考强度、新增知识库）不会立即写入：返回 status=awaiting_user_approval，由所有者在任务页确认，确认前不要声称已生效。其余变更返回新的 agent_revision 与 changed；原样转述给用户。",
+        description: "修改你自己的配置（仅所有者、仅交互式任务可用）。先调用 describe 获取当前版本，把它作为 expected_revision 传入；patch 只能包含 displayName、serviceProfile、instructions、modelId、thinkingEffort、knowloomKbs、mcpServers 中的字段，至少一个。修改只对之后的新运行生效，不影响当前这次运行。会扩大能力的变更（更换模型、提高思考强度、新增知识库、新增挂载 MCP 服务）不会立即写入：返回 status=awaiting_user_approval，由所有者在任务页确认，确认前不要声称已生效。其余变更返回新的 agent_revision 与 changed；原样转述给用户。",
         parameters: {
           type: "object", additionalProperties: false, required: ["expected_revision", "patch"],
           properties: {
@@ -74,6 +77,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
                 modelId: { type: "string", minLength: 1, maxLength: 200 },
                 thinkingEffort: { enum: ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null] },
                 knowloomKbs: { type: "array", maxItems: 16, items: { type: "string" } },
+                mcpServers: { type: "array", maxItems: 16, items: { type: "string" }, description: "完整的目标挂载列表（用 mcp_list 取得 id）；新增项只会生成给所有者的批准请求，移除项直接生效。" },
               },
             },
           },
@@ -95,6 +99,14 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       schedule_resume: { description: "恢复已暂停的定时任务，并重新计算下次运行时间。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_delete: { description: "删除定时任务。expected_revision 来自 schedule_list；删除前先向用户确认。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_history: { description: "查看定时任务最近的运行记录（最多 20 条）：每次是已创建任务还是被跳过及原因。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id"], properties: { schedule_id: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 20 } } } },
+      mcp_list: {
+        description: "列出所有者范围内可用的 MCP 服务：id、名称、是否只读（read_only）、是否已配置凭据（credential_configured）、是否已挂载在你身上（mounted）。不接受任何参数，不返回凭据或地址。挂载到你身上的服务才能在运行中使用；要新增挂载，用 update_config 的 mcpServers 提议，由所有者批准。",
+        parameters: { type: "object", properties: {}, additionalProperties: false },
+      },
+      mcp_tools: {
+        description: "查看一个 MCP 服务（server_id 取自 mcp_list）的工具及分级：read（直接调用）、write（调用前暂停，等用户在钉钉回复「确认 CODE」，可能被拒绝或超时）、denied（被隐藏，无法调用）。只含名称、分级和简短说明。上游不可用时返回固定错误码。",
+        parameters: { type: "object", additionalProperties: false, required: ["server_id"], properties: { server_id: { type: "string", minLength: 1, maxLength: 64 } } },
+      },
     },
     async invoke(context, operation, args) {
       if (context.signal.aborted) throw refusal("self_cancelled");
@@ -116,7 +128,9 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         const result = await options.invoke(record.runRef, invocation.data.operation, invocation.data.args, { signal: context.signal, deadlineAt: record.deadlineAt });
         if (context.signal.aborted || record.cancelled) throw refusal("self_cancelled");
         const resultSchema = invocation.data.operation === "describe" ? selfDescribeResultSchema
-          : invocation.data.operation === "update_config" ? selfUpdateConfigResultSchema : scheduleResultSchemas[invocation.data.operation];
+          : invocation.data.operation === "update_config" ? selfUpdateConfigResultSchema
+          : invocation.data.operation === "mcp_list" ? mcpListResultSchema
+          : invocation.data.operation === "mcp_tools" ? mcpToolsResultSchema : scheduleResultSchemas[invocation.data.operation];
         const safe = resultSchema.safeParse(result);
         if (!safe.success) throw refusal("self_failed");
         return safe.data;

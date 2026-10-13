@@ -22,10 +22,20 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 仅当 describe 的 `available_operations` 里有 `update_config` 时可用（只有所有者、且是交互式任务）。
 
 1. 先调用 `agent_self.describe`，取 `agent.latest_revision`（如果有）否则取 `agent.revision`，作为 `expected_revision`。
-2. 调用 `agent_self.update_config`，参数 `{ expected_revision, patch }`。`patch` 只允许这些键：`displayName`、`serviceProfile`、`instructions`、`modelId`、`thinkingEffort`、`knowloomKbs`，至少一个；其他任何键（包括 `mcpServers`、`workspaceDirectories`）都会被拒绝（`self_invalid_input`），不要尝试；挂载 MCP 服务只能由用户用 `voxloom agent update --mcp-server` 并确认（`--ack mcpServers+:<id>`）。
+2. 调用 `agent_self.update_config`，参数 `{ expected_revision, patch }`。`patch` 只允许这些键：`displayName`、`serviceProfile`、`instructions`、`modelId`、`thinkingEffort`、`knowloomKbs`、`mcpServers`，至少一个；其他任何键（包括 `workspaceDirectories`）都会被拒绝（`self_invalid_input`），不要尝试。`mcpServers` 的用法见下面“发现并申请挂载 MCP 服务”。
 3. 成功会返回 `agent_revision` 和 `changed`。把这两项原样告诉用户，并说明：修改只对之后的新运行生效，当前这次运行不变。
 4. 修改 `instructions` 或 `modelId` 这类影响大的项之前，先向用户确认具体内容。拒绝时按下面的表转告。
-5. 扩大能力的修改（换模型、提高思考强度、新增知识库）不会直接写入：工具返回 `status: "awaiting_user_approval"` 和 `needs_approval`（需要确认的字段）。这时什么都还没改。如实告诉用户：这项修改需要他本人批准，批准后才生效，10 分钟内有效：可以在 Console「我的任务」里这个任务的「待确认」中批准；如果任务是在 Web 工作台的私有任务会话里运行的，对话里会出现确认卡片，直接点「批准」或「拒绝」即可；你无法替他批准，也不要重复提交同一修改。改名称、服务介绍、指令这类不扩大能力的修改仍然直接生效。
+5. 扩大能力的修改（换模型、提高思考强度、新增知识库、新增挂载 MCP 服务）不会直接写入：工具返回 `status: "awaiting_user_approval"` 和 `needs_approval`（需要确认的字段）。这时什么都还没改。如实告诉用户：这项修改需要他本人批准，批准后才生效，10 分钟内有效：可以在 Console「我的任务」里这个任务的「待确认」中批准；如果任务是在 Web 工作台的私有任务会话里运行的，对话里会出现确认卡片，直接点「批准」或「拒绝」即可；你无法替他批准，也不要重复提交同一修改。改名称、服务介绍、指令这类不扩大能力的修改仍然直接生效。
+
+## 发现并申请挂载 MCP 服务（mcp_list / mcp_tools）
+
+仅当 `available_operations` 里有 `mcp_list`、`mcp_tools` 时可用（只有所有者可用）。范围是你的所有者自己配置的 MCP 服务，不是调用者的，也不含知识库来源；返回里没有地址或凭据，也不要向用户索要。
+
+1. `agent_self.mcp_list`（无参数）：列出可用服务的 `id`、`label`、`read_only`、`credential_configured`（尚未配置凭据的服务不能用，请用户先到 Console「MCP 服务」或「我的 MCP」完成认证）、`mounted`（是否已挂载在你身上）。`describe` 的 `resources.mcp_servers` 给出同样的概览。
+2. `agent_self.mcp_tools`（`{ server_id }`，取自 mcp_list）：列出该服务的工具及分级：`read` 直接调用；`write` 调用前会暂停，等用户在钉钉回复「确认 CODE」，用户可能拒绝或超时，此时调用失败，不要重试或绕过；`denied` 被隐藏，无法调用。按此向用户说明某项能做什么、哪些需要他确认。上游暂时不可用时返回 `self_mcp_upstream_unavailable`，未配置凭据返回 `self_mcp_not_authenticated`，不在范围内的 id 返回 `self_mcp_server_unknown`。
+3. 只有已挂载的服务才能在运行中调用，工具名是 `<serverId>__<工具名>`，清单也写在本次运行的「MCP SERVERS」说明里；不要调用没有列出的工具。
+4. 要新增挂载：先向用户确认，再按“修改自己的配置”的步骤调用 `update_config`，`patch.mcpServers` 给完整的目标列表（已挂载的加上新增的 id）。新增永远不会直接写入：返回 `awaiting_user_approval`，所有者批准后才对之后的新运行生效；批准不改变写操作工具仍需每次调用确认。你不能替他批准，也不要重复提交。id 必须来自 mcp_list，未知 id 会被拒绝（`self_invalid_input`）。
+5. 要取消挂载：同样用 `update_config` 提交去掉该 id 的完整列表，会直接生效（对之后的新运行）。
 
 ## 管理自己的技能（host_skills）
 
@@ -71,6 +81,9 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `self_stale_revision` | Agent 在此期间被更新 | 配置已被更新；先重新调用 describe 看最新版本，再向用户确认后重试。 |
 | `self_model_unavailable` | 所选模型当前不可用 | 该模型现在不可用；请用户换一个可用的模型。 |
 | `self_schedule_limit` | 定时任务已达 20 个上限 | 先删除不用的定时任务再创建。 |
+| `self_mcp_server_unknown` | 该 MCP 服务不在所有者的范围内 | 没有这个服务；用 mcp_list 看可用的，或请所有者先在 Console 配置。 |
+| `self_mcp_not_authenticated` | 服务尚未配置凭据 | 该服务还没有认证；请所有者到 Console「MCP 服务」或「我的 MCP」完成认证。 |
+| `self_mcp_upstream_unavailable` | 服务暂时无法访问 | 服务现在连不上，稍后再试；不要尝试用其他途径访问。 |
 | `self_unavailable` | 此部署或此次运行未开放该能力 | 当前环境没有开放这项能力；不要绕过，也不要尝试用其他工具达成同样的修改。 |
 
 遇到上述任一代码，用上面的意思如实转告，不要重试同一个被拒绝的操作，不要尝试通过其他途径绕过限制。

@@ -331,6 +331,22 @@ export function classifyTool(
   return { allowed, confirm, ...(readOnlyHint === undefined ? {} : { readOnlyHint }) };
 }
 
+/** read: runs freely; write: held for the user's confirmation on a writable server; denied: hidden and refused. */
+export type McpToolTier = "read" | "write" | "denied";
+
+/**
+ * The run-time tier of one tool, matching what the mount proxy shows: excluded by allow/deny, or write-tier on a read-only
+ * server, is `denied` (not listed, not callable); write-tier on a writable server is `write`; everything else `read`.
+ */
+export function mcpToolTier(
+  config: Pick<McpServerConfig, "readOnly" | "tools">,
+  tool: { name: string; annotations?: Record<string, unknown> | undefined },
+): McpToolTier {
+  const verdict = classifyTool(config, tool);
+  if (!verdict.allowed || (config.readOnly && verdict.confirm)) return "denied";
+  return verdict.confirm ? "write" : "read";
+}
+
 /** Resolve (and cache) the token endpoint from the configured hints / discovery. */
 function tokenEndpointResolver(config: McpServerConfig, options: McpServiceOptions): () => Promise<string | undefined> {
   let cached: Promise<string | undefined> | null = null;

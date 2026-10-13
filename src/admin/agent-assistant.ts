@@ -16,12 +16,14 @@ const HISTORY_ECHO = 2_000;
 const MAX_MODELS = 80;
 const MAX_KBS = 100;
 const MAX_SKILLS = 64;
+const MAX_MCP = 32;
 
 export const ASSISTANT_PARSE_FAILURE_REPLY = "没能生成有效的修改建议，请换个说法再试。";
 
 export interface AssistantMessage { role: "user" | "assistant"; text: string }
 export interface AssistantModelChoice { id: string; label: string }
 export interface AssistantKnowledgeBase { ref: string; name: string; label: string; docs: number; queryable: boolean }
+export interface AssistantMcpServer { serverId: string; label: string; readOnly: boolean; credentialConfigured: boolean }
 export interface AssistantSkillChoice { name: string; digest: string; description: string }
 
 export interface AssistantContext {
@@ -30,6 +32,8 @@ export interface AssistantContext {
   /** null when the visible list could not be read; refs are then left to the write-time checks. */
   knowledgeBases: readonly AssistantKnowledgeBase[] | null;
   skills: readonly AssistantSkillChoice[];
+  /** MCP servers configured in the editing scope (knowledge-profile servers excluded). */
+  mcpServers?: readonly AssistantMcpServer[];
 }
 
 export interface AssistantProposal {
@@ -70,7 +74,7 @@ patch 可用字段（${ASSISTANT_FIELDS.join("、")}）：
 - discloseKnowledgeSources / discloseCodePaths / a2aPublished: boolean
 - pzoneAccess: "off"|"registered"|"public"
 - workspaceDirectories: [{kind: "home"|"path", path: 绝对路径（home 为空字符串）, access: "read_write"|"read_only", isDefault: boolean}]，完整的目标列表，最多 16 项，必须保留一个 home 项且恰有一个默认目录；新增目录或放宽为读写需用户确认
-- mcpServers: string[]，完整的目标列表，最多 16 个且不重复，每项必须是已在宿主配置的 MCP 服务 id；新增挂载需用户确认
+- mcpServers: string[]，完整的目标列表，最多 16 个且不重复，每项必须取 context.availableMcpServers 的 id（已在宿主配置的 MCP 服务；readOnly 为 false 的服务可执行写操作，写操作仍需用户在钉钉逐次确认；credentialConfigured 为 false 的服务尚未配置凭据，需提醒用户先在 Console「MCP 服务」/「我的 MCP」完成）。你可以建议新增或移除挂载，但新增挂载需用户确认
 
 不能通过这里修改（${FORBIDDEN_AGENT_FIELDS.join("、")}）：Agent 类型（kind）、QCA 标识、A2A 连接地址与认证、A2A 令牌、启用/停用。用户需要时请告诉他到现有的 Agent 编辑器里修改，不要放进 patch。
 
@@ -101,6 +105,7 @@ export function buildAssistantMessage(context: AssistantContext, history: readon
       availableModels: context.models.slice(0, MAX_MODELS).map(model => ({ id: model.id, label: model.label })),
       visibleKnowledgeBases: context.knowledgeBases === null ? "unavailable"
         : context.knowledgeBases.slice(0, MAX_KBS).map(kb => ({ ref: kb.ref, name: clip(kb.name, 80), source: kb.label, docs: kb.docs, queryable: kb.queryable })),
+      availableMcpServers: (context.mcpServers ?? []).slice(0, MAX_MCP).map(server => ({ id: server.serverId, label: clip(server.label, 80), readOnly: server.readOnly, credentialConfigured: server.credentialConfigured })),
       installedSkills: context.skills.slice(0, MAX_SKILLS).map(skill => ({ name: skill.name, digest: skill.digest, description: clip(skill.description, 160) })),
     },
     recentMessages: history.slice(-ASSISTANT_MAX_HISTORY).map(item => ({ role: item.role, text: clip(item.text, HISTORY_ECHO) })),

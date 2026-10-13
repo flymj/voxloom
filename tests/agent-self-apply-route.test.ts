@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 
 const roots: string[] = [];
 const stops: Array<() => Promise<void>> = [];
@@ -34,7 +35,7 @@ async function setup() {
       return (db.query("SELECT action,detail_json FROM audit WHERE entity_type='agent' ORDER BY created_at,rowid").all() as any[]).map(row => ({ action: row.action, detail: JSON.parse(row.detail_json) }));
     } finally { db.close(); }
   };
-  return { call, agent: created.body as { agentId: string; revision: number }, audit };
+  return { call, agent: created.body as { agentId: string; revision: number }, audit, paths };
 }
 const ACTOR = "11111111-1111-4111-8111-111111111111";
 
@@ -82,4 +83,27 @@ test("a moved revision fails closed even with the frozen acknowledgement; fields
   expect(forbidden.status).toBe(400);
   expect(forbidden.body.code).toBe("assistant_field_not_allowed");
   expect((await call("GET", `/${forbidden.status === 400 ? agent.agentId : ""}/revisions`)).body.revisions).toHaveLength(2);
+});
+
+test("mcpServers: an addition is refused without the frozen key and an unknown id before any confirmation; a removal writes directly", async () => {
+  const { call, agent, audit, paths } = await setup();
+  writeSettings(paths, { mcpServers: [{ serverId: "quotes", label: "Quotes", url: "https://mcp.example.test/mcp", transport: "streamable-http", auth: { kind: "none" }, readOnly: true, createdAt: new Date().toISOString() }] });
+  const url = `/${agent.agentId}/self-apply`;
+  const unknown = await call("POST", url, { expectedRevision: agent.revision, patch: { mcpServers: ["ghost"] }, acknowledged: ["mcpServers+:ghost"], actor: ACTOR });
+  expect(unknown.status).toBe(400);
+  expect(unknown.body.code).toBe("mcp_server_unknown");
+  const blocked = await call("POST", url, { expectedRevision: agent.revision, patch: { mcpServers: ["quotes"] }, actor: ACTOR });
+  expect(blocked.status).toBe(409);
+  expect(blocked.body.code).toBe("confirmation_required");
+  expect(blocked.body.items).toEqual([expect.objectContaining({ key: "mcpServers+:quotes", tier: "confirm" })]);
+  expect(audit()).toEqual([]);
+  const applied = await call("POST", url, { expectedRevision: agent.revision, patch: { mcpServers: ["quotes"] }, acknowledged: ["mcpServers+:quotes"], actor: ACTOR });
+  expect(applied.status).toBe(200);
+  const removed = await call("POST", url, { expectedRevision: applied.body.revision, patch: { mcpServers: [] }, actor: ACTOR });
+  expect(removed.status).toBe(200);
+  expect(removed.body.items).toEqual([expect.objectContaining({ key: "mcpServers-:quotes", tier: "direct" })]);
+  expect(audit().map(row => row.detail.source)).toEqual(["self", "self"]);
+  // The workspace scope still cannot be widened by the Agent itself.
+  const fs = await call("POST", url, { expectedRevision: removed.body.revision, patch: { workspaceDirectories: [] }, actor: ACTOR });
+  expect(fs.status).toBe(400);
 });

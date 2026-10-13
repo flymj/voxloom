@@ -57,7 +57,7 @@ const create = (marker: string): Step => ({ tool: "personal", args: { actionId: 
 
 /** Fake upstream model provider (the real LLM proxy forwards to it with the admin-only key). */
 function fakeUpstream(scripts: Record<string, Step[]>) {
-  const log = { auth: [] as string[], requests: 0, toolNames: new Set<string>(), toolResults: [] as string[], knowledgeServerId: "" };
+  const log = { auth: [] as string[], requests: 0, toolNames: new Set<string>(), toolResults: [] as string[], knowledgeServerId: "", lastMessages: "" };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -67,6 +67,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
       log.requests += 1;
       const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
       const text = JSON.stringify(body.messages);
+      log.lastMessages = text;
       const messageTexts = body.messages.map(message => JSON.stringify(message));
       const markerIndex = body.messages.findLastIndex((message, i) => message.role === "user" && Object.keys(scripts).some(marker => messageTexts[i]!.includes(marker)));
       const marker = markerIndex < 0 ? undefined : Object.keys(scripts).find(marker => messageTexts[markerIndex]!.includes(marker));
@@ -1453,7 +1454,7 @@ describe("cancelled executor execution closure",()=>{
     const order: Step = { tool: "named", match: /quotes__submit_order/u, args: () => ({ symbol: "AAPL", quantity: 1 }) };
     const lateHost = (make: (p: ReturnType<typeof resolvePaths>) => import("../src/mcp/mount-host.ts").McpMountHost) => {
       let real: import("../src/mcp/mount-host.ts").McpMountHost | null = null;
-      return { prepare: (input: Parameters<import("../src/mcp/mount-host.ts").McpMountHost["prepare"]>[0]) => real!.prepare(input), close: async () => {}, bind: (paths: ReturnType<typeof resolvePaths>) => { real = make(paths); } };
+      return { prepare: (input: Parameters<import("../src/mcp/mount-host.ts").McpMountHost["prepare"]>[0]) => real!.prepare(input), list: (owner: string) => real!.list(owner), tools: (owner: string, serverId: string, signal?: AbortSignal) => real!.tools(owner, serverId, signal), close: async () => {}, bind: (paths: ReturnType<typeof resolvePaths>) => { real = make(paths); } };
     };
 
     test("a read-only mount hands the executor a grant, the Runtime gets the run-scoped upsert, and write tools never appear", async () => {
@@ -1464,8 +1465,15 @@ describe("cancelled executor execution closure",()=>{
       const task = await f.service.createTask(A, f.input("MARK-MCP-RO"));
       const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
       expect(done.status).toBe("completed");
-      const grant = f.calls.dispatchArgs[0]!.mcp as { url: string; token: string; servers: Array<{ serverId: string; label: string; readOnly: boolean }> };
-      expect(grant.servers).toEqual([{ serverId: "quotes", label: "Quotes", readOnly: true }]);
+      const grant = f.calls.dispatchArgs[0]!.mcp as { url: string; token: string; servers: Array<{ serverId: string; label: string; readOnly: boolean; tools?: Array<{ name: string; tier: string }>; more?: number }> };
+      expect(grant.servers).toEqual([{ serverId: "quotes", label: "Quotes", readOnly: true, tools: [{ name: "broken", tier: "read" }, { name: "get_quote", tier: "read" }], more: 0 }]);
+      // The run instruction the model saw lists the visible tools by tier; the write-tier tool of a read-only mount is not named.
+      const seen = f.upstream.log.lastMessages;
+      expect(seen).toContain("quotes__get_quote");
+      expect(seen).toContain("只读：quotes__broken、quotes__get_quote");
+      expect(seen).not.toContain("写操作（需钉钉确认）：");
+      expect(seen).not.toContain("quotes__submit_order");
+      expect(seen).toContain("不要尝试调用未列出的工具");
       expect(grant.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/u);
       expect(grant.token).not.toBe(m.mock.accessToken);
       expect([...f.upstream.log.toolNames].some(name => /quotes__get_quote/u.test(name))).toBe(true);
@@ -1494,6 +1502,7 @@ describe("cancelled executor execution closure",()=>{
       expect(m.mock.calls.some(call => call.tool === "submit_order")).toBe(false);
       const decided = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
       expect(decided.mcpApprovals![0]!.state).toBe("approved");
+      expect(f.upstream.log.lastMessages).toContain("写操作（需钉钉确认）：quotes__submit_order");
       const done = await f.until(id, v => ["completed", "failed"].includes(v.status));
       expect(done.status).toBe("completed");
       expect(m.mock.calls.filter(call => call.tool === "submit_order")).toHaveLength(1);

@@ -146,3 +146,17 @@ test("a rewrite of truncated instructions is never proposed", () => {
   expect(out.proposal?.patch).toEqual({ displayName: "N" });
   expect(out.proposal?.skipped).toEqual(["instructions"]);
 });
+
+test("context lists the MCP servers of the editing scope without credentials, and the prompt lets the assistant suggest mounting", () => {
+  const message = buildAssistantMessage(context({}, { mcpServers: [
+    { serverId: "quotes", label: "Quotes", readOnly: false, credentialConfigured: true },
+    { serverId: "notes", label: "Notes", readOnly: true, credentialConfigured: false },
+  ] }), [], "mount quotes");
+  const parsed = JSON.parse(message);
+  expect(parsed.context.availableMcpServers).toEqual([
+    { id: "quotes", label: "Quotes", readOnly: false, credentialConfigured: true },
+    { id: "notes", label: "Notes", readOnly: true, credentialConfigured: false },
+  ]);
+  expect(JSON.parse(buildAssistantMessage(context(), [], "x")).context.availableMcpServers).toEqual([]);
+  for (const needle of ["context.availableMcpServers", "新增挂载需用户确认", "credentialConfigured"]) expect(ASSISTANT_SYSTEM_PROMPT).toContain(needle);
+});
