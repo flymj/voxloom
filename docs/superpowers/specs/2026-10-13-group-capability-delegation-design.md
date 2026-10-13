@@ -1,209 +1,181 @@
-# 群授权能力设计
+# 群共享只读工具设计（群授权能力，修订版）
 
-日期：2026-10-13。状态：设计方案，尚未实现。
+日期：2026-10-13。状态：已修订，按 `docs/superpowers/plans/2026-10-13-group-shared-mcp-tools.md` 实施。
 
-## 1. 目标与已确认约束
+修订说明：初稿设计了一个跨账号委托体系，包括群查询专用运行模板、能力代理、a1/dws 操作适配器、委托 claim、五张新表、六个专用 API 和授权人/安装管理员双方确认。按第一性原理复核后，初稿的大部分机制可以由现有边界直接承担：
 
-默穹可以在一个研发群中承担主要工作，同时为其他成员提供默认查询能力。群成员无需注册 VoxLoom 或绑定个人账号，即可查询群内获准的代码、CI 流水线和产物。已绑定成员也使用同一份群默认查询能力；需要个人能力时明确切换到个人任务。
+- 安装宿主即资源所有者；
+- 共享只读会话；
+- 通用 MCP 挂载代理；
+- 发起人私人任务与钉钉确认。
 
-机器人只是消息入口，不能自行拥有 a1/dws 身份。群能力由已绑定账号的用户显式提供，授权关系为：**指定群 → 授权账号 → 选中的认证来源 → 允许的操作与资源**。可以只授权 a1，不授权 dws；具体 MCP 服务独立选择。共享 Agent、安装机器人、加入个人任务白名单，都不自动产生群授权。
+本修订只保留一个新概念：**安装宿主把自己 MCP 范围内的若干只读工具共享给这个群**。初稿删除的内容和原因见第 9 节。
 
-第一阶段只开放受控只读查询。写操作仍走发起者本人的绑定身份、个人任务准入和原有审批。本文仅设计与实施分期，不修改现有运行行为，也不把“群内写审批”作为本期能力。
+## 1. 目标
 
-## 2. 现有实现与缺口
+一个研发群里，任何成员（无需注册或绑定 VoxLoom）@机器人，都可以查询群所有者明确共享的代码、CI 流水线、产物等只读信息。机器人本身没有 a1/dws 身份，查询使用群所有者在 VoxLoom 中配置的 MCP 服务凭据。需要个人身份的操作和一切写操作，仍走发起人本人的私人任务和既有确认，行为不变。
 
-源码核对基线为 GitLab `master` 的 `9712839`。工作区存在并行未提交修改；下表引用已存在的边界，实施时需按实际合入基线重新核对，不能将其他修改视为本方案交付。
+## 2. 核心决策
 
-| 现有位置 | 已有行为 | 本方案如何衔接 |
+| 编号 | 决策 | 理由 |
 |---|---|---|
-| `src/dispatch/private-task-intake.ts` | 向平台 channel ledger 移交消息，持有群、安装、接收机器人和发送者上下文 | 在私有任务/访客分流前提供独立的群能力路由，不用模型生成身份 |
-| `src/accounts/channel-sender-context.ts` | 按 clientId、corpId、subjectKind、subjectId 解析绑定账号并提供个人能力提示 | 保留真实发送者；新增群能力摘要，与个人认证摘要分开 |
-| `src/accounts/personal-tools/channel-coordinator.ts` | resolveSender、admission、个人任务和访客问答分流；处理后续消息与投递 | 接入群查询协调器，避免未绑定成员直接落入绑定等待，也避免既有个人任务回复被群默认路由抢走 |
-| `src/accounts/personal-tools/channel-admission.ts` | allowlist/bound_users 个人任务准入；隔离与安装批准检查 | 原有个人准入不变；群授权有独立准入规则，不能复用授权人的 userId 冒充发起者 |
-| `src/accounts/personal-tools/channel-guest.ts`、`channel-guest-completion.ts` | 访客模型回答不暴露执行工具；宿主可提供授权范围内的知识上下文 | 保留 completion-only 路径；新增群查询执行通道，不给原访客问答附加任意工具 |
-| `src/accounts/personal-tools/service.ts` | 个人运行、撤销、插件快照；只有发起者为 Agent 所有者时挂载其 MCP | 不放宽个人 MCP 所有者条件；新通道使用显式群授权 |
-| `src/accounts/personal-tools/native-cli-host.ts` | 核对运行用户一致性、插件快照、账号 generation，再 claimProvider、启动、清理 | 复用底层生命周期机制，但增加独立委托 claim，不能把 requester 替换成 grantor 来绕过检查 |
-| `src/accounts/personal-tools/control-store.ts`、`plugin-snapshots.ts` | 个人账号、运行 claim、插件资源与授权快照 | 扩展受控委托资源类型，保留个人 claim 的不变量 |
-| `src/plugins/command-host.ts`、`provider-environment.ts` | 可信包和二进制、受控环境、认证目录与子进程边界 | 仅宿主查询适配器可使用，执行器不直接得到授权人的目录 |
-| `src/mcp/mount-host.ts`、`mount-server.ts`、`servers.ts` | 每运行可撤销代理授权，工具过滤、只读判定、写工具确认 | 扩展每授权的工具/参数/资源策略；不能仅凭现有 readOnly 或上游 annotation 声称项目级隔离 |
-| `src/accounts/personal-tools/channel-ledger.ts` | intake/outbox/会话 epoch/投递幂等与恢复 | 复用消息来源和投递机制；新增群运行记录，不能把 grantor 写进原个人 user_id 字段 |
-| `src/admin/console/client/features/installations/`、`src/accounts/personal-tools/http.ts` | 安装配置界面与个人认证 HTTP 边界 | 增加群授权界面和专用授权 API，凭据所有权从登录会话解析 |
+| D1 | **授权人 = 安装宿主账号**：拥有该机器人连接、Agent 和群 installation 的账号。平台安装的宿主是平台（操作者），账号自有安装的宿主是该账号。 | installation、连接和 Agent 都存放在宿主的 registry 中（`agentOwnerId = hostAccountId`）。宿主本来就决定机器人在这个群里能做什么，再用自己的凭据共享数据，不需要第二方接纳，也不存在“替别人授权”。跨账号出借凭据（A 的凭据给 B 的机器人用）不在本期，见第 10 节。 |
+| D2 | **共享单位 = 宿主 MCP 范围里的服务器 + 显式工具名单**。a1/dws 的原生 CLI 不直接共享。 | MCP 挂载代理已经能让上游凭据不离开宿主进程，并支持每次运行签发和撤销 grant、工具分级与审计。a1/dws 原生 CLI 走 shell 中的自由 argv，凭据目录与个人运行强绑定（`native-cli-host.ts` 要求运行用户一致）。不重写就无法证明“只能读、只能读这些”。要共享 a1/dws 的查询，先做成 MCP 服务（第 10 节）。 |
+| D3 | **执行路径 = 现有共享只读会话**（dispatcher 的 `public_read` 前台运行）。不新建运行模板、broker 或私人任务。 | 现有共享只读会话就是“本群成员不需要个人账号即可使用的能力”：读取已绑定的共享仓库、知识库问答，回复直接进群。群共享工具只是这条路径上多一类只读资源，和 `repositoryBindings` 的只读仓库同类。 |
+| D4 | **强制只读，永不产生确认**。即使服务器本身可写，群共享 grant 也只暴露 tier 为 `read` 且在名单内的工具。 | 写操作的确认人必须是凭据所有者或其授权的发起人，而群成员都不是，所以群共享不可能有合理的写确认人。写操作留给发起人自己的私人任务，沿用钉钉确认码。 |
+| D5 | **范围 = 凭据可读范围 ∩ 工具名单**。宿主不做参数级或资源级过滤。 | 参数过滤无法可靠证明子资源归属（流水线属于哪个项目、搜索结果混入别的仓库），还会给人虚假的安全感。需要项目级隔离时，宿主应为该项目单独配置一个 MCP 服务，并使用只覆盖该项目的凭据（项目级 token），由上游强制。授权预览如实说明这一点。 |
+| D6 | **数据只发往本群**：挂载了群共享工具的运行强制关闭联网（`webAccessEnabled=false`），不能推送到其他机器人，不能写私人数据。 | 防止上游返回内容中的提示注入把数据带出群。群共享运行本就没有个人插件和 shell，关闭联网后剩下的出口只有本群回复。 |
+| D7 | **撤销即刻生效于后续调用**：每次 `tools/list` 和 `tools/call` 都重新读取 installation 配置。已公开的群消息无法撤回。 | 持久配置是唯一权威，不需要另外的运行状态机。 |
+| D8 | **不新增运行持久状态**。配置作为 installation 的一个字段，审计写进既有 MCP 审计行。 | 群共享运行就是一次前台运行，崩溃或重启时 lease 随进程消失，现有 inbox 重试语义不变。 |
 
-现有机制没有表达“未绑定成员发起、由另一账号显式委托、结果允许发到指定群”的统一授权类型。MCP 工具数量、a1/dws 命令以及可用资源范围均应从实际版本和适配器获取，不固化“14 读/12 写”或依赖 MCP 组序位。
+## 3. 与现有机制的关系
 
-## 3. 方案选择
+| 现有机制 | 现状（源码） | 本设计 |
+|---|---|---|
+| 意图分流 | `isPublicReadIntent`（`src/dispatch/channel-intent.ts`）把请求分为 `public_read` 和 `personal_operation`，拿不准时选 `personal_operation`。 | 分类输入新增 `shared_tools`：本群共享工具的服务器名、工具名和简短描述。能用这些工具回答的查询属于 `public_read`。明确说“用我的账号”或涉及写入、执行的请求仍是 `personal_operation`。分类只决定路由，不授予权限。 |
+| 共享只读会话（同步） | 群聊和单聊里的 `public_read` 都是前台运行，按发送者分 session（`<installation>:<sender>:public-read`），挂载只读仓库、知识库，联网由 installation 开关控制。回复走 AI 卡片：群里不流式发正文，结束后发最终卡片。 | 只在**群** installation 的这条路径上额外挂载群共享工具。单聊 installation 不受影响：单聊的对方要么就是宿主本人（走自己的私人任务），要么不应拿到宿主凭据。 |
+| 私人任务（异步） | `personal_operation` 进入 intake ledger：确认收到 → coordinator 准入 → 以发起人身份运行。群里只发安全状态，含个人数据的完整结果私信给发起人。 | 不变。群共享工具从不挂载进私人任务。私人任务里的 MCP 仍只在“发起人 = Agent 所有者”时挂载其自己的服务器（`service.ts` 的既有 gate）。个人路径被拒时不会退回群共享重试。 |
+| 回退续接 | 共享只读回答完成后，`needsPersonalCapability` 若判定缺少个人能力，就把原请求转入私人任务。 | 不变。群共享工具不够用时同样转入私人任务，以发起人本人身份重新准入。 |
+| 访客（未绑定）问答 | 私人任务路径上的未绑定发送者只得到 completion-only 的访客回答，没有工具。 | 不变。未绑定成员使用群共享工具的入口是共享只读会话（与读取共享仓库相同），不是访客路径。 |
+| 通用 MCP 挂载 | `McpMountHost.prepare` 签发每次运行的 loopback grant，凭据留在宿主进程。按 `readOnly`、`tools.allow/deny/confirm` 和 `readOnlyHint` 分级，写工具调用 `McpConfirmationPort`。 | 复用。grant 增加四项可选限制：强制只读、按服务器的工具名单、每次请求的有效性 guard、每次运行的调用上限。同时补足共享只读会话进程内的挂载（第 5.3 节）。 |
+| 钉钉确认 | 写工具调用会暂停，发起人回复「确认/取消 CODE」。群里只发一行安全提示，详情私信。 | 群共享 grant 不可能请求确认（D4）。确认端口固定拒绝，作为纵深防御。 |
+| 钉钉 AI 卡片 | 有卡片模板时，回复只用 AI 卡片发出；卡片回调只承载点赞/点踩反馈。 | 不变。群共享查询的结果就是普通的共享会话回复卡片，不新增卡片类型和按钮。 |
 
-考虑三种实现：
+## 4. 数据模型
 
-1. **独立群查询通道与宿主能力代理（采用）**：请求以真实成员归属运行，宿主代理代表授权账号执行有限操作。个人与委托权限有明确类型边界，可支持未注册成员。
-2. 将群成员请求作为授权人的个人任务：能复用较多代码，但混淆任务归属、审批权、会话和凭据所有权，违反当前个人执行的一致性检查，排除。
-3. 给机器人创建专属 a1/dws 账号：依赖不存在的认证能力，排除。未来若供应商提供服务账号，可作为新的认证来源接入，不作为本方案前提。
+`installations` 新增列 `shared_mcp_json TEXT NOT NULL DEFAULT '[]'`（registry schema 版本 +1），领域类型为：
 
-第一阶段每个群最多有一个生效的授权账号，该账号可提供多个来源。不同人不能在一次群查询里拼接凭据。未来多授权人支持需要独立设计冲突选择和结果公开规则。
-
-## 4. 身份、作用域与路由
-
-### 4.1 三种角色
-
-- requester：可信钉钉入口解析的真实成员，记录 clientId/corpId/subjectKind/subjectId，绑定账号可为空。
-- grantor：在 Console 登录并主动提供认证的已启用账号，群成员、模型和安装管理员均不能替其指定授权。
-- installation：授权的接收范围，绑定 hostAccountId、connectionId、installationId、conversationId、bindingEpoch 及 Agent 标识。相同 Agent 或机器人在其他群没有继承权。
-
-群授权运行使用 `authority.kind = group_delegated_read`，个人运行保持 `authority.kind = personal`。grantorId 仅是宿主凭据解析和授权管理依据；requester 仍是任务发起者。审计同时保存双方。上游 a1/dws/MCP 通常只看到授权账号，不能声称上游原生审计也能识别实际群成员。
-
-### 4.2 消息路由顺序
-
-1. 核验可信入口、接收机器人、群 installation、群会话类型与来源去重。伪造、私聊、Workbench、机器人自发消息不进入群能力路径。
-2. 优先处理已建立的个人任务回复/取消/确认；群查询后续回复必须匹配该群、同一 requester 和该查询上下文。群内多人查询不能共享一个可被他人接续的运行。
-3. 明确选择“用我的账号”或个人操作时进入现有个人路径，重新解析绑定和准入。个人拒绝后不自动用群身份重试。
-4. 其余查询默认按该群公开能力执行；已绑定与未绑定成员采用相同策略。模型只能提出 operation 和参数，宿主决定其是否属于已授权查询。
-5. 超范围、缺适配器或写请求在执行前拒绝；需个人身份的请求给出绑定/切换入口。普通问答继续走现有 guest completion。
-
-一个运行只持有一种 authority，不能同时访问群共享数据和个人数据。需组合两种数据时拆成独立请求；原群授权不携带到个人会话、子 Agent、计划任务或后台自动化。
-
-### 4.3 成员身份的可信程度
-
-“无需注册”仍要求有可信钉钉发送者身份。第一阶段以已认证入站事件证明该成员在该群触发了该条消息，不承诺实时读取完整群成员名单。查询授权短期有效，每次新消息重新核验来源；不向成员发长期 bearer。不能凭成员曾经发过消息就在脱群后通过外部 API继续调用。
-
-## 5. 绑定与 Console 体验
-
-入口为“群设置 → 群默认能力”。安装管理权决定能否接纳这份授权，认证所有权决定能否提供认证，二者分开检查。
-
-1. 管理员为指定 installation 发起配置；认证提供者登录 Console，看到可信群名称、接收机器人和目标 Agent。
-2. 提供者勾选自己的认证来源，例如 a1；dws 默认不选，MCP 逐 server 选择。不允许填写别人的账号 ID 或凭据路径。注册/个人认证仍使用原有流程。
-3. 在可委托操作目录内选择操作、资源和结果公开范围。目录只显示已安装、认证有效且有经过验证适配器的来源；认证成功但没有适配器显示“已连接，暂不支持群授权”。
-4. 展示授权预览：“该群成员无需绑定个人账号即可查询项目 A 的代码和 CI；结果会发到本群”。提供者本人确认，安装管理员另行接纳；同一人具备两种权限时一次提交完成两项校验。管理员不能扩大提供者的授权。
-5. 默认不设自动失效日期，提供可选 expiresAt；提供者确认长期授权含义。显示 active/suspended/revoked/expired 状态及暂停原因，不显示令牌或目录。
-6. 提供者可立即撤销自己的一项来源或整份授权；安装管理员可停用群能力，但不能借停用/恢复扩大范围或替换凭据所有者。
-
-新增来源、扩大资源/操作范围、替换提供者或重新认证后的启用，必须由提供者再次确认并由安装管理方接纳。缩小范围或撤销立即生效。installation 换群、机器人连接变更、bindingEpoch 改变或换 Agent，旧授权暂停，需重新确认；同一 Agent 的 revision 变化终止旧运行快照，新运行按当前策略重新准入，不因更新自动增加能力。
-
-群里可查询“本群能做什么”，只返回来源的公开名称、允许操作和资源标签；不公开认证详情和内部账号标识。查询结果注明“使用本群授权能力”，避免成员误认是在用自己的权限。
-
-## 6. 持久化与 API 契约（新增）
-
-### 6.1 存储
-
-授权记录放在平台控制域，凭据保留在提供者原有认证存储。禁止复制 token 到群工作区、消息或 Agent 定义。
-
-| 记录 | 关键字段与约束 |
-|---|---|
-| group_capability_grants | grantId、hostAccountId、connectionId、installationId、conversationId、bindingEpoch、agentId、grantorAccountId、revision、status、expiresAt、acceptedBy；每安装最多一个 active grant |
-| group_capability_sources | sourceId、grantId、kind=plugin/mcp、providerId 或 serverId、grantGeneration、认证 identity/generation 指纹、插件/服务策略版本、enabled；不含 secret |
-| group_capability_rules | sourceId、operationId、显式 resourceIds、参数 schema/策略版本、responsePolicy；无隐式通配符、无空集合表示全量 |
-| group_capability_runs | requestId、intakeId、真实 requester、可空 requesterAccountId、grantId/revision、来源快照、installation 快照、状态、deadlineAt、取消原因、投递状态 |
-| group_capability_audit | requestId、双方身份、来源、operation、规范化资源 ID、策略 revision、决策与拒绝码、开始/结束时间、脱敏结果摘要；不记录原始凭据 |
-
-复用 channel ledger 的 sourceKey 幂等语义，新增明确 `group_query` outcome/关联；原个人 intake.user_id 不存授权人。群查询会话 key 包含 installation/bindingEpoch、requester、grantId/revision、authority kind，避免多人和个人会话串线。授权和查询状态采用 CAS revision，变更通知只加快失效，持久状态才是最终判断依据。
-
-### 6.2 HTTP
-
-建议新增专用 `src/accounts/group-capabilities/` 模块，提供 Console 会话保护的接口：
-
-- `GET /api/auth/v1/group-capabilities/installations`：当前用户可以管理或提供认证的安装视图；以宿主目录查找，不接受任意跨租户路径。
-- `GET /api/auth/v1/group-capabilities/:installationId`：本人的授权草稿/已授权来源及其管理视图；管理员只能看到管理所需元数据。
-- `POST /api/auth/v1/group-capabilities/:installationId/preview`：校验自身来源、策略、资源，并生成有期限的预览摘要。
-- `PUT /api/auth/v1/group-capabilities/:installationId`：提交 expectedRevision 与预览摘要，由登录会话推导 grantor；预览变化则冲突重试。
-- `POST /api/auth/v1/group-capabilities/:installationId/accept`：安装管理员接纳指定 revision；管理员同时为提供者时可以与提交在一次事务中完成。
-- `POST /api/auth/v1/group-capabilities/:installationId/revoke`：提供者撤销全部或自己的指定来源；管理员仅能停用整份安装授权。
-
-所有写接口沿用 Console 的会话、来源校验与防跨站请求机制。普通群成员没有通过这些管理 API直接执行查询的入口；查询只能由可信群消息入口创建。外部输入不能提交 grantorAccountId、credentialRoot、任意运行授权或原始 CLI argv。
-
-## 7. 执行架构
-
-```text
-可信钉钉群事件
-  → intake / 去重 / 路由
-  → GroupQueryCoordinator：真实成员、安装、授权快照、预算
-  → 受限 Runtime 查询运行：仅 operation 工具
-  → GroupCapabilityBroker：每次调用重新核验授权
-      ├─ PluginReadAdapter → 委托 provider claim → PluginCommandHost
-      └─ McpReadAdapter → 授权人所属 MCP 配置/客户端
-  → 结果资源核验与字段过滤
-  → 群 outbox → 发送前重新校验授权与目标
+```ts
+interface InstallationSharedMcpServer {
+  serverId: string;          // 宿主 MCP 范围内的 serverId（同一 registry 所有者）
+  tools: string[];           // 显式工具名，1..64，去重排序；没有通配符，空数组无效
+  fingerprint: string;       // sha256(serverId \0 url \0 auth.kind) 的前 16 位十六进制
+  confirmedAt: number;
+}
+// ConversationInstallation.sharedMcp: InstallationSharedMcpServer[]，最多 8 个服务器
 ```
 
-仍以内嵌 Flyclaw Runtime 为默认执行器，不引入另一个 Agent 执行器，不从 VoxLoom 启动 KnowLoom。群查询使用独立的受限运行模板：没有 shell、文件系统、原生 CLI 桥、个人插件发现、通用网络、机器连接、自修改、子 Agent、计划任务或机器人推送工具。执行器只收到本次 operation 代理的短期、可撤销授权；若 Runtime 不能证明这些工具隔离，则该部署不启用群查询，而不是借用全功能个人运行。
+- 写入沿用 installation 的 `revision` CAS。
+- `rebind`、`unbind` 时清空，因为它们会改变 `bindingEpoch` 或绑定对象。
+- `pause` 和 `disable` 保留配置，但运行时不挂载。
+- `fingerprint` 记录确认时的上游地址和认证方式。宿主之后修改 URL 或认证方式，该条目自动失效，需重新确认；只轮换凭据（URL 和方式不变）不失效。
+- 不保存任何凭据和工具描述。
 
-### 7.1 认证来源与操作分离
+**有效条目**必须同时满足：
 
-认证来源表示“由谁的哪种认证访问”，操作目录表示“具体可执行什么”。例如 a1 来源可以映射代码读取或 CI 查询；aone-ci MCP 是另一来源，不假定二者共用认证。选择 a1 不隐式启用 acode、dws 或任何依赖包能力。每个操作必须声明自身使用的认证来源；跨认证依赖在第一阶段禁止。
+- 服务器仍在宿主 MCP 范围内；
+- 不是 `knowloom` profile；
+- 需要认证时凭据已配置；
+- fingerprint 一致。
 
-模型工具参数使用严格结构，例如 `query_ci_runs({ projectId, limit })`，不能使用 `run_a1({ argv })`。操作 ID 由适配器目录定义，不预先假定 a1/dws 的真实命令和版本语义。适配器负责构建固定 argv/SDK 参数、屏蔽认证覆盖选项、禁用任意 URL/脚本/文件落盘参数，并对版本进行验证。
+每个工具在**调用时**还必须：
 
-只授权项目 A 时，项目别名先由宿主解析成规范 ID，再检查集合；流水线、任务、产物按宿主可信查询验证其归属。列表和搜索须带范围约束并过滤响应；无法可靠过滤或证明归属的工具不开放。代码读取绑定 repositoryId/ref/path，拒绝路径穿越和范围外仓库；第一阶段不挂载本地仓库工作区。产物只提供获准元数据，下载链接必须经过安全输出策略，默认不公开携带 bearer 的签名链接。
+- 在名单内；
+- 在当前上游目录中存在；
+- 按“强制只读”分级为 `read`。
 
-### 7.2 a1/dws 的委托执行
+上游新增的工具不会自动出现。工具失去 `readOnlyHint`、被 deny 或被加入 confirm 后，立即不可见、不可调用。
 
-不能修改 `native-cli-host.ts` 的 `scope.userId === input.userId` 检查来允许两人不一致。新增 host-only delegated claim，明确记录 requester、grantor、group run、来源 generation、operation 和资源策略，由代理核验后向底层 process host 发起操作。
+## 5. 运行时
 
-凭据使用 grantor 的当前个人认证目录，复用目录权限、generation、插件安装授权、inflight、process intent、取消及清理约束。委托 claim 与个人 operation claim 共享同一账号资源互斥/撤销注册，不能绕开账号忙碌和认证清理保护。个人运行的用户一致性不变量保持原样。
+### 5.1 资格
 
-只允许通过验证的宿主适配器执行。第一阶段不将凭据文件或认证环境传入通用/远端执行器；当前 native bridge 的 local/dedicated 限制不能被默默解除。在宿主受控代理无法满足进程与目录隔离的部署上，该来源显示不可用。dws 即使已勾选，也要有对应的读取适配器后才实际开放；发消息、写文档、联系人全量导出等能力不因选中认证而获得。
+dispatcher 只在以下条件全部成立时挂载群共享工具：
 
-### 7.3 MCP 的委托执行
+- `provider = dingtalk`，`event.conversationKind = group`；
+- 人类触发；
+- 通过既有 `trustedChannel` 校验（接收 clientId、robotCode、连接、installation 和 Agent 均启用）；
+- installation `state=active`；
+- 本轮被路由为 `public_read`；
+- 至少一个有效条目。
 
-扩展 mount-server 的授权策略或由 broker 使用其客户端基础设施，绑定 grantor 的可信 tenant/config。MCP serverId 必须带所有者命名空间，不能从平台全局同名服务兜底。knowloom profile 继续走已有知识授权边界，不在通用 MCP 路径重新开放。
+dispatcher 不读取群成员名单，以“经认证的入站事件证明此人在该群发了这条消息”为准。群内外部成员同样是群成员，授权预览会写明。
 
-有效范围为群操作/资源规则、服务器 allow/deny、经验证工具目录三者的交集。现有 `readOnlyHint` 只作为分类依据之一，不能替代工具语义审查；未知工具、写工具、schema/策略漂移均拒绝。即使授权人的服务器配置可写，群代理仍强制只读，不生成群写审批。
+### 5.2 一次运行
 
-上游原始响应先经过资源和字段过滤再返回模型。对无法限定项目的服务，不承诺项目级共享；该来源保持不可启用，直到具备可靠范围验证。
+1. `prepare({ runRef: inboxId, serverIds, ownerAccountId: <宿主范围>, confirmation: refuseAll, restrict })`。`restrict` 的内容：
+   - `readOnly: true`；
+   - `tools: { [serverId]: string[] }`；
+   - `guard`：重新读取 installation，核对 enabled、active、bindingEpoch 和条目仍在；条目在，还要求名单包含被调用的工具、fingerprint 一致；
+   - `maxCalls: 16`；
+   - `maxResultChars: 32_768`，超出部分截断并标注；
+   - `context: { installationId, senderId }`，写入审计。
+2. 运行输入带 `externalMcp: grant`，并设置 `webAccessEnabled: false`。指令追加一段宿主文本：
+   > 本群共享只读工具（由本群机器人所有者授权，使用其账号只读访问）：<清单>。结果会公开在本群。只用于回答本条请求，回答中注明使用了本群共享能力。不得尝试写操作或调用未列出的工具。
+3. 运行结束（含失败或取消）后，在 `finally` 中执行 `lease.close()`，在途调用随之中止。
+4. 挂载失败（上游不可达、grant 签发失败）不阻断回答：本轮按无共享工具运行，并记录一条 warn。
 
-## 8. 校验、撤销与恢复
+### 5.3 进程与范围
 
-准入与调用共用以下六层校验，任一失败即拒绝：
+dispatcher 在自己的 serve 进程内持有一个 `McpMountHost`，范围是**本进程自己的数据根**：
 
-1. 入口：消息来自已认证机器人连接和指定群 installation，安装启用且绑定快照一致。
-2. 委托：授权 active、未过期、提供者/安装均有效，管理员已接纳，revision 与本次快照一致。
-3. 来源：只有选中的来源可用；账号 connected、身份与 generation、插件安装 grant、包/服务策略版本符合快照。
-4. 操作：严格 schema、operation 白名单、资源归属、响应字段策略；未知操作拒绝。
-5. 执行：host-only run/claim 与 requester、grantor、installation 一致，进程环境与目录有效；无环境凭据、其他账号、其他来源兜底。
-6. 输出：响应及附件/链接过滤；群结果只能发往原 installation，投递前重查当前授权与目标绑定。
+- 平台 serve 进程使用平台 settings 和凭据；
+- 账号 serve worker 使用其租户 settings 和 `credentials.json`。
 
-撤销事务先更新 revision/status，再通知 broker 撤销代理、取消排队及在途操作。执行前、每次工具调用、接收响应后、最终结果投递前均查当前状态；必要字段更新与操作准入通过事务/claim fence 建立顺序。已经送达上游的读取无法保证被撤回，已发出的群消息无法保证收回：撤销后禁止新的上游调用和结果公开，取消在途工作并丢弃晚到结果，不声称能抹除已公开数据。
+这正好是 D1 的宿主范围，不需要跨租户解析。in-process RuntimeHost 在知识 coordinator 分支里，当前会忽略 `externalMcp`；本设计要求两个分支都把 MCP mount 合入同一 `mcp_scope`（`prepareExecutorMcp(…, base)`）。
 
-账号重连导致 identity 或 generation 变化、插件卸载/授权撤销、MCP 认证或配置指纹变化，暂停受影响来源并要求提供者重新确认；不自动追随新凭据授权。来源单独撤销不停止其他来源的新查询，但包含该来源的旧运行整体终止，避免旧上下文继续公开其结果。
+### 5.4 审计
 
-进程重启后重新加载授权，旧临时代理失效。已运行查询不自动重放上游调用，标记 interrupted 并提示成员重新查询；尚未调用的排队请求重新准入。outbox 重试沿用幂等 key，并在每次发送前校验授权，旧绑定或旧 revision 的结果作废。第一阶段只用最终结果投递，不开启群查询结果流，避免撤销时尚未核验的片段提前公开。
+`McpAuditLine` 增加可选字段 `installationId`、`senderId`，以及 outcome `revoked` 和 `budget_exceeded`。审计行与既有 MCP 审计同路输出。上游只看到宿主凭据，不能识别具体群成员，这一点在 Console 中说明。
 
-## 9. 公开范围、上下文与限额
+## 6. 管理面
 
-本功能授予的是“该群成员可读并可在该群公开”的数据范围，授权预览明确说明这一点。结果只进入独立群查询上下文，不混入提供者个人历史、私有记忆、账号配置或其他群消息。认证内容、内部目录、敏感响应字段及带认证链接在模型前过滤；不能只依赖提示词脱敏。
+API 沿用 installation 现有的设置模式（参照 `web-access`），都在宿主自己的范围内（操作者在平台根，账号用户经 worker 代理）：
 
-第一阶段群查询历史保持独立，不自动写入共享记忆、静态知识、检索索引或其他 Agent 上下文。提供者和安装管理员可查看脱敏审计，群成员只可追问/取消本人查询；本人取消仍需相同群和发送者身份。管理员停用与提供者撤销能终止全部相关运行。非发起成员不能接续他人的查询或通过回复确认将其升级成写任务。
+- `GET /api/admin/v1/installations`：返回 `sharedMcp`，每条附带 `status: active | needs_reconfirm | unavailable`。
+- `PUT /api/admin/v1/installations/:id/shared-mcp`：请求体为 `{ servers: [{ serverId, tools }], expectedRevision, acknowledged?: ["group_share"] }`。
+  - **新增服务器或新增工具时**必须带 `acknowledged: ["group_share"]`，否则返回 409 `confirmation_required`，并附预览文本。与 MCP `readOnly:false` 的确认方式一致。
+  - **只减少或清空时**不需要确认。
+  - 校验：服务器存在于本范围且不是 knowloom；每个工具在当前 `tools/list` 中且强制只读后为 `read`。失败返回 `shared_mcp_server_unknown`、`shared_mcp_tool_not_read_only`、`shared_mcp_tool_unknown`、`shared_mcp_upstream_unavailable` 或 `shared_mcp_direct_conversation`（已发现的会话类型为单聊）。
+  - 写入时用当前配置计算 fingerprint。
+- MCP 服务 `DELETE` 的 `in_use` 冲突除了 Agent，也列出引用它的 installation。
+- CLI：`voxloom installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--json]`。不带 `--ack` 新增时，打印预览并以非零状态退出。
+- Console 的会话（installation）编辑页新增「群共享只读工具」：
+  - 选择本范围的 MCP 服务，勾选该服务当前的只读工具；
+  - 显示预览：“本群任何成员（含外部成员，无需绑定）@机器人时，可以用你在「<服务名>」的凭据调用以下只读工具，结果会公开在本群；这些对话将不能联网；范围由该服务凭据的可读范围决定”；
+  - 勾选“我已了解”后保存；
+  - 条目失效时显示“需重新确认”。
 
-默认预算：每群并发 2、每发送者并发 1、每提供者群查询并发 4；单查询总时限 120 秒、最多 8 次工具调用、每调用返回最多 32 KiB、最终群文本最多 8,000 字符。达到任一限额即停止继续调用，按可公开的已核验结果说明截断。限额允许管理员收紧；实施时与既有平台资源限制取更严格值。个人与委托调用仍受底层账号互斥约束，返回“账号忙”而非绕过互斥。
+## 7. 安全论证
 
-拒绝原因使用稳定代码，例如 `group_grant_unavailable`、`group_source_not_granted`、`group_operation_denied`、`group_resource_denied`、`group_source_changed`、`group_query_budget_exceeded`、`group_execution_unavailable`。群提示只解释可操作原因，不泄露授权账号的认证信息。
+| 威胁 | 处理 |
+|---|---|
+| 伪造发送者、其他群、同一机器人的其他 installation、单聊 | 共享工具只挂到群 installation 自己的前台运行，资格条件见 5.1，配置挂在 installation 上，换群或改绑会清空。 |
+| 模型或提示注入调用写工具、未选工具或伪造工具名 | 代理按 grant 的名单和强制只读判定，拒绝的调用不会到达上游（测试用计数上游证明）。 |
+| 凭据泄漏给执行器或模型 | 沿用 loopback 代理：执行器只拿到每次运行的 grant token，上游凭据始终在宿主进程内，结果文本经过 `client.redact`。 |
+| 数据外泄到群外 | 运行强制关闭联网；共享只读运行没有 shell、个人插件、机器人推送和写工具；回复只回本群。 |
+| 宿主修改服务器 URL 或认证方式 | fingerprint 失效，条目停用，需要宿主重新确认。 |
+| 撤销与竞态 | 每次调用都过 guard。撤销后不再发生新的上游调用；已到达上游的读取和已发出的群消息无法撤回，预览写明。 |
+| 滥用和额度 | 每次运行最多 16 次调用，每次结果最多 32 KiB；并发沿用 `maxConcurrentInbox`。上游按宿主凭据限流，Console 提醒宿主。 |
+| 个人数据与群数据混合 | 群共享只出现在共享只读运行中，私人任务从不挂载；两条路径的 session scope 本来就不同。 |
+| 数据留存 | 回答像其他群回复一样进入本群会话历史，可能进入本群记忆或知识候选，仅本群可见。撤销不会清除已有历史，需要时用既有的 forget 命令清除。 |
 
-## 10. 交付分期与代码落点
+## 8. 验收
 
-| 阶段 | 主要工作 | 完成标准 |
-|---|---|---|
-| P1 授权控制面 | 新增 group-capabilities model/store/service/http；Console 安装界面支持来源、规则、公开预览、接纳和撤销 | 两种管理权分离、CAS、跨租户隔离、来源独立启停、默认关闭；此阶段不宣称群成员已能执行 |
-| P2 群查询运行与 MCP | 新增 coordinator/broker；intake 和 ledger 接入 group_query；受限 Runtime、MCP 操作适配器、资源过滤、outbox 授权校验 | 未绑定成员可查询一个测试服务的指定资源；无任意工具、无写调用、可撤销、重启安全 |
-| P3 a1 受控读取 | 新增 delegated claim 与 a1 读取适配器，接入既有插件/账号 lifecycle | 认证来自提供者，真实发起者不丢失；命令、资源、进程、撤销和版本均有证据后启用 |
-| P4 dws 受控读取 | 复用代理框架，逐操作实现 dws 适配器和公开字段策略 | 可单独授权 dws，也可只给 a1；未实现操作不出现在可授权目录 |
+- 未绑定和已绑定成员在同一群都能通过共享只读会话调用名单内的工具；单聊、其他群、未 @ 机器人、installation 暂停或配置为空时，不挂载共享工具。
+- 只有名单内、强制只读后为 `read` 的工具可见、可调用。写工具、名单外工具、上游新增工具、失去 `readOnlyHint` 的工具一律被拒，且不到达上游。
+- 群共享运行不能联网，没有确认请求。私人任务路径和既有 MCP 所有者 gate 的行为不变（回归测试覆盖）。
+- 撤销、修改名单、修改 URL 或认证方式、改绑以后，后续调用立即被拒。
+- 调用超过上限返回 `budget_exceeded`，过长结果被截断。
+- 新增需要确认，缩减不需要；CAS 冲突返回 409；校验错误码稳定；服务 `DELETE` 时报告 installation 引用；CLI 与 Console 等价。
+- 执行器输入、日志、审计行中不出现上游凭据。
+- 仓库默认验证（`bun test` 中受影响的套件、`bun run typecheck`）不出现退化。
 
-不修改默认 coding executor，不扩展个人任务白名单含义，不自动迁移现有 installation 或 Agent 的 MCP 为群授权。迁移新增表和字段向后兼容，默认无 active grant。回滚先禁用群功能并撤销所有代理；旧进程遇到 group_query 记录必须安全忽略或明确拒绝，兼容读取尚未完成前不做混合版本滚动启用。
+## 9. 相对初稿删除的内容
 
-## 11. 验收与验证
+| 初稿内容 | 删除理由 |
+|---|---|
+| 授权人与安装管理员两方确认、`accept` API | D1：授权人就是 installation 所有者，没有第二方。 |
+| 五张新表（grants/sources/rules/runs/audit）和专用 HTTP 模块 | 配置只是 installation 的一个字段，运行就是一次前台运行，审计使用既有 MCP 审计行。 |
+| 群查询专用 Runtime 模板、GroupQueryCoordinator、GroupCapabilityBroker | 共享只读会话已经满足“无个人能力”；MCP 代理就是 broker。 |
+| a1/dws 委托 claim 与 CLI 操作适配器（初稿 P3/P4） | 自由 argv 不可证明只读；改动 `native-cli-host` 的用户一致性不变量风险大。改为“先做成 MCP 服务”（第 10 节）。 |
+| 参数和资源级规则（resourceIds、字段过滤、项目别名解析） | D5：范围交给凭据，由上游强制。宿主侧过滤无法证明子资源归属。 |
+| 群查询会话 key、ledger 新 outcome、outbox 再校验、群查询运行状态 | 前台运行不经过私人任务 ledger。 |
+| 多级预算（每群、每发送者、每提供者并发）和 120 秒限时 | 保留每次运行调用上限和结果大小；并发沿用既有 `maxConcurrentInbox`，时限沿用 Agent 运行时限。 |
+| `expiresAt`、suspended/expired 状态机 | 撤销即删除条目，失效由 fingerprint 和 guard 实时判定。需要定时失效时再加。 |
 
-以下为实施验收要求，本文提交不代表这些测试已通过：
+## 10. 后续（不在本期）
 
-- 未注册、已绑定两种成员在同群使用相同默认查询；无可信发送者、私聊、其他群、相同机器人另一安装均被拒绝。
-- 只选 a1 时，任何 dws/MCP 操作和凭据访问均不可达；选择多个来源不隐式扩大操作或插件依赖权限。
-- 普通群查询不会生成提供者的个人任务，不改变 requester；个人任务失败不会转群重试，个人/群上下文互不可见。
-- 工具名伪造、提示注入、CLI 参数覆盖、路径穿越、项目别名、跨项目子资源、混合资源列表及未知 MCP annotation 均不能越界。
-- 来源/规则/安装变更覆盖排队、启动前、响应返回、最终投递四个时点；撤销后晚到结果不发群；无法承诺撤回已公开消息。
-- 个人 CLI 用户一致性、插件快照、目录权限、generation、inflight 清理和认证互斥既有测试保持有效；委托运行增加独立测试。
-- 控制面测试覆盖提供者确认、管理员接纳、跨租户 serverId、CAS、账号禁用/重连、插件卸载、MCP 配置漂移和单来源撤销。
-- 并发成员会话、他人取消/追问、投递重复、重启、旧 token 重放、预算耗尽、账号忙和无隔离执行器均有端到端负例。
-- 用受控假上游计数，证明拒绝请求没有到达上游；检查执行器输入、模型上下文、日志和群消息不存在 token/credentialRoot。
-- 每个真实操作适配器需针对所用 CLI/MCP 版本验证只读语义、资源归属和输出过滤；不能用示例服务器测试替代真实适配器准入证据。
-
-实施阶段执行仓库默认验证：`bun install --frozen-lockfile`、`bun test`、`bun run typecheck`；涉及运行代码和发货二进制时执行 `bun run verify`。真实群演练需使用明确授权的测试群和资源，不能借正式负责人的全量权限代替策略验证。
-
-## 12. 本次文档交付边界
-
-本次仅提交设计文档，检查本地源码引用、方案一致性、Markdown 与提交范围。没有运行生产群查询、没有变更群授权或凭据、没有实现上述 API，也没有对 CLI/MCP 做真实认证测试。源码测试/编译门禁留给实施阶段，本次不据文档检查声称运行功能已验证。
+- **跨账号出借**：一个不是宿主的已绑定账号把自己的服务共享到他人机器人所在的群。需要宿主接纳，并在 grant 中记录出借人范围（`ownerAccountId = lender`）。挂载机制本身不变，增加的只是 installation 上的 `lenderAccountId` 和宿主接纳流程。
+- **a1/dws 查询**：做成宿主侧只读 MCP 服务（固定操作、结构化参数、固定 argv），以宿主自己的认证运行，然后按本设计共享。不改个人运行不变量。
+- **参数固定**：当上游缺少项目级凭据时，可以给单个工具增加“参数必须等于常量”的简单约束。只用于直接参数，不承诺子资源归属。
