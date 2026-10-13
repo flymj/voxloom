@@ -163,7 +163,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] installation web-access --installation ID --enabled true|false --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; restart not needed
-  voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--json]  # share read-only MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":["…"]}]); adding servers or tools needs --ack (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
+  voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]  # alias of "mcp list|remove|test" for --profile knowloom servers
@@ -2049,7 +2049,7 @@ async function installationCommand(
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "shared-mcp") {
-    const options = parseOptions(args.slice(1), ["--installation", "--servers", "--expected-revision"], ["--clear", "--ack"]);
+    const options = parseOptions(args.slice(1), ["--installation", "--servers", "--expected-revision"], ["--clear", "--ack", "--ack-write"]);
     const clear = options.flags.has("--clear");
     const raw = options.values.get("--servers");
     if (clear === (raw !== undefined)) throw new Error("pass exactly one of --servers JSON or --clear");
@@ -2065,12 +2065,12 @@ async function installationCommand(
       const updated = await admin.setInstallationSharedMcp(required(options, "--installation"), {
         servers,
         expectedRevision: integer(options, "--expected-revision")!,
-        acknowledged: options.flags.has("--ack") ? ["group_share"] : [],
+        acknowledged: [...(options.flags.has("--ack") ? ["group_share"] : []), ...(options.flags.has("--ack-write") ? ["group_share_write"] : [])],
       });
       return success(updated, json);
     } catch (error) {
       if (error instanceof AdminSharedMcpConfirmationError) {
-        return { code: 2, stdout: "", stderr: `${error.details.preview}\n需要确认：加上 --ack 重新执行以启用共享。\n` };
+        return { code: 2, stdout: "", stderr: `${error.details.preview}\n需要确认：加上 ${error.details.changes.includes("group_share_write") ? "--ack-write" : "--ack"} 重新执行以启用共享。\n` };
       }
       throw error;
     }

@@ -24,7 +24,9 @@ export function sharedMcpApplies(item: Installation, conversation?: Conversation
 export function sharedMcpPreview(entries: Array<{ label: string; tools: string[] }>): string {
   return entries.map(e => `本群任何成员（含外部成员，无需绑定）@机器人时，可以用你在「${e.label}」的凭据调用以下只读工具，结果会公开在本群；这些对话将不能联网；范围由该服务凭据的可读范围决定。\n工具：${e.tools.join("、")}`).join("\n");
 }
-const clone = (entries: SharedMcpEntry[]) => new Map(entries.map(e => [e.serverId, new Set(e.tools)] as const));
+type Access = "read" | "write";
+/** serverId -> tool name -> access. The Console only adds read tools for now; existing write entries are carried through unchanged. */
+const clone = (entries: SharedMcpEntry[]) => new Map(entries.map(e => [e.serverId, new Map(e.tools.map(t => [t.name, t.access] as const))] as const));
 
 export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement | null {
   if (!sharedMcpApplies(o.item, o.conversation)) return null;
@@ -35,8 +37,11 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
   section.dataset.section = "shared-mcp";
   let servers: ServerChoice[] | null = null, tools: ToolChoice[] | null = null, picked = "", ack = false, serverPreview = "", busy = false;
   const label = (id: string) => labels.get(id) ?? id;
-  const expands = () => [...draft].some(([id, set]) => { const before = original.find(e => e.serverId === id); return [...set].some(t => !before?.tools.includes(t)); });
-  const changed = () => JSON.stringify([...draft].map(([id, s]) => [id, [...s].sort()])) !== JSON.stringify(original.map(e => [e.serverId, [...e.tools].sort()]));
+  const had = (id: string, name: string, access: Access) => original.find(e => e.serverId === id)?.tools.some(t => t.name === name && t.access === access) === true;
+  const expands = () => [...draft].some(([id, map]) => [...map].some(([name, access]) => !(had(id, name, access) || (access === "read" && had(id, name, "write")))));
+  const canon = (rows: Array<[string, Array<[string, Access]>]>) => JSON.stringify(rows.map(([id, tools]) => [id, [...tools].sort()]));
+  const changed = () => canon([...draft].map(([id, map]) => [id, [...map]])) !== canon(original.map(e => [e.serverId, e.tools.map(t => [t.name, t.access] as [string, Access])]));
+  const hasWrite = () => [...draft.values()].some(map => [...map.values()].includes("write"));
   const needsAck = () => expands() || serverPreview !== "";
   const alive = () => o.isCurrent();
   const fail = (error: unknown, fallback: string) => {
@@ -47,18 +52,18 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
   function render() {
     list.replaceChildren();
     if (draft.size === 0) list.append(note("尚未共享任何工具。"));
-    for (const [id, set] of draft) {
+    for (const [id, map] of draft) {
       const row = el("div", "check-row"), orig = original.find(e => e.serverId === id);
       row.append(el("strong", "", label(id)), el("span", "tag", orig ? SHARED_MCP_STATUS_LABELS[orig.status] : "待保存"));
       row.append(button("移除服务", () => { if (!busy && o.writable()) { draft.delete(id); render(); } }, "button small"));
       list.append(row);
-      for (const t of [...set].sort()) {
-        const line = el("div", "check-row"); line.append(el("span", "", t), button("移除", () => { if (busy || !o.writable()) return; set.delete(t); if (!set.size) draft.delete(id); render(); }, "button small")); list.append(line);
+      for (const t of [...map.keys()].sort()) {
+        const line = el("div", "check-row"); line.append(el("span", "", map.get(t) === "write" ? t + "（写，需发起人确认）" : t), button("移除", () => { if (busy || !o.writable()) return; map.delete(t); if (!map.size) draft.delete(id); render(); }, "button small")); list.append(line);
       }
     }
     review.replaceChildren();
     if (needsAck()) {
-      const added = [...draft].flatMap(([id, set]) => { const before = original.find(e => e.serverId === id); const fresh = [...set].filter(t => !before?.tools.includes(t)); return fresh.length ? [{ label: label(id), tools: fresh.sort() }] : []; });
+      const added = [...draft].flatMap(([id, map]) => { const fresh = [...map].filter(([name, access]) => !had(id, name, access)).map(([name]) => name); return fresh.length ? [{ label: label(id), tools: fresh.sort() }] : []; });
       review.append(el("pre", "hint", serverPreview || sharedMcpPreview(added)));
       const box = check("shared-mcp-ack", "我已了解", ack, v => { ack = v; sync(); });
       review.append(box);
@@ -105,8 +110,8 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
     if (tools) for (const t of tools) {
       const row = check("shared-mcp-tool-" + t.name, t.name + (t.description ? " · " + t.description : ""), draft.get(picked)?.has(t.name) ?? false, on => {
         if (busy || !o.writable()) return;
-        const set = draft.get(picked) ?? new Set<string>();
-        if (on) set.add(t.name); else set.delete(t.name);
+        const set = draft.get(picked) ?? new Map<string, Access>();
+        if (on) set.set(t.name, set.get(t.name) ?? "read"); else set.delete(t.name);
         if (set.size) draft.set(picked, set); else draft.delete(picked);
         render();
       });
@@ -117,7 +122,7 @@ export function createSharedMcpSection(o: SharedMcpSectionOptions): HTMLElement 
   async function save() {
     if (busy || !o.writable() || !changed() || (needsAck() && !ack)) return;
     busy = true; sync(); msg.textContent = "";
-    const body = { servers: [...draft].map(([serverId, set]) => ({ serverId, tools: [...set].sort() })), expectedRevision: o.item.revision, ...(needsAck() ? { acknowledged: ["group_share"] } : {}) };
+    const body = { servers: [...draft].map(([serverId, map]) => ({ serverId, tools: [...map].map(([name, access]) => ({ name, access })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) })), expectedRevision: o.item.revision, ...(needsAck() ? { acknowledged: hasWrite() ? ["group_share", "group_share_write"] : ["group_share"] } : {}) };
     try {
       const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/shared-mcp", { method: "PUT", body }); if (!alive()) return;
       const r = value as Record<string, unknown>;

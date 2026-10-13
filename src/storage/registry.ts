@@ -1630,8 +1630,19 @@ function parseSharedMcp(raw: string | null | undefined): InstallationSharedMcpSe
       if (typeof item !== "object" || item === null) continue;
       const { serverId, tools, fingerprint, confirmedAt } = item as Record<string, unknown>;
       if (typeof serverId !== "string" || typeof fingerprint !== "string" || typeof confirmedAt !== "number") continue;
-      if (!Array.isArray(tools) || !tools.every((tool) => typeof tool === "string")) continue;
-      servers.push({ serverId, tools: tools as string[], fingerprint, confirmedAt });
+      if (!Array.isArray(tools)) continue;
+      // Legacy rows stored plain tool names, which were always read.
+      const parsedTools: InstallationSharedMcpServer["tools"] = [];
+      let valid = true;
+      for (const tool of tools as unknown[]) {
+        const entry = tool as { name?: unknown; access?: unknown } | null;
+        if (typeof tool === "string") parsedTools.push({ name: tool, access: "read" });
+        else if (typeof entry === "object" && entry !== null && typeof entry.name === "string" && (entry.access === "read" || entry.access === "write")) {
+          parsedTools.push({ name: entry.name, access: entry.access });
+        } else valid = false;
+      }
+      if (!valid) continue;
+      servers.push({ serverId, tools: parsedTools, fingerprint, confirmedAt });
     }
     return servers;
   } catch {

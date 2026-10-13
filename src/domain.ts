@@ -533,10 +533,13 @@ export interface InstallationRepositoryBinding {
   isDefault: boolean;
 }
 
-/** One MCP server whose read-only tools the operator shared with every member of a group conversation. */
+export type SharedMcpAccess = "read" | "write";
+export interface InstallationSharedMcpTool { name: string; access: SharedMcpAccess }
+
+/** One MCP server whose tools (read, or write with the initiator's confirmation) the operator shared with a group conversation. */
 export interface InstallationSharedMcpServer {
   serverId: string;
-  tools: string[];
+  tools: InstallationSharedMcpTool[];
   /** `sharedMcpFingerprint` of the server config when the share was confirmed. */
   fingerprint: string;
   confirmedAt: number;

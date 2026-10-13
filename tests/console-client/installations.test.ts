@@ -375,7 +375,7 @@ test("shared MCP offers only read tools, excludes knowloom, and expansion needs 
   expect(h.button("保存群共享工具").disabled).toBe(false);
   h.button("保存群共享工具").click(); await flush();
   expect(put(h)).toHaveLength(1); expect(put(h)[0]!.path).toBe("/installations/i1/shared-mcp");
-  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "quotes", tools: ["get_quote"] }], expectedRevision: 7, acknowledged: ["group_share"] });
+  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "quotes", tools: [{ name: "get_quote", access: "read" }] }], expectedRevision: 7, acknowledged: ["group_share"] });
   h.dispose();
 });
 test("shared MCP status labels render and shrinking saves without acknowledgement", async () => {
@@ -386,7 +386,7 @@ test("shared MCP status labels render and shrinking saves without acknowledgemen
   h.button("移除服务").click(); await flush();
   expect(h.document.getElementById("shared-mcp-ack")).toBeNull(); expect(h.button("保存群共享工具").disabled).toBe(false);
   h.button("保存群共享工具").click(); await flush();
-  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "gone", tools: ["x"] }], expectedRevision: 7 }); h.dispose();
+  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "gone", tools: [{ name: "x", access: "read" }] }], expectedRevision: 7 }); h.dispose();
 });
 test("shared MCP 409 confirmation_required shows the server preview and requires the checkbox", async () => {
   const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");

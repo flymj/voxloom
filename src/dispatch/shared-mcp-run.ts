@@ -24,8 +24,8 @@ export function validSharedEntries(
 }
 
 /** Secret-free summary for intent classification. */
-export function sharedToolsSummary(entries: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[]): { server: string; tools: string[] }[] {
-  return entries.map((entry) => ({ server: entry.serverId, tools: [...entry.tools] }));
+export function sharedToolsSummary(entries: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[]): { server: string; tools: { name: string; access: "read" | "write" }[] }[] {
+  return entries.map((entry) => ({ server: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.access })) }));
 }
 
 /** Valid entries right now; any failure to read settings or credentials means no shared tools. */
@@ -50,7 +50,7 @@ export interface SharedMcpRun {
 }
 
 /**
- * Mounts a restricted, read-only grant for one group run. Null means the run proceeds without shared tools. The guard
+ * Mounts a restricted grant (read tools, and write tools that wait for confirmation) for one group run. Null means the run proceeds without shared tools. The guard
  * re-reads the installation and the settings on every call, so clearing or rebinding the share revokes a run in flight.
  */
 export async function prepareSharedMcpRun(input: {
@@ -65,14 +65,15 @@ export async function prepareSharedMcpRun(input: {
   const { dependency, paths, installation, entries } = input;
   if (entries.length === 0) return null;
   const epoch = installation.bindingEpoch;
-  const captured = new Map(entries.map((entry) => [entry.serverId, entry.fingerprint]));
+  const captured = new Map(entries.map((entry) => [entry.serverId, new Map(entry.tools.map((tool) => [tool.name, tool.access] as const))]));
+  const fingerprints = new Map(entries.map((entry) => [entry.serverId, entry.fingerprint]));
   const guard = (serverId: string, tool: string | null): boolean => {
     const current = input.getInstallation(installation.installationId);
     if (current === null || !current.enabled || current.state !== "active" || current.bindingEpoch !== epoch) return false;
     const entry = current.sharedMcp.find((item) => item.serverId === serverId);
-    const fingerprint = captured.get(serverId);
+    const fingerprint = fingerprints.get(serverId);
     if (entry === undefined || fingerprint === undefined || entry.fingerprint !== fingerprint) return false;
-    if (tool !== null && !entry.tools.includes(tool)) return false;
+    if (tool !== null && !entry.tools.some((item) => item.name === tool && item.access === captured.get(serverId)?.get(tool))) return false;
     const config = readSettings(paths).mcpServers.find((item) => item.serverId === serverId);
     return config !== undefined && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
   };
@@ -83,8 +84,8 @@ export async function prepareSharedMcpRun(input: {
       serverIds: entries.map((entry) => entry.serverId),
       confirmation: { request: async () => "rejected" },
       restrict: {
-        readOnly: true,
-        tools: new Map(entries.map((entry) => [entry.serverId, new Set(entry.tools)])),
+        tools: captured,
+        maxWriteCalls: 4,
         guard,
         maxCalls: 16,
         maxResultChars: 32_768,

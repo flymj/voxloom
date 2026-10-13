@@ -228,7 +228,7 @@ test("operator: group-shared tools block delete (in_use lists installations) and
   expect(await writeTool.json()).toMatchObject({ code: "shared_mcp_tool_not_read_only" });
   const ok = await put({ servers, expectedRevision: installation.revision, acknowledged: ["group_share"] });
   expect(ok.status).toBe(200);
-  expect(await ok.json()).toMatchObject({ sharedMcp: [{ serverId: "quotes", tools: ["get_quote"], status: "active" }] });
+  expect(await ok.json()).toMatchObject({ sharedMcp: [{ serverId: "quotes", tools: [{ name: "get_quote", access: "read" }], status: "active" }] });
   const stale = await put({ servers: [], expectedRevision: installation.revision });
   expect(stale.status).toBe(409);
   expect(await stale.json()).toMatchObject({ code: "revision_conflict" });
@@ -247,8 +247,11 @@ test("operator: GET servers/:id/tools lists live tools with tiers; unknown serve
   await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: up.accessToken }));
   const res = await f.call("/mcp/servers/quotes/tools");
   expect(res.status).toBe(200);
-  const json = await res.json() as { server: { serverId: string }; tools: Array<{ name: string; tier: string }> };
+  const json = await res.json() as { server: { serverId: string }; tools: Array<{ name: string; tier: string; share: string }> };
   expect(json.server.serverId).toBe("quotes");
+  // `share` is the tier as if the server were writable: a write tool on this read-only server is denied now but shareable as write.
+  expect(json.tools.find((tool) => tool.name === "get_quote")?.share).toBe("read");
+  expect(json.tools.find((tool) => tool.name === "submit_order")).toMatchObject({ tier: "denied", share: "write" });
   expect(json.tools.find((tool) => tool.name === "get_quote")?.tier).toBe("read");
   expect(json.tools.find((tool) => tool.name === "submit_order")?.tier).not.toBe("read");
   expect((await f.call("/mcp/servers/nope/tools")).status).toBe(404);

@@ -26,6 +26,7 @@ import {
 import { listMcpServers } from "../mcp/servers.ts";
 import {
   isShareExpansion,
+  isWriteExpansion,
   normalizeSharedMcp,
   sharedMcpEntryStatus,
   sharedMcpFingerprint,
@@ -1763,14 +1764,23 @@ export class AdminService {
         }
         throw new SharedMcpError("shared_mcp_upstream_unavailable", `MCP server ${entry.serverId} could not be reached.`, { serverId: entry.serverId });
       }
-      for (const tool of entry.tools) {
+      for (const { name: tool, access } of entry.tools) {
         const found = listed.tools.find((item) => item.name === tool);
         if (found === undefined) {
           throw new SharedMcpError("shared_mcp_tool_unknown", `Tool ${tool} does not exist on ${entry.serverId}.`, { serverId: entry.serverId, tool });
         }
-        // The catalogue tier is "read" exactly when mcpToolTier({ ...config, readOnly: true }, tool) is "read":
-        // allowed by the server's policy, advertising readOnlyHint, and not matched by tools.confirm.
-        if (found.tier !== "read") {
+        if (access === "write") {
+          if (config.readOnly !== false) {
+            throw new SharedMcpError("shared_mcp_server_read_only", `MCP server ${entry.serverId} is read-only; its write tools cannot be shared.`, { serverId: entry.serverId, tool });
+          }
+          // `share` is the tier as if the server were writable.
+          if (found.share !== "write") {
+            throw new SharedMcpError("shared_mcp_tool_not_write", `Tool ${tool} on ${entry.serverId} is not a confirmable write tool.`, { serverId: entry.serverId, tool });
+          }
+          continue;
+        }
+        // A read share needs read tier: allowed by the server's policy, advertising readOnlyHint, not matched by tools.confirm.
+        if (found.share !== "read") {
           throw new SharedMcpError("shared_mcp_tool_not_read_only", `Tool ${tool} on ${entry.serverId} is not read-only.`, { serverId: entry.serverId, tool });
         }
       }
@@ -1783,16 +1793,25 @@ export class AdminService {
       const before = previous.find((item) => item.serverId === entry.serverId);
       return before !== undefined && before.fingerprint !== fingerprints.get(entry.serverId);
     });
-    if ((reconfirm || isShareExpansion(previous, requested)) && !(input.acknowledged ?? []).includes("group_share")) {
+    const acknowledged = input.acknowledged ?? [];
+    const writeExpansion = isWriteExpansion(previous, requested)
+      || requested.some((entry) => entry.tools.some((tool) => tool.access === "write")
+        && previous.find((item) => item.serverId === entry.serverId)?.fingerprint !== fingerprints.get(entry.serverId));
+    // `group_share_write` is the stronger confirmation and also covers the group_share part of the same request.
+    const needShare = (reconfirm || isShareExpansion(previous, requested)) && !acknowledged.includes("group_share") && !acknowledged.includes("group_share_write");
+    const needWrite = writeExpansion && !acknowledged.includes("group_share_write");
+    if (needShare || needWrite) {
+      const previewOf = (entries: typeof requested) => sharedMcpPreviewText(entries.map((entry) => ({ ...entry, label: labels.get(entry.serverId) ?? entry.serverId })));
+      // A write change is confirmed with its own key (which also covers the read part of the same request).
       throw new AdminSharedMcpConfirmationError({
-        changes: ["group_share"],
-        preview: sharedMcpPreviewText(requested.map((entry) => ({ ...entry, label: labels.get(entry.serverId) ?? entry.serverId }))),
+        changes: needWrite ? ["group_share_write"] : ["group_share"],
+        preview: previewOf(needWrite ? requested : requested.map((entry) => ({ ...entry, tools: entry.tools.filter((tool) => tool.access === "read") })).filter((entry) => entry.tools.length > 0)),
       });
     }
     const now = Date.now();
     const next = requested.map((entry) => {
       const before = previous.find((item) => item.serverId === entry.serverId);
-      const unchanged = before !== undefined && entry.tools.every((tool) => before.tools.includes(tool));
+      const unchanged = before !== undefined && entry.tools.every((tool) => before.tools.some((item) => item.name === tool.name && item.access === tool.access));
       return {
         serverId: entry.serverId,
         tools: entry.tools,
