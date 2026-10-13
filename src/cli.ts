@@ -42,7 +42,9 @@ import {
 import { Registry } from "./storage/registry.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
-import { AdminConfirmationRequiredError, AdminService } from "./admin/admin-service.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
+import type { McpMountHost } from "./mcp/mount-host.ts";
+import { AdminConfirmationRequiredError, AdminService, AdminSharedMcpConfirmationError } from "./admin/admin-service.ts";
 import {
   agentRevisionCommand,
   assertAcksMatch,
@@ -161,6 +163,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] installation web-access --installation ID --enabled true|false --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; restart not needed
+  voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--json]  # share read-only MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":["…"]}]); adding servers or tools needs --ack (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]  # alias of "mcp list|remove|test" for --profile knowloom servers
@@ -2089,6 +2092,33 @@ async function installationCommand(
   json: boolean,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
+  if (action === "shared-mcp") {
+    const options = parseOptions(args.slice(1), ["--installation", "--servers", "--expected-revision"], ["--clear", "--ack"]);
+    const clear = options.flags.has("--clear");
+    const raw = options.values.get("--servers");
+    if (clear === (raw !== undefined)) throw new Error("pass exactly one of --servers JSON or --clear");
+    let servers: unknown = [];
+    if (raw !== undefined) {
+      try {
+        servers = JSON.parse(raw);
+      } catch {
+        throw new Error("--servers must be valid JSON");
+      }
+    }
+    try {
+      const updated = await admin.setInstallationSharedMcp(required(options, "--installation"), {
+        servers,
+        expectedRevision: integer(options, "--expected-revision")!,
+        acknowledged: options.flags.has("--ack") ? ["group_share"] : [],
+      });
+      return success(updated, json);
+    } catch (error) {
+      if (error instanceof AdminSharedMcpConfirmationError) {
+        return { code: 2, stdout: "", stderr: `${error.details.preview}\n需要确认：加上 --ack 重新执行以启用共享。\n` };
+      }
+      throw error;
+    }
+  }
   if (action === "pause" || action === "resume" || action === "unbind") {
     const options = parseOptions(args.slice(1), [
       "--installation",
@@ -2894,11 +2924,20 @@ export async function runCli(
     const credentials = CredentialStore.open(invocation.paths.credentialsFile);
     const registry = Registry.open(invocation.paths.registryDb);
     const workspaces = new WorkspaceManager(invocation.paths.workspacesDir);
+    // Only `installation shared-mcp` lists upstream tools; the host (a loopback proxy it never starts here) is made on demand.
+    const mcpHost: { current: Promise<McpMountHost> | null } = { current: null };
+    const sharedHost = (): Promise<McpMountHost> =>
+      mcpHost.current ??= import("./mcp/mount-host.ts").then((module) => module.createMcpMountHost({ paths: invocation.paths, credentials }));
     const admin = new AdminService({
       registry,
       workspaces,
       credentials,
       paths: invocation.paths,
+      sharedMcpTools: {
+        ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+        list: () => { throw new Error("not supported in the CLI"); },
+        tools: async (owner, serverId) => (await sharedHost()).tools(owner, serverId),
+      },
       ...(seams.announcementDraft === undefined
         ? {}
         : { announcementDraft: seams.announcementDraft }),
@@ -3064,6 +3103,7 @@ export async function runCli(
       }
       throw new Error(`unknown command ${command}`);
     } finally {
+      await (await mcpHost.current?.catch(() => null))?.close().catch(() => {});
       workspaces.close();
       registry.close();
     }

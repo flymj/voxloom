@@ -24,6 +24,16 @@ import {
   type AssistantKnowledgeBase, type AssistantMcpServer, type AssistantMessage, type AssistantOutcome,
 } from "./agent-assistant.ts";
 import { listMcpServers } from "../mcp/servers.ts";
+import {
+  isShareExpansion,
+  normalizeSharedMcp,
+  sharedMcpEntryStatus,
+  sharedMcpFingerprint,
+  sharedMcpPreviewText,
+  SharedMcpError,
+  type SharedMcpStatus,
+} from "../mcp/shared-mcp.ts";
+import type { McpScopeServer, McpScopeToolsResult } from "../mcp/mount-host.ts";
 import type { AgentAssistantPort } from "./agent-assistant-port.ts";
 import { renderTeamInstruction } from "../accounts/personal-tools/agent-run.ts";
 import { buildTeamSnapshot } from "../accounts/personal-tools/team-snapshot.ts";
@@ -231,6 +241,28 @@ export class AdminMcpServerError extends Error {
   }
 }
 
+/** Group-shared MCP tools widen who can use the operator's credential: needs `group_share` acknowledged. */
+export class AdminSharedMcpConfirmationError extends Error {
+  readonly status = 409;
+  readonly code = "confirmation_required";
+  constructor(readonly details: { preview: string; changes: string[] }) {
+    super("Sharing these tools with the whole group needs explicit confirmation.");
+    this.name = "AdminSharedMcpConfirmationError";
+  }
+}
+
+/** Where shared-MCP validation reads the live tool catalogue (an `McpMountHost` in practice). */
+export interface SharedMcpToolsSource {
+  /** Scope the console process's MCP settings and credentials belong to. */
+  ownerAccountId: string;
+  list(ownerAccountId: string): McpScopeServer[];
+  tools(ownerAccountId: string, serverId: string): Promise<McpScopeToolsResult>;
+}
+
+export type InstallationSharedMcpView = Omit<ConversationInstallation, "sharedMcp"> & {
+  sharedMcp: (ConversationInstallation["sharedMcp"][number] & { status: SharedMcpStatus })[];
+};
+
 export class AdminAssistantFieldError extends Error {
   readonly status = 400;
   readonly code = "assistant_field_not_allowed";
@@ -315,6 +347,8 @@ export interface AdminServiceOptions {
   /** Knowledge bases the owner can currently see; absent when this host has no such listing. */
   visibleKnowledge?: () => Promise<AssistantKnowledgeBase[]>;
   now?: () => number;
+  /** Live MCP tool catalogue for group-shared tool validation; absent hosts can only clear shares. */
+  sharedMcpTools?: SharedMcpToolsSource;
   /** Read-only run-log archive port for the board task log panel; null until the
    * host owns a log store. Writes stay with the execution worker. */
   opsRunLogs?: RunLogReadPort | null;
@@ -370,6 +404,7 @@ export class AdminService {
   readonly #agentAssistant: AgentAssistantPort | null;
   readonly #visibleKnowledge: (() => Promise<AssistantKnowledgeBase[]>) | null;
   readonly #now: () => number;
+  readonly #sharedMcpTools: SharedMcpToolsSource | undefined;
   readonly #opsRunLogs: RunLogReadPort | null;
   readonly #opsExecutionAvailable: boolean;
   #knowloomBridge: KnowLoomBridgePort | null = null;
@@ -379,6 +414,7 @@ export class AdminService {
     this.#registry = options.registry;
     this.#workspaces = options.workspaces;
     this.#credentials = options.credentials;
+    this.#sharedMcpTools = options.sharedMcpTools;
     this.#paths = options.paths ?? null;
     this.#ownerAccountId = options.ownerAccountId ?? "platform";
     this.#skillCatalogAccountWorker = options.skillCatalogAccountWorker === true;
@@ -1662,6 +1698,110 @@ export class AdminService {
           webAccessEnabled,
           expectedRevision,
         ),
+      () => this.installation(installationId).revision,
+    );
+  }
+
+  /** The installation with each shared MCP entry's live status against this scope's settings and credentials. */
+  installationSharedMcpView(installation: ConversationInstallation): InstallationSharedMcpView {
+    if (installation.sharedMcp.length === 0) return { ...installation, sharedMcp: [] };
+    let configs: ReturnType<typeof readSettings>["mcpServers"] = [];
+    try {
+      configs = readSettings(this.#requirePaths()).mcpServers;
+    } catch {
+      configs = [];
+    }
+    return {
+      ...installation,
+      sharedMcp: installation.sharedMcp.map((entry) => {
+        const config = configs.find((item) => item.serverId === entry.serverId) ?? null;
+        const credentialConfigured = config !== null && this.#credentials.getMcpCredential(entry.serverId) !== null;
+        return { ...entry, status: sharedMcpEntryStatus(entry, { config, credentialConfigured }) };
+      }),
+    };
+  }
+
+  async setInstallationSharedMcp(
+    installationId: string,
+    input: { servers: unknown; expectedRevision: number; acknowledged?: readonly string[] },
+  ): Promise<ConversationInstallation> {
+    const installation = this.installation(installationId);
+    const requested = normalizeSharedMcp(input.servers);
+    if (requested.length > 0) {
+      if (installation.provider !== "dingtalk") {
+        throw new SharedMcpError("shared_mcp_provider_unsupported", "Shared MCP tools are only available in DingTalk group conversations.");
+      }
+      const discovered = this.#registry.getDiscovered(installation.connectionId, installation.conversationId);
+      const kind = discovered?.conversationKind
+        ?? this.#registry.latestConversationInbox(installation.connectionId, installation.conversationId)?.event.conversationKind;
+      if (kind === "direct") {
+        throw new SharedMcpError("shared_mcp_direct_conversation", "Shared MCP tools cannot be enabled in a direct conversation.");
+      }
+    }
+    const source = this.#sharedMcpTools;
+    const configs = requested.length === 0 ? [] : readSettings(this.#requirePaths()).mcpServers;
+    const labels = new Map<string, string>();
+    const fingerprints = new Map<string, string>();
+    for (const entry of requested) {
+      const config = configs.find((item) => item.serverId === entry.serverId);
+      if (config === undefined || config.profile === "knowloom") {
+        throw new SharedMcpError("shared_mcp_server_unknown", `MCP server ${entry.serverId} is not available.`, { serverId: entry.serverId });
+      }
+      if (config.auth.kind !== "none" && this.#credentials.getMcpCredential(entry.serverId) === null) {
+        throw new SharedMcpError("shared_mcp_not_authenticated", `MCP server ${entry.serverId} is not authenticated.`, { serverId: entry.serverId });
+      }
+      if (source === undefined) {
+        throw new SharedMcpError("shared_mcp_upstream_unavailable", "MCP tools cannot be listed in this host.", { serverId: entry.serverId });
+      }
+      const listed = await source.tools(source.ownerAccountId, entry.serverId);
+      if (!listed.ok) {
+        if (listed.reason === "unknown_server") {
+          throw new SharedMcpError("shared_mcp_server_unknown", `MCP server ${entry.serverId} is not available.`, { serverId: entry.serverId });
+        }
+        if (listed.reason === "not_authenticated" || listed.reason === "unauthorized") {
+          throw new SharedMcpError("shared_mcp_not_authenticated", `MCP server ${entry.serverId} is not authenticated.`, { serverId: entry.serverId });
+        }
+        throw new SharedMcpError("shared_mcp_upstream_unavailable", `MCP server ${entry.serverId} could not be reached.`, { serverId: entry.serverId });
+      }
+      for (const tool of entry.tools) {
+        const found = listed.tools.find((item) => item.name === tool);
+        if (found === undefined) {
+          throw new SharedMcpError("shared_mcp_tool_unknown", `Tool ${tool} does not exist on ${entry.serverId}.`, { serverId: entry.serverId, tool });
+        }
+        // The catalogue tier is "read" exactly when mcpToolTier({ ...config, readOnly: true }, tool) is "read":
+        // allowed by the server's policy, advertising readOnlyHint, and not matched by tools.confirm.
+        if (found.tier !== "read") {
+          throw new SharedMcpError("shared_mcp_tool_not_read_only", `Tool ${tool} on ${entry.serverId} is not read-only.`, { serverId: entry.serverId, tool });
+        }
+      }
+      labels.set(entry.serverId, config.label);
+      fingerprints.set(entry.serverId, sharedMcpFingerprint(config));
+    }
+    const previous = installation.sharedMcp;
+    // A changed upstream (URL or auth kind) is a new share even with the same tool names.
+    const reconfirm = requested.some((entry) => {
+      const before = previous.find((item) => item.serverId === entry.serverId);
+      return before !== undefined && before.fingerprint !== fingerprints.get(entry.serverId);
+    });
+    if ((reconfirm || isShareExpansion(previous, requested)) && !(input.acknowledged ?? []).includes("group_share")) {
+      throw new AdminSharedMcpConfirmationError({
+        changes: ["group_share"],
+        preview: sharedMcpPreviewText(requested.map((entry) => ({ ...entry, label: labels.get(entry.serverId) ?? entry.serverId }))),
+      });
+    }
+    const now = Date.now();
+    const next = requested.map((entry) => {
+      const before = previous.find((item) => item.serverId === entry.serverId);
+      const unchanged = before !== undefined && entry.tools.every((tool) => before.tools.includes(tool));
+      return {
+        serverId: entry.serverId,
+        tools: entry.tools,
+        fingerprint: fingerprints.get(entry.serverId)!,
+        confirmedAt: unchanged && before !== undefined && before.fingerprint === fingerprints.get(entry.serverId) ? before.confirmedAt : now,
+      };
+    });
+    return revisionChecked(
+      () => this.#registry.setInstallationSharedMcp(installationId, next, input.expectedRevision),
       () => this.installation(installationId).revision,
     );
   }

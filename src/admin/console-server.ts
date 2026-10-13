@@ -89,6 +89,7 @@ import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../kno
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
+import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
 import { handleKnowledgeVisibleRequest, listVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
@@ -127,6 +128,7 @@ import {
   AdminConfirmationRequiredError,
   AdminMcpServerError,
   AdminRevisionConflictError,
+  AdminSharedMcpConfirmationError,
   AdminService,
   AdminTeamError,
   AdminAgentDeleteError,
@@ -647,6 +649,13 @@ export async function startAdminConsole(options: {
     paths: options.paths,
     ...(options.accountWorker === true && process.env.VOXLOOM_ACCOUNT_ID ? { ownerAccountId: process.env.VOXLOOM_ACCOUNT_ID } : {}),
     skillCatalogAccountWorker: options.accountWorker === true,
+    // The MCP HTTP handler and the mount host both read options.paths/credentials (the tenant root inside a worker), so the
+    // platform owner id selects exactly that scope in either process.
+    sharedMcpTools: {
+      ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+      list: (owner) => mcpMount.list(owner),
+      tools: (owner, serverId) => mcpMount.tools(owner, serverId),
+    },
     runtimeConfig,
     opsRunLogs: opsRunLogs,
     // The board execution worker + Runtime dispatch ports are wired below, so the
@@ -744,6 +753,9 @@ export async function startAdminConsole(options: {
       credentials,
       principal: options.accountWorker === true ? `account:${basename(options.paths.root)}` : "operator",
       agentsUsing: (serverId) => admin.listAgents().filter((agent) => agent.mcpServers.includes(serverId)).map((agent) => agent.agentId),
+      installationsSharing: (serverId) => admin.listInstallations()
+        .filter((installation) => installation.sharedMcp.some((entry) => entry.serverId === serverId))
+        .map((installation) => installation.installationId),
     }),
   };
   try {
@@ -1390,6 +1402,12 @@ async function handleRequest(
     }
     if (error instanceof AdminTeamError || error instanceof AdminAgentDeleteError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
+    if (error instanceof SharedMcpError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message, details: error.details });
+    }
+    if (error instanceof AdminSharedMcpConfirmationError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message, details: error.details });
     }
     if (error instanceof AdminMcpServerError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
@@ -2128,7 +2146,7 @@ async function routeRequest(
     return jsonResponse(200, admin.listDiscoveredConversations());
   }
   if (request.method === "GET" && path === "/api/admin/v1/installations") {
-    return jsonResponse(200, admin.listInstallations());
+    return jsonResponse(200, admin.listInstallations().map((item) => admin.installationSharedMcpView(item)));
   }
   if (
     request.method === "GET" &&
@@ -2357,6 +2375,22 @@ async function routeRequest(
       body.enabled,
       body.expectedRevision,
     ));
+  }
+  const installationSharedMcp = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/shared-mcp$/u,
+  );
+  if (installationSharedMcp !== null && request.method === "PUT") {
+    const body = z.object({
+      servers: z.array(z.object({ serverId: z.string(), tools: z.array(z.string()) })),
+      expectedRevision: z.number(),
+      acknowledged: z.array(z.string()).optional(),
+    }).parse(await requestBody(request));
+    const updated = await admin.setInstallationSharedMcp(decodeURIComponent(installationSharedMcp[1]!), {
+      servers: body.servers,
+      expectedRevision: body.expectedRevision,
+      ...(body.acknowledged === undefined ? {} : { acknowledged: body.acknowledged }),
+    });
+    return jsonResponse(200, admin.installationSharedMcpView(updated));
   }
   const knowledgeMatch = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge$/u,

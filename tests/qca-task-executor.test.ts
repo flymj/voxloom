@@ -45,6 +45,7 @@ function installation(): ConversationInstallation {
     replyMode: "mention_only",
     taskMode: "conversation",
     webAccessEnabled: false,
+    sharedMcp: [],
     dreamTimeOverride: null,
     enabled: true,
     revision: 1,

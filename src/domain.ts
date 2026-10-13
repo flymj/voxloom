@@ -533,6 +533,15 @@ export interface InstallationRepositoryBinding {
   isDefault: boolean;
 }
 
+/** One MCP server whose read-only tools the operator shared with every member of a group conversation. */
+export interface InstallationSharedMcpServer {
+  serverId: string;
+  tools: string[];
+  /** `sharedMcpFingerprint` of the server config when the share was confirmed. */
+  fingerprint: string;
+  confirmedAt: number;
+}
+
 export interface ConversationInstallation {
   bindingEpoch: number;
   installationId: string;
@@ -552,6 +561,7 @@ export interface ConversationInstallation {
   replyMode: "mention_only" | "adaptive";
   taskMode: "conversation" | "private_task";
   webAccessEnabled: boolean;
+  sharedMcp: InstallationSharedMcpServer[];
   dreamTimeOverride: string | null;
   enabled: boolean;
   revision: number;

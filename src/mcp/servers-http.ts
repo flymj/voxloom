@@ -32,6 +32,8 @@ export interface McpHttpContext {
   credentials: CredentialStore;
   /** Ids of the Agents in this scope that mount `serverId`. */
   agentsUsing: (serverId: string) => string[];
+  /** Ids of the installations in this scope whose group-shared tools come from `serverId`. */
+  installationsSharing?: ((serverId: string) => string[]) | undefined;
   /** Who OAuth flows are bound to: "operator" on the root console, the account id in a worker. */
   principal: string;
   service?: McpServiceOptions | undefined;
@@ -227,7 +229,10 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
           await readOptionalBody(request);
           require(serverId);
           const agents = ctx.agentsUsing(serverId);
-          if (agents.length > 0) return fail(409, "in_use", "Agents still use this MCP server.", { agents });
+          const installations = ctx.installationsSharing?.(serverId) ?? [];
+          if (agents.length > 0 || installations.length > 0) {
+            return fail(409, "in_use", "Agents or group conversations still use this MCP server.", { agents, installations });
+          }
           removeMcpServer(ctx.paths, ctx.credentials, serverId);
           return new Response(null, { status: 204 });
         }
