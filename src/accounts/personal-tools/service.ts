@@ -1431,7 +1431,7 @@ export class PersonalToolsService implements PersonalHttpService {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
             this.#channelPublisher.protectKnowledge(tracked.userId, tracked.requestId);
           }
-          const lease = await host.prepare({ runRef: tracked.requestId, serverIds: input.mcpServers!, confirmation: this.#mcpConfirmation });
+          const lease = await host.prepare({ runRef: tracked.requestId, serverIds: input.mcpServers!, confirmation: this.#mcpConfirmation, ownerAccountId: request.agent.ownerAccountId });
           if (lease !== null) tracked.mcp = lease;
         } catch { throw new Error("personal_mcp_unavailable"); }
         // Cancellation can race listener startup. Never dispatch a grant after the task ended.

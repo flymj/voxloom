@@ -172,9 +172,18 @@ setting.
 
 Generic remote MCP (Model Context Protocol) servers over streamable HTTP, with
 no authentication, a Bearer token or OAuth 2.1. They are configured only
-through these commands (there is no HTTP route or Console page yet). `mcp test`
+through these commands or the Console HTTP routes below. `mcp test`
 shows what a server would offer; `agent add|update --mcp-server` mounts it into
 an Agent's personal-task runs (see "Mounting MCP servers into Agents" below).
+
+**Console.** Operators manage the platform's servers (`/api/admin/v1/mcp/*`,
+operator bearer); every signed-in user manages their own in their private
+account worker, with the same rules: read-only by default, writable only with
+the `write` acknowledgement, new mounts on an Agent only with
+`mcpServers+:<id>`, secrets write-only (never returned). An Agent mounts servers
+from its owner's scope only: a user's Agent never sees platform servers (or
+another user's), and a platform Agent never sees a user's. Deleting a server
+that an Agent still uses is refused (`in_use`).
 
 ```text
 voxloom --data-dir DATA mcp list [--json]

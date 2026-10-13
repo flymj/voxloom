@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { runCli } from "../src/cli.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { readSettings, writeSettings } from "../src/config/settings.ts";
@@ -146,7 +147,7 @@ test("mcp add --profile knowloom becomes a u:<id> scope source and is never moun
   expect(resolved.sources.get("u:mine")).toMatchObject({ kind: "user", label: "Mine", url: "https://kb.example.internal/mcp/", token: TOKEN, kbIds: null });
   expect(listUserKnowledgeSources(f.paths, f.credentials)).toMatchObject([{ sourceId: "mine", tokenConfigured: true }]);
   const host = createMcpMountHost({ paths: f.paths, credentials: f.credentials });
-  expect(await host.prepare({ runRef: "run-1", serverIds: ["mine"], confirmation: {} as never })).toBeNull();
+  expect(await host.prepare({ runRef: "run-1", serverIds: ["mine"], confirmation: {} as never, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID })).toBeNull();
   await host.close();
 });
 

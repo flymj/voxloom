@@ -48,6 +48,8 @@ export interface McpMountGrantInput {
   runRef: string;
   /** Settings `mcpServers` ids this run may reach. */
   serverIds: readonly string[];
+  /** Opaque configuration scope (the owning account); handed back to `resolveServer` / `createClient` for this grant. */
+  scope?: string | undefined;
 }
 
 export interface McpMountGrant {
@@ -57,9 +59,9 @@ export interface McpMountGrant {
 
 export interface McpMountServerOptions {
   /** Live settings lookup; null for a server that was removed since the grant was issued. */
-  resolveServer: (serverId: string) => McpServerConfig | null;
+  resolveServer: (serverId: string, scope: string | undefined) => McpServerConfig | null;
   /** One client per grant and server (own upstream session); holds the credential via its token provider. */
-  createClient: (config: McpServerConfig) => McpClient;
+  createClient: (config: McpServerConfig, scope: string | undefined) => McpClient;
   confirmation: McpConfirmationPort;
   /** Defaults to one JSON line on stdout. */
   audit?: ((line: McpAuditLine) => void) | undefined;
@@ -87,6 +89,7 @@ interface Grant {
   token: string;
   runRef: string;
   serverIds: ReadonlySet<string>;
+  scope: string | undefined;
   clients: Map<string, McpClient>;
   catalogs: Map<string, { at: number; tools: McpTool[] }>;
   active: Set<AbortController>;
@@ -150,7 +153,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
   const clientFor = (grant: Grant, config: McpServerConfig): McpClient => {
     let client = grant.clients.get(config.serverId);
     if (client === undefined) {
-      client = options.createClient(config);
+      client = options.createClient(config, grant.scope);
       grant.clients.set(config.serverId, client);
     }
     return client;
@@ -173,7 +176,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
   const listTools = async (grant: Grant, signal: AbortSignal): Promise<unknown[]> => {
     const out: unknown[] = [];
     for (const serverId of [...grant.serverIds].sort()) {
-      const config = options.resolveServer(serverId);
+      const config = options.resolveServer(serverId, grant.scope);
       if (config === null) continue;
       try {
         for (const tool of await catalog(grant, config, signal)) {
@@ -211,7 +214,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       emit(grant, flat(serverId, MAX_NAME), tool, "read", "unknown_tool");
       return toolError(id, "unknown tool");
     }
-    const config = options.resolveServer(serverId);
+    const config = options.resolveServer(serverId, grant.scope);
     if (config === null) {
       emit(grant, serverId, tool, "read", "unknown_tool");
       return toolError(id, "unknown tool");
@@ -361,7 +364,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       if (closed) throw new Error("mcp mount server is closed");
       const token = randomBytes(32).toString("base64url");
       const grant: Grant = {
-        grantId: randomUUID(), token, runRef: input.runRef, serverIds: new Set(input.serverIds),
+        grantId: randomUUID(), token, runRef: input.runRef, serverIds: new Set(input.serverIds), scope: input.scope,
         clients: new Map(), catalogs: new Map(), active: new Set(),
       };
       grants.set(token, grant);

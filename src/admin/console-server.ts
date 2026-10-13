@@ -8,7 +8,7 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import { repositoryBindingsInputSchema } from "./repository-bindings.ts";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
@@ -88,6 +88,7 @@ import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
+import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { createMcpMountHost, type McpMountHost } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
 import { handleKnowledgeVisibleRequest, listVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
@@ -112,7 +113,7 @@ import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
-import { ASSISTANT_FIELDS } from "./agent-change.ts";
+import { ASSISTANT_FIELDS, confirmationKeys, mcpServerChangeItems } from "./agent-change.ts";
 import { ASSISTANT_MAX_HISTORY, ASSISTANT_MAX_TEXT } from "./agent-assistant.ts";
 import { RuntimeAgentAssistantPort, type AgentAssistantPort } from "./agent-assistant-port.ts";
 import { hostSkillsRoute } from "./host-skills-route.ts";
@@ -124,6 +125,7 @@ import {
   assertNoSelfWorkspaceChange,
   AdminAssistantUnavailableError,
   AdminConfirmationRequiredError,
+  AdminMcpServerError,
   AdminRevisionConflictError,
   AdminService,
   AdminTeamError,
@@ -204,7 +206,19 @@ const teamPatchSchema = agentTeamCreateObjectSchema.partial().extend({
 }).strict();
 const agentPatchSchema = agentCreateObjectSchema.partial().extend({
   expectedRevision: z.number().int().positive(),
+  /** Confirmation keys for widening changes made over HTTP (currently `mcpServers+:<id>`). */
+  acknowledged: z.array(z.string().max(500)).max(200).optional(),
 }).strict();
+/** Mounting a new MCP server on an Agent needs the caller to name it (`mcpServers+:<id>`); removals are free. */
+function mcpAckRequired(before: readonly string[], after: readonly string[] | undefined, acknowledged: readonly string[] | undefined): Response | null {
+  if (after === undefined) return null;
+  const missing = confirmationKeys(mcpServerChangeItems(before, after)).filter(key => !(acknowledged ?? []).includes(key));
+  return missing.length === 0 ? null : jsonResponse(409, {
+    code: "confirmation_required",
+    message: "Mounting an MCP server on this Agent needs explicit confirmation.",
+    changes: missing,
+  });
+}
 const assistantApplySchema = z.object({
   expectedRevision: z.number().int().positive(),
   patch: z.record(z.string(), z.unknown()).refine(value => Object.keys(value).length > 0, "patch must not be empty"),
@@ -725,6 +739,12 @@ export async function startAdminConsole(options: {
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     sources: { paths: options.paths, credentials },
+    mcp: createMcpHttpHandler({
+      paths: options.paths,
+      credentials,
+      principal: options.accountWorker === true ? `account:${basename(options.paths.root)}` : "operator",
+      agentsUsing: (serverId) => admin.listAgents().filter((agent) => agent.mcpServers.includes(serverId)).map((agent) => agent.agentId),
+    }),
   };
   try {
     if (accountContext.worker) {
@@ -1229,6 +1249,8 @@ interface ConsoleAccountContext {
   knowledge?: { provisioner: KnowledgeProvisioner; reconcile: () => void; listKbs?: KnowledgeCatalogLister } | null;
   /** Account-worker only: the user's own KB MCP sources (settings + credential store). */
   sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
+  /** `/api/admin/v1/mcp/*` for this process's own settings: the platform's on the root console, the user's in a worker. */
+  mcp?: (request: Request) => Promise<Response | null>;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -1328,6 +1350,11 @@ async function handleRequest(
       const sourcesResponse = await handleKnowledgeSourcesRequest(request, accounts.sources);
       if (sourcesResponse !== null) return sourcesResponse;
     }
+    // The operator manages platform MCP servers, each user their own (inside their worker); same handler, own settings.
+    if (accounts.mcp !== undefined) {
+      const mcpResponse = await accounts.mcp(request);
+      if (mcpResponse !== null) return mcpResponse;
+    }
     // Both the operator and account workers list their own authorized knowledge.
     if (accounts.sources !== undefined) {
       const visibleResponse = await handleKnowledgeVisibleRequest(request, accounts.sources);
@@ -1362,6 +1389,9 @@ async function handleRequest(
       return jsonResponse(error.status, error.toJSON());
     }
     if (error instanceof AdminTeamError || error instanceof AdminAgentDeleteError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
+    if (error instanceof AdminMcpServerError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
     if (error instanceof AdminKnowledgeSourceError) {
@@ -1524,9 +1554,12 @@ async function routeRequest(
     return jsonResponse(200, admin.listAgentViews());
   }
   if (request.method === "POST" && path === "/api/admin/v1/agents") {
-    return jsonResponse(201, admin.agentView(admin.createAgent(agentCreateSchema.parse(
-      await requestBody(request),
-    ))));
+    const raw = await requestBody(request);
+    const { acknowledged, ...fields } = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+    const created = agentCreateSchema.parse(fields) as AgentCreateInput;
+    const ack = mcpAckRequired([], created.mcpServers, z.array(z.string().max(500)).max(200).optional().parse(acknowledged));
+    if (ack !== null) return ack;
+    return jsonResponse(201, admin.agentView(admin.createAgent(created)));
   }
   const agentWorkspaceStatusMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/workspace-status$/u);
   if (agentWorkspaceStatusMatch !== null && request.method === "GET") {
@@ -1651,10 +1684,12 @@ async function routeRequest(
   const agentMatch = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)$/u);
   if (agentMatch !== null && request.method === "PATCH") {
     const body = agentPatchSchema.parse(await requestBody(request));
-    const { expectedRevision, ...rawPatch } = body;
+    const { expectedRevision, acknowledged, ...rawPatch } = body;
     const patch = Object.fromEntries(
       Object.entries(rawPatch).filter(([, value]) => value !== undefined),
     ) as Partial<AgentCreateInput>;
+    const ack = mcpAckRequired(admin.agent(decodeURIComponent(agentMatch[1]!)).mcpServers, patch.mcpServers, acknowledged);
+    if (ack !== null) return ack;
     return jsonResponse(200, admin.agentView(admin.updateAgent(
       decodeURIComponent(agentMatch[1]!),
       expectedRevision,

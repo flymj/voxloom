@@ -1441,10 +1441,11 @@ describe("cancelled executor execution closure",()=>{
       const { writeSettings } = await import("../src/config/settings.ts");
       const mock = startMockMcpServer(); cleanups.push(() => mock.stop());
       return { mock, make: (paths: ReturnType<typeof resolvePaths>) => {
-        writeSettings(paths, { mcpServers: [{ serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly, createdAt: new Date().toISOString() }] });
-        const store = CredentialStore.open(paths.credentialsFile);
-        store.putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
-        const host = createMcpMountHost({ paths, credentials: store, audit: () => {} });
+        // The Agent is user-owned, so its servers and credentials live in that user's tenant, not the platform's.
+        const tenant = prepareAccountTenant(paths, A).paths;
+        writeSettings(tenant, { mcpServers: [{ serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly, createdAt: new Date().toISOString() }] });
+        CredentialStore.open(tenant.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
+        const host = createMcpMountHost({ paths, credentials: CredentialStore.open(paths.credentialsFile), audit: () => {} });
         cleanups.push(() => host.close());
         return host;
       } };

@@ -186,6 +186,66 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
   return describe(find(paths, input.serverId), store);
 }
 
+export interface UpdateMcpServerInput extends Omit<AddMcpServerInput, "profile"> {
+  /** Replace the stored header map (undefined keeps it; secrets in headers cannot be read back, so they are kept by default). */
+  keepHeaders?: boolean | undefined;
+  /** Keep the stored timeout when `timeoutMs` is undefined. */
+  keepTimeout?: boolean | undefined;
+}
+
+/**
+ * Change a generic server in place. `createdAt` is preserved. A stored credential survives unless the auth kind changed
+ * (then it is dropped, since it no longer fits); a new `bearerToken` replaces it. Rolls back credential and settings on failure.
+ */
+export function updateMcpServer(paths: VoxLoomPaths, store: CredentialStore, input: UpdateMcpServerInput): McpListedServer {
+  assertServerId(input.serverId);
+  const servers = readSettings(paths).mcpServers;
+  const existing = servers.find((item) => item.serverId === input.serverId);
+  if (existing === undefined || existing.profile === "knowloom") throw new McpServerError("not_found", "MCP server not found.");
+  const auth = input.auth ?? { kind: "none" as const };
+  if (input.bearerToken !== undefined && auth.kind !== "bearer") {
+    throw new McpServerError("invalid_request", "A bearer token only applies to bearer authentication.");
+  }
+  const headers = input.keepHeaders === true && input.headers === undefined ? existing.headers : input.headers;
+  const candidate: McpServerInput = {
+    serverId: existing.serverId,
+    label: input.label,
+    url: input.url,
+    transport: "streamable-http",
+    auth,
+    ...(headers === undefined || Object.keys(headers).length === 0 ? {} : { headers }),
+    timeoutMs: input.timeoutMs ?? (input.keepTimeout === true ? existing.timeoutMs : undefined),
+    ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
+    ...(input.tools === undefined ? {} : { tools: input.tools }),
+    ...(existing.migratedFrom === undefined ? {} : { migratedFrom: existing.migratedFrom }),
+    createdAt: existing.createdAt,
+  } as McpServerInput;
+  if (candidate.timeoutMs === undefined) delete (candidate as { timeoutMs?: number }).timeoutMs;
+  const previous = store.getMcpCredential(input.serverId);
+  const kindChanged = previous !== null && previous.kind !== auth.kind;
+  try {
+    if (input.bearerToken !== undefined) store.putMcpCredential(input.serverId, { kind: "bearer", accessToken: input.bearerToken });
+    else if (kindChanged) store.deleteMcpCredential(input.serverId);
+  } catch (error) {
+    throw new McpServerError("invalid_request", (error as Error).message);
+  }
+  try {
+    writeSettings(paths, { mcpServers: servers.map((item) => (item.serverId === input.serverId ? candidate : item)) });
+  } catch (error) {
+    if (previous !== null) store.putMcpCredential(input.serverId, previous);
+    else store.deleteMcpCredential(input.serverId);
+    throw error;
+  }
+  return describe(find(paths, input.serverId), store);
+}
+
+/** Forget the stored credential (the server stays configured). */
+export function clearMcpCredential(paths: VoxLoomPaths, store: CredentialStore, serverId: string): McpListedServer {
+  const config = find(paths, serverId);
+  store.deleteMcpCredential(serverId);
+  return describe(config, store);
+}
+
 export function removeMcpServer(paths: VoxLoomPaths, store: CredentialStore, serverId: string): void {
   find(paths, serverId);
   const servers = readSettings(paths).mcpServers;
