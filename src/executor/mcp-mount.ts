@@ -65,12 +65,19 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
   ].join("\n");
 }
 
-/** Host text for a group-shared run (design 5.2): read tools only, no confirmation flow. */
+/** Host text for a group-shared run (design 5.2): read tools run freely, write tools wait for the initiator's confirmation in the group. */
 export function sharedMcpInstruction(grant: McpRunGrant): string {
-  const names = grant.servers.flatMap(server =>
-    (server.tools ?? []).filter(tool => tool.tier === "read").map(tool => `${server.serverId}__${tool.name}`));
-  return `本群共享只读工具（由本群机器人所有者授权，使用其账号只读访问）：${names.length === 0 ? "（无）" : names.join("、")}。`
-    + "结果会公开在本群。只用于回答本条请求，回答中注明使用了本群共享能力。不得尝试写操作或调用未列出的工具。";
+  const names = (tier: "read" | "write") => grant.servers.flatMap(server =>
+    (server.tools ?? []).filter(tool => tool.tier === tier).map(tool => `${server.serverId}__${tool.name}`));
+  const read = names("read");
+  const write = names("write");
+  return [
+    "本群共享工具（由本群机器人所有者授权，使用其账号访问）：",
+    `只读：${read.length === 0 ? "（无）" : read.join("、")}`,
+    `写操作（需发起人在群里确认）：${write.length === 0 ? "（无）" : write.join("、")}`,
+    "结果会公开在本群。只用于回答本条请求，回答中注明使用了本群共享能力。不得调用未列出的工具。",
+    "写调用会暂停，等待发起人在群里回复「@机器人 确认 CODE」；被拒绝或超时即失败，不要重试或换用其它途径绕过。",
+  ].join("\n");
 }
 
 /**

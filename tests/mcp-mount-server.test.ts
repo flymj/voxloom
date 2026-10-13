@@ -176,12 +176,13 @@ test("argument summaries are bounded and hide secret-looking keys", () => {
 // ---- restricted (group-shared) grants ----
 import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
 
-async function restricted(overrides: Partial<McpServerConfig> = {}, extra: Partial<McpGrantRestriction> = {}, allow = ["get_quote"]) {
-  const env = await setup(overrides);
+type Allow = string | [string, "read" | "write"];
+async function restricted(overrides: Partial<McpServerConfig> = {}, extra: Partial<McpGrantRestriction> = {}, allow: Allow[] = ["get_quote"], answer: McpConfirmationOutcome = "approved") {
+  const env = await setup(overrides, answer);
   const context = { installationId: "inst-1", senderId: "sender-1" };
   const grant = env.mount.issueGrant({
     runRef: "run-r", serverIds: ["quotes"],
-    restrict: { readOnly: true, tools: new Map([["quotes", new Set(allow)]]), context, ...extra },
+    restrict: { tools: new Map([["quotes", new Map(allow.map((item) => typeof item === "string" ? [item, "read" as const] : item))]]), context, ...extra },
   });
   const toolCalls = () => env.upstream.calls.filter((call) => call.tool !== undefined);
   return { ...env, grant, toolCalls };
@@ -201,14 +202,71 @@ test("restricted grant lists only allow-listed read tools; write, unlisted and u
   expect(audit.map((line) => line.outcome)).toEqual(["unknown_tool", "unknown_tool", "unknown_tool"]);
 });
 
-test("restricted grant never asks for confirmation, even for a write-tier tool on a writable server that is in the allow list", async () => {
-  const { grant, rpc, asked, toolCalls, audit } = await restricted({ readOnly: false }, {}, ["get_quote", "submit_order"]);
-  expect(await listedNames(rpc, grant.token)).toEqual(["quotes__get_quote"]);
-  const called = await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "X" } });
+const submit = (rpc: Awaited<ReturnType<typeof setup>>["rpc"], token: string) =>
+  rpc(token, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "X" } });
+
+test("a listed write tool on a writable server is visible, flagged, and held for confirmation before reaching upstream", async () => {
+  const { grant, rpc, asked, toolCalls, audit } = await restricted({ readOnly: false }, {}, ["get_quote", ["submit_order", "write"]]);
+  const listed = (await rpc(grant.token, "tools/list")).body.result.tools as Array<{ name: string; description: string }>;
+  expect(listed.map((tool) => tool.name).sort()).toEqual(["quotes__get_quote", "quotes__submit_order"]);
+  expect(listed.find((tool) => tool.name === "quotes__submit_order")!.description).toContain("发起人在群里确认");
+  const done = await submit(rpc, grant.token);
+  expect(done.body.result.isError).toBeUndefined();
+  expect(asked).toEqual([expect.objectContaining({ runRef: "run-r", tool: "submit_order" })]);
+  expect(toolCalls()).toHaveLength(1);
+  expect(audit.at(-1)).toMatchObject({ tier: "write", outcome: "ok", installationId: "inst-1" });
+  // Read calls still never ask.
+  await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(asked).toHaveLength(1);
+});
+
+test("a rejected or expired write confirmation never reaches upstream", async () => {
+  for (const answer of ["rejected", "expired"] as const) {
+    const { grant, rpc, asked, toolCalls, audit } = await restricted({ readOnly: false }, {}, [["submit_order", "write"]], answer);
+    const called = await submit(rpc, grant.token);
+    expect(called.body.result.isError).toBe(true);
+    expect(asked).toHaveLength(1);
+    expect(toolCalls()).toEqual([]);
+    expect(audit.at(-1)).toMatchObject({ tier: "write", outcome: answer });
+  }
+});
+
+test("maxWriteCalls is checked before the confirmation port and the upstream", async () => {
+  const { grant, rpc, asked, toolCalls, audit } = await restricted({ readOnly: false }, { maxWriteCalls: 1 }, [["submit_order", "write"]]);
+  expect((await submit(rpc, grant.token)).body.result.isError).toBeUndefined();
+  const over = await submit(rpc, grant.token);
+  expect(over.body.result.isError).toBe(true);
+  expect(asked).toHaveLength(1);
+  expect(toolCalls()).toHaveLength(1);
+  expect(audit.at(-1)).toMatchObject({ tier: "write", outcome: "budget_exceeded" });
+});
+
+test("write tools count toward maxCalls once approved", async () => {
+  const { grant, rpc, toolCalls } = await restricted({ readOnly: false }, { maxCalls: 1 }, ["get_quote", ["submit_order", "write"]]);
+  expect((await submit(rpc, grant.token)).body.result.isError).toBeUndefined();
+  const over = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(over.body.result.content[0].text).toBe("tool call budget exhausted for this run");
+  expect(toolCalls()).toHaveLength(1);
+});
+
+test("a write entry on a read-only server is invisible and refused; a read entry that became write-tier is too", async () => {
+  const ro = await restricted({ readOnly: true }, {}, [["submit_order", "write"]]);
+  expect(await listedNames(ro.rpc, ro.grant.token)).toEqual([]);
+  expect((await submit(ro.rpc, ro.grant.token)).body.result.content[0].text).toBe("tool is write-tier; server mounted read-only");
+  expect(ro.asked).toEqual([]);
+  expect(ro.toolCalls()).toEqual([]);
+  expect(ro.audit.at(-1)).toMatchObject({ outcome: "refused_read_only" });
+  // submit_order was shared as a read, but is write-tier now (even on a writable server): never asks, never calls.
+  const stale = await restricted({ readOnly: false }, {}, ["get_quote", "submit_order"]);
+  expect(await listedNames(stale.rpc, stale.grant.token)).toEqual(["quotes__get_quote"]);
+  const called = await submit(stale.rpc, stale.grant.token);
   expect(called.body.result).toEqual({ isError: true, content: [{ type: "text", text: "tool is write-tier; server mounted read-only" }] });
-  expect(asked).toEqual([]);
-  expect(toolCalls()).toEqual([]);
-  expect(audit.at(-1)).toMatchObject({ tier: "write", outcome: "refused_read_only" });
+  expect(stale.asked).toEqual([]);
+  expect(stale.toolCalls()).toEqual([]);
+  expect(stale.audit.at(-1)).toMatchObject({ tier: "write", outcome: "refused_read_only" });
+  // A write entry for a tool that is read-tier is not callable as a write.
+  const wrong = await restricted({ readOnly: false }, {}, [["get_quote", "write"]]);
+  expect(await listedNames(wrong.rpc, wrong.grant.token)).toEqual([]);
 });
 
 test("guard flipping to false drops the server from the list and revokes calls; a throwing guard counts as false", async () => {

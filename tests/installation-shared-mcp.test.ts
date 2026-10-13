@@ -58,6 +58,8 @@ function setup(options: { tools?: "real" | SharedMcpToolsSource } = {}) {
 }
 
 const quotes = [{ serverId: "quotes", tools: ["get_quote"] }];
+const readGet = { name: "get_quote", access: "read" as const };
+const writeSubmit = { name: "submit_order", access: "write" as const };
 
 test("schema 65 migrates a v64 database with shared_mcp_json defaulting to an empty list", () => {
   expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(65);
@@ -88,7 +90,7 @@ test("invalid persisted JSON reads as no shares", () => {
 
 test("registry setInstallationSharedMcp is a revision CAS; rebind and unbind clear, pause and resume keep", () => {
   const f = setup();
-  const entry = { serverId: "quotes", tools: ["get_quote"], fingerprint: "f", confirmedAt: 5 };
+  const entry = { serverId: "quotes", tools: [readGet], fingerprint: "f", confirmedAt: 5 };
   const set = f.registry.setInstallationSharedMcp(f.id, [entry], f.installation.revision);
   expect(set.sharedMcp).toEqual([entry]);
   expect(() => f.registry.setInstallationSharedMcp(f.id, [], f.installation.revision)).toThrow("revision conflict");
@@ -103,7 +105,10 @@ test("registry setInstallationSharedMcp is a revision CAS; rebind and unbind cle
 });
 
 test("pure helpers: normalize, expansion, fingerprint, preview", () => {
-  expect(normalizeSharedMcp([{ serverId: "a", tools: ["z", "b", "z"] }])).toEqual([{ serverId: "a", tools: ["b", "z"] }]);
+  const r = (name: string) => ({ name, access: "read" as const });
+  expect(normalizeSharedMcp([{ serverId: "a", tools: ["z", "b", "z"] }])).toEqual([{ serverId: "a", tools: [r("b"), r("z")] }]);
+  expect(normalizeSharedMcp([{ serverId: "a", tools: ["z", { name: "b", access: "write" }, { name: "z", access: "read" }] }]))
+    .toEqual([{ serverId: "a", tools: [{ name: "b", access: "write" }, r("z")] }]);
   const code = (input: unknown) => { try { normalizeSharedMcp(input); } catch (error) { return (error as SharedMcpError).code; } return "ok"; };
   expect(code({})).toBe("shared_mcp_invalid");
   expect(code([{ serverId: "a", tools: [] }])).toBe("shared_mcp_invalid");
@@ -111,15 +116,23 @@ test("pure helpers: normalize, expansion, fingerprint, preview", () => {
   expect(code([{ serverId: "a", tools: ["x"] }, { serverId: "a", tools: ["y"] }])).toBe("shared_mcp_invalid");
   expect(code(Array.from({ length: 9 }, (_, i) => ({ serverId: `s${i}`, tools: ["x"] })))).toBe("shared_mcp_invalid");
   expect(code([{ serverId: "a", tools: Array.from({ length: 65 }, (_, i) => `t${i}`) }])).toBe("shared_mcp_invalid");
-  const prev = [{ serverId: "a", tools: ["x", "y"] }];
-  expect(isShareExpansion(prev, [{ serverId: "a", tools: ["x"] }])).toBe(false);
+  expect(code([{ serverId: "a", tools: [{ name: "x", access: "read" }, { name: "x", access: "write" }] }])).toBe("shared_mcp_invalid");
+  expect(code([{ serverId: "a", tools: [{ name: "x", access: "admin" }] }])).toBe("shared_mcp_invalid");
+  const prev = [{ serverId: "a", tools: [r("x"), r("y")] }];
+  expect(isShareExpansion(prev, [{ serverId: "a", tools: [r("x")] }])).toBe(false);
   expect(isShareExpansion(prev, [])).toBe(false);
-  expect(isShareExpansion(prev, [{ serverId: "a", tools: ["x", "z"] }])).toBe(true);
-  expect(isShareExpansion(prev, [{ serverId: "b", tools: ["x"] }])).toBe(true);
+  expect(isShareExpansion(prev, [{ serverId: "a", tools: [r("x"), r("z")] }])).toBe(true);
+  expect(isShareExpansion(prev, [{ serverId: "b", tools: [r("x")] }])).toBe(true);
+  // read -> write is an expansion; write -> read is a shrink
+  expect(isShareExpansion(prev, [{ serverId: "a", tools: [r("x"), { name: "y", access: "write" }] }])).toBe(true);
+  expect(isShareExpansion([{ serverId: "a", tools: [{ name: "y", access: "write" }] }], [{ serverId: "a", tools: [r("y")] }])).toBe(false);
   const config = { serverId: "a", url: "https://x/mcp", auth: { kind: "none" as const } };
   expect(sharedMcpFingerprint(config)).toMatch(/^[0-9a-f]{16}$/u);
   expect(sharedMcpFingerprint({ ...config, url: "https://y/mcp" })).not.toBe(sharedMcpFingerprint(config));
-  expect(sharedMcpPreviewText([{ serverId: "a", label: "报价", tools: ["get_quote"] }])).toContain("「报价」");
+  expect(sharedMcpPreviewText([{ serverId: "a", label: "报价", tools: [r("get_quote")] }])).toContain("「报价」");
+  const mixed = sharedMcpPreviewText([{ serverId: "a", label: "报价", tools: [r("get_quote"), { name: "submit_order", access: "write" }] }]);
+  expect(mixed).toContain("get_quote");
+  expect(mixed).toContain("群内任何成员都可以发起这些写操作，每次需发起人在群里确认，使用你的凭据执行");
 });
 
 test("expansion needs group_share; shrinking and clearing do not", async () => {
@@ -129,7 +142,7 @@ test("expansion needs group_share; shrinking and clearing do not", async () => {
   });
   expect(f.admin.installation(f.id).sharedMcp).toEqual([]);
   const set = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: f.installation.revision, acknowledged: ["group_share"] });
-  expect(set.sharedMcp).toEqual([{ serverId: "quotes", tools: ["get_quote"], fingerprint: sharedMcpFingerprint(server("quotes", f.mock.url)), confirmedAt: expect.any(Number) }]);
+  expect(set.sharedMcp).toEqual([{ serverId: "quotes", tools: [readGet], fingerprint: sharedMcpFingerprint(server("quotes", f.mock.url)), confirmedAt: expect.any(Number) }]);
   // same list again: unchanged, no ack needed, confirmedAt kept
   const same = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: set.revision });
   expect(same.sharedMcp[0]!.confirmedAt).toBe(set.sharedMcp[0]!.confirmedAt);
@@ -155,6 +168,52 @@ test("each validation failure has its own code", async () => {
   const direct = f.registry.bindGroup("c1", "d1", f.agent.agentId, null);
   await expect(attempt(quotes, direct.installationId)).rejects.toMatchObject({ code: "shared_mcp_direct_conversation" });
   expect(f.admin.installation(f.id).sharedMcp).toEqual([]);
+});
+
+test("two-level confirmation: write tools need group_share_write; reads alone only group_share", async () => {
+  const f = setup();
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { readOnly: false })] });
+  const withWrite = [{ serverId: "quotes", tools: ["get_quote", { name: "submit_order", access: "write" }] }];
+  const revision = () => f.admin.installation(f.id).revision;
+  // read only: group_share is enough
+  const first = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: revision(), acknowledged: ["group_share"] });
+  // adding a write tool: group_share alone is refused with the write key and a preview listing the write tool
+  await expect(f.admin.setInstallationSharedMcp(f.id, { servers: withWrite, expectedRevision: first.revision, acknowledged: ["group_share"] }))
+    .rejects.toMatchObject({ code: "confirmation_required", status: 409, details: { changes: ["group_share_write"], preview: expect.stringContaining("submit_order") } });
+  await expect(f.admin.setInstallationSharedMcp(f.id, { servers: withWrite, expectedRevision: first.revision }))
+    .rejects.toMatchObject({ details: { changes: ["group_share_write"] } });
+  expect(f.admin.installation(f.id).sharedMcp[0]!.tools).toEqual([readGet]);
+  const set = await f.admin.setInstallationSharedMcp(f.id, { servers: withWrite, expectedRevision: first.revision, acknowledged: ["group_share_write"] });
+  expect(set.sharedMcp[0]!.tools).toEqual([readGet, writeSubmit]);
+  // unchanged re-save needs nothing; dropping the write tool is a shrink
+  const same = await f.admin.setInstallationSharedMcp(f.id, { servers: withWrite, expectedRevision: set.revision });
+  expect(same.sharedMcp[0]!.confirmedAt).toBe(set.sharedMcp[0]!.confirmedAt);
+  const shrunk = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: same.revision });
+  expect(shrunk.sharedMcp[0]!.tools).toEqual([readGet]);
+  // read -> write upgrade of an existing tool needs the write key again
+  await expect(f.admin.setInstallationSharedMcp(f.id, { servers: [{ serverId: "quotes", tools: [{ name: "submit_order", access: "write" }, "get_quote"] }], expectedRevision: shrunk.revision }))
+    .rejects.toMatchObject({ details: { changes: ["group_share_write"] } });
+});
+
+test("write validation: shared_mcp_server_read_only and shared_mcp_tool_not_write", async () => {
+  const f = setup();
+  const attempt = (servers: unknown) => f.admin.setInstallationSharedMcp(f.id, { servers, expectedRevision: f.admin.installation(f.id).revision, acknowledged: ["group_share", "group_share_write"] });
+  // the default fixture server is read-only
+  await expect(attempt([{ serverId: "quotes", tools: [writeSubmit] }])).rejects.toMatchObject({ code: "shared_mcp_server_read_only", status: 400 });
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { readOnly: false })] });
+  await expect(attempt([{ serverId: "quotes", tools: [{ name: "get_quote", access: "write" }] }])).rejects.toMatchObject({ code: "shared_mcp_tool_not_write" });
+  // a write-tier tool still cannot be shared as a read, even on a writable server
+  await expect(attempt([{ serverId: "quotes", tools: ["submit_order"] }])).rejects.toMatchObject({ code: "shared_mcp_tool_not_read_only" });
+  const ok = await attempt([{ serverId: "quotes", tools: [readGet, writeSubmit] }]);
+  expect(ok.sharedMcp[0]!.tools).toEqual([readGet, writeSubmit]);
+});
+
+test("legacy string tool entries parse as read", () => {
+  const f = setup();
+  const db = new Database(f.paths.registryDb);
+  db.query("UPDATE installations SET shared_mcp_json=?").run(JSON.stringify([{ serverId: "quotes", tools: ["get_quote", { name: "submit_order", access: "write" }], fingerprint: "f", confirmedAt: 1 }]));
+  db.close();
+  expect(f.registry.getInstallation(f.id)!.sharedMcp[0]!.tools).toEqual([readGet, writeSubmit]);
 });
 
 test("an unreachable upstream is reported as shared_mcp_upstream_unavailable", async () => {
@@ -204,8 +263,17 @@ test("CLI: shared-mcp without --ack prints the preview and exits 2; with --ack w
   expect(refused.stderr).toContain("--ack");
   const written = await runCli([...base, "installation", "shared-mcp", "--installation", f.id, "--servers", servers, "--expected-revision", String(f.installation.revision), "--ack", "--json"]);
   expect(written.code).toBe(0);
-  const parsed = JSON.parse(written.stdout) as { sharedMcp: Array<{ serverId: string; tools: string[] }>; revision: number };
-  expect(parsed.sharedMcp).toMatchObject([{ serverId: "quotes", tools: ["get_quote"] }]);
+  const parsed = JSON.parse(written.stdout) as { sharedMcp: Array<{ serverId: string; tools: Array<{ name: string; access: string }> }>; revision: number };
+  expect(parsed.sharedMcp).toMatchObject([{ serverId: "quotes", tools: [readGet] }]);
+  const withWrite = JSON.stringify([{ serverId: "quotes", tools: ["get_quote", { name: "submit_order", access: "write" }] }]);
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { readOnly: false })] });
+  const needsWrite = await runCli([...base, "installation", "shared-mcp", "--installation", f.id, "--servers", withWrite, "--expected-revision", String(parsed.revision), "--ack", "--json"]);
+  expect(needsWrite.code).toBe(2);
+  expect(needsWrite.stderr).toContain("--ack-write");
+  const wrote = await runCli([...base, "installation", "shared-mcp", "--installation", f.id, "--servers", withWrite, "--expected-revision", String(parsed.revision), "--ack-write", "--json"]);
+  expect(wrote.code).toBe(0);
+  expect(JSON.parse(wrote.stdout).sharedMcp[0].tools).toEqual([readGet, writeSubmit]);
+  parsed.revision = JSON.parse(wrote.stdout).revision;
   const cleared = await runCli([...base, "installation", "shared-mcp", "--installation", f.id, "--clear", "--expected-revision", String(parsed.revision), "--json"]);
   expect(cleared.code).toBe(0);
   expect(JSON.parse(cleared.stdout).sharedMcp).toEqual([]);

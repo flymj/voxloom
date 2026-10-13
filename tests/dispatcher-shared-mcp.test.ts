@@ -32,7 +32,7 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   const kind = options.kind ?? "group";
   const bound = f.bind("conv", "Assistant", "Answer", { conversationKind: kind });
   const config = server();
-  const entry: InstallationSharedMcpServer = { serverId: "crm", tools: ["lookup"], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
+  const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
   const installation = options.shared === false ? bound : f.registry.setInstallationSharedMcp(bound.installationId, [entry], bound.revision);
   const connection = f.registry.getConnection("c1")!;
   const event = normalizeDingTalkCallback("c1", JSON.stringify({
@@ -72,13 +72,15 @@ test.each([false, true])("a public-read group request mounts the shared grant re
   expect(prepare).toMatchObject({ ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, serverIds: ["crm"] });
   expect(prepare.runRef).toBe(h.f.runtime.calls[0]!.correlationId);
   await expect(prepare.confirmation.request({} as never)).resolves.toBe("rejected");
-  expect(prepare.restrict).toMatchObject({ readOnly: true, maxCalls: 16, maxResultChars: 32_768, context: { installationId: h.installation.installationId, senderId: h.event.senderId } });
-  expect([...prepare.restrict!.tools.get("crm")!]).toEqual(["lookup"]);
+  expect(prepare.restrict).toMatchObject({ maxWriteCalls: 4, maxCalls: 16, maxResultChars: 32_768, context: { installationId: h.installation.installationId, senderId: h.event.senderId } });
+  expect(prepare.restrict).not.toHaveProperty("readOnly");
+  expect([...prepare.restrict!.tools.get("crm")!]).toEqual([["lookup", "read"]]);
   const run = h.f.runtime.calls[0]!;
   expect(run.externalMcp).toEqual(GRANT);
   expect(run.webAccessEnabled).toBe(false);
   expect(run.requestedCapabilities).toEqual(["read"]);
-  expect(run.instructions.join("\n")).toContain("本群共享只读工具");
+  expect(run.instructions.join("\n")).toContain("本群共享工具");
+  expect(run.instructions.join("\n")).toContain("只读：crm__lookup");
   expect(run.instructions.join("\n")).toContain("crm__lookup");
   expect(h.closes()).toBe(1);
 });
@@ -192,6 +194,18 @@ test("the guard revokes after the share list is cleared or the conversation is r
   expect(guard("crm", "lookup")).toBe(false);
 });
 
+test("the guard checks the tool's captured access: a read share that turns into a write share revokes the run", async () => {
+  const h = setup();
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  const guard = h.prepares[0]!.restrict!.guard!;
+  expect(guard("crm", "lookup")).toBe(true);
+  const current = h.f.registry.getInstallation(h.installation.installationId)!;
+  h.f.registry.setInstallationSharedMcp(h.installation.installationId,
+    [{ ...current.sharedMcp[0]!, tools: [{ name: "lookup", access: "write" }] }], current.revision);
+  expect(guard("crm", "lookup")).toBe(false);
+});
+
 test("the guard revokes when the server configuration changes", async () => {
   const h = setup();
   h.f.registry.acceptEvent(h.event);
@@ -216,10 +230,11 @@ test("a failing prepare runs normally without shared tools or forced web-off", a
 test("validSharedEntries keeps only active entries and sharedToolsSummary exposes names only", () => {
   const config = server();
   const bearer = server({ serverId: "keyed", auth: { kind: "bearer" } });
-  const entry = (c: { serverId: string; url: string; auth: McpServerConfig["auth"] }, fingerprint = sharedMcpFingerprint(c)): InstallationSharedMcpServer => ({ serverId: c.serverId, tools: ["a"], fingerprint, confirmedAt: 1 });
+  const entry = (c: { serverId: string; url: string; auth: McpServerConfig["auth"] }, fingerprint = sharedMcpFingerprint(c)): InstallationSharedMcpServer => ({ serverId: c.serverId, tools: [{ name: "a", access: "read" }], fingerprint, confirmedAt: 1 });
   const parsed = [config, bearer] as unknown as McpServerConfig[];
   const installation = { sharedMcp: [entry(config), entry(bearer), entry({ ...config, serverId: "gone" }), { ...entry(config), fingerprint: "stale" }] };
   expect(validSharedEntries(installation, parsed, id => id === "crm").map(e => e.serverId)).toEqual(["crm"]);
   expect(validSharedEntries(installation, parsed, () => true).map(e => e.serverId)).toEqual(["crm", "keyed"]);
-  expect(sharedToolsSummary([{ serverId: "crm", tools: ["lookup"] }])).toEqual([{ server: "crm", tools: ["lookup"] }]);
+  expect(sharedToolsSummary([{ serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "create", access: "write" }] }]))
+    .toEqual([{ server: "crm", tools: [{ name: "lookup", access: "read" }, { name: "create", access: "write" }] }]);
 });

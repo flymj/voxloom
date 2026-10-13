@@ -2382,7 +2382,7 @@ async function routeRequest(
   );
   if (installationSharedMcp !== null && request.method === "PUT") {
     const body = z.object({
-      servers: z.array(z.object({ serverId: z.string(), tools: z.array(z.string()) })),
+      servers: z.array(z.object({ serverId: z.string(), tools: z.array(z.union([z.string(), z.object({ name: z.string(), access: z.string() })])) })),
       expectedRevision: z.number(),
       acknowledged: z.array(z.string()).optional(),
     }).parse(await requestBody(request));

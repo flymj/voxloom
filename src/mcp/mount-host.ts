@@ -31,6 +31,8 @@ export interface McpScopeServer {
 export interface McpScopeTool {
   name: string;
   tier: McpToolTier;
+  /** Tier if the server were writable: what a group share can offer (`read`, `write` or `denied`). */
+  share: McpToolTier;
   description: string;
 }
 
@@ -60,7 +62,7 @@ export interface McpMountHost {
      * any other account from its own tenant (`users/<id>`). The two are never mixed.
      */
     ownerAccountId: string;
-    /** Group-shared grant: read tools in the allow list only, with guard and budgets; see `McpGrantRestriction`. */
+    /** Group-shared grant: allow-listed read tools (and confirmed write tools), with guard and budgets; see `McpGrantRestriction`. */
     restrict?: McpGrantRestriction | undefined;
   }): Promise<McpMountLease | null>;
   close(): Promise<void>;
@@ -157,6 +159,7 @@ export function createMcpMountHost(options: {
           tools: raw.map((tool) => ({
             name: tool.name,
             tier: mcpToolTier(config, tool),
+            share: mcpToolTier({ ...config, readOnly: false }, tool),
             description: tool.description.replace(/\s+/gu, " ").trim().slice(0, DESCRIPTION_MAX),
           })),
         };
@@ -173,16 +176,26 @@ export function createMcpMountHost(options: {
       // Tool tiers for the run instruction. Best effort: an unreachable server is listed without tools, never blocks the run.
       const signal = AbortSignal.timeout(GRANT_TOOLS_TIMEOUT_MS);
       const servers = await Promise.all(configured.map(async (item) => {
-        const base = { serverId: item.serverId, label: item.label, readOnly: restrict !== undefined || item.readOnly };
-        // Restricted: tiers are judged as read-only and only allow-listed tools are named.
-        const judged = restrict === undefined ? item : { ...item, readOnly: true };
-        const allowed = restrict?.tools.get(item.serverId);
+        const access = restrict?.tools.get(item.serverId);
+        // Restricted: only allow-listed tools are named; `readOnly` is true only while every listed tool is a read.
+        const base = {
+          serverId: item.serverId, label: item.label,
+          readOnly: restrict === undefined ? item.readOnly : ![...(access?.values() ?? [])].includes("write"),
+        };
         try {
           const visible = (await fetchTools(ownerAccountId, scope, item, signal))
-            .filter((tool) => restrict === undefined || allowed?.has(tool.name) === true)
-            .map((tool) => ({ name: tool.name, tier: mcpToolTier(judged, tool) }))
-            .filter((tool): tool is { name: string; tier: "read" | "write" } => tool.tier !== "denied" && GRANT_TOOL_NAME.test(tool.name)
-              && (restrict === undefined || tool.tier === "read"))
+            .filter((tool) => restrict === undefined || access?.has(tool.name) === true)
+            .map((tool) => {
+              const level = access?.get(tool.name);
+              // A write entry is judged as on a writable server, and only counts while the server really is writable.
+              const tier = restrict === undefined ? mcpToolTier(item, tool)
+                : level === "write" ? (item.readOnly ? "denied" : mcpToolTier({ ...item, readOnly: false }, tool))
+                  : mcpToolTier({ ...item, readOnly: true }, tool);
+              return { name: tool.name, tier, level };
+            })
+            .filter((tool): tool is { name: string; tier: "read" | "write"; level: "read" | "write" | undefined } =>
+              tool.tier !== "denied" && GRANT_TOOL_NAME.test(tool.name) && (restrict === undefined || tool.tier === tool.level))
+            .map(({ name, tier }) => ({ name, tier }))
             .sort((a, b) => (a.tier === b.tier ? 0 : a.tier === "read" ? -1 : 1) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
           return { ...base, tools: visible.slice(0, MCP_INSTRUCTION_TOOLS_PER_SERVER), more: Math.max(0, visible.length - MCP_INSTRUCTION_TOOLS_PER_SERVER) };
         } catch {

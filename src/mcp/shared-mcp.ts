@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import type { InstallationSharedMcpServer } from "../domain.ts";
+import type { InstallationSharedMcpServer, InstallationSharedMcpTool } from "../domain.ts";
 import type { McpServerConfig } from "../config/settings.ts";
 
 export const SHARED_MCP_MAX_SERVERS = 8;
@@ -14,6 +14,8 @@ export type SharedMcpErrorCode =
   | "shared_mcp_upstream_unavailable"
   | "shared_mcp_tool_unknown"
   | "shared_mcp_tool_not_read_only"
+  | "shared_mcp_tool_not_write"
+  | "shared_mcp_server_read_only"
   | "shared_mcp_direct_conversation"
   | "shared_mcp_provider_unsupported";
 
@@ -32,10 +34,10 @@ export function sharedMcpFingerprint(config: Pick<McpServerConfig, "serverId" | 
 
 export interface SharedMcpInputEntry {
   serverId: string;
-  tools: string[];
+  tools: InstallationSharedMcpTool[];
 }
 
-/** Validates the submitted shape; dedupes and sorts tool names. Order of servers is kept. */
+/** Validates the submitted shape; a tool is a name (read) or `{name, access}`; dedupes and sorts by name. Order of servers is kept. */
 export function normalizeSharedMcp(input: unknown): SharedMcpInputEntry[] {
   const invalid = (message: string): never => {
     throw new SharedMcpError("shared_mcp_invalid", message);
@@ -51,13 +53,22 @@ export function normalizeSharedMcp(input: unknown): SharedMcpInputEntry[] {
     if (seen.has(serverId)) return invalid(`duplicate server ${serverId}`);
     seen.add(serverId);
     if (!Array.isArray(tools) || tools.length === 0) return invalid(`server ${serverId} needs at least one tool`);
-    const names = new Set<string>();
+    const access = new Map<string, "read" | "write">();
     for (const tool of tools as unknown[]) {
-      if (typeof tool !== "string" || !TOOL_NAME.test(tool)) return invalid(`tool name is invalid for server ${serverId}`);
-      names.add(tool);
+      let name: unknown = tool;
+      let level: unknown = "read";
+      if (typeof tool === "object" && tool !== null && !Array.isArray(tool)) {
+        ({ name, access: level } = tool as { name?: unknown; access?: unknown });
+      }
+      if (typeof name !== "string" || !TOOL_NAME.test(name)) return invalid(`tool name is invalid for server ${serverId}`);
+      if (level !== "read" && level !== "write") return invalid(`tool access is invalid for server ${serverId}`);
+      const known = access.get(name);
+      if (known !== undefined && known !== level) return invalid(`tool ${name} on server ${serverId} is listed as both read and write`);
+      access.set(name, level);
     }
-    if (names.size > SHARED_MCP_MAX_TOOLS) return invalid(`server ${serverId} shares more than ${SHARED_MCP_MAX_TOOLS} tools`);
-    result.push({ serverId, tools: [...names].sort() });
+    if (access.size > SHARED_MCP_MAX_TOOLS) return invalid(`server ${serverId} shares more than ${SHARED_MCP_MAX_TOOLS} tools`);
+    const sorted = [...access].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)).map(([name, level]) => ({ name, access: level }));
+    result.push({ serverId, tools: sorted });
   }
   return result;
 }
@@ -74,22 +85,44 @@ export function sharedMcpEntryStatus(
   return sharedMcpFingerprint(config) === entry.fingerprint ? "active" : "needs_reconfirm";
 }
 
-/** True when `next` shares a server or a tool that `prev` did not. Shrinking or clearing is never an expansion. */
+/** True when `next` shares a server, a tool or a write upgrade that `prev` did not. Shrinking or clearing is never an expansion. */
 export function isShareExpansion(
   prev: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[],
   next: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[],
 ): boolean {
-  const before = new Map(prev.map((entry) => [entry.serverId, new Set(entry.tools)]));
+  const before = new Map(prev.map((entry) => [entry.serverId, new Map(entry.tools.map((tool) => [tool.name, tool.access] as const))]));
   return next.some((entry) => {
     const known = before.get(entry.serverId);
-    return known === undefined || entry.tools.some((tool) => !known.has(tool));
+    return known === undefined || entry.tools.some((tool) => known.get(tool.name) !== tool.access && !(tool.access === "read" && known.get(tool.name) === "write"));
   });
 }
 
+/** True when `next` adds a write tool or turns a read tool into a write tool. */
+export function isWriteExpansion(
+  prev: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[],
+  next: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[],
+): boolean {
+  const before = new Map(prev.map((entry) => [entry.serverId, new Map(entry.tools.map((tool) => [tool.name, tool.access] as const))]));
+  return next.some((entry) => entry.tools.some((tool) => tool.access === "write" && before.get(entry.serverId)?.get(tool.name) !== "write"));
+}
+
 export function sharedMcpPreviewText(
-  servers: readonly { serverId: string; label: string; tools: readonly string[] }[],
+  servers: readonly { serverId: string; label: string; tools: readonly InstallationSharedMcpTool[] }[],
 ): string {
-  const lines = servers.map((server) => `「${server.label}」：${server.tools.join("、")}`);
   const names = servers.map((server) => `「${server.label}」`).join("、");
-  return `本群任何成员（含外部成员，无需绑定）@机器人时，可以用你在${names}的凭据调用以下只读工具：\n${lines.join("\n")}\n结果会公开在本群；这些对话将不能联网；范围由该服务凭据的可读范围决定。`;
+  const group = (access: "read" | "write") => servers.flatMap((server) => {
+    const tools = server.tools.filter((tool) => tool.access === access).map((tool) => tool.name);
+    return tools.length === 0 ? [] : [`「${server.label}」：${tools.join("、")}`];
+  });
+  const reads = group("read");
+  const writes = group("write");
+  const parts: string[] = [];
+  if (reads.length > 0) {
+    parts.push(`本群任何成员（含外部成员，无需绑定）@机器人时，可以用你在${names}的凭据调用以下只读工具：\n${reads.join("\n")}\n结果会公开在本群；这些对话将不能联网；范围由该服务凭据的可读范围决定。`);
+  }
+  if (writes.length > 0) {
+    parts.push(`写操作工具：\n${writes.join("\n")}\n群内任何成员都可以发起这些写操作，每次需发起人在群里确认，使用你的凭据执行。`
+      + (reads.length === 0 ? "\n结果会公开在本群；这些对话将不能联网。" : ""));
+  }
+  return parts.join("\n");
 }
