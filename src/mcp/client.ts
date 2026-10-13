@@ -52,7 +52,7 @@ export type McpFetch = (url: string, init: RequestInit) => Promise<Response>;
 export interface McpClientOptions {
   url: string;
   tokenProvider?: TokenProvider | undefined;
-  /** Non-secret static headers (for example `x-papertrading`). */
+  /** Non-secret static headers (for example `x-example-mode`). */
   headers?: Readonly<Record<string, string>> | undefined;
   timeoutMs?: number | undefined;
   /** `lazy` (default): `initialize` runs once before the first call. `none`: stateless server, never initialize. */

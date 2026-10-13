@@ -112,7 +112,7 @@ test("headless exchange accepts structuredContent and JSON text, and rejects oth
       tool: "authenticate",
       codeArgument: "code",
       code: "ONE-TIME-CODE",
-      headers: { "x-papertrading": "true" },
+      headers: { "x-example-mode": "demo" },
     }, { now: () => 5_000 });
     expect(credential).toEqual({ kind: "oauth", accessToken: server.accessToken, refreshToken: server.refreshToken, expiresAt: 5_000 + 3_600_000 });
     expect(server.calls.filter((call) => call.path === "/agent").every((call) => call.headers.authorization === undefined)).toBe(true);

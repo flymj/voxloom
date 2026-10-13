@@ -196,7 +196,7 @@ voxloom --data-dir DATA mcp test --id ID [--json]
   no credentials, query or fragment; the path is kept as given. `--auth`
   defaults to `none`, or to `bearer` when a bearer flag is present. `--header`
   adds a static, **non-secret** request header (for example
-  `x-papertrading=true`); `Authorization`, `Cookie` and protocol headers are
+  `x-example-mode=demo`); `Authorization`, `Cookie` and protocol headers are
   refused. `--timeout-ms` is 1000-300000, default 30000. `mcp add` does not
   overwrite: `mcp remove` first to change an entry.
 - **Secrets never go on argv.** Tokens and one-time codes are read from stdin
