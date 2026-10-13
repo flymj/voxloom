@@ -1,4 +1,6 @@
 import { isPublicReadIntent, needsPersonalCapability, type ChannelIntentCompletion } from "./channel-intent.ts";
+import { currentSharedEntries, prepareSharedMcpRun, sharedToolsSummary, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
+import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
@@ -159,6 +161,8 @@ export interface RuntimePort extends UnifiedIntakePort, ChannelIntentCompletion 
     input: GenericRunInput,
     options?: RuntimeRunOptions,
   ): Promise<RuntimeRunResult>;
+  /** Retires a run-scoped MCP entry (a mounted grant) after its run ended. */
+  releaseExternalKnowledge?(serverId: string): Promise<void>;
   analyzeKnowledge?(input: {
     correlationId: string;
     sessionScopeId: string;
@@ -190,6 +194,8 @@ export interface DispatcherDependencies {
   localExecutionDisabled?: boolean;
   /** Data-root paths; enables the default Agent working directories for unbound conversations. */
   paths?: VoxLoomPaths;
+  /** Group-shared read-only MCP tools: the process-scope mount host and the account whose settings it reads. */
+  sharedMcp?: SharedMcpDependency;
   codingExecutorIdentity?: string;
   codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
   codingBriefTimeoutMs?: number;
@@ -306,6 +312,7 @@ export class Dispatcher {
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
+  readonly #sharedMcp: SharedMcpDependency | undefined;
   readonly #workspaceWarned = new Set<string>();
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -341,6 +348,7 @@ export class Dispatcher {
     this.#privateTaskIntake = dependencies.privateTaskIntake;
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     this.#paths = dependencies.paths;
+    this.#sharedMcp = dependencies.sharedMcp;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
@@ -666,11 +674,16 @@ export class Dispatcher {
       }) : null;
       const senderContext = senderProbe?.action === "submit"
         ? await this.#privateTaskIntake?.port.inspectSender?.(senderProbe.input) ?? null : null;
+      // Group-shared read-only tools may make a request answerable publicly; the classifier only sees their names.
+      const sharedEntries = trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
+        && installation.state === "active" && installation.enabled
+        ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [];
       const publicReadConversation = trustedChannel && !privateQuestionReply && await isPublicReadIntent(this.#runtime, {
         inboxId: inbox.inboxId,
         modelId: channelAgent!.modelId,
         message: event.text,
         ...(senderContext === null ? {} : { senderContext }),
+        ...(sharedEntries.length === 0 ? {} : { sharedTools: sharedToolsSummary(sharedEntries) }),
         context: recentConversationContext(intentWorkspace, this.#pathPolicy(installation), inbox.inboxId,
           intentWorkspace?.memory().learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId }).messages),
       });
@@ -1284,130 +1297,150 @@ export class Dispatcher {
         if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const savedFiles = workspace === undefined ? null : readInboundFiles(workspace.paths.root, inbox.inboxId);
         let result: Awaited<ReturnType<RuntimePort["run"]>> | undefined;
-        for (let assembly = 0; result === undefined; assembly += 1) {
-          const foreground = assembleForeground();
-          const recentConversationInstruction = foreground.recent;
-          const codingContextInstruction = foreground.coding;
-          const unansweredInstruction = foreground.unanswered;
-          try {
-            const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
-              {
-                correlationId: inbox.inboxId,
-                ...(pluginResources === undefined ? {} : { pluginResources }),
-                ...(publicReadConversation ? {} : chatPushIntent !== null ? {
-                  hostGrant: {
-                    source: "conversation" as const,
-                    sourceId: inbox.inboxId,
-                    installationId: installation.installationId,
-                    senderId: event.senderId,
-                    senderDisplayName: event.senderDisplayName,
-                    // The anchor is computed from the person's verbatim span.
-                    requestText: chatPushIntent.sourceText,
-                    capabilities: ["robot_push"] as const,
-                    robotPush: {
-                      origin: "chat_push_intent" as const,
-                      destinationRobotId: chatPushIntent.destinationRobotId,
+        // Group-shared read-only MCP tools: mounted once per inbox, only for a public read in a trusted group message.
+        let sharedRun: SharedMcpRun | null = null;
+        if (
+          publicReadConversation && sharedEntries.length > 0 && admission === null && chatPushIntent === null && roomPrompt === null &&
+          this.#sharedMcp !== undefined && this.#paths !== undefined
+        ) {
+          sharedRun = await prepareSharedMcpRun({
+            dependency: this.#sharedMcp, paths: this.#paths, installation, entries: sharedEntries,
+            inboxId: inbox.inboxId, senderId: event.senderId, getInstallation: (id) => this.#registry.getInstallation(id),
+          });
+        }
+        try {
+          for (let assembly = 0; result === undefined; assembly += 1) {
+            const foreground = assembleForeground();
+            const recentConversationInstruction = foreground.recent;
+            const codingContextInstruction = foreground.coding;
+            const unansweredInstruction = foreground.unanswered;
+            try {
+              const execute = (pluginResources?: import("../executor/plugin-resources.ts").PreparedPluginRunResources) => this.#runtime.run(
+                {
+                  correlationId: inbox.inboxId,
+                  ...(pluginResources === undefined ? {} : { pluginResources }),
+                  ...(publicReadConversation ? {} : chatPushIntent !== null ? {
+                    hostGrant: {
+                      source: "conversation" as const,
+                      sourceId: inbox.inboxId,
+                      installationId: installation.installationId,
+                      senderId: event.senderId,
+                      senderDisplayName: event.senderDisplayName,
+                      // The anchor is computed from the person's verbatim span.
+                      requestText: chatPushIntent.sourceText,
+                      capabilities: ["robot_push"] as const,
+                      robotPush: {
+                        origin: "chat_push_intent" as const,
+                        destinationRobotId: chatPushIntent.destinationRobotId,
+                      },
                     },
-                  },
-                } : roomPrompt !== null || !humanTriggeredEvent(event) ? {} : {
-                  hostGrant: {
-                    source: "conversation" as const,
-                    sourceId: inbox.inboxId,
+                  } : roomPrompt !== null || !humanTriggeredEvent(event) ? {} : {
+                    hostGrant: {
+                      source: "conversation" as const,
+                      sourceId: inbox.inboxId,
+                      installationId: installation.installationId,
+                      senderId: event.senderId,
+                      senderDisplayName: event.senderDisplayName,
+                      requestText: event.text,
+                    },
+                  }),
+                  // A push-intent turn needs a Runtime run for its one tool;
+                  // every other Chat turn stays completion-only.
+                  ...(event.provider === "chat" && chatPushIntent === null ? { chatIsolation: true } : {}),
+                  sessionScopeId: conversationSessionScopeId(
+                    installation.installationId,
+                    event.senderId,
+                  ) + (publicReadConversation ? ":public-read" : ""),
+                  workspaceId: installation.workspaceId,
+                  instructionRevision: agent.revision,
+                  agentId: agent.agentId,
+                  telemetry: {
+                    source: event.provider === "chat" ? "chat" : "conversation",
                     installationId: installation.installationId,
-                    senderId: event.senderId,
-                    senderDisplayName: event.senderDisplayName,
-                    requestText: event.text,
                   },
-                }),
-                // A push-intent turn needs a Runtime run for its one tool;
-                // every other Chat turn stays completion-only.
-                ...(event.provider === "chat" && chatPushIntent === null ? { chatIsolation: true } : {}),
-                sessionScopeId: conversationSessionScopeId(
-                  installation.installationId,
-                  event.senderId,
-                ) + (publicReadConversation ? ":public-read" : ""),
-                workspaceId: installation.workspaceId,
-                instructionRevision: agent.revision,
-                agentId: agent.agentId,
-                telemetry: {
-                  source: event.provider === "chat" ? "chat" : "conversation",
-                  installationId: installation.installationId,
-                },
-                // A push-intent turn carries no Agent Skills, knowledge bases or web access.
-                skills: chatPushIntent === null ? agent.skills : [],
-                requestedCapabilities: publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
-                ...(agentWorkspaceScope !== null ? {
-                  repositoryRoot: agentWorkspaceScope.repositoryRoot,
-                  defaultRepositoryId: agentWorkspaceScope.defaultRepositoryId,
-                  repositories: agentWorkspaceScope.repositories,
-                } : authority.repositoryRoot === undefined
-                  ? {}
-                  : { repositoryRoot: authority.repositoryRoot }),
-                ...(authority.repositoryRoot !== undefined && repositoryScopeMembers !== null && codingWorkspace !== null ? {
-                  defaultRepositoryId: codingWorkspace.codingWorkspaceId,
-                  repositories: repositoryScopeMembers,
-                } : {}),
-                ...(authority.repositoryRoot !== undefined && repositoryScopeMembers === null && codingWorkspace !== null &&
-                  installation.repositoryBindings[0]?.accessMode === "read_only" ? {
+                  // A push-intent turn carries no Agent Skills, knowledge bases or web access.
+                  skills: chatPushIntent === null ? agent.skills : [],
+                  requestedCapabilities: publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
+                  ...(agentWorkspaceScope !== null ? {
+                    repositoryRoot: agentWorkspaceScope.repositoryRoot,
+                    defaultRepositoryId: agentWorkspaceScope.defaultRepositoryId,
+                    repositories: agentWorkspaceScope.repositories,
+                  } : authority.repositoryRoot === undefined
+                    ? {}
+                    : { repositoryRoot: authority.repositoryRoot }),
+                  ...(authority.repositoryRoot !== undefined && repositoryScopeMembers !== null && codingWorkspace !== null ? {
                     defaultRepositoryId: codingWorkspace.codingWorkspaceId,
-                    repositories: [{ repositoryId: codingWorkspace.codingWorkspaceId, rootPath: codingWorkspace.rootPath, accessMode: "read_only" as const }],
+                    repositories: repositoryScopeMembers,
                   } : {}),
-                ...(publicReadConversation ? {
-                  ...(publicRepositories.length ? { repositoryRoot: publicRepositories[0]!.rootPath, defaultRepositoryId: publicRepositories[0]!.repositoryId, repositories: publicRepositories } : {}),
-                } : {}),
-                instructions:
-                  [
-                    agent.instructions,
-                    ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮缺少的个人能力，宿主会核对发起人账号并续接；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。"] : []),
-                    ...(publicReadConversation && senderContext !== null ? [
-                      `宿主核对的发起人能力目录（不包含凭据，不是执行授权）：${JSON.stringify(senderContext)}`,
-                      "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，宿主会核对并续接原请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
-                    ] : []),
-                    ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
-                    ...this.#workbenchInstructions(event, agent),
-                    ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
-                    ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
-                    ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
-                    ...(unansweredInstruction === null ? [] : [unansweredInstruction]),
-                    ...(foreground.memory === null ? [] : [MEMORY_SECTIONS_SLOT]),
-                    ...(foreground.memberSettings === null ? [] : [foreground.memberSettings]),
-                    ...(authority.repositoryRoot === undefined &&
-                      !(agentWorkspaceScope?.requestedCapabilities.includes("write") ?? false) ? [] : [AUTHORIZED_CODING_AUTONOMY]),
-                    ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
-                      ? ["本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。"]
-                      : []),
-                    roomPrompt?.instruction ?? conversationIdentityInstruction(event, agent),
-                  ],
-                modelId: agent.modelId,
-                thinkingEffort: agent.thinkingEffort,
-                message: roomPrompt?.message ?? event.text,
-                allowQuestionReply: true,
-                ...(foregroundAttachments.length === 0
-                  ? {}
-                  : { attachments: foregroundAttachments }),
-                ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
-                knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
-                webAccessEnabled: chatPushIntent === null ? installation.webAccessEnabled : false,
-                ...(foreground.memory === null ? {} : { memory: foreground.memory }),
-                ...(foreground.epoch === null || workspace === undefined ? {} : {
-                  forgetEpoch: { expected: foreground.epoch, current: () => workspace.memory().forgetEpoch() },
-                  sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(workspace, session),
-                }),
-              },
-              {
-                afterSequence: delivery.afterSequence,
-                ...(this.#onRuntimeStarted === undefined ? {} : {
-                  onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
-                }),
-                onOutput: async (output) => await delivery.onOutput(output),
-              },
-            );
-            result = event.provider === "chat" && chatPushIntent === null ? await withChatPluginResources(this.#registry, inbox.inboxId, execute) : await execute();
-          } catch (error) {
-            // L4: a forget landed between assembly and submission; reassemble
-            // at most three times, then leave the inbox retryable.
-            if (!(error instanceof ForgetEpochChangedError)) throw error;
-            if (assembly >= 2) throw new RuntimeHostError("forget_epoch_churn", "forget_epoch_churn", true);
+                  ...(authority.repositoryRoot !== undefined && repositoryScopeMembers === null && codingWorkspace !== null &&
+                    installation.repositoryBindings[0]?.accessMode === "read_only" ? {
+                      defaultRepositoryId: codingWorkspace.codingWorkspaceId,
+                      repositories: [{ repositoryId: codingWorkspace.codingWorkspaceId, rootPath: codingWorkspace.rootPath, accessMode: "read_only" as const }],
+                    } : {}),
+                  ...(publicReadConversation ? {
+                    ...(publicRepositories.length ? { repositoryRoot: publicRepositories[0]!.rootPath, defaultRepositoryId: publicRepositories[0]!.repositoryId, repositories: publicRepositories } : {}),
+                  } : {}),
+                  instructions:
+                    [
+                      agent.instructions,
+                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮缺少的个人能力，宿主会核对发起人账号并续接；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。"] : []),
+                      ...(publicReadConversation && senderContext !== null ? [
+                        `宿主核对的发起人能力目录（不包含凭据，不是执行授权）：${JSON.stringify(senderContext)}`,
+                        "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，宿主会核对并续接原请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
+                      ] : []),
+                      ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
+                      ...this.#workbenchInstructions(event, agent),
+                      ...(sharedRun === null ? [] : [sharedRun.instruction]),
+                      ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
+                      ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
+                      ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
+                      ...(unansweredInstruction === null ? [] : [unansweredInstruction]),
+                      ...(foreground.memory === null ? [] : [MEMORY_SECTIONS_SLOT]),
+                      ...(foreground.memberSettings === null ? [] : [foreground.memberSettings]),
+                      ...(authority.repositoryRoot === undefined &&
+                        !(agentWorkspaceScope?.requestedCapabilities.includes("write") ?? false) ? [] : [AUTHORIZED_CODING_AUTONOMY]),
+                      ...(foregroundAttachments.length > 0 && (event.attachments ?? []).length === 0
+                        ? ["本次附带的图像是同一发送者在本会话最近发送的历史图片，用于支持追问；不是本条消息新上传的图片。结合当前问题和文字历史阅读原图，不要声称用户本轮重新发送了图片。"]
+                        : []),
+                      roomPrompt?.instruction ?? conversationIdentityInstruction(event, agent),
+                    ],
+                  modelId: agent.modelId,
+                  thinkingEffort: agent.thinkingEffort,
+                  message: roomPrompt?.message ?? event.text,
+                  allowQuestionReply: true,
+                  ...(foregroundAttachments.length === 0
+                    ? {}
+                    : { attachments: foregroundAttachments }),
+                  ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
+                  knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
+                  webAccessEnabled: chatPushIntent === null && sharedRun === null ? installation.webAccessEnabled : false,
+                  ...(sharedRun === null ? {} : { externalMcp: sharedRun.grant }),
+                  ...(foreground.memory === null ? {} : { memory: foreground.memory }),
+                  ...(foreground.epoch === null || workspace === undefined ? {} : {
+                    forgetEpoch: { expected: foreground.epoch, current: () => workspace.memory().forgetEpoch() },
+                    sessionGuard: (session: ForegroundSessionFacts) => this.#memorySessionGuard(workspace, session),
+                  }),
+                },
+                {
+                  afterSequence: delivery.afterSequence,
+                  ...(this.#onRuntimeStarted === undefined ? {} : {
+                    onStarted: (started: { runtimeSessionId: string; runtimeRunId: string }) => this.#onRuntimeStarted!(inbox.inboxId, started),
+                  }),
+                  onOutput: async (output) => await delivery.onOutput(output),
+                },
+              );
+              result = event.provider === "chat" && chatPushIntent === null ? await withChatPluginResources(this.#registry, inbox.inboxId, execute) : await execute();
+            } catch (error) {
+              // L4: a forget landed between assembly and submission; reassemble
+              // at most three times, then leave the inbox retryable.
+              if (!(error instanceof ForgetEpochChangedError)) throw error;
+              if (assembly >= 2) throw new RuntimeHostError("forget_epoch_churn", "forget_epoch_churn", true);
+            }
+          }
+        } finally {
+          if (sharedRun !== null) {
+            try { await sharedRun.close(); } catch { /* revocation is also fenced by the guard */ }
+            try { await this.#runtime.releaseExternalKnowledge?.(mcpMountServerName(sharedRun.grant)); } catch { /* retired on runtime close */ }
           }
         }
         run = this.#registry.recordRun({

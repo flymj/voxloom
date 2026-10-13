@@ -7,6 +7,7 @@ import { inProcess, llmGateway } from "@aerie/agent-core";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { startup, type RunKnowledgeScopeCoordinator, type RunKnowledgeScopeIdentity } from "../src/knowledge/run-knowledge-scope.ts";
+import { mcpMountServerName, type McpRunGrant } from "../src/executor/mcp-mount.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
 
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
@@ -124,7 +125,7 @@ async function fixture(options: {
   cleanup.push(() => host.close());
   const input = (extra: Partial<GenericRunInput> = {}): GenericRunInput => ({ correlationId: "first", sessionScopeId: "shared-session", workspaceId: "shared-repo", instructionRevision: a.revision, agentId: a.agentId, requestedCapabilities: ["read"], instructions: ["Answer"], modelId: "fixture:model", message: "Hello", knowloomKbs: ["kb_a"], ...extra });
   const names = (index: number) => requests[index]!.tool_schemas.map(schema => String((schema.function as Record<string, unknown>).name));
-  return { root, paths, registry, a, b, none, host, calls, requests, names, input, coordinator, preparations, lookups, upstreamCalls,
+  return { root, paths, registry, a, b, none, host, mountUrl: `http://127.0.0.1:${server.port}/mcp`, calls, requests, names, input, coordinator, preparations, lookups, upstreamCalls,
     counts: () => ({ connectionReads, coordinatorCloses }),
     mutate: (hook: typeof mutate) => { mutate = hook; },
     rpc: runtime.dispatch.bind(runtime),
@@ -351,4 +352,29 @@ test("legacy unscoped results can replay but cannot answer a pending question", 
   expect((await host.run(input)).waitingForInput).toBe(true);
   await expect(host.run({ ...input, correlationId: "reply", message: "First one" })).rejects.toThrow(/no saved knowledge scope/);
   expect(methods.some(method => /upsert_mcp|mcp_status|submit_run|reply_question/.test(method))).toBe(false);
+});
+
+test("a run MCP mount joins the coordinator selection, is checked as merged, and is retired with its tracked entry", async () => {
+  const f = await fixture({ scripts: [ask(), answer("Continued")] });
+  const grant: McpRunGrant = { url: f.mountUrl, token: "A".repeat(43), servers: [{ serverId: "shared", label: "Shared", readOnly: true }] };
+  const name = mcpMountServerName(grant);
+  const input = f.input({ allowQuestionReply: true, externalMcp: grant });
+  const waiting = await f.host.run(input);
+  expect(waiting.waitingForInput).toBe(true);
+  const submissions = f.calls.filter(call => call.method === "runtime.coding.submit_run");
+  const ids = (submissions[0]!.params.mcp_scope as { server_ids: string[] }).server_ids;
+  expect(ids).toContain(name);
+  expect(ids).toContain("public-notes");
+  expect(ids.length).toBeGreaterThan(2);
+  expect(f.names(0)).toContain(providerName("mcp.mcp.read_note"));
+  // The merged selection is what question replies are validated against.
+  const resumed = await f.host.run({ ...input, correlationId: "reply", message: "The first one" });
+  expect(resumed.runtimeRunId).toBe(waiting.runtimeRunId);
+  const mountUpserts = f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name === name);
+  expect(mountUpserts).toHaveLength(1);
+  expect((mountUpserts[0]!.params.config as Record<string, unknown>)).toMatchObject({ run_scoped: true, enabled: true });
+  await f.host.releaseExternalKnowledge(name);
+  const retired = f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name === name).at(-1)!;
+  expect(retired.params.config).toMatchObject({ enabled: false, run_scoped: true });
+  expect(JSON.stringify(f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name !== name))).not.toContain("A".repeat(43));
 });

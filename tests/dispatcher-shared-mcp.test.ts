@@ -1,0 +1,225 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
+import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { resolvePaths, type VoxLoomPaths } from "../src/config/paths.ts";
+import { writeSettings, type McpServerConfig } from "../src/config/settings.ts";
+import type { InstallationSharedMcpServer } from "../src/domain.ts";
+import type { McpMountHost } from "../src/mcp/mount-host.ts";
+import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
+import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
+import { sharedToolsSummary, validSharedEntries } from "../src/dispatch/shared-mcp-run.ts";
+import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+const server = (patch: Partial<McpServerConfig> = {}) => ({
+  serverId: "crm", label: "CRM", url: "https://crm.example.test/mcp", transport: "streamable-http" as const,
+  auth: { kind: "none" as const }, readOnly: true, createdAt: new Date().toISOString(), ...patch,
+});
+const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
+
+function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean } = {}) {
+  const f = makeDispatchFixture();
+  const root = mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-"));
+  roots.push(root);
+  const paths: VoxLoomPaths = resolvePaths(root);
+  writeSettings(paths, { mcpServers: [server()] });
+  const kind = options.kind ?? "group";
+  const bound = f.bind("conv", "Assistant", "Answer", { conversationKind: kind });
+  const config = server();
+  const entry: InstallationSharedMcpServer = { serverId: "crm", tools: ["lookup"], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
+  const installation = options.shared === false ? bound : f.registry.setInstallationSharedMcp(bound.installationId, [entry], bound.revision);
+  const connection = f.registry.getConnection("c1")!;
+  const event = normalizeDingTalkCallback("c1", JSON.stringify({
+    conversationType: kind === "direct" ? "1" : "2", conversationId: "conv", msgId: "msg-1", senderStaffId: "staff-1", senderId: "open-1",
+    senderCorpId: "corp-1", senderNick: "Somebody", msgtype: "text", text: { content: "查一下客户" }, isInAtList: options.mentioned !== false,
+  }), 1, connection).event;
+  Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: options.intent ?? "public_read" }) });
+  const prepares: Array<{ runRef: string; serverIds: readonly string[]; ownerAccountId: string; restrict?: McpGrantRestriction | undefined; confirmation: { request(input: never): Promise<string> } }> = [];
+  let closes = 0;
+  const host = {
+    list: () => [{ serverId: "crm", label: "CRM", readOnly: true, credentialConfigured: true }],
+    tools: async () => ({ ok: false as const, reason: "failed" as const }),
+    prepare: async (input: (typeof prepares)[number]) => {
+      prepares.push(input);
+      if (options.prepareThrows) throw new Error("upstream down");
+      return { grant: GRANT, close: async () => { closes++; } };
+    },
+    close: async () => {},
+  } as unknown as McpMountHost;
+  const intents: SubmitIntakeInput[] = [];
+  const dispatcher = new Dispatcher({
+    ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+    privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
+      inspectSender: () => ({ bound: options.bound === true, services: [] }) as never,
+      async submit(input) { intents.push(input); return { created: true }; },
+    } },
+  });
+  return { f, paths, installation, event, prepares, closes: () => closes, dispatcher, intents };
+}
+
+test.each([false, true])("a public-read group request mounts the shared grant read-only with web off (bound sender=%s)", async bound => {
+  const h = setup({ bound });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toHaveLength(1);
+  const prepare = h.prepares[0]!;
+  expect(prepare).toMatchObject({ ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, serverIds: ["crm"] });
+  expect(prepare.runRef).toBe(h.f.runtime.calls[0]!.correlationId);
+  await expect(prepare.confirmation.request({} as never)).resolves.toBe("rejected");
+  expect(prepare.restrict).toMatchObject({ readOnly: true, maxCalls: 16, maxResultChars: 32_768, context: { installationId: h.installation.installationId, senderId: h.event.senderId } });
+  expect([...prepare.restrict!.tools.get("crm")!]).toEqual(["lookup"]);
+  const run = h.f.runtime.calls[0]!;
+  expect(run.externalMcp).toEqual(GRANT);
+  expect(run.webAccessEnabled).toBe(false);
+  expect(run.requestedCapabilities).toEqual(["read"]);
+  expect(run.instructions.join("\n")).toContain("本群共享只读工具");
+  expect(run.instructions.join("\n")).toContain("crm__lookup");
+  expect(h.closes()).toBe(1);
+});
+
+test("web access stays as configured when no shared grant is mounted", async () => {
+  const h = setup({ shared: false });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls[0]).not.toHaveProperty("externalMcp");
+  expect(h.f.runtime.calls[0]!.webAccessEnabled).toBe(h.installation.webAccessEnabled);
+});
+
+test("the lease is closed when the run fails", async () => {
+  const h = setup();
+  h.f.runtime.runStatus = "failed";
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toHaveLength(1);
+  expect(h.closes()).toBe(1);
+});
+
+test("the lease is closed when the runtime throws", async () => {
+  const h = setup();
+  h.f.runtime.beforeRun = () => { throw new Error("runtime crashed"); };
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toHaveLength(1);
+  expect(h.closes()).toBe(1);
+});
+
+test("no shared grant is prepared for a direct chat", async () => {
+  const h = setup({ kind: "direct" });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls.every(call => call.externalMcp === undefined)).toBe(true);
+});
+
+test("no shared grant is prepared for an unmentioned group message", async () => {
+  const h = setup({ mentioned: false });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls).toEqual([]);
+});
+
+test("an unmentioned message in an adaptive group still gets no shared grant", async () => {
+  const h = setup({ mentioned: false });
+  h.f.registry.setInstallationReplyMode(h.installation.installationId, "adaptive", h.installation.revision);
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls.every(call => call.externalMcp === undefined)).toBe(true);
+});
+
+test("no shared grant is prepared for a paused installation", async () => {
+  const h = setup();
+  h.f.registry.pauseInstallation(h.installation.installationId, h.installation.revision);
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls.every(call => call.externalMcp === undefined)).toBe(true);
+});
+
+test("a personal operation is not mounted", async () => {
+  const h = setup({ intent: "personal_operation" });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.intents).toHaveLength(1);
+  expect(h.f.runtime.calls).toEqual([]);
+});
+
+test("an empty share list does not prepare", async () => {
+  const h = setup({ shared: false });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls).toHaveLength(1);
+});
+
+test("a changed server fingerprint does not prepare", async () => {
+  const h = setup({ staleFingerprint: true });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+  expect(h.f.runtime.calls[0]).not.toHaveProperty("externalMcp");
+});
+
+test("the guard revokes after the share list is cleared or the conversation is rebound", async () => {
+  const h = setup();
+  let guard!: NonNullable<McpGrantRestriction["guard"]>;
+  h.f.runtime.beforeRun = () => { guard = h.prepares[0]!.restrict!.guard!; };
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(guard("crm", null)).toBe(true);
+  expect(guard("crm", "lookup")).toBe(true);
+  expect(guard("crm", "delete")).toBe(false);
+  expect(guard("other", null)).toBe(false);
+  const current = h.f.registry.getInstallation(h.installation.installationId)!;
+  const cleared = h.f.registry.setInstallationSharedMcp(h.installation.installationId, [], current.revision);
+  expect(guard("crm", null)).toBe(false);
+  expect(guard("crm", "lookup")).toBe(false);
+  // Restore the share, then rebind: the epoch changed, so the earlier grant stays dead.
+  h.f.registry.setInstallationSharedMcp(h.installation.installationId, h.installation.sharedMcp, cleared.revision);
+  expect(guard("crm", "lookup")).toBe(true);
+  const restored = h.f.registry.getInstallation(h.installation.installationId)!;
+  const other = h.f.registry.createAgent({ displayName: "Other", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  h.f.registry.rebindInstallation(h.installation.installationId, other.agentId, restored.revision);
+  expect(guard("crm", "lookup")).toBe(false);
+});
+
+test("the guard revokes when the server configuration changes", async () => {
+  const h = setup();
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  const guard = h.prepares[0]!.restrict!.guard!;
+  expect(guard("crm", "lookup")).toBe(true);
+  writeSettings(h.paths, { mcpServers: [server({ url: "https://elsewhere.example.test/mcp" })] });
+  expect(guard("crm", "lookup")).toBe(false);
+});
+
+test("a failing prepare runs normally without shared tools or forced web-off", async () => {
+  const h = setup({ prepareThrows: true });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toHaveLength(1);
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(h.f.runtime.calls[0]).not.toHaveProperty("externalMcp");
+  expect(h.f.runtime.calls[0]!.webAccessEnabled).toBe(h.installation.webAccessEnabled);
+  expect(h.closes()).toBe(0);
+});
+
+test("validSharedEntries keeps only active entries and sharedToolsSummary exposes names only", () => {
+  const config = server();
+  const bearer = server({ serverId: "keyed", auth: { kind: "bearer" } });
+  const entry = (c: { serverId: string; url: string; auth: McpServerConfig["auth"] }, fingerprint = sharedMcpFingerprint(c)): InstallationSharedMcpServer => ({ serverId: c.serverId, tools: ["a"], fingerprint, confirmedAt: 1 });
+  const parsed = [config, bearer] as unknown as McpServerConfig[];
+  const installation = { sharedMcp: [entry(config), entry(bearer), entry({ ...config, serverId: "gone" }), { ...entry(config), fingerprint: "stale" }] };
+  expect(validSharedEntries(installation, parsed, id => id === "crm").map(e => e.serverId)).toEqual(["crm"]);
+  expect(validSharedEntries(installation, parsed, () => true).map(e => e.serverId)).toEqual(["crm", "keyed"]);
+  expect(sharedToolsSummary([{ serverId: "crm", tools: ["lookup"] }])).toEqual([{ server: "crm", tools: ["lookup"] }]);
+});
