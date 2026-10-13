@@ -230,3 +230,20 @@ test("adapter validates hidden drafts, excludes ephemeral JSON, and rejects mism
   await expect(saveAgent(async (path, options) => { calls.push({ path, options }); return path.endsWith("/skills") ? { skills: [], selected: [] } : { agentId: original.agentId, revision: 4, agent: { ...original, agentId: "wrong", revision: 4 }, skills: [pin], installed: [], reused: [] }; }, original, draft)).rejects.toHaveProperty("code", "invalid_response");
   expect(calls.at(-1).options.body).not.toHaveProperty("pendingSkills"); expect(calls.at(-1).options.body.agentPatch).not.toHaveProperty("skills");
 });
+
+test("skill-carrying save also asks for MCP acknowledgement and retries the apply once with acknowledged", async () => {
+  const actual = fakeAgent({ displayName: "Saved", skills: [pin], revision: 9 });
+  const h = await open((path, init) => {
+    if (!path.endsWith("/skills/apply")) return undefined;
+    if (!JSON.parse(init.body).acknowledged) return json({ code: "confirmation_required", changes: ["mcpServers+:crm"] }).then(r => new Response(r.body, { status: 409, headers: r.headers }));
+    return json({ agentId: actual.agentId, revision: actual.revision, agent: actual, skills: [pin], installed: [pin], reused: [] });
+  });
+  checkbox(h); h.input("field-displayName", "Saved"); h.button("保存配置").click(); await tick();
+  expect(h.root.textContent + h.document.body.textContent).toContain("crm"); expect(writes(h)).toHaveLength(1);
+  h.button("保留草稿").click(); await tick();
+  expect(writes(h)).toHaveLength(1); expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
+  h.button("保存配置").click(); await tick(); h.button("确认添加并保存").click(); await tick();
+  expect(writes(h)).toHaveLength(3);
+  expect(writes(h)[1]!.body.acknowledged).toBeUndefined(); expect(writes(h)[2]!.body.acknowledged).toEqual(["mcpServers+:crm"]);
+  expect(h.root.textContent).toContain("基于 v9");
+});

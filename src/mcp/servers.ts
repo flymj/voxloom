@@ -34,7 +34,16 @@ export interface McpListedServer {
   label: string;
   url: string;
   transport: "streamable-http";
-  auth: { kind: "none" | "bearer" | "oauth"; headless: boolean; clientId?: string };
+  auth: {
+    kind: "none" | "bearer" | "oauth";
+    headless: boolean;
+    clientId?: string;
+    /** Non-secret OAuth settings, listed so an edit can round-trip the whole `auth` object. */
+    resource?: string;
+    authorizationServer?: string;
+    scopes?: string[];
+    headlessConfig?: { endpoint: string; tool: string; codeArgument: string };
+  };
   headerNames: string[];
   timeoutMs: number;
   readOnly: boolean;
@@ -93,6 +102,12 @@ function describe(config: McpServerConfig, store: CredentialStore): McpListedSer
       kind: config.auth.kind,
       headless: config.auth.kind === "oauth" && config.auth.headless !== undefined,
       ...(config.auth.kind === "oauth" && config.auth.clientId !== undefined ? { clientId: config.auth.clientId } : {}),
+      ...(config.auth.kind === "oauth" && config.auth.resource !== undefined ? { resource: config.auth.resource } : {}),
+      ...(config.auth.kind === "oauth" && config.auth.authorizationServer !== undefined ? { authorizationServer: config.auth.authorizationServer } : {}),
+      ...(config.auth.kind === "oauth" && config.auth.scopes !== undefined ? { scopes: [...config.auth.scopes] } : {}),
+      ...(config.auth.kind === "oauth" && config.auth.headless !== undefined
+        ? { headlessConfig: { endpoint: config.auth.headless.endpoint, tool: config.auth.headless.tool, codeArgument: config.auth.headless.codeArgument } }
+        : {}),
     },
     headerNames: Object.keys(config.headers ?? {}),
     timeoutMs: config.timeoutMs,

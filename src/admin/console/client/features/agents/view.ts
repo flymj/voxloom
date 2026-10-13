@@ -7,6 +7,7 @@ import { type SkillPicker, type SkillPickerContext } from "../extensions/skill-p
 import { createSkillTablePicker } from "../extensions/skill-table-picker.ts";
 import { parseCatalog } from "../extensions/model.ts";
 import { createKbPicker, parseVisibleKbs, renderKbNames, type KbPicker } from "../../ui/kb-picker.ts";
+import { parseAvailable, type McpAvailable } from "../mcp/model.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
 import { loadTeams, teamsOfAgent } from "../teams/model.ts";
 import { BUILTIN_AGENT_INSTRUCTIONS } from "voxloom:agent-instructions";
@@ -150,6 +151,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   skills?: SkillPickerContext;
   /** Scope for GET /knowledge/visible; without it the plain textarea is used. */
   kbs?: SkillPickerContext;
+  /** Scope for GET /mcp/available; without it no MCP section is shown. */
+  mcp?: SkillPickerContext;
 }, initialSection = "basic") {
   const node = el("section", "page editor-page" + (actions.compact ? " agent-config-dense" : "")); node.dataset.design = "v2";
   const header = el("header", "page-head");
@@ -388,7 +391,41 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const refreshKbs = button("刷新知识库", () => { kbLoaded = false; void loadKbs(); }, "button small");
   knowledgeHost.append(refreshKbs);
   let kbPicker: KbPicker | null = null, kbLoaded = false;
+  const mcpHost = el("div"), mcpNote = note("", "hint warning"), mcpList = el("div", "check-grid");
+  mcpHost.append(el("h3", "", "MCP 服务"), mcpNote, mcpList);
+  mcpHost.hidden = !actions.mcp;
+  let mcpRows: McpAvailable[] | null = null, mcpLoaded = false;
+  const mcpBoxes = new Map<string, HTMLInputElement>();
+  function renderMcp() {
+    mcpList.replaceChildren(); mcpBoxes.clear();
+    if (mcpRows === null) return;
+    const selected = draft.mcpServers ?? [];
+    const rows: McpAvailable[] = [...mcpRows, ...selected.filter(id => !mcpRows!.some(r => r.serverId === id)).map(id => ({ serverId: id, label: id + "（已不可用）", readOnly: true, credentialConfigured: true }))];
+    if (!rows.length) { mcpList.append(note("暂无可用的 MCP 服务。可在「MCP 服务」中添加。")); return; }
+    for (const row of rows) {
+      const item = check("field-mcp-" + row.serverId, row.label, selected.includes(row.serverId), on => {
+        const next = new Set(draft.mcpServers ?? []);
+        if (on) next.add(row.serverId); else next.delete(row.serverId);
+        change({ mcpServers: [...next] });
+      });
+      const box = item.querySelector("input") as HTMLInputElement; box.disabled = fields.disabled; mcpBoxes.set(row.serverId, box);
+      item.append(el("span", "tag", row.readOnly ? "只读" : "可写"));
+      if (!row.credentialConfigured) item.append(el("span", "hint warning", "凭证未配置，调用将失败"));
+      mcpList.append(item);
+    }
+  }
+  async function loadMcp() {
+    const ctx = actions.mcp;
+    if (!ctx || mcpLoaded || disposed || !node.isConnected) return;
+    mcpLoaded = true;
+    try {
+      ctx.guard(); const payload = await ctx.request("/mcp/available"); ctx.guard();
+      if (disposed || !ctx.isCurrent()) return;
+      mcpRows = parseAvailable(payload); mcpNote.textContent = ""; renderMcp();
+    } catch { if (!disposed && ctx.isCurrent()) { mcpLoaded = false; mcpNote.textContent = "MCP 服务列表读取失败；已有绑定已保留。"; } }
+  }
   async function loadKbs() {
+    void loadMcp();
     const ctx = actions.kbs;
     if (!ctx || kbLoaded || disposed || !node.isConnected) return;
     kbLoaded = true; refreshKbs.disabled = true;
@@ -404,7 +441,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     } catch { if (!disposed && ctx.isCurrent()) { kbLoaded = false; knowledgeNote.textContent = "知识库列表读取失败；已有绑定已保留，请点击刷新知识库重试。"; } }
     finally { if (!disposed && ctx.isCurrent()) refreshKbs.disabled = fields.disabled; }
   }
-  resources.append(knowledgeHost);
+  resources.append(knowledgeHost, mcpHost);
   if (!actions.compact) resources.append(el("h3", "", "已绑定技能"));
   const skills = el("div"), skillMessage = note("", "hint warning");
   let picker: SkillPicker | null = null, loadedPicker: SkillPicker | null = null, pickerBusy = false;
@@ -620,6 +657,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
         for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
         renderSkills(); if (activeSection === "resources") { void loadSkills(); void loadKbs(); } }
       renderWorkspaces();
+      if (mcpRows !== null) for (const [id, box] of mcpBoxes) { box.checked = (draft.mcpServers ?? []).includes(id); box.disabled = saving; }
       if (kbPicker) { if (JSON.stringify(kbPicker.selected()) !== JSON.stringify(draft.knowloomKbs)) kbPicker.setSelected(draft.knowloomKbs); kbPicker.setBusy(saving); }
       if (picker && pickerBusy !== saving) { pickerBusy = saving; picker.setBusy(saving); }
       for (const control of navButtons.values()) control.disabled = saving;

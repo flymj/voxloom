@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSharedSkillRoots, skillRootFailure } from "../config/skill-roots.ts";
 import { readSettings } from "../config/settings.ts";
+import { confirmationKeys, mcpServerChangeItems } from "../admin/agent-change.ts";
 import { agentCreateObjectSchema, agentCreateSchema, agentSkillRefSchema, idSchema, type AgentCreateInput, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import { RevisionConflictError, type Registry } from "../storage/registry.ts";
 import { AgentSkillInspectionError, AgentSkillStore, inspectAgentSkillPackage, type AgentSkillPreparedInstall } from "./agent-skill-store.ts";
@@ -29,6 +30,8 @@ const applySchema = z.object({
   retained: z.array(agentSkillRefSchema).max(128),
   replaceNames: z.array(agentSkillRefSchema.shape.name).max(64).optional(),
   agentPatch: agentPatchSchema.optional(),
+  /** Confirmation keys for widening changes in `agentPatch` (currently `mcpServers+:<id>`). */
+  acknowledged: z.array(z.string().max(500)).max(200).optional(),
 }).strict();
 
 export type AgentSkillSourceSelection = z.output<typeof sourceSchema>;
@@ -61,6 +64,8 @@ const failures = {
   scope_invalid: [400, "The final Skill selection is not valid."],
   revision_conflict: [409, "This Agent changed. Refresh and review before applying again."],
   apply_failed: [500, "The Skill selection could not be applied."],
+  mcp_server_unknown: [400, "A selected MCP server is not configured."],
+  confirmation_required: [409, "Mounting an MCP server on this Agent needs explicit confirmation."],
 } as const;
 export type AgentSkillCatalogErrorCode = keyof typeof failures;
 export interface AgentSkillCatalogErrorBody {
@@ -71,12 +76,15 @@ export interface AgentSkillCatalogErrorBody {
   selectionChanged: false;
   installedUnselected: AgentSkillRef[];
   currentRevision?: number;
+  /** `confirmation_required`: the unacknowledged confirmation keys. */
+  changes?: string[];
 }
 export class AgentSkillCatalogAdminError extends Error {
   readonly status: number;
   readonly draftPreserved = true;
   readonly selectionChanged = false;
   installedUnselected: AgentSkillRef[] = [];
+  changes: string[] | undefined;
   constructor(readonly code: AgentSkillCatalogErrorCode, readonly currentRevision?: number) {
     super(failures[code][1]);
     this.name = "AgentSkillCatalogAdminError";
@@ -85,7 +93,8 @@ export class AgentSkillCatalogAdminError extends Error {
   toJSON(): AgentSkillCatalogErrorBody {
     return { code: this.code, message: this.message, draftPreserved: true, selectionChanged: false,
       installedUnselected: this.installedUnselected,
-      ...(this.currentRevision === undefined ? {} : { currentRevision: this.currentRevision }) };
+      ...(this.currentRevision === undefined ? {} : { currentRevision: this.currentRevision }),
+      ...(this.changes === undefined ? {} : { changes: this.changes }) };
   }
 }
 
@@ -266,6 +275,18 @@ export class AgentSkillCatalogAdmin {
       // revalidates the final refs and all state-dependent restrictions at CAS.
       if (!agentCreateSchema.safeParse({ ...currentDefinition, ...agentPatch, skills: [] }).success) {
         throw new AgentSkillCatalogAdminError("invalid_request");
+      }
+      // MCP mounts: ids must name a configured non-knowledge server, and additions need the caller's acknowledgement.
+      if (agentPatch.mcpServers !== undefined) {
+        const fresh = agentPatch.mcpServers.filter(id => !agent.mcpServers.includes(id));
+        if (fresh.length > 0) {
+          let configured: Set<string>;
+          try { configured = new Set(readSettings(this.#paths).mcpServers.filter(server => server.profile !== "knowloom").map(server => server.serverId)); }
+          catch { configured = new Set(); }
+          if (fresh.some(id => !configured.has(id))) throw new AgentSkillCatalogAdminError("mcp_server_unknown");
+        }
+        const missing = confirmationKeys(mcpServerChangeItems(agent.mcpServers, agentPatch.mcpServers)).filter(key => !(body.acknowledged ?? []).includes(key));
+        if (missing.length > 0) { const failure = new AgentSkillCatalogAdminError("confirmation_required"); failure.changes = missing; throw failure; }
       }
       const store = new AgentSkillStore(this.#paths.root);
       const final = new Map<string, AgentSkillRef>();

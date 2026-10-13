@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { AdminService } from "../src/admin/admin-service.ts";
 import { startAdminConsole, type AdminConsoleHost } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import type { AgentSkillRef } from "../src/domain.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { AgentSkillStore, inspectAgentSkillPackage } from "../src/skills/agent-skill-store.ts";
@@ -507,4 +508,36 @@ test("facades pass cancellation to discovery and apply without returning the abo
   expect(failure).toMatchObject({ code: "request_cancelled", installedUnselected: [] });
   expect(JSON.stringify([scan, browse, failure])).not.toContain("PRIVATE");
   expect(f.store.list(f.agent.agentId)).toEqual([]);
+});
+
+function mcpEntry(serverId: string, profile?: "knowloom") {
+  return { serverId, label: serverId, url: profile ? "https://kb.example.internal/mcp/" : "https://mcp.example.com/mcp", transport: "streamable-http" as const, auth: { kind: "bearer" as const }, readOnly: true, createdAt: new Date().toISOString(), ...(profile ? { profile } : {}) };
+}
+test("apply: adding an MCP server needs acknowledgement, validates ids, and removal is free", async () => {
+  const f = fixture(); const host = await server(f);
+  writeSettings(f.paths, { mcpServers: [mcpEntry("docs"), mcpEntry("crm"), mcpEntry("kb", "knowloom")] });
+  const revision = () => f.registry.getAgent(f.agent.agentId)!.revision;
+  const base = (extra: Record<string, unknown>) => ({ expectedRevision: revision(), sources: [], retained: [], ...extra });
+  const before = revision();
+  // addition without ack: 409 with the keys, nothing written
+  const refused = await apply(host, f, base({ agentPatch: { mcpServers: ["docs"] } }));
+  expect(refused.status).toBe(409);
+  expect(refused.body).toMatchObject({ code: "confirmation_required", changes: ["mcpServers+:docs"] });
+  expect(revision()).toBe(before); expect(f.registry.getAgent(f.agent.agentId)!.mcpServers).toEqual([]);
+  // a partial ack still refuses
+  const partial = await apply(host, f, base({ agentPatch: { mcpServers: ["docs", "crm"] }, acknowledged: ["mcpServers+:docs"] }));
+  expect(partial.status).toBe(409); expect(partial.body.changes).toEqual(["mcpServers+:crm"]); expect(revision()).toBe(before);
+  // with ack: applied
+  const ok = await apply(host, f, base({ agentPatch: { mcpServers: ["docs", "crm"] }, acknowledged: ["mcpServers+:docs", "mcpServers+:crm"] }));
+  expect(ok.status).toBe(200); expect(f.registry.getAgent(f.agent.agentId)!.mcpServers).toEqual(["docs", "crm"]);
+  // removal needs no ack; existing ids are not re-asked
+  const removed = await apply(host, f, base({ agentPatch: { mcpServers: ["crm"] } }));
+  expect(removed.status).toBe(200); expect(f.registry.getAgent(f.agent.agentId)!.mcpServers).toEqual(["crm"]);
+  // unknown and knowledge-profile ids are rejected before anything else, even when acknowledged
+  const mark = revision();
+  for (const id of ["ghost", "kb"]) {
+    const bad = await apply(host, f, base({ agentPatch: { mcpServers: ["crm", id] }, acknowledged: ["mcpServers+:" + id] }));
+    expect(bad.status).toBe(400); expect(bad.body.code).toBe("mcp_server_unknown");
+  }
+  expect(revision()).toBe(mark); expect(f.registry.getAgent(f.agent.agentId)!.mcpServers).toEqual(["crm"]);
 });
