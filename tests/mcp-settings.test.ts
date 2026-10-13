@@ -52,15 +52,15 @@ test("settings validation matrix", () => {
 test("oauth auth, headers and tool patterns validate and default", () => {
   const { paths } = fixture();
   const saved = writeSettings(paths, {
-    mcpServers: [server("lb", "https://mcp.example.com", {
+    mcpServers: [server("broker", "https://mcp.example.com", {
       auth: { kind: "oauth", clientId: "cid", scopes: ["read"], headless: { endpoint: "https://mcp.example.com/agent" } as never },
-      headers: { "x-papertrading": "true" },
+      headers: { "x-example-mode": "demo" },
       tools: { allow: ["get_*"], confirm: ["submit_*"] },
     })],
   }).mcpServers[0]!;
   expect(saved.auth).toMatchObject({ kind: "oauth", headless: { tool: "authenticate", codeArgument: "code" } });
-  expect(readSettings(paths).mcpServers[0]?.headers).toEqual({ "x-papertrading": "true" });
-  const bad = (extra: Partial<McpServerInput>) => () => writeSettings(paths, { mcpServers: [server("lb", "https://mcp.example.com", extra)] });
+  expect(readSettings(paths).mcpServers[0]?.headers).toEqual({ "x-example-mode": "demo" });
+  const bad = (extra: Partial<McpServerInput>) => () => writeSettings(paths, { mcpServers: [server("broker", "https://mcp.example.com", extra)] });
   expect(bad({ headers: { Authorization: "Bearer x" } })).toThrow();
   expect(bad({ headers: { "mcp-session-id": "x" } })).toThrow();
   expect(bad({ headers: { "x-a": "line\nbreak" } })).toThrow();
@@ -87,8 +87,8 @@ test("classifyTool: read-only default, hints, patterns", () => {
 
 test("mcp credentials: validation, 0600 file, redaction deny-list", () => {
   const { paths, store } = fixture();
-  store.putMcpCredential("lb", { kind: "oauth", accessToken: "access-token-value-1", refreshToken: "refresh-token-value-1", expiresAt: 1_800_000_000_000, tokenType: "Bearer" });
-  expect(store.getMcpCredential("lb")).toEqual({ kind: "oauth", accessToken: "access-token-value-1", refreshToken: "refresh-token-value-1", expiresAt: 1_800_000_000_000, tokenType: "Bearer" });
+  store.putMcpCredential("broker", { kind: "oauth", accessToken: "access-token-value-1", refreshToken: "refresh-token-value-1", expiresAt: 1_800_000_000_000, tokenType: "Bearer" });
+  expect(store.getMcpCredential("broker")).toEqual({ kind: "oauth", accessToken: "access-token-value-1", refreshToken: "refresh-token-value-1", expiresAt: 1_800_000_000_000, tokenType: "Bearer" });
   expect(store.getMcpCredential("other")).toBeNull();
   expect(statSync(paths.credentialsFile).mode & 0o777).toBe(0o600);
   const secrets = store.redactionSecrets();
@@ -96,12 +96,12 @@ test("mcp credentials: validation, 0600 file, redaction deny-list", () => {
   expect(secrets).toContain("refresh-token-value-1");
   store.putMcpCredential("bear", { kind: "bearer", accessToken: "bearer-token-value" });
   expect(store.redactionSecrets()).toContain("bearer-token-value");
-  expect(() => store.putMcpCredential("lb", { kind: "bearer", accessToken: "short" })).toThrow();
-  expect(() => store.putMcpCredential("lb", { kind: "bearer", accessToken: "has space token" })).toThrow();
+  expect(() => store.putMcpCredential("broker", { kind: "bearer", accessToken: "short" })).toThrow();
+  expect(() => store.putMcpCredential("broker", { kind: "bearer", accessToken: "has space token" })).toThrow();
   expect(() => store.putMcpCredential("BAD ID", { kind: "bearer", accessToken: "bearer-token-value" })).toThrow();
-  expect(() => store.putMcpCredential("lb", { kind: "oauth", accessToken: "access-token-value-1", expiresAt: -1 })).toThrow();
-  store.deleteMcpCredential("lb");
-  expect(store.getMcpCredential("lb")).toBeNull();
+  expect(() => store.putMcpCredential("broker", { kind: "oauth", accessToken: "access-token-value-1", expiresAt: -1 })).toThrow();
+  store.deleteMcpCredential("broker");
+  expect(store.getMcpCredential("broker")).toBeNull();
   // arbitrary *_token fields of other JSON values are deny-listed as well
   store.putCliSession("https://example.test", JSON.stringify({ session_token: "session-token-secret", id_token: "id-token-secret" }));
   expect(store.redactionSecrets()).toEqual(expect.arrayContaining(["session-token-secret", "id-token-secret"]));

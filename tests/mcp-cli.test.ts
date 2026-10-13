@@ -37,9 +37,9 @@ function setup(options: Parameters<typeof startMockMcpServer>[0] = {}) {
 test("bearer server end-to-end: add, list, test, remove", async () => {
   const { server, dir, paths, store, run } = setup();
   const token = server.accessToken;
-  const added = await run(["add", "--id", "quotes", "--label", "Quotes", "--url", server.url, "--bearer-stdin", "--header", "x-papertrading=true", "--timeout-ms", "5000"], `${token}\n`);
+  const added = await run(["add", "--id", "quotes", "--label", "Quotes", "--url", server.url, "--bearer-stdin", "--header", "x-example-mode=demo", "--timeout-ms", "5000"], `${token}\n`);
   expect(added.code).toBe(0);
-  expect(JSON.parse(added.stdout)).toMatchObject({ serverId: "quotes", auth: { kind: "bearer" }, readOnly: true, credentialConfigured: true, timeoutMs: 5000, headerNames: ["x-papertrading"] });
+  expect(JSON.parse(added.stdout)).toMatchObject({ serverId: "quotes", auth: { kind: "bearer" }, readOnly: true, credentialConfigured: true, timeoutMs: 5000, headerNames: ["x-example-mode"] });
   expect(statSync(paths.credentialsFile).mode & 0o777).toBe(0o600);
   expect(statSync(join(dir, "settings.json")).mode & 0o777).toBe(0o600);
   expect(readFileSync(join(dir, "settings.json"), "utf8")).not.toContain(token);
@@ -65,7 +65,7 @@ test("bearer server end-to-end: add, list, test, remove", async () => {
       { name: "broken", readOnlyHint: true, confirm: false, allowed: true },
     ],
   });
-  expect(server.calls.find((call) => call.rpc === "tools/list")?.headers["x-papertrading"]).toBe("true");
+  expect(server.calls.find((call) => call.rpc === "tools/list")?.headers["x-example-mode"]).toBe("demo");
   const human = (await run(["test", "--id", "quotes"], "", false)).stdout;
   expect(human).toContain("get_quote");
   expect(human).toMatch(/submit_order\s+write \(confirm\)/u);
@@ -101,50 +101,50 @@ test("a wrong bearer fails the test with exit 1 and the metadata URL, without le
 test("oauth headless: code from stdin or file stores a credential and test succeeds; refresh rotates", async () => {
   const { server, dir, store, run } = setup();
   const added = await run([
-    "add", "--id", "lb", "--label", "Longbridge", "--url", server.url, "--auth", "oauth",
+    "add", "--id", "broker", "--label", "Example OAuth", "--url", server.url, "--auth", "oauth",
     "--headless-endpoint", server.agentUrl, "--oauth-scope", "read", "--oauth-client-id", "cid",
     "--confirm", "submit_*", "--deny", "broken",
   ]);
   expect(added.code).toBe(0);
   expect(JSON.parse(added.stdout)).toMatchObject({ auth: { kind: "oauth", headless: true, clientId: "cid" }, credentialConfigured: false, tools: { confirm: ["submit_*"], deny: ["broken"] } });
   expect(readSettings(resolvePaths(dir)).mcpServers[0]?.auth).toMatchObject({ headless: { tool: "authenticate", codeArgument: "code" } });
-  expect(JSON.parse((await run(["test", "--id", "lb"])).stdout).reason).toBe("not_authenticated");
+  expect(JSON.parse((await run(["test", "--id", "broker"])).stdout).reason).toBe("not_authenticated");
 
-  const bad = await run(["auth", "--id", "lb", "--code-stdin"], "WRONG-CODE-123\n");
+  const bad = await run(["auth", "--id", "broker", "--code-stdin"], "WRONG-CODE-123\n");
   expect(bad.code).toBe(1);
   expect(bad.stderr).not.toContain("WRONG-CODE-123");
-  expect(store.getMcpCredential("lb")).toBeNull();
+  expect(store.getMcpCredential("broker")).toBeNull();
 
-  const ok = await run(["auth", "--id", "lb", "--code-stdin"], "ONE-TIME-CODE\n");
+  const ok = await run(["auth", "--id", "broker", "--code-stdin"], "ONE-TIME-CODE\n");
   expect(ok.code).toBe(0);
   expect(JSON.parse(ok.stdout)).toMatchObject({ credentialConfigured: true });
   expect(ok.stdout).not.toContain(server.accessToken);
-  const stored = store.getMcpCredential("lb");
+  const stored = store.getMcpCredential("broker");
   expect(stored).toMatchObject({ kind: "oauth", accessToken: server.accessToken, refreshToken: server.refreshToken });
-  const tested = JSON.parse((await run(["test", "--id", "lb"])).stdout);
+  const tested = JSON.parse((await run(["test", "--id", "broker"])).stdout);
   expect(tested.ok).toBe(true);
   expect(tested.tools.find((tool: { name: string }) => tool.name === "broken")).toMatchObject({ allowed: false });
   expect(tested.tools.find((tool: { name: string }) => tool.name === "submit_order")).toMatchObject({ confirm: true });
-  expect((await run(["test", "--id", "lb"], "", false)).stdout).toMatch(/broken\s+denied/u);
+  expect((await run(["test", "--id", "broker"], "", false)).stdout).toMatch(/broken\s+denied/u);
 
   const previous = server.accessToken;
-  expect((await run(["auth", "--id", "lb", "--refresh"])).code).toBe(0);
+  expect((await run(["auth", "--id", "broker", "--refresh"])).code).toBe(0);
   expect(server.accessToken).not.toBe(previous);
-  expect(store.getMcpCredential("lb")).toMatchObject({ accessToken: server.accessToken });
-  expect((await run(["test", "--id", "lb"])).code).toBe(0);
+  expect(store.getMcpCredential("broker")).toMatchObject({ accessToken: server.accessToken });
+  expect((await run(["test", "--id", "broker"])).code).toBe(0);
 
   // expired server-side token: test refreshes through discovery once and succeeds
   server.expireAccessToken();
-  server.refreshToken = (store.getMcpCredential("lb") as { refreshToken: string }).refreshToken;
-  const recovered = await run(["test", "--id", "lb"]);
+  server.refreshToken = (store.getMcpCredential("broker") as { refreshToken: string }).refreshToken;
+  const recovered = await run(["test", "--id", "broker"]);
   expect(recovered.code).toBe(0);
 
   const file = join(dir, "code.txt");
   writeFileSync(file, "ONE-TIME-CODE\n", { mode: 0o600 });
   const second = setup();
-  await second.run(["add", "--id", "lb", "--label", "L", "--url", second.server.url, "--auth", "oauth", "--headless-endpoint", second.server.agentUrl]);
-  expect((await second.run(["auth", "--id", "lb", "--code-file", file])).code).toBe(0);
-  expect(JSON.parse((await second.run(["test", "--id", "lb"])).stdout).ok).toBe(true);
+  await second.run(["add", "--id", "broker", "--label", "Example", "--url", second.server.url, "--auth", "oauth", "--headless-endpoint", second.server.agentUrl]);
+  expect((await second.run(["auth", "--id", "broker", "--code-file", file])).code).toBe(0);
+  expect(JSON.parse((await second.run(["test", "--id", "broker"])).stdout).ok).toBe(true);
 });
 
 test("auth modes are exclusive and need a matching server", async () => {

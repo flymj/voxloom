@@ -36,7 +36,7 @@ async function failureOf(promise: Promise<unknown>): Promise<McpError> {
 
 test("lazy handshake runs once and echoes the session id", async () => {
   const server = mock();
-  const client = new McpClient({ url: server.url, tokenProvider: bearer(() => server.accessToken), headers: { "x-papertrading": "true" } });
+  const client = new McpClient({ url: server.url, tokenProvider: bearer(() => server.accessToken), headers: { "x-example-mode": "demo" } });
   expect(server.calls).toHaveLength(0);
   const tools = await client.listTools();
   expect(tools.map((tool) => tool.name)).toEqual(["get_quote", "submit_order", "broken"]);
@@ -50,7 +50,7 @@ test("lazy handshake runs once and echoes the session id", async () => {
   for (const call of followUps) {
     expect(call.headers["mcp-session-id"]).toMatch(/^sess-/u);
     expect(call.headers["mcp-protocol-version"]).toBe("2025-06-18");
-    expect(call.headers["x-papertrading"]).toBe("true");
+    expect(call.headers["x-example-mode"]).toBe("demo");
   }
   expect(server.rpcCalls("initialize")[0]?.headers["mcp-session-id"]).toBeUndefined();
   expect(client.serverInfo?.serverInfo).toEqual({ name: "mock-mcp", version: "1.2.3" });
