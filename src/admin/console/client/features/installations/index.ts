@@ -4,6 +4,7 @@ import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { createKbPicker, parseVisibleKbs, type KbPicker, type VisibleKb } from "../../ui/kb-picker.ts";
 import { parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
 import { installationEditorDefinition } from "./editor.ts";
+import { createSharedMcpSection } from "./shared-mcp.ts";
 import { dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
@@ -145,6 +146,10 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       const section = el("div", "form-section");
       section.append(field("任务模式", modes, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。"), button("保存任务模式", () => { if (modes.value !== saved.taskMode) void action(saved, "task-mode", modes.value as Installation["taskMode"]); }));
       dialog.append(section);
+      const conversation = conversations.find(c => c.connectionId === saved.connectionId && c.conversationId === saved.conversationId);
+      const shared = createSharedMcpSection({ item: saved, conversation, request: (path, init) => ctx.request(path, init as never), writable, isCurrent: () => current() && e === epoch,
+        onSaved: async () => { close(); await load(); if (current()) message.textContent = "群共享工具已保存。"; } });
+      if (shared) dialog.append(shared);
     }
     // Esc must not discard a draft or abandon an in-flight write silently.
     dialog.addEventListener("cancel", (event) => { event.preventDefault(); void attemptClose(); });

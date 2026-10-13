@@ -333,3 +333,79 @@ test("task mode receipt must echo the requested mode", async () => {
   await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();
   expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(true); h.dispose();
 });
+
+// Group-shared read-only MCP tools section.
+const tools = [{ name: "get_quote", tier: "read", description: "Quote" }, { name: "submit_order", tier: "write", description: "Order" }, { name: "list_items", tier: "read", description: "" }];
+async function sharedSetup(opts: { kind?: string; shared?: any[]; put?: (path: string, options: any) => Promise<unknown> } = {}) {
+  const item = { ...installation, sharedMcp: opts.shared ?? [] };
+  const convo = { provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing", ...(opts.kind ? { conversationKind: opts.kind } : {}) };
+  return featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
+    if (options?.method === "PUT") return opts.put ? opts.put(path, options) : { ...item, revision: item.revision + 1, sharedMcp: options.body.servers.map((s: any) => ({ ...s, status: "active" })) };
+    if (options?.method) return installationResponse(path, options);
+    if (path === "/installations") return [item];
+    if (path === "/conversations/discovered") return [convo];
+    if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: [] }];
+    if (path === "/mcp/servers") return { servers: [{ serverId: "quotes", label: "Quotes", profile: "generic" }, { serverId: "kb", label: "KB", profile: "knowloom" }] };
+    if (path === "/mcp/servers/quotes/tools") return { server: { serverId: "quotes" }, tools };
+    if (path === "/knowledge/visible") return null;
+    return [];
+  });
+}
+async function openEditor(h: Awaited<ReturnType<typeof sharedSetup>>) { await h.page.refresh(); h.button("更换绑定").click(); await flush(); }
+const put = (h: Awaited<ReturnType<typeof sharedSetup>>) => h.calls.filter(c => c.options?.method === "PUT");
+async function addQuotes(h: Awaited<ReturnType<typeof sharedSetup>>, ...names: string[]) {
+  h.button("添加服务").click(); await flush();
+  h.input("shared-mcp-server", "quotes", "change"); h.button("读取工具").click(); await flush();
+  for (const n of names) { const box = h.byId("shared-mcp-tool-" + n); box.checked = true; box.dispatch("change"); }
+}
+test("shared MCP section shows for group and unknown kind, hides for direct", async () => {
+  for (const [kind, shown] of [["group", true], [undefined, true], ["direct", false]] as const) {
+    const h = await sharedSetup(kind ? { kind } : {}); await openEditor(h);
+    expect(h.page.node.textContent.includes("群共享只读工具")).toBe(shown); h.dispose();
+  }
+});
+test("shared MCP offers only read tools, excludes knowloom, and expansion needs the acknowledgement", async () => {
+  const h = await sharedSetup({ kind: "group" }); await openEditor(h);
+  await addQuotes(h, "get_quote");
+  expect(h.document.getElementById("shared-mcp-tool-submit_order")).toBeNull();
+  expect(h.byId("shared-mcp-server").options.map((o: TestNode) => o.value)).toEqual(["", "quotes"]);
+  expect(h.page.node.textContent).toContain("本群任何成员");
+  expect(h.button("保存群共享工具").disabled).toBe(true);
+  const ack = h.byId("shared-mcp-ack"); ack.checked = true; ack.dispatch("change");
+  expect(h.button("保存群共享工具").disabled).toBe(false);
+  h.button("保存群共享工具").click(); await flush();
+  expect(put(h)).toHaveLength(1); expect(put(h)[0]!.path).toBe("/installations/i1/shared-mcp");
+  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "quotes", tools: ["get_quote"] }], expectedRevision: 7, acknowledged: ["group_share"] });
+  h.dispose();
+});
+test("shared MCP status labels render and shrinking saves without acknowledgement", async () => {
+  const shared = [{ serverId: "quotes", tools: ["get_quote", "list_items"], status: "needs_reconfirm" }, { serverId: "gone", tools: ["x"], status: "unavailable" }];
+  const h = await sharedSetup({ kind: "group", shared }); await openEditor(h);
+  const text = h.page.node.textContent; expect(text).toContain("需重新确认"); expect(text).toContain("不可用");
+  expect(h.button("保存群共享工具").disabled).toBe(true);
+  h.button("移除服务").click(); await flush();
+  expect(h.document.getElementById("shared-mcp-ack")).toBeNull(); expect(h.button("保存群共享工具").disabled).toBe(false);
+  h.button("保存群共享工具").click(); await flush();
+  expect(put(h)[0]!.options.body).toEqual({ servers: [{ serverId: "gone", tools: ["x"] }], expectedRevision: 7 }); h.dispose();
+});
+test("shared MCP 409 confirmation_required shows the server preview and requires the checkbox", async () => {
+  const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
+  const h = await sharedSetup({ kind: "group", put: async () => { throw new ApiError(409, "confirmation_required", "x", undefined, undefined, { preview: "SERVER-PREVIEW-TEXT", changes: [] }); } });
+  await openEditor(h); await addQuotes(h, "get_quote");
+  const ack = h.byId("shared-mcp-ack"); ack.checked = true; ack.dispatch("change");
+  h.button("保存群共享工具").click(); await flush();
+  expect(h.page.node.textContent).toContain("SERVER-PREVIEW-TEXT"); expect(h.byId("shared-mcp-ack").checked).toBe(false);
+  expect(h.button("保存群共享工具").disabled).toBe(true); h.dispose();
+});
+test("shared MCP revision conflict and shared_mcp_* errors show Chinese messages", async () => {
+  const { responseError } = await import("../../src/admin/console/client/core/errors.ts");
+  expect(responseError(400, { code: "shared_mcp_tool_not_read_only", message: "en" }).message).toContain("只读");
+  expect(responseError(400, { code: "shared_mcp_direct_conversation" }).message).toContain("单聊");
+  expect(responseError(409, { code: "confirmation_required", details: { preview: "P", changes: ["a"] } }).extra).toEqual({ preview: "P", changes: ["a"] });
+  const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
+  const h = await sharedSetup({ kind: "group", put: async () => { throw new ApiError(409, "revision_conflict", "x"); } });
+  await openEditor(h); await addQuotes(h, "get_quote");
+  const ack = h.byId("shared-mcp-ack"); ack.checked = true; ack.dispatch("change");
+  h.button("保存群共享工具").click(); await flush();
+  expect(h.page.node.textContent).toContain("内容已变化"); h.dispose();
+});

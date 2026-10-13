@@ -241,6 +241,20 @@ test("operator: group-shared tools block delete (in_use lists installations) and
   expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(204);
 });
 
+test("operator: GET servers/:id/tools lists live tools with tiers; unknown server is 404", async () => {
+  const f = await operator();
+  const up = mock();
+  await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: up.accessToken }));
+  const res = await f.call("/mcp/servers/quotes/tools");
+  expect(res.status).toBe(200);
+  const json = await res.json() as { server: { serverId: string }; tools: Array<{ name: string; tier: string }> };
+  expect(json.server.serverId).toBe("quotes");
+  expect(json.tools.find((tool) => tool.name === "get_quote")?.tier).toBe("read");
+  expect(json.tools.find((tool) => tool.name === "submit_order")?.tier).not.toBe("read");
+  expect((await f.call("/mcp/servers/nope/tools")).status).toBe(404);
+  expect((await f.call("/mcp/servers/quotes/tools", "POST", {})).status).toBe(405);
+});
+
 async function accounts() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-mcp-http-accounts-")));
   cleanups.push(() => removeAccountTestRoot(root));

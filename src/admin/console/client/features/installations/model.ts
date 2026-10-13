@@ -1,11 +1,26 @@
 import type { FormValues } from "../../ui/form-types.ts";
 export interface RepositoryBinding { codingWorkspaceId: string; accessMode: "read_only" | "controlled_write"; isDefault: boolean }
+export type SharedMcpStatus = "active" | "needs_reconfirm" | "unavailable";
+export interface SharedMcpEntry { serverId: string; tools: string[]; status: SharedMcpStatus; fingerprint?: string; confirmedAt?: number }
+export const SHARED_MCP_STATUS_LABELS: Record<SharedMcpStatus, string> = { active: "生效", needs_reconfirm: "需重新确认", unavailable: "不可用" };
+/** Tolerant read of an installation's `sharedMcp`; anything malformed is dropped rather than shown. */
+export function parseSharedMcp(value: unknown): SharedMcpEntry[] {
+  if (!Array.isArray(value)) return [];
+  const out: SharedMcpEntry[] = [];
+  for (const raw of value) {
+    const r = raw as Record<string, unknown>;
+    if (!r || typeof r !== "object" || typeof r.serverId !== "string" || !r.serverId || !Array.isArray(r.tools)) continue;
+    const status: SharedMcpStatus = r.status === "needs_reconfirm" || r.status === "unavailable" ? r.status : "active";
+    out.push({ serverId: r.serverId, tools: r.tools.filter((t): t is string => typeof t === "string"), status });
+  }
+  return out;
+}
 export interface Installation {
   installationId: string; provider: string; connectionId: string; conversationId: string; agentId: string;
   state: "active" | "paused" | "unbound_retained"; enabled: boolean; revision: number;
   agentRevisionPolicy: "follow_latest" | "pinned"; pinnedAgentRevision: number | null;
   repositoryBindings?: RepositoryBinding[]; codingWorkspaceId: string | null; dreamTimeOverride: string | null;
-  replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccessEnabled: boolean;
+  replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccessEnabled: boolean; sharedMcp?: SharedMcpEntry[];
 }
 export interface Agent { agentId: string; kind: string; enabled: boolean; displayName: string; revision: number; knowloomKbs: string[] }
 export interface KbCatalogEntry { kbId: string; name: string; queryable: boolean }
