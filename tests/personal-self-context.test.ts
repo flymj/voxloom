@@ -21,7 +21,7 @@ test("owner section names identity, model, effort, skills, resources and source"
 
 test("an owner of an interactive run sees update_config available", () => {
   const view = describeSelf(base);
-  expect(view.available_operations).toEqual(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"]);
+  expect(view.available_operations).toEqual(["describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "mcp_list", "mcp_tools"]);
   expect(selfContextSection(base)).toContain("update_config");
 });
 
@@ -73,4 +73,29 @@ test("text and projection never carry ids, scopes, message ids or paths", () => 
   const json = JSON.stringify(describeSelf(base));
   expect(json).not.toMatch(/connection|message_id|account_id|\/workspace/);
   expect(describeSelf(base).resources).toEqual({ knowledge_bases: 2, knowledge_attached: false, machines_available: true });
+});
+
+test("describe carries the in-scope MCP servers (owner runs) and the section points to mcp_list/mcp_tools", () => {
+  const input = { ...base, mcpServerIds: ["quotes"], mcpServers: [
+    { id: "quotes", label: "Quotes", readOnly: false, mounted: true }, { id: "notes", label: "Notes", readOnly: true, mounted: false },
+  ] };
+  expect(describeSelf(input).resources.mcp_servers).toEqual([
+    { id: "quotes", label: "Quotes", read_only: false, mounted: true }, { id: "notes", label: "Notes", read_only: true, mounted: false },
+  ]);
+  expect(describeSelf(base).resources.mcp_servers).toBeUndefined();
+  const text = selfContextSection(input);
+  expect(text).toContain("MCP 服务：已挂载 1 个");
+  expect(text).toContain("mcp_list");
+  expect(text).toContain("mcp_tools");
+  expect(selfContextSection(base)).not.toContain("MCP 服务");
+});
+
+test("mcp_list and mcp_tools are owner-only reads: shared Agents and scheduled runs lose them, delegated runs keep them", () => {
+  const codes = (owned: boolean, sourceProvider: "web" | "agent" | "routine") => Object.fromEntries(selfOperationStatuses({ owned, sourceProvider })
+    .filter(row => row.op.startsWith("mcp_")).map(row => [row.op, row.code]));
+  expect(codes(true, "web")).toEqual({ mcp_list: null, mcp_tools: null });
+  expect(codes(false, "web")).toEqual({ mcp_list: "self_not_owner", mcp_tools: "self_not_owner" });
+  expect(codes(true, "routine")).toEqual({ mcp_list: "self_scheduled_run", mcp_tools: "self_scheduled_run" });
+  expect(codes(true, "agent")).toEqual({ mcp_list: null, mcp_tools: null });
+  expect(selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: new Set(["describe"]) }).find(row => row.op === "mcp_list")?.code).toBe("self_unavailable");
 });

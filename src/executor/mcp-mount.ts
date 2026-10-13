@@ -10,6 +10,9 @@ export const MCP_MOUNT_TOOL_PREFIX = "mcp";
 /** The Runtime rejects an MCP request timeout above 300 seconds. */
 export const MCP_MOUNT_TIMEOUT_SECONDS = 300;
 
+/** At most this many tools per server are named in the run instruction. */
+export const MCP_INSTRUCTION_TOOLS_PER_SERVER = 40;
+
 /** A parent-issued run grant for the loopback mount proxy. Its bearer reaches only that proxy, never an upstream service. */
 export const mcpRunGrantSchema = z.object({
   url: z.string().refine(value => {
@@ -21,6 +24,10 @@ export const mcpRunGrantSchema = z.object({
     serverId: z.string().regex(MCP_SERVER_ID_PATTERN),
     label: z.string().min(1).max(200),
     readOnly: z.boolean(),
+    /** Visible tools at grant time (read tier first); absent when the server's tool list could not be fetched. */
+    tools: z.array(z.object({ name: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/), tier: z.enum(["read", "write"]) }).strict()).max(MCP_INSTRUCTION_TOOLS_PER_SERVER).optional(),
+    /** Visible tools beyond `tools`. */
+    more: z.number().int().min(0).max(100_000).optional(),
   }).strict()).min(1).max(16)
     .refine(servers => new Set(servers.map(server => server.serverId)).size === servers.length),
 }).strict();
@@ -34,12 +41,26 @@ export function mcpMountServerName(grant: Pick<McpRunGrant, "token">): string {
 
 /** The instruction paragraph for a run with mounted MCP servers (host text; server labels are operator-configured). */
 export function mcpMountInstruction(grant: McpRunGrant): string {
-  const lines = grant.servers.map(server => `- ${server.serverId}（${server.label}）：${server.readOnly ? "只读" : "可写，写操作需用户确认"}`);
+  const lines = grant.servers.flatMap(server => {
+    const head = `- ${server.serverId}（${server.label}）：${server.readOnly ? "只读服务" : "可写服务"}`;
+    if (server.tools === undefined) return [head, "  工具清单暂时无法获取，以本次运行实际可见的工具为准。"];
+    const names = (tier: "read" | "write") => server.tools!.filter(tool => tool.tier === tier).map(tool => `${server.serverId}__${tool.name}`);
+    const read = names("read");
+    const write = names("write");
+    // Truncation cuts the tail (write tools come last), so the remainder count closes the last non-empty group.
+    const rest = (group: "read" | "write") => (server.more ?? 0) > 0 && (group === "write" ? write.length > 0 : write.length === 0) ? `…等 ${server.more} 个` : "";
+    return [
+      head,
+      `  只读：${read.length === 0 ? "（无）" : read.join("、")}${rest("read")}`,
+      ...(server.readOnly ? [] : [`  写操作（需钉钉确认）：${write.length === 0 ? "（无）" : write.join("、")}${rest("write")}`]),
+    ];
+  });
   return [
     "MCP SERVERS",
     "本次运行挂载了下列外部 MCP 服务，工具名为 <serverId>__<工具名>：",
     ...lines,
-    "标注为写操作的工具（下单、修改、撤销等）在执行前会暂停，等用户在钉钉回复「确认 <码>」；用户拒绝或超时时调用会失败，不要重试或换用其它途径绕过确认。",
+    "写操作工具（下单、修改、撤销等）在执行前会暂停，等用户在钉钉回复「确认 <码>」；用户可能拒绝，也可能超时未确认，此时调用会失败，不要重试或换用其它途径绕过确认。",
+    "被拒绝或被隐藏的工具无法调用；不要尝试调用未列出的工具。",
     "只使用这些工具访问对应服务，不要自行调用其网络接口或用凭据直连。",
   ].join("\n");
 }

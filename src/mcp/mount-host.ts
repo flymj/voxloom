@@ -2,7 +2,7 @@ import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-le
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSettings, type McpServerConfig } from "../config/settings.ts";
-import type { McpRunGrant } from "../executor/mcp-mount.ts";
+import { MCP_INSTRUCTION_TOOLS_PER_SERVER, type McpRunGrant } from "../executor/mcp-mount.ts";
 import { CredentialStore } from "../secrets/credential-store.ts";
 import {
   startMcpMountServer,
@@ -10,7 +10,8 @@ import {
   type McpConfirmationPort,
   type McpMountServerHandle,
 } from "./mount-server.ts";
-import { createMcpClient, type McpServiceOptions } from "./servers.ts";
+import { McpError, type McpTool } from "./client.ts";
+import { createMcpClient, mcpToolTier, type McpServiceOptions, type McpToolTier } from "./servers.ts";
 
 /** One run's mount: the grant that goes to the executor, and the call that revokes it. */
 export interface McpMountLease {
@@ -18,7 +19,36 @@ export interface McpMountLease {
   close(): Promise<void>;
 }
 
+/** One server in an owner's scope, as an Agent may see it. Never carries a URL, header or token. */
+export interface McpScopeServer {
+  serverId: string;
+  label: string;
+  readOnly: boolean;
+  credentialConfigured: boolean;
+}
+
+export interface McpScopeTool {
+  name: string;
+  tier: McpToolTier;
+  description: string;
+}
+
+export type McpScopeToolsResult =
+  | { ok: true; server: Pick<McpScopeServer, "serverId" | "label" | "readOnly">; tools: McpScopeTool[] }
+  | { ok: false; reason: "unknown_server" | "not_authenticated" | "unauthorized" | "unreachable" | "failed" };
+
+const TOOL_CACHE_MS = 60_000;
+const TOOL_CACHE_MAX = 128;
+/** A slow upstream must not hold a run's start: its server is then listed without tools. */
+const GRANT_TOOLS_TIMEOUT_MS = 8_000;
+const DESCRIPTION_MAX = 160;
+const GRANT_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,100}$/u;
+
 export interface McpMountHost {
+  /** The non-knowledge servers configured in the owner's scope (platform settings for the platform owner, else that user's tenant). Throws for an unusable owner. */
+  list(ownerAccountId: string): McpScopeServer[];
+  /** `tools/list` of one server in the owner's scope with run-time tiers; failures map to fixed reasons. */
+  tools(ownerAccountId: string, serverId: string, signal?: AbortSignal): Promise<McpScopeToolsResult>;
   /** Null when none of `serverIds` is a configured server any more. */
   prepare(input: {
     runRef: string;
@@ -65,6 +95,23 @@ export function createMcpMountHost(options: {
     return scope;
   };
   const mountable = (item: McpServerConfig): boolean => item.profile !== "knowloom";
+  // Raw tools/list per owner+server for a short while; tiers are recomputed from the current policy on every read.
+  const toolCache = new Map<string, { at: number; tools: McpTool[] }>();
+  const fetchTools = async (owner: string, scope: OwnerScope, config: McpServerConfig, signal: AbortSignal): Promise<McpTool[]> => {
+    const key = `${owner}\u0000${config.serverId}\u0000${config.url}`;
+    const cached = toolCache.get(key);
+    if (cached !== undefined && Date.now() - cached.at < TOOL_CACHE_MS) return cached.tools;
+    if (config.auth.kind !== "none" && scope.credentials.getMcpCredential(config.serverId) === null) throw new McpError("unauthorized", "not authenticated");
+    const client = createMcpClient(scope.credentials, config, options.service ?? {});
+    try {
+      const tools = await client.listTools({ signal });
+      if (toolCache.size >= TOOL_CACHE_MAX) toolCache.delete(toolCache.keys().next().value!);
+      toolCache.set(key, { at: Date.now(), tools });
+      return tools;
+    } finally {
+      await client.close().catch(() => {});
+    }
+  };
   let starting: Promise<McpMountServerHandle> | null = null;
   const server = (confirmation: McpConfirmationPort): Promise<McpMountServerHandle> => {
     starting ??= startMcpMountServer({
@@ -85,18 +132,57 @@ export function createMcpMountHost(options: {
     return starting;
   };
   return {
+    list(ownerAccountId) {
+      const scope = scopeOf(ownerAccountId);
+      return readSettings(scope.paths).mcpServers.filter(mountable).map((item) => ({
+        serverId: item.serverId,
+        label: item.label,
+        readOnly: item.readOnly,
+        credentialConfigured: scope.credentials.getMcpCredential(item.serverId) !== null,
+      }));
+    },
+    async tools(ownerAccountId, serverId, signal) {
+      const scope = scopeOf(ownerAccountId);
+      const config = readSettings(scope.paths).mcpServers.find((item) => item.serverId === serverId && mountable(item));
+      if (config === undefined) return { ok: false, reason: "unknown_server" };
+      if (config.auth.kind !== "none" && scope.credentials.getMcpCredential(serverId) === null) return { ok: false, reason: "not_authenticated" };
+      try {
+        const raw = await fetchTools(ownerAccountId, scope, config, AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]));
+        return {
+          ok: true,
+          server: { serverId: config.serverId, label: config.label, readOnly: config.readOnly },
+          tools: raw.map((tool) => ({
+            name: tool.name,
+            tier: mcpToolTier(config, tool),
+            description: tool.description.replace(/\s+/gu, " ").trim().slice(0, DESCRIPTION_MAX),
+          })),
+        };
+      } catch (error) {
+        return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
+      }
+    },
     async prepare({ runRef, serverIds, confirmation, ownerAccountId }) {
       const scope = scopeOf(ownerAccountId);
       const configured = readSettings(scope.paths).mcpServers.filter((item) => mountable(item) && serverIds.includes(item.serverId));
       if (configured.length === 0) return null;
       const handle = await server(confirmation);
       const issued = handle.issueGrant({ runRef, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId });
+      // Tool tiers for the run instruction. Best effort: an unreachable server is listed without tools, never blocks the run.
+      const signal = AbortSignal.timeout(GRANT_TOOLS_TIMEOUT_MS);
+      const servers = await Promise.all(configured.map(async (item) => {
+        const base = { serverId: item.serverId, label: item.label, readOnly: item.readOnly };
+        try {
+          const visible = (await fetchTools(ownerAccountId, scope, item, signal))
+            .map((tool) => ({ name: tool.name, tier: mcpToolTier(item, tool) }))
+            .filter((tool): tool is { name: string; tier: "read" | "write" } => tool.tier !== "denied" && GRANT_TOOL_NAME.test(tool.name))
+            .sort((a, b) => (a.tier === b.tier ? 0 : a.tier === "read" ? -1 : 1) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+          return { ...base, tools: visible.slice(0, MCP_INSTRUCTION_TOOLS_PER_SERVER), more: Math.max(0, visible.length - MCP_INSTRUCTION_TOOLS_PER_SERVER) };
+        } catch {
+          return base;
+        }
+      }));
       return {
-        grant: {
-          url: handle.url,
-          token: issued.token,
-          servers: configured.map((item) => ({ serverId: item.serverId, label: item.label, readOnly: item.readOnly })),
-        },
+        grant: { url: handle.url, token: issued.token, servers },
         close: () => handle.revokeGrant(issued.grantId),
       };
     },

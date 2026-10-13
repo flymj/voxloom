@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
 import { inProcess } from "@aerie/agent-core";
 import { LinkError } from "../src/executor/link-protocol.ts";
-import { SCHEDULE_OPERATIONS, SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
+import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
 import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID, type SelfCapabilityRun } from "../src/executor/self-capability.ts";
 
 const clientId = "voxloom:self-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS] }],
+  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: SELF_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
@@ -33,7 +33,7 @@ test("describe round-trips through the admitted run and a Runtime continuation",
     async invoke(runRef, operation, args) { calls.push({ runRef, operation, args }); return described; },
   });
   expect(provider.namespace).toBe("agent_self");
-  expect(Object.keys(provider.operations)).toEqual(["describe", "update_config", ...SCHEDULE_OPERATIONS]);
+  expect(Object.keys(provider.operations)).toEqual(["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
 });
@@ -127,4 +127,29 @@ test("only a trusted personal dispatch with a positive revision receives a self 
   for (const changed of [{ enabled: false }, { personal: null }, { instructionRevision: 0 }, { instructionRevision: 1.5 }]) {
     expect(selfBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 3, ...changed })).toBeNull();
   }
+});
+
+test("mcp_list and mcp_tools take strict arguments and their results are validated without addresses or credentials", async () => {
+  const record = run();
+  const results: Record<string, Record<string, unknown>> = {
+    mcp_list: { servers: [{ id: "quotes", label: "Quotes", read_only: false, credential_configured: true, mounted: true }] },
+    mcp_tools: { server: { id: "quotes", label: "Quotes", read_only: false }, tools: [{ name: "get_quote", tier: "read", description: "Read" }], truncated: false },
+  };
+  const calls: Array<{ operation: string; args: Record<string, unknown> }> = [];
+  let next: Record<string, unknown> = results.mcp_list!;
+  const provider = createSelfCapabilityProvider({ runForClientRequestId: () => record, async invoke(_ref, operation, args) { calls.push({ operation, args }); return next; } });
+  expect(await provider.invoke(context(), "mcp_list", {})).toEqual(results.mcp_list!);
+  next = results.mcp_tools!;
+  expect(await provider.invoke(context(), "mcp_tools", { server_id: "quotes" })).toEqual(results.mcp_tools!);
+  expect(calls).toEqual([{ operation: "mcp_list", args: {} }, { operation: "mcp_tools", args: { server_id: "quotes" } }]);
+  for (const [operation, input] of [["mcp_list", { server_id: "quotes" }], ["mcp_tools", {}], ["mcp_tools", { server_id: "quotes", url: "https://x" }], ["mcp_tools", { server_id: "bad id" }]] as const) {
+    await expect(provider.invoke(context(), operation, input)).rejects.toMatchObject({ code: "self_invalid_input" });
+  }
+  next = { servers: [{ id: "quotes", label: "Quotes", read_only: false, credential_configured: true, mounted: true, url: "https://secret.example/mcp" }] };
+  await expect(provider.invoke(context(), "mcp_list", {})).rejects.toMatchObject({ code: "self_failed" });
+  expect(calls).toHaveLength(3);
+  // The model-facing schema names the tiers and the confirmation behaviour.
+  expect(provider.operations.mcp_tools!.description).toContain("denied");
+  expect(provider.operations.mcp_tools!.description).toContain("确认");
+  expect(JSON.stringify(provider.operations.update_config!.parameters)).toContain("mcpServers");
 });

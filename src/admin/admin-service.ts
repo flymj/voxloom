@@ -21,8 +21,9 @@ import {
 import { classifyTeamChange } from "./team-change.ts";
 import {
   ASSISTANT_SYSTEM_PROMPT, buildAssistantMessage, interpretAssistantOutput,
-  type AssistantKnowledgeBase, type AssistantMessage, type AssistantOutcome,
+  type AssistantKnowledgeBase, type AssistantMcpServer, type AssistantMessage, type AssistantOutcome,
 } from "./agent-assistant.ts";
+import { listMcpServers } from "../mcp/servers.ts";
 import type { AgentAssistantPort } from "./agent-assistant-port.ts";
 import { renderTeamInstruction } from "../accounts/personal-tools/agent-run.ts";
 import { buildTeamSnapshot } from "../accounts/personal-tools/team-snapshot.ts";
@@ -209,16 +210,14 @@ export class AdminKnowledgeSourceError extends Error {
   }
 }
 
-/** An Agent must not widen its own filesystem or MCP scope: self-applied patches never touch workspaceDirectories or mcpServers. */
+/**
+ * An Agent must not widen its own filesystem scope: self-applied patches never touch workspaceDirectories. `mcpServers` may be
+ * proposed, but an addition is confirm-tier, so it only lands with the owner's acknowledgement (never pre-acknowledged here).
+ */
 export function assertNoSelfWorkspaceChange(patch: Record<string, unknown>): void {
   if (Object.hasOwn(patch, "workspaceDirectories")) {
     const error = new AdminAssistantFieldError(["workspaceDirectories"]);
     error.message = "Agent 不能修改自己的工作目录";
-    throw error;
-  }
-  if (Object.hasOwn(patch, "mcpServers")) {
-    const error = new AdminAssistantFieldError(["mcpServers"]);
-    error.message = "Agent 不能修改自己挂载的 MCP 服务";
     throw error;
   }
 }
@@ -810,6 +809,8 @@ export class AdminService {
     if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
     const current = this.agent(input.agentId);
     if (current.revision !== input.expectedRevision) throw new AdminRevisionConflictError(current.revision);
+    // An id outside this scope's configuration is refused before a confirmation can be asked for it.
+    if (input.patch.mcpServers !== undefined) this.#assertMcpServers(input.patch.mcpServers, current.mcpServers);
     const next: AgentLike = {
       ...current,
       ...(Object.fromEntries(Object.entries(input.patch).filter(([, value]) => value !== undefined)) as Partial<AgentLike>),
@@ -866,7 +867,14 @@ export class AdminService {
     try { knowledgeBases = this.#visibleKnowledge === null ? null : await this.#visibleKnowledge(); } catch { /* unreadable: write-time checks still apply */ }
     let skills: Array<{ name: string; digest: string; description: string }> = [];
     try { skills = this.listAgentSkills(agent.agentId).map(({ name, digest, description }) => ({ name, digest, description })); } catch { /* none readable */ }
-    const context = { agent, models, knowledgeBases, skills };
+    let mcpServers: AssistantMcpServer[] = [];
+    try {
+      if (this.#paths !== null) {
+        mcpServers = listMcpServers(this.#paths, this.#credentials).filter(server => server.profile !== "knowloom")
+          .map(({ serverId, label, readOnly, credentialConfigured }) => ({ serverId, label, readOnly, credentialConfigured }));
+      }
+    } catch { /* none readable: write-time checks still apply */ }
+    const context = { agent, models, knowledgeBases, skills, mcpServers };
     let raw: string;
     try {
       raw = await this.#agentAssistant.complete({
