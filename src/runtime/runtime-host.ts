@@ -15,7 +15,7 @@ import {
   sessionManager,
 } from "@aerie/agent-core";
 
-import { assertPlatformModelsReady } from "../config/platform-model-sync.ts";
+import { assertPlatformModelsReady, readPlatformModelSyncStatus, recordPlatformModelAdoption } from "../config/platform-model-sync.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { provisionModelProviderConnection } from "../accounts/provision-connection.ts";
 import { sealShellSecrets, unsealShellSecrets } from "../config/shell-secrets.ts";
@@ -392,6 +392,7 @@ export interface RuntimeSessionStore {
 }
 
 export interface RuntimeHostOptions {
+  rootProcessRole?:"serve"|"console";
   hostProcessPath?: inProcess.HostProcessPathPort;
   paths: VoxLoomPaths;
   sessionStore: RuntimeSessionStore;
@@ -733,6 +734,9 @@ export class RuntimeHost implements CodingRuntimePort {
   #telemetry: RuntimeTelemetry | null = null;
   #completionTelemetry: CompletionTelemetry | null = null;
   #closed = false;
+  readonly #releaseModelReadiness:()=>void;
+  #modelAdoptionTimer:ReturnType<typeof setInterval>|undefined;
+  #observingModelAdoption=false;
   /** Test seams for the L4 race windows (plan 2.9/2.10 B1-a fixtures). */
   onSelectSession?: ((correlationId: string) => void) | undefined;
   onAfterFreeze?: ((correlationId: string) => void) | undefined;
@@ -752,6 +756,11 @@ export class RuntimeHost implements CodingRuntimePort {
   ) {
     this.#handle = handle;
     this.#paths = options.paths;
+    this.#releaseModelReadiness=process.env.VOXLOOM_ACCOUNT_WORKER==="1"?()=>{}:llmGateway.registerModelReadinessGuard(options.paths.runtimeDataDir,async()=>{
+      if(this.#closed)throw Error("platform_models_pending");
+      await assertPlatformModelsReady(options.paths.root);
+      return readPlatformModelSyncStatus(options.paths.root).appliedRevision;
+    });
     this.#sessionStore = options.sessionStore;
     this.#workspaces = workspaces;
     this.#agentSkillManager = agentSkillManager;
@@ -824,7 +833,7 @@ export class RuntimeHost implements CodingRuntimePort {
         runtimeOptions.hostCapabilities = [...(runtimeOptions.hostCapabilities ?? []), ...options.hostCapabilities];
       }
       if (options.modelGateway !== undefined) {
-        runtimeOptions.modelGateway = options.modelGateway;
+        runtimeOptions.modelGateway = llmGateway.guardedModelGateway(options.paths.runtimeDataDir,options.modelGateway);
       }
       // Ops task remote execution ports are host-level singletons: one facade
       // routes each Runtime call to the ports registered for the task identity
@@ -850,6 +859,11 @@ export class RuntimeHost implements CodingRuntimePort {
           throw new Error("Runtime does not enforce host memory isolation; agent-core 0.1.8 or later is required");
         }
         if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") await assertPlatformModelsReady(options.paths.root);
+        if(options.rootProcessRole && process.env.VOXLOOM_ACCOUNT_WORKER!=="1"){
+          await host.#observeModelAdoption(options.rootProcessRole);
+          host.#modelAdoptionTimer=setInterval(()=>{void host.#observeModelAdoption(options.rootProcessRole!);},2500);
+          host.#modelAdoptionTimer.unref();
+        }
         const advertised = await host.#dispatchResult("runtime.coding.capabilities", {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
@@ -1772,9 +1786,23 @@ export class RuntimeHost implements CodingRuntimePort {
     if (repositories.size === 0) this.#externalKnowledgeServers.delete(serverId);
   }
 
+  async #observeModelAdoption(role:"serve"|"console"):Promise<void>{
+    if(this.#closed||this.#observingModelAdoption)return;this.#observingModelAdoption=true;
+    try{
+      if(readPlatformModelSyncStatus(this.#paths.root).state==="unmanaged")return;
+      await assertPlatformModelsReady(this.#paths.root);
+      const before=await this.#dispatchResult("runtime.config.platform_projection_status",{});
+      await this.#dispatchResult("runtime.config.get",{});
+      const after=await this.#dispatchResult("runtime.config.platform_projection_status",{});
+      if(!this.#closed && typeof after.revision==="string" && before.revision===after.revision)recordPlatformModelAdoption(this.#paths.root,role,after.revision);
+    }catch{/* Failed observation never acknowledges a service revision. */}
+    finally{this.#observingModelAdoption=false;}
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    clearInterval(this.#modelAdoptionTimer);
     for(const state of this.#chatCompletions.values())state.controller.abort();
     try {
       for (const serverId of [...this.#externalKnowledgeServers.keys()]) await this.releaseExternalKnowledge(serverId);
@@ -1787,6 +1815,7 @@ export class RuntimeHost implements CodingRuntimePort {
         }
       }
     } finally {
+      this.#releaseModelReadiness();
       this.#completionTelemetry = null;
       this.#telemetry = null;
       this.#chatCompletionDb?.close();
@@ -2723,7 +2752,7 @@ export class RuntimeHost implements CodingRuntimePort {
     options?: inProcess.InProcessDispatchOptions,
   ): Promise<RpcResponse> {
     if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1" &&
-      (method.startsWith("runtime.model.") || ["runtime.coding.submit_run", "runtime.coding.resolve_intent", "runtime.coding.reply_question", "runtime.coding.resume_run"].includes(method))) {
+      (method.startsWith("runtime.model.") || ["runtime.coding.submit_run", "runtime.coding.resolve_intent", "runtime.coding.reply_question", "runtime.coding.resume_run", "runtime.config.test_model", "runtime.config.discover_provider_models"].includes(method))) {
       await assertPlatformModelsReady(this.#paths.root);
     }
     return await this.#handle.dispatch(method, params, options);

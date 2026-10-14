@@ -155,3 +155,60 @@ test("unrecognized model metadata cannot be silently lost in migration", () => {
     "platform_model_metadata_unsupported",
   );
 });
+test("registered provider remains authoritative when the legacy provider row is missing", () => {
+  const snapshot = {
+    providers: {},
+    catalog: {
+      "genius.old": {
+        id: "genius.old",
+        provider: "genius",
+        model: "m",
+        compatibility_sources: { supports_tool_choice: "manual" },
+        compatibility: { supports_tool_choice: false },
+      },
+    },
+  };
+  const provisions = withProviderProvision(emptyProvisions(), {
+    providerId: "genius",
+    label: "Genius",
+    baseUrl: "https://p.invalid",
+    apiKey: "key",
+    apiFormat: "openai",
+    models: ["m"],
+    sharedModels: [],
+  });
+  const plan = planPlatformModels({
+    snapshot,
+    provisions,
+    references: [{ kind: "agent", id: "a", modelId: "genius.old" }],
+  });
+  expect(plan.bindings[0]?.entry).toEqual(snapshot.catalog["genius.old"]);
+});
+test("nested model token limits are metadata rather than credentials", () => {
+  const input = {
+    snapshot: {
+      providers: { p: {} },
+      catalog: {
+        m: {
+          provider: "p",
+          model: "m",
+          reasoning_profile: { levels: { high: { max_tokens: 4096 } } },
+        },
+      },
+    },
+    provisions: withProviderProvision(emptyProvisions(), {
+      providerId: "p",
+      label: "P",
+      baseUrl: "https://p.invalid",
+      apiKey: "private-key",
+      apiFormat: "openai",
+      models: ["m"],
+      sharedModels: [],
+    }),
+    references: [],
+  };
+  expect(
+    (planPlatformModels(input).bindings[0]?.entry.reasoning_profile as any)
+      .levels.high.max_tokens,
+  ).toBe(4096);
+});

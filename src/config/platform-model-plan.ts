@@ -29,6 +29,7 @@ export interface PlatformModelPlan {
   references: ModelReference[];
 }
 const metadataKeys = new Set([
+  "id",
   "provider",
   "model",
   "upstream_model",
@@ -41,8 +42,10 @@ const metadataKeys = new Set([
   "purpose",
   "compatibility",
   "compatibility_source",
+  "compatibility_sources",
   "reasoning_profile",
   "reasoning_profile_source",
+  "limits",
   "context_window",
   "max_output_tokens",
   "default_temperature",
@@ -73,7 +76,7 @@ function safeMetadata(raw: Record<string, unknown>): Record<string, unknown> {
             Object.entries(v)
               .filter(
                 ([k]) =>
-                  !/api.?key|token|secret|password|authorization|credential|base.?url/i.test(
+                  !/^(api.?key|token|access_token|refresh_token|secret|password|authorization|credential(_ref)?|base.?url)$/i.test(
                     k,
                   ),
               )
@@ -104,18 +107,21 @@ export function planPlatformModels(input: {
   const references = structuredClone(input.references).sort((a, b) =>
     JSON.stringify(a).localeCompare(JSON.stringify(b)),
   );
+  const registered = new Map(
+    input.provisions.providers.map((p) => [p.providerId, p]),
+  );
   const neededProviders = new Set<string>();
   for (const ref of references) {
     const raw = own(catalog, ref.modelId);
     if (raw === undefined) throw new Error("platform_model_reference_missing");
     const provider = text(record(raw).provider);
-    if (!provider || own(providers, provider) === undefined)
+    if (
+      !provider ||
+      (own(providers, provider) === undefined && !registered.has(provider))
+    )
       throw new Error("platform_model_provider_missing");
     neededProviders.add(provider);
   }
-  const registered = new Map(
-    input.provisions.providers.map((p) => [p.providerId, p]),
-  );
   const registerProviders: PlatformModelPlan["registerProviders"] = [];
   for (const id of [...neededProviders].sort()) {
     if (registered.has(id)) continue;
@@ -148,13 +154,16 @@ export function planPlatformModels(input: {
       )
     )
       continue;
-    if (own(providers, providerId) === undefined)
+    if (own(providers, providerId) === undefined && !registered.has(providerId))
       throw new Error("platform_model_provider_missing");
     bindings.push({
       modelId,
       providerId,
       upstreamModel,
-      entry: safeMetadata(m),
+      entry: {
+        ...safeMetadata(m),
+        ...(!text(m.model) ? { model: upstreamModel } : {}),
+      },
     });
   }
   for (const p of entries)

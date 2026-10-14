@@ -1,3 +1,4 @@
+import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
 import { Database, SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
@@ -1985,7 +1986,7 @@ function assertInstallationAgent(agent: AgentDefinition, provider: Provider): vo
 }
 
 export class Registry {
-  private constructor(private readonly db: Database) {}
+  private constructor(private readonly db: Database,private readonly filePath:string) {}
   /** Test seam: runs inside the v48 → v49 migration transaction (M4 crash case (a)). */
   static onMigrationV49: ((db: Database) => void) | undefined;
   /** Test seam: runs inside invalidatePreM4Sessions' transaction (M4 crash case (c)). */
@@ -2000,7 +2001,7 @@ export class Registry {
     try {
       db = new Database(path, { readonly: true, create: false });
       const row = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
-      if (row?.version === SCHEMA_VERSION) return new Registry(db);
+      if (row?.version === SCHEMA_VERSION) return new Registry(db,path);
     } catch { /* absent, locked or unreadable: no handle */ }
     db?.close();
     return null;
@@ -3179,7 +3180,7 @@ export class Registry {
           ON connections(client_id,robot_code) WHERE provider='pzone';
       `);
     }).exclusive();
-    const registry = new Registry(db);
+    const registry = new Registry(db,path);
     // M4 upgrade boundary step 2: after the migration committed and before
     // any caller (service, tick, CLI) proceeds. A failure leaves the marker
     // missing: precise reuse stays off, DreamScheduler retries, doctor reports.
@@ -3285,6 +3286,7 @@ export class Registry {
     const agentId = crypto.randomUUID();
     const now = Date.now();
     this.db.transaction(() => {
+      assertManagedModelSelection(dirname(this.filePath),parsed);
       this.db
         .query(
           "INSERT INTO agents(agent_id,display_name,instructions,model_id,memory_model_id,thinking_effort,capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,1,?,?)",
@@ -3473,6 +3475,7 @@ export class Registry {
         workspaceDirectories: patch.workspaceDirectories ?? current.workspaceDirectories,
         mcpServers: patch.mcpServers ?? current.mcpServers,
       });
+      if(current.enabled) assertManagedModelSelection(dirname(this.filePath),parsed);
       if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
         throw new Error("only Agents that can front a conversation may publish chat access");
       }
@@ -3576,6 +3579,7 @@ export class Registry {
     expectedRevision: number,
   ): AgentDefinition {
     return this.db.transaction(() => {
+      if(enabled){const agent=this.getAgent(agentId);if(agent)assertManagedModelSelection(dirname(this.filePath),agent);}
       const now = Date.now();
       const changed = this.db
         .query(

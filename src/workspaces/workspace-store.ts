@@ -1,3 +1,4 @@
+import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
 import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
 import { ensureMemorySchema } from "./memory-schema.ts";
 import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
@@ -12,7 +13,7 @@ import {
   lstatSync,
   mkdirSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { idSchema } from "../domain.ts";
 import type {
@@ -3678,6 +3679,7 @@ export class WorkspaceStore {
       lineage.bindingEpoch ?? null,
     ];
     return this.#database.transaction(() => {
+      assertManagedModelSelection(dirname(dirname(this.paths.root)),{modelId:record.agentSnapshot.modelId});
       const placeholders = values.map(() => "?").join(",");
       this.#database
         .query(

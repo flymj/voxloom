@@ -19,7 +19,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   node.dataset.design = "v2";
   let disposed = false, loading = false, acting = false, switching = false, loaded = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, revision = 0;
-  let modelSync: {state:string;desiredRevision:string;appliedRevision:string|null} | undefined;
+  let modelSync: {state:string;desiredRevision:string;appliedRevision:string|null;processAdoption?:{state:string}} | undefined;
   let providers: Provider[] = [], channels: Channel[] = [], knowledge: Knowledge[] = [], users: User[] = [], groups: Group[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); providers = []; channels = []; knowledge = []; users = []; groups = []; node.replaceChildren(); }
@@ -40,7 +40,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   async function load() {
     if (!current()) return; const ticket = ++loadEpoch; loading = true;
     try {
-      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[]; knowledge?: Knowledge[]; modelSync?: {state:string;desiredRevision:string;appliedRevision:string|null} };
+      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[]; knowledge?: Knowledge[]; modelSync?: {state:string;desiredRevision:string;appliedRevision:string|null;processAdoption?:{state:string}} };
       if (!current() || ticket !== loadEpoch) return;
       if (!Array.isArray(value.providers) || !Array.isArray(value.channels)) throw new Error("Invalid response");
       const entries = Array.isArray(value.knowledge) ? value.knowledge : [];
@@ -229,7 +229,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
     list.replaceChildren();
     const providersPanel = el("section", "panel"), providersTitle = el("div", "panel-title");
     providersTitle.append(el("h2", "", "平台供应商"), el("span", "", "修订 " + revision + "；密钥仅显示配置状态。")); providersPanel.append(providersTitle);
-    if(modelSync && modelSync.state!=="unmanaged") providersPanel.append(note(modelSync.state==="applied" && modelSync.appliedRevision===modelSync.desiredRevision ? "模型配置已生效" : "模型配置尚未生效，请重新读取核对。"));
+    if(modelSync && modelSync.state!=="unmanaged") providersPanel.append(note(modelSync.state==="applied" && modelSync.appliedRevision===modelSync.desiredRevision ? (modelSync.processAdoption?.state==="verified"?"模型配置已生效":"模型配置已发布，正在核对服务读取状态。") : "模型配置尚未生效，请重新读取核对。"));
     const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "模型 / 分享", "操作"]) head.append(el("th", "", label)); table.append(head);
     for (const p of providers) {
       const id = p.providerId;

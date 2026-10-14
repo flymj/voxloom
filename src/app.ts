@@ -807,6 +807,7 @@ export class AppHost {
         sources: () => resolveKnowLoomScopeSources(paths, credentials),
       });
       runtime = await RuntimeHost.start({
+        rootProcessRole:"serve",
         paths,
         sessionStore: registry,
         localExecutionDisabled,

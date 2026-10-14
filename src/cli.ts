@@ -1,3 +1,4 @@
+import {readPlatformModelSyncStatus,syncPlatformModels,readPlatformModelReferences} from "./config/platform-model-sync.ts";
 import { readMaskedSecret } from "./cli/prompt.ts";
 import {
   mkdirSync,
@@ -143,6 +144,8 @@ const HELP = `Usage:
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
+  voxloom [--data-dir PATH] platform-models release-session-defaults --preview [--json]
+  voxloom [--data-dir PATH] platform-models release-session-defaults --apply --expected-digest DIGEST [--json]
   voxloom [--data-dir PATH] platform-models migrate --preview [--json]
   voxloom [--data-dir PATH] platform-models migrate --apply --expected-digest DIGEST [--json]
   voxloom [--data-dir PATH] provisions list [--json]
@@ -1730,6 +1733,11 @@ async function configCommand(
   throw new Error("unknown config command");
 }
 
+function provisionResult(paths:VoxLoomPaths,payload:VoxLoomProvisions,json:boolean):CliResult{
+ const modelSync=readPlatformModelSyncStatus(paths.root),result=success({...presentProvisions(payload),modelSync},json);
+ return {...result,code:modelSync.state==="pending"||modelSync.state==="failed"?1:0};
+}
+
 async function provisionsCommand(
   paths: VoxLoomPaths,
   args: readonly string[],
@@ -1742,7 +1750,8 @@ async function provisionsCommand(
   const action = args[0] ?? "";
   if (action === "list") {
     parseOptions(args.slice(1), []);
-    return success(presentProvisions(readProvisionsRoot(paths.root)), json);
+    await syncPlatformModels({root:paths.root,references:readPlatformModelReferences(paths.root)});
+    return provisionResult(paths,readProvisionsRoot(paths.root),json);
   }
   if (action === "add-provider") {
     const options = parseOptions(args.slice(1), [
@@ -1785,7 +1794,6 @@ async function provisionsCommand(
         sharedModels,
       });
     });
-    const presented = presentProvisions(payload);
     let note = "";
     if (!json && sharedModels.length === 0 && models.length > 0) {
       note += `note: provider ${providerId} is registered without shared models; account tenants see it only after: voxloom provisions share --provider ${providerId} --models ${models.join(",")}\n`;
@@ -1793,7 +1801,7 @@ async function provisionsCommand(
     if (!json && dropped.length > 0) {
       note += `note: provider ${providerId} share no longer covers ${dropped.join(", ")}; re-authorize with: voxloom provisions share --provider ${providerId} --models ${dropped.join(",")}\n`;
     }
-    return success(presented, json, note);
+    return {...provisionResult(paths,payload,json),stderr:note};
   }
   if (action === "remove-provider") {
     const options = parseOptions(args.slice(1), ["--provider"]);
@@ -1801,7 +1809,7 @@ async function provisionsCommand(
       current,
       required(options, "--provider"),
     ));
-    return success(presentProvisions(payload), json);
+    return provisionResult(paths,payload,json);
   }
   if (action === "share") {
     const options = parseOptions(args.slice(1), ["--provider", "--models"]);
@@ -1815,12 +1823,11 @@ async function provisionsCommand(
       if (existing === undefined) throw new Error(`provider provision ${providerId} not found`);
       return withProviderProvision(current, { ...existing, sharedModels });
     });
-    const presented = presentProvisions(payload);
     const note =
       json || sharedModels.length > 0
         ? ""
         : `note: share withdrawn for provider ${providerId}; account tenants lose its models on their next sync\n`;
-    return success(presented, json, note);
+    return {...provisionResult(paths,payload,json),stderr:note};
   }
   if (action === "add-channel") {
     const options = parseOptions(args.slice(1), [
@@ -1837,7 +1844,7 @@ async function provisionsCommand(
       robotCode: required(options, "--robot-code"),
       clientSecret: secret,
     }));
-    return success(presentProvisions(payload), json);
+    return provisionResult(paths,payload,json);
   }
   if (action === "remove-channel") {
     const options = parseOptions(args.slice(1), ["--key"]);
@@ -1845,7 +1852,7 @@ async function provisionsCommand(
       current,
       required(options, "--key"),
     ));
-    return success(presentProvisions(payload), json);
+    return provisionResult(paths,payload,json);
   }
   throw new Error("unknown provisions command");
 }
@@ -1858,7 +1865,10 @@ async function mutateProvisions(
     status: 200 as const,
     payload: mutate(current),
   }));
-  if (!("payload" in result)) throw new Error("provisions mutation failed");
+  if (!("payload" in result)) {
+    const failure=result.failure as {code?:string;references?:Array<{kind:string;id:string;modelId:string}>};
+    throw new Error(failure.code ? failure.code+": "+(failure.references??[]).map(r=>`${r.kind}:${r.id} (${r.modelId})`).join("; ") : "provisions mutation failed");
+  }
   return result.payload;
 }
 
@@ -2794,9 +2804,13 @@ export async function runCli(
       );
     }
     if (command === "platform-models") {
-      if (args[0] !== "migrate") throw new Error("unknown platform-models command");
+      if (!["migrate","release-session-defaults"].includes(args[0]??"")) throw new Error("unknown platform-models command");
       const options = parseOptions(args.slice(1), ["--expected-digest"], ["--preview", "--apply"]);
       if (options.flags.has("--preview") === options.flags.has("--apply")) throw new Error("choose --preview or --apply");
+      if(args[0]==="release-session-defaults"){
+        const release=await import("./config/platform-session-release.ts");
+        return success(options.flags.has("--preview")?await release.previewLegacySessionDefaults(invocation.paths.root):await release.releaseLegacySessionDefaults(invocation.paths.root,required(options,"--expected-digest")),invocation.json);
+      }
       const migration = await import("./config/platform-model-migration.ts");
       return success(options.flags.has("--preview")
         ? await migration.previewPlatformModelMigration(invocation.paths.root)
