@@ -143,6 +143,7 @@ test.skipIf(process.platform !== "darwin")("Task5 changed fixed composition relo
 import { writeFileSync, renameSync } from "node:fs";
 ${observeWorkerCompletion.toString()}
 export async function runCli(args:string[]) {
+ if(args.length===1&&args[0]==="--fixture-loader-probe-v1")return {code:0,stdout:"task5-relocated-loader-v1"};
  const root=args[0]!;
  const fact=(name:string,value:unknown)=>{writeFileSync(root+"/"+name+".tmp",JSON.stringify(value));renameSync(root+"/"+name+".tmp",root+"/"+name);};
  fact("first-parent-fact",{phase:"actual-main-cli",pid:process.pid});
@@ -184,6 +185,20 @@ export async function runCli(args:string[]) {
   });
   expect(result.success, result.logs.join("\n")).toBe(true); renameSync(built, relocated);
   const binarySHA256 = createHash("sha256").update(readFileSync(relocated)).digest("hex");
+  // Qualify these exact relocated bytes once before starting the worker's
+  // original deadlines. This marker is distinct from actual-main-cli evidence;
+  // neither a loader exit nor its marker can satisfy the worker/closure gate.
+  const loader = Bun.spawnSync([relocated, "--fixture-loader-probe-v1"], {
+    cwd: "/private/tmp", env: { SYNTHETIC_AMBIENT_TOKEN: "not-a-credential", SSH_AUTH_SOCK: "/synthetic-no-socket" },
+    stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30000,
+  });
+  const loaderContext = JSON.stringify({ phase: "relocated-loader-qualification", binarySHA256, pid: loader.pid,
+    code: loader.exitCode, signal: loader.signalCode, stdout: loader.stdout.toString(), stderr: loader.stderr.toString() });
+  expect(loader.exitCode, loaderContext).toBe(0);
+  expect(loader.signalCode, loaderContext).toBeUndefined();
+  expect(loader.stdout.toString(), loaderContext).toBe("task5-relocated-loader-v1\n");
+  expect(loader.stderr.toString(), loaderContext).toBe("");
+  expect(existsSync(join(root, "first-parent-fact"))).toBe(false);
   const child = cp.spawn(relocated, [root], { cwd: "/private/tmp", env: { SYNTHETIC_AMBIENT_TOKEN: "not-a-credential", SSH_AUTH_SOCK: "/synthetic-no-socket" }, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "", stdout = "", didClose = false;
   child.stderr?.on("data", bytes => { stderr += String(bytes).slice(0,4096); }); child.stdout?.on("data", bytes => { stdout += String(bytes).slice(0,4096); });
@@ -213,4 +228,4 @@ export async function runCli(args:string[]) {
       exitCode: child.exitCode, signalCode: child.signalCode, closeAwaited: didClose, firstFact: existsSync(join(root,"first-parent-fact")),
       result: existsSync(join(root,"result"))?JSON.parse(readFileSync(join(root,"result"),"utf8")):null, stdout,stderr,sample },null,2));
   }
-}, 60000);
+}, 90000);
