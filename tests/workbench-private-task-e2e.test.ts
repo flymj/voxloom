@@ -354,7 +354,8 @@ describe("workbench private tasks end to end (real executor child)", () => {
     const id = h.taskIds()[0]!;
     await h.quiet(8);
     h.say("priv", "取消");
-    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("取消")) && textsTo(h, "priv").length >= 3, 60_000);
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("取消")), 60_000);
+    expect(textsTo(h, "priv")).not.toContain("已接收，正在为你处理。");
     expect((await h.service.task(U1, id)).status).toBe("cancelled");
   }, 120_000);
 
