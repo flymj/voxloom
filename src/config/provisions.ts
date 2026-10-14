@@ -37,6 +37,7 @@ const providerProvisionSchema = z
     baseUrl: z.string().trim().min(1).max(2_000),
     apiKey: z.string().trim().max(4_096).default(""),
     apiFormat: z.enum(["openai", "openai-responses", "anthropic"]),
+    requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
     models: z.array(modelIdSchema).max(128).default([]),
     sharedModels: z.array(modelIdSchema).max(128).default([]),
   })
@@ -121,6 +122,7 @@ export interface ProviderProvisionInput {
   baseUrl: string;
   apiKey: string;
   apiFormat: "openai" | "openai-responses" | "anthropic";
+  requestProfile?: "standard" | "opencode-zen" | undefined;
   models?: readonly string[];
   sharedModels?: readonly string[];
 }
@@ -358,6 +360,7 @@ export async function mutateProvisionsRoot<T>(
   const sync = await import("./platform-model-sync.ts");
   if (sync.readPlatformModelSyncStatus(root).state === "unmanaged") return mutateProvisionsRootUncoordinated(root, mutate);
   return sync.withPlatformModelLock(root, async () => {
+    if (existsSync(join(root,"runtime/platform-model-migration.pending.json"))) throw new Error("platform_models_pending");
     const refs = references ?? sync.readPlatformModelReferences(root);
     const result = await mutateProvisionsRootUncoordinated<T | { code: string; references: typeof refs }>(root, current => {
       const change = mutate(current);
@@ -385,7 +388,7 @@ export function sharedProviderView(
     label: provider.label,
     apiFormat: provider.apiFormat,
     requestProfile: "baseUrl" in provider
-      ? llmGateway.resolveProviderRequestProfile({ base_url: provider.baseUrl })
+      ? llmGateway.resolveProviderRequestProfile({ base_url: provider.baseUrl, request_profile: provider.requestProfile })
       : llmGateway.resolveProviderRequestProfile({ request_profile: provider.requestProfile }),
     models: shared === null
       ? [...provider.models]
@@ -531,7 +534,9 @@ export function withProviderProvision(
       throw new Error(`Shared model ${model} is not registered on provider ${provider.providerId}`);
     }
   }
+  const retainedProfile = payload.providers.find(p => p.providerId === provider.providerId)?.requestProfile;
   const validated = providerProvisionSchema.parse({
+    ...(retainedProfile ? {requestProfile:retainedProfile} : {}),
     ...provider,
     models,
     sharedModels,
