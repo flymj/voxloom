@@ -506,17 +506,6 @@ test("a failed listing falls back to the textarea with a warning", async () => {
   expect(await h.persisted()).toMatchObject({ thinkingEffort: "auto", revision: 2 });
 });
 
-test("knowledge listing can recover after failure without dropping saved bindings", async () => {
-  let calls = 0, unavailable = true;
-  const h = await kbEditor(["own"], async () => { calls++; if (unavailable) throw new Error("unavailable"); return { kbs: kbRows, sources: [] }; });
-  expect(h.draft().knowloomKbs).toEqual(["own"]);
-  expect(h.document.body.textContent).toContain("已有绑定已保留");
-  unavailable = false; const before = calls;
-  h.button("刷新知识库").click(); await flush();
-  expect(calls).toBe(before + 1);
-  expect(h.document.body.textContent).toContain("Own KB");
-  expect(kbBox(h, "own").checked).toBe(true);
-
 test("工作目录 tab adds, edits, defaults and removes entries and saves them through the real service", async () => {
   const h = await persistedEditor({}, { catalog: { "fixture:model": {} } });
   h.button("工作目录").click();

@@ -422,8 +422,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         record.tracer.note("personal.hook.failed", "个人工具策略准备失败", { reason: "policy_prepare_failed" }, "error");
         throw new Error("personal_tools_unavailable");
       }
-      // prepareGeneralPersonalTools requires a finite future deadline; null wall-clock limit means unlimited.
       record.tracer.note("personal.hook.ready", "个人工具挂接参数已准备", { deadline_expired: (record.deadlineAt !== null && record.deadlineAt <= Date.now()), deadline_remaining_ms: record.deadlineAt === null ? null : Math.max(0, record.deadlineAt - Date.now()) });
+      // prepareGeneralPersonalTools requires a finite future deadline; null wall-clock limit means unlimited.
       return { binding: { admissionRef: record.runRef }, inspection, policy: record.policy, deadlineAt: personalToolsDeadline(record.deadlineAt) };
     };
 

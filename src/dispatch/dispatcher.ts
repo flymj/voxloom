@@ -1319,20 +1319,6 @@ export class Dispatcher {
           const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
           return repository?.enabled ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: "read_only" as const }] : [];
         }) : [];
-        // Multi-repository aggregate anchor: the foreground run binds to the
-        // default repository and carries every enabled member, so read-only
-        // MCP tools and cross-repository reads resolve through the same
-        // registered scope the background coding run already uses. Single-
-        // binding runs keep their exact legacy shape (single root, or the
-        // fenced read-only scope at submission below).
-        const repositoryScopeMembers = !publicReadConversation && installation.repositoryBindings.length >= 2
-          ? installation.repositoryBindings.flatMap(binding => {
-            const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
-            return repository?.enabled
-              ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: binding.accessMode }]
-              : [];
-          })
-          : null;
         // Unbound conversation with a coding Agent: its configured working directories are the run scope.
         let agentWorkspaceScope: AgentWorkspaceRunScope | null = null;
         if (
@@ -1351,6 +1337,20 @@ export class Dispatcher {
             }
           }
         }
+        // Multi-repository aggregate anchor: the foreground run binds to the
+        // default repository and carries every enabled member, so read-only
+        // MCP tools and cross-repository reads resolve through the same
+        // registered scope the background coding run already uses. Single-
+        // binding runs keep their exact legacy shape (single root, or the
+        // fenced read-only scope at submission below).
+        const repositoryScopeMembers = !publicReadConversation && installation.repositoryBindings.length >= 2
+          ? installation.repositoryBindings.flatMap(binding => {
+            const repository = this.#registry.getCodingWorkspace(binding.codingWorkspaceId);
+            return repository?.enabled
+              ? [{ repositoryId: repository.codingWorkspaceId, rootPath: repository.rootPath, accessMode: binding.accessMode }]
+              : [];
+          })
+          : null;
         if (this.#admitInbox?.(inbox.inboxId) === false) return;
         const savedFiles = workspace === undefined ? null : readInboundFiles(workspace.paths.root, inbox.inboxId);
         let result: Awaited<ReturnType<RuntimePort["run"]>> | undefined;

@@ -3066,6 +3066,9 @@ export async function runCli(
           knownSecrets,
         );
       }
+      if (command === "integrations") {
+        return await integrationsCommand(admin, args, invocation.json);
+      }
       if (command === "config") {
         return await configCommand(invocation.paths, admin, args, invocation.json);
       }
