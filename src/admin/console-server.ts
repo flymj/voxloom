@@ -838,6 +838,7 @@ export async function startAdminConsole(options: {
               const connection = registry.getConnection(intake.connectionId);
               if (!connection?.enabled || connection.clientId !== intake.sender.clientId || (intake.ingressRobotCode && intake.ingressRobotCode !== connection.robotCode)) return null;
               const bound = registry.accounts().dingtalkBindings().resolve({ clientId: intake.sender.clientId, corpId: intake.sender.corpId, subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId });
+              // The sender's bound account must be the run's principal (input.userId); a run for any other account gets no platform channel.
               return bound?.userId === input.userId ? intake : null;
             },
             entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],

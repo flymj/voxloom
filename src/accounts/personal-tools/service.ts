@@ -1046,7 +1046,9 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
     /** A group member's task run on a shared account: the trusted coordinator sets it, never a model or a client. */
-    delegation?: TaskDelegation }): Promise<PersonalTaskView> {
+    delegation?: TaskDelegation;
+    /** Who asked, for a task the account runs itself. Delegated tasks derive it from the delegation; omitted means the account itself. */
+    requester?: RunRequester }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench") fail("INVALID_INPUT");
     let delegation: TaskDelegation | undefined;
     if (input.delegation !== undefined) {
@@ -1066,7 +1068,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const policy = delegation === undefined ? input.policy : delegatedPolicy(input.policy, delegation.pluginIds);
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
       // The delegation carries only the sender's subject; client/corp ids arrive with the coordinator's sender in G1-2.
-      delegation === undefined ? undefined : { delegation, requester: { kind: "channel_member", sender: { clientId: "", corpId: "", ...delegation.requester }, accountId: null } });
+      delegation === undefined ? (input.requester === undefined ? undefined : { requester: input.requester })
+        : { delegation, requester: { kind: "channel_member", sender: { clientId: "", corpId: "", ...delegation.requester }, accountId: null } });
   }
 
   /**

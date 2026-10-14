@@ -18,6 +18,7 @@ import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
 import type { TaskDelegation } from "./team-snapshot.ts";
+import { principalAccountId, type RunAuthority } from "../run-authority.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
 import type { LoggedEvent } from "./run-events/model.ts";
 import { chooseDeliveryMode, type DeliveryMode, type DeliveryModeInput } from "./run-events/mode.ts";
@@ -128,9 +129,19 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; delegated: boolean }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: RunAuthority; delegated: boolean }
 /** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
 interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
+/** A task the bound account runs itself. Workbench uses the same shape: the sender is the account, so requester.accountId equals the principal. */
+const ownAuthority = (sender: ChannelSender, userId: string): RunAuthority =>
+  ({ principal: { kind: "account", accountId: userId }, requester: { kind: "channel_member", sender, accountId: userId }, delegation: null });
+/** A group member's task on a shared account X: the member is the requester but carries no account of their own. */
+const sharedAuthority = (sender: ChannelSender, accountId: string, delegation: TaskDelegation): RunAuthority =>
+  ({ principal: { kind: "account", accountId }, requester: { kind: "channel_member", sender, accountId: null }, delegation });
+/** Rebuilds the authority of an already settled intake (restart). The shared plugin list is not persisted on the intake and is never read from a Watch, so it stays empty. */
+const authorityOfIntake = (intake: IntakeView, userId: string): RunAuthority =>
+  intake.capabilitySource === null ? ownAuthority(intake.sender, userId)
+    : sharedAuthority(intake.sender, userId, { kind: "account_share", installationId: intake.installationId, pluginIds: [], requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName } });
 const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
 /** The task states a workbench conversation shows; the rest (terminal) clear the running state through the result delivery. */
 export const WORKBENCH_TASK_STATES = { queued: "queued", running: "running", waiting_for_input: "waiting_for_input", waiting_for_approval: "waiting_for_approval", waiting_for_account: "account_needed" } as const;
@@ -229,7 +240,7 @@ export class ChannelTaskCoordinator {
       try { who = this.#p.resolveSender(row.sender, row); } catch { /* treated as still unbound */ }
       try {
         if (who === null) this.#p.ledger.releaseParkedIntake(this.#owner, row.intakeId);
-        else await this.#proceed(row, who, row.text, true, row.images);
+        else await this.#proceed(row, ownAuthority(row.sender, who.userId), row.text, true, row.images);
       } catch { /* a row left claimed is re-claimed once stale and goes through the normal path */ }
     }
   }
@@ -260,7 +271,8 @@ export class ChannelTaskCoordinator {
    * The sender's live task here: the newest `task` intake of this exact sender, conversation and Agent whose task belongs to the
    * freshly resolved user and has not ended. Identity is never loosened: another member, kind or corp never matches.
    */
-  async #liveTask(intake: IntakeView, userId: string): Promise<{ requestId: string; status: string } | null> {
+  async #liveTask(intake: IntakeView, authority: RunAuthority): Promise<{ requestId: string; status: string } | null> {
+    const userId = principalAccountId(authority);
     const s = intake.sender;
     const rows = this.#p.ledger.findOpenIntakeBySender({ clientId: s.clientId, corpId: s.corpId, subjectKind: s.subjectKind, subjectId: s.subjectId,
       conversationId: intake.conversationId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId });
@@ -271,12 +283,13 @@ export class ChannelTaskCoordinator {
   }
 
   /** Commands and follow-ups of a conversation with a live task. True when the message was dealt with. */
-  async #followUp(intake: IntakeView, userId: string, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
+  async #followUp(intake: IntakeView, authority: RunAuthority, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
+    const userId = principalAccountId(authority);
     const t = text.trim();
     const cancel = !images?.length && (t === "取消" || t === "取消任务");
     const fresh = !images?.length && (t === "新会话" || t === "新对话");
     let live: { requestId: string; status: string } | null;
-    try { live = await this.#liveTask(intake, userId); } catch { this.#reject(intake, "service_unavailable"); return true; }
+    try { live = await this.#liveTask(intake, authority); } catch { this.#reject(intake, "service_unavailable"); return true; }
     const settle = (outcome: "command" | "reply", reason?: string, requestId?: string): void => {
       this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome, ...(reason === undefined ? {} : { reason }), userId, ...(requestId === undefined ? {} : { requestId }) });
     };
@@ -316,7 +329,7 @@ export class ChannelTaskCoordinator {
       return true;
     }
     if (fresh) {
-      try { this.#p.ledger.resetSession(this.#p.ledger.openSession(this.#sessionScope(userId, intake)).scopeKey); } catch { this.#reject(intake, "service_unavailable"); return true; }
+      try { this.#p.ledger.resetSession(this.#p.ledger.openSession(this.#sessionScope(authority, intake)).scopeKey); } catch { this.#reject(intake, "service_unavailable"); return true; }
       this.#notice(intake, "session_reset");
       settle("command", "session_reset");
       return true;
@@ -339,7 +352,7 @@ export class ChannelTaskCoordinator {
       if (answer.authenticationRequired) return this.#park(intake, answer.answer);
       return this.#guestReply(intake, answer.answer);
     }
-    return this.#proceed(intake, who, text, intake.expiresAt !== null, images);
+    return this.#proceed(intake, ownAuthority(intake.sender, who.userId), text, intake.expiresAt !== null, images);
   }
 
   /**
@@ -355,7 +368,7 @@ export class ChannelTaskCoordinator {
       kind: "account_share", installationId: intake.installationId, pluginIds: resolved.pluginIds,
       requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName },
     };
-    return this.#proceed(intake, { userId: resolved.accountId }, text, false, images, delegation);
+    return this.#proceed(intake, sharedAuthority(intake.sender, resolved.accountId, delegation), text, false, images);
   }
 
   #guestReply(intake: IntakeView, answer: string): void {
@@ -365,7 +378,8 @@ export class ChannelTaskCoordinator {
   }
 
   /** The private chat's default Agent is not the owner of a group task's clarification. */
-  async #privateQuestionReply(intake: IntakeView, userId: string, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
+  async #privateQuestionReply(intake: IntakeView, authority: RunAuthority, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
+    const userId = principalAccountId(authority);
     if (intake.provider !== "dingtalk" || intake.conversationKind !== "direct" || ["新会话", "新对话"].includes(text.trim())) return false;
     const candidates = this.#p.ledger.findPrivateQuestionIntakes(intake);
     if (!candidates.length) return false;
@@ -374,7 +388,7 @@ export class ChannelTaskCoordinator {
       if (source.userId !== userId || source.requestId === null) continue;
       if ((await this.#p.tasks.channelTaskOutcome(userId, source.requestId)).status === "waiting_for_input") live.push(source);
     }
-    const direct = await this.#liveTask(intake, userId);
+    const direct = await this.#liveTask(intake, authority);
     if (live.length !== 1 || direct !== null) {
       this.#reject(intake, live.length > 1 || direct !== null ? "private_reply_ambiguous" : "private_reply_inactive");
       return true;
@@ -394,11 +408,13 @@ export class ChannelTaskCoordinator {
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
-  async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[], delegation?: TaskDelegation): Promise<void> {
-    if (delegation === undefined && await this.#privateQuestionReply(intake, who.userId, text, images)) return;
-    const gate = await this.#p.admission({ userId: who.userId, intake });
+  async #proceed(intake: IntakeView, authority: RunAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    const delegation = authority.delegation;
+    const userId = principalAccountId(authority);
+    if (delegation === null && await this.#privateQuestionReply(intake, authority, text, images)) return;
+    const gate = await this.#p.admission({ userId, intake });
     // The sender's own words never get a guest answer here: the shared account is not theirs to talk about.
-    if (!gate.allowed && delegation !== undefined) return this.#reject(intake, gate.reason, "share_account_unavailable");
+    if (!gate.allowed && delegation !== null) return this.#reject(intake, gate.reason, "share_account_unavailable");
     if (!gate.allowed) {
       // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.
       if (intake.provider === "dingtalk" && this.#p.guestAnswer !== undefined) {
@@ -413,8 +429,8 @@ export class ChannelTaskCoordinator {
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
     if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
-    if (await this.#followUp(intake, who.userId, text, images)) return;
-    if (delegation !== undefined) {
+    if (await this.#followUp(intake, authority, text, images)) return;
+    if (delegation !== null) {
       let open: number;
       try { open = this.#p.ledger.countOpenDelegated(intake.installationId, intake.intakeId); } catch { return this.#reject(intake, "service_unavailable"); }
       if (open >= SHARED_TASKS_PER_INSTALLATION) return this.#reject(intake, "share_busy");
@@ -422,13 +438,13 @@ export class ChannelTaskCoordinator {
     let requestId: string;
     let session: SessionView;
     try {
-      session = this.#p.ledger.openSession(this.#sessionScope(who.userId, intake));
-      const view = await this.#p.tasks.admitChannelTask(who.userId, {
+      session = this.#p.ledger.openSession(this.#sessionScope(authority, intake));
+      const view = await this.#p.tasks.admitChannelTask(userId, {
         source: { provider: intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
-        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId: who.userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
-        ...(delegation === undefined ? {} : { delegation }),
+        input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
+        ...(delegation === null ? { requester: authority.requester } : { delegation }),
       });
       requestId = view.request.requestId;
     } catch (error) {
@@ -437,26 +453,28 @@ export class ChannelTaskCoordinator {
       return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : code === "team_selection_required" ? "team_selection_required"
         : code === "team_unavailable" ? "team_unavailable" : "service_unavailable");
     }
-    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId: who.userId, requestId });
-    this.#step(who.userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
+    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId, requestId });
+    this.#step(userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
       { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
-    if (claimedBack) this.#step(who.userId, requestId, "channel.binding_claimed", "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
-    this.#addWatch(intake, who.userId, requestId, session);
+    if (claimedBack) this.#step(userId, requestId, "channel.binding_claimed", "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
+    this.#addWatch(intake, authority, requestId, session);
   }
 
   /** An account-share session is private to the member: the conversation id carries the member, so members never share context. */
-  #sessionScope(userId: string, intake: IntakeView): SessionScope {
-    const conversationId = intake.capabilitySource === null ? intake.conversationId : `${intake.conversationId}#member:${intake.sender.subjectId}`;
-    return { userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId };
+  #sessionScope(authority: RunAuthority, intake: IntakeView): SessionScope {
+    // Delegation is set exactly for the shared path, which is exactly when capabilitySource is non-null.
+    const conversationId = authority.delegation === null ? intake.conversationId : `${intake.conversationId}#member:${intake.sender.subjectId}`;
+    return { userId: principalAccountId(authority), agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId };
   }
 
-  #addWatch(intake: IntakeView, userId: string, requestId: string, session: SessionView): void {
+  #addWatch(intake: IntakeView, authority: RunAuthority, requestId: string, session: SessionView): void {
+    const userId = principalAccountId(authority);
     // The task can reuse private session context without making another KB call.
     // Preserve that provenance on the task before a later session reset clears it.
     if (session.taintedAt !== null && intake.capabilitySource === null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), delegated: intake.capabilitySource !== null, ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), authority, delegated: authority.delegation !== null, ...this.#modeFor(intake, userId, requestId) });
   }
 
   /**
@@ -510,7 +528,8 @@ export class ChannelTaskCoordinator {
       const stream = this.#p.ledger.streamRecord(intake.intakeId);
       if (stream !== null && stream.terminalVersion !== null && intake.provider !== "workbench") continue;
       // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
-      try { this.#addWatch(intake, intake.userId, intake.requestId, this.#p.ledger.openSession(this.#sessionScope(intake.userId, intake))); } catch { this.#overflow = true; }
+      try { const authority = authorityOfIntake(intake, intake.userId);
+        this.#addWatch(intake, authority, intake.requestId, this.#p.ledger.openSession(this.#sessionScope(authority, intake))); } catch { this.#overflow = true; }
     }
   }
 
@@ -901,7 +920,7 @@ export class ChannelTaskCoordinator {
     const intake = this.#ownIntake(userId, requestId);
     if (intake === null) throw new Error("personal_knowledge_visibility_unavailable");
     const watch = this.#watch.get(intake.intakeId);
-    const session = this.#p.ledger.openSession(this.#sessionScope(userId, intake));
+    const session = this.#p.ledger.openSession(this.#sessionScope(authorityOfIntake(intake, userId), intake));
     if (watch && watch.epoch !== session.epoch) throw new Error("personal_knowledge_visibility_unavailable");
     this.#p.ledger.markRequestKnowledgeAccess(userId, requestId, session.scopeKey, session.epoch);
   }
@@ -1002,7 +1021,7 @@ export class ChannelTaskCoordinator {
       return safe.includes(result.bodyDigest);
     }
     try {
-      return this.#p.ledger.openSession(this.#sessionScope(intake.userId!, intake)).taintedAt !== null;
+      return this.#p.ledger.openSession(this.#sessionScope(authorityOfIntake(intake, intake.userId!), intake)).taintedAt !== null;
     } catch { return false; }
   }
 
