@@ -883,6 +883,27 @@ describe("schema 12: capability source (account sharing)", () => {
     expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
     raw.close();
   });
+  test("terminal shared cards release both slots while unfinished cards keep theirs", () => {
+    const l = ledger(tmp());
+    const make = (n: number) => {
+      const input = intake({ messageId: `stream-slot-${n}`, installationId: "shared-stream", conversationKind: "group", capabilitySource: source });
+      const id = l.submitIntake(input).intakeId;
+      l.claimIntake("w", { limit: 20, staleAfterMs: 1000 });
+      l.settleIntake("w", id, { outcome: "task", userId: SOURCE, requestId: randomUUID() });
+      l.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
+      return id;
+    };
+    const a = make(1), b = make(2);
+    const count = () => l.countOpenDelegated("shared-stream", randomUUID());
+    expect(count()).toBe(2);
+    l.markStreamTerminal(a, 1);
+    expect(count()).toBe(1);
+    l.markStreamTerminal(b, 2);
+    expect(count()).toBe(0);
+    const c = make(3);
+    expect(count()).toBe(1);
+    expect(l.countOpenDelegated("shared-stream", c)).toBe(0);
+  });
   test("open delegated tasks count per installation, exclude the asking row, and end with a terminal delivery", () => {
     const l = ledger(tmp());
     const make = (n: number, installationId = "inst-1", withSource = true) => {
