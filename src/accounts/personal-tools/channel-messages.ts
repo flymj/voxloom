@@ -7,12 +7,16 @@ export type ChannelRejectionCode =
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
   | "dedicated_executor_unavailable" | "dedicated_executor_unverified" | "task_mode_not_approved"
   | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported"
-  | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled";
+  | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled"
+  | "share_unavailable" | "share_busy" | "share_account_unavailable";
 
 /** A sender whose Agent coordinates several teams must pick one; only Console and the CLI can. */
 export const TEAM_SELECTION_REQUIRED_TEXT = "该 Agent 协调多个团队，请先在 Console 或 CLI 选择团队";
 
 const REJECTIONS: Record<ChannelRejectionCode, string> = {
+  share_unavailable: "本群共享的账号能力当前不可用。",
+  share_busy: "本群共享任务较多，请稍后再试。",
+  share_account_unavailable: "本群共享账号当前不能运行任务。",
   team_selection_required: TEAM_SELECTION_REQUIRED_TEXT,
   team_unavailable: "该 Agent 的团队当前不可用，请先在 Console 检查团队后再试。",
   workbench_identity_unavailable: "无法确认你的账号，这条私有任务没有执行。请重新登录后再试。",

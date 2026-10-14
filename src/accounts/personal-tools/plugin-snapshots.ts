@@ -88,7 +88,8 @@ export class PluginSnapshotStore {
     }
     return snapshot;
   }
-  capture(runId:string,initiatorUserId:string):RunPluginSnapshot {
+  /** `pluginIds` (a delegated run) keeps only those installed plugins. */
+  capture(runId:string,initiatorUserId:string,pluginIds?:readonly string[]):RunPluginSnapshot {
     return this.registry.transaction(()=>{
       uuid(initiatorUserId);const old=this.row(runId);
       if(old){if(old.user_id!==initiatorUserId || old.released_at!==null)fail("CONFLICT");return JSON.parse(old.snapshot_json);}
@@ -97,6 +98,7 @@ export class PluginSnapshotStore {
       if(this.db.query("SELECT 1 FROM personal_runtime_slots WHERE request_id=? AND phase!='reserved'").get(runId))fail("CONFLICT");
       const host=new PluginRegistry(this.registry), entries:RunPluginEntry[]=[];
       for(const installation of this.installations.listInstalled(initiatorUserId)){
+        if(pluginIds!==undefined && !pluginIds.includes(installation.pluginId))continue;
         const captured=host.capture(installation.pluginId);if(!captured)continue;
         const definition=this.registry.version(captured.selection.ref).pkg.definition;
         const account=this.db.query<{generation:number;state:string},[string,string]>("SELECT generation,state FROM personal_accounts WHERE user_id=? AND provider=?").get(initiatorUserId,installation.pluginId);

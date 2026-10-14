@@ -15,6 +15,7 @@ import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
+import type { TaskDelegation } from "./team-snapshot.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
 import type { LoggedEvent } from "./run-events/model.ts";
 import { chooseDeliveryMode, type DeliveryMode, type DeliveryModeInput } from "./run-events/mode.ts";
@@ -25,6 +26,8 @@ export interface DeliveryPlan { targetKind: DeliveryTargetKind; audience: Delive
 export type PublishTarget = "conversation" | "robot";
 export interface PublishState { conversationKind: ConversationKind; tainted: boolean; targets: Array<{ target: PublishTarget; state: "available" | "queued" | "sent" | "failed" }> }
 export type RobotDecision = "queued" | "skipped_tainted" | "none";
+/** At most this many account-share tasks of one installation run at the same time. */
+export const SHARED_TASKS_PER_INSTALLATION = 2;
 
 /**
  * Who sees what, decided by the host alone. A direct chat gets the full text. In a group, host-authored texts go to the
@@ -63,6 +66,16 @@ export function deliveryPlanWithRobot(input: { conversationKind: ConversationKin
   return { plans, robot: wantsRobot ? "skipped_tainted" : "none" };
 }
 
+/**
+ * An account-share task is public by design: the full text goes to the group and a question is addressed to the requester in
+ * the group (no private redirect, no taint downgrade, no robot copy).
+ */
+export function sharedPlan(kind: DeliveryContentKind, text: string, requesterName: string): DeliveryPlan {
+  const name = requesterName.trim();
+  const body = (kind === "question" || kind === "approval_needed" || kind === "account_needed") && name !== "" ? `@${name} ${text}` : text;
+  return { targetKind: "conversation", audience: "public", text: body, dedupeSuffix: "" };
+}
+
 const modelTextKind = (kind: DeliveryContentKind): boolean => kind === "question" || kind === "result";
 
 function basePlan(input: { conversationKind: ConversationKind; kind: DeliveryContentKind; tainted: boolean; recipientAddressable: boolean; content: { text: string; safeText: string } }): DeliveryPlan[] {
@@ -87,6 +100,12 @@ export interface ChannelTaskCoordinatorPorts {
   ledger: ChannelTaskLedger;
   /** `intake` is the row being resolved; a workbench sender is an account that must equal the row's host account and Agent owner. */
   resolveSender(sender: ChannelSender, intake: IntakeView): { userId: string } | null;
+  /**
+   * Account sharing: re-verifies the intake's capability source against the host's own record and names the account the task
+   * runs as. The platform host re-reads the registry installation; an account host only accepts its own account. A refusal is a
+   * stable reason code. Absent port: every account-share intake is refused.
+   */
+  resolveCapabilitySource?(intake: IntakeView): { accountId: string; pluginIds: string[] } | { refused: string };
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
@@ -107,7 +126,7 @@ export interface ChannelTaskCoordinatorPorts {
   staleAfterMs?: number;
 }
 
-interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string> }
+interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; delegated: boolean }
 /** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
 interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
 const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
@@ -304,6 +323,7 @@ export class ChannelTaskCoordinator {
   }
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    if (intake.capabilitySource !== null) return this.#handleShared(intake, text, images);
     const who = this.#p.resolveSender(intake.sender, intake);
     // A workbench sender is never "not bound yet": the account is the identity, so a mismatch is a refusal, not a parked wait.
     if (who === null) {
@@ -318,6 +338,22 @@ export class ChannelTaskCoordinator {
       return this.#guestReply(intake, answer.answer);
     }
     return this.#proceed(intake, who, text, intake.expiresAt !== null, images);
+  }
+
+  /**
+   * A group message for an account-share installation. The sender's own binding is irrelevant: the run account is the source
+   * account, but only after the host re-verified the source. Bound and unbound members are treated alike and nobody is parked.
+   */
+  async #handleShared(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
+    if (intake.provider !== "dingtalk" || intake.conversationKind !== "group") return this.#reject(intake, "share_unavailable");
+    let resolved: ReturnType<NonNullable<ChannelTaskCoordinatorPorts["resolveCapabilitySource"]>>;
+    try { resolved = this.#p.resolveCapabilitySource?.(intake) ?? { refused: "share_unavailable" }; } catch { resolved = { refused: "share_unavailable" }; }
+    if ("refused" in resolved) return this.#reject(intake, "share_unavailable");
+    const delegation: TaskDelegation = {
+      kind: "account_share", installationId: intake.installationId, pluginIds: resolved.pluginIds,
+      requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName },
+    };
+    return this.#proceed(intake, { userId: resolved.accountId }, text, false, images, delegation);
   }
 
   #guestReply(intake: IntakeView, answer: string): void {
@@ -356,9 +392,11 @@ export class ChannelTaskCoordinator {
   }
 
   /** From the admission check on: the normal path, also for an intake that was parked and has just been claimed back. */
-  async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[]): Promise<void> {
-    if (await this.#privateQuestionReply(intake, who.userId, text, images)) return;
+  async #proceed(intake: IntakeView, who: { userId: string }, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[], delegation?: TaskDelegation): Promise<void> {
+    if (delegation === undefined && await this.#privateQuestionReply(intake, who.userId, text, images)) return;
     const gate = await this.#p.admission({ userId: who.userId, intake });
+    // The sender's own words never get a guest answer here: the shared account is not theirs to talk about.
+    if (!gate.allowed && delegation !== undefined) return this.#reject(intake, gate.reason, "share_account_unavailable");
     if (!gate.allowed) {
       // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.
       if (intake.provider === "dingtalk" && this.#p.guestAnswer !== undefined) {
@@ -374,6 +412,11 @@ export class ChannelTaskCoordinator {
     if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
     if (await this.#followUp(intake, who.userId, text, images)) return;
+    if (delegation !== undefined) {
+      let open: number;
+      try { open = this.#p.ledger.countOpenDelegated(intake.installationId, intake.intakeId); } catch { return this.#reject(intake, "service_unavailable"); }
+      if (open >= SHARED_TASKS_PER_INSTALLATION) return this.#reject(intake, "share_busy");
+    }
     let requestId: string;
     let session: SessionView;
     try {
@@ -383,6 +426,7 @@ export class ChannelTaskCoordinator {
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
         input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId: who.userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
+        ...(delegation === undefined ? {} : { delegation }),
       });
       requestId = view.request.requestId;
     } catch (error) {
@@ -398,17 +442,19 @@ export class ChannelTaskCoordinator {
     this.#addWatch(intake, who.userId, requestId, session);
   }
 
+  /** An account-share session is private to the member: the conversation id carries the member, so members never share context. */
   #sessionScope(userId: string, intake: IntakeView): SessionScope {
-    return { userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId };
+    const conversationId = intake.capabilitySource === null ? intake.conversationId : `${intake.conversationId}#member:${intake.sender.subjectId}`;
+    return { userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId };
   }
 
   #addWatch(intake: IntakeView, userId: string, requestId: string, session: SessionView): void {
     // The task can reuse private session context without making another KB call.
     // Preserve that provenance on the task before a later session reset clears it.
-    if (session.taintedAt !== null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
+    if (session.taintedAt !== null && intake.capabilitySource === null) this.#p.ledger.markRequestPrivateContext(userId, requestId);
     if (this.#watch.has(intake.intakeId)) return;
     if (this.#watch.size >= WATCH_LIMIT) { this.#overflow = true; return; }
-    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), ...this.#modeFor(intake, userId, requestId) });
+    this.#watch.set(intake.intakeId, { intake, userId, requestId, scopeKey: session.scopeKey, epoch: session.epoch, taintNoted: false, last: null, counts: { question: 0, approval: 0, account: 0 }, seeded: false, live: freshLive(), lastReadSeq: 0, modePending: 0, modePendingReason: null, childHinted: new Set(), delegated: intake.capabilitySource !== null, ...this.#modeFor(intake, userId, requestId) });
   }
 
   /**
@@ -420,6 +466,8 @@ export class ChannelTaskCoordinator {
   #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
     const streamId = intake.intakeId;
     try {
+      // A delegated result is public text for the group: it always leaves through the plain delivery path.
+      if (intake.capabilitySource !== null) return { mode: "legacy", streamId };
       if (this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
       if (persisted !== null) return { mode: persisted.mode, streamId };
@@ -511,7 +559,7 @@ export class ChannelTaskCoordinator {
     }
     const outcome = await this.#p.tasks.channelTaskOutcome(w.userId, w.requestId);
     // Taint goes from unset to set within an epoch and is checked on every observation, not only when the status changes.
-    if (outcome.usedPersonalData) {
+    if (outcome.usedPersonalData && !w.delegated) {
       const current = this.#p.ledger.getSession(w.scopeKey);
       if (current !== null && current.epoch === w.epoch && current.taintedAt === null) this.#p.ledger.markSessionTainted(w.scopeKey, w.epoch);
       if (!w.taintNoted) {
@@ -521,8 +569,8 @@ export class ChannelTaskCoordinator {
     }
     // A workbench conversation shows the running state and the approval cards; checked on every pass, not only on a change.
     if (w.intake.provider === "workbench") await this.#workbenchLive(w, outcome.status);
-    if (outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
-    if (outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
+    if (!w.delegated && outcome.child != null && (outcome.status === "running" || outcome.status === "queued")) this.#childHint(w, outcome.child, outcome.usedPersonalData);
+    if (!w.delegated && outcome.mcpConfirmation != null && outcome.status === "waiting_for_approval") this.#mcpHint(w, outcome.mcpConfirmation, outcome.usedPersonalData);
     if (outcome.status === w.last) {
       if (w.mode === "streaming") await this.#publishLogGrowth(w);
       return false;
@@ -531,8 +579,8 @@ export class ChannelTaskCoordinator {
     const kind = w.intake.conversationKind;
     const status = outcome.status;
     // Read after the marking above, so the result of the task that first touched personal data is already private.
-    const tainted = outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
-      || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
+    const tainted = !w.delegated && (outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId)
+      || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null);
     const addressable = w.intake.sender.subjectKind === "staff";
     const safeStatus = (what: "question" | "result"): string => groupSafeStatus(what, shortId, addressable ? "private" : "console");
     let queued: { key: string; kind: DeliveryContentKind; plans: DeliveryPlan[] } | null = null;
@@ -545,6 +593,7 @@ export class ChannelTaskCoordinator {
     };
     let robotDecision: RobotDecision = "none";
     const plan = (what: DeliveryContentKind, text: string, safeText: string): DeliveryPlan[] => {
+      if (w.delegated) return [sharedPlan(what, text, w.intake.sender.displayName)];
       const robot = what === "result" ? { robotId: w.intake.resultRobot?.robotId ?? null, note: w.intake.resultRobotNote } : undefined;
       const decided = deliveryPlanWithRobot({ conversationKind: kind, kind: what, tainted, recipientAddressable: addressable, content: { text, safeText }, ...(robot === undefined ? {} : { robot }) });
       robotDecision = decided.robot;
