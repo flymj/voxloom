@@ -143,6 +143,8 @@ const HELP = `Usage:
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
+  voxloom [--data-dir PATH] platform-models migrate --preview [--json]
+  voxloom [--data-dir PATH] platform-models migrate --apply --expected-digest DIGEST [--json]
   voxloom [--data-dir PATH] provisions list [--json]
   voxloom [--data-dir PATH] provisions add-provider --provider ID --label TEXT --base-url URL [--api-key KEY] [--format openai|openai-responses|anthropic] [--models ID,ID] [--no-share] [--json]
   voxloom [--data-dir PATH] provisions share --provider ID [--models ID,ID] [--json]
@@ -2790,6 +2792,15 @@ export async function runCli(
           : `voxloom ${BUILD_INFO.version}${compiled ? " (self-contained)" : ""}`,
         invocation.json,
       );
+    }
+    if (command === "platform-models") {
+      if (args[0] !== "migrate") throw new Error("unknown platform-models command");
+      const options = parseOptions(args.slice(1), ["--expected-digest"], ["--preview", "--apply"]);
+      if (options.flags.has("--preview") === options.flags.has("--apply")) throw new Error("choose --preview or --apply");
+      const migration = await import("./config/platform-model-migration.ts");
+      return success(options.flags.has("--preview")
+        ? await migration.previewPlatformModelMigration(invocation.paths.root)
+        : await migration.applyPlatformModelMigration(invocation.paths.root, required(options, "--expected-digest")), invocation.json);
     }
     if (command === "update") {
       return await updateCommand(args, invocation.json);
