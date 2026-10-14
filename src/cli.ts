@@ -164,6 +164,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] installation web-access --installation ID --enabled true|false --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; restart not needed
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
+  voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
@@ -211,6 +212,7 @@ const HELP = `Usage:
   voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
   voxloom my team check --team ID|preview --team ID [--revision N]|run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]|runs --team ID [--limit N]|limits  # check exits 1 unless the team is ready
   voxloom my agent list|show --agent ID|update --agent ID (--ability TEXT | --profile-file FILE) [--expected-revision N]
+  voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
   voxloom [--data-dir PATH] personal trace [--task UUID] [--user UUID] [--after N] [--limit N] [--errors] [--json]  # read-only; without --task lists recent trace files, with it prints that task's step trace
@@ -2100,6 +2102,26 @@ async function installationCommand(
     return success(writes.length === 0 ? "no shared write calls recorded" : writes.map((row) =>
       `${new Date(row.createdAt).toISOString()} ${row.outcome} ${row.serverId}/${row.tool} sender=${row.senderId ?? "-"} run=${row.inboxId ?? "-"}`).join("\n"), false);
   }
+  if (action === "group-sharing") {
+    const options = parseOptions(args.slice(1), ["--installation", "--mode", "--source", "--plugins", "--expected-revision"], ["--ack"]);
+    const plugins = options.values.get("--plugins");
+    const source = options.values.get("--source");
+    try {
+      const updated = await admin.setInstallationGroupSharing(required(options, "--installation"), {
+        mode: required(options, "--mode"),
+        sourceAccountId: source === undefined || source === "" ? null : source,
+        pluginIds: plugins === undefined ? [] : plugins.split(",").map((id) => id.trim()).filter((id) => id !== ""),
+        expectedRevision: integer(options, "--expected-revision")!,
+        acknowledged: options.flags.has("--ack") ? ["account_share"] : [],
+      });
+      return success(updated, json);
+    } catch (error) {
+      if (error instanceof AdminSharedMcpConfirmationError) {
+        return { code: 2, stdout: "", stderr: `${error.details.preview}\n需要确认：加上 --ack 重新执行以启用共享。\n` };
+      }
+      throw error;
+    }
+  }
   if (action === "shared-mcp") {
     const options = parseOptions(args.slice(1), ["--installation", "--servers", "--expected-revision"], ["--clear", "--ack", "--ack-write"]);
     const clear = options.flags.has("--clear");
@@ -2945,6 +2967,17 @@ export async function runCli(
         ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID,
         list: () => { throw new Error("not supported in the CLI"); },
         tools: async (owner, serverId) => (await sharedHost()).tools(owner, serverId),
+      },
+      groupSharing: {
+        accountEnabled: (id) => registry.accounts().getUser(id)?.enabled === true,
+        displayName: (id) => registry.accounts().getUser(id)?.displayName ?? null,
+        installedPlugins: async (id) => {
+          const { openPluginDocumentStore } = await import("./accounts/personal-tools/control-store.ts");
+          const store = openPluginDocumentStore(invocation.paths.root, (userId) => registry.accounts().getUser(userId)?.enabled === true);
+          try { return store.installed(id).map(({ pluginId }) => ({ id: pluginId, label: pluginId })); } finally { store.close(); }
+        },
+        listCandidates: () => registry.accounts().listUsers().filter((user) => user.enabled).map((user) => ({ accountId: user.userId, displayName: user.displayName })),
+        mcpServers: () => [],
       },
       ...(seams.announcementDraft === undefined
         ? {}

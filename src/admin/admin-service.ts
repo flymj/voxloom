@@ -12,6 +12,7 @@ import {
   type ChannelConnection,
   type CodingWorkspaceDefinition,
   type ConversationInstallation,
+  type GroupShareMode,
   type Provider,
 } from "../domain.ts";
 import {
@@ -42,7 +43,7 @@ import { publicCapabilitySummary } from "../accounts/agent-capability.ts";
 import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
+import { assertAccountResourcePath, prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import {
   agentWorkspaceStatus,
   ensureAgentWorkspacePathEntries,
@@ -58,7 +59,7 @@ import {
   type SkillRootSetting,
   type VoxLoomSettings,
 } from "../config/settings.ts";
-import { redactSensitiveText, type CredentialStore } from "../secrets/credential-store.ts";
+import { CredentialStore, redactSensitiveText } from "../secrets/credential-store.ts";
 import {
   type Registry,
   RevisionConflictError,
@@ -260,6 +261,31 @@ export interface SharedMcpToolsSource {
   tools(ownerAccountId: string, serverId: string): Promise<McpScopeToolsResult>;
 }
 
+/** How the platform host resolves a sharing source account (absent in account workers, which can only name themselves). */
+export interface GroupSharingPort {
+  accountEnabled(accountId: string): boolean;
+  displayName(accountId: string): string | null;
+  /** Plugins the account has installed now (read from the platform control store). */
+  installedPlugins(accountId: string): Promise<{ id: string; label: string }[]>;
+  listCandidates(): { accountId: string; displayName: string }[];
+  /** MCP servers configured in the account's tenant scope (no URL, header or token). */
+  mcpServers(accountId: string): { serverId: string; label: string }[];
+}
+
+export type SharingStatus = "active" | "inactive_source_disabled" | "inactive_no_plugins" | "withdrawn" | "none";
+
+export interface GroupSharingCandidate {
+  accountId: string;
+  displayName: string;
+  plugins: { id: string; label: string }[];
+  mcpServers: { serverId: string; label: string }[];
+}
+
+export type InstallationGroupSharingView = InstallationSharedMcpView & {
+  sharingStatus: SharingStatus;
+  shareSourceDisplayName: string | null;
+};
+
 export type InstallationSharedMcpView = Omit<ConversationInstallation, "sharedMcp"> & {
   sharedMcp: (ConversationInstallation["sharedMcp"][number] & { status: SharedMcpStatus })[];
 };
@@ -350,6 +376,8 @@ export interface AdminServiceOptions {
   now?: () => number;
   /** Live MCP tool catalogue for group-shared tool validation; absent hosts can only clear shares. */
   sharedMcpTools?: SharedMcpToolsSource;
+  /** Platform host only: resolves sharing source accounts, their plugins and MCP servers. */
+  groupSharing?: GroupSharingPort;
   /** Read-only run-log archive port for the board task log panel; null until the
    * host owns a log store. Writes stay with the execution worker. */
   opsRunLogs?: RunLogReadPort | null;
@@ -406,6 +434,8 @@ export class AdminService {
   readonly #visibleKnowledge: (() => Promise<AssistantKnowledgeBase[]>) | null;
   readonly #now: () => number;
   readonly #sharedMcpTools: SharedMcpToolsSource | undefined;
+  readonly #groupSharing: GroupSharingPort | undefined;
+  readonly #accountHost: boolean;
   readonly #opsRunLogs: RunLogReadPort | null;
   readonly #opsExecutionAvailable: boolean;
   #knowloomBridge: KnowLoomBridgePort | null = null;
@@ -416,6 +446,8 @@ export class AdminService {
     this.#workspaces = options.workspaces;
     this.#credentials = options.credentials;
     this.#sharedMcpTools = options.sharedMcpTools;
+    this.#groupSharing = options.groupSharing;
+    this.#accountHost = options.ownerAccountId !== undefined;
     this.#paths = options.paths ?? null;
     this.#ownerAccountId = options.ownerAccountId ?? "platform";
     this.#skillCatalogAccountWorker = options.skillCatalogAccountWorker === true;
@@ -1709,12 +1741,37 @@ export class AdminService {
     return this.#registry.listSharedMcpWrites(installationId, limit);
   }
 
-  /** The installation with each shared MCP entry's live status against this scope's settings and credentials. */
+  /** Where the installation's shared MCP entries resolve: the host's own scope, or (platform host) the source account's tenant. */
+  #sharedScope(installation: Pick<ConversationInstallation, "shareSourceAccountId">): {
+    owner: string;
+    configs: ReturnType<typeof readSettings>["mcpServers"];
+    credentialConfigured: (serverId: string) => boolean;
+  } {
+    const source = installation.shareSourceAccountId;
+    if (source === null || (this.#accountHost && source === this.#ownerAccountId)) {
+      return {
+        owner: this.#sharedMcpTools?.ownerAccountId ?? "",
+        configs: readSettings(this.#requirePaths()).mcpServers,
+        credentialConfigured: (serverId) => this.#credentials.getMcpCredential(serverId) !== null,
+      };
+    }
+    if (this.#accountHost) throw new SharedMcpError("group_share_source_must_be_host", "Sharing sources other than the account itself are not available here.");
+    const tenant = prepareAccountTenant(this.#requirePaths(), source);
+    const credentials = CredentialStore.open(tenant.paths.credentialsFile);
+    return {
+      owner: source,
+      configs: readSettings(tenant.paths).mcpServers,
+      credentialConfigured: (serverId) => credentials.getMcpCredential(serverId) !== null,
+    };
+  }
+
+  /** The installation with each shared MCP entry's live status against its sharing source's settings and credentials. */
   installationSharedMcpView(installation: ConversationInstallation): InstallationSharedMcpView {
     if (installation.sharedMcp.length === 0) return { ...installation, sharedMcp: [] };
     let configs: ReturnType<typeof readSettings>["mcpServers"] = [];
+    let credentialConfigured: (serverId: string) => boolean = () => false;
     try {
-      configs = readSettings(this.#requirePaths()).mcpServers;
+      ({ configs, credentialConfigured } = this.#sharedScope(installation));
     } catch {
       configs = [];
     }
@@ -1722,10 +1779,151 @@ export class AdminService {
       ...installation,
       sharedMcp: installation.sharedMcp.map((entry) => {
         const config = configs.find((item) => item.serverId === entry.serverId) ?? null;
-        const credentialConfigured = config !== null && this.#credentials.getMcpCredential(entry.serverId) !== null;
-        return { ...entry, status: sharedMcpEntryStatus(entry, { config, credentialConfigured }) };
+        return { ...entry, status: sharedMcpEntryStatus(entry, { config, credentialConfigured: config !== null && credentialConfigured(config.serverId) }) };
       }),
     };
+  }
+
+  /** `installationSharedMcpView` plus the group-sharing status and the source account's display name. */
+  async installationView(installation: ConversationInstallation): Promise<InstallationGroupSharingView> {
+    const base = this.installationSharedMcpView(installation);
+    const source = installation.shareSourceAccountId;
+    const sourceName = source === null ? null : this.#sourceDisplayName(source);
+    let sharingStatus: SharingStatus = "none";
+    if (installation.groupShareMode === "none") {
+      sharingStatus = this.#registry.latestGroupSharingChange(installation.installationId)?.by === "source_withdrawn" ? "withdrawn" : "none";
+    } else if (source !== null && !this.#accountHost && this.#groupSharing?.accountEnabled(source) !== true) {
+      sharingStatus = "inactive_source_disabled";
+    } else if (installation.groupShareMode === "account") {
+      let installed: string[] = [];
+      try {
+        installed = source === null ? [] : (await this.#groupSharing?.installedPlugins(source) ?? []).map((plugin) => plugin.id);
+      } catch {
+        installed = [];
+      }
+      sharingStatus = installation.sharedPluginIds.some((id) => installed.includes(id)) ? "active" : "inactive_no_plugins";
+    } else {
+      sharingStatus = "active";
+    }
+    return { ...base, sharingStatus, shareSourceDisplayName: sourceName };
+  }
+
+  #sourceDisplayName(accountId: string): string {
+    if (this.#accountHost) return "本人";
+    return this.#groupSharing?.displayName(accountId) ?? accountId;
+  }
+
+  /** Candidate sharing sources: every enabled account on the platform host, only the account itself in a worker. */
+  async groupSharingCandidates(installationId: string): Promise<GroupSharingCandidate[]> {
+    this.installation(installationId);
+    if (this.#accountHost) {
+      const owner = this.#sharedMcpTools?.ownerAccountId;
+      let mcpServers: { serverId: string; label: string }[] = [];
+      try {
+        mcpServers = owner === undefined ? [] : this.#sharedMcpTools!.list(owner).map(({ serverId, label }) => ({ serverId, label }));
+      } catch {
+        mcpServers = [];
+      }
+      return [{ accountId: this.#ownerAccountId, displayName: "本人", plugins: [], mcpServers }];
+    }
+    const port = this.#groupSharing;
+    if (port === undefined) return [];
+    const candidates: GroupSharingCandidate[] = [];
+    for (const { accountId, displayName } of port.listCandidates()) {
+      let plugins: { id: string; label: string }[] = [];
+      let mcpServers: { serverId: string; label: string }[] = [];
+      try { plugins = await port.installedPlugins(accountId); } catch { plugins = []; }
+      try { mcpServers = port.mcpServers(accountId); } catch { mcpServers = []; }
+      candidates.push({ accountId, displayName, plugins, mcpServers });
+    }
+    return candidates;
+  }
+
+  /**
+   * Configures how a DingTalk group conversation shares capabilities: nothing, selected MCP tools, or an account's plugins.
+   * Adding a source or a plugin is an expansion and needs `account_share` acknowledged; narrowing never does.
+   */
+  async setInstallationGroupSharing(
+    installationId: string,
+    input: { mode: unknown; sourceAccountId?: string | null | undefined; pluginIds?: readonly string[] | undefined; expectedRevision: number; acknowledged?: readonly string[] | undefined },
+    by?: string,
+  ): Promise<ConversationInstallation> {
+    const installation = this.installation(installationId);
+    const mode = input.mode;
+    if (mode !== "none" && mode !== "mcp" && mode !== "account") {
+      throw new SharedMcpError("group_share_invalid", "mode must be none, mcp or account.");
+    }
+    const actor = by ?? (this.#accountHost ? this.#ownerAccountId : "operator");
+    if (mode === "none") {
+      return revisionChecked(
+        () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: null, pluginIds: [] }, input.expectedRevision, actor),
+        () => this.installation(installationId).revision,
+      );
+    }
+    if (installation.provider !== "dingtalk") {
+      throw new SharedMcpError("group_share_provider_unsupported", "Group sharing is only available in DingTalk group conversations.");
+    }
+    const discovered = this.#registry.getDiscovered(installation.connectionId, installation.conversationId);
+    const kind = discovered?.conversationKind
+      ?? this.#registry.latestConversationInbox(installation.connectionId, installation.conversationId)?.event.conversationKind;
+    if (kind === "direct") {
+      throw new SharedMcpError("group_share_direct_conversation", "Group sharing cannot be enabled in a direct conversation.");
+    }
+    const requestedSource = input.sourceAccountId === undefined || input.sourceAccountId === "" ? null : input.sourceAccountId;
+    let sourceName: string | null = null;
+    if (this.#accountHost) {
+      if (requestedSource !== null && requestedSource !== this.#ownerAccountId) {
+        throw new SharedMcpError("group_share_source_must_be_host", "In an account's conversation the sharing source can only be the account itself.");
+      }
+      if (requestedSource !== null) sourceName = "本人";
+    } else if (requestedSource !== null) {
+      const port = this.#groupSharing;
+      if (port === undefined) throw new SharedMcpError("group_share_unavailable", "Sharing source accounts cannot be resolved in this host.");
+      if (!port.accountEnabled(requestedSource)) {
+        throw new SharedMcpError("group_share_source_invalid", "The sharing source must be an enabled account.", { sourceAccountId: requestedSource });
+      }
+      sourceName = port.displayName(requestedSource) ?? requestedSource;
+    }
+    const pluginLabels = new Map<string, string>();
+    let pluginIds: string[] = [];
+    if (mode === "account") {
+      if (requestedSource === null) throw new SharedMcpError("group_share_source_invalid", "Account capability sharing needs a source account.");
+      pluginIds = [...new Set(input.pluginIds ?? [])];
+      if (pluginIds.length === 0) throw new SharedMcpError("group_share_plugin_not_installed", "Select at least one installed plugin.", { pluginIds: [] });
+      if (pluginIds.some((id) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(id))) {
+        throw new SharedMcpError("group_share_plugin_not_installed", "Plugin ids are invalid.", { pluginIds });
+      }
+    }
+    if (mode === "account" && this.#accountHost) {
+      // A tenant worker cannot read the platform plugin store: the ids are stored as chosen and the root re-checks them
+      // against the account's installed plugins at every run (uninstalled ids simply do not apply).
+      for (const id of pluginIds) pluginLabels.set(id, id);
+    } else if (mode === "account" && requestedSource !== null) {
+      const installed = await this.#groupSharing!.installedPlugins(requestedSource);
+      for (const plugin of installed) pluginLabels.set(plugin.id, plugin.label);
+      const missing = pluginIds.filter((id) => !pluginLabels.has(id));
+      if (missing.length > 0) {
+        throw new SharedMcpError("group_share_plugin_not_installed", `Plugin ${missing.join(", ")} is not installed by the source account.`, { pluginIds: missing });
+      }
+    }
+    const sameSource = installation.shareSourceAccountId === requestedSource;
+    const newSource = requestedSource !== null && !(sameSource && installation.groupShareMode === mode);
+    const newPlugins = mode === "account" && (installation.groupShareMode !== "account" || !sameSource
+      || pluginIds.some((id) => !installation.sharedPluginIds.includes(id)));
+    // Sharing plugins always shows the preview (group members can act with them, writes included); pointing an account's
+    // own conversation at its own MCP scope is not an expansion of anyone's authority.
+    const expansion = newPlugins || (!this.#accountHost && newSource);
+    if (expansion && !(input.acknowledged ?? []).includes("account_share")) {
+      const name = sourceName ?? requestedSource ?? "";
+      const preview = mode === "account"
+        ? `本群任何成员（含未绑定成员）@机器人提出需要个人能力的请求时，都会以账号「${name}」运行，并可使用 ${name} 的插件「${pluginIds.map((id) => pluginLabels.get(id) ?? id).join("、")}」执行它支持的任何操作（包括写入），与 ${name} 本人在私人任务中能做的相同。结果公开在本群。${name} 会在其 Console 看到这项共享和每一次使用，并可随时撤回。`
+        : `将可选用账号「${name}」范围内的 MCP 服务与工具共享到本群（具体工具与读写另行选择并确认）。${name} 会在其 Console 看到这项共享，并可随时撤回。`;
+      throw new AdminSharedMcpConfirmationError({ preview, changes: ["account_share"] });
+    }
+    return revisionChecked(
+      () => this.#registry.setInstallationGroupSharing(installationId, { mode, sourceAccountId: requestedSource, pluginIds }, input.expectedRevision, actor),
+      () => this.installation(installationId).revision,
+    );
   }
 
   async setInstallationSharedMcp(
@@ -1746,7 +1944,8 @@ export class AdminService {
       }
     }
     const source = this.#sharedMcpTools;
-    const configs = requested.length === 0 ? [] : readSettings(this.#requirePaths()).mcpServers;
+    const scope = requested.length === 0 ? null : this.#sharedScope(installation);
+    const configs = scope?.configs ?? [];
     const labels = new Map<string, string>();
     const fingerprints = new Map<string, string>();
     for (const entry of requested) {
@@ -1754,13 +1953,13 @@ export class AdminService {
       if (config === undefined || config.profile === "knowloom") {
         throw new SharedMcpError("shared_mcp_server_unknown", `MCP server ${entry.serverId} is not available.`, { serverId: entry.serverId });
       }
-      if (config.auth.kind !== "none" && this.#credentials.getMcpCredential(entry.serverId) === null) {
+      if (config.auth.kind !== "none" && scope?.credentialConfigured(entry.serverId) !== true) {
         throw new SharedMcpError("shared_mcp_not_authenticated", `MCP server ${entry.serverId} is not authenticated.`, { serverId: entry.serverId });
       }
       if (source === undefined) {
         throw new SharedMcpError("shared_mcp_upstream_unavailable", "MCP tools cannot be listed in this host.", { serverId: entry.serverId });
       }
-      const listed = await source.tools(source.ownerAccountId, entry.serverId);
+      const listed = await source.tools(scope!.owner, entry.serverId);
       if (!listed.ok) {
         if (listed.reason === "unknown_server") {
           throw new SharedMcpError("shared_mcp_server_unknown", `MCP server ${entry.serverId} is not available.`, { serverId: entry.serverId });

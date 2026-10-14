@@ -1,0 +1,294 @@
+import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
+import { AdminService, type GroupSharingPort, type SharedMcpToolsSource } from "../src/admin/admin-service.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { startAdminConsole } from "../src/admin/console-server.ts";
+import { runCli } from "../src/cli.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { createMcpMountHost } from "../src/mcp/mount-host.ts";
+import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { startMockMcpServer } from "./fixtures/mcp-server.ts";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const X = "11111111-1111-4111-8111-111111111111";
+const Y = "22222222-2222-4222-8222-222222222222";
+const server = (serverId: string, url: string) => ({
+  serverId, label: serverId.toUpperCase(), url, transport: "streamable-http" as const, auth: { kind: "bearer" as const },
+  readOnly: true, timeoutMs: 5000, createdAt: new Date().toISOString(),
+});
+
+function setup(options: { worker?: string } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-group-sharing-")));
+  cleanups.push(() => removeAccountTestRoot(root));
+  const paths = resolvePaths(root);
+  const platformMock = startMockMcpServer();
+  const sourceMock = startMockMcpServer({ accessToken: "at-source-account-token" });
+  cleanups.push(() => platformMock.stop());
+  cleanups.push(() => sourceMock.stop());
+  writeSettings(paths, { mcpServers: [server("quotes", platformMock.url)] });
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: platformMock.accessToken });
+  // X's tenant: same server id, different upstream and credential.
+  const tenantX = prepareAccountTenant(paths, X).paths;
+  writeSettings(tenantX, { mcpServers: [server("quotes", sourceMock.url), server("xonly", sourceMock.url)] });
+  const credsX = CredentialStore.open(tenantX.credentialsFile);
+  credsX.putMcpCredential("quotes", { kind: "bearer", accessToken: sourceMock.accessToken });
+  credsX.putMcpCredential("xonly", { kind: "bearer", accessToken: sourceMock.accessToken });
+  const registry = Registry.open(paths.registryDb);
+  const workspaces = new WorkspaceManager(paths.workspacesDir);
+  const host = createMcpMountHost({ paths, credentials, audit: () => {} });
+  cleanups.push(async () => { await host.close(); workspaces.close(); registry.close(); });
+  const sharedMcpTools: SharedMcpToolsSource = { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, list: (o) => host.list(o), tools: (o, s) => host.tools(o, s) };
+  const enabled = new Set([X]);
+  const plugins = new Map<string, { id: string; label: string }[]>([[X, [{ id: "a1", label: "Alpha" }, { id: "dws", label: "钉钉" }]]]);
+  const groupSharing: GroupSharingPort = {
+    accountEnabled: (id) => enabled.has(id),
+    displayName: (id) => (id === X ? "小王" : null),
+    installedPlugins: async (id) => plugins.get(id) ?? [],
+    listCandidates: () => [...enabled].map((accountId) => ({ accountId, displayName: "小王" })),
+    mcpServers: (id) => host.list(id).map(({ serverId, label }) => ({ serverId, label })),
+  };
+  const admin = new AdminService({
+    registry, workspaces, paths, credentials, sharedMcpTools,
+    ...(options.worker === undefined ? { groupSharing } : { ownerAccountId: options.worker }),
+  });
+  const agent = admin.createAgent({ displayName: "Worker", modelId: "fixture:model" });
+  registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "g1", seenAt: 1 });
+  const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
+  return { paths, registry, admin, agent, installation, id: installation.installationId, enabled, plugins, platformMock, sourceMock, tenantX };
+}
+
+const rev = (f: ReturnType<typeof setup>) => f.admin.installation(f.id).revision;
+
+test("schema 67 migrates a v66 database: mode mcp where shares exist, none elsewhere", () => {
+  expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(67);
+  const f = setup();
+  f.registry.setInstallationSharedMcp(f.id, [{ serverId: "quotes", tools: [{ name: "get_quote", access: "read" }], fingerprint: "f", confirmedAt: 1 }], f.installation.revision);
+  f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g2", conversationKind: "group", displayName: "g2", seenAt: 1 });
+  const other = f.registry.bindGroup("c1", "g2", f.agent.agentId, null);
+  const file = f.paths.registryDb;
+  f.registry.close();
+  const db = new Database(file);
+  for (const column of ["group_share_mode", "share_source_account_id", "shared_plugin_ids_json"]) db.exec(`ALTER TABLE installations DROP COLUMN ${column}`);
+  db.exec("UPDATE schema_meta SET version=66");
+  db.close();
+  const upgraded = Registry.open(file);
+  try {
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    expect(upgraded.getInstallation(f.id)).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: null, sharedPluginIds: [] });
+    expect(upgraded.getInstallation(other.installationId)).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [] });
+  } finally { upgraded.close(); }
+});
+
+test("registry setInstallationGroupSharing is a CAS with audit; a source change clears sharedMcp; rebind and unbind reset everything", () => {
+  const f = setup();
+  const shared = f.registry.setInstallationSharedMcp(f.id, [{ serverId: "quotes", tools: [{ name: "get_quote", access: "read" }], fingerprint: "f", confirmedAt: 1 }], f.installation.revision);
+  const sameSource = f.registry.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: null, pluginIds: [] }, shared.revision, "operator");
+  expect(sameSource.sharedMcp).toHaveLength(1);
+  expect(() => f.registry.setInstallationGroupSharing(f.id, { mode: "none", sourceAccountId: null, pluginIds: [] }, shared.revision, "operator")).toThrow("revision conflict");
+  const moved = f.registry.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: X, pluginIds: ["ignored"] }, sameSource.revision, "operator");
+  expect(moved).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: X, sharedMcp: [], sharedPluginIds: [] });
+  const account = f.registry.setInstallationGroupSharing(f.id, { mode: "account", sourceAccountId: X, pluginIds: ["a1", "a1"] }, moved.revision, "operator");
+  expect(account).toMatchObject({ groupShareMode: "account", sharedPluginIds: ["a1"] });
+  const latest = f.registry.latestGroupSharingChange(f.id)!;
+  expect(latest).toMatchObject({ by: "operator", mode: "account" });
+  const audit = new Database(f.paths.registryDb, { readonly: true }).query("SELECT detail_json FROM audit WHERE action='installation.group_sharing' ORDER BY rowid DESC LIMIT 1").get() as { detail_json: string };
+  expect(JSON.parse(audit.detail_json)).toMatchObject({ mode: "account", sourceAccountId: X, pluginIds: ["a1"], by: "operator" });
+  expect(f.registry.listInstallationsSharedFrom(X).map((i) => i.installationId)).toEqual([f.id]);
+  const rebound = f.registry.rebindInstallation(f.id, f.agent.agentId, account.revision);
+  expect(rebound).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [], sharedMcp: [] });
+  const again = f.registry.setInstallationGroupSharing(f.id, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, rebound.revision, "operator");
+  expect(f.registry.unbindInstallation(f.id, again.revision)).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [] });
+});
+
+test("platform host: any enabled account may be the source; unknown or disabled is rejected; none needs no confirmation", async () => {
+  const f = setup();
+  const set = (body: Record<string, unknown>) => f.admin.setInstallationGroupSharing(f.id, { expectedRevision: rev(f), ...body } as never);
+  await expect(set({ mode: "bogus" })).rejects.toMatchObject({ code: "group_share_invalid" });
+  await expect(set({ mode: "mcp", sourceAccountId: Y, acknowledged: ["account_share"] })).rejects.toMatchObject({ code: "group_share_source_invalid", status: 400 });
+  f.enabled.add(Y);
+  f.enabled.delete(Y);
+  await expect(set({ mode: "account", sourceAccountId: null, pluginIds: ["a1"] })).rejects.toMatchObject({ code: "group_share_source_invalid" });
+  const mcp = await set({ mode: "mcp", sourceAccountId: X, acknowledged: ["account_share"] });
+  expect(mcp).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: X });
+  expect(f.registry.latestGroupSharingChange(f.id)!.by).toBe("operator");
+  const platformScope = await set({ mode: "mcp", sourceAccountId: null });
+  expect(platformScope).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: null });
+  const none = await set({ mode: "none" });
+  expect(none).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [] });
+});
+
+test("account mode: plugins must be installed by the source; expansion needs account_share, narrowing does not", async () => {
+  const f = setup();
+  const set = (body: Record<string, unknown>) => f.admin.setInstallationGroupSharing(f.id, { expectedRevision: rev(f), ...body } as never);
+  await expect(set({ mode: "account", sourceAccountId: X, pluginIds: [], acknowledged: ["account_share"] })).rejects.toMatchObject({ code: "group_share_plugin_not_installed" });
+  await expect(set({ mode: "account", sourceAccountId: X, pluginIds: ["ghost"], acknowledged: ["account_share"] })).rejects.toMatchObject({ code: "group_share_plugin_not_installed", details: { pluginIds: ["ghost"] } });
+  const refused = await set({ mode: "account", sourceAccountId: X, pluginIds: ["a1"] }).catch((error) => error);
+  expect(refused).toMatchObject({ status: 409, code: "confirmation_required", details: { changes: ["account_share"] } });
+  expect(refused.details.preview).toContain("小王");
+  expect(refused.details.preview).toContain("Alpha");
+  expect(f.admin.installation(f.id).groupShareMode).toBe("none");
+  const one = await set({ mode: "account", sourceAccountId: X, pluginIds: ["a1"], acknowledged: ["account_share"] });
+  expect(one).toMatchObject({ groupShareMode: "account", sharedPluginIds: ["a1"] });
+  // Adding a plugin is an expansion; same set again and narrowing are not.
+  await expect(set({ mode: "account", sourceAccountId: X, pluginIds: ["a1", "dws"] })).rejects.toMatchObject({ code: "confirmation_required" });
+  const two = await set({ mode: "account", sourceAccountId: X, pluginIds: ["a1", "dws"], acknowledged: ["account_share"] });
+  expect(two.sharedPluginIds).toEqual(["a1", "dws"]);
+  expect((await set({ mode: "account", sourceAccountId: X, pluginIds: ["dws"] })).sharedPluginIds).toEqual(["dws"]);
+  expect((await set({ mode: "account", sourceAccountId: X, pluginIds: ["dws"] })).sharedPluginIds).toEqual(["dws"]);
+  expect((await set({ mode: "none" })).groupShareMode).toBe("none");
+});
+
+test("mcp mode with a new source needs account_share; direct conversations and other providers are refused", async () => {
+  const f = setup();
+  await expect(f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: X, expectedRevision: rev(f) }))
+    .rejects.toMatchObject({ code: "confirmation_required", details: { changes: ["account_share"] } });
+  f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "d1", conversationKind: "direct", displayName: "d1", seenAt: 2 });
+  const direct = f.registry.bindGroup("c1", "d1", f.agent.agentId, null);
+  await expect(f.admin.setInstallationGroupSharing(direct.installationId, { mode: "mcp", expectedRevision: direct.revision }))
+    .rejects.toMatchObject({ code: "group_share_direct_conversation" });
+});
+
+test("shared-mcp validation and fingerprint come from the source's scope, not the platform's same-id server", async () => {
+  const f = setup();
+  const sourced = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: X, expectedRevision: rev(f), acknowledged: ["account_share"] });
+  // A server only X has is shareable; the platform has no "xonly".
+  const xonly = await f.admin.setInstallationSharedMcp(f.id, { servers: [{ serverId: "xonly", tools: ["get_quote"] }], expectedRevision: sourced.revision, acknowledged: ["group_share"] });
+  expect(xonly.sharedMcp[0]!.fingerprint).toBe(sharedMcpFingerprint(server("xonly", f.sourceMock.url)));
+  const quotes = await f.admin.setInstallationSharedMcp(f.id, { servers: [{ serverId: "quotes", tools: ["get_quote"] }], expectedRevision: xonly.revision, acknowledged: ["group_share"] });
+  expect(quotes.sharedMcp[0]!.fingerprint).toBe(sharedMcpFingerprint(server("quotes", f.sourceMock.url)));
+  expect(quotes.sharedMcp[0]!.fingerprint).not.toBe(sharedMcpFingerprint(server("quotes", f.platformMock.url)));
+  // Live status reads X's tenant.
+  expect(f.admin.installationSharedMcpView(quotes).sharedMcp[0]!.status).toBe("active");
+  writeSettings(f.tenantX, { mcpServers: [server("quotes", f.platformMock.url)] });
+  expect(f.admin.installationSharedMcpView(quotes).sharedMcp[0]!.status).toBe("needs_reconfirm");
+  // X's credential missing -> not authenticated, even though the platform has one for "quotes".
+  writeSettings(f.tenantX, { mcpServers: [server("quotes", f.sourceMock.url)] });
+  CredentialStore.open(f.tenantX.credentialsFile).deleteMcpCredential("quotes");
+  await expect(f.admin.setInstallationSharedMcp(f.id, { servers: [{ serverId: "quotes", tools: ["get_quote"] }], expectedRevision: quotes.revision }))
+    .rejects.toMatchObject({ code: "shared_mcp_not_authenticated" });
+  // Changing the source clears the entries (same names belong to another scope).
+  const back = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: null, expectedRevision: rev(f) });
+  expect(back.sharedMcp).toEqual([]);
+  // The platform scope has "quotes" but not "xonly".
+  await expect(f.admin.setInstallationSharedMcp(f.id, { servers: [{ serverId: "xonly", tools: ["get_quote"] }], expectedRevision: back.revision, acknowledged: ["group_share"] }))
+    .rejects.toMatchObject({ code: "shared_mcp_server_unknown" });
+});
+
+test("candidates and view statuses on the platform host", async () => {
+  const f = setup();
+  const candidates = await f.admin.groupSharingCandidates(f.id);
+  expect(candidates).toEqual([{ accountId: X, displayName: "小王", plugins: [{ id: "a1", label: "Alpha" }, { id: "dws", label: "钉钉" }], mcpServers: [{ serverId: "quotes", label: "QUOTES" }, { serverId: "xonly", label: "XONLY" }] }]);
+  expect((await f.admin.installationView(f.admin.installation(f.id))).sharingStatus).toBe("none");
+  const account = await f.admin.setInstallationGroupSharing(f.id, { mode: "account", sourceAccountId: X, pluginIds: ["a1"], expectedRevision: rev(f), acknowledged: ["account_share"] });
+  expect(await f.admin.installationView(account)).toMatchObject({ sharingStatus: "active", shareSourceAccountId: X, shareSourceDisplayName: "小王", sharedPluginIds: ["a1"] });
+  f.plugins.set(X, []);
+  expect((await f.admin.installationView(account)).sharingStatus).toBe("inactive_no_plugins");
+  f.enabled.delete(X);
+  expect((await f.admin.installationView(account)).sharingStatus).toBe("inactive_source_disabled");
+  f.registry.setInstallationGroupSharing(f.id, { mode: "none", sourceAccountId: null, pluginIds: [] }, rev(f), "source_withdrawn");
+  expect((await f.admin.installationView(f.admin.installation(f.id))).sharingStatus).toBe("withdrawn");
+  await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", expectedRevision: rev(f) });
+  await f.admin.setInstallationGroupSharing(f.id, { mode: "none", expectedRevision: rev(f) });
+  expect((await f.admin.installationView(f.admin.installation(f.id))).sharingStatus).toBe("none");
+});
+
+test("account worker host: the source can only be the account itself; own plugins need the preview; by is the account id", async () => {
+  const f = setup({ worker: X });
+  await expect(f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: Y, expectedRevision: rev(f) })).rejects.toMatchObject({ code: "group_share_source_must_be_host" });
+  await expect(f.admin.setInstallationGroupSharing(f.id, { mode: "account", sourceAccountId: X, pluginIds: ["a1"], expectedRevision: rev(f) }))
+    .rejects.toMatchObject({ code: "confirmation_required" });
+  const own = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: X, expectedRevision: rev(f) });
+  expect(own).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: X });
+  expect(f.registry.latestGroupSharingChange(f.id)!.by).toBe(X);
+  // Shared tools are validated in the worker's own scope (the process paths), not a nested tenant.
+  const shared = await f.admin.setInstallationSharedMcp(f.id, { servers: [{ serverId: "quotes", tools: ["get_quote"] }], expectedRevision: own.revision, acknowledged: ["group_share"] });
+  expect(shared.sharedMcp[0]!.fingerprint).toBe(sharedMcpFingerprint(server("quotes", f.platformMock.url)));
+  expect((await f.admin.groupSharingCandidates(f.id)).map((c) => c.accountId)).toEqual([X]);
+  // Plugin ids cannot be checked in a worker; they are kept as chosen and re-checked by the root at run time.
+  const plugins = await f.admin.setInstallationGroupSharing(f.id, { mode: "account", sourceAccountId: X, pluginIds: ["a1"], expectedRevision: rev(f), acknowledged: ["account_share"] });
+  expect(plugins).toMatchObject({ groupShareMode: "account", shareSourceAccountId: X, sharedPluginIds: ["a1"] });
+  await expect(f.admin.setInstallationGroupSharing(f.id, { mode: "account", sourceAccountId: X, pluginIds: ["../x"], expectedRevision: rev(f), acknowledged: ["account_share"] }))
+    .rejects.toMatchObject({ code: "group_share_plugin_not_installed" });
+});
+
+test("CLI group-sharing: expansion without --ack prints the preview and exits 2; narrowing and none are direct", async () => {
+  const f = setup();
+  const account = await f.registry.accounts().register({ invitationCode: f.registry.accounts().createInvitation({ maxUses: 1 }).code, username: "xiaowang", password: "Account-password-123" });
+  const source = account.user.userId;
+  const base = ["--data-dir", f.paths.root];
+  const id = f.id;
+  const revision = () => String(f.registry.getInstallation(id)!.revision);
+  const refused = await runCli([...base, "installation", "group-sharing", "--installation", id, "--mode", "mcp", "--source", source, "--expected-revision", revision(), "--json"]);
+  expect(refused.code).toBe(2);
+  expect(refused.stderr).toContain("--ack");
+  expect(f.registry.getInstallation(id)!.groupShareMode).toBe("none");
+  const written = await runCli([...base, "installation", "group-sharing", "--installation", id, "--mode", "mcp", "--source", source, "--expected-revision", revision(), "--ack", "--json"]);
+  expect(written.code).toBe(0);
+  expect(JSON.parse(written.stdout)).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: source });
+  const unknown = await runCli([...base, "installation", "group-sharing", "--installation", id, "--mode", "mcp", "--source", Y, "--expected-revision", revision(), "--ack"]).catch((error) => error);
+  expect(String(unknown.stderr ?? unknown.message)).toContain("enabled account");
+  const none = await runCli([...base, "installation", "group-sharing", "--installation", id, "--mode", "none", "--expected-revision", revision(), "--json"]);
+  expect(none.code).toBe(0);
+  expect(JSON.parse(none.stdout)).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null });
+});
+
+test("admin API: group-sharing PUT, candidates, list fields, tools?source= for the operator only", async () => {
+  const f = setup();
+  const account = await f.registry.accounts().register({ invitationCode: f.registry.accounts().createInvitation({ maxUses: 1 }).code, username: "xiaowang", password: "Account-password-123" });
+  const source = account.user.userId;
+  const tenant = prepareAccountTenant(f.paths, source).paths;
+  writeSettings(tenant, { mcpServers: [server("quotes", f.sourceMock.url)] });
+  CredentialStore.open(tenant.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: "at-source-account-token" });
+  const id = f.id;
+  f.registry.close();
+  const platform = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  cleanups.push(platform.stop);
+  const headers = { authorization: "Bearer test-console-token", origin: platform.origin, "content-type": "application/json" };
+  const put = (body: unknown) => fetch(`${platform.origin}/api/admin/v1/installations/${id}/group-sharing`, { method: "PUT", headers, body: JSON.stringify(body) });
+  const current = async () => ((await (await fetch(`${platform.origin}/api/admin/v1/installations`, { headers })).json()) as any[]).find((item) => item.installationId === id);
+  expect(await current()).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [], sharingStatus: "none" });
+  const needAck = await put({ mode: "mcp", sourceAccountId: source, expectedRevision: (await current()).revision });
+  expect(needAck.status).toBe(409);
+  expect(await needAck.json()).toMatchObject({ code: "confirmation_required", details: { changes: ["account_share"] } });
+  const bad = await put({ mode: "mcp", sourceAccountId: Y, expectedRevision: (await current()).revision, acknowledged: ["account_share"] });
+  expect(bad.status).toBe(400);
+  expect(await bad.json()).toMatchObject({ code: "group_share_source_invalid" });
+  const ok = await put({ mode: "mcp", sourceAccountId: source, expectedRevision: (await current()).revision, acknowledged: ["account_share"] });
+  expect(ok.status).toBe(200);
+  expect(await current()).toMatchObject({ groupShareMode: "mcp", shareSourceAccountId: source, sharingStatus: "active", shareSourceDisplayName: "xiaowang" });
+  const stale = await put({ mode: "none", expectedRevision: 1 });
+  expect(stale.status).toBe(409);
+  const candidates = await (await fetch(`${platform.origin}/api/admin/v1/installations/${id}/group-sharing/candidates`, { headers })).json() as any;
+  expect(candidates.candidates.map((c: any) => c.accountId)).toContain(source);
+  expect(candidates.candidates.find((c: any) => c.accountId === source).mcpServers).toEqual([{ serverId: "quotes", label: "QUOTES" }]);
+  const tools = await fetch(`${platform.origin}/api/admin/v1/mcp/servers/quotes/tools?source=${source}`, { headers });
+  expect(tools.status).toBe(200);
+  expect(((await tools.json()) as any).tools.map((t: any) => t.name)).toContain("get_quote");
+  const unknownSource = await fetch(`${platform.origin}/api/admin/v1/mcp/servers/quotes/tools?source=${Y}`, { headers });
+  expect(unknownSource.status).toBe(404);
+
+  // An account worker refuses ?source=.
+  const workerRoot = realpathSync(mkdtempSync(join(tmpdir(), "vox-group-sharing-worker-")));
+  cleanups.push(() => removeAccountTestRoot(workerRoot));
+  const previous = process.env.VOXLOOM_ACCOUNT_ID;
+  process.env.VOXLOOM_ACCOUNT_ID = source;
+  const worker = await startAdminConsole({ paths: resolvePaths(workerRoot), hostname: "127.0.0.1", port: 0, accountWorker: true, token: "worker-console-token" });
+  if (previous === undefined) delete process.env.VOXLOOM_ACCOUNT_ID; else process.env.VOXLOOM_ACCOUNT_ID = previous;
+  cleanups.push(worker.stop);
+  const refused = await fetch(`${worker.origin}/api/admin/v1/mcp/servers/quotes/tools?source=${source}`, { headers: { authorization: "Bearer worker-console-token", origin: worker.origin } });
+  expect(refused.status).toBe(403);
+});

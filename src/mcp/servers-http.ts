@@ -37,6 +37,8 @@ export interface McpHttpContext {
   installationsSharing?: ((serverId: string) => string[]) | undefined;
   /** Live `tools/list` of one server in this scope with run-time tiers (the mount host's `tools`). */
   tools?: ((serverId: string) => Promise<McpScopeToolsResult>) | undefined;
+  /** Operator only (absent in account workers): `tools/list` of a server in another account's scope, for `?source=`. */
+  sourceTools?: ((accountId: string, serverId: string) => Promise<McpScopeToolsResult>) | undefined;
   /** Who OAuth flows are bound to: "operator" on the root console, the account id in a worker. */
   principal: string;
   service?: McpServiceOptions | undefined;
@@ -243,9 +245,20 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       }
       if (action === "tools") {
         if (method !== "GET") return notAllowed();
-        require(serverId);
-        if (ctx.tools === undefined) return fail(404, "unknown_server", "Tool listing is not available.");
-        const listed = await ctx.tools(serverId);
+        const source = new URL(request.url).searchParams.get("source");
+        let listed: McpScopeToolsResult;
+        if (source !== null && source !== "") {
+          if (ctx.sourceTools === undefined) return fail(403, "source_not_allowed", "Only the operator can list another account's tools.");
+          try {
+            listed = await ctx.sourceTools(source, serverId);
+          } catch {
+            return fail(400, "source_invalid", "The source account is not valid.");
+          }
+        } else {
+          require(serverId);
+          if (ctx.tools === undefined) return fail(404, "unknown_server", "Tool listing is not available.");
+          listed = await ctx.tools(serverId);
+        }
         if (listed.ok) return accountJson(200, { server: listed.server, tools: listed.tools });
         const status = { unknown_server: 404, not_authenticated: 409, unauthorized: 409, unreachable: 502, failed: 502 }[listed.reason];
         return fail(status, listed.reason, "The MCP server's tools could not be listed.");

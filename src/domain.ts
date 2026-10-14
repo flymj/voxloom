@@ -545,6 +545,8 @@ export interface InstallationSharedMcpServer {
   confirmedAt: number;
 }
 
+export type GroupShareMode = "none" | "mcp" | "account";
+
 export interface ConversationInstallation {
   bindingEpoch: number;
   installationId: string;
@@ -565,6 +567,10 @@ export interface ConversationInstallation {
   taskMode: "conversation" | "private_task";
   webAccessEnabled: boolean;
   sharedMcp: InstallationSharedMcpServer[];
+  groupShareMode: GroupShareMode;
+  /** Account whose MCP scope / plugins the group shares; null = the host's own scope. */
+  shareSourceAccountId: string | null;
+  sharedPluginIds: string[];
   dreamTimeOverride: string | null;
   enabled: boolean;
   revision: number;

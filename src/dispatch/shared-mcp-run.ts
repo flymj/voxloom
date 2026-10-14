@@ -4,6 +4,7 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import { sharedMcpInstruction, type McpRunGrant } from "../executor/mcp-mount.ts";
 import type { McpMountHost } from "../mcp/mount-host.ts";
 import type { SharedMcpConfirmationRouter, SharedMcpRunContext } from "./shared-mcp-confirm.ts";
+import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { sharedMcpEntryStatus, sharedMcpFingerprint } from "../mcp/shared-mcp.ts";
 
 /** Group-shared MCP dependency of the Dispatcher: the process-scope mount host and the account whose configuration it reads. */
@@ -14,6 +15,23 @@ export interface SharedMcpDependency {
   confirmations: SharedMcpConfirmationRouter;
   /** How the group sees the account that executes shared writes. */
   hostLabel?: string | undefined;
+  /** Account id of the process's own tenant (set in an account worker); a share source equal to it resolves to `ownerAccountId`. */
+  localAccountId?: string | undefined;
+  /** Display name of a share source account as the group should see it; null/undefined falls back to `hostLabel`. */
+  hostLabelFor?: ((sourceAccountId: string) => string | null | undefined) | undefined;
+}
+
+type ShareScope = Pick<ConversationInstallation, "groupShareMode" | "shareSourceAccountId">;
+
+/** The MCP scope owner an installation's shared entries resolve in: its share source, else the process's own scope. */
+export function sharedMcpOwner(dependency: Pick<SharedMcpDependency, "ownerAccountId" | "localAccountId">, installation: Pick<ConversationInstallation, "shareSourceAccountId">): string {
+  const source = installation.shareSourceAccountId;
+  return source === null || source === dependency.localAccountId ? dependency.ownerAccountId : source;
+}
+
+/** Settings location of `owner`: the process paths for its own scope, the source account's tenant otherwise. */
+function ownerPaths(dependency: Pick<SharedMcpDependency, "ownerAccountId">, paths: VoxLoomPaths, owner: string): VoxLoomPaths {
+  return owner === dependency.ownerAccountId ? paths : prepareAccountTenant(paths, owner).paths;
 }
 
 /** Entries of `installation.sharedMcp` that are still valid against the current settings and credentials. */
@@ -37,12 +55,13 @@ export function sharedToolsSummary(entries: readonly Pick<InstallationSharedMcpS
 export function currentSharedEntries(
   dependency: SharedMcpDependency | undefined,
   paths: VoxLoomPaths | undefined,
-  installation: Pick<ConversationInstallation, "sharedMcp">,
+  installation: Pick<ConversationInstallation, "sharedMcp"> & ShareScope,
 ): InstallationSharedMcpServer[] {
-  if (dependency === undefined || paths === undefined || installation.sharedMcp.length === 0) return [];
+  if (dependency === undefined || paths === undefined || installation.groupShareMode !== "mcp" || installation.sharedMcp.length === 0) return [];
   try {
-    const configured = new Set(dependency.host.list(dependency.ownerAccountId).filter((server) => server.credentialConfigured).map((server) => server.serverId));
-    return validSharedEntries(installation, readSettings(paths).mcpServers, (serverId) => configured.has(serverId));
+    const owner = sharedMcpOwner(dependency, installation);
+    const configured = new Set(dependency.host.list(owner).filter((server) => server.credentialConfigured).map((server) => server.serverId));
+    return validSharedEntries(installation, readSettings(ownerPaths(dependency, paths, owner)).mcpServers, (serverId) => configured.has(serverId));
   } catch {
     return [];
   }
@@ -61,7 +80,7 @@ export interface SharedMcpRun {
 export async function prepareSharedMcpRun(input: {
   dependency: SharedMcpDependency;
   paths: VoxLoomPaths;
-  installation: Pick<ConversationInstallation, "installationId" | "bindingEpoch">;
+  installation: Pick<ConversationInstallation, "installationId" | "bindingEpoch"> & ShareScope;
   entries: readonly InstallationSharedMcpServer[];
   inboxId: string;
   senderId: string;
@@ -72,27 +91,35 @@ export async function prepareSharedMcpRun(input: {
   const { dependency, paths, installation, entries } = input;
   if (entries.length === 0) return null;
   const epoch = installation.bindingEpoch;
+  const source = installation.shareSourceAccountId;
+  const owner = sharedMcpOwner(dependency, installation);
   const captured = new Map(entries.map((entry) => [entry.serverId, new Map(entry.tools.map((tool) => [tool.name, tool.access] as const))]));
   const fingerprints = new Map(entries.map((entry) => [entry.serverId, entry.fingerprint]));
   const guard = (serverId: string, tool: string | null): boolean => {
     const current = input.getInstallation(installation.installationId);
     if (current === null || !current.enabled || current.state !== "active" || current.bindingEpoch !== epoch) return false;
+    if (current.groupShareMode !== "mcp" || current.shareSourceAccountId !== source) return false;
     const entry = current.sharedMcp.find((item) => item.serverId === serverId);
     const fingerprint = fingerprints.get(serverId);
     if (entry === undefined || fingerprint === undefined || entry.fingerprint !== fingerprint) return false;
     if (tool !== null && !entry.tools.some((item) => item.name === tool && item.access === captured.get(serverId)?.get(tool))) return false;
-    const config = readSettings(paths).mcpServers.find((item) => item.serverId === serverId);
+    let config: McpServerConfig | undefined;
+    try {
+      config = readSettings(ownerPaths(dependency, paths, owner)).mcpServers.find((item) => item.serverId === serverId);
+    } catch {
+      return false;
+    }
     return config !== undefined && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
   };
   const context: SharedMcpRunContext = {
-    installationId: installation.installationId, senderId: input.senderId, hostLabel: dependency.hostLabel ?? "Agent 宿主",
+    installationId: installation.installationId, senderId: input.senderId, hostLabel: (source === null ? undefined : dependency.hostLabelFor?.(source) ?? undefined) ?? dependency.hostLabel ?? "Agent 宿主",
     ...input.conversation,
   };
   // Unregistering also ends the run's open confirmations: nothing is executed once the lease is gone.
   const release = dependency.confirmations.register(input.inboxId, context);
   try {
     const lease = await dependency.host.prepare({
-      ownerAccountId: dependency.ownerAccountId,
+      ownerAccountId: owner,
       runRef: input.inboxId,
       serverIds: entries.map((entry) => entry.serverId),
       restrict: {

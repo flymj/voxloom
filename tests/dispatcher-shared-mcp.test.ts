@@ -6,6 +6,7 @@ import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { resolvePaths, type VoxLoomPaths } from "../src/config/paths.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { writeSettings, type McpServerConfig } from "../src/config/settings.ts";
 import type { InstallationSharedMcpServer } from "../src/domain.ts";
 import type { McpMountHost } from "../src/mcp/mount-host.ts";
@@ -22,9 +23,10 @@ const server = (patch: Partial<McpServerConfig> = {}) => ({
   serverId: "crm", label: "CRM", url: "https://crm.example.test/mcp", transport: "streamable-http" as const,
   auth: { kind: "none" as const }, readOnly: true, createdAt: new Date().toISOString(), ...patch,
 });
+const SOURCE = "11111111-1111-4111-8111-111111111111";
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
 
-function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean } = {}) {
+function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server> } = {}) {
   const f = makeDispatchFixture();
   const root = mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-"));
   roots.push(root);
@@ -32,9 +34,11 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   writeSettings(paths, { mcpServers: [server()] });
   const kind = options.kind ?? "group";
   const bound = f.bind("conv", "Assistant", "Answer", { conversationKind: kind });
-  const config = server();
+  const config = options.sourceConfig ?? server();
+  if (options.source && options.localAccountId === undefined) writeSettings(prepareAccountTenant(paths, options.source).paths, { mcpServers: [config] });
   const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
-  const installation = options.shared === false ? bound : f.registry.setInstallationSharedMcp(bound.installationId, [entry], bound.revision);
+  const sharing = options.shared === false ? bound : f.registry.setInstallationGroupSharing(bound.installationId, { mode: options.mode ?? "mcp", sourceAccountId: options.source ?? null, pluginIds: options.mode === "account" ? ["a1"] : [] }, bound.revision, "operator");
+  const installation = options.shared === false ? bound : f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
   const connection = f.registry.getConnection("c1")!;
   const event = normalizeDingTalkCallback("c1", JSON.stringify({
     conversationType: kind === "direct" ? "1" : "2", conversationId: "conv", msgId: "msg-1", senderStaffId: "staff-1", senderId: "open-1",
@@ -56,7 +60,7 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   const intents: SubmitIntakeInput[] = [];
   const confirmations = createSharedMcpConfirmationRouter({ send: prompt => dispatcher.sendSharedMcpPrompt(prompt), audit: () => {}, countApprovedSince: () => 0 });
   const dispatcher: Dispatcher = new Dispatcher({
-    ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations },
+    ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, ...(options.localAccountId === undefined ? {} : { localAccountId: options.localAccountId }), hostLabelFor: id => (id === SOURCE ? "小王" : null) },
     privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
       inspectSender: () => ({ bound: options.bound === true, services: [] }) as never,
       async submit(input) { intents.push(input); return { created: true }; },
@@ -239,4 +243,50 @@ test("validSharedEntries keeps only active entries and sharedToolsSummary expose
   expect(validSharedEntries(installation, parsed, () => true).map(e => e.serverId)).toEqual(["crm", "keyed"]);
   expect(sharedToolsSummary([{ serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "create", access: "write" }] }]))
     .toEqual([{ server: "crm", tools: [{ name: "lookup", access: "read" }, { name: "create", access: "write" }] }]);
+});
+
+test("account and none modes never mount the shared grant", async () => {
+  for (const mode of ["account", "none"] as const) {
+    const h = setup({ mode });
+    h.f.registry.acceptEvent(h.event);
+    await h.dispatcher.tick();
+    expect(h.prepares).toEqual([]);
+    expect(h.f.runtime.calls.every(call => call.externalMcp === undefined)).toBe(true);
+  }
+});
+
+test("mode mcp with source X mounts X's scope (X's server config), not the platform's same-id server", async () => {
+  const sourceConfig = server({ url: "https://x-crm.example.test/mcp" });
+  const h = setup({ source: SOURCE, sourceConfig });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toHaveLength(1);
+  expect(h.prepares[0]!.ownerAccountId).toBe(SOURCE);
+  const guard = h.prepares[0]!.restrict!.guard!;
+  expect(guard("crm", "lookup")).toBe(true);
+  // Changing X's server (fingerprint) revokes; so does withdrawing/changing the source.
+  writeSettings(prepareAccountTenant(h.paths, SOURCE).paths, { mcpServers: [server({ url: "https://other.example.test/mcp" })] });
+  expect(guard("crm", "lookup")).toBe(false);
+  writeSettings(prepareAccountTenant(h.paths, SOURCE).paths, { mcpServers: [sourceConfig] });
+  expect(guard("crm", "lookup")).toBe(true);
+  const current = h.f.registry.getInstallation(h.installation.installationId)!;
+  h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "account", sourceAccountId: SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
+  expect(guard("crm", "lookup")).toBe(false);
+});
+
+test("a platform-scope server with the same id does not satisfy a source share", async () => {
+  // X's tenant has a different URL than the one the entry was confirmed against.
+  const h = setup({ source: SOURCE, sourceConfig: server({ url: "https://x-crm.example.test/mcp" }) });
+  writeSettings(prepareAccountTenant(h.paths, SOURCE).paths, { mcpServers: [] });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toEqual([]);
+});
+
+test("in an account worker a source equal to the local account resolves to the process scope", async () => {
+  const h = setup({ source: SOURCE, localAccountId: SOURCE });
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toHaveLength(1);
+  expect(h.prepares[0]!.ownerAccountId).toBe(PLATFORM_OWNER_ACCOUNT_ID);
 });

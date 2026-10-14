@@ -78,7 +78,8 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "team") return team(action, rest, context);
   if (group === "agent") return agent(action, rest, context);
   if (group === "task") return task(action, rest, context);
-  throw new Error("用法：voxloom my login|status|logout|team|agent|task ...");
+  if (group === "capability-shares") return capabilityShares(action, rest, context);
+  throw new Error("用法：voxloom my login|status|logout|team|agent|task|capability-shares ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -423,6 +424,32 @@ async function agent(action: string | undefined, rest: readonly string[], contex
     return success(json ? updated : `已更新 ${agentId} 的能力说明，版本 ${updated.revision}`, json);
   }
   throw new Error("用法：voxloom my agent list|show|update ...");
+}
+
+// ---------- capability shares ----------
+
+async function capabilityShares(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const result = await clientFor(context, options).request<any>("GET", "/api/auth/v1/capability-shares");
+    const shares: any[] = result?.shares ?? [];
+    const line = (share: any): string => {
+      const what = share.mode === "account"
+        ? `插件 ${share.pluginIds.join("、") || "（无）"}`
+        : `MCP ${share.sharedMcp.map((entry: any) => `${entry.serverId}[${entry.tools.map((tool: any) => `${tool.name}:${tool.access}`).join(",")}]`).join("；") || "（未选工具）"}`;
+      const change = share.lastChange === null ? "" : `  最近配置 ${share.lastChange.by} ${new Date(share.lastChange.at).toLocaleString("zh-CN", { hour12: false })}`;
+      return `${share.installationId}  ${share.conversationName}  Agent ${share.agentName}  ${share.mode}  ${what}${change}`;
+    };
+    return success(json ? shares : shares.length === 0 ? "没有群在使用你的能力" : shares.map(line).join("\n"), json);
+  }
+  if (action === "withdraw") {
+    const options = parseOptions(rest, ["--server", "--installation"]);
+    const installationId = required(options, "--installation");
+    await clientFor(context, options).request("POST", `/api/auth/v1/capability-shares/${encodeURIComponent(installationId)}/withdraw`);
+    return success(json ? { withdrawn: true, installationId } : `已撤回 ${installationId} 的共享`, json);
+  }
+  throw new Error("用法：voxloom my capability-shares list|withdraw --installation ID");
 }
 
 // ---------- tasks ----------

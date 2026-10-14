@@ -23,6 +23,7 @@ import {
   type ChannelEvent,
   type CodingWorkspaceDefinition,
   type ConversationInstallation,
+  type GroupShareMode,
   type InstallationSharedMcpServer,
   type InstallationRepositoryBinding,
   type DiscoveredConversation,
@@ -77,7 +78,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 66;
+export const REGISTRY_SCHEMA_VERSION = 67;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -485,6 +486,9 @@ CREATE TABLE IF NOT EXISTS installations(
   task_mode TEXT NOT NULL DEFAULT 'conversation',
   web_access_enabled INTEGER NOT NULL DEFAULT 0,
   shared_mcp_json TEXT NOT NULL DEFAULT '[]',
+  group_share_mode TEXT NOT NULL DEFAULT 'none',
+  share_source_account_id TEXT,
+  shared_plugin_ids_json TEXT NOT NULL DEFAULT '[]',
   dream_time_override TEXT,
   enabled INTEGER NOT NULL,
   revision INTEGER NOT NULL,
@@ -778,6 +782,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity_action
   ON audit(entity_type, entity_id, action, created_at);
 `;
 
+const GROUP_SHARING_ACTION = "installation.group_sharing";
 const SHARED_MCP_WRITE_ACTION = "installation.shared_mcp.write";
 
 export interface SharedMcpWriteDetail {
@@ -1213,6 +1218,9 @@ interface InstallationRow {
   task_mode: string;
   web_access_enabled: number;
   shared_mcp_json: string;
+  group_share_mode: string;
+  share_source_account_id: string | null;
+  shared_plugin_ids_json: string;
   dream_time_override: string | null;
   enabled: number;
   revision: number;
@@ -1628,10 +1636,23 @@ function installationFromRow(
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
     webAccessEnabled: row.web_access_enabled === 1,
     sharedMcp: parseSharedMcp(row.shared_mcp_json),
+    groupShareMode: row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none",
+    shareSourceAccountId: row.share_source_account_id ?? null,
+    sharedPluginIds: parseStringList(row.shared_plugin_ids_json),
     dreamTimeOverride: row.dream_time_override,
     enabled: row.state === "active" && row.enabled === 1,
     revision: row.revision,
   };
+}
+
+function parseStringList(raw: string | null | undefined): string[] {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function parseSharedMcp(raw: string | null | undefined): InstallationSharedMcpServer[] {
@@ -3135,6 +3156,14 @@ export class Registry {
           // Audit lookups by entity and action (group-shared write quota and the audit view).
           db.exec("CREATE INDEX IF NOT EXISTS idx_audit_entity_action ON audit(entity_type, entity_id, action, created_at)");
           current = 66;
+        }
+        if (current === 66) {
+          // Group sharing mode, source account and shared plugin ids; installs that already share MCP tools become mode 'mcp'.
+          addColumnIfMissing(db, "installations", "group_share_mode", "TEXT NOT NULL DEFAULT 'none'");
+          addColumnIfMissing(db, "installations", "share_source_account_id", "TEXT");
+          addColumnIfMissing(db, "installations", "shared_plugin_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+          db.exec("UPDATE installations SET group_share_mode='mcp' WHERE shared_mcp_json != '[]' AND group_share_mode='none'");
+          current = 67;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5136,7 +5165,7 @@ export class Registry {
             `UPDATE installations
              SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                  pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-                 shared_mcp_json='[]',revision=revision+1,updated_at=?
+                 shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',revision=revision+1,updated_at=?
              WHERE installation_id=? AND revision=?`,
           )
           .run(
@@ -5329,6 +5358,58 @@ export class Registry {
     }).immediate();
   }
 
+  setInstallationGroupSharing(
+    installationId: string,
+    sharing: { mode: GroupShareMode; sourceAccountId: string | null; pluginIds: readonly string[] },
+    expectedRevision: number,
+    by: string,
+  ): ConversationInstallation {
+    return this.db.transaction(() => {
+      const current = this.getInstallation(installationId);
+      if (current === null || current.revision !== expectedRevision) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const sourceAccountId = sharing.mode === "none" ? null : sharing.sourceAccountId;
+      const pluginIds = sharing.mode === "account" ? [...new Set(sharing.pluginIds)] : [];
+      const clearMcp = sharing.mode === "none" || sourceAccountId !== current.shareSourceAccountId;
+      const changed = this.db
+        .query(
+          `UPDATE installations
+           SET group_share_mode=?,share_source_account_id=?,shared_plugin_ids_json=?,
+               ${clearMcp ? "shared_mcp_json='[]'," : ""}revision=revision+1,updated_at=?
+           WHERE installation_id=? AND revision=?`,
+        )
+        .run(sharing.mode, sourceAccountId, JSON.stringify(pluginIds), Date.now(), installationId, expectedRevision);
+      if (Number(changed.changes) !== 1) {
+        throw new RevisionConflictError("binding revision conflict");
+      }
+      const installation = this.getInstallation(installationId)!;
+      this.audit(GROUP_SHARING_ACTION, "installation", installationId, {
+        mode: sharing.mode,
+        sourceAccountId,
+        pluginIds,
+        by,
+        revision: installation.revision,
+      });
+      return installation;
+    }).immediate();
+  }
+
+  /** Latest group-sharing configuration audit row (who changed it last, and when). */
+  latestGroupSharingChange(installationId: string): { by: string; at: number; mode: GroupShareMode } | null {
+    const row = this.db
+      .query("SELECT detail_json,created_at FROM audit WHERE entity_type='installation' AND entity_id=? AND action=? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(installationId, GROUP_SHARING_ACTION) as { detail_json: string; created_at: number } | null;
+    if (row === null) return null;
+    const detail = JSON.parse(row.detail_json) as { by?: unknown; mode?: unknown };
+    return { by: typeof detail.by === "string" ? detail.by : "", at: row.created_at, mode: detail.mode === "mcp" || detail.mode === "account" ? detail.mode : "none" };
+  }
+
+  /** Installations whose group sharing names `accountId` as the source and is not 'none'. */
+  listInstallationsSharedFrom(accountId: string): ConversationInstallation[] {
+    return this.listInstallations().filter((i) => i.shareSourceAccountId === accountId && i.groupShareMode !== "none");
+  }
+
   /** One group-shared write call (requested / approved / rejected / expired / hourly_limit / ok / upstream_error / budget_exceeded). */
   recordSharedMcpWrite(installationId: string, detail: SharedMcpWriteDetail): void {
     this.audit(SHARED_MCP_WRITE_ACTION, "installation", installationId, { ...detail });
@@ -5385,7 +5466,7 @@ export class Registry {
           `UPDATE installations
            SET agent_id=?,binding_epoch=binding_epoch+1,state='active',agent_revision_policy=?,
                pinned_agent_revision=?,coding_workspace_id=?,dream_time_override=?,enabled=1,
-               shared_mcp_json='[]',revision=revision+1,updated_at=?
+               shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]',revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(
@@ -8008,7 +8089,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE installations
-           SET state=?,enabled=?,${state === "unbound_retained" ? "shared_mcp_json='[]'," : ""}revision=revision+1,updated_at=?
+           SET state=?,enabled=?,${state === "unbound_retained" ? "shared_mcp_json='[]',group_share_mode='none',share_source_account_id=NULL,shared_plugin_ids_json='[]'," : ""}revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
         .run(

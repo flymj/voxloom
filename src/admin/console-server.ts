@@ -89,8 +89,9 @@ import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../kno
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
+import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
-import { createMcpMountHost, type McpMountHost } from "../mcp/mount-host.ts";
+import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
 import { handleKnowledgeVisibleRequest, listVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
 import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
@@ -656,6 +657,18 @@ export async function startAdminConsole(options: {
       list: (owner) => mcpMount.list(owner),
       tools: (owner, serverId) => mcpMount.tools(owner, serverId),
     },
+    // Platform host only: sharing sources are accounts; a worker can name only itself.
+    ...(options.accountWorker === true ? {} : {
+      groupSharing: {
+        accountEnabled: (id: string) => registry.accounts().getUser(id)?.enabled === true,
+        displayName: (id: string) => registry.accounts().getUser(id)?.displayName ?? null,
+        installedPlugins: async (id: string) => ((await personalService?.plugins().catalog(id)) ?? [])
+          .filter((item) => item.installation.installed)
+          .map((item) => ({ id: item.id, label: item.display.name })),
+        listCandidates: () => registry.accounts().listUsers().filter((user) => user.enabled).map((user) => ({ accountId: user.userId, displayName: user.displayName })),
+        mcpServers: (id: string) => mcpMount.list(id).map(({ serverId, label }) => ({ serverId, label })),
+      },
+    }),
     runtimeConfig,
     opsRunLogs: opsRunLogs,
     // The board execution worker + Runtime dispatch ports are wired below, so the
@@ -753,9 +766,14 @@ export async function startAdminConsole(options: {
       credentials,
       principal: options.accountWorker === true ? `account:${basename(options.paths.root)}` : "operator",
       tools: (serverId) => mcpMount.tools(PLATFORM_OWNER_ACCOUNT_ID, serverId),
+      ...(options.accountWorker === true ? {} : {
+        sourceTools: async (accountId: string, serverId: string): Promise<McpScopeToolsResult> =>
+          registry.accounts().getUser(accountId)?.enabled === true ? await mcpMount.tools(accountId, serverId) : { ok: false, reason: "unknown_server" },
+      }),
       agentsUsing: (serverId) => admin.listAgents().filter((agent) => agent.mcpServers.includes(serverId)).map((agent) => agent.agentId),
       installationsSharing: (serverId) => admin.listInstallations()
-        .filter((installation) => installation.sharedMcp.some((entry) => entry.serverId === serverId))
+        .filter((installation) => (installation.shareSourceAccountId === null || options.accountWorker === true)
+          && installation.sharedMcp.some((entry) => entry.serverId === serverId))
         .map((installation) => installation.installationId),
     }),
   };
@@ -978,6 +996,7 @@ export async function startAdminConsole(options: {
           return knowledge?.reconcile();
         },
       });
+      accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
@@ -1264,6 +1283,8 @@ interface ConsoleAccountContext {
   sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
   /** `/api/admin/v1/mcp/*` for this process's own settings: the platform's on the root console, the user's in a worker. */
   mcp?: (request: Request) => Promise<Response | null>;
+  /** Parent only: what a source account sees of the groups borrowing its capabilities, and its withdraw action. */
+  capabilityShares?: CapabilityShares;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -1300,6 +1321,8 @@ async function handleRequest(
   if (a2a != null) return a2a;
   const personal = await accounts.personal?.handle(request);
   if (personal != null) return personal;
+  const capabilityShares = await accounts.capabilityShares?.handle(request);
+  if (capabilityShares != null) return capabilityShares;
   const authentication = await accounts.auth?.handle(request);
   if (authentication != null) return authentication;
   if (!/^\/api\/admin\/v1(?:\/|$)/u.test(url.pathname)) {
@@ -2147,7 +2170,7 @@ async function routeRequest(
     return jsonResponse(200, admin.listDiscoveredConversations());
   }
   if (request.method === "GET" && path === "/api/admin/v1/installations") {
-    return jsonResponse(200, admin.listInstallations().map((item) => admin.installationSharedMcpView(item)));
+    return jsonResponse(200, await Promise.all(admin.listInstallations().map((item) => admin.installationView(item))));
   }
   if (
     request.method === "GET" &&
@@ -2397,7 +2420,33 @@ async function routeRequest(
       expectedRevision: body.expectedRevision,
       ...(body.acknowledged === undefined ? {} : { acknowledged: body.acknowledged }),
     });
-    return jsonResponse(200, admin.installationSharedMcpView(updated));
+    return jsonResponse(200, await admin.installationView(updated));
+  }
+  const installationGroupSharing = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/group-sharing$/u,
+  );
+  if (installationGroupSharing !== null && request.method === "PUT") {
+    const body = z.object({
+      mode: z.string(),
+      sourceAccountId: z.string().nullable().optional(),
+      pluginIds: z.array(z.string()).optional(),
+      expectedRevision: z.number(),
+      acknowledged: z.array(z.string()).optional(),
+    }).parse(await requestBody(request));
+    const updated = await admin.setInstallationGroupSharing(decodeURIComponent(installationGroupSharing[1]!), {
+      mode: body.mode,
+      ...(body.sourceAccountId === undefined ? {} : { sourceAccountId: body.sourceAccountId }),
+      ...(body.pluginIds === undefined ? {} : { pluginIds: body.pluginIds }),
+      expectedRevision: body.expectedRevision,
+      ...(body.acknowledged === undefined ? {} : { acknowledged: body.acknowledged }),
+    });
+    return jsonResponse(200, await admin.installationView(updated));
+  }
+  const installationGroupSharingCandidates = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/group-sharing\/candidates$/u,
+  );
+  if (installationGroupSharingCandidates !== null && request.method === "GET") {
+    return jsonResponse(200, { candidates: await admin.groupSharingCandidates(decodeURIComponent(installationGroupSharingCandidates[1]!)) });
   }
   const knowledgeMatch = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/knowledge$/u,
