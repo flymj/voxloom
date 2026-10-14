@@ -141,7 +141,16 @@ const sharedMcpMessages = Object.freeze({
   shared_mcp_upstream_unavailable: "无法读取该服务当前的工具列表，请稍后重试。",
   shared_mcp_tool_unknown: "所选工具已不在该服务的工具列表中，请重新读取工具。",
   shared_mcp_tool_not_read_only: "只能共享只读工具；所选工具不是只读。",
+  shared_mcp_tool_not_write: "所选工具不是可在群内确认后执行的写工具。",
+  shared_mcp_server_read_only: "该服务为只读，需先在「MCP 服务」中开启写入，才能共享其写工具。",
   shared_mcp_direct_conversation: "单聊不能启用群共享工具。",
+  group_share_invalid: "群共享设置无效，请重新选择共享方式。",
+  group_share_source_invalid: "来源账号无效或已停用，请重新选择。",
+  group_share_source_must_be_host: "账号自己的会话只能共享本人的能力。",
+  group_share_plugin_not_installed: "所选插件未被来源账号安装，请刷新后重选。",
+  group_share_direct_conversation: "单聊不能启用群共享。",
+  group_share_provider_unsupported: "仅钉钉群会话支持群共享。",
+  group_share_unavailable: "当前环境无法解析共享的来源账号，不能启用群共享。",
   shared_mcp_provider_unsupported: "仅钉钉群会话支持群共享工具。",
 });
 function sharedMcpError(status: number, payload: unknown): ApiError | null {

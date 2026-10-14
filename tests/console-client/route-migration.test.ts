@@ -12,7 +12,7 @@ const mappings = [
   ["library", "resources/libraries", "知识库"], ["knowledge", "resources/conversation-knowledge", "群知识"],
   ["connections", "resources/connections", "入站连接"], ["installations", "resources/destinations", "Agent 会话"],
   ["robots", "personal/delivery-robots", "推送机器人"], ["workspaces", "resources/repositories", "代码仓库"],
-  ["targets", "personal/machines", "执行机器"], ["extensions", "resources/skills", "技能"], ["personalMcp", "resources/mcp", "我的 MCP"],
+  ["targets", "personal/machines", "执行机器"], ["capabilityShares", "personal/capability-shares", "我的能力被共享到"], ["extensions", "resources/skills", "技能"], ["personalMcp", "resources/mcp", "我的 MCP"],
   ["settings", "resources/models", "模型与运行"],
   ["accounts", "platform/accounts", "帐号管理"], ["groups", "platform/user-groups", "用户组"], ["provisions", "platform/shared-resources", "共享资源"],
 ] as const;

@@ -148,7 +148,14 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       dialog.append(section);
       const conversation = conversations.find(c => c.connectionId === saved.connectionId && c.conversationId === saved.conversationId);
       const shared = createSharedMcpSection({ item: saved, conversation, request: (path, init) => ctx.request(path, init as never), writable, isCurrent: () => current() && e === epoch,
-        onSaved: async () => { close(); await load(); if (current()) message.textContent = "群共享工具已保存。"; } });
+        onSaved: async (_saved, kind) => {
+          close(); await load();
+          if (!current()) return;
+          message.textContent = kind === "mode" ? "群共享方式已保存。" : "群共享设置已保存。";
+          // A new mode usually needs a second step (picking MCP tools), so keep the editor within reach.
+          const next = kind === "mode" ? rows.find(row => row.installationId === saved.installationId) : undefined;
+          if (next && next.groupShareMode === "mcp") void edit(next);
+        } });
       if (shared) dialog.append(shared);
     }
     // Esc must not discard a draft or abandon an in-flight write silently.

@@ -16,12 +16,16 @@ export function parseSharedMcp(value: unknown): SharedMcpEntry[] {
   }
   return out;
 }
+export type GroupShareMode = "none" | "mcp" | "account";
+export type SharingStatus = "active" | "inactive_source_disabled" | "inactive_no_plugins" | "withdrawn" | "none";
+export const SHARING_STATUS_LABELS: Record<SharingStatus, string> = { active: "生效", inactive_source_disabled: "来源账号已停用", inactive_no_plugins: "未选择插件", withdrawn: "已被来源账号撤回", none: "未共享" };
 export interface Installation {
   installationId: string; provider: string; connectionId: string; conversationId: string; agentId: string;
   state: "active" | "paused" | "unbound_retained"; enabled: boolean; revision: number;
   agentRevisionPolicy: "follow_latest" | "pinned"; pinnedAgentRevision: number | null;
   repositoryBindings?: RepositoryBinding[]; codingWorkspaceId: string | null; dreamTimeOverride: string | null;
   replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccessEnabled: boolean; sharedMcp?: SharedMcpEntry[];
+  groupShareMode?: GroupShareMode; shareSourceAccountId?: string | null; shareSourceDisplayName?: string | null; sharedPluginIds?: string[]; sharingStatus?: SharingStatus;
 }
 export interface Agent { agentId: string; kind: string; enabled: boolean; displayName: string; revision: number; knowloomKbs: string[] }
 export interface KbCatalogEntry { kbId: string; name: string; queryable: boolean }
