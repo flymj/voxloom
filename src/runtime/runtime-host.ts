@@ -15,6 +15,7 @@ import {
   sessionManager,
 } from "@aerie/agent-core";
 
+import { assertPlatformModelsReady } from "../config/platform-model-sync.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { provisionModelProviderConnection } from "../accounts/provision-connection.ts";
 import { sealShellSecrets, unsealShellSecrets } from "../config/shell-secrets.ts";
@@ -848,6 +849,7 @@ export class RuntimeHost implements CodingRuntimePort {
         if (handle.context.experience !== "none" || handle.context.memoryTools !== "disabled") {
           throw new Error("Runtime does not enforce host memory isolation; agent-core 0.1.8 or later is required");
         }
+        if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1") await assertPlatformModelsReady(options.paths.root);
         const advertised = await host.#dispatchResult("runtime.coding.capabilities", {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
@@ -2720,6 +2722,10 @@ export class RuntimeHost implements CodingRuntimePort {
     params: Record<string, unknown>,
     options?: inProcess.InProcessDispatchOptions,
   ): Promise<RpcResponse> {
+    if (process.env.VOXLOOM_ACCOUNT_WORKER !== "1" &&
+      (method.startsWith("runtime.model.") || ["runtime.coding.submit_run", "runtime.coding.resolve_intent", "runtime.coding.reply_question", "runtime.coding.resume_run"].includes(method))) {
+      await assertPlatformModelsReady(this.#paths.root);
+    }
     return await this.#handle.dispatch(method, params, options);
   }
 
