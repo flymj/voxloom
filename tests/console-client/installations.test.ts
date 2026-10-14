@@ -311,7 +311,7 @@ test("binding editor uses the visible-KB picker and keeps the Agent PATCH payloa
   try {
     await h.page.refresh(); await newBinding(h);
     const boxes = h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
-    expect(boxes.map((b: TestNode) => b.value)).toEqual(["kb1", "p:k/kb9"]); expect(boxes[0]!.checked).toBe(true); expect(h.page.node.textContent).toContain("共享 · Platform");
+    expect(boxes.map((b: TestNode) => b.value)).toEqual(["kb1", "p:k/kb9"]); expect(boxes[0]!.checked).toBe(true); expect(h.page.node.textContent).toContain("平台共享"); expect((boxes[1]!.parentNode as TestNode & { title: string }).title).toContain("共享 · Platform");
     boxes[1]!.checked = true; boxes[1]!.dispatch("change"); expect(h.page.isDirty()).toBe(true);
     h.button("保存绑定").click(); await flush();
     expect(writes(h)[0]).toEqual({ path: "/agents/a1", options: { method: "PATCH", body: { expectedRevision: 9, knowloomKbs: ["kb1", "p:k/kb9"] } } });

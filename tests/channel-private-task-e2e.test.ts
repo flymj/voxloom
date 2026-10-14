@@ -6,7 +6,7 @@ import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-built
 // the upstream model behind the real LLM proxy, the provider action driver and the identity table.
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
@@ -92,7 +92,9 @@ async function harness(scripts: Record<string, Step[]>) {
     execution: { paths, executor: { link: () => server, boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) },
   });
   cleanups.push(() => service.close());
-  const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
+  const linkDir = tmp("exe-link-");
+  // macOS temporary directories inherit the parent group; use the configured link group.
+  chownSync(linkDir, process.getuid!(), GID); chmodSync(linkDir, 0o750);
   const executorRoot = tmp("exe-root-"); chmodSync(executorRoot, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, `${SECRET}\n`, { mode: 0o600 });
   server = await startPersonalExecutorLink({
@@ -232,7 +234,8 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     await h.settle(() => results("d-dave").length >= 2 && results("d-carol").length >= 2);
     expect(results("d-dave").join("\n")).toContain("15 分钟");
     expect(results("d-dave").join("\n")).toContain("恢复原请求");
-    expect(results("d-carol").join("\n")).toContain("尚未开放");
+    expect(results("d-carol").join("\n")).toContain("尚未获得钉钉任务权限");
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-carol")).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed", requestId: null });
     expect(h.taskIds().length).toBe(tasksBefore);
     expect(results("d-dave").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ state: "settled", outcome: "pending_binding" });

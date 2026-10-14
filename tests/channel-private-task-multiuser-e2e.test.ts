@@ -6,7 +6,7 @@ import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugi
 // (VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK), so this proves routing and logical isolation, NOT OS-level isolation.
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
@@ -110,7 +110,9 @@ async function buildHarness() {
   });
   cleanups.push(() => service.close());
   const startExecutor = async (userId: string) => {
-    const linkDir = tmp("mu-link-"); chmodSync(linkDir, 0o750);
+    const linkDir = tmp("mu-link-");
+    // macOS temporary directories inherit the parent group; use the configured link group.
+    chownSync(linkDir, process.getuid!(), GID); chmodSync(linkDir, 0o750);
     const executorRoot = tmp("mu-root-"); chmodSync(executorRoot, 0o700);
     const secretFile = join(tmp("mu-sec-"), "secret"); writeFileSync(secretFile, `secret-for-${userId}-0123456789abcdef\n`, { mode: 0o600 });
     const server = await startPersonalExecutorLink({ config: { linkDir, linkGroupGid: GID, secretFile }, callbacks: service.executorCallbacks()!, platformRoot: root, principal: `agent-executor:${userId}` });
@@ -401,9 +403,11 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
     h.settings.channelTaskAccess = "allowlist";
     const tasks = h.allTasks().length, before = toGroup().length;
     h.say("A", "M-A-LATE hello");
-    await h.settle(() => toGroup().slice(before).some((t) => t.includes("多人使用尚未开放")));
+    await h.settle(() => toGroup().slice(before).some((t) => t.includes("尚未获得钉钉任务权限")));
     await h.quiet(6);
     expect(h.allTasks().length).toBe(tasks);
+    expect(h.intakes().filter((r) => r.reason === "sender_not_allowed")).toHaveLength(1);
+    expect(h.intakes().find((r) => r.reason === "sender_not_allowed")).toMatchObject({ state: "settled", outcome: "rejected", requestId: null });
     expect(h.settings.channelTaskUsers).toEqual([]);
     h.settings.channelTaskAccess = "bound_users";
   }, 120_000);

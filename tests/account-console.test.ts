@@ -16,6 +16,8 @@ async function fixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-account-console-"));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
+  mkdirSync(paths.root, { recursive: true });
+  writeFileSync(join(paths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" }));
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const accounts = registry.accounts();
@@ -382,7 +384,7 @@ test("user-added KB MCP sources are account-owned in the worker and absent from 
   expect(rootView.status).toBe(404);
 });
 
-test("visible knowledge is served by the account worker and absent from the root console", async () => {
+test("visible knowledge is served in both authenticated account and operator scopes", async () => {
   const f = await fixture();
   const own = await f.call(f.alice, "/knowledge/visible");
   expect(own.status).toBe(200);
@@ -390,5 +392,9 @@ test("visible knowledge is served by the account worker and absent from the root
   expect(body.kbs).toEqual([]);
   expect(Array.isArray(body.sources)).toBe(true);
   const rootView = await fetch(f.parent.origin + "/api/admin/v1/knowledge/visible", { headers: { authorization: `Bearer ${f.parent.token}` } });
-  expect(rootView.status).toBe(404);
+  expect(rootView.status).toBe(200);
+  const rootBody = await rootView.json() as { kbs: unknown[]; sources: unknown[] };
+  expect(rootBody.kbs).toEqual([]);
+  expect(Array.isArray(rootBody.sources)).toBe(true);
+  expect((await fetch(f.parent.origin + "/api/admin/v1/knowledge/visible")).status).toBe(401);
 });

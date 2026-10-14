@@ -229,13 +229,15 @@ test.each(["connection", "binding"])("session reset scrubs %s draft and fences l
   expect(h.location.hash).toBe(route + "/edit"); expect(h.calls.length).toBe(before); expect(h.root.textContent).not.toContain("Old connection"); expect(h.root.querySelectorAll("dialog")).toHaveLength(0);
 });
 
-test("an operator following an Agent workspace link lands on the grant catalog and never reads workspace data", async () => {
+test("an operator following an Agent workspace link opens its configuration without participant workspace reads", async () => {
   const h = await harness({ hash: route, stored: { "voxloom.console.token": "fixture-operator" }, transport: (path) =>
     path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : path.includes("/agent-catalog") ? Promise.resolve(Response.json({ agents: [] })) : path.endsWith("/groups") ? Promise.resolve(Response.json([])) : undefined });
   h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
   h.location.hash = route; await tick(); await tick(); await tick();
-  expect(h.location.hash).toBe("#access/agents");
-  expect(h.root.querySelectorAll("*").some(node => node.getAttribute?.("data-feature") === "accessAgents")).toBe(true);
+  expect(h.location.hash).toBe(route + "/edit");
+  expect(h.byId("field-displayName").value).toBe(agent.displayName);
+  expect(h.button("保存配置")).toBeTruthy();
+  expect(h.root.querySelectorAll("*").some(node => node.getAttribute?.("data-feature") === "agentWorkspace")).toBe(false);
   expect(h.calls.some(c => /\/(installations|channels|workspaces)(\?|$)/.test(c.path))).toBe(false);
   expect(h.calls.filter(c => c.init.method && c.init.method !== "GET" && !c.path.endsWith("/logout"))).toEqual([]);
 });
