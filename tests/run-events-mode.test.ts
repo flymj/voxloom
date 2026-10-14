@@ -213,13 +213,13 @@ test("coordinator: a running task publishes when the log grows and the status do
   const f = fixture({ status: () => "running", sinkAvailable: () => true, drained: () => true });
   const id = f.submit("hello");
   await f.coordinator.tick();
-  expect(f.ledger.streamRecord(id)?.targetVersion).toBe(0);
+  expect(f.ledger.streamRecord(id)?.targetVersion).toBe(1);
   await f.sinkFor(TASK).accept({ source: [{ taskId: TASK, runRound: 1, sourceSeq: 1 }], events: [{ kind: "stage", code: "tool_batch" }] });
   await f.coordinator.tick();
-  expect(f.ledger.streamRecord(id)).toMatchObject({ mode: "streaming", targetVersion: 1, terminalVersion: null });
-  expect(f.queuedSteps().at(-1)?.detail).toMatchObject({ kind: "body", mode: "streaming", stream_version: 1 });
+  expect(f.ledger.streamRecord(id)).toMatchObject({ mode: "streaming", targetVersion: 2, terminalVersion: null });
+  expect(f.queuedSteps().at(-1)?.detail).toMatchObject({ kind: "body", mode: "streaming", stream_version: 2 });
   await f.coordinator.tick();
-  expect(f.ledger.streamRecord(id)?.targetVersion).toBe(1);
+  expect(f.ledger.streamRecord(id)?.targetVersion).toBe(2);
   f.close();
 });
 
