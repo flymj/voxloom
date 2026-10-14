@@ -17,7 +17,14 @@ export type SharedMcpErrorCode =
   | "shared_mcp_tool_not_write"
   | "shared_mcp_server_read_only"
   | "shared_mcp_direct_conversation"
-  | "shared_mcp_provider_unsupported";
+  | "shared_mcp_provider_unsupported"
+  | "group_share_invalid"
+  | "group_share_source_invalid"
+  | "group_share_source_must_be_host"
+  | "group_share_plugin_not_installed"
+  | "group_share_direct_conversation"
+  | "group_share_provider_unsupported"
+  | "group_share_unavailable";
 
 export class SharedMcpError extends Error {
   readonly status = 400;

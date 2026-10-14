@@ -983,7 +983,13 @@ export class AppHost {
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         paths,
-        sharedMcp: { host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations: sharedMcpConfirmations! },
+        sharedMcp: {
+          host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations: sharedMcpConfirmations!,
+          // A worker's own tenant is its process scope (a share source equal to it is that scope); the root names source accounts.
+          ...(options.accountWorker === true && workerAccountId !== undefined && workerAccountId !== ""
+            ? { localAccountId: workerAccountId, hostLabel: "群所有者" }
+            : { hostLabel: "平台", hostLabelFor: (accountId: string) => registry.accounts().getUser(accountId)?.displayName ?? null }),
+        },
         ...(channelLedger === null ? {} : {
           privateTaskIntake: { port: createLedgerIntakePort(channelLedger, input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root)), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
         }),

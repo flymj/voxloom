@@ -178,7 +178,8 @@ function setup() {
   writeSettings(paths, { mcpServers: [server()] });
   const bound = f.bind("conv", "Assistant", "Answer", { conversationKind: "group" });
   const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "submit", access: "write" }], fingerprint: sharedMcpFingerprint(server()), confirmedAt: 1 };
-  const installation = f.registry.setInstallationSharedMcp(bound.installationId, [entry], bound.revision);
+  const sharing = f.registry.setInstallationGroupSharing(bound.installationId, { mode: "mcp", sourceAccountId: null, pluginIds: [] }, bound.revision, "operator");
+  const installation = f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
   Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: "public_read" }) });
   let closes = 0;
   const host = {

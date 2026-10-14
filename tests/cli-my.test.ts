@@ -450,3 +450,32 @@ test("CLI and Console hit the same server CAS: a Console save makes the CLI's st
   expect(deleted.stdout).toContain("已删除团队");
   expect(JSON.parse((await my(["team", "list"], { json: true })).stdout)).toEqual([]);
 });
+
+test("capability-shares list shows the groups borrowing my capabilities and withdraw revokes them", async () => {
+  const { f, my, login } = await cli();
+  await login();
+  const alice = f.alice.user.userId;
+  const agent = f.registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  f.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "销售群", seenAt: 1 });
+  const bound = f.registry.bindGroup("c1", "g1", agent.agentId, null);
+  expect((await my(["capability-shares", "list"])).stdout).toContain("没有群");
+  f.registry.setInstallationGroupSharing(bound.installationId, { mode: "account", sourceAccountId: alice, pluginIds: ["a1"] }, bound.revision, "operator");
+  const listed = await my(["capability-shares", "list"]);
+  expect(listed.code).toBe(0);
+  expect(listed.stdout).toContain("销售群");
+  expect(listed.stdout).toContain("a1");
+  const json = await my(["capability-shares", "list"], { json: true });
+  expect(JSON.parse(json.stdout)[0]).toMatchObject({ installationId: bound.installationId, mode: "account", pluginIds: ["a1"] });
+  const withdrawn = await my(["capability-shares", "withdraw", "--installation", bound.installationId]);
+  expect(withdrawn.code).toBe(0);
+  expect(f.registry.getInstallation(bound.installationId)).toMatchObject({ groupShareMode: "none", shareSourceAccountId: null });
+  expect(f.registry.latestGroupSharingChange(bound.installationId)!.by).toBe("source_withdrawn");
+  expect((await my(["capability-shares", "list"])).stdout).toContain("没有群");
+  const again = await my(["capability-shares", "withdraw", "--installation", bound.installationId]);
+  expect(again.code).toBe(2);
+  expect(again.stderr).toMatch(/Not found/u);
+  const bogus = await my(["capability-shares", "bogus"]);
+  expect(bogus.code).not.toBe(0);
+  expect(bogus.stderr).toContain("用法");
+});
