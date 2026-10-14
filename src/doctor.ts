@@ -511,6 +511,7 @@ export function inspectCodingProtocolRelease(
           (installation.provider === "feishu" ||
             installation.provider === "pzone" ||
             installation.provider === "chat" ||
+            installation.provider === "board" ||
             effectiveStreamingCardTemplateId(connection) !== null);
         if (!presentationReady) providerPresentationViolationCount += 1;
       }
@@ -844,6 +845,7 @@ function collectConnectionReadiness(
     }
     if (
       connection.provider !== "pzone" &&
+      connection.provider !== "board" &&
       effectiveStreamingCardTemplateId(connection) === null
     ) {
       issues.push(

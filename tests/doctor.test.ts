@@ -27,6 +27,7 @@ import { CodingTaskService } from "../src/coding/task-service.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { BoardChannelService } from "../src/channels/board/adapter.ts";
 
 const roots: string[] = [];
 
@@ -340,6 +341,33 @@ test("coding release readiness keeps feishu presentation ready without a card te
       inspectCodingProtocolRelease(value.paths, value.registry)
         .providerPresentationViolationCount,
     ).toBe(0);
+  } finally {
+    value.registry.close();
+  }
+});
+
+test("doctor accepts an internal board without an external card template", () => {
+  const value = fixture();
+  try {
+    const boards = new BoardChannelService(value);
+    const board = boards.createBoard({ displayName: "Operations" });
+    expect(value.registry.getConnection(board.boardId)?.streamingCardTemplateId).toBeNull();
+    expect(inspectConnectionReadiness(value.registry, value.credentials).ok).toBe(true);
+  } finally {
+    value.registry.close();
+  }
+});
+
+test("coding release accepts internal board presentation but rejects a disabled connection", () => {
+  const value = fixture();
+  try {
+    const boards = new BoardChannelService(value);
+    const board = boards.createBoard({ displayName: "Operations" });
+    const agent = value.registry.createAgent({ displayName: "Operator", modelId: "m" });
+    boards.bindAgent({ boardId: board.boardId, agentId: agent.agentId, expectedRevision: null });
+    expect(inspectCodingProtocolRelease(value.paths, value.registry).providerPresentationCapability).toBe("verified");
+    value.registry.setConnectionEnabled(board.boardId, false, board.revision);
+    expect(inspectCodingProtocolRelease(value.paths, value.registry).providerPresentationViolationCount).toBe(1);
   } finally {
     value.registry.close();
   }
