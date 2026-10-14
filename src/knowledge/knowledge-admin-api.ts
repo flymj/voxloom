@@ -1,3 +1,4 @@
+import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
 import { join } from "node:path";
 
 import { z } from "zod";
@@ -54,7 +55,7 @@ export async function handleKnowledgeAdminRequest(
 
   if (request.method === "GET" && path === "/api/admin/v1/provisions") {
     const counts = options.provisioner.distributedCounts();
-    return json(200, presentProvisions(readProvisionsRoot(options.provisionsRoot), (id) => counts.get(id) ?? 0));
+    return json(200, { ...presentProvisions(readProvisionsRoot(options.provisionsRoot), (id) => counts.get(id) ?? 0), modelSync: await syncPlatformModels({root:options.provisionsRoot,references:readPlatformModelReferences(options.provisionsRoot)}) });
   }
 
   const upsert = path.match(/^\/api\/admin\/v1\/provisions\/knowledge\/([^/]+)$/u);
@@ -94,7 +95,7 @@ export async function handleKnowledgeAdminRequest(
     });
     if (!("payload" in result)) return json(result.status, result.failure);
     options.onChanged();
-    return json(200, presentProvisions(result.payload, (id) => options.provisioner.distributedCounts().get(id) ?? 0));
+    return json(200, { ...presentProvisions(result.payload, (id) => options.provisioner.distributedCounts().get(id) ?? 0), modelSync: readPlatformModelSyncStatus(options.provisionsRoot) });
   }
 
   const remove = path.match(/^\/api\/admin\/v1\/provisions\/knowledge\/([^/]+)\/delete$/u);
@@ -109,7 +110,7 @@ export async function handleKnowledgeAdminRequest(
     });
     if (!("payload" in result)) return json(result.status, result.failure);
     options.onChanged();
-    return json(200, presentProvisions(result.payload, (id) => options.provisioner.distributedCounts().get(id) ?? 0));
+    return json(200, { ...presentProvisions(result.payload, (id) => options.provisioner.distributedCounts().get(id) ?? 0), modelSync: readPlatformModelSyncStatus(options.provisionsRoot) });
   }
 
   if (request.method === "GET" && path === "/api/admin/v1/knowledge/catalog") {

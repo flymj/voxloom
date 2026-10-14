@@ -1,3 +1,4 @@
+import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
 import { timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -1862,7 +1863,7 @@ async function routeRequest(
     }
   }
   if (request.method === "GET" && path === "/api/admin/v1/provisions") {
-    return jsonResponse(200, presentProvisions(readProvisionsRoot(provisionsRoot)));
+    return jsonResponse(200, { ...presentProvisions(readProvisionsRoot(provisionsRoot)), modelSync: await syncPlatformModels({root:provisionsRoot,references:readPlatformModelReferences(provisionsRoot)}) });
   }
   if (request.method === "POST" && path === "/api/admin/v1/provisions/providers") {
     const body = provisionProviderSchema.parse(await requestBody(request));
@@ -1905,7 +1906,7 @@ async function routeRequest(
       }
     });
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
-    return jsonResponse(200, presentProvisions(result.payload));
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }
   const provisionShare = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/share$/u);
   if (provisionShare !== null && request.method === "POST") {
@@ -1951,7 +1952,7 @@ async function routeRequest(
       }
     });
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
-    return jsonResponse(200, presentProvisions(result.payload));
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }
   if (request.method === "POST" && path === "/api/admin/v1/provisions/channels") {
     const body = provisionChannelSchema.parse(await requestBody(request));
@@ -1989,7 +1990,7 @@ async function routeRequest(
       }
     });
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
-    return jsonResponse(200, presentProvisions(result.payload));
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }
   const provisionProviderDelete = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/delete$/u);
   if (provisionProviderDelete !== null && request.method === "POST") {
@@ -1999,7 +2000,7 @@ async function routeRequest(
       payload: withoutProviderProvision(current, providerId),
     }));
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
-    return jsonResponse(200, presentProvisions(result.payload));
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }
   const provisionChannelDelete = path.match(/^\/api\/admin\/v1\/provisions\/channels\/([^/]+)\/delete$/u);
   if (provisionChannelDelete !== null && request.method === "POST") {
@@ -2009,7 +2010,7 @@ async function routeRequest(
       payload: withoutChannelProvision(current, key),
     }));
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
-    return jsonResponse(200, presentProvisions(result.payload));
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }
   if (request.method === "GET" && path === "/api/admin/v1/knowloom/status") {
     return jsonResponse(200, await admin.knowloomStatus());
@@ -2091,6 +2092,11 @@ async function routeRequest(
       ...config,
       ...(Object.keys(reasoningProfiles).length > 0 ? { reasoningProfiles } : {}),
     });
+  }
+  if (!accountWorker && readPlatformModelSyncStatus(provisionsRoot).state !== "unmanaged" &&
+    ((request.method === "PUT" && path.startsWith("/api/admin/v1/models/")) ||
+     (request.method === "POST" && /^\/api\/admin\/v1\/models\/.+\/(delete|import)$/u.test(path)))) {
+    return jsonResponse(409, {code:"platform_models_managed_by_provisions",message:"请在平台模型供给中管理。"});
   }
   const providerRoute = path.match(
     /^\/api\/admin\/v1\/models\/providers\/([^/]+)$/u,
