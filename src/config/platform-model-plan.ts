@@ -1,0 +1,83 @@
+import { createHash } from "node:crypto";
+import { canonicalDigest } from "../coding/canonical-digest.ts";
+import type { VoxLoomProvisions } from "./provisions.ts";
+
+export interface ModelReference { modelId: string; kind: "agent" | "queued_attempt" | "session"; id: string }
+export interface PlatformModelBinding { modelId: string; providerId: string; upstreamModel: string; entry: Record<string, unknown> }
+export interface PlatformModelPlan {
+  sourceDigest: string;
+  providerIds: string[];
+  registerProviders: Array<{ providerId: string; label: string; models: string[]; sharedModels: string[] }>;
+  bindings: PlatformModelBinding[];
+  removeProviderIds: string[];
+  removeModelIds: string[];
+  sharedModels: Record<string, string[]>;
+  references: ModelReference[];
+}
+const metadataKeys = new Set(["provider", "model", "upstream_model", "label", "api_format", "api_format_source", "capabilities", "capability_source", "capability_checks", "purpose", "compatibility", "compatibility_source", "reasoning_profile", "reasoning_profile_source", "context_window", "max_output_tokens", "default_temperature", "default_max_tokens", "data_policy", "tool_policy", "vision", "supports_vision", "coding_ready"]);
+const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+const text = (v: unknown) => typeof v === "string" ? v : "";
+const own = (v: Record<string, unknown>, k: string) => Object.hasOwn(v, k) ? v[k] : undefined;
+function safeMetadata(raw: Record<string, unknown>): Record<string, unknown> {
+  // Refuse unknown metadata rather than silently dropping an existing capability.
+  if (Object.keys(raw).some(key => !metadataKeys.has(key))) throw new Error("platform_model_metadata_unsupported");
+  // Secret fields are never part of a public migration preview.
+  const clean = (v: unknown): unknown => Array.isArray(v) ? v.map(clean) : v !== null && typeof v === "object"
+    ? Object.fromEntries(Object.entries(v).filter(([k]) => !/api.?key|token|secret|password|authorization|credential|base.?url/i.test(k)).map(([k, x]) => [k, clean(x)])) : v;
+  return Object.fromEntries(Object.entries(raw).filter(([k]) => metadataKeys.has(k)).map(([k, v]) => [k, clean(v)]));
+}
+function newModelId(provider: string, model: string): string {
+  const candidate = `${provider}:${model}`;
+  return /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(candidate) ? candidate
+    : `platform-model-${createHash("sha256").update(JSON.stringify([provider, model])).digest("hex")}`;
+}
+export function planPlatformModels(input: { snapshot: Record<string, unknown>; provisions: VoxLoomProvisions; references: ModelReference[] }): PlatformModelPlan {
+  const providers = record(input.snapshot.providers), catalog = record(input.snapshot.catalog);
+  const references = structuredClone(input.references).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const neededProviders = new Set<string>();
+  for (const ref of references) {
+    const raw = own(catalog, ref.modelId);
+    if (raw === undefined) throw new Error("platform_model_reference_missing");
+    const provider = text(record(raw).provider);
+    if (!provider || own(providers, provider) === undefined) throw new Error("platform_model_provider_missing");
+    neededProviders.add(provider);
+  }
+  const registered = new Map(input.provisions.providers.map(p => [p.providerId, p]));
+  const registerProviders: PlatformModelPlan["registerProviders"] = [];
+  for (const id of [...neededProviders].sort()) {
+    if (registered.has(id)) continue;
+    const models = [...new Set(Object.values(catalog).flatMap(raw => {
+      const m = record(raw); const upstream = text(m.model) || text(m.upstream_model);
+      return m.provider === id && upstream ? [upstream] : [];
+    }))].sort();
+    registerProviders.push({ providerId: id, label: text(record(own(providers, id)).label) || id, models, sharedModels: [] });
+  }
+  const entries = [...input.provisions.providers, ...registerProviders];
+  const providerIds = entries.map(p => p.providerId).sort();
+  const bindings: PlatformModelBinding[] = [];
+  for (const [modelId, raw] of Object.entries(catalog)) {
+    const m = record(raw), providerId = text(m.provider), upstreamModel = text(m.model) || text(m.upstream_model);
+    if (!entries.some(p => p.providerId === providerId && p.models.includes(upstreamModel))) continue;
+    if (own(providers, providerId) === undefined) throw new Error("platform_model_provider_missing");
+    bindings.push({ modelId, providerId, upstreamModel, entry: safeMetadata(m) });
+  }
+  for (const p of entries) for (const upstreamModel of p.models) {
+    if (bindings.some(b => b.providerId === p.providerId && b.upstreamModel === upstreamModel)) continue;
+    const modelId = newModelId(p.providerId, upstreamModel);
+    if (own(catalog, modelId) !== undefined || bindings.some(b => b.modelId === modelId)) throw new Error("platform_model_id_conflict");
+    bindings.push({ modelId, providerId: p.providerId, upstreamModel, entry: { provider: p.providerId, model: upstreamModel, label: upstreamModel, capabilities: ["text_generation", "streaming", "tool_use"], capability_source: "configured" } });
+  }
+  for (const ref of references) if (!bindings.some(b => b.modelId === ref.modelId)) throw new Error("platform_model_in_use");
+  return {
+    sourceDigest: canonicalDigest({ snapshot: input.snapshot, provisions: input.provisions, references }),
+    providerIds, registerProviders,
+    bindings: bindings.sort((a, b) => a.modelId.localeCompare(b.modelId)),
+    removeProviderIds: Object.keys(providers).filter(id => !providerIds.includes(id)).sort(),
+    removeModelIds: Object.keys(catalog).filter(id => !bindings.some(b => b.modelId === id)).sort(),
+    sharedModels: Object.fromEntries(entries.map(p => [p.providerId, [...p.sharedModels]])),
+    references,
+  };
+}
+export function assertPlatformModelPlanCurrent(plan: PlatformModelPlan, current: PlatformModelPlan): void {
+  if (plan.sourceDigest !== current.sourceDigest) throw new Error("platform_model_plan_stale");
+}
