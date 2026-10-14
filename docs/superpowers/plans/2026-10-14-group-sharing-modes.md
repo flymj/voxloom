@@ -1,6 +1,6 @@
 # 群共享模式实施计划（MCP 写工具 + 群管理员模式）
 
-设计：`docs/superpowers/specs/2026-10-13-group-capability-delegation-design.md`（第二次修订）。基线：`8196ce5`。共五个切片，每个切片单独提交。执行顺序为 S5 → S6 → S7，之后 S8 与 S9 并行（两者文件不重叠）。
+设计：`docs/superpowers/specs/2026-10-13-group-capability-delegation-design.md`（第二次修订，含 2026-10-14 澄清：群共享由 operator 配置，来源账号知情可撤回）。基线：`8196ce5`。共五个切片，每个切片单独提交。执行顺序为 S5 → S6 → S7，之后 S8 与 S9 并行（两者文件不重叠）。
 
 通用规则：
 
@@ -133,130 +133,158 @@
 - audit API 和 CLI。
 - `tests/personal-mcp-confirmation.test.ts` 和 `tests/personal-channel-coordinator.test.ts` 回归通过。
 
-## S7 群共享模式与群管理员配置
+## S7 群共享模式、来源账号与知情撤回（配置面）
+
+> 2026-10-14 澄清后改写：配置由宿主完成（平台安装为 operator），来源账号无需登录确认，但能看到共享并撤回。不新建控制库表。
 
 **文件**：
 
 - `src/domain.ts`
-- `src/storage/registry.ts`：schema 66 升到 67，新增 `group_share_mode TEXT NOT NULL DEFAULT 'none'` 和 `group_admin_account_id TEXT`。迁移时 `shared_mcp_json != '[]'` 的行设为 `mcp`。rebind 和 unbind 清空 admin，mode 改为 `none`
+- `src/storage/registry.ts`
+  - schema 66 → 67，新增列：
+    - `group_share_mode TEXT NOT NULL DEFAULT 'none'`
+    - `share_source_account_id TEXT`
+    - `shared_plugin_ids_json TEXT NOT NULL DEFAULT '[]'`
+  - 迁移时，`shared_mcp_json != '[]'` 的行设为 `mcp`。
+  - rebind、unbind 以及 retained 行的 rebind 一律清空：模式改为 `none`，来源和插件置空，sharedMcp 也清空。
 - `src/admin/admin-service.ts`、`src/admin/console-server.ts`、`src/cli.ts`
-- `src/dispatch/dispatcher.ts`：shared MCP 仅在 mode 为 `mcp` 时生效
-- `src/accounts/personal-tools/control-store.ts`：新表 `group_admin_shares`，user_version +1
-- 新文件 `src/accounts/personal-tools/group-admin-shares.ts`（store 与 service）
-- `src/accounts/personal-tools/http.ts`：`/api/auth/v1/group-admin-shares`
-- CLI `my group-admin`：`src/cli.ts`，以及 my 命令所在的文件
-- 测试：新文件 `tests/group-sharing-config.test.ts`、新文件 `tests/group-admin-shares.test.ts`、`tests/installation-shared-mcp.test.ts`、`tests/dispatcher-shared-mcp.test.ts`、`tests/cli-my.test.ts`、registry 相关测试
+- `src/mcp/shared-mcp.ts`：来源范围的解析
+- `src/dispatch/dispatcher.ts`、`src/dispatch/shared-mcp-run.ts`：只在 mode 为 `mcp` 时挂载，owner 取 `shareSourceAccountId ?? 进程自身范围`
+- `src/mcp/servers-http.ts`：`tools?source=`
+- 新文件 `src/accounts/capability-shares.ts`：来源账号的列表与撤回逻辑，root 侧
+- `src/accounts/personal-tools/http.ts`（或 `/api/auth/v1` 路由所在处）：`capability-shares` 路由
+- CLI `my capability-shares`
+- 测试：新文件 `tests/group-sharing-config.test.ts`、新文件 `tests/capability-shares.test.ts`、`tests/installation-shared-mcp.test.ts`、`tests/dispatcher-shared-mcp.test.ts`、`tests/cli-my.test.ts`，以及 registry 相关测试
 
 **改动**：
 
-1. **`ConversationInstallation` 新字段**：`groupShareMode: "none" | "mcp" | "admin"`、`groupAdminAccountId: string | null`；registry 新增 setter `setInstallationGroupSharing(id, { mode, adminAccountId }, expectedRevision)`。
+1. **字段与写入**
+   - `ConversationInstallation` 新增：`groupShareMode: "none" | "mcp" | "account"`、`shareSourceAccountId: string | null`、`sharedPluginIds: string[]`。
+   - registry 新增 `setInstallationGroupSharing(id, { mode, sourceAccountId, pluginIds }, expectedRevision, by)`：
+     - 写审计 `installation.group_sharing`，内容为 `{ mode, sourceAccountId, pluginIds, by }`；
+     - 来源变化时同时清空 sharedMcp。
 2. **`admin-service.setInstallationGroupSharing`**
-   - 只允许 DingTalk 群。
-   - `mode === "admin"` 时必须提供 `adminAccountId`。
-     - 平台宿主：账号必须已启用，并且在该 connection 的 clientId 上有钉钉绑定。可用账号存储和绑定存储的 port 注入，console 进程由 root 提供；worker 中这个 port 不存在。
+   - 只允许 DingTalk 群（与 shared-mcp 相同的 direct 和 provider 检查）。
+   - 来源账号：
+     - 平台宿主：注入的 `accounts` port 判定账号已启用；
      - 账号宿主：必须等于本 worker 的账号 id。
-   - 错误码：`group_admin_account_invalid`、`group_admin_not_bound`、`group_admin_must_be_host`。
-   - 新增 `GET /api/admin/v1/installations/:id/group-admin-candidates`，平台宿主返回 `[{accountId, displayName}]`。
-3. **HTTP 与 CLI**：`PUT /api/admin/v1/installations/:id/group-sharing`；CLI `installation group-sharing`。
-4. **控制库 `group_admin_shares`**：主键为 `(host_account_id, installation_id)`，字段 `binding_epoch`、`admin_user_id`、`plugin_ids_json`、`confirmed_at`、`revision`。
-   - `GroupAdminShares.put(adminUserId, { hostAccountId, installationId, bindingEpoch, pluginIds, expectedRevision })`：校验 pluginIds 是管理员已安装的插件（`installations.listInstalled`）。
-   - `get(hostAccountId, installationId)`、`revoke(adminUserId, …)`。
-5. **`/api/auth/v1/group-admin-shares`**（root 进程，cookie 会话）
-   - GET：汇总指定给本人的 installation，来源是平台 registry 中 `group_admin_account_id = me` 的行，以及本人 tenant registry 中 mode 为 admin、admin 为本人的行。每条返回 `{hostAccountId, installationId, conversation 显示名, agent, bindingEpoch, mode, sharedPluginIds, status, availablePlugins}`。
-   - PUT 时重新核对：installation 当前确实指定本人、bindingEpoch 一致，并且 `acknowledged` 包含 `group_admin_share`（有新增插件时），否则返回 409 和预览。
-   - DELETE 表示撤销。
-6. **状态函数** `groupAdminShareStatus(installation, share, accountEnabled)`，返回值：
-   - `active`；
-   - `awaiting_admin`：尚无共享；
-   - `stale_binding`：epoch 不一致；
-   - `admin_disabled`；
-   - `no_plugins`。
-
-   宿主侧的 installation 列表附带该状态。宿主进程读不到控制库时为 `unknown`：账号 worker 无法读取 root 控制库，root 需在代理响应中补充；做不到时 worker 显示 `unknown`，并在文档中说明。
-7. **CLI** `my group-admin list|share|revoke`，调用上述 auth API。
+   - `mode === "account"`：要求有来源，并且 pluginIds 非空且都是来源已安装的插件。插件清单由注入的 port 提供，root 读取 `PluginInstallations.listInstalled(X)`。
+   - `mode === "mcp"`：来源可以为 null。
+   - 扩展判定：新来源或新增插件需要 `acknowledged` 包含 `account_share`。预览按设计 4.1 的文本。
+   - 错误码：`group_share_source_invalid`、`group_share_source_must_be_host`、`group_share_plugin_not_installed`、`group_share_direct_conversation`。
+   - worker 中没有 accounts 和 plugins port 时，只允许以本人为来源；插件清单通过 worker 调用 root 的现有 IPC 或代理取得。拿不到时返回 `group_share_unavailable`，并在报告中说明。
+3. **路由**
+   - `PUT /api/admin/v1/installations/:id/group-sharing`。
+   - `GET /api/admin/v1/installations/:id/group-sharing/candidates`：平台宿主返回 `[{ accountId, displayName, plugins: [{ id, label }], mcpServers: [{ serverId, label }] }]`，账号宿主只返回本人。
+   - installation 列表附带上述字段，以及 `sharingStatus`：
+     - `active`
+     - `inactive_source_disabled`
+     - `inactive_no_plugins`
+     - `withdrawn`：最后一次审计的 by 为 `source_withdrawn`，且当前模式为 none
+     - `none`
+4. **MCP 模式的来源范围**
+   - `setInstallationSharedMcp` 的工具校验和 fingerprint 取自来源范围，owner 为 `shareSourceAccountId ?? PLATFORM_OWNER_ACCOUNT_ID`。
+   - `GET mcp/servers/:id/tools?source=X` 只有 operator 可用，worker 拒绝。
+   - dispatcher 的 `currentSharedEntries`、prepare 和 guard 都用同一个 owner，guard 还要校验来源不变。
+   - root 进程的 mount host 用 `scopeOf(X)` 读取 X 的租户 settings 和凭据。
+5. **来源账号的知情与撤回**
+   - `/api/auth/v1/capability-shares`（root，cookie 会话）
+     - GET：平台 registry 中 `share_source_account_id = me` 且 mode 不为 none 的 installation。返回内容：群显示名、Agent、模式、插件，或 MCP 条目（含 access）、最近一次配置的审计（by、时间），以及最近 10 条使用记录：MCP 写审计，或本人名下该 installation 的委托任务，后者在 S8 之后可用，S7 先返回空数组。
+     - `POST capability-shares/:installationId/withdraw`：以当前 revision 调用 `setInstallationGroupSharing(mode none, by "source_withdrawn")`，返回 204。
+   - CLI `my capability-shares list|withdraw --installation ID`。
 
 **测试与验收**：
 
-- 迁移 66→67，已有 sharedMcp 的行设为 `mcp`。
-- mode 和 admin 的 CAS；改绑时清空。
-- 平台宿主只能指定已绑定且已启用的账号；账号宿主只能指定本人。
-- 只有被指定的管理员本人能 PUT 共享；插件必须是本人已安装的。
-- epoch 变化后状态为 stale；撤销生效。
-- 模式为 admin 时，dispatcher 不挂载 sharedMcp。
-- CLI `my group-admin` 和 `installation group-sharing`。
+- 迁移 66→67。
+- 模式、来源、插件的 CAS 与审计。
+- 改绑后全部清空。
+- 平台宿主可指定任一已启用账号；账号宿主只能指定本人。
+- 插件必须已安装。
+- 扩展需要 `account_share`，缩减不需要。
+- 模式为 mcp 且来源为 X 时，工具校验与挂载都走 X 的范围：测试用 X 的租户 settings 加 mock MCP；平台范围的同名服务不会被使用。
+- 更换来源会清空 sharedMcp。
+- 模式为 account 或 none 时 dispatcher 不挂载。
+- capability-shares 列表只含本人作为来源的条目；撤回生效，写审计，列表状态变为 withdrawn。
+- 两组 CLI 命令。
 
-## S8 群管理员模式：运行
+## S8 账号能力共享：运行
 
 **文件**：
 
-- `src/dispatch/private-task-intake.ts`：`SubmitIntakeInput.groupAdmin`
-- `src/dispatch/dispatcher.ts`：mode 为 admin 时附带 groupAdmin，并传给 inspectSender
-- `src/accounts/personal-tools/channel-ledger.ts`：intake 新列 `group_admin_json`，ledger schema +1
-- `src/accounts/channel-sender-context.ts`：groupAdmin 生效时返回管理员共享插件的状态
-- `src/accounts/personal-tools/channel-coordinator.ts`
-- `src/accounts/personal-tools/service.ts`
-- `src/accounts/personal-tools/control-store.ts`、`plugin-snapshots.ts`：`capture` 的 pluginIds 过滤
-- `src/accounts/personal-tools/account-awareness.ts`（或该说明文本所在文件）
-- `src/admin/console-server.ts`：resolveSender 和 admission 的 wiring
-- 测试：新文件 `tests/group-admin-run.test.ts`、`tests/personal-channel-coordinator.test.ts`、`tests/private-task-intake.test.ts`、`tests/plugin-snapshots*.test.ts`（以实际存在的为准）、`tests/personal-executor-routing.test.ts`（只做回归）
+- `src/dispatch/private-task-intake.ts`：`SubmitIntakeInput.capabilitySource`
+- `src/dispatch/dispatcher.ts`：mode 为 account 时附带 capabilitySource，并传给 inspectSender
+- `src/accounts/personal-tools/channel-ledger.ts`：intake 新列 `capability_source_json`，ledger schema +1
+- `src/accounts/channel-sender-context.ts`
+- `src/accounts/personal-tools/channel-coordinator.ts`、`src/accounts/personal-tools/service.ts`
+- `src/accounts/personal-tools/control-store.ts`、`plugin-snapshots.ts`：`capture` 支持 pluginIds 过滤
+- 说明文本所在文件（`account-awareness.ts` 等）
+- `src/admin/console-server.ts`：coordinator 的 wiring，提供 `resolveCapabilitySource`，用于读取平台 registry 复核
+- `src/accounts/capability-shares.ts`：补充委托任务的使用记录
+- 测试：新文件 `tests/account-share-run.test.ts`、`tests/personal-channel-coordinator.test.ts`、`tests/private-task-intake.test.ts`、`tests/plugin-snapshots.test.ts`、`tests/personal-channel-ledger.test.ts`、`tests/capability-shares.test.ts`；回归：`tests/personal-http.test.ts`、`tests/personal-task-flow.test.ts`、`tests/personal-service*.test.ts`
 
 **改动**：
 
-1. **dispatcher**：mode 为 admin 且 `groupAdminAccountId` 存在时，submit 带上 `groupAdmin: { accountId, bindingEpoch }`。
-2. **coordinator 的 `#handle`**：intake 带 groupAdmin 时，先校验：
-   - 宿主不是平台时，accountId 必须等于 hostAccountId；
-   - 控制库中有共享记录，epoch 一致，且 pluginIds 非空；
-   - 管理员账号已启用。
+1. **dispatcher**：mode 为 account 且来源存在时，submit 带上 `capabilitySource: { accountId, pluginIds, bindingEpoch }`。
+2. **coordinator 的 `#handle`**：intake 带 capabilitySource 时，先调用 `resolveCapabilitySource(intake)` 复核：
+   - 平台宿主：重新读取平台 registry 中的 installation，要求模式为 account、来源一致、bindingEpoch 一致，以当前 pluginIds 为准；
+   - 账号宿主：accountId 必须等于 hostAccountId，pluginIds 以 intake 为准；
+   - 来源账号已启用。
 
-   校验失败时回复“本群的群管理员共享当前不可用”，intake 以 rejected 结束。成功时 `who = { userId: admin }`，跳过绑定等待，然后进入 `#proceed`，带上 delegation。
+   复核失败时回复“本群共享的账号能力当前不可用”，intake 以 rejected 结束。复核成功时 `who = { userId: X }`，跳过绑定等待，并以 delegation 进入 `#proceed`。
 3. **`#proceed` 的委托分支**
    - 会话 scope 的 `conversationId` 追加 `#member:<subjectId>`。
-   - 额度：同一 installation 同时最多 2 个委托任务，按 open intake 统计，超出时回复“本群共享任务较多，请稍后再试”。同一发起人已有在跑的任务时，沿用 `#liveTask` 作为追问。
-   - 调用 `admitChannelTask(admin, …, { delegation })`。
-   - 投递按 public 处理：taint 不改投私信，问题和结果都发到群里，并 @发起人。
+   - 额度：每个 installation 同时最多 2 个委托任务（按 open intake 统计）；同一发起人已有任务时作为追问处理。
+   - 调用 `admitChannelTask(X, …, { delegation })`。
+   - 投递按 public 处理：全文发到群，问题在群里 @ 发起人。
+   - X 没有个人执行权时，回复“本群共享账号当前不能运行任务”。
 4. **service**
-   - `admitChannelTask` 接受 `delegation`，经 `#admitAndStart` 写入 `Tracked.delegation`。
-   - `admitRequest` 和 `capture` 带上 `pluginIds` 过滤。
-   - policy 只保留选中插件 provider 的动作，并去掉 approval 为 `caller_exact` 的写动作。
-   - 有 delegation 时关闭：MCP mount、knowledge prepare、machines、agent_self 写操作和 schedules、agent_call。
-   - 指令替换为群管理员说明。
-   - 任务视图带 `delegatedRequester: { displayName, subjectSuffix }`，供「我的任务」显示。
-5. **sender_context**：`inspectSender` 收到 groupAdmin 时，返回 `{ bound: true, personalExecution: <管理员准入>, services: <管理员已共享插件的连接状态> }`，并附说明“群管理员共享”。
+   - 新增 `Tracked.delegation`。
+   - 插件快照和 policy 只保留 pluginIds 中仍已安装的插件，并移除 approval 为 `caller_exact` 的写动作。
+   - 关闭 MCP mount、知识 prepare、machines、agent_self 写操作和 schedules、agent_call。
+   - 替换指令。
+   - 任务视图带上 `delegatedRequester: { displayName, subjectSuffix, installationId }`。
+5. **inspectSender**：带 capabilitySource 时，返回来源账号已共享插件的状态。
+6. **capability-shares 使用记录**：补上来源账号名下该 installation 的最近 10 条委托任务。
 
 **测试与验收**：
 
-- 未绑定和已绑定的群成员，个人能力请求都以管理员身份 admit，requester 保留。
-- 快照中只有选中的插件；需审批的动作不在 policy 中；MCP、知识、machines、自修改、计划任务、子任务都不可用；指令中有群管理员说明。
-- 两个成员各自有独立会话，取消和追问只作用于本人任务。
-- 每群 2 个的并发上限。
-- 共享撤销、epoch 变化、管理员禁用之后，新请求被拒绝。
-- 账号宿主伪造其他管理员时被拒绝。
+- 未绑定和已绑定的成员都以 X 被准入，requester 保留。
+- 快照只含选中且已安装的插件；需审批的动作不出现；MCP、知识、machines、自修改、计划任务、子任务都不可用；指令中有共享账号说明。
+- 成员会话隔离，取消和追问只作用于本人任务。
+- 每群并发上限 2。
+- 撤回、来源停用或改绑之后，新请求被拒绝。
+- 账号宿主伪造其他来源时被拒绝。
+- 平台 installation 已改为别的来源时，以 registry 的当前值为准。
 - 结果全文发到群。
+- X 的任务视图显示发起人。
 - 非委托的既有用例全部回归通过。
 
 ## S9 Console 与文档
 
 **文件**：
 
-- `src/admin/console/client/features/installations/`：模式选择、读写标签、管理员选择、审计列表
-- 个人 Console 的「我管理的群」页面，挂在合适的 personal 路由下
+- `src/admin/console/client/features/installations/`
+- 个人 Console 新页面「我的能力被共享到」，挂在合适的 personal 路由下
 - `src/admin/console/client/core/errors.ts`
 - `src/admin/console/generated.ts`
-- `tests/console-client/*`：installations 和新页面
-- `skills/voxloom-product-guide/references/configuration.md`、`CHANGELOG.md`
+- `tests/console-client/*`
+- `skills/voxloom-product-guide/references/configuration.md`
+- `CHANGELOG.md`
 
 **内容**：
 
 - **会话编辑页「群共享」**
-  - 单选模式：不共享 / 选定 MCP 能力 / 群管理员能力。
-  - MCP 模式：服务和工具多选，每个工具标「读」或「写」；只读服务的写工具禁用并给出提示；写工具需要额外勾选「我已了解写操作风险」，处理 409 时区分两类确认；显示最近写调用记录。
-  - 管理员模式：管理员候选下拉框；账号宿主只显示本人。显示管理员的确认状态和已共享的插件。
-- **「我管理的群」**：列出群、宿主和状态，多选本人的插件，显示预览并确认，可撤销。
-- **文档**：产品指南覆盖两种模式、写确认、审计、额度、CLI，以及“不在本期”的内容；CHANGELOG 增加条目。
+  - 单选模式：不共享 / 选定 MCP 能力 / 账号能力。
+  - 选择来源账号：平台安装列出候选，MCP 模式可选“平台”；账号安装固定为本人。
+  - MCP 模式：服务和工具多选，每个工具标「读」或「写」；只读服务的写工具禁用；写工具需额外勾选「我已了解写操作风险」，并分别处理两类 409；显示写调用记录。
+  - 账号模式：多选来源已安装的插件，显示预览并勾选确认。
+  - 显示状态，包括「已被来源账号撤回」。
+- **「我的能力被共享到」**：列出共享与使用记录，提供撤回按钮。
+- **文档**：产品指南写明 operator 配置、两种模式、写确认、审计与额度、来源账号的知情与撤回、CLI；CHANGELOG 增加条目。
 
 **测试与验收**：
 
-- 客户端测试覆盖：模式切换；读写标签；写工具的二次确认；只读服务的写工具被禁用；管理员候选；「我管理的群」的选择、确认和撤销。
+- 客户端测试覆盖：模式切换、来源选择、读写标签、写工具二次确认、只读服务写工具禁用、插件多选与确认、撤回状态、新页面的列表与撤回。
 - `console:check` 通过。
 - `typecheck:console` 只剩已知的报错。
 
