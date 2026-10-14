@@ -114,11 +114,14 @@ describe("accounts view: effective Agents", () => {
 });
 
 describe("Agent catalog view", () => {
-  test("is read-only and shows each Agent with its owner, state and grant count", async () => {
+  test("shows owner, state and grant count with navigation to platform Agent management", async () => {
     const h = await open("agents", path => path === "/groups/g%2F1" ? detail([row("a1", "文档助手", "o1")]) : undefined);
     const text = h.page.node.textContent;
     for (const part of ["文档助手", "小王", "代码助手", "小李", "已停用"]) expect(text).toContain(part);
-    expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent).filter((t: string) => t !== "重新读取")).toEqual([]);
+    expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["管理平台 Agent", "创建平台 Agent", "重新读取"]);
+    await click(h, "管理平台 Agent");
+    await click(h, "创建平台 Agent");
+    expect(h.navigations).toEqual(["#access/agents/manage", "#agents/new"]);
     const docs = h.page.node.querySelectorAll("tr").find((r: any) => r.textContent.includes("文档助手"));
     expect(docs.textContent).toContain("1 个用户组");
     expect(writes(h)).toEqual([]);

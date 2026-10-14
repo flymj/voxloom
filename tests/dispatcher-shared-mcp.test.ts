@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
@@ -28,7 +28,7 @@ const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers
 
 function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server> } = {}) {
   const f = makeDispatchFixture();
-  const root = mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-")));
   roots.push(root);
   const paths: VoxLoomPaths = resolvePaths(root);
   writeSettings(paths, { mcpServers: [server()] });

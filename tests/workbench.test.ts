@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "voxloom-workbench-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-workbench-")));
   roots.push(root);
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
