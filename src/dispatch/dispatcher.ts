@@ -1,4 +1,5 @@
 import { isPublicReadIntent, needsPersonalCapability, type ChannelIntentCompletion } from "./channel-intent.ts";
+import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
 import { currentSharedEntries, prepareSharedMcpRun, sharedToolsSummary, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
@@ -438,8 +439,66 @@ export class Dispatcher {
     await this.#outboundQueue;
   }
 
+  /** Installation and connection are enabled, the Agent is enabled, and the event came in through the connection's own robot. */
+  #trustedChannelIngress(
+    event: InboxRecord["event"],
+    installation: ConversationInstallation,
+    agent: { enabled: boolean } | null,
+  ): boolean {
+    const connection = this.#registry.getConnection(event.connectionId);
+    return installation.enabled && agent?.enabled === true && connection?.enabled === true
+      && event.recipientClientId === connection.clientId
+      && (event.recipientRobotCode === undefined || event.recipientRobotCode === connection.robotCode);
+  }
+
+  /**
+   * A group member's 「确认/取消 CODE」 for a held shared-MCP write. It must not queue behind the sender's own lane: the run that
+   * asked is occupying that lane while it waits for exactly this reply.
+   */
+  #interceptSharedMcpReply(inbox: InboxRecord, now: number): boolean {
+    const confirmations = this.#sharedMcp?.confirmations;
+    const event = inbox.event;
+    if (confirmations === undefined || event.provider !== "dingtalk" || event.conversationKind !== "group" || event.mentioned !== true
+      || !humanTriggeredEvent(event)) return false;
+    const installation = this.#registry.findInstallation(event.provider, event.connectionId, event.conversationId);
+    if (installation === null || !this.#trustedChannelIngress(event, installation, this.#registry.resolveInstallationAgent(installation))) return false;
+    const decision = confirmations.decideReply({
+      connectionId: event.connectionId, conversationId: event.conversationId, senderId: event.senderId, text: event.text,
+    });
+    if (decision === null) return false;
+    const text = decision === "approved" ? "已确认，继续执行。" : decision === "rejected" ? "已取消该写操作。" : "确认码无效或已过期。";
+    this.#registry.enqueueOutbound({
+      inboxId: `shared-mcp-reply:${inbox.inboxId}`,
+      replyToInboxId: inbox.inboxId,
+      connectionId: event.connectionId,
+      conversationId: event.conversationId,
+      inboundTransportEventId: event.transportEventId,
+      body: { text, format: "text" },
+      availableAt: now,
+    });
+    this.#registry.completeInbox(inbox.inboxId);
+    return true;
+  }
+
+  /** Delivers a shared-write confirmation prompt to the group as a reply to the run's inbox. */
+  sendSharedMcpPrompt(prompt: SharedMcpPrompt): void {
+    const { context } = prompt;
+    const installation = this.#registry.getInstallation(context.installationId);
+    const text = installation === null ? prompt.text : this.#pathPolicy(installation).sanitize(prompt.text);
+    this.#registry.enqueueOutbound({
+      inboxId: `shared-mcp-confirm:${prompt.approvalId}`,
+      replyToInboxId: prompt.runRef,
+      connectionId: context.connectionId,
+      conversationId: context.conversationId,
+      inboundTransportEventId: context.inboundTransportEventId ?? prompt.runRef,
+      body: { text, format: "text" },
+      availableAt: Date.now(),
+    });
+  }
+
   async #dispatchClaimedInbox(inbox: InboxRecord, now: number): Promise<void> {
     try {
+      if (this.#interceptSharedMcpReply(inbox, now)) return;
       await this.#acknowledgeInbox(inbox);
       await this.#enqueueForeground(inbox, now);
     } finally {
@@ -658,11 +717,8 @@ export class Dispatcher {
       }
 
       const channelConversation = this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event);
-      const ingressConnection = channelConversation ? this.#registry.getConnection(event.connectionId) : null;
       const channelAgent = channelConversation ? this.#registry.resolveInstallationAgent(installation) : null;
-      const trustedChannel = channelConversation && installation.enabled && channelAgent?.enabled === true
-        && ingressConnection?.enabled === true && event.recipientClientId === ingressConnection.clientId
-        && (event.recipientRobotCode === undefined || event.recipientRobotCode === ingressConnection.robotCode);
+      const trustedChannel = channelConversation && this.#trustedChannelIngress(event, installation, channelAgent);
       const intentWorkspace = trustedChannel ? this.#workspaces?.open(installation) : undefined;
       const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
       // Identity and available authority precede intent. Read-only requests may still need personal plugins.
@@ -1305,7 +1361,9 @@ export class Dispatcher {
         ) {
           sharedRun = await prepareSharedMcpRun({
             dependency: this.#sharedMcp, paths: this.#paths, installation, entries: sharedEntries,
-            inboxId: inbox.inboxId, senderId: event.senderId, getInstallation: (id) => this.#registry.getInstallation(id),
+            inboxId: inbox.inboxId, senderId: event.senderId,
+            conversation: { connectionId: event.connectionId, conversationId: event.conversationId, senderDisplayName: event.senderDisplayName, inboundTransportEventId: event.transportEventId },
+            getInstallation: (id) => this.#registry.getInstallation(id),
           });
         }
         try {

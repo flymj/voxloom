@@ -19,6 +19,7 @@ import { ChannelSupervisor } from "./channels/supervisor.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
+import { createSharedMcpConfirmationRouter, type SharedMcpConfirmationRouter } from "./dispatch/shared-mcp-confirm.ts";
 import { createMcpMountHost, type McpMountHost } from "./mcp/mount-host.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
 import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
@@ -738,6 +739,7 @@ export class AppHost {
     let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
     let webAccessServer: WebAccessServerHandle | null = null;
     let sharedMcpHost: McpMountHost | null = null;
+    let sharedMcpConfirmations: SharedMcpConfirmationRouter | null = null;
     let knowledgeScopes: RunKnowledgeScopeCoordinator | null = null;
     const bindingChannel = createDingTalkBindingChannel({
       accountWorker: options.accountWorker === true, chatWorker: options.chatWorker === true,
@@ -751,7 +753,24 @@ export class AppHost {
       const credentials = CredentialStore.open(paths.credentialsFile);
       // Group-shared MCP tools resolve against this process's own settings and credentials (a worker's paths are its tenant root);
       // the loopback proxy only starts on the first shared run.
-      sharedMcpHost = createMcpMountHost({ paths, credentials });
+      // Write calls wait on the group confirmation router (its port is the host's only one); the prompt is delivered by the dispatcher.
+      sharedMcpConfirmations = createSharedMcpConfirmationRouter({
+        send: (prompt) => dispatcher?.sendSharedMcpPrompt(prompt),
+        audit: (installationId, detail) => registry.recordSharedMcpWrite(installationId, detail),
+        countApprovedSince: (installationId, since) => registry.countSharedMcpWrites(installationId, { outcome: "approved", since }),
+      });
+      sharedMcpHost = createMcpMountHost({
+        paths, credentials, confirmation: sharedMcpConfirmations.port,
+        // Every line still goes to stdout; upstream results of group-shared writes are also kept in the registry audit.
+        audit: (line) => {
+          console.log(JSON.stringify(line));
+          if (line.tier !== "write" || line.installationId === undefined) return;
+          if (line.outcome !== "ok" && line.outcome !== "upstream_error" && line.outcome !== "budget_exceeded") return;
+          try {
+            registry.recordSharedMcpWrite(line.installationId, { outcome: line.outcome, senderId: line.senderId, serverId: line.serverId, tool: line.tool, inboxId: line.runRef });
+          } catch { /* auditing must never break a call */ }
+        },
+      });
       // Opened before the workbench adapter so its serve-kind account workers can lend it to the private-task IPC. An
       // account worker never opens it: it hands intake up to this process and sends deliveries it is handed.
       if (options.accountWorker !== true) {
@@ -964,7 +983,7 @@ export class AppHost {
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         paths,
-        sharedMcp: { host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+        sharedMcp: { host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations: sharedMcpConfirmations! },
         ...(channelLedger === null ? {} : {
           privateTaskIntake: { port: createLedgerIntakePort(channelLedger, input => inspectChannelSender(input, registry.accounts(), readSettings(paths), paths.root)), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, ingressIsolated: localExecutionDisabled },
         }),

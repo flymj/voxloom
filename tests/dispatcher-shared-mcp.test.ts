@@ -11,6 +11,7 @@ import type { InstallationSharedMcpServer } from "../src/domain.ts";
 import type { McpMountHost } from "../src/mcp/mount-host.ts";
 import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
 import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
+import { createSharedMcpConfirmationRouter } from "../src/dispatch/shared-mcp-confirm.ts";
 import { sharedToolsSummary, validSharedEntries } from "../src/dispatch/shared-mcp-run.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
@@ -40,7 +41,7 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
     senderCorpId: "corp-1", senderNick: "Somebody", msgtype: "text", text: { content: "查一下客户" }, isInAtList: options.mentioned !== false,
   }), 1, connection).event;
   Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: options.intent ?? "public_read" }) });
-  const prepares: Array<{ runRef: string; serverIds: readonly string[]; ownerAccountId: string; restrict?: McpGrantRestriction | undefined; confirmation: { request(input: never): Promise<string> } }> = [];
+  const prepares: Array<{ runRef: string; serverIds: readonly string[]; ownerAccountId: string; restrict?: McpGrantRestriction | undefined; confirmation?: unknown }> = [];
   let closes = 0;
   const host = {
     list: () => [{ serverId: "crm", label: "CRM", readOnly: true, credentialConfigured: true }],
@@ -53,8 +54,9 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
     close: async () => {},
   } as unknown as McpMountHost;
   const intents: SubmitIntakeInput[] = [];
-  const dispatcher = new Dispatcher({
-    ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID },
+  const confirmations = createSharedMcpConfirmationRouter({ send: prompt => dispatcher.sendSharedMcpPrompt(prompt), audit: () => {}, countApprovedSince: () => 0 });
+  const dispatcher: Dispatcher = new Dispatcher({
+    ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations },
     privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
       inspectSender: () => ({ bound: options.bound === true, services: [] }) as never,
       async submit(input) { intents.push(input); return { created: true }; },
@@ -71,7 +73,7 @@ test.each([false, true])("a public-read group request mounts the shared grant re
   const prepare = h.prepares[0]!;
   expect(prepare).toMatchObject({ ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, serverIds: ["crm"] });
   expect(prepare.runRef).toBe(h.f.runtime.calls[0]!.correlationId);
-  await expect(prepare.confirmation.request({} as never)).resolves.toBe("rejected");
+  expect(prepare.confirmation).toBeUndefined();
   expect(prepare.restrict).toMatchObject({ maxWriteCalls: 4, maxCalls: 16, maxResultChars: 32_768, context: { installationId: h.installation.installationId, senderId: h.event.senderId } });
   expect(prepare.restrict).not.toHaveProperty("readOnly");
   expect([...prepare.restrict!.tools.get("crm")!]).toEqual([["lookup", "read"]]);
