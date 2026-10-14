@@ -297,7 +297,7 @@ export type ProvisionMutation<T> = ProvisionMutationSuccess | ProvisionMutationF
  * Read-modify-write the root provisions file under an exclusive lock so the
  * CLI and the console server cannot clobber each other's revisions.
  */
-export async function mutateProvisionsRoot<T>(
+async function mutateProvisionsRootUncoordinated<T>(
   root: string,
   mutate: (current: VoxLoomProvisions) => ProvisionMutation<T>,
 ): Promise<ProvisionMutation<T>> {
@@ -348,6 +348,26 @@ export async function mutateProvisionsRoot<T>(
       if (readFileSync(lockPath, "utf8").trim() === token) unlinkSync(lockPath);
     } catch { /* best effort */ }
   }
+}
+
+export async function mutateProvisionsRoot<T>(
+  root: string,
+  mutate: (current: VoxLoomProvisions) => ProvisionMutation<T>,
+  references?: import("./platform-model-plan.ts").ModelReference[],
+): Promise<ProvisionMutation<T | { code: string; references: import("./platform-model-plan.ts").ModelReference[] }>> {
+  const sync = await import("./platform-model-sync.ts");
+  if (sync.readPlatformModelSyncStatus(root).state === "unmanaged") return mutateProvisionsRootUncoordinated(root, mutate);
+  return sync.withPlatformModelLock(root, async () => {
+    const refs = references ?? sync.readPlatformModelReferences(root);
+    const result = await mutateProvisionsRootUncoordinated<T | { code: string; references: typeof refs }>(root, current => {
+      const change = mutate(current);
+      if ("payload" in change) try { sync.validatePlatformModelMutation(root, change.payload, refs); }
+      catch { return { status: 409, failure: { code: "platform_model_in_use", references: refs } }; }
+      return change;
+    });
+    if ("payload" in result) await sync.syncPlatformModels({root,references:refs,locked:true});
+    return result;
+  });
 }
 
 export function isSharedProvider(provider: ProviderProvision | SharedProviderProvision): boolean {
