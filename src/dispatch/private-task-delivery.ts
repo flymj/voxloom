@@ -293,7 +293,12 @@ export function createChannelDeliverySend(
     if (channels.sendFinalized !== undefined) {
       await channels.sendFinalized({ target, idempotencyKey: `private-task:${delivery.deliveryId}`,
         replyToMessageId: target.inboundTransportEventId,
-        presentation: { kind: "text", format: "text", text: delivery.text } });
+        presentation: { kind: "text", format: "text", text: delivery.text, title: delivery.kind === "result" ? "任务已完成"
+          : delivery.kind === "failure" ? (delivery.text.startsWith("任务已取消。") ? "任务已取消" : "任务未完成")
+          : delivery.kind === "question" ? "等待回复"
+          : delivery.kind === "approval_needed" ? "等待确认"
+          : delivery.kind === "account_needed" ? "等待连接账号"
+          : delivery.kind === "status" ? "任务进度" : "任务通知" } });
     } else await channels.send(target, { format: "text", text: delivery.text });
   };
 }

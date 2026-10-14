@@ -1145,11 +1145,12 @@ export class AppHost {
             const recipientAddressable = record.recipient !== null;
             const intake = ledger.getIntake(record.intakeId);
             if (intake === null || intake.userId === null) return { conversationKind: record.conversationKind, tainted: true, epoch: 0, approvalActive: false, recipientAddressable };
-            const session = ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.conversationId });
+            const session = ledger.openSession({ userId: intake.userId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId, connectionScope: intake.connectionScope, conversationId: intake.capabilitySource === null ? intake.conversationId : `${intake.conversationId}#member:${intake.sender.subjectId}` });
             const revoked = intake.requestId !== null && personalRequestRevoked(paths.root, intake.requestId) === true;
             const enabled = registry.accounts().getUser(intake.userId)?.enabled === true;
             return {
               conversationKind: record.conversationKind,
+              publicGroupResult: intake.capabilitySource !== null,
               tainted: session.taintedAt !== null || (intake.requestId !== null && ledger.requestUsedKnowledge(intake.userId, intake.requestId)),
               epoch: session.epoch,
               approvalActive: intake.state === "settled" && intake.outcome === "task" && enabled && !revoked,

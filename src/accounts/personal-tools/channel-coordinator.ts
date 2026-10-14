@@ -466,8 +466,8 @@ export class ChannelTaskCoordinator {
   #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
     const streamId = intake.intakeId;
     try {
-      // A delegated result is public text for the group: it always leaves through the plain delivery path.
-      if (intake.capabilitySource !== null) return { mode: "legacy", streamId };
+      // An explicitly requested robot copy retains the established delivery plan.
+      if (intake.resultRobot !== null) return { mode: "legacy", streamId };
       if (this.#p.personalRunEventStreaming?.() === false) return { mode: "legacy", streamId };
       const persisted = this.#p.ledger.streamRecord(streamId);
       if (persisted !== null) return { mode: persisted.mode, streamId };
@@ -607,7 +607,10 @@ export class ChannelTaskCoordinator {
       const drained = this.#p.streaming?.producerDrained(w.requestId) ?? false;
       let logged: LoggedEvent | null = null;
       let published: "question" | "status" | "terminal" | null = null;
-      if (status === "waiting_for_input") {
+      if (status === "running" || status === "queued") {
+        logged = await sink.writeParentEvent({ kind: "status", code: status === "running" ? "running" : "received" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
+        published = "status";
+      } else if (status === "waiting_for_input") {
         const { n, fresh } = next("question");
         if (fresh) {
           const existing = this.#loggedEvents(w).findLast(e => e.event.kind === "question");
@@ -968,7 +971,13 @@ export class ChannelTaskCoordinator {
     if (record === null || record.mode !== "streaming" || record.terminalVersion !== null) return;
     const fresh = this.#loggedEvents(w, w.lastReadSeq);
     const last = fresh[fresh.length - 1];
-    if (last === undefined) return;
+    if (last === undefined) {
+      // Long tool calls may produce no events. Refresh this card every 30s, never queue another message.
+      const now = (this.#p.now ?? Date.now)();
+      if (!w.delegated || (w.last !== "running" && w.last !== "queued") || now - record.updatedAt < 30_000) return;
+      this.#p.ledger.publishStreamVersion(w.streamId, record.targetVersion + 1, streamPayloadDigest(`heartbeat:${now}`, w.lastReadSeq, w.lastReadSeq));
+      return;
+    }
     const readSeqTo = last.readSeq;
     const readSeqFrom = Math.min(w.lastReadSeq + 1, readSeqTo);
     const version = record.targetVersion + 1;

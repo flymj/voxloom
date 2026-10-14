@@ -35,3 +35,17 @@ test("finalized card retries a duplicate stable create after delivery failure ac
   ]);
   expect(requests.at(-1)?.body).toMatchObject({ content: "## 编程任务更新\n\nDurable final task result", isFinalize: true });
 });
+
+ test("a terminal text card uses its host lifecycle title in both card data and rendered content", async () => {
+  const bodies: Record<string, any>[] = [];
+  const api = new DingTalkOpenApi(async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ success: true, result: String(_url).endsWith("/streaming") ? true : [{ success: true }] }), { status: 200 });
+  });
+  await api.sendFinalizedCard({ accessToken: "fixture", robotCode: "robot", conversationId: "group", conversationKind: "group",
+    senderId: "staff", responseId: "result-card", templateId: "template", contentKey: "content",
+    presentation: { kind: "text", format: "text", text: "Complete answer", title: "任务已完成" } });
+  expect(bodies[0]?.cardData.cardParamMap.title).toBe("任务已完成");
+  expect(bodies.at(-1)?.content).toContain("任务已完成");
+  expect(bodies.at(-1)?.content).not.toContain("任务已受理");
+});

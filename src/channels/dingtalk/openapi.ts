@@ -92,6 +92,7 @@ export interface DingTalkTaskCardCreate {
 }
 
 export interface DingTalkTaskCardDeliver {
+  groupConversationId?: string;
   accessToken: string;
   streamId: string;
   userId: string;
@@ -498,6 +499,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
         },
       },
       imRobotOpenSpaceModel: { supportForward: true },
+      imGroupOpenSpaceModel: { supportForward: true },
     });
     if (created.status !== 200) {
       if (isDuplicateCardInstance(created.payload)) {
@@ -515,12 +517,12 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     const delivered = await this.#post("/v1.0/card/instances/deliver", input.accessToken, {
       outTrackId: input.streamId,
       userIdType: 1,
-      openSpaceId: `dtv1.card//IM_ROBOT.${input.userId}`,
-      imRobotOpenDeliverModel: {
-        spaceType: "IM_ROBOT",
-        robotCode: input.robotCode,
-        extension: { dynamicSummary: "true" },
-      },
+      openSpaceId: input.groupConversationId === undefined ? `dtv1.card//IM_ROBOT.${input.userId}` : `dtv1.card//IM_GROUP.${input.groupConversationId}`,
+      ...(input.groupConversationId === undefined ? {
+        imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode: input.robotCode, extension: { dynamicSummary: "true" } },
+      } : {
+        imGroupOpenDeliverModel: { robotCode: input.robotCode, extension: { dynamicSummary: "true" } },
+      }),
     });
     const result = delivered.payload.result;
     const deliveries = Array.isArray(result)
@@ -574,6 +576,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
         cardParamMap: {
           [input.contentKey]: input.content,
           generationMeta: input.error ? "" : input.generationMeta ?? "",
+          title: input.error ? "任务未完成" : input.content.startsWith("任务已取消") ? "任务已取消" : "任务已完成",
           flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),
@@ -590,9 +593,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     const group = input.conversationKind === "group";
     const title = input.presentation.kind === "result_card"
       ? input.presentation.title
-      : input.presentation.format === "text"
-      ? "任务已受理"
-      : "编程任务更新";
+      : input.presentation.title ?? (input.presentation.format === "text" ? "任务已受理" : "编程任务更新");
     const body = input.presentation.kind === "result_card"
       ? input.presentation.body
       : input.presentation.text;

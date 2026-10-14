@@ -28,3 +28,18 @@ test.each([
     expect(api.updates.map(update => update.content)).toEqual(["First complete candidate body", "Second complete candidate body"]);
   } finally { await adapter.disconnect("c"); }
 });
+
+test("a shared group task delivers and finalizes the original card in IM_GROUP, never to an account UUID", async () => {
+  const { adapter, api } = dingtalkTaskCardAdapter();
+  try {
+    const input = { target: { connectionId: "c", conversationId: "test-group", inboundTransportEventId: "intake", conversationKind: "group" as const,
+      senderId: "platform-account-uuid", replyToMessageId: null }, streamId: "group-task", templateId: "run-event-card", contentKey: "content",
+      content: "执行中", title: "任务进度", feedbackEnabled: false };
+    await adapter.startStream(input);
+    await adapter.startStream(input);
+    await adapter.updateStream({ connectionId: "c", streamId: "group-task", operationId: "final", contentKey: "content", content: "任务已完成\nResult", full: true, final: true, error: false });
+    expect(api.createdCards).toHaveLength(1);
+    expect(api.createdCards[0]?.space).toBe("dtv1.card//IM_GROUP.test-group");
+    expect(api.updates.at(-1)).toMatchObject({ streamId: "group-task", final: true });
+  } finally { await adapter.disconnect("c"); }
+});

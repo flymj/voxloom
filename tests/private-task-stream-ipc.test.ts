@@ -17,7 +17,7 @@ test("unknown error maps to generic code, never raw text", async () => {
 });
 test("finalized fallback returns the worker's real send receipt", async () => {
   const { root, worker } = createStreamIpcPair();
-  const receipt = await root.sendFinalized({ target: worker.target, idempotencyKey: "s:finalized", replyToMessageId: "inbound-1", presentation: { kind: "text", text: "done", format: "markdown" } });
+  const receipt = await root.sendFinalized({ target: worker.target, idempotencyKey: "s:finalized", replyToMessageId: "inbound-1", presentation: { kind: "text", text: "done", format: "markdown", title: "任务已完成" } });
   expect(receipt).toEqual({ providerMessageId: "final-1", mode: "proactive" });
   expect(worker.adapter.ops).toEqual(["finalized"]);
 });

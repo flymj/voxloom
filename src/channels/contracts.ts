@@ -39,7 +39,7 @@ export interface ChannelCapabilities {
 }
 
 export type FinalizedPresentation =
-  | { kind: "text"; text: string; format: "text" | "markdown" }
+  | { kind: "text"; text: string; format: "text" | "markdown"; title?: string }
   | {
       kind: "result_card";
       title: string;
