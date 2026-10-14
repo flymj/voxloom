@@ -3,6 +3,7 @@ import { button, check, el, note, sectionHeading, status, tableScroll } from "..
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { createSecondaryPanel } from "../../ui/secondary-panel.ts";
 import { ApiError } from "../../core/errors.ts";
+import { providerLabel } from "../../ui/provider-label.ts";
 
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean; capability_checks: RecordValue };
@@ -359,7 +360,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       for (const [id, m] of Object.entries(catalog)) {
         const row = el("tr"), actions = el("td", "model-actions"); row.dataset.modelId = id; if (!m.shared) actions.append(button("编辑", () => { void transition(() => modelForm(id)); })); actions.append(button("测试", () => { void modelAction("model", id, "test"); })); if (!m.shared) actions.append(button("删除", () => { void modelAction("model", id, "delete"); }));
         const name = el("td", "model-name", m.label || m.model || id); name.title = id;
-        const upstream = el("td", "mono", m.provider + " / " + m.model); upstream.title = m.provider + " / " + m.model + (m.shared ? " · 平台共享（仅可测试）" : "");
+        const upstream = el("td", "mono", providerLabel(m.provider, providers[m.provider]?.label) + " / " + m.model + (m.shared ? " · 平台共享" : "")); upstream.title = m.provider + " / " + m.model + (m.shared ? " · 平台共享（仅可测试）" : "");
         const capabilities = el("td", "model-capabilities", (m.capabilities ?? []).map(key => capabilityLabels[key] || key).join("、")); capabilities.title = (m.capabilities ?? []).join("、");
         const state = testResults.get(id) ?? checkedState(m.capability_checks), stateCell = el("td");
         stateCell.append(el("span", "model-test-state " + state, testingModel === id ? "测试中…" : { untested: "— 未测试", passed: "✓ 通过", failed: "✕ 失败" }[state]));
