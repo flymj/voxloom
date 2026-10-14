@@ -602,6 +602,7 @@ export async function startAdminConsole(options: {
   const startRuntime = async (): Promise<RuntimeHost> => {
     if (runtimeHost === null) {
       runtimeHost = await RuntimeHost.start({
+        rootProcessRole:"console",
         paths: options.paths,
         sessionStore: registry,
         workspaces,

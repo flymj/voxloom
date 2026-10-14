@@ -57,6 +57,7 @@ test("provisions API reports applied revisions and rejects referenced deletion",
     code: body.code,
     message: body.message,
   }).toEqual({ status: 200, code: undefined, message: undefined });
+  expect(body.modelSync.code).toBeUndefined();
   expect(body.modelSync.state).toBe("applied");
   expect(body.modelSync.appliedRevision).toBe(body.modelSync.desiredRevision);
   expect(JSON.stringify(body)).not.toContain("private-key");

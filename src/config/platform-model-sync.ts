@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -26,6 +27,7 @@ export interface PlatformModelSyncStatus {
   desiredRevision: string;
   appliedRevision: string | null;
   code?: string;
+  processAdoption?: { state: "verified" | "unverified"; roles: string[] };
 }
 interface State {
   enabled: true;
@@ -63,58 +65,135 @@ export function enablePlatformModelProjection(
     status: { state: "pending", desiredRevision: "", appliedRevision: null },
   });
 }
+export function recordPlatformModelAdoption(
+  root: string,
+  role: "serve" | "console",
+  revision: string,
+): void {
+  const path = join(root, `runtime/platform-model-adoption-${role}.json`),
+    tmp = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(
+    tmp,
+    JSON.stringify({
+      role,
+      revision,
+      pid: process.pid,
+      observedAt: Date.now(),
+    }),
+    { mode: 0o600 },
+  );
+  renameSync(tmp, path);
+}
 export function readPlatformModelSyncStatus(
   root: string,
 ): PlatformModelSyncStatus {
-  return (
-    readState(root)?.status ?? {
-      state: "unmanaged",
-      desiredRevision: "",
-      appliedRevision: null,
+  const status = readState(root)?.status ?? {
+    state: "unmanaged",
+    desiredRevision: "",
+    appliedRevision: null,
+  };
+  const roles: string[] = [],
+    pids = new Set<number>();
+  if (status.state === "applied")
+    for (const role of ["serve", "console"]) {
+      try {
+        const ack = JSON.parse(
+          readFileSync(
+            join(root, `runtime/platform-model-adoption-${role}.json`),
+            "utf8",
+          ),
+        );
+        if (
+          ack.role !== role ||
+          ack.revision !== status.appliedRevision ||
+          Date.now() - ack.observedAt > 15000 ||
+          Date.now() < ack.observedAt ||
+          !Number.isSafeInteger(ack.pid) ||
+          ack.pid <= 0 ||
+          pids.has(ack.pid)
+        )
+          continue;
+        process.kill(ack.pid, 0);
+        pids.add(ack.pid);
+        roles.push(role);
+      } catch {}
     }
-  );
+  return {
+    ...status,
+    processAdoption: {
+      state: roles.length === 2 ? "verified" : "unverified",
+      roles,
+    },
+  };
+}
+async function acquireSqliteLease(path: string): Promise<() => void> {
+  const db = new Database(path, { create: true });
+  chmodSync(path, 0o600);
+  db.exec("PRAGMA busy_timeout=0");
+  const deadline = Date.now() + 10000;
+  try {
+    for (;;) {
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (error) {
+        if (
+          (error as { code?: string }).code !== "SQLITE_BUSY" ||
+          Date.now() > deadline
+        )
+          throw Error("platform_model_lock_busy");
+        await Bun.sleep(10);
+      }
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return () => {
+    try {
+      db.exec("ROLLBACK");
+    } finally {
+      db.close();
+    }
+  };
 }
 export async function withPlatformModelLock<T>(
   root: string,
   operation: () => Promise<T>,
 ): Promise<T> {
   mkdirSync(join(root, "runtime"), { recursive: true, mode: 0o700 });
-  const lock = join(root, "runtime/platform-model-projection.lock"),
-    token = randomUUID(),
-    deadline = Date.now() + 10000;
-  for (;;) {
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-      writeFileSync(
-        join(lock, "owner"),
-        JSON.stringify({ pid: process.pid, token }),
-        { mode: 0o600 },
-      );
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      try {
-        const owner = JSON.parse(readFileSync(join(lock, "owner"), "utf8"));
-        try {
-          process.kill(owner.pid, 0);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-            const displaced = `${lock}.${token}`;
-            renameSync(lock, displaced);
-            rmSync(displaced, { recursive: true, force: true });
-            continue;
-          }
-        }
-      } catch {}
-      if (Date.now() > deadline) throw Error("platform_model_lock_busy");
-      await Bun.sleep(10);
-    }
-  }
+  const release = await acquireSqliteLease(
+    join(root, "runtime/platform-model-projection.lock.sqlite"),
+  );
   try {
     return await operation();
   } finally {
-    rmSync(lock, { recursive: true, force: true });
+    release();
   }
+}
+export async function acquirePlatformReferenceFence(
+  root: string,
+): Promise<() => void> {
+  const paths = [
+    join(root, "registry.sqlite"),
+    join(root, "runtime/coding/coding.sqlite3"),
+  ];
+  const workspaces = join(root, "workspaces");
+  if (existsSync(workspaces))
+    for (const entry of readdirSync(workspaces, { withFileTypes: true }))
+      if (entry.isDirectory())
+        paths.push(join(workspaces, entry.name, "workspace.sqlite"));
+  const releases: Array<() => void> = [];
+  try {
+    for (const path of paths.filter(existsSync).sort())
+      releases.push(await acquireSqliteLease(path));
+  } catch (error) {
+    for (const release of releases.reverse()) release();
+    throw error;
+  }
+  return () => {
+    for (const release of releases.reverse()) release();
+  };
 }
 export function readPlatformModelReferences(root: string): ModelReference[] {
   const refs: ModelReference[] = [];
@@ -131,12 +210,16 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
           name: string;
         }[];
         const memory = cols.some((c) => c.name === "memory_model_id");
+        const kind = cols.some((c) => c.name === "kind");
         for (const r of db
           .query(
-            `SELECT agent_id,model_id${memory ? ",memory_model_id" : ""} FROM agents WHERE enabled=1`,
+            `SELECT agent_id,model_id${kind ? ",kind" : ""}${memory ? ",memory_model_id" : ""} FROM agents WHERE enabled=1`,
           )
           .all() as Record<string, string>[]) {
-          for (const modelId of [r.model_id, r.memory_model_id])
+          for (const modelId of [
+            !kind || r.kind === "local" ? r.model_id : null,
+            r.memory_model_id,
+          ])
             if (modelId) refs.push({ modelId, kind: "agent", id: r.agent_id! });
         }
       }
@@ -192,7 +275,7 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
         db.close();
       }
     }
-  const runtime = join(root, "runtime/coding.sqlite3");
+  const runtime = join(root, "runtime/coding/coding.sqlite3");
   if (existsSync(runtime)) {
     const db = new Database(runtime, { readonly: true });
     try {
@@ -223,21 +306,54 @@ function build(
   payload: VoxLoomProvisions,
   references: ModelReference[],
 ) {
-  const s = readState(root);
-  if (!s) throw Error("platform_models_unmanaged");
+  const state = readState(root);
+  if (!state) throw Error("platform_models_unmanaged");
   const plan = planPlatformModels({
-    snapshot: s.seed,
+    snapshot: state.seed,
     provisions: payload,
     references,
   });
   if (plan.registerProviders.length) throw Error("platform_model_in_use");
-  const catalog = Object.fromEntries(
+  const baseCatalog = Object.fromEntries(
     plan.bindings.map((b) => [b.modelId, b.entry]),
   );
+  const catalog = structuredClone(baseCatalog);
+  try {
+    const path = join(root, "runtime/runtime-models.json"),
+      live = existsSync(path)
+        ? JSON.parse(readFileSync(path, "utf8"))
+        : { catalog: {} };
+    for (const [id, row] of Object.entries(catalog)) {
+      const current = live.catalog?.[id];
+      if (
+        !current ||
+        current.provider !== row.provider ||
+        (current.model ?? current.upstream_model) !==
+          (row.model ?? row.upstream_model)
+      )
+        continue;
+      for (const key of [
+        "api_format",
+        "api_format_source",
+        "capabilities",
+        "capability_checks",
+        "coding_ready",
+        "supports_vision",
+        "compatibility",
+        "compatibility_sources",
+      ]) {
+        if (Object.hasOwn(current, key))
+          row[key] = structuredClone(current[key]);
+      }
+    }
+  } catch {
+    throw Error("platform_model_source_invalid");
+  }
   const providers = Object.fromEntries(
     payload.providers.map((p) => [
       p.providerId,
       {
+        ...(p.runtimeSettings ?? {}),
         label: p.label,
         base_url: p.baseUrl,
         api_key: p.apiKey,
@@ -247,9 +363,15 @@ function build(
     ]),
   );
   return {
-    catalog,
     providers,
-    revision: canonicalDigest({ catalog, providers }),
+    catalog,
+    revision: canonicalDigest({ providers, catalog: baseCatalog }),
+    seed: {
+      providers: Object.fromEntries(
+        Object.keys(providers).map((id) => [id, {}]),
+      ),
+      catalog: baseCatalog,
+    },
   };
 }
 export function validatePlatformModelMutation(
@@ -277,6 +399,7 @@ export async function syncPlatformModels(input: {
   references: ModelReference[];
   locked?: boolean;
   allowMigration?: boolean;
+  fenced?: boolean;
 }): Promise<PlatformModelSyncStatus> {
   const operation = async () => {
     const state = readState(input.root);
@@ -297,15 +420,22 @@ export async function syncPlatformModels(input: {
       save(input.root, state);
       return state.status;
     }
+    const release = input.fenced
+      ? () => {}
+      : await acquirePlatformReferenceFence(input.root);
     let desiredRevision = "";
     let appliedRevision: string | null = null;
     try {
-      const projection = build(
-        input.root,
-        readProvisionsRoot(input.root),
-        input.references,
-      );
+      const projection = build(input.root, readProvisionsRoot(input.root), [
+        ...input.references,
+        ...readPlatformModelReferences(input.root),
+      ]);
       desiredRevision = projection.revision;
+      // Persist desired bindings before publication; a lost ACK must not make
+      // a newly visible model impossible to recover.
+      state.seed = projection.seed;
+      state.status = { state: "pending", desiredRevision, appliedRevision };
+      save(input.root, state);
       const dispatch =
         input.runtimeConfig ?? localPlatformRuntimeConfig(input.root);
       const current = await dispatch(
@@ -313,33 +443,42 @@ export async function syncPlatformModels(input: {
       );
       appliedRevision =
         typeof current.revision === "string" ? current.revision : null;
-      const ack = await dispatch("runtime.config.apply_platform_projection", {
-        ...projection,
-        expected_revision: appliedRevision,
-      });
+      const ack =
+        appliedRevision === desiredRevision
+          ? current
+          : await dispatch("runtime.config.apply_platform_projection", {
+              providers: projection.providers,
+              catalog: projection.catalog,
+              revision: projection.revision,
+              expected_revision: appliedRevision,
+            });
       if (ack.revision !== desiredRevision)
         throw Error("platform_model_ack_mismatch");
-      state.seed = {
-        providers: Object.fromEntries(
-          Object.keys(projection.providers).map((id) => [id, {}]),
-        ),
-        catalog: projection.catalog,
-      };
+      state.seed = projection.seed;
       state.status = {
         state: "applied",
         desiredRevision,
         appliedRevision: desiredRevision,
       };
-    } catch {
+    } catch (error) {
+      const safeCode =
+        error instanceof Error &&
+        /^(platform_[a-z_]+|invalid_platform_projection)$/.test(error.message)
+          ? error.message
+          : "platform_models_pending";
       state.status = {
         state: "pending",
         desiredRevision,
         appliedRevision,
-        code: "platform_models_pending",
+        code: safeCode,
       };
     }
-    save(input.root, state);
-    return state.status;
+    try {
+      save(input.root, state);
+      return readPlatformModelSyncStatus(input.root);
+    } finally {
+      release();
+    }
   };
   return input.locked
     ? operation()
@@ -349,7 +488,21 @@ export async function assertPlatformModelsReady(
   root: string,
   runtimeConfig?: RuntimeConfigDispatch,
 ) {
-  if (!readState(root)) return;
+  const state = readState(root);
+  if (!state) return;
+  if (
+    !runtimeConfig &&
+    state.status.state === "applied" &&
+    !existsSync(join(root, "runtime/platform-model-migration.pending.json"))
+  ) {
+    const desired = build(root, readProvisionsRoot(root), []).revision;
+    if (
+      desired === state.status.appliedRevision &&
+      rpcServer.platformModelProjectionStatus(join(root, "runtime"))
+        .revision === desired
+    )
+      return;
+  }
   const status = await syncPlatformModels({
     root,
     references: readPlatformModelReferences(root),

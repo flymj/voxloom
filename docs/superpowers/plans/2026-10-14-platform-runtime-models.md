@@ -56,13 +56,13 @@
 - `PlatformModelPlan` 仅包含源摘要、provider IDs、模型绑定元数据、删除清单和引用；不含 API Key、credential_ref 对应的值或认证地址。
 - `assertPlatformModelPlanCurrent(plan: PlatformModelPlan, current: PlatformModelPlan): void`：摘要或引用变化时报 `platform_model_plan_stale`。
 
-- [ ] 写失败测试：同一上游对应 `Qwen3.8-Max` 和 `qwen3.8-max` 时，两个 ID 都保留；不把大小写别名合并。
-- [ ] 写失败测试：genius、bailian、opencode-go 在用时登记为供给，新增 `sharedModels=[]`；现有 idealab/bailian-pre 分享子集相等。
-- [ ] 写失败测试：未知引用、缺 provider、ID 冲突或预览后新增引用时，计划阻止删除，不静默换模型。
-- [ ] Run `bun test tests/platform-model-plan.test.ts`，确认 RED 来自上述断言。
-- [ ] 实现纯计划函数，用 canonical digest 固定原始快照、供给修订和引用；模型元数据保留，不含凭据。
-- [ ] Run 同一测试，要求全部 GREEN；运行 `bun run typecheck`。
-- [ ] Commit `feat(models): plan platform root model migration without changing identities`。
+- [x] 写失败测试：同一上游对应 `Qwen3.8-Max` 和 `qwen3.8-max` 时，两个 ID 都保留；不把大小写别名合并。
+- [x] 写失败测试：genius、bailian、opencode-go 在用时登记为供给，新增 `sharedModels=[]`；现有 idealab/bailian-pre 分享子集相等。
+- [x] 写失败测试：未知引用、缺 provider、ID 冲突或预览后新增引用时，计划阻止删除，不静默换模型。
+- [x] Run `bun test tests/platform-model-plan.test.ts`，确认 RED 来自上述断言。
+- [x] 实现纯计划函数，用 canonical digest 固定原始快照、供给修订和引用；模型元数据保留，不含凭据。
+- [x] Run 同一测试，要求全部 GREEN；运行 `bun run typecheck`。
+- [x] Commit `feat(models): plan platform root model migration without changing identities`。
 
 ## Task 2: Apply a Runtime projection atomically and preserve credentials safely
 
@@ -74,15 +74,15 @@
 - 对 catalog 保留既有模型绑定的 API format、capabilities、compatibility、reasoning_profile、purpose、token/context 参数及别名。
 - RPC `runtime.config.platform_projection_status` 返回非秘密生效修订；无管理标记时返回 `unmanaged`。
 
-- [ ] 写失败测试：`expect(applied.catalog["Qwen3.8-Max"]).toEqual(original.catalog["Qwen3.8-Max"])`，其他保留绑定也完全一致。
-- [ ] 写失败测试：错误修订不写文件；凭据准备后、catalog 发布前注入崩溃，重跑同修订成功且不会引用半写凭据。
-- [ ] 写失败测试：两个 Runtime 实例在配置原子替换后解析到同一新地址/修订；普通配置 RPC 在托管模式下不能重新写入私有 provider。
-- [ ] 写失败测试：非法 provider/model 引用、prototype 键和 malformed metadata fail closed；响应、日志和异常不包含测试密钥。
-- [ ] Run `bun test src/rpc-server/platform-model-projection.test.ts` in Runtime agent-core，观察 RED。
-- [ ] 实现：使用现有 `withModelConfigWriteLock`；先写按投影修订命名的凭据引用，再原子发布完整非秘密配置及修订标记。恢复仅清理无引用代际。
-- [ ] 现有 `RuntimeModelConfigStore.snapshot()` 已检查外部文件修订；验证其实际热刷新，不靠重启规避测试。
-- [ ] Run 新测试及 `src/rpc-server/model-config-write.test.ts`，再 typecheck，要求 GREEN。
-- [ ] Commit Runtime `feat(config): apply platform model projections with revision fencing`。
+- [x] 写失败测试：`expect(applied.catalog["Qwen3.8-Max"]).toEqual(original.catalog["Qwen3.8-Max"])`，其他保留绑定也完全一致。
+- [x] 写失败测试：错误修订不写文件；凭据准备后、catalog 发布前注入崩溃，重跑同修订成功且不会引用半写凭据。
+- [x] 写失败测试：两个 Runtime 实例在配置原子替换后解析到同一新地址/修订；普通配置 RPC 在托管模式下不能重新写入私有 provider。
+- [x] 写失败测试：非法 provider/model 引用、prototype 键和 malformed metadata fail closed；响应、日志和异常不包含测试密钥。
+- [x] Run `bun test src/rpc-server/platform-model-projection.test.ts` in Runtime agent-core，观察 RED。
+- [x] 实现：使用现有 `withModelConfigWriteLock`；先写按投影修订命名的凭据引用，再原子发布完整非秘密配置及修订标记。恢复仅清理无引用代际。
+- [x] 现有 `RuntimeModelConfigStore.snapshot()` 已检查外部文件修订；验证其实际热刷新，不靠重启规避测试。
+- [x] Run 新测试及 `src/rpc-server/model-config-write.test.ts`，再 typecheck，要求 GREEN。
+- [x] Commit Runtime `feat(config): apply platform model projections with revision fencing`。
 
 ## Task 3: Make platform writes and both root processes use the coordinator
 
@@ -94,14 +94,14 @@
 - 持久化私有同步状态在 `runtime/platform-model-projection.json`；显式迁移前 state 为 unmanaged，不自动收敛任何旧目录。
 - 控制台和消息进程使用同一跨进程锁；旧修订写入被拒绝。每次处理模型调用前检查启用的根投影修订，过期且无法同步时返回安全错误，不能调用已撤销 provider。
 
-- [ ] 写失败测试：未启用时启动、供给保存不删除旧 provider；账号 worker 永远不启用根投影。
-- [ ] 写失败测试：两个进程并发应用旧/新供给时最终只生效新修订，状态与 Runtime ACK 一致。
-- [ ] 写失败测试：供给已保存而 RPC 失败时返回 pending/failed，重启补齐；移除 provider 后不能通过旧缓存回退调用。
-- [ ] Run `bun test tests/platform-model-sync.test.ts`，观察 RED。
-- [ ] 实现协调器，供给 UI 和 CLI 的新增/编辑/删除共用写后协调；启动和模型调用处共用修订检查。
-- [ ] 根目录普通模型写入/导入/删除 API 在托管模式返回 `platform_models_managed_by_provisions`；账号个人模型入口不变。
-- [ ] Run 新测试及 `tests/provisions.test.ts`、`tests/console-provider-sync.test.ts`、`tests/model-relay.test.ts`，再 typecheck，要求 GREEN。
-- [ ] Commit `feat(models): reconcile platform provisions into the root runtime`。
+- [x] 写失败测试：未启用时启动、供给保存不删除旧 provider；账号 worker 永远不启用根投影。
+- [x] 写失败测试：两个进程并发应用旧/新供给时最终只生效新修订，状态与 Runtime ACK 一致。
+- [x] 写失败测试：供给已保存而 RPC 失败时返回 pending/failed，重启补齐；移除 provider 后不能通过旧缓存回退调用。
+- [x] Run `bun test tests/platform-model-sync.test.ts`，观察 RED。
+- [x] 实现协调器，供给 UI 和 CLI 的新增/编辑/删除共用写后协调；启动和模型调用处共用修订检查。
+- [x] 根目录普通模型写入/导入/删除 API 在托管模式返回 `platform_models_managed_by_provisions`；账号个人模型入口不变。
+- [x] Run 新测试及 `tests/provisions.test.ts`、`tests/console-provider-sync.test.ts`、`tests/model-relay.test.ts`，再 typecheck，要求 GREEN。
+- [x] Commit `feat(models): reconcile platform provisions into the root runtime`。
 
 ## Task 4: Add explicit, idempotent migration and cleanup
 
@@ -113,14 +113,14 @@
 - CLI：`voxloom --data-dir ROOT platform-models migrate --preview --json`；正式动作 `--apply --expected-digest DIGEST`。密钥不出现在参数中。
 - 凭据迁移只在服务器平台根内读取旧私有凭据文件，在内存中传给 Runtime 写入面和平台供给存储；任何账号 worker 请求拒绝。
 
-- [ ] 写失败测试：旧三个在用 provider 注册为供给且不分享，所有 Agent modelId 不变；现有供给和账号目录指纹不变。
-- [ ] 写失败测试：根 AMD/claude/opencode-zen 可清理，但新增引用时旧计划报 stale；根 idealab 因已有供给保留。
-- [ ] 写失败测试：重复 apply 没有重复绑定或分享变化；终止在启用标记前/后均可恢复到一致状态。
-- [ ] 写失败测试：预览 JSON、stdout、stderr、异常均不含密钥/认证地址；仅删除凭据分析确认无引用的条目。
-- [ ] Run `bun test tests/platform-model-migration.test.ts`，观察 RED。
-- [ ] 实现迁移及命令，复用任务 1 计划与任务 3 协调器；禁止单独清空 runtime-models 或整个凭据文件。
-- [ ] Run 同一测试及现有 CLI/provisions 回归，要求 GREEN。
-- [ ] Commit `feat(cli): migrate legacy root providers into managed platform provisions`。
+- [x] 写失败测试：旧三个在用 provider 注册为供给且不分享，所有 Agent modelId 不变；现有供给和账号目录指纹不变。
+- [x] 写失败测试：根 AMD/claude/opencode-zen 可清理，但新增引用时旧计划报 stale；根 idealab 因已有供给保留。
+- [x] 写失败测试：重复 apply 没有重复绑定或分享变化；终止在启用标记前/后均可恢复到一致状态。
+- [x] 写失败测试：预览 JSON、stdout、stderr、异常均不含密钥/认证地址；仅删除凭据分析确认无引用的条目。
+- [x] Run `bun test tests/platform-model-migration.test.ts`，观察 RED。
+- [x] 实现迁移及命令，复用任务 1 计划与任务 3 协调器；禁止单独清空 runtime-models 或整个凭据文件。
+- [x] Run 同一测试及现有 CLI/provisions 回归，要求 GREEN。
+- [x] Commit `feat(cli): migrate legacy root providers into managed platform provisions`。
 
 ## Task 5: Show actual application state and reject unsafe deletion in the UI
 
@@ -128,18 +128,18 @@
 
 **Interfaces:** `/provisions` 增加 `modelSync: PlatformModelSyncStatus`；仅提供非秘密状态。供给删除或模型移除若存在引用，返回 `platform_model_in_use` 和引用类型/对象 ID。
 
-- [ ] 写失败测试：保存后 pending 显示“配置尚未生效”；只有匹配 ACK 修订才显示已生效。
-- [ ] 写失败测试：在用模型删除展示具体引用，原供给不变化；账号个人模型同名且可独立编辑。
-- [ ] Run 对应 Console/API 测试，观察 RED。
-- [ ] 实现状态展示和引用错误，不将内部文件/锁细节放进用户操作流程。
-- [ ] Run `bun run console:build`，再跑 Console/API 测试及 typecheck，要求 GREEN。
-- [ ] Commit `feat(console): report platform model application and reference conflicts`。
+- [x] 写失败测试：保存后 pending 显示“配置尚未生效”；只有匹配 ACK 修订才显示已生效。
+- [x] 写失败测试：在用模型删除展示具体引用，原供给不变化；账号个人模型同名且可独立编辑。
+- [x] Run 对应 Console/API 测试，观察 RED。
+- [x] 实现状态展示和引用错误，不将内部文件/锁细节放进用户操作流程。
+- [x] Run `bun run console:build`，再跑 Console/API 测试及 typecheck，要求 GREEN。
+- [x] Commit `feat(console): report platform model application and reference conflicts`。
 
 ## Task 6: Verify, publish, migrate locally, then migrate the target deployment
 
 **Files:** private validation receipts; repository source changes only来自任务 1–5。
 
-- [ ] 独立审查完整 diff；专门核对密钥边界、revision fencing、账号隔离、别名保留和撤销后的行为。
+- [x] 独立审查完整 diff；专门核对密钥边界、revision fencing、账号隔离、别名保留和撤销后的行为。
 - [ ] Runtime: `bun install --frozen-lockfile`、`bun test`、`bun run typecheck`，全部通过。
 - [ ] VoxLoom: 使用第一步已验证的依赖布局；`bun install --frozen-lockfile` 后核对 Runtime 安装包与源码一致，固定启动路径测试使用已验证的逐文件符号链接布局。设置 `VOXLOOM_TEST_PYTHON` 与 `VOXLOOM_TEST_KNOWLOOM_SOURCE` 为第一步回执中的现有测试解释器和源码目录，运行 `bun run verify`，全部通过；含编译后 smoke。不启动生产 KnowLoom。
 - [ ] 双仓库各自双远端提交，比较两个历史中改动文件内容一致；以实际通过验证的两个提交构建。

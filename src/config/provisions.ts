@@ -30,6 +30,10 @@ const providerIdSchema = z
   .max(128)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u);
 
+const runtimeProviderSettingsSchema=z.object({
+ chat_endpoint:z.string().min(1).optional(),responses_endpoint:z.string().min(1).optional(),messages_endpoint:z.string().min(1).optional(),
+ timeout_seconds:z.number().positive().optional(),stream_timeout_seconds:z.number().positive().optional(),
+}).strict();
 const providerProvisionSchema = z
   .object({
     providerId: providerIdSchema,
@@ -38,6 +42,7 @@ const providerProvisionSchema = z
     apiKey: z.string().trim().max(4_096).default(""),
     apiFormat: z.enum(["openai", "openai-responses", "anthropic"]),
     requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
+    runtimeSettings:runtimeProviderSettingsSchema.optional(),
     models: z.array(modelIdSchema).max(128).default([]),
     sharedModels: z.array(modelIdSchema).max(128).default([]),
   })
@@ -123,6 +128,7 @@ export interface ProviderProvisionInput {
   apiKey: string;
   apiFormat: "openai" | "openai-responses" | "anthropic";
   requestProfile?: "standard" | "opencode-zen" | undefined;
+  runtimeSettings?:z.output<typeof runtimeProviderSettingsSchema> | undefined;
   models?: readonly string[];
   sharedModels?: readonly string[];
 }
@@ -301,7 +307,7 @@ export type ProvisionMutation<T> = ProvisionMutationSuccess | ProvisionMutationF
  */
 async function mutateProvisionsRootUncoordinated<T>(
   root: string,
-  mutate: (current: VoxLoomProvisions) => ProvisionMutation<T>,
+  mutate: (current: VoxLoomProvisions) => ProvisionMutation<T> | Promise<ProvisionMutation<T>>,
 ): Promise<ProvisionMutation<T>> {
   const lockPath = join(root, `${PROVISIONS_FILE}.lock`);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -342,7 +348,7 @@ async function mutateProvisionsRootUncoordinated<T>(
     }
   }
   try {
-    const result = mutate(readProvisionsRoot(root));
+    const result = await mutate(readProvisionsRoot(root));
     if ("payload" in result) writeProvisionsRoot(root, result.payload);
     return result;
   } finally {
@@ -361,15 +367,20 @@ export async function mutateProvisionsRoot<T>(
   if (sync.readPlatformModelSyncStatus(root).state === "unmanaged") return mutateProvisionsRootUncoordinated(root, mutate);
   return sync.withPlatformModelLock(root, async () => {
     if (existsSync(join(root,"runtime/platform-model-migration.pending.json"))) throw new Error("platform_models_pending");
-    const refs = references ?? sync.readPlatformModelReferences(root);
-    const result = await mutateProvisionsRootUncoordinated<T | { code: string; references: typeof refs }>(root, current => {
-      const change = mutate(current);
-      if ("payload" in change) try { sync.validatePlatformModelMutation(root, change.payload, refs); }
-      catch { return { status: 409, failure: { code: "platform_model_in_use", references: refs } }; }
+    let release:()=>void=()=>{};
+    let refs:import("./platform-model-plan.ts").ModelReference[]=[];
+    try{
+    const result = await mutateProvisionsRootUncoordinated<T | { code: string; references: typeof refs }>(root, async current => {
+      release=await sync.acquirePlatformReferenceFence(root);
+      refs=[...(references??[]),...sync.readPlatformModelReferences(root)];
+      const change=mutate(current);
+      if("payload" in change)try{sync.validatePlatformModelMutation(root,change.payload,refs);}
+      catch{return {status:409,failure:{code:"platform_model_in_use",references:refs}};}
       return change;
     });
-    if ("payload" in result) await sync.syncPlatformModels({root,references:refs,locked:true});
+    if("payload" in result)await sync.syncPlatformModels({root,references:refs,locked:true,fenced:true});
     return result;
+    }finally{release();}
   });
 }
 
@@ -536,6 +547,7 @@ export function withProviderProvision(
   }
   const retainedProfile = payload.providers.find(p => p.providerId === provider.providerId)?.requestProfile;
   const validated = providerProvisionSchema.parse({
+    ...(payload.providers.find(p=>p.providerId===provider.providerId)?.runtimeSettings ? {runtimeSettings:payload.providers.find(p=>p.providerId===provider.providerId)!.runtimeSettings}:{}),
     ...(retainedProfile ? {requestProfile:retainedProfile} : {}),
     ...provider,
     models,

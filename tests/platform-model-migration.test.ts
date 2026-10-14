@@ -204,3 +204,36 @@ test("CLI preview and apply require the reviewed digest", async () => {
   expect(applied.code).toBe(0);
   expect(JSON.parse(applied.stdout).state).toBe("applied");
 });
+test("keyless legacy routing settings and model limits survive migration", async () => {
+  const root = fixture(),
+    config = image(root);
+  config.providers.genius.credential_ref = "";
+  config.providers.genius.chat_endpoint = "/custom/chat";
+  config.providers.genius.timeout_seconds = 120;
+  config.catalog["Qwen3.8-Max"].limits = { context: 32000, output: 8000 };
+  config.catalog["Qwen3.8-Max"].reasoning_profile = null;
+  writeFileSync(
+    join(root, "runtime/runtime-models.json"),
+    JSON.stringify(config),
+  );
+  const plan = await previewPlatformModelMigration(root);
+  expect(
+    (await applyPlatformModelMigration(root, plan.sourceDigest)).state,
+  ).toBe("applied");
+  expect(image(root).providers.genius.chat_endpoint).toBe("/custom/chat");
+  expect(image(root).providers.genius.credential_ref).toBe("");
+});
+test("preview refuses legacy diagnostic text containing private credentials", async () => {
+  const root = fixture(),
+    config = image(root);
+  config.catalog["genius:m"].capability_checks = {
+    error: "provider rejected secret-value",
+  };
+  writeFileSync(
+    join(root, "runtime/runtime-models.json"),
+    JSON.stringify(config),
+  );
+  await expect(previewPlatformModelMigration(root)).rejects.toThrow(
+    "platform_model_preview_sensitive",
+  );
+});

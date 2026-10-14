@@ -280,7 +280,7 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
         return jsonError(500, "Platform provisions unavailable");
       }
       if (provider === undefined) return jsonError(404, `Unknown shared provider ${providerId}`);
-      const profile = llmGateway.resolveProviderRequestProfile({ base_url: provider.baseUrl });
+      const profile = llmGateway.resolveProviderRequestProfile({ base_url: provider.baseUrl,request_profile:provider.requestProfile });
       if (!requestMatchesProfile(request.headers, profile)) return jsonError(409, "model_request_profile_mismatch");
       if (!matchesRoute(suffix, ALLOWED_ROUTES[provider.apiFormat])) return jsonError(404, "Unknown proxy route");
       let requestedModel: unknown;
