@@ -136,7 +136,7 @@ test("the dispatcher stamps ingressIsolated from its own flag (default false)", 
   }
 });
 
-test("task mode direct message becomes one intake row, no run, no transcript, one ack", async () => {
+test("task mode direct message creates one intake without a separate acknowledgement", async () => {
   const f = taskFixture();
   f.accept("e1");
   await new Dispatcher(f.dependencies()).tick();
@@ -153,10 +153,10 @@ test("task mode direct message becomes one intake row, no run, no transcript, on
   expect(f.fixture.runtime.intakeCalls).toHaveLength(0);
   expect(f.fixture.channel.starts).toHaveLength(0);
   expect(f.retained()).toBe(0);
-  expect(f.texts()).toEqual([PRIVATE_TASK_ACK_TEXT]);
+  expect(f.texts()).toEqual([]);
 });
 
-test("redelivery of the same inbox keeps one intake row and one acknowledgement", async () => {
+test("redelivery keeps one intake and leaves acknowledgement to its single task card", async () => {
   const f = taskFixture();
   const inboxId = f.accept("e1");
   const dispatcher = new Dispatcher(f.dependencies());
@@ -165,7 +165,7 @@ test("redelivery of the same inbox keeps one intake row and one acknowledgement"
   await dispatcher.tick();
   await dispatcher.tick();
   expect(f.claim()).toHaveLength(1);
-  expect(f.texts()).toEqual([PRIVATE_TASK_ACK_TEXT]);
+  expect(f.texts()).toEqual([]);
   expect(f.fixture.runtime.calls).toHaveLength(0);
 });
 
@@ -240,7 +240,7 @@ test("ordinary DingTalk installation enters admission without starting a shared 
   expect(f.fixture.runtime.calls).toHaveLength(0);
   expect(submitted).toMatchObject({ agentId: conv.agentId });
   expect(f.fixture.workspaceManager.open(conv).inboundMessageCount()).toBe(0);
-  expect(f.texts()).toContain(PRIVATE_TASK_ACK_TEXT);
+  expect(f.texts()).toEqual([]);
 });
 
 const ACCOUNT = "44444444-4444-4444-8444-444444444444";
@@ -308,7 +308,7 @@ test("workbench dispatcher: a worker with an account takes the message; the root
       expect(texts).toEqual([PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT]);
     } else {
       expect(rows).toMatchObject([{ provider: "workbench", text: "整理一下待办", sender: { subjectKind: "account", subjectId: ACCOUNT } }]);
-      expect(texts).toEqual([PRIVATE_TASK_ACK_TEXT]);
+      expect(texts).toEqual([]);
     }
   }
 });

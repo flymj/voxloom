@@ -1080,6 +1080,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         streamId: input.streamId,
         userId: input.target.senderId,
         robotCode: state.connection.robotCode,
+        ...(input.target.conversationKind === "group" ? { groupConversationId: input.target.conversationId } : {}),
       });
     } catch (error) {
       if (error instanceof ChannelSendError) throw error;

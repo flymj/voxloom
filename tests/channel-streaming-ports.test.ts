@@ -143,3 +143,12 @@ test("a workbench intake stays legacy when the installation cannot produce run e
     expect(() => pending.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "direct", provider: "workbench" } as never })).toThrow("run_event_support_pending");
   } finally { rmSync(pending.root, { recursive: true, force: true }); }
 });
+
+ test("a shared group task uses the verified card path rather than a second result card", () => {
+  const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
+  try {
+    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group",
+      capabilitySource: { accountId: "u1", pluginIds: ["a1"], bindingEpoch: 1 } } as never });
+    expect(chooseDeliveryMode(input)).toBe("streaming");
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});

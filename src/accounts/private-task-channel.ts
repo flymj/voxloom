@@ -169,7 +169,7 @@ const streamUpdateRequest = z.strictObject({
 const streamFinalizedRequest = z.strictObject({
   type: z.literal(STREAM_FINALIZED), requestId: REQUEST_ID,
   input: z.strictObject({ target: streamTarget, idempotencyKey: TEXT, replyToMessageId: TEXT,
-    presentation: z.strictObject({ kind: z.literal("text"), text: z.string().max(CHANNEL_OUTBOX_BODY_MAX_CHARS), format: z.enum(["text", "markdown"]) }) }),
+    presentation: z.strictObject({ kind: z.literal("text"), text: z.string().max(CHANNEL_OUTBOX_BODY_MAX_CHARS), format: z.enum(["text", "markdown"]), title: z.string().min(1).max(120).optional() }) }),
 });
 const streamReceipt = z.strictObject({ providerMessageId: TEXT, mode: z.enum(["reply_capability", "native_reply", "proactive"]) });
 const streamCapabilitiesRequest = z.strictObject({ type: z.literal(STREAM_CAPABILITIES), requestId: REQUEST_ID, connectionId: TEXT });

@@ -670,6 +670,7 @@ test("builds official reaction, direct, and streaming card requests", async () =
       cardParamMap: {
         content: "第一段第二段",
         generationMeta: "8.3 秒 · 124 字/秒 · 生成于 15:42",
+        title: "任务已完成",
         flowStatus: "3",
         config: JSON.stringify({ autoLayout: true }),
         sys_full_json_obj: JSON.stringify({ order: ["content"] }),

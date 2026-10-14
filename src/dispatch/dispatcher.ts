@@ -77,7 +77,6 @@ import { handleRobotPushCommand } from "../notify/robot-push-commands.ts";
 import { handleRoutineCommand } from "../automation/routine-commands.ts";
 import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 import {
-  PRIVATE_TASK_ACK_TEXT,
   PRIVATE_TASK_UNAVAILABLE_TEXT,
   decidePrivateTaskIntake,
   type PrivateTaskIntakePort,
@@ -2330,9 +2329,8 @@ export class Dispatcher {
       } catch {
         created = null;
       }
-      // Acknowledge every successful submit, not only the creating one: a crash between the ledger write and this row
-      // must not lose the acknowledgement, and the per-inbox outbound row already makes a re-run a no-op.
-      this.#enqueuePlain(inbox, created === null ? PRIVATE_TASK_UNAVAILABLE_TEXT : PRIVATE_TASK_ACK_TEXT, now);
+      // The task card owns acceptance, progress and the final state. A separate acknowledgement would create a second card.
+      if (created === null) this.#enqueuePlain(inbox, PRIVATE_TASK_UNAVAILABLE_TEXT, now);
     }
     this.#registry.completeInbox(inbox.inboxId);
   }

@@ -265,7 +265,7 @@ export class StreamDeliveryPump {
         templateId: "run-event-card",
         contentKey: "content",
         content: text,
-        title: preview ? PREVIEW_TITLE : text.split("\n")[0]?.slice(0, 40) || PROGRESS_UNAVAILABLE_TEXT,
+        title: preview ? PREVIEW_TITLE : "任务进度",
         feedbackEnabled: false,
       });
       const finalizedCreate = claim.terminal ? create.then(async receipt => {
@@ -385,7 +385,8 @@ export class StreamDeliveryPump {
     let bodyAllowed = false;
     try {
       const facts = this.#visibility(streamId);
-      bodyAllowed = !this.#bodyBlocked(streamId, facts) && eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+      bodyAllowed = !this.#bodyBlocked(streamId, facts) && (eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null
+        || (facts.publicGroupResult === true && !facts.tainted));
     } catch {
       this.#trace({
         kind: "channel.stream_fallback_visibility_failed",
@@ -507,7 +508,7 @@ export class StreamDeliveryPump {
       const event = logged.event;
       if (event.kind === "stage") stage = event.code;
       else if (event.kind === "status") { status = event.code; if (event.code === "running") question = null; }
-      else if (event.kind === "question") question = event.text;
+      else if (event.kind === "question") { question = event.text; status = "waiting_input"; }
     }
     if (claim.terminal) {
       const final = this.#log.finalBody(record.intakeId);
@@ -525,18 +526,20 @@ export class StreamDeliveryPump {
         }
       }
     }
-    const allowsCommitted = !blocked && eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
+    const allowsCommitted = !blocked && (eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null
+      || (claim.terminal && facts.publicGroupResult === true && !facts.tainted));
     const allowsCandidate = !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
     const allowsQuestion = !blocked && question !== null && eventAudience({ kind: "question", text: question }, facts) !== null;
     const payload = buildCardPayload({
       committed: allowsCommitted ? committed : [],
       candidate: allowsCandidate ? candidate : null,
       degraded: claim.degraded || (logMissing && !claim.terminal),
-      stageText: claim.terminal || stage === null ? "" : STAGE_TEXT[stage],
+      stageText: claim.terminal || stage === null || (status !== null && status !== "running" && status !== "received") ? "" : STAGE_TEXT[stage],
       statusText: claim.terminal ? this.#terminalText(record) : status === null ? "" : STATUS_TEXT[status],
       question: !claim.terminal && allowsQuestion ? question : null,
     });
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
+    const heartbeat = !claim.terminal && facts.publicGroupResult === true ? `\n状态更新：${new Date(this.#now()).toLocaleTimeString("zh-CN", { hour12: false })}` : "";
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${payload}${heartbeat}`);
     if (clean.length <= CARD_BODY_LIMIT) return clean;
     return `${claim.terminal ? `${this.#terminalText(record)}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}`;
   }
