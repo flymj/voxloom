@@ -17,6 +17,8 @@ export function staleScope(): DOMException {
 }
 
 const messages = Object.freeze({
+  platform_models_managed_by_provisions: "请在平台模型供给中管理该配置。",
+  platform_models_pending: "模型配置尚未生效，请重新读取核对。",
   unauthorized: "登录已失效，请重新登录。",
   account_changed: "帐号已在其他窗口切换，请重新登录。",
   agent_delete_enabled: "请先停用 Agent，再删除。",
@@ -167,6 +169,15 @@ function sharedMcpError(status: number, payload: unknown): ApiError | null {
 }
 
 export function responseError(status: number, payload: unknown): ApiError {
+  if (payload && typeof payload === "object" && (payload as {code?:unknown}).code === "platform_model_in_use") {
+    const refs = (payload as {references?:unknown}).references;
+    const labels = Array.isArray(refs) ? refs.slice(0,50).flatMap(ref => {
+      if(!ref || typeof ref!=="object" || !["agent","session","queued_attempt"].includes(ref.kind) || typeof ref.id!=="string" || typeof ref.modelId!=="string")return [];
+      return [`${ref.kind}: ${ref.id.slice(0,200)}（${ref.modelId.slice(0,200)}）`];
+    }) : [];
+    return new ApiError(status,"platform_model_in_use","模型仍被引用，请先调整："+labels.join("；"));
+  }
+
   const shared = sharedMcpError(status, payload);
   if (shared !== null) return shared;
   const assistant = assistantError(status, payload);

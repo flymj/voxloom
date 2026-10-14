@@ -227,3 +227,4 @@ describe("平台知识库供给", () => {
     expect(writes(h).at(-1)).toEqual({ path: "/provisions/knowledge/k1/delete", options: { method: "POST", body: {} } }); h.dispose();
   });
 });
+test("platform supply shows pending and only matching applied revisions as effective",async()=>{for(const modelSync of [{state:"pending",desiredRevision:"new",appliedRevision:"old"},{state:"applied",desiredRevision:"new",appliedRevision:"old"},{state:"applied",desiredRevision:"new",appliedRevision:"new"}]){const h=await harness(()=>({...data(),modelSync}));await h.page.refresh();expect(h.page.node.textContent).toContain(modelSync.state==="applied"&&modelSync.desiredRevision===modelSync.appliedRevision?"模型配置已生效":"模型配置尚未生效");h.dispose();}});

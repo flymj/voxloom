@@ -19,6 +19,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   node.dataset.design = "v2";
   let disposed = false, loading = false, acting = false, switching = false, loaded = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, revision = 0;
+  let modelSync: {state:string;desiredRevision:string;appliedRevision:string|null} | undefined;
   let providers: Provider[] = [], channels: Channel[] = [], knowledge: Knowledge[] = [], users: User[] = [], groups: Group[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); providers = []; channels = []; knowledge = []; users = []; groups = []; node.replaceChildren(); }
@@ -39,7 +40,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   async function load() {
     if (!current()) return; const ticket = ++loadEpoch; loading = true;
     try {
-      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[]; knowledge?: Knowledge[] };
+      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[]; knowledge?: Knowledge[]; modelSync?: {state:string;desiredRevision:string;appliedRevision:string|null} };
       if (!current() || ticket !== loadEpoch) return;
       if (!Array.isArray(value.providers) || !Array.isArray(value.channels)) throw new Error("Invalid response");
       const entries = Array.isArray(value.knowledge) ? value.knowledge : [];
@@ -48,7 +49,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
       if (entries.length) { try { names = await Promise.all([ctx.request("/users"), ctx.request("/groups")]); } catch { /* ids are shown instead */ } if (!current() || ticket !== loadEpoch) return; }
       users = (Array.isArray(names[0]) ? names[0] : []) as User[]; groups = (Array.isArray(names[1]) ? names[1] : []) as Group[];
       knowledge = entries.map(k => ({ knowledgeId: k.knowledgeId, label: k.label, sourceAccountId: k.sourceAccountId, kbIds: [...k.kbIds], groupIds: [...k.groupIds], distributedAccounts: k.distributedAccounts ?? 0 }));
-      revision = value.revision;
+      revision = value.revision; modelSync = value.modelSync;
       providers = value.providers.map(p => ({ providerId: p.providerId, label: p.label, baseUrl: p.baseUrl, apiFormat: p.apiFormat, apiKeyConfigured: p.apiKeyConfigured, models: [...p.models], sharedModels: [...p.sharedModels] }));
       channels = value.channels.map(c => ({ key: c.key, displayName: c.displayName, clientId: c.clientId, robotCode: c.robotCode, clientSecretConfigured: c.clientSecretConfigured }));
       loaded = true; locked = false; message.textContent = ""; render();
@@ -62,7 +63,13 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
     if (!await confirm(impact)) throw new ApiError(0, "cancelled", "已取消，输入的密钥已清空。");
     guard(epoch);
     try { return await ctx.request(path, { method, body }); }
-    catch { if (current()) { locked = true; message.textContent = "操作结果未确认，请重新读取核对；不会自动重发。"; } throw new Error("操作未确认"); }
+    catch (error) {
+      if(error instanceof ApiError && error.code==="platform_model_in_use") {
+        if(current()) message.textContent=error.message;
+        throw error;
+      }
+      if (current()) { locked = true; message.textContent = "操作结果未确认，请重新读取核对；不会自动重发。"; } throw new Error("操作未确认");
+    }
   }
   function open(definition: FeatureFormDefinition) {
     const epoch = editorEpoch; let completed = false;
@@ -222,6 +229,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
     list.replaceChildren();
     const providersPanel = el("section", "panel"), providersTitle = el("div", "panel-title");
     providersTitle.append(el("h2", "", "平台供应商"), el("span", "", "修订 " + revision + "；密钥仅显示配置状态。")); providersPanel.append(providersTitle);
+    if(modelSync && modelSync.state!=="unmanaged") providersPanel.append(note(modelSync.state==="applied" && modelSync.appliedRevision===modelSync.desiredRevision ? "模型配置已生效" : "模型配置尚未生效，请重新读取核对。"));
     const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "模型 / 分享", "操作"]) head.append(el("th", "", label)); table.append(head);
     for (const p of providers) {
       const id = p.providerId;
