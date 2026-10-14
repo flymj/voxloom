@@ -193,10 +193,10 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     h.bind("g1", "group", "private_task"); h.bind("g-conv", "group", "conversation");
     const results = (conversation: string) => textsTo(h, conversation);
 
-    // direct: acknowledgement then the result in the 1:1 chat; full trace
+    // direct: the result in the 1:1 chat, without a separate acceptance message; full trace
     h.say("d-alice", "direct", "alice", "M-HELLO please");
     await h.settle(() => results("d-alice").some((t) => t.includes("Done M-HELLO")));
-    expect(results("d-alice")[0]).not.toContain("Done");
+    expect(results("d-alice")).toEqual(["Done M-HELLO"]);
     const first = h.taskIds()[0]!;
     await h.quiet(4);
     const steps = await h.trace(U1, first);
@@ -231,7 +231,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     const tasksBefore = h.taskIds().length;
     h.say("d-dave", "direct", "dave", "M-HELLO");
     h.say("d-carol", "direct", "carol", "M-HELLO");
-    await h.settle(() => results("d-dave").length >= 2 && results("d-carol").length >= 2);
+    await h.settle(() => results("d-dave").some(t => t.includes("15 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
     expect(results("d-dave").join("\n")).toContain("15 分钟");
     expect(results("d-dave").join("\n")).toContain("恢复原请求");
     expect(results("d-carol").join("\n")).toContain("尚未获得钉钉任务权限");
@@ -309,7 +309,8 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     const id = h.taskIds()[0]!;
     await h.quiet(8);
     h.say("d-alice", "direct", "alice", "取消");
-    await h.settle(() => textsTo(h, "d-alice").some((t) => t.includes("取消")) && textsTo(h, "d-alice").length >= 3, 60_000);
+    await h.settle(() => textsTo(h, "d-alice").some((t) => t.includes("取消")), 60_000);
+    expect(textsTo(h, "d-alice")).not.toContain("已接收，正在为你处理。");
     expect((await h.service.task(U1, id)).status).toBe("cancelled");
   }, 120_000);
 });
