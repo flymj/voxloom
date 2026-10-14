@@ -29,6 +29,16 @@ const syncPlan = (token = "a".repeat(64), providerId = "private") => ({ provider
   missing_models: [{ model_id: "private:oldA", upstream_model: "old-a", label: "旧模型甲" }, { model_id: "private:oldB", upstream_model: "old-b", label: "旧模型乙" }], removed_model_ids: [] });
 const syncResult = (removed: string[] = [], providerId = "private") => ({ provider_id: providerId, status: "synced", models: syncRows, missing_models: [], removed_model_ids: removed });
 describe("正式设置页", () => {
+  test("each model row visibly identifies its provider and shared source", async () => {
+    const h = await harness(); await h.page.refresh();
+    const rows = h.page.node.querySelectorAll("tr");
+    const own = rows.find((node: import("./support/feature-harness.ts").TestNode) => node.dataset.modelId === "private:m")!;
+    const shared = rows.find((node: import("./support/feature-harness.ts").TestNode) => node.dataset.modelId === "shared:m")!;
+    expect(own.textContent).toContain("私人（private）");
+    expect(shared.textContent).toContain("共享（shared）");
+    expect(shared.textContent).toContain("平台共享");
+    h.dispose();
+  });
   test("model actions contain only edit, test and delete", async () => {
     const h = await harness(); await h.page.refresh();
     const row = h.page.node.querySelectorAll("tr").find((node: any) => node.dataset.modelId === "private:m");

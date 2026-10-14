@@ -52,7 +52,7 @@ test("Agent data adapter creates, edits and toggles a real temporary Console Age
   expect(await m.loadAgents(f.request)).toEqual([disabled]);
   const enabled = await m.toggleAgent(f.request, disabled, true);
   expect(enabled).toMatchObject({ enabled: true, revision: 4 });
-  expect(await m.loadModels(f.request)).toMatchObject({ options: [{ id: "fixture:model", label: "fixture:model" }], efforts: {}, qca: qcaReady });
+  expect(await m.loadModels(f.request)).toMatchObject({ options: [{ id: "fixture:model", label: "fixture · fixture:model" }], efforts: {}, qca: qcaReady });
 });
 
 test("Agent adapter applies source skills and metadata in one real loopback registry revision", async () => {
@@ -143,12 +143,30 @@ test("Agent responses never invent defaults for omitted configuration fields", a
   expect(m.parseAgent(complete)).toMatchObject(complete);
 });
 
-test("model choices expose only catalog labels and supported effort, not provider credentials", async () => {
+test("model choices identify the actual provider without exposing credentials", async () => {
   const m = await model();
   const models = await m.loadModels(async () => ({ providers: { secret: { credential: "must-not-leak" } }, catalog: { "p:m": { provider: "p", model: "m", label: "Model" } }, reasoningProfiles: { "p:m": { param_format: "openai_reasoning_effort", levels: ["low", "high", "private-ref"], default: "high" } } }));
-  expect(models.options).toEqual([{ id: "p:m", label: "Model" }]);
+  expect(models.options).toEqual([{ id: "p:m", label: "p · Model" }]);
   expect(models.efforts["p:m"]).toEqual(["low", "high"]);
   expect(JSON.stringify(models)).not.toContain("must-not-leak"); expect(JSON.stringify(models)).not.toContain("private-ref");
+});
+
+test("same-named models remain distinguishable by provider through selection and catalog refresh", async () => {
+  const m = await model();
+  const metadata = { providers: { genius: { label: "内部供应商", api_key: "must-not-leak", base_url: "https://private.invalid" }, bailian: { label: "百炼", shared: true } },
+    catalog: { "Qwen3.8-Max": { provider: "genius", label: "Qwen Max" }, "bailian:qwen-max": { provider: "bailian", label: "Qwen Max", shared: true }, "legacy:unknown": { label: "Unknown" } } };
+  const catalog = await m.loadModels(async path => path === "/models" ? metadata : qcaReady);
+  const h = await editorHarness({ modelId: "Qwen3.8-Max" }, catalog);
+  const choices = () => h.byId("field-modelId").children.filter(node => node.value);
+  expect(choices().find(node => node.value === "Qwen3.8-Max")?.textContent).toBe("内部供应商（genius） · Qwen Max");
+  expect(choices().find(node => node.value === "bailian:qwen-max")?.textContent).toBe("百炼（bailian） · Qwen Max · 平台共享");
+  expect(choices().find(node => node.value === "legacy:unknown")?.textContent).toBe("供应商未知 · Unknown");
+  h.input("field-modelId", "bailian:qwen-max", "change");
+  h.ui.updateModels(catalog, "");
+  expect(h.byId("field-modelId").value).toBe("bailian:qwen-max");
+  expect(h.draft().modelId).toBe("bailian:qwen-max");
+  expect(h.document.body.textContent).not.toContain("must-not-leak");
+  expect(h.document.body.textContent).not.toContain("private.invalid");
 });
 
 test("QCA catalog uses the actual server report and remote creation needs no local model", async () => {
@@ -171,7 +189,7 @@ test("model failure and pending request do not gate QCA updates; QCA failure doe
   pending.reject(new Error("model unavailable"));
   expect(await result).toMatchObject({ options: [], qca: qcaReady, modelMessage: expect.any(String) });
   const local = await m.loadModels(async path => { if (path === "/qca/catalog") throw new Error("offline"); return { catalog: { "manual:model": {} } }; });
-  expect(local).toMatchObject({ options: [{ id: "manual:model", label: "manual:model" }], qca: null, qcaMessage: expect.any(String) });
+  expect(local).toMatchObject({ options: [{ id: "manual:model", label: "供应商未知 · manual:model" }], qca: null, qcaMessage: expect.any(String) });
 });
 
 test("QCA report parser rejects malformed identities instead of inventing ready choices", async () => {

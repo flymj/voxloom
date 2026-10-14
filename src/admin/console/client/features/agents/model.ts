@@ -1,5 +1,6 @@
 import { ApiError } from "../../core/errors.ts";
 import type { ApiOptions } from "../../core/api.ts";
+import { providerLabel } from "../../ui/provider-label.ts";
 import { parseCatalog, sameRefs } from "../extensions/model.ts";
 import { parseApply, selectionIssues, selectionValue, type SkillSelectionDraft } from "../extensions/picker-model.ts";
 
@@ -287,7 +288,11 @@ async function loadLocalModels(request: AgentRequest): Promise<ModelChoices> {
   const efforts: Record<string, Effort[]> = Object.create(null);
   for (const [id, value] of Object.entries(payload.catalog)) {
     if (!object(value)) continue;
-    options.push({ id, label: typeof value.label === "string" && value.label ? value.label : id });
+    const providerId = typeof value.provider === "string" ? value.provider : "";
+    const provider = object(payload.providers) && object(payload.providers[providerId]) ? payload.providers[providerId] : {};
+    const name = typeof value.label === "string" && value.label ? value.label : id;
+    const shared = value.shared === true || provider.shared === true;
+    options.push({ id, label: `${providerLabel(providerId, typeof provider.label === "string" ? provider.label : undefined)} · ${name}${shared ? " · 平台共享" : ""}` });
     const profile = object(payload.reasoningProfiles) ? payload.reasoningProfiles[id] : null;
     if (object(profile) && ["openai_reasoning_effort", "moonshot_reasoning_effort"].includes(String(profile.param_format)) && Array.isArray(profile.levels)) efforts[id] = [...new Set(profile.levels.filter((level): level is Effort => typeof level === "string" && effortValues.includes(level as Effort)))];
   }
