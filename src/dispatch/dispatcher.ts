@@ -1,6 +1,7 @@
 import { isPublicReadIntent, needsPersonalCapability, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
-import { currentSharedEntries, prepareSharedMcpRun, sharedToolsSummary, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
+import type { RunAuthority } from "../accounts/run-authority.ts";
+import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, sharedToolsSummary, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
@@ -1359,9 +1360,20 @@ export class Dispatcher {
           publicReadConversation && sharedEntries.length > 0 && admission === null && chatPushIntent === null && roomPrompt === null &&
           this.#sharedMcp !== undefined && this.#paths !== undefined
         ) {
+          // Principal is the MCP source (share source account, or the host's own scope); requester stays the sender, who confirms writes.
+          // The sender's bound account is not part of ChannelSenderContext, so it is null here; it only feeds describe/trace.
+          const authority: RunAuthority = {
+            principal: sharedMcpPrincipal(this.#sharedMcp, installation),
+            requester: {
+              kind: "channel_member", accountId: null,
+              // subjectId is event.senderId exactly (the confirmer id); the other fields are descriptive only.
+              sender: { clientId: event.recipientClientId ?? "", corpId: event.senderCorpId ?? "", subjectKind: event.senderSubjectKind ?? "open", subjectId: event.senderId, displayName: event.senderDisplayName },
+            },
+            delegation: null,
+          };
           sharedRun = await prepareSharedMcpRun({
             dependency: this.#sharedMcp, paths: this.#paths, installation, entries: sharedEntries,
-            inboxId: inbox.inboxId, senderId: event.senderId,
+            inboxId: inbox.inboxId, authority,
             conversation: { connectionId: event.connectionId, conversationId: event.conversationId, senderDisplayName: event.senderDisplayName, inboundTransportEventId: event.transportEventId },
             getInstallation: (id) => this.#registry.getInstallation(id),
           });

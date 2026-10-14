@@ -5,6 +5,7 @@ import { sharedMcpInstruction, type McpRunGrant } from "../executor/mcp-mount.ts
 import type { McpMountHost } from "../mcp/mount-host.ts";
 import type { SharedMcpConfirmationRouter, SharedMcpRunContext } from "./shared-mcp-confirm.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
+import type { RunAuthority, RunPrincipal } from "../accounts/run-authority.ts";
 import { sharedMcpEntryStatus, sharedMcpFingerprint } from "../mcp/shared-mcp.ts";
 
 /** Group-shared MCP dependency of the Dispatcher: the process-scope mount host and the account whose configuration it reads. */
@@ -27,6 +28,13 @@ type ShareScope = Pick<ConversationInstallation, "groupShareMode" | "shareSource
 export function sharedMcpOwner(dependency: Pick<SharedMcpDependency, "ownerAccountId" | "localAccountId">, installation: Pick<ConversationInstallation, "shareSourceAccountId">): string {
   const source = installation.shareSourceAccountId;
   return source === null || source === dependency.localAccountId ? dependency.ownerAccountId : source;
+}
+
+/** The principal whose MCP scope serves an installation's shared entries: its share source account, else the process's own scope as host. Same resolution as `sharedMcpOwner`. */
+export function sharedMcpPrincipal(dependency: Pick<SharedMcpDependency, "ownerAccountId" | "localAccountId">, installation: Pick<ConversationInstallation, "shareSourceAccountId">): RunPrincipal {
+  const owner = sharedMcpOwner(dependency, installation);
+  return owner === dependency.ownerAccountId && (installation.shareSourceAccountId === null || installation.shareSourceAccountId === dependency.localAccountId)
+    ? { kind: "host", hostAccountId: dependency.ownerAccountId } : { kind: "account", accountId: owner };
 }
 
 /** Settings location of `owner`: the process paths for its own scope, the source account's tenant otherwise. */
@@ -83,7 +91,8 @@ export async function prepareSharedMcpRun(input: {
   installation: Pick<ConversationInstallation, "installationId" | "bindingEpoch"> & ShareScope;
   entries: readonly InstallationSharedMcpServer[];
   inboxId: string;
-  senderId: string;
+  /** Principal is the MCP scope owner; the requester must be the channel member whose subject id confirms writes. */
+  authority: RunAuthority;
   /** Where the confirmation prompt goes and who may answer it. */
   conversation: { connectionId: string; conversationId: string; senderDisplayName: string; inboundTransportEventId?: string | undefined };
   getInstallation: (installationId: string) => ConversationInstallation | null;
@@ -92,7 +101,10 @@ export async function prepareSharedMcpRun(input: {
   if (entries.length === 0) return null;
   const epoch = installation.bindingEpoch;
   const source = installation.shareSourceAccountId;
-  const owner = sharedMcpOwner(dependency, installation);
+  const { principal, requester } = input.authority;
+  if (requester.kind !== "channel_member") throw new Error("shared_mcp_requires_channel_member");
+  const owner = principal.kind === "account" ? principal.accountId : principal.hostAccountId;
+  const senderId = requester.sender.subjectId;
   const captured = new Map(entries.map((entry) => [entry.serverId, new Map(entry.tools.map((tool) => [tool.name, tool.access] as const))]));
   const fingerprints = new Map(entries.map((entry) => [entry.serverId, entry.fingerprint]));
   const guard = (serverId: string, tool: string | null): boolean => {
@@ -112,7 +124,7 @@ export async function prepareSharedMcpRun(input: {
     return config !== undefined && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
   };
   const context: SharedMcpRunContext = {
-    installationId: installation.installationId, senderId: input.senderId, hostLabel: (source === null ? undefined : dependency.hostLabelFor?.(source) ?? undefined) ?? dependency.hostLabel ?? "Agent 宿主",
+    installationId: installation.installationId, senderId, hostLabel: (source === null ? undefined : dependency.hostLabelFor?.(source) ?? undefined) ?? dependency.hostLabel ?? "Agent 宿主",
     ...input.conversation,
   };
   // Unregistering also ends the run's open confirmations: nothing is executed once the lease is gone.
@@ -128,7 +140,7 @@ export async function prepareSharedMcpRun(input: {
         guard,
         maxCalls: 16,
         maxResultChars: 32_768,
-        context: { installationId: installation.installationId, senderId: input.senderId },
+        context: { installationId: installation.installationId, senderId },
       },
     });
     if (lease === null) {
