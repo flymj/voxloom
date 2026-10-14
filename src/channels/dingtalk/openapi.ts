@@ -576,7 +576,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
         cardParamMap: {
           [input.contentKey]: input.content,
           generationMeta: input.error ? "" : input.generationMeta ?? "",
-          title: input.error ? "任务未完成" : input.content.startsWith("任务已取消") ? "任务已取消" : "任务已完成",
+          title: input.error ? "任务未完成" : input.content.startsWith("任务已取消") ? "任务已取消"
+            : input.content.startsWith("任务未开始") ? "任务未开始"
+            : /^(本轮运行已结束|任务已完成)/u.test(input.content) ? "任务已完成" : "任务已结束",
           flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),
