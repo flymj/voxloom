@@ -101,7 +101,7 @@ import type { MemoryActor, MemoryStatus, MemoryTier } from "../knowledge/memory-
 import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
 import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 import type { MemoryActionKind, MemoryActionStatus } from "../knowledge/memory-actions.ts";
-import type { MemoryPromptMode } from "../storage/registry.ts";
+import type { MemoryPromptMode, SharedMcpWriteRecord } from "../storage/registry.ts";
 
 const OPERATOR_CLI: MemoryActor = { actorId: null, role: "operator", via: "cli" };
 import { KnowledgeImportService } from "../knowledge/import-service.ts";
@@ -1701,6 +1701,12 @@ export class AdminService {
         ),
       () => this.installation(installationId).revision,
     );
+  }
+
+  /** Latest group-shared write calls (confirmation requests, decisions and upstream results) of one installation. */
+  installationSharedMcpAudit(installationId: string, limit = 20): SharedMcpWriteRecord[] {
+    this.installation(installationId);
+    return this.#registry.listSharedMcpWrites(installationId, limit);
   }
 
   /** The installation with each shared MCP entry's live status against this scope's settings and credentials. */

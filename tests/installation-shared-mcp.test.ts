@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { AdminService, type SharedMcpToolsSource } from "../src/admin/admin-service.ts";
+import { startAdminConsole } from "../src/admin/console-server.ts";
 import { runCli } from "../src/cli.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings } from "../src/config/settings.ts";
@@ -279,4 +280,59 @@ test("CLI: shared-mcp without --ack prints the preview and exits 2; with --ack w
   expect(JSON.parse(cleared.stdout).sharedMcp).toEqual([]);
   const both = await runCli([...base, "installation", "shared-mcp", "--installation", f.id, "--expected-revision", "1"]);
   expect(both.code).toBe(2);
+});
+
+test("schema 66 adds the audit entity/action index; v65 databases migrate", () => {
+  expect(REGISTRY_SCHEMA_VERSION).toBeGreaterThanOrEqual(66);
+  const f = setup();
+  const file = f.paths.registryDb;
+  f.registry.close();
+  const db = new Database(file);
+  db.exec("DROP INDEX idx_audit_entity_action");
+  db.exec("UPDATE schema_meta SET version=65");
+  db.close();
+  const upgraded = Registry.open(file);
+  try {
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    const raw = new Database(file, { readonly: true });
+    expect(raw.query("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_audit_entity_action'").all()).toHaveLength(1);
+    raw.close();
+  } finally { upgraded.close(); }
+});
+
+test("registry shared write audit: record, count by outcome and time, list newest first", () => {
+  const f = setup();
+  const detail = { senderId: "s1", serverId: "quotes", tool: "submit_order", inboxId: "i1" };
+  f.registry.recordSharedMcpWrite(f.id, { ...detail, outcome: "approved" });
+  f.registry.recordSharedMcpWrite(f.id, { ...detail, outcome: "approved" });
+  f.registry.recordSharedMcpWrite(f.id, { ...detail, outcome: "rejected" });
+  f.registry.recordSharedMcpWrite("other", { ...detail, outcome: "approved" });
+  expect(f.registry.countSharedMcpWrites(f.id, { outcome: "approved", since: 0 })).toBe(2);
+  expect(f.registry.countSharedMcpWrites(f.id, { outcome: "approved", since: Date.now() + 1000 })).toBe(0);
+  expect(f.registry.countSharedMcpWrites(f.id, { outcome: "expired", since: 0 })).toBe(0);
+  const listed = f.registry.listSharedMcpWrites(f.id, 2);
+  expect(listed.map((row) => row.outcome)).toEqual(["rejected", "approved"]);
+  expect(listed[0]).toMatchObject({ ...detail, outcome: "rejected" });
+});
+
+test("audit API and CLI show the latest 20 shared write records", async () => {
+  const f = setup();
+  for (let i = 0; i < 25; i++) f.registry.recordSharedMcpWrite(f.id, { outcome: i % 2 ? "ok" : "approved", senderId: "s1", serverId: "quotes", tool: `t${i}`, inboxId: `i${i}` });
+  f.registry.close();
+  const consoleServer = await startAdminConsole({ paths: f.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  cleanups.push(consoleServer.stop);
+  const headers = { authorization: "Bearer test-console-token", origin: consoleServer.origin };
+  const response = await fetch(`${consoleServer.origin}/api/admin/v1/installations/${f.id}/shared-mcp/audit`, { headers });
+  expect(response.status).toBe(200);
+  const body = await response.json() as { writes: Array<{ tool: string }> };
+  expect(body.writes).toHaveLength(20);
+  expect(body.writes[0]!.tool).toBe("t24");
+  const missing = await fetch(`${consoleServer.origin}/api/admin/v1/installations/nope/shared-mcp/audit`, { headers });
+  expect(missing.status).toBe(404);
+  const json = await runCli(["--data-dir", f.root, "installation", "shared-mcp-audit", "--installation", f.id, "--json"]);
+  expect(json.code).toBe(0);
+  expect(JSON.parse(json.stdout).writes).toHaveLength(20);
+  const text = await runCli(["--data-dir", f.root, "installation", "shared-mcp-audit", "--installation", f.id]);
+  expect(text.code).toBe(0);
+  expect(text.stdout).toContain("quotes/t24");
 });

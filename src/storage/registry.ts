@@ -77,7 +77,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 65;
+export const REGISTRY_SCHEMA_VERSION = 66;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -774,7 +774,21 @@ CREATE TABLE IF NOT EXISTS audit(
   detail_json TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_audit_entity_action
+  ON audit(entity_type, entity_id, action, created_at);
 `;
+
+const SHARED_MCP_WRITE_ACTION = "installation.shared_mcp.write";
+
+export interface SharedMcpWriteDetail {
+  outcome: string;
+  senderId?: string | undefined;
+  serverId: string;
+  tool: string;
+  inboxId?: string | undefined;
+  argsSummary?: string | undefined;
+}
+export type SharedMcpWriteRecord = SharedMcpWriteDetail & { auditId: string; createdAt: number };
 
 const COUNTABLE_TABLES = new Set([
   "agents",
@@ -3117,6 +3131,11 @@ export class Registry {
           addColumnIfMissing(db, "installations", "shared_mcp_json", "TEXT NOT NULL DEFAULT '[]'");
           current = 65;
         }
+        if (current === 65) {
+          // Audit lookups by entity and action (group-shared write quota and the audit view).
+          db.exec("CREATE INDEX IF NOT EXISTS idx_audit_entity_action ON audit(entity_type, entity_id, action, created_at)");
+          current = 66;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -5308,6 +5327,25 @@ export class Registry {
       });
       return installation;
     }).immediate();
+  }
+
+  /** One group-shared write call (requested / approved / rejected / expired / hourly_limit / ok / upstream_error / budget_exceeded). */
+  recordSharedMcpWrite(installationId: string, detail: SharedMcpWriteDetail): void {
+    this.audit(SHARED_MCP_WRITE_ACTION, "installation", installationId, { ...detail });
+  }
+
+  countSharedMcpWrites(installationId: string, filter: { outcome: string; since: number }): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM audit WHERE entity_type='installation' AND entity_id=? AND action=? AND created_at>=? AND json_extract(detail_json,'$.outcome')=?")
+      .get(installationId, SHARED_MCP_WRITE_ACTION, filter.since, filter.outcome) as { n: number };
+    return row.n;
+  }
+
+  listSharedMcpWrites(installationId: string, limit: number): SharedMcpWriteRecord[] {
+    const rows = this.db
+      .query("SELECT audit_id,detail_json,created_at FROM audit WHERE entity_type='installation' AND entity_id=? AND action=? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .all(installationId, SHARED_MCP_WRITE_ACTION, Math.max(1, Math.min(200, Math.trunc(limit)))) as { audit_id: string; detail_json: string; created_at: number }[];
+    return rows.map((row) => ({ auditId: row.audit_id, createdAt: row.created_at, ...(JSON.parse(row.detail_json) as SharedMcpWriteDetail) }));
   }
 
   rebindInstallation(

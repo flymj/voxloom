@@ -56,7 +56,8 @@ export interface McpMountHost {
   prepare(input: {
     runRef: string;
     serverIds: readonly string[];
-    confirmation: McpConfirmationPort;
+    /** Required unless the host was created with its own `confirmation` (the one port its proxy uses). */
+    confirmation?: McpConfirmationPort | undefined;
     /**
      * Whose MCP configuration the ids refer to: the platform owner resolves from the platform settings and credentials,
      * any other account from its own tenant (`users/<id>`). The two are never mixed.
@@ -85,6 +86,8 @@ export function createMcpMountHost(options: {
   paths: VoxLoomPaths;
   credentials: CredentialStore;
   audit?: ((line: McpAuditLine) => void) | undefined;
+  /** The single confirmation port of this host's proxy (it captures the first port it is given); otherwise the first prepare's. */
+  confirmation?: McpConfirmationPort | undefined;
   service?: McpServiceOptions | undefined;
 }): McpMountHost {
   const tenants = new Map<string, OwnerScope>();
@@ -171,7 +174,7 @@ export function createMcpMountHost(options: {
       const scope = scopeOf(ownerAccountId);
       const configured = readSettings(scope.paths).mcpServers.filter((item) => mountable(item) && serverIds.includes(item.serverId));
       if (configured.length === 0) return null;
-      const handle = await server(confirmation);
+      const handle = await server(options.confirmation ?? confirmation ?? { request: async () => "rejected" });
       const issued = handle.issueGrant({ runRef, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict });
       // Tool tiers for the run instruction. Best effort: an unreachable server is listed without tools, never blocks the run.
       const signal = AbortSignal.timeout(GRANT_TOOLS_TIMEOUT_MS);

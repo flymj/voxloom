@@ -2377,6 +2377,12 @@ async function routeRequest(
       body.expectedRevision,
     ));
   }
+  const installationSharedMcpAudit = path.match(
+    /^\/api\/admin\/v1\/installations\/([^/]+)\/shared-mcp\/audit$/u,
+  );
+  if (installationSharedMcpAudit !== null && request.method === "GET") {
+    return jsonResponse(200, { writes: admin.installationSharedMcpAudit(decodeURIComponent(installationSharedMcpAudit[1]!), 20) });
+  }
   const installationSharedMcp = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/shared-mcp$/u,
   );

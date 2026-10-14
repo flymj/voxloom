@@ -163,6 +163,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
   voxloom [--data-dir PATH] installation web-access --installation ID --enabled true|false --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; restart not needed
+  voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
@@ -2092,6 +2093,13 @@ async function installationCommand(
   json: boolean,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
+  if (action === "shared-mcp-audit") {
+    const options = parseOptions(args.slice(1), ["--installation"]);
+    const writes = admin.installationSharedMcpAudit(required(options, "--installation"), 20);
+    if (json) return success({ writes }, true);
+    return success(writes.length === 0 ? "no shared write calls recorded" : writes.map((row) =>
+      `${new Date(row.createdAt).toISOString()} ${row.outcome} ${row.serverId}/${row.tool} sender=${row.senderId ?? "-"} run=${row.inboxId ?? "-"}`).join("\n"), false);
+  }
   if (action === "shared-mcp") {
     const options = parseOptions(args.slice(1), ["--installation", "--servers", "--expected-revision"], ["--clear", "--ack", "--ack-write"]);
     const clear = options.flags.has("--clear");

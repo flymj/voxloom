@@ -3,12 +3,17 @@ import { readSettings, type McpServerConfig } from "../config/settings.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { sharedMcpInstruction, type McpRunGrant } from "../executor/mcp-mount.ts";
 import type { McpMountHost } from "../mcp/mount-host.ts";
+import type { SharedMcpConfirmationRouter, SharedMcpRunContext } from "./shared-mcp-confirm.ts";
 import { sharedMcpEntryStatus, sharedMcpFingerprint } from "../mcp/shared-mcp.ts";
 
 /** Group-shared MCP dependency of the Dispatcher: the process-scope mount host and the account whose configuration it reads. */
 export interface SharedMcpDependency {
   host: McpMountHost;
   ownerAccountId: string;
+  /** Confirmation router behind the host's only confirmation port; write calls of a run wait on it. */
+  confirmations: SharedMcpConfirmationRouter;
+  /** How the group sees the account that executes shared writes. */
+  hostLabel?: string | undefined;
 }
 
 /** Entries of `installation.sharedMcp` that are still valid against the current settings and credentials. */
@@ -60,6 +65,8 @@ export async function prepareSharedMcpRun(input: {
   entries: readonly InstallationSharedMcpServer[];
   inboxId: string;
   senderId: string;
+  /** Where the confirmation prompt goes and who may answer it. */
+  conversation: { connectionId: string; conversationId: string; senderDisplayName: string; inboundTransportEventId?: string | undefined };
   getInstallation: (installationId: string) => ConversationInstallation | null;
 }): Promise<SharedMcpRun | null> {
   const { dependency, paths, installation, entries } = input;
@@ -77,12 +84,17 @@ export async function prepareSharedMcpRun(input: {
     const config = readSettings(paths).mcpServers.find((item) => item.serverId === serverId);
     return config !== undefined && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
   };
+  const context: SharedMcpRunContext = {
+    installationId: installation.installationId, senderId: input.senderId, hostLabel: dependency.hostLabel ?? "Agent 宿主",
+    ...input.conversation,
+  };
+  // Unregistering also ends the run's open confirmations: nothing is executed once the lease is gone.
+  const release = dependency.confirmations.register(input.inboxId, context);
   try {
     const lease = await dependency.host.prepare({
       ownerAccountId: dependency.ownerAccountId,
       runRef: input.inboxId,
       serverIds: entries.map((entry) => entry.serverId),
-      confirmation: { request: async () => "rejected" },
       restrict: {
         tools: captured,
         maxWriteCalls: 4,
@@ -93,11 +105,13 @@ export async function prepareSharedMcpRun(input: {
       },
     });
     if (lease === null) {
+      release();
       console.warn("shared_mcp_unavailable", installation.installationId);
       return null;
     }
-    return { grant: lease.grant, instruction: sharedMcpInstruction(lease.grant), close: () => lease.close() };
+    return { grant: lease.grant, instruction: sharedMcpInstruction(lease.grant), close: async () => { release(); await lease.close(); } };
   } catch {
+    release();
     console.warn("shared_mcp_unavailable", installation.installationId);
     return null;
   }

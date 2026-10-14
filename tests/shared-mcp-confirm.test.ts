@@ -1,0 +1,289 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { McpApprovals } from "../src/accounts/personal-tools/mcp-approvals.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings, type McpServerConfig } from "../src/config/settings.ts";
+import { Dispatcher } from "../src/dispatch/dispatcher.ts";
+import {
+  createSharedMcpConfirmationRouter,
+  parseSharedMcpReply,
+  type SharedMcpConfirmationAudit,
+  type SharedMcpPrompt,
+  type SharedMcpRunContext,
+} from "../src/dispatch/shared-mcp-confirm.ts";
+import type { InstallationSharedMcpServer } from "../src/domain.ts";
+import type { McpMountHost } from "../src/mcp/mount-host.ts";
+import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
+import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+const context = (patch: Partial<SharedMcpRunContext> = {}): SharedMcpRunContext => ({
+  installationId: "inst-1", connectionId: "c1", conversationId: "conv", senderId: "staff-1", senderDisplayName: "小王", hostLabel: "平台", ...patch,
+});
+const request = (runRef = "run-1", signal = new AbortController().signal) => ({ runRef, serverId: "crm", tool: "submit", argsSummary: "id=7", signal });
+
+function router(options: { ttlMs?: number; count?: number; now?: () => number } = {}) {
+  const prompts: SharedMcpPrompt[] = [];
+  const audits: SharedMcpConfirmationAudit[] = [];
+  const counted: number[] = [];
+  const instance = createSharedMcpConfirmationRouter({
+    approvals: new McpApprovals({ ttlMs: options.ttlMs ?? 240_000 }),
+    ttlMs: options.ttlMs,
+    send: prompt => { prompts.push(prompt); },
+    audit: (_installation, detail) => { audits.push(detail); },
+    countApprovedSince: (_installation, since) => { counted.push(since); return options.count ?? 0; },
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
+  return { instance, prompts, audits, counted };
+}
+const codeOf = (prompt: SharedMcpPrompt) => /确认 ([A-Z0-9]{6})」/u.exec(prompt.text)![1]!;
+/** Inbox availability carries a few ms of ingress delay; a tick slightly ahead always claims. */
+const later = () => Date.now() + 1_000;
+const tick = () => new Promise(resolve => setTimeout(resolve, 5));
+const reply = (text: string, patch: Record<string, string> = {}) => ({ connectionId: "c1", conversationId: "conv", senderId: "staff-1", text, ...patch });
+
+test("an unregistered run is rejected without a prompt or an audit row", async () => {
+  const h = router();
+  await expect(h.instance.port.request(request("ghost"))).resolves.toBe("rejected");
+  expect(h.prompts).toEqual([]);
+  expect(h.audits).toEqual([]);
+});
+
+test("the prompt names the initiator, the tool, the arguments, the host, the code and the validity", async () => {
+  const h = router();
+  h.instance.register("run-1", context());
+  const pending = h.instance.port.request(request());
+  await tick();
+  const text = h.prompts[0]!.text;
+  expect(text).toContain("@小王");
+  expect(text).toContain("「crm/submit」");
+  expect(text).toContain("参数：id=7");
+  expect(text).toContain("由 平台 的账号执行");
+  expect(text).toContain(`「@机器人 确认 ${codeOf(h.prompts[0]!)}」`);
+  expect(text).toContain(`「@机器人 取消 ${codeOf(h.prompts[0]!)}」`);
+  expect(text).toContain("4 分钟内有效");
+  expect(h.prompts[0]).toMatchObject({ runRef: "run-1", context: { connectionId: "c1", conversationId: "conv" } });
+  h.instance.decideReply(reply(`确认 ${codeOf(h.prompts[0]!)}`));
+  await expect(pending).resolves.toBe("approved");
+});
+
+test("only the initiator's code settles; the reply may carry the @mention; every outcome is audited", async () => {
+  const h = router();
+  h.instance.register("run-1", context());
+  const pending = h.instance.port.request(request());
+  await tick();
+  const code = codeOf(h.prompts[0]!);
+  expect(h.instance.decideReply(reply(`确认 ${code}`, { senderId: "staff-2" }))).toBeNull();
+  expect(h.instance.decideReply(reply(`确认 ${code}`, { conversationId: "other" }))).toBeNull();
+  expect(h.instance.decideReply(reply("你好"))).toBeNull();
+  expect(h.instance.decideReply(reply("确认 ZZZZZZ"))).toBe("unknown_code");
+  expect(h.instance.decideReply(reply(`@机器人 确认 ${code.toLowerCase()}`))).toBe("approved");
+  await expect(pending).resolves.toBe("approved");
+  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "approved"]);
+  expect(h.audits[0]).toMatchObject({ senderId: "staff-1", serverId: "crm", tool: "submit", inboxId: "run-1", argsSummary: "id=7" });
+  // Nothing is pending any more: the same text now falls through.
+  expect(h.instance.decideReply(reply(`确认 ${code}`))).toBeNull();
+});
+
+test("a cancel reply rejects", async () => {
+  const h = router();
+  h.instance.register("run-1", context());
+  const pending = h.instance.port.request(request());
+  await tick();
+  expect(h.instance.decideReply(reply(`@机器人 取消 ${codeOf(h.prompts[0]!)}`))).toBe("rejected");
+  await expect(pending).resolves.toBe("rejected");
+  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "rejected"]);
+});
+
+test("unknown_code needs a pending record of that very sender; otherwise null", async () => {
+  const h = router();
+  h.instance.register("run-1", context());
+  expect(h.instance.decideReply(reply("确认 ABC234"))).toBeNull();
+  const pending = h.instance.port.request(request());
+  await tick();
+  expect(h.instance.decideReply(reply("确认 ABC234", { senderId: "staff-2" }))).toBeNull();
+  expect(h.instance.decideReply(reply("确认 ABC234"))).toBe("unknown_code");
+  h.instance.decideReply(reply(`确认 ${codeOf(h.prompts[0]!)}`));
+  await pending;
+});
+
+test("an unanswered request expires and is audited", async () => {
+  const h = router({ ttlMs: 30 });
+  h.instance.register("run-1", context());
+  await expect(h.instance.port.request(request())).resolves.toBe("expired");
+  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "expired"]);
+});
+
+test("an aborted call and an unregistered run settle expired", async () => {
+  const h = router();
+  const abort = new AbortController();
+  h.instance.register("run-1", context());
+  const aborted = h.instance.port.request(request("run-1", abort.signal));
+  await tick();
+  abort.abort();
+  await expect(aborted).resolves.toBe("expired");
+  const unregister = h.instance.register("run-2", context());
+  const closing = h.instance.port.request(request("run-2"));
+  await tick();
+  unregister();
+  await expect(closing).resolves.toBe("expired");
+  await expect(h.instance.port.request(request("run-2"))).resolves.toBe("rejected");
+  expect(h.audits.map(row => row.outcome)).toEqual(["requested", "expired", "requested", "expired"]);
+});
+
+test("the hourly quota uses the injected count and clock and audits hourly_limit", async () => {
+  const h = router({ count: 20, now: () => 10_000_000 });
+  h.instance.register("run-1", context());
+  await expect(h.instance.port.request(request())).resolves.toBe("rejected");
+  expect(h.counted).toEqual([10_000_000 - 3_600_000]);
+  expect(h.audits.map(row => row.outcome)).toEqual(["hourly_limit"]);
+  expect(h.prompts).toEqual([]);
+  const below = router({ count: 19 });
+  below.instance.register("run-1", context());
+  const pending = below.instance.port.request(request());
+  await tick();
+  expect(below.prompts).toHaveLength(1);
+  below.instance.decideReply(reply(`确认 ${codeOf(below.prompts[0]!)}`));
+  await pending;
+});
+
+test("reply parsing strips a leading @mention, including one with spaces in the name", () => {
+  expect(parseSharedMcpReply("确认 ABC234")).toEqual({ decision: "approve", code: "ABC234" });
+  expect(parseSharedMcpReply("@机器人 取消 abc234")).toEqual({ decision: "reject", code: "ABC234" });
+  expect(parseSharedMcpReply("@My Bot 确认 ABC234。")).toEqual({ decision: "approve", code: "ABC234" });
+  expect(parseSharedMcpReply("@机器人 确认推送 ABC234")).toBeNull();
+  expect(parseSharedMcpReply("@机器人 取消")).toBeNull();
+  expect(parseSharedMcpReply("请确认 ABC234 谢谢")).toBeNull();
+});
+
+// ---- dispatcher ----
+
+const server = (): McpServerConfig => ({
+  serverId: "crm", label: "CRM", url: "https://crm.example.test/mcp", transport: "streamable-http" as const,
+  auth: { kind: "none" as const }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString(),
+});
+const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: false, tools: [{ name: "submit", tier: "write" as const }] }] };
+
+function setup() {
+  const f = makeDispatchFixture();
+  const root = mkdtempSync(join(tmpdir(), "voxloom-shared-confirm-"));
+  roots.push(root);
+  const paths = resolvePaths(root);
+  writeSettings(paths, { mcpServers: [server()] });
+  const bound = f.bind("conv", "Assistant", "Answer", { conversationKind: "group" });
+  const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "submit", access: "write" }], fingerprint: sharedMcpFingerprint(server()), confirmedAt: 1 };
+  const installation = f.registry.setInstallationSharedMcp(bound.installationId, [entry], bound.revision);
+  Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: "public_read" }) });
+  let closes = 0;
+  const host = {
+    list: () => [{ serverId: "crm", label: "CRM", readOnly: false, credentialConfigured: true }],
+    tools: async () => ({ ok: false as const, reason: "failed" as const }),
+    prepare: async () => ({ grant: GRANT, close: async () => { closes++; } }),
+    close: async () => {},
+  } as unknown as McpMountHost;
+  const prompts: SharedMcpPrompt[] = [];
+  const audits: SharedMcpConfirmationAudit[] = [];
+  const confirmations = createSharedMcpConfirmationRouter({
+    send: prompt => { prompts.push(prompt); dispatcher.sendSharedMcpPrompt(prompt); },
+    audit: (id, detail) => { audits.push(detail); f.registry.recordSharedMcpWrite(id, detail); },
+    countApprovedSince: (id, since) => f.registry.countSharedMcpWrites(id, { outcome: "approved", since }),
+  });
+  const dispatcher: Dispatcher = new Dispatcher({
+    ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, hostLabel: "平台" },
+    privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
+      inspectSender: () => ({ bound: false, services: [] }) as never,
+      async submit() { return { created: true }; },
+    } },
+  });
+  const connection = f.registry.getConnection("c1")!;
+  const event = (msgId: string, text: string, staffId = "staff-1") => normalizeDingTalkCallback("c1", JSON.stringify({
+    conversationType: "2", conversationId: "conv", msgId, senderStaffId: staffId, senderId: `open-${staffId}`,
+    senderCorpId: "corp-1", senderNick: "小王", msgtype: "text", text: { content: text }, isInAtList: true,
+  }), 1, connection).event;
+  // The run stands in for the proxy: a write call that waits on the router's port.
+  const outcomes: string[] = [];
+  f.runtime.beforeComplete = async input => {
+    if (input.message !== "提交订单") return;
+    outcomes.push(await confirmations.port.request({ runRef: input.correlationId, serverId: "crm", tool: "submit", argsSummary: "id=7", signal: new AbortController().signal }));
+  };
+  return { f, installation, event, dispatcher, prompts, audits, outcomes, closes: () => closes };
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i++) await tick();
+  expect(check()).toBe(true);
+}
+const sentTexts = (h: ReturnType<typeof setup>) => h.f.channel.sent.map(item => item.message.text);
+
+test("the initiator's confirmation is handled while the run is still blocked on the lane", async () => {
+  const h = setup();
+  h.f.registry.acceptEvent(h.event("msg-1", "提交订单"));
+  const first = h.dispatcher.tick(later());
+  await until(() => h.prompts.length === 1);
+  expect(h.outcomes).toEqual([]);
+  h.f.registry.acceptEvent(h.event("msg-2", `@机器人 确认 ${codeOf(h.prompts[0]!)}`));
+  await h.dispatcher.tick(later());
+  await first;
+  expect(h.outcomes).toEqual(["approved"]);
+  expect(sentTexts(h)).toContain("已确认，继续执行。");
+  // The confirmation did not run as a conversation turn.
+  expect(h.f.runtime.calls).toHaveLength(1);
+  expect(sentTexts(h).some(text => text?.includes("@小王") && text.includes("crm/submit"))).toBe(true);
+  expect(h.closes()).toBe(1);
+  expect(h.f.registry.listSharedMcpWrites(h.installation.installationId, 10).map(row => row.outcome)).toEqual(["approved", "requested"]);
+  expect(h.f.registry.getOutboundByInbox(`shared-mcp-confirm:${h.prompts[0]!.approvalId}`)).not.toBeNull();
+});
+
+test("a cancel fails the held call", async () => {
+  const h = setup();
+  h.f.registry.acceptEvent(h.event("msg-1", "提交订单"));
+  const first = h.dispatcher.tick(later());
+  await until(() => h.prompts.length === 1);
+  h.f.registry.acceptEvent(h.event("msg-2", `@机器人 取消 ${codeOf(h.prompts[0]!)}`));
+  await h.dispatcher.tick(later());
+  await first;
+  expect(h.outcomes).toEqual(["rejected"]);
+  expect(sentTexts(h)).toContain("已取消该写操作。");
+});
+
+test("a wrong code from the initiator gets the invalid-code reply and the call stays held", async () => {
+  const h = setup();
+  h.f.registry.acceptEvent(h.event("msg-1", "提交订单"));
+  const first = h.dispatcher.tick(later());
+  await until(() => h.prompts.length === 1);
+  h.f.registry.acceptEvent(h.event("msg-2", "@机器人 确认 ZZZZZZ"));
+  await h.dispatcher.tick(later());
+  expect(sentTexts(h)).toContain("确认码无效或已过期。");
+  expect(h.outcomes).toEqual([]);
+  h.f.registry.acceptEvent(h.event("msg-3", `确认 ${codeOf(h.prompts[0]!)}`));
+  await h.dispatcher.tick(later());
+  await first;
+  expect(h.outcomes).toEqual(["approved"]);
+});
+
+test("another sender's reply is not intercepted and cannot settle the call", async () => {
+  const h = setup();
+  h.f.registry.acceptEvent(h.event("msg-1", "提交订单"));
+  const first = h.dispatcher.tick(later());
+  await until(() => h.prompts.length === 1);
+  const code = codeOf(h.prompts[0]!);
+  h.f.registry.acceptEvent(h.event("msg-2", `@机器人 确认 ${code}`, "staff-2"));
+  // This message takes the normal path (and queues for a slot behind the held run), it is not a confirmation.
+  const second = h.dispatcher.tick(later());
+  await tick();
+  await tick();
+  expect(h.outcomes).toEqual([]);
+  expect(sentTexts(h)).not.toContain("已确认，继续执行。");
+  expect(sentTexts(h)).not.toContain("确认码无效或已过期。");
+  h.f.registry.acceptEvent(h.event("msg-3", `确认 ${code}`));
+  await h.dispatcher.tick(later());
+  await Promise.all([first, second]);
+  expect(h.outcomes).toEqual(["approved"]);
+  expect(h.f.runtime.calls).toHaveLength(2);
+});
