@@ -295,6 +295,32 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
               id: r.session_id,
             });
         }
+      if (
+        db
+          .query("SELECT name FROM sqlite_master WHERE name='coding_runs'")
+          .get()
+      ) {
+        for (const row of db
+          .query("SELECT run_id,payload FROM coding_runs")
+          .all() as { run_id: string; payload: string }[]) {
+          const run = JSON.parse(row.payload);
+          if (
+            ![
+              "completed",
+              "partial",
+              "failed",
+              "cancelled",
+              "interrupted",
+            ].includes(run.status) &&
+            run.model_id
+          )
+            refs.push({
+              modelId: run.model_id,
+              kind: "queued_attempt",
+              id: row.run_id,
+            });
+        }
+      }
     } finally {
       db.close();
     }

@@ -367,3 +367,43 @@ test("learned facts do not change the routing revision during a model round", as
     before.appliedRevision,
   );
 });
+test("waiting Runtime runs retain their own model reference after session selection changes", async () => {
+  const { sessionManager } = await import("@aerie/agent-core"),
+    { readPlatformModelReferences } = await import(
+      "../src/config/platform-model-sync.ts"
+    ),
+    root = fixture();
+  const store = new sessionManager.SqliteCodingSessionStore(
+    join(root, "runtime/coding"),
+  );
+  const session = store.createSession({
+    repositoryId: "repo",
+    owner: "host",
+    approvalMode: "default",
+    defaultModelId: "p:m",
+  });
+  store.database.db
+    .query(
+      "INSERT INTO coding_runs(run_id,session_id,task_id,owner,created_at,client_request_id,payload) VALUES(?,?,?,?,?,?,?)",
+    )
+    .run(
+      "waiting-run",
+      session.session_id,
+      "task-1",
+      "host",
+      0,
+      "",
+      JSON.stringify({
+        run_id: "waiting-run",
+        session_id: session.session_id,
+        status: "waiting_user",
+        model_id: "old:model",
+      }),
+    );
+  store.close();
+  expect(readPlatformModelReferences(root)).toContainEqual({
+    modelId: "old:model",
+    kind: "queued_attempt",
+    id: "waiting-run",
+  });
+});
