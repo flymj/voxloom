@@ -1,8 +1,6 @@
-import type { ConversationInstallation } from "../../../../../domain.ts";
-
 export interface Kb { kbId: string; name: string; path: string; state: string; queryable: boolean; docs: number; recipe: string }
 export interface Release { buildId: string; releaseDir: string; createdAt: string }
-export type Installation = Pick<ConversationInstallation, "installationId" | "conversationId" | "state">;
+export interface Installation { installationId: string; conversationId: string; state: "active" | "paused" | "unbound_retained" }
 export interface Bundle { bundleId: string; label: string; buildId: string; releaseDigest: string; active: boolean; status: string; revision: number; segmentCount: number; importedAt: number }
 export interface Candidate { candidateId: string; title: string; content: string; kind: string; status: string; revision: number; sourceMessageIds: string[]; sourceRuntimeRunId: string; createdAt: number }
 export interface Knowledge { installationId: string; staticBundles: Bundle[]; dynamicCandidates: Candidate[] }
