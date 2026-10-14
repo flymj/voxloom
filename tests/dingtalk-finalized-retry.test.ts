@@ -49,3 +49,19 @@ test("finalized card retries a duplicate stable create after delivery failure ac
   expect(bodies.at(-1)?.content).toContain("任务已完成");
   expect(bodies.at(-1)?.content).not.toContain("任务已受理");
 });
+
+test.each([
+  { content: "本轮运行已结束\nAnswer", error: false, title: "任务已完成" },
+  { content: "任务已取消", error: false, title: "任务已取消" },
+  { content: "任务未开始", error: false, title: "任务未开始" },
+  { content: "任务被中止了。", error: false, title: "任务已结束" },
+  { content: "任务失败", error: true, title: "任务未完成" },
+])("final stream title preserves lifecycle $title", async ({ content, error, title }) => {
+  const bodies: Record<string, any>[] = [];
+  const api = new DingTalkOpenApi(async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ success: true, result: true }), { status: 200 });
+  });
+  await api.updateStream({ accessToken: "fixture", streamId: "same-card", operationId: "final", contentKey: "content", content, error, full: true, final: true });
+  expect(bodies.at(-1)?.cardData.cardParamMap.title).toBe(title);
+});
