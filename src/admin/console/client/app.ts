@@ -36,6 +36,7 @@ import { createRoomsPage } from "./features/rooms/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
+import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
 import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentWorkspaceHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
@@ -63,6 +64,7 @@ const features = {
   targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
   workAccounts: { label: "工作帐号", create: createPersonalResourcesPage, operatorOnly: false },
+  capabilityShares: { label: "我的能力被共享到", create: createCapabilitySharesPage, operatorOnly: false },
   teams: { label: "协作团队", create: createTeamsPage, operatorOnly: false },
   account: { label: "我的账号", create: createPersonalAccountPage, operatorOnly: false },
   accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },

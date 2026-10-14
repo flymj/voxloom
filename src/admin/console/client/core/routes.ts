@@ -31,6 +31,7 @@ export const workspaceRoutes = {
       { view: "accounts", key: "workAccounts", label: "工作帐号" },
       { view: "delivery-robots", key: "robots", label: "推送机器人" },
       { view: "machines", key: "targets", label: "执行机器" },
+      { view: "capability-shares", key: "capabilityShares", label: "我的能力被共享到" },
     ],
   },
   platform: {
