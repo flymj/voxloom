@@ -82,8 +82,10 @@ export async function releaseLegacySessionDefaults(
         const current = plan(root, store.database.db);
         if (current.digest !== expectedDigest)
           throw Error("platform_model_plan_stale");
-        for (const session of current.sessions)
-          store.updateDefaults(session.sessionId, { defaultModelId: "" });
+        for (const session of current.sessions) {
+          const updated=store.updateDefaults(session.sessionId, { defaultModelId: "" });
+          if(!updated || updated.default_model_id!=="")throw Error("platform_session_release_failed");
+        }
         const receipt = {
           released: current.sessions.length,
           digest: expectedDigest,
