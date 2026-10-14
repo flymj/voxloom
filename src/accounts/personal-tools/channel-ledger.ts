@@ -1343,7 +1343,7 @@ export class ChannelTaskLedger {
   }
 
   /**
-   * Delegated (account-share) tasks of one installation that have no terminal delivery yet, other than `exceptIntakeId`.
+   * Delegated (account-share) tasks of one installation that have no terminal delivery or terminal streaming card yet, other than `exceptIntakeId`.
    * Counts the `task` intakes only (a refused or reply intake never held a slot); rows untouched for a day are not live.
    */
   countOpenDelegated(installationId: string, exceptIntakeId: string): number {
@@ -1352,7 +1352,8 @@ export class ChannelTaskLedger {
     return this.#read(() => this.#db.query<{ n: number }, [string, string, number]>(`
       SELECT COUNT(*) AS n FROM intake i WHERE i.installation_id=? AND i.capability_source_json IS NOT NULL AND i.outcome='task'
         AND i.intake_id<>? AND i.updated_at>?
-        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.dedupe_key IN ('result','failure'))`)
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.dedupe_key IN ('result','failure'))
+        AND NOT EXISTS (SELECT 1 FROM stream_record s WHERE s.intake_id=i.intake_id AND s.mode='streaming' AND s.terminal_version IS NOT NULL)`)
       .get(installation, except, this.#now() - OPEN_DELEGATED_WINDOW_MS)?.n ?? 0);
   }
 
