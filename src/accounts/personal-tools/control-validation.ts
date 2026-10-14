@@ -115,7 +115,7 @@ export function validateCapabilities(value: unknown, expected: readonly string[]
 export function unavailableCapabilities(expected: readonly string[], reason: string): PersonalCapability[] {
   return expected.map((id) => ({ id, ready: false, reason }));
 }
-export function validateAdmission(value: unknown) {
+export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: boolean } = {}) {
   const hasTeam = value !== null && typeof value === "object" && Object.hasOwn(value, "team");
   const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
   const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId"]);
@@ -127,7 +127,7 @@ export function validateAdmission(value: unknown) {
   const policyObj = fields(obj.policy, ["revision", "catalogRevision", "actionIds"]);
   if (policyObj.catalogRevision !== PERSONAL_ACTION_CATALOG_REVISION) fail("INVALID_INPUT");
   const actionIds = array(policyObj.actionIds, CATALOG.size).map((id) => catalogAction(id).actionId).sort();
-  if (!actionIds.length || new Set(actionIds).size !== actionIds.length) fail("INVALID_INPUT");
+  if ((!actionIds.length && options.allowEmptyPolicy !== true) || new Set(actionIds).size !== actionIds.length) fail("INVALID_INPUT");
   const policy = { revision: integer(policyObj.revision), catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds };
   if (typeof obj.input !== "string" || !obj.input.trim() || !obj.input.isWellFormed()
     || Buffer.byteLength(obj.input, "utf8") > 65_536 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(obj.input)) fail("INVALID_INPUT");

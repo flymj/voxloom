@@ -547,3 +547,38 @@ describe("sender inspection over the worker IPC", () => {
     expect(f.ledger.listIntake({ limit: 10 })).toEqual([]);
   });
 });
+
+describe("capability source over the worker IPC (account sharing)", () => {
+  const share = (f: ReturnType<typeof fixture>, over: { mode?: string; source?: string | null; plugins?: string[] } = {}) =>
+    f.sql("UPDATE installations SET group_share_mode=?, share_source_account_id=?, shared_plugin_ids_json=? WHERE installation_id=?",
+      over.mode ?? "account", over.source === undefined ? f.accountId : over.source ?? "", JSON.stringify(over.plugins ?? ["a1", "dws"]), f.inst);
+  const epoch = (f: ReturnType<typeof fixture>): number => {
+    const db = new Database(f.layout.paths.registryDb, { readonly: true });
+    try { return db.query<{ binding_epoch: number }, [string]>("SELECT binding_epoch FROM installations WHERE installation_id=?").get(f.inst)!.binding_epoch; } finally { db.close(); }
+  };
+  const source = (f: ReturnType<typeof fixture>, over: Record<string, unknown> = {}) => ({ accountId: f.accountId, pluginIds: ["a1", "dws"], bindingEpoch: epoch(f), ...over });
+  const stored = (f: ReturnType<typeof fixture>) => f.ledger.listIntake({ limit: 10 }).map((row) => row.capabilitySource);
+
+  test("the worker's own account, exactly as its installation row says, is stored", () => {
+    const f = fixture(); share(f);
+    expect(f.ask(f.input({ capabilitySource: source(f) }))).toMatchObject({ result: "ok", created: true });
+    expect(stored(f)).toEqual([{ accountId: f.accountId, pluginIds: ["a1", "dws"], bindingEpoch: epoch(f) }]);
+  });
+  test.each([
+    ["another account named as the source", (f: ReturnType<typeof fixture>) => { share(f); return source(f, { accountId: OTHER }); }],
+    ["an installation that is not in account mode", (f: ReturnType<typeof fixture>) => { share(f, { mode: "mcp" }); return source(f); }],
+    ["a source account the installation does not name", (f: ReturnType<typeof fixture>) => { share(f, { source: OTHER }); return source(f); }],
+    ["plugins the installation did not share", (f: ReturnType<typeof fixture>) => { share(f); return source(f, { pluginIds: ["a1", "dws", "github"] }); }],
+    ["a stale binding epoch", (f: ReturnType<typeof fixture>) => { share(f); return source(f, { bindingEpoch: epoch(f) + 1 }); }],
+  ])("refused: %s", (_name, setup) => {
+    const f = fixture();
+    const forged = setup(f);
+    expect(f.ask(f.input({ capabilitySource: forged as never }))).toMatchObject({ result: "refused", code: "intake_installation_invalid" });
+    expect(stored(f)).toEqual([]);
+  });
+  test("a workbench message never carries one", () => {
+    const f = fixture(); share(f);
+    expect(f.ask(f.workbenchInput({ capabilitySource: source(f) }))).toMatchObject({ result: "refused" });
+    expect(stored(f)).toEqual([]);
+  });
+});

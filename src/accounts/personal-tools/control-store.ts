@@ -1652,17 +1652,18 @@ export class PersonalControlStore {
     return this.#requestView(row);
   }
   /** Idempotent lookup without insert: lets the service match first and resolve a new request's team second. */
-  findAdmitted(userId: string, input: PersonalAdmissionInput): PersonalAdmittedRequest | null {
-    return this.#decision(userId, undefined, () => this.#matchAdmitted(userId, validateAdmission(input)));
+  findAdmitted(userId: string, input: PersonalAdmissionInput, options?: { pluginIds?: readonly string[] }): PersonalAdmittedRequest | null {
+    return this.#decision(userId, undefined, () => this.#matchAdmitted(userId, validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined })));
   }
 
   /**
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null) }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[] }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
-      const value = validateAdmission(input);
+      // `pluginIds` marks a delegated (group-shared account) task: its policy may legitimately be empty and its plugin snapshot is filtered.
+      const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
       const existing = this.#matchAdmitted(userId, value);
       if (existing !== null) return existing;
       // The source decides the mode, and only a store opened in the same mode may admit it.
@@ -1689,7 +1690,7 @@ export class PersonalControlStore {
       }
       for (const descriptor of descriptors) this.#db.query("INSERT INTO personal_request_actions(request_id,action_id,provider,descriptor_json) VALUES(?,?,?,?)")
         .run(requestId, descriptor.actionId, descriptor.provider, JSON.stringify(descriptor));
-      this.snapshots().capture(requestId,userId);
+      this.snapshots().capture(requestId,userId,options?.pluginIds);
       return this.#requestView(this.#request(userId, requestId));
     });
   }
@@ -1708,6 +1709,15 @@ export class PersonalControlStore {
       }
       return this.#db.query<RequestRow, [string, number]>("SELECT * FROM personal_requests WHERE user_id=? ORDER BY created_at DESC,request_id ASC LIMIT ?")
         .all(userId, limit).map((row) => this.#requestView(row));
+    });
+  }
+  /** Newest first: tasks this account ran for one group installation that shares it (account sharing). */
+  listDelegatedRequests(userId: string, installationId: string, limit: number): PersonalAdmittedRequest[] {
+    return this.#decision(userId, undefined, () => {
+      integer(limit, 1); if (limit > 100) fail("INVALID_INPUT");
+      return this.#db.query<RequestRow, [string, string, number]>(`SELECT * FROM personal_requests WHERE user_id=?
+        AND json_extract(team_context_json,'$.delegation.installationId')=? ORDER BY created_at DESC,request_id ASC LIMIT ?`)
+        .all(userId, text(installationId, 512), limit).map((row) => this.#requestView(row));
     });
   }
   authoritativeRequest(userId: string, requestId: string): PersonalAuthoritativeRequest {

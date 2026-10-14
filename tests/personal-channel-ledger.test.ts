@@ -720,8 +720,8 @@ describe("schema 10: workbench cards and owner decisions", () => {
   });
   const card = (state: string) => JSON.stringify({ kind: "status", requestId: REQUEST, state, since: 1, step: "" });
   const REQUEST = randomUUID();
-  test("schema version includes immutable ingress robot identity", () => {
-    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(11);
+  test("schema version includes immutable ingress robot identity and the capability source", () => {
+    expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBe(12);
   });
   test("a card travels with its delivery and is cleared with the body once sent", () => {
     const root = tmp(); const l = ledger(root);
@@ -842,4 +842,63 @@ test("knowledge admission lookup requires the exact claimed channel source and A
   expect(l.findKnowledgeIntake(source, { ...agent, revision: agent.revision + 1 })).toBeNull();
   l.settleIntake("worker", id, { outcome: "task", userId: randomUUID(), requestId: randomUUID() });
   expect(l.findKnowledgeIntake(source, agent)?.intakeId).toBe(id);
+});
+
+describe("schema 12: capability source (account sharing)", () => {
+  const SOURCE = randomUUID();
+  const source = { accountId: SOURCE, pluginIds: ["a1", "dws"], bindingEpoch: 2 };
+  test("the source is stored, exposed on every view and claimed row, and absent on ordinary intake", () => {
+    const l = ledger(tmp());
+    const shared = l.submitIntake(intake({ conversationKind: "group", capabilitySource: source })).intakeId;
+    const plain = l.submitIntake(intake({ messageId: "m-plain" })).intakeId;
+    expect(l.getIntake(shared)?.capabilitySource).toEqual(source);
+    expect(l.getIntake(plain)?.capabilitySource).toBeNull();
+    expect(l.listIntake({ limit: 5 }).map(v => v.capabilitySource).sort((a, b) => Number(a === null) - Number(b === null))).toEqual([source, null]);
+    const claimed = l.claimIntake("w", { limit: 5, staleAfterMs: 1000 }).find(c => c.intakeId === shared)!;
+    expect(claimed.capabilitySource).toEqual(source);
+  });
+  test("a redelivery with a different source keeps the stored one (first write wins, not part of the identity)", () => {
+    const l = ledger(tmp());
+    const id = l.submitIntake(intake({ capabilitySource: source })).intakeId;
+    expect(l.submitIntake(intake({ capabilitySource: { ...source, accountId: randomUUID(), pluginIds: ["github"] } }))).toEqual({ intakeId: id, created: false });
+    expect(l.submitIntake(intake())).toEqual({ intakeId: id, created: false });
+    expect(l.getIntake(id)?.capabilitySource).toEqual(source);
+  });
+  test("malformed sources are refused", () => {
+    const l = ledger(tmp());
+    for (const bad of [{ ...source, accountId: "not-a-uuid" }, { ...source, pluginIds: [] }, { ...source, bindingEpoch: -1 }, { ...source, extra: 1 }, { ...source, pluginIds: [""] }]) {
+      expect(code(() => l.submitIntake(intake({ capabilitySource: bad as never })))).toBe("INVALID_INPUT");
+    }
+  });
+  test("a v11 ledger without the column upgrades in place and keeps its rows", () => {
+    const root = tmp(); const l = ledger(root);
+    const id = l.submitIntake(intake()).intakeId;
+    l.close();
+    const db = new Database(dbPath(root)); db.exec("ALTER TABLE intake DROP COLUMN capability_source_json; PRAGMA user_version=11;"); db.close();
+    const upgraded = ledger(root);
+    expect(upgraded.getIntake(id)).toMatchObject({ state: "queued", capabilitySource: null });
+    const shared = upgraded.submitIntake(intake({ messageId: "after", capabilitySource: source })).intakeId;
+    expect(upgraded.getIntake(shared)?.capabilitySource).toEqual(source);
+    const raw = new Database(dbPath(root), { readonly: true });
+    expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
+    raw.close();
+  });
+  test("open delegated tasks count per installation, exclude the asking row, and end with a terminal delivery", () => {
+    const l = ledger(tmp());
+    const make = (n: number, installationId = "inst-1", withSource = true) => {
+      const id = l.submitIntake(intake({ messageId: `d-${n}`, installationId, ...(withSource ? { capabilitySource: source } : {}) })).intakeId;
+      l.claimIntake("w", { limit: 20, staleAfterMs: 1000 });
+      l.settleIntake("w", id, { outcome: "task", userId: SOURCE, requestId: randomUUID() });
+      return id;
+    };
+    const a = make(1), b = make(2); make(3, "inst-2"); make(4, "inst-1", false);
+    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(2);
+    expect(l.countOpenDelegated("inst-1", a)).toBe(1);
+    l.enqueueDelivery({ intakeId: b, dedupeKey: "result", kind: "result", audience: "public", text: "done" });
+    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(1);
+    const saved = clock;
+    clock += 25 * 3_600_000;
+    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(0);
+    clock = saved;
+  });
 });

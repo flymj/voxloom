@@ -87,3 +87,19 @@ test("schema 22 migration preserves captured bytes and adds empty preparation fa
  const db=new Database(file);const before=db.query("SELECT snapshot_json FROM personal_plugin_snapshots WHERE request_id=?").get(run.requestId);db.exec("DROP TABLE personal_plugin_preparations; PRAGMA user_version=22;");db.close();
  const reopened=open(root);expect(reopened.snapshots().get(run.requestId)).toEqual(store.snapshots().get(run.requestId));const migrated=new Database(file);try{expect(migrated.query("PRAGMA user_version").get()).toEqual({user_version:23});expect(migrated.query("SELECT snapshot_json FROM personal_plugin_snapshots WHERE request_id=?").get(run.requestId)).toEqual(before);expect(migrated.query("SELECT count(*) AS n FROM personal_plugin_preparations").get()).toEqual({n:0});}finally{migrated.close();}
 });
+
+test("a delegated admission captures only the selected installed plugins and may carry an empty policy", async () => {
+ const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-delegated-")));roots.push(root);const store=open(root),registry=new PluginRegistry(store.plugins());
+ for(const id of ["example","other","notinstalled"]){const pkg=await registry.installDirectory(writePluginPackage(root,{id}));await registry.activate(pkg.ref,0);if(id!=="notinstalled")store.installations().setInstalled(A,id,{installed:true,expectedRevision:0,idempotencyKey:id});}
+ const admission=(policy:{revision:number;catalogRevision:number;actionIds:string[]},key:string)=>({source:{provider:"dingtalk" as const,connectionScope:"dingtalk:app:corp",conversationId:"c",messageId:key},agent:{ownerAccountId:B,agentId:"shared",revision:1},input:"task",policy:policy as never,idempotencyKey:key});
+ const plain=store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:["a1.workitem.get"]},"plain"));
+ expect(store.snapshots().get(plain.requestId)!.entries.map(e=>e.ref.pluginId).sort()).toEqual(["example","other"]);
+ const delegated=store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:[]},"delegated"),undefined,{pluginIds:["example","notinstalled"]});
+ expect(delegated.policy.actionIds).toEqual([]);
+ expect(store.snapshots().get(delegated.requestId)!.entries.map(e=>e.ref.pluginId)).toEqual(["example"]);
+ expect(store.findAdmitted(A,admission({revision:1,catalogRevision:1,actionIds:[]},"delegated"),{pluginIds:["example","notinstalled"]})?.requestId).toBe(delegated.requestId);
+ const none=store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:[]},"none"),undefined,{pluginIds:["notinstalled"]});
+ expect(store.snapshots().get(none.requestId)!.entries).toEqual([]);
+ expect(()=>store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:[]},"empty-without-delegation"))).toThrow();
+ expect(store.listDelegatedRequests(A,"inst",5)).toEqual([]);
+});

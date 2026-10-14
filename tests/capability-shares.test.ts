@@ -100,3 +100,24 @@ test("authentication, account marker and origin are enforced", async () => {
   expect(f.registry.getInstallation(a.installationId)!.groupShareMode).toBe("mcp");
   expect(await f.shares.handle(new Request(`${ORIGIN}/api/auth/v1/me`))).toBeNull();
 });
+
+test("account mode shows the source account's latest delegated tasks for that installation only", async () => {
+  const f = setup();
+  const a = f.install("g-a", "Group A");
+  const b = f.install("g-b", "Group B");
+  f.registry.setInstallationGroupSharing(a.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, a.revision, "operator");
+  f.registry.setInstallationGroupSharing(b.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, b.revision, "operator");
+  const asked: Array<[string, string, number]> = [];
+  const shares = new CapabilityShares({
+    registry: f.registry, origin: ORIGIN, auth: { user: () => user(X) },
+    delegatedTasks: (accountId, installationId, limit) => {
+      asked.push([accountId, installationId, limit]);
+      if (installationId === b.installationId) throw new Error("store unavailable");
+      return [{ taskId: "t-1", requesterName: "Ada", subjectSuffix: "9f3a", status: "completed", createdAt: 42 }];
+    },
+  });
+  const byId = new Map(shares.list(X).map((s) => [s.installationId, s]));
+  expect(asked.map(([account, , limit]) => [account, limit])).toEqual([[X, 10], [X, 10]]);
+  expect(byId.get(a.installationId)!.recentUse).toEqual([{ auditId: "t-1", taskId: "t-1", createdAt: 42, requesterName: "Ada", senderId: "Ada（9f3a）", status: "completed", outcome: "completed" }]);
+  expect(byId.get(b.installationId)!.recentUse).toEqual([]);
+});

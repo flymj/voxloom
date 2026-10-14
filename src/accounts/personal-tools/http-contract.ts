@@ -77,6 +77,8 @@ export interface PersonalTaskView {
    * on every real task, so real-mode views are unchanged.
    */
   rehearsal?: true | undefined;
+  /** Set when the task ran on this account for a member of a group that shares it (account sharing); the owner sees who asked. */
+  delegatedRequester?: { displayName: string; subjectSuffix: string; installationId: string } | undefined;
   /** Agent-to-agent calls (agent_call): the call that started this task and the calls this task made. Absent when agent_call is not enabled. */
   collaboration?: PersonalCollaborationView | undefined;
 }
@@ -324,7 +326,7 @@ const taskRequest = z.object({
   source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a"]), connectionScope: text(512), conversationId: text(), messageId: text() }).strict(),
   agent,
   policy: z.object({ revision: integer, catalogRevision: positive,
-    actionIds: z.array(actionId).min(1).max(6).refine(value => new Set(value).size === value.length) }).strict(),
+    actionIds: z.array(actionId).max(6).refine(value => new Set(value).size === value.length) }).strict(),
   inputDigest: digest,
   accountPins: z.array(pin).max(2).refine(value => new Set(value.map(item => item.provider)).size === value.length),
   audience: z.literal("private"), createdAt: integer, revision: positive, revokedAt: integer.nullable(),
@@ -384,6 +386,7 @@ export const personalTaskSchema = z.object({
   title: text(TITLE_MAX * 2),
   operations: z.array(operation).max(OPERATIONS_PER_TASK_MAX).optional(),
   rehearsal: z.literal(true).optional(),
+  delegatedRequester: z.object({ displayName: z.string().max(512), subjectSuffix: z.string().max(4), installationId: z.string().min(1).max(512) }).strict().optional(),
   collaboration: z.object({
     parent: z.object({ callId: personalUuidSchema, parentRequestId: personalUuidSchema, callerAgentId: text(200) }).strict().nullable(),
     children: z.array(z.object({

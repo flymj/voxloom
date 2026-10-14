@@ -370,3 +370,51 @@ test("a public read that discovers a personal capability need hands the original
   await dispatcher.tick();
   expect(f.claim()).toHaveLength(0);
 });
+
+const SOURCE_ACCOUNT = "11111111-1111-4111-8111-111111111111";
+
+function shareFixture(share: { mode: "none" | "mcp" | "account"; pluginIds?: string[]; kind?: "group" | "direct" }) {
+  const f = taskFixture();
+  const kind = share.kind ?? "group";
+  const bound = f.fixture.bind("grp", "Group Agent", "I", { conversationKind: kind });
+  const tasked = f.fixture.registry.setInstallationTaskMode(bound.installationId, "private_task", bound.revision);
+  const installation = share.mode === "none" ? tasked : f.fixture.registry.setInstallationGroupSharing(tasked.installationId,
+    { mode: share.mode, sourceAccountId: share.mode === "account" ? SOURCE_ACCOUNT : null, pluginIds: share.mode === "account" ? share.pluginIds ?? ["a1"] : [] }, tasked.revision, "operator");
+  const submitted: Array<Parameters<PrivateTaskIntakePort["submit"]>[0]> = [];
+  const inspected: Array<Parameters<NonNullable<PrivateTaskIntakePort["inspectSender"]>>[0]> = [];
+  const port: PrivateTaskIntakePort = {
+    inspectSender: input => { inspected.push(input); return { bound: false, personalExecution: false }; },
+    async submit(input) { submitted.push(input); return { created: true }; },
+  };
+  const connection = f.fixture.registry.getConnection("c1")!;
+  f.fixture.registry.acceptEvent({
+    ...eventOf({ transportEventId: "s1", conversationId: "grp", conversationKind: kind, mentioned: kind === "group" }),
+    recipientClientId: connection.clientId, recipientRobotCode: connection.robotCode,
+  } as ChannelEvent);
+  return { f, installation, port, submitted, inspected, run: () => new Dispatcher(f.dependencies(port)).tick() };
+}
+
+test("account sharing: the group submit and the sender probe carry the installation's capability source", async () => {
+  const h = shareFixture({ mode: "account", pluginIds: ["a1", "dws"] });
+  await h.run();
+  const expected = { accountId: SOURCE_ACCOUNT, pluginIds: ["a1", "dws"], bindingEpoch: h.installation.bindingEpoch };
+  expect(h.submitted).toHaveLength(1);
+  expect(h.submitted[0]!.capabilitySource).toEqual(expected);
+  expect(h.inspected.length).toBeGreaterThan(0);
+  for (const probe of h.inspected) expect(probe.capabilitySource).toEqual(expected);
+});
+
+test.each([["none" as const, "group" as const], ["mcp" as const, "group" as const]])("sharing mode %s (%s) carries no capability source", async (mode, kind) => {
+  const h = shareFixture({ mode, kind });
+  await h.run();
+  expect(h.submitted).toHaveLength(1);
+  expect(h.submitted[0]!.capabilitySource).toBeUndefined();
+  for (const probe of h.inspected) expect(probe.capabilitySource).toBeUndefined();
+});
+
+test("account sharing with no plugins selected carries no capability source", async () => {
+  const h = shareFixture({ mode: "account", pluginIds: [] });
+  await h.run();
+  expect(h.submitted).toHaveLength(1);
+  expect(h.submitted[0]!.capabilitySource).toBeUndefined();
+});

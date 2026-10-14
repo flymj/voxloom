@@ -728,8 +728,9 @@ export class Dispatcher {
         agentId: channelAgent!.agentId, agentRevision: channelAgent!.revision, clientId: event.recipientClientId!,
         receiverRobotCode: event.recipientRobotCode,
       }) : null;
+      const probeSource = capabilitySourceOf(installation);
       const senderContext = senderProbe?.action === "submit"
-        ? await this.#privateTaskIntake?.port.inspectSender?.(senderProbe.input) ?? null : null;
+        ? await this.#privateTaskIntake?.port.inspectSender?.(probeSource === null ? senderProbe.input : { ...senderProbe.input, capabilitySource: probeSource }) ?? null : null;
       // Group-shared read-only tools may make a request answerable publicly; the classifier only sees their names.
       const sharedEntries = trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
@@ -2319,7 +2320,13 @@ export class Dispatcher {
     } else if (decision.action === "submit") {
       let created: boolean | null = null;
       try {
-        if (configured !== undefined) created = (await configured.port.submit({ ...decision.input, ingressIsolated: configured.ingressIsolated === true })).created;
+        const capabilitySource = decision.input.provider === "dingtalk" && decision.input.conversationKind === "group" ? capabilitySourceOf(installation) : null;
+        if (configured !== undefined) {
+          created = (await configured.port.submit({
+            ...decision.input, ingressIsolated: configured.ingressIsolated === true,
+            ...(capabilitySource === null ? {} : { capabilitySource }),
+          })).created;
+        }
       } catch {
         created = null;
       }
@@ -2462,4 +2469,11 @@ function foregroundCodingResult(
     ? "集成时发生冲突，需要处理。"
     : "编程任务没有顺利完成。";
   return summary === "" ? conflict : `${conflict}\n\n${summary}`;
+}
+
+/** Account-share delegation source from the trusted installation record; null unless the group shares an account's plugins. */
+function capabilitySourceOf(installation: ConversationInstallation): { accountId: string; pluginIds: string[]; bindingEpoch: number } | null {
+  if (installation.groupShareMode !== "account" || installation.shareSourceAccountId === null
+    || installation.shareSourceAccountId === undefined || installation.sharedPluginIds.length === 0) return null;
+  return { accountId: installation.shareSourceAccountId, pluginIds: [...installation.sharedPluginIds], bindingEpoch: installation.bindingEpoch };
 }

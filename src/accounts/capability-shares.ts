@@ -14,15 +14,21 @@ export interface CapabilityShareView {
   pluginIds: string[];
   sharedMcp: { serverId: string; tools: { name: string; access: "read" | "write" }[] }[];
   lastChange: { by: string; at: number } | null;
-  /** MCP mode: the latest shared write audit rows; account mode: delegated tasks (filled in by the run slice). */
-  recentUse: SharedMcpWriteRecord[];
+  /**
+   * MCP mode: the latest shared write audit rows. Account mode: the latest delegated tasks this account ran for the group
+   * (`auditId` is the task id; `senderId` and `outcome` mirror the requester and status so one list renderer serves both).
+   */
+  recentUse: Array<SharedMcpWriteRecord | AccountShareUse>;
 }
+export interface AccountShareUse { auditId: string; taskId: string; createdAt: number; requesterName: string; senderId: string; status: string; outcome: string }
 
 export interface CapabilitySharesOptions {
   auth: { user(request: Request): AccountUser | null };
   /** Platform registry: the only place a source account is named. */
   registry: Pick<Registry, "listInstallationsSharedFrom" | "getInstallation" | "getDiscovered" | "getAgent" | "latestGroupSharingChange" | "listSharedMcpWrites" | "setInstallationGroupSharing">;
   origin: string;
+  /** The latest delegated tasks of the source account for one installation (personal task service); absent: no usage shown. */
+  delegatedTasks?: (accountId: string, installationId: string, limit: number) => Array<{ taskId: string; requesterName: string; subjectSuffix: string; status: string; createdAt: number }>;
 }
 
 /** What a source account sees of the groups that borrow its capabilities, and the withdraw action. Root only. */
@@ -48,8 +54,20 @@ export class CapabilityShares {
         ? installation.sharedMcp.map((entry) => ({ serverId: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.access })) }))
         : [],
       lastChange: change === null ? null : { by: change.by, at: change.at },
-      recentUse: installation.groupShareMode === "mcp" ? registry.listSharedMcpWrites(installation.installationId, USE_LIMIT) : [],
+      recentUse: installation.groupShareMode === "mcp" ? registry.listSharedMcpWrites(installation.installationId, USE_LIMIT)
+        : installation.groupShareMode === "account" ? this.#accountUse(installation) : [],
     };
+  }
+
+  #accountUse(installation: ConversationInstallation): AccountShareUse[] {
+    const read = this.options.delegatedTasks;
+    if (read === undefined || installation.shareSourceAccountId === null) return [];
+    try {
+      return read(installation.shareSourceAccountId, installation.installationId, USE_LIMIT).map(task => ({
+        auditId: task.taskId, taskId: task.taskId, createdAt: task.createdAt, requesterName: task.requesterName,
+        senderId: task.subjectSuffix === "" ? task.requesterName : `${task.requesterName}（${task.subjectSuffix}）`, status: task.status, outcome: task.status,
+      }));
+    } catch { return []; }
   }
 
   /** Sets the installation's sharing to none on behalf of its source account; false when the installation is not shared from `accountId`. */
