@@ -88,6 +88,10 @@ BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singlet
 CREATE TRIGGER IF NOT EXISTS account_authorization_agent_update AFTER UPDATE ON account_group_agents
 BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
 ${DINGTALK_BINDING_SCHEMA}
+CREATE TABLE IF NOT EXISTS account_channel_task_permissions (
+  user_id TEXT PRIMARY KEY NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
+);
 `;
 
 /** A grant references an Agent by owner and id; it never copies the Agent and never pins a revision. */
@@ -548,6 +552,7 @@ export class AccountStore {
         this.db.query(
           "INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES(?,?,?,?,1,?)",
         ).run(user.userId, user.username, user.displayName, passwordHash, committedAt);
+        this.db.query('INSERT INTO account_channel_task_permissions(user_id,enabled) VALUES(?,1)').run(user.userId);
         return this.#createSession(user, committedAt);
       }).immediate();
     } catch (error) {
@@ -708,6 +713,24 @@ export class AccountStore {
     } catch (error) {
       throw safeError(error);
     }
+  }
+
+  /** Null preserves the legacy settings policy for accounts created before automatic activation. */
+  channelTaskPermission(userId: string): boolean | null {
+    return guarded(() => {
+      const id = identifier(userId);
+      // A read-only CLI can inspect a pre-upgrade registry before any writer installs the additive account schema.
+      if (this.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='account_channel_task_permissions'").get() === null) return null;
+      const row = this.db.query<{ enabled: number }, [string]>('SELECT enabled FROM account_channel_task_permissions WHERE user_id=?').get(id);
+      return row === null ? null : row.enabled === 1;
+    });
+  }
+
+  setChannelTaskPermission(userId: string, enabled: boolean): void {
+    guarded(() => {
+      if (typeof enabled !== 'boolean' || this.getUser(userId) === null) throw new AccountError('INVALID_INPUT');
+      this.db.query('INSERT INTO account_channel_task_permissions(user_id,enabled) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled').run(identifier(userId), enabled ? 1 : 0);
+    });
   }
 
   setUserEnabled(userId: string, enabled: boolean): void {

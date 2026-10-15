@@ -17,7 +17,8 @@ import { resolvePaths } from "../src/config/paths.ts";
 import type { DingTalkBindingObservation, ObserveDingTalkBinding } from "../src/accounts/dingtalk-binding-channel.ts";
 
 const CODE = "vlb_abcdefghijklmnopqrstuv";
-const SUCCESS = "已收到，请回 VoxLoom 网页核对并确认";
+const SUCCESS = "已收到绑定信息，尚未完成认证。请回 VoxLoom 网页核对并确认。";
+const BOUND = "绑定成功！钉钉身份认证已完成，无需回网页确认。现在可以直接给机器人发送任务。";
 const REQUEST = "dingtalk_binding_observe";
 const RESPONSE = "dingtalk_binding_observe_result";
 const identity = { clientId: "configured-app", corpId: "corp", subjectKind: "staff" as const, subjectId: "staff-private", displayName: "Test sender" };
@@ -94,6 +95,25 @@ function expectSafeReplies(replies: unknown[]) {
 }
 
 describe("DingTalk binding Stream intake", () => {
+  test('completed authentication has an explicit success title and never requires a web confirmation', async () => {
+    const f = await adapterFixture(async () => 'bound');
+    const cards: unknown[] = [];
+    const send = f.api.sendFinalizedCard.bind(f.api);
+    f.api.sendFinalizedCard = async input => { cards.push(input.presentation); return send(input); };
+    await f.client.receive();
+    expect(cards).toMatchObject([{ title: '绑定成功', text: expect.stringContaining('绑定成功') }]);
+    expect(JSON.stringify(cards)).not.toContain('核对并确认');
+    expect(f.inbounds).toEqual([]);
+  });
+  test('invalid authentication has an explicit failure title and a way to retry', async () => {
+    const f = await adapterFixture(async () => 'unavailable');
+    const cards: unknown[] = [];
+    const send = f.api.sendFinalizedCard.bind(f.api);
+    f.api.sendFinalizedCard = async input => { cards.push(input.presentation); return send(input); };
+    await f.client.receive();
+    expect(cards).toMatchObject([{ title: '绑定未完成', text: expect.stringContaining('重新生成绑定命令') }]);
+    expect(JSON.stringify(cards)).not.toContain('任务已受理');
+  });
   test("private command uses only the dedicated hook, configured app and explicit sender corp before ACK", async () => {
     const observed: DingTalkBindingObservation[] = [];
     const f = await adapterFixture(async input => { f.client.order.push("persist"); observed.push(input); return "observed"; });
@@ -349,8 +369,8 @@ describe("DingTalk binding observation IPC client", () => {
     cleanups.push(() => channel.close());
     await expect(channel.observe(observation)).rejects.toThrow("unavailable");
     const rootCalls: unknown[] = [];
-    const root = createDingTalkBindingChannel({ accounts: () => ({ dingtalkBindings: () => ({ observe: (...args) => { rootCalls.push(args); return "observed"; } }) }) });
-    expect(await root.observe(observation)).toBe("observed");
+    const root = createDingTalkBindingChannel({ accounts: () => ({ dingtalkBindings: () => ({ complete: (...args) => { rootCalls.push(args); return "bound"; } }) }) });
+    expect(await root.observe(observation)).toBe("bound");
     expect(rootCalls).toEqual([[CODE, identity, "event-a"]]);
     root.close();
   });
@@ -393,7 +413,7 @@ async function parentFixture(chatOnly = false) {
   }
   const observed: unknown[] = [];
   const bindingStore = accounts.dingtalkBindings();
-  const observe = spyOn(bindingStore, "observe").mockImplementation((...args) => { observed.push(args); return "observed"; });
+  const observe = spyOn(bindingStore, "complete").mockImplementation((...args) => { observed.push(args); return "bound"; });
   const store = spyOn(accounts, "dingtalkBindings").mockReturnValue(bindingStore);
   cleanups.push(() => observe.mockRestore(), () => store.mockRestore());
   async function send(index: number, message: unknown) {
@@ -423,13 +443,13 @@ describe("DingTalk binding worker-bound parent IPC", () => {
     const msgId = "e".repeat(eventLength);
     await f.client.receive({ text: { content: `绑定 ${challenge.code}` }, msgId });
     await f.client.receive({ text: { content: `绑定 ${challenge.code}` }, msgId }, "frame-redelivery");
-    expect(parent.bindingStore.status(parent.ids[1]!).challenge).toMatchObject({ status: "observed", identity: { ...identity, corpId: "" } });
-    expect(parent.bindingStore.status(parent.ids[1]!).bindings).toEqual([]);
+    expect(parent.bindingStore.status(parent.ids[1]!).challenge).toMatchObject({ status: "confirmed", identity: { ...identity, corpId: "" } });
+    expect(parent.bindingStore.status(parent.ids[1]!).bindings).toHaveLength(1);
     expect(parent.bindingStore.status(parent.ids[0]!).challenge).toBeNull();
-    expect(parent.bindingStore.resolve({ ...identity, corpId: "" })).toBeNull();
+    expect(parent.bindingStore.resolve({ ...identity, corpId: "" })?.userId).toBe(parent.ids[1]!);
     expect(f.client.acks).toEqual([{ accepted: true, duplicate: false }, { accepted: true, duplicate: true }]);
     expect(f.inbounds).toEqual([]);
-    expect(f.direct).toMatchObject([{ message: { text: SUCCESS } }, { message: { text: SUCCESS } }]);
+    expect(f.direct).toMatchObject([{ message: { text: BOUND } }, { message: { text: BOUND } }]);
   });
 
   test("ready does not discard observation IPC and the robot owner is not the binding user", async () => {
@@ -437,10 +457,20 @@ describe("DingTalk binding worker-bound parent IPC", () => {
     f.observe.mockRestore();
     const challenge = f.bindingStore.issue(f.ids[1]!);
     const message = request({ code: challenge.code });
-    expect(await f.send(0, message)).toEqual({ type: RESPONSE, requestId: "request-a", result: "observed" });
-    expect(await f.send(0, message)).toEqual({ type: RESPONSE, requestId: "request-a", result: "already_observed" });
+    expect(await f.send(0, message)).toEqual({ type: RESPONSE, requestId: "request-a", result: "bound" });
+    expect(await f.send(0, message)).toEqual({ type: RESPONSE, requestId: "request-a", result: "already_bound" });
     expect(f.bindingStore.status(f.ids[0]!).challenge).toBeNull();
-    expect(f.bindingStore.status(f.ids[1]!).challenge?.status).toBe("observed");
+    expect(f.bindingStore.status(f.ids[1]!).challenge?.status).toBe("confirmed");
+    expect(f.bindingStore.status(f.ids[1]!).bindings).toHaveLength(1);
+  });
+
+  test('an identity owned by another account is a definite failure without an ownership leak', async () => {
+    const f = await parentFixture(); f.observe.mockRestore();
+    const first = f.bindingStore.issue(f.ids[0]!);
+    expect(f.bindingStore.complete(first.code, identity, 'first')).toBe('bound');
+    const second = f.bindingStore.issue(f.ids[1]!);
+    expect(await f.send(0, request({ code: second.code }))).toEqual({ type: RESPONSE, requestId: 'request-a', result: 'unavailable' });
+    expect(f.bindingStore.status(f.ids[1]!).challenge?.status).toBe('waiting');
     expect(f.bindingStore.status(f.ids[1]!).bindings).toEqual([]);
   });
 
@@ -449,7 +479,7 @@ describe("DingTalk binding worker-bound parent IPC", () => {
     expect(await f.send(1, request())).toMatchObject({ result: "error" });
     expect(await f.send(0, request({ identity: { ...identity, clientId: "other-app" } }))).toMatchObject({ result: "error" });
     expect(f.observed).toEqual([]);
-    expect(await f.send(0, request())).toMatchObject({ result: "observed" });
+    expect(await f.send(0, request())).toMatchObject({ result: "bound" });
     expect(f.observed).toEqual([[CODE, identity, "event-a"]]);
   });
 

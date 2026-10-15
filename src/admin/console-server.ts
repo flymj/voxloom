@@ -972,7 +972,7 @@ export async function startAdminConsole(options: {
             const settings = readSettings(options.paths);
             const bound = settings.channelTaskAccess === "bound_users";
             return decideChannelAdmission({
-              userId, intake, settings, consoleIsolated: consoleLocalExecutionDisabled,
+              userId, intake, settings, accountTaskPermission: registry.accounts().channelTaskPermission(userId), consoleIsolated: consoleLocalExecutionDisabled,
               isolation: bound && personalService !== null ? await personalService.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
               approved: bound && taskModeApprovals.isApproved({ hostAccountId: intake.hostAccountId, installationId: intake.installationId, agentId: intake.agentId, agentRevision: intake.agentRevision }),
             });

@@ -37,6 +37,26 @@ function fixture() {
   return { root, paths, registry, workspaces, credentials };
 }
 
+test('Workbench registration automatically enables DingTalk task permission', async () => {
+  const value = fixture();
+  const connection = ensureWorkbenchConnection(value.registry, value.credentials);
+  const adapter = new WorkbenchAdapter({ credentials: value.credentials,
+    acceptInbound: async () => ({ inboxId: 'unused', duplicate: false }),
+    listen: { hostname: '127.0.0.1', port: 0 }, registry: value.registry,
+    workspaces: value.workspaces, paths: value.paths });
+  try {
+    await adapter.connect(connection);
+    const origin = new URL(adapter.openUrl()!).origin;
+    const response = await fetch(origin + '/api/auth/v1/register', { method: 'POST',
+      headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'new-workbench-user', password: 'Account-password-123' }) });
+    expect(response.status).toBe(201);
+    const { user } = await response.json() as { user: { userId: string; enabled: boolean } };
+    expect(user.enabled).toBe(true);
+    expect(value.registry.accounts().channelTaskPermission(user.userId)).toBe(true);
+  } finally { await adapter.disconnect(connection.connectionId); value.workspaces.close(); value.registry.close(); }
+});
+
 test("registry schema accepts a workbench connection without replacing IM providers", () => {
   const value = fixture();
   try {

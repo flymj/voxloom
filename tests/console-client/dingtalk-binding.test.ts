@@ -109,7 +109,7 @@ describe("个人钉钉身份绑定", () => {
     const h = await open(path => path === root ? { challenge: null, bindings: [binding()] } : undefined);
     await click(h, "生成绑定码");
     expect(h.page.node.textContent).toContain("已绑定的钉钉身份"); expect(h.page.node.textContent).not.toContain("尚未绑定");
-    expect(h.page.node.textContent).toContain("本次绑定尚未确认"); h.dispose();
+    expect(h.page.node.textContent).toContain("收到“绑定成功”即完成认证"); h.dispose();
   });
 
   test("cancelling a waiting challenge clears the one-time command without binding", async () => {

@@ -707,20 +707,25 @@ export class DingTalkAdapter implements ChannelAdapter {
     // to the SDK (which may log it) or ever downgrading the command to ordinary intake.
     if (result !== "error") {
       try {
-        client.socketCallBackResponse(frame.headers.messageId, { accepted: true, duplicate: result === "already_observed" });
+        client.socketCallBackResponse(frame.headers.messageId, { accepted: true, duplicate: result === "already_observed" || result === "already_bound" });
       } catch { return true; }
     }
     // Never discuss binding in the group; a known staff ID supports a private hint.
     if ((direct || payload.conversationType === "2") && staffId && conversationId) {
-      const reply = result === "observed" || result === "already_observed"
-        ? "已收到，请回 VoxLoom 网页核对并确认"
-        : result === "error" ? "暂时无法处理，请稍后重试或回 VoxLoom 网页查看"
-        : "请回 VoxLoom 网页获取有效绑定命令，并在私聊中发送";
+      const completed = result === 'bound' || result === 'already_bound';
+      const reply = completed ? '绑定成功！钉钉身份认证已完成，无需回网页确认。现在可以直接给机器人发送任务。'
+        : result === "observed" || result === "already_observed" ? "已收到绑定信息，尚未完成认证。请回 VoxLoom 网页核对并确认。"
+        : result === "error" ? "绑定结果暂未确认，请稍后重发绑定命令或回 VoxLoom 网页查看状态。"
+        : direct ? "绑定未完成：绑定命令无效、已过期或身份无法绑定。请回 VoxLoom 网页重新生成绑定命令，并在机器人私聊中发送。"
+        : "绑定未完成：请将网页生成的完整绑定命令发送到机器人私聊，不要在群聊中发送。";
       try {
-        await this.send({
+        const target: MessageTarget = {
           connectionId: connection.connectionId, conversationId, conversationKind: "direct",
           senderId: staffId, inboundTransportEventId: eventId,
-        }, { format: "text", text: reply });
+        };
+        await this.sendFinalized({ target, idempotencyKey: plainOutboundCardKey(target, { format: 'text', text: reply }),
+          replyToMessageId: eventId, presentation: { kind: 'text', format: 'text', text: reply,
+            title: completed ? '绑定成功' : result === 'observed' || result === 'already_observed' ? '绑定待确认' : result === 'error' ? '绑定结果待确认' : '绑定未完成' } });
       } catch { /* No alternate API for encrypted IDs, and no raw delivery errors. */ }
     }
     return true;
