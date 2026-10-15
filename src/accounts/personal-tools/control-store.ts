@@ -99,9 +99,7 @@ export function assertPersonalPlatformStorageRoot(platformRoot: string): void {
     prefix = join(prefix, segment);
     const stat = statIfPresent(prefix);
     if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) fail("INVALID_INPUT");
-    // Root-owned sticky temporary directories are allowed; private descendants remain owned by us.
-    if (stat.uid !== 0 && stat.uid !== process.getuid?.()) fail("INVALID_INPUT");
-    if ((stat.mode & 0o022) !== 0 && !(stat.uid === 0 && (stat.mode & 0o1000) !== 0)) fail("INVALID_INPUT");
+    // Shared mount ancestors are valid. Ownership and permissions apply to the storage root itself below.
   }
   if (realpathSync(platformRoot) !== platformRoot) fail("INVALID_INPUT");
   const rootStat = lstatSync(platformRoot);

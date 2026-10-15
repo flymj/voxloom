@@ -5,6 +5,24 @@ const modulePath = "./features/personal-account/resources.ts";
 async function panel(request: (path: string, options?: any) => Promise<unknown>, item = plugin()) {
   return featureHarness(modulePath, "createPersonalResourcesPage", async (path, options) => path === catalogPath ? [item] : request(path, options), false, [{view: "manage", pluginId: item.id, pollMs: 10}]);
 }
+test('a1 browser login explains copying the full callback URL even when the local page cannot open', async () => {
+  const item = plugin('a1'); item.activeAuthSessionId = sessionId;
+  const state = session('a1'); state.step = { kind: 'browser_authorization', id: stepId, revision: 1,
+    expiresAt: state.expiresAt, authorizationUrl: 'https://example.com/auth', acceptsCallback: true };
+  const h = await panel(async () => state, item);
+  try {
+    await h.page.refresh();
+    expect(h.page.node.textContent).toContain('浏览器地址栏');
+    expect(h.page.node.textContent).toContain('完整回调链接');
+    expect(h.page.node.textContent).toContain('无法访问');
+    expect(h.page.node.textContent).toContain('127.0.0.1');
+    expect(h.byId('plugin-auth-input').getAttribute('aria-describedby')).toBe('plugin-auth-callback-help');
+    expect(h.page.node.textContent).not.toContain('完成验证后会自动更新');
+    const callback = 'http://127.0.0.1:12345/callback?state=synthetic&code=synthetic';
+    h.input('plugin-auth-input', callback); h.button('提交').click(); await flush();
+    expect(h.calls.find(call => call.path.endsWith('/input'))?.options.body.value).toBe(callback);
+  } finally { h.dispose(); }
+});
 test("reopen reads owner catalog session without new authorization and close only aborts locally", async () => {
   const item = plugin(); item.activeAuthSessionId = sessionId;
   const h = await panel(async () => session(), item);

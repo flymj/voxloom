@@ -159,8 +159,21 @@ export function createPluginAuthPanel(ctx: FeatureContext, plugin: PluginCatalog
       const expired = Date.now() >= active.expiresAt || (active.step && Date.now() >= active.step.expiresAt);
       if (running(active) && !expired && active.step) { panel.append(note("请在 " + new Date(Math.min(active.expiresAt, active.step.expiresAt)).toLocaleTimeString() + " 前完成验证。")); const step = active.step, link = el("a", "button", "打开授权页面"); link.setAttribute("href", step.kind === "browser_authorization" ? step.authorizationUrl : step.verificationUriComplete ?? step.verificationUrl); link.setAttribute("target", "_blank"); link.setAttribute("rel", "noopener noreferrer"); link.setAttribute("referrerpolicy", "no-referrer"); panel.append(link);
         if (step.kind === "device_code") panel.append(note("在授权页面输入验证码"), el("strong", "plugin-user-code", step.userCode));
-        else if (step.acceptsCallback) { const form = el("form", "plugin-auth-input"), control = input("plugin-auth-input", ""); control.setAttribute("autocomplete", "off"); control.setAttribute("maxlength", "16384"); const submit = button("提交", () => {}); submit.type = "submit"; submit.disabled = busy; control.disabled = busy; form.append(field("授权完成后粘贴返回内容", control), submit); form.addEventListener("submit", event => { event.preventDefault(); if (!busy && control.value && control.value.length <= 16384) void command("input", undefined, control.value); }); panel.append(form); }
-        panel.append(note("完成验证后会自动更新；离开此页后可返回继续连接。"));
+        else if (step.acceptsCallback) {
+          const a1 = item.id === 'a1';
+          const form = el("form", "plugin-auth-input"), control = input("plugin-auth-input", "");
+          control.setAttribute("autocomplete", "off"); control.setAttribute("maxlength", "16384");
+          if (a1) {
+            const help = note('打开授权页面并完成登录后，请复制浏览器地址栏中的完整回调链接（http://127.0.0.1:端口/callback?...），返回这里粘贴并点击“提交”。如果回调页面提示“无法访问”或“连接被拒绝”，仍请复制地址栏中的完整链接；不要重新打开最初的登录链接。');
+            help.id = 'plugin-auth-callback-help'; control.setAttribute('aria-describedby', help.id);
+            control.setAttribute('placeholder', '粘贴登录后地址栏中的完整回调链接');
+            form.append(help);
+          }
+          const submit = button("提交", () => {}); submit.type = "submit"; submit.disabled = busy; control.disabled = busy;
+          form.append(field(a1 ? '登录后的完整回调链接' : "授权完成后粘贴返回内容", control), submit);
+          form.addEventListener("submit", event => { event.preventDefault(); if (!busy && control.value && control.value.length <= 16384) void command("input", undefined, control.value); }); panel.append(form);
+        }
+        panel.append(note(step.kind === 'browser_authorization' && step.acceptsCallback ? '提交返回内容并验证成功后，页面会更新为“授权完成”；离开此页后可返回继续连接。' : "完成验证后会自动更新；离开此页后可返回继续连接。"));
       } else if (expired) panel.append(note("授权已过期，请主动重新连接。"));
       if (active.errorCode) panel.append(note(friendlyReason(active.errorCode)));
       if (running(active)) { const cancel = button("取消授权", () => void command("cancel")); cancel.disabled = busy; panel.append(cancel); } authContent.append(panel);

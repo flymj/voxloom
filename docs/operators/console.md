@@ -7,6 +7,16 @@ sidecar, or a cloud control plane.
 
 ## Start and stop
 
+For a1 login, open the authorization page, finish signing in, then copy the
+complete `http://127.0.0.1:PORT/callback?...` URL from the browser address bar
+back into the login form and submit it. A browser connection error on that
+callback page does not prevent copying its address.
+
+The data directory may be beneath a shared mount such as `/mnt/ssd` whose
+ancestor is group/world writable. The data root itself must remain owned by
+the service user and not group/world writable; control and auth directories
+and credential files retain their private permissions.
+
 New accounts registered in Console or Workbench are enabled and automatically
 receive DingTalk task permission. Operators can still revoke that permission.
 To bind an identity, generate a short-lived command on the account page and send
