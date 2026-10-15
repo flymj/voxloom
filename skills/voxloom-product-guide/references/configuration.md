@@ -56,10 +56,35 @@
 
 grant 是统一的授予记录：谁（来源账号或平台）把什么（MCP 工具、插件或 skill）授予谁（目前只有钉钉群 installation 的成员），带版本号、审计和 policy。同一对象下，MCP 与插件这两类凭据型授予最多一个；新增或扩大授予需要确认（`--ack`）。
 
-本期只有 skill 族可以通过接口和 CLI 创建与修改，它在第二阶段才在运行时生效；mcp 和 plugin 族暂不可创建（返回 `grant_family_not_enforced`），仍按上面的「群共享」配置。
+本期只有 skill 族可以通过接口和 CLI 创建与修改，并已在运行时生效（见下一节「Skill 的分层」）；mcp 和 plugin 族暂不可创建（返回 `grant_family_not_enforced`），仍按上面的「群共享」配置。
 
 - operator CLI：`voxloom grant list [--family F] [--audience installation:ID] [--principal account:ID|platform] [--json]`；`grant show --id ID`；`grant create --family skill --principal account:ID|platform --audience installation:ID --items JSON [--policy JSON] [--ack]`；`grant update --id ID [--items JSON] [--policy JSON] --expected-revision N [--ack]`；`grant suspend|resume|revoke --id ID --expected-revision N`。缺少 `--ack` 时只打印预览并以退出码 2 结束。
 - HTTP：operator 使用 `/api/admin/v1/grants`（账号 worker 返回 403 `operator_required`）；账号本人使用 `/api/auth/v1/grants` 列出自己授出的记录，`POST /api/auth/v1/grants/:id/withdraw` 撤回；CLI 为 `voxloom my grants list|withdraw --id ID`。
+
+### Skill 的分层、可见性与入口
+
+Skill 有四层，运行时按这个顺序查找，同名时前面的层先占用，后面的同名 skill 被遮蔽（不报错）：
+
+1. 内置产品技能（随二进制，`host-skills/`）。
+2. Agent 自选技能（`agents/<Agent ID>/skills/`，运行用 `skill-snapshots/` 的固定快照）。
+3. Agent 所有者的账号 Skill 库：账号的数据根下 `users/<账号 ID>/skill-library/`；平台 Agent 用平台库 `<数据根>/skill-library/`。库里的全部 skill 对该所有者的每次运行可见（Console 运行、个人任务、定时任务、其钉钉私聊、执行机器上的运行）。
+4. 群共享的 skill：钉钉群 installation 的成员触发的运行（群前台运行，以及成员在该群发起的私有任务）可见来源账号库中被授予的 skill。
+
+每个库目录结构相同：`skills/<名称>/`（当前副本）、`metadata/`、`snapshots/<摘要>/`（运行使用的固定快照）、`.staging/`（上传临时区，随用随删）、`audit.jsonl`（安装与移除的追加日志）。Skill 只是文字和脚本内容，群共享不借用来源账号的凭据；授予的是库里的内容，摘要随安装固定，库里被覆盖或删除后下一次运行起生效，正在运行的任务不受影响。
+
+可见性：账号只能看到和管理自己的库；operator 可以选择平台库或任一账号的库；群成员只在群内运行里看到被授予的 skill，不能浏览来源账号的库；来源账号在「我的能力被共享到」看到所有授予并可随时撤回。
+
+Console 入口：
+
+- 「Skill 库」（个人：资源 → Skill 库；operator：供给 → Skill 库，可切换平台或账号）：列出名称、说明、摘要、来源、安装时间，删除需确认；上传三种方式：压缩包（.zip / .tar.gz / .tgz）、文件夹、单个 SKILL.md，最大 64 MiB，同名需勾选「覆盖同名」。
+- 会话编辑页「群共享 → 共享 Skill」（operator，仅平台的钉钉群）：选来源账号，全部或在其库中多选，先预览，勾选「我已了解」后保存；已有授予显示生效或已暂停（来源账号停用、群重新绑定后暂停），可撤销。对应 grant（family skill，成员为该 installation）。
+- 「我的能力被共享到」：除 MCP 与插件外，也列出自己库被授予给哪些群，可撤回。
+
+HTTP：`GET /api/admin/v1/skill-library`（可选 `?owner=platform|account:ID`，仅 operator 在 root 上有效，返回 `{entries, audit}`，audit 最近 20 条）；`POST /api/admin/v1/skill-library/upload?owner=…&force=true|false`（multipart，三选一：`archive` 一个压缩包、`skill_md` 一个 SKILL.md、或多个 `files` 配同序的 `paths` 文本字段给出相对路径；唯一的顶层目录名会被去掉，SKILL.md 必须在包根）；`DELETE /api/admin/v1/skill-library/:name`。账号用户经 root 代理到自己的 worker，owner 永远是自己，指定他人返回 403 `owner_forbidden`。错误码：`skill_invalid`、`skill_exists`、`skill_source_denied`、`skill_archive_invalid`、`skill_not_found`、`payload_too_large`、`upload_invalid`。
+
+CLI：operator `voxloom skill-library list|install SOURCE|remove NAME (--account ID | --platform) [--force]`（本地操作）；`voxloom installation shared-skills --installation ID --source ACCOUNT_ID (--all | --skills a,b | --clear) [--ack] [--json]`（创建、更新或撤销该群来自该账号的 skill 授予；新增或扩大需 `--ack`，否则打印预览并以退出码 2 结束）；账号本人 `voxloom my skill-library list|install SOURCE [--force]|remove NAME`，SOURCE 为目录、.zip、.tar.gz/.tgz 或 SKILL.md，上传到正在运行的服务。
+
+对话内安装：所有者在对话里让 Agent 用 `host_skills.install` 安装并启用的是第 2 层（Agent 自选），批准后从下一条消息起可用；账号库和群共享不由 Agent 在对话里管理，需要时让用户去上面的入口。
 
 ## Agent 定义
 
@@ -117,6 +142,7 @@ grant 是统一的授予记录：谁（来源账号或平台）把什么（MCP �
 | `agents/<Agent ID>/skill-sources/` | 该 Agent 的技能来源数据。 |
 | `agents/<Agent ID>/skill-snapshots/<摘要>/<技能名>/` | 运行使用的固定技能快照，按摘要验证。 |
 | `agent-homes/<Agent ID>/` | Agent 默认工作目录（自动创建；可配置多个工作目录，各自读写/只读）。 |
+| `skill-library/` | 平台 Skill 库（`skills/`、`metadata/`、`snapshots/`、`audit.jsonl`）；账号库在 `users/<账号 ID>/skill-library/`，结构相同。 |
 | `users/<账号 ID>/` | 平台下的账号数据根；账号 worker 不能因此访问其它账号。 |
 
 账号根下有自己的 `home/`、`tmp/`、`projects/` 和设置。Agent 的工作区不是整个账号根，宿主的技能目录也不一定在当前执行环境中可达；优先用授权的宿主操作，不自行推导真实路径。

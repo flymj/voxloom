@@ -95,6 +95,7 @@ import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
+import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
@@ -769,6 +770,9 @@ export async function startAdminConsole(options: {
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     sources: { paths: options.paths, credentials },
+    skillLibrary: createSkillLibraryHandler(options.accountWorker === true
+      ? { kind: "worker", root: options.paths.root, accountId: basename(options.paths.root) }
+      : { kind: "root", paths: options.paths, accountExists: (id) => registry.accounts().getUser(id) != null }),
     mcp: createMcpHttpHandler({
       paths: options.paths,
       credentials,
@@ -999,8 +1003,15 @@ export async function startAdminConsole(options: {
     const server = Bun.serve({
       hostname,
       port,
-      maxRequestBodySize: MAX_BODY_BYTES,
+      // The skill upload route is the one multipart route; everything else keeps the small JSON cap (see below).
+      maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
       fetch: async (request) => {
+        if (!isSkillLibraryUploadRequest(request) && request.body !== null) {
+          const declared = request.headers.get("content-length");
+          if (declared === null || !(Number(declared) <= MAX_BODY_BYTES)) {
+            return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
+          }
+        }
         const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
         return await versionTelemetryErrorResponse(request, response);
       },
@@ -1309,6 +1320,8 @@ interface ConsoleAccountContext {
   sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
   /** `/api/admin/v1/mcp/*` for this process's own settings: the platform's on the root console, the user's in a worker. */
   mcp?: (request: Request) => Promise<Response | null>;
+  /** `/api/admin/v1/skill-library*`: any owner on the root console (operator), only the account's own library in a worker. */
+  skillLibrary?: (request: Request) => Promise<Response | null>;
   /** Parent only: what a source account sees of the groups borrowing its capabilities, and its withdraw action. */
   capabilityShares?: CapabilityShares;
   /** Parent only: `/api/admin/v1/grants*` (operator) and the signed-in account's own grants / withdraw. */
@@ -1372,7 +1385,7 @@ async function handleRequest(
     if (accounts.auth !== null && accounts.workers !== null) {
       // The proxy rewrites Origin for the private worker. Validate the browser's
       // Origin first for ops mutations; a worker cannot recover that evidence.
-      if (isOpsAdminPath(url.pathname) && request.method !== "GET" && request.method !== "HEAD" &&
+      if ((isOpsAdminPath(url.pathname) || isSkillLibraryPath(url.pathname)) && request.method !== "GET" && request.method !== "HEAD" &&
           accounts.auth.user(request) !== null && !originAllowed(request, origin, loopback)) {
         return jsonResponse(403, { code: "origin_rejected", message: "Request origin was rejected." });
       }
@@ -1395,7 +1408,7 @@ async function handleRequest(
         message: "Request origin was rejected.",
       });
     }
-    if (!/^application\/json(?:;|$)/iu.test(request.headers.get("content-type") ?? "")) {
+    if (!isSkillLibraryUploadRequest(request) && !/^application\/json(?:;|$)/iu.test(request.headers.get("content-type") ?? "")) {
       return jsonResponse(415, {
         code: "json_required",
         message: "JSON content type is required.",
@@ -1423,6 +1436,10 @@ async function handleRequest(
       // User-added KB MCP sources live in the account; the root console never serves them.
       const sourcesResponse = await handleKnowledgeSourcesRequest(request, accounts.sources);
       if (sourcesResponse !== null) return sourcesResponse;
+    }
+    if (accounts.skillLibrary !== undefined) {
+      const skillLibraryResponse = await accounts.skillLibrary(request);
+      if (skillLibraryResponse !== null) return skillLibraryResponse;
     }
     // The operator manages platform MCP servers, each user their own (inside their worker); same handler, own settings.
     if (accounts.mcp !== undefined) {

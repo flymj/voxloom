@@ -15,6 +15,8 @@ export class MyError extends Error {
 export interface MyRequestOptions {
   body?: unknown;
   query?: Record<string, string>;
+  /** Multipart body (the skill library upload); the runtime sets the boundary content type. */
+  form?: FormData;
 }
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
@@ -59,8 +61,8 @@ export class MyClient {
     try {
       response = await this.fetcher(this.session.origin + path + query, {
         method, headers, redirect: "error", cache: "no-store",
-        ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
-      } as RequestInit);
+        ...(options.form !== undefined ? { body: options.form } : options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+      } as unknown as RequestInit);
     } catch (error) {
       if (error instanceof Error && /redirect/i.test(error.message)) throw new MyError("redirect_refused", "服务返回了重定向，已拒绝", 0);
       throw error;

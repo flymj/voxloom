@@ -46,7 +46,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 - 不要为了找技能而自行上网搜索未知来源；来源必须由用户给出，或由你提出后让用户明确确认（URL 原样告诉用户）再安装。被拒绝为 skill_source_denied 时说明来源不被允许（例如 http 非 https、跨主机重定向），不要换着法子绕过。
 - 安装后要启用才会被选用：先 install，再 enable（或 install 时带 enable: true）。新增或更新技能选择需所有者批准：返回 awaiting_user_approval 时，说明已安装但尚未启用，并告诉用户可以在钉钉里回复「确认 CODE」（CODE 由系统私信或在会话中发给本人，不要自己编造或转述）、在 Console「我的任务」或工作台确认卡片中批准；回复「取消 CODE」则拒绝。
 - 生效时间：批准后 Agent 版本才更新，安装并启用的技能从用户的下一条消息起可用；本次运行的技能已冻结，当前这次运行里不能使用它。完成后要明确告诉用户“请再发一条消息即可使用”。
-- 技能还有别的层级，不由你在对话里管理：账号技能库（用户在 Console「Skill 库」上传，运行时可见）和群共享的 skill（由 operator 配置）。需要这些时告诉用户去对应入口。
+- 技能还有别的层级，不由你在对话里管理：账号技能库（用户在 Console「Skill 库」或 `voxloom my skill-library` 上传，所有者的每次运行可见）和群共享的 skill（operator 在会话编辑页「群共享 → 共享 Skill」配置，来源账号在「我的能力被共享到」撤回）。需要这些时告诉用户去对应入口；同名时内置与 Agent 自选优先于账号库，账号库优先于群共享。
 
 1. 先用 `host_skills.list`（或 `info`）看已安装和已启用的技能，拿到 `current_revision`。
 2. 安装用 `host_skills.install`：`source` 遵循上面的入口区别及当前工具 schema；可选 `subdirectory`、`ref`。默认只安装不启用，`enable: true` 才请求同时启用；请求不等于批准或成功。安装前先向用户确认来源。

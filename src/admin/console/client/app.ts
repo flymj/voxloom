@@ -36,6 +36,7 @@ import { createRoomsPage } from "./features/rooms/index.ts";
 import { createOverviewPage } from "./features/overview/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
+import { createSkillLibraryPage } from "./features/skill-library/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
@@ -58,6 +59,7 @@ const features = {
   knowledge: { label: "知识与经验", create: createKnowledgePage, operatorOnly: false },
   workspaces: { label: "工作区", create: createWorkspacesPage, operatorOnly: false },
   extensions: { label: "技能", create: createExtensionsPage, operatorOnly: false },
+  skillLibrary: { label: "Skill 库", create: createSkillLibraryPage, operatorOnly: false },
   personalMcp: { label: "我的 MCP", create: createMcpPage, operatorOnly: false },
   platformMcp: { label: "MCP 服务", create: createMcpPage, operatorOnly: true },
   ops: { label: "任务看板", create: createOpsPage, operatorOnly: false },
