@@ -364,11 +364,12 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
       close: async () => {},
     } as unknown as McpMountHost;
     const confirmations = createSharedMcpConfirmationRouter({ send: prompt => dispatcher.sendSharedMcpPrompt(prompt), audit: () => {}, countApprovedSince: () => 0 });
+    let submissions = 0;
     const dispatcher: Dispatcher = new Dispatcher({
       ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations },
-      privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender: () => ({ bound: false, services: [] }) as never, async submit() { return { created: true }; } } },
+      privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: { inspectSender: () => ({ bound: false, services: [] }) as never, async submit() { submissions++; return { created: true }; } } },
     });
-    return { f, paths, installation, event, prepares, dispatcher, confirmations };
+    return { f, paths, installation, event, prepares, dispatcher, confirmations, submissions: () => submissions };
   }
 
   test("owner scope is the platform; the grant is read-only with web off and only listed tools visible", async () => {
@@ -411,8 +412,18 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
     expect(h.f.runtime.calls[0]!).not.toHaveProperty("pluginResources");
   });
 
+  test("account sharing without an owner refuses rather than falling back to a foreground answer", async () => {
+    const h = setup({ mode: "account" });
+    const { inboxId } = h.f.registry.acceptEvent(h.event);
+    await h.dispatcher.tick();
+    expect(h.submissions()).toBe(0);
+    expect(h.f.registry.getRun(inboxId)).toMatchObject({ resultText: expect.stringContaining("本群共享工具暂不可用"), status: "failed" });
+    expect(h.prepares).toHaveLength(0);
+    expect(h.f.runtime.calls).toHaveLength(0);
+  });
+
   test("row 9 foreground shared read-only (public_read, no group share): no personal plugin resources and no external MCP", async () => {
-    for (const variant of [{ shared: false }, { mode: "none" as const }, { mode: "account" as const }]) {
+    for (const variant of [{ shared: false }, { mode: "none" as const }]) {
       const h = setup(variant);
       h.f.registry.acceptEvent(h.event);
       await h.dispatcher.tick();
