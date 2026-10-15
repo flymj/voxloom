@@ -150,7 +150,7 @@ export function preparePersonalIsolation(input: PersonalIsolationInput): Prepare
   // Capability diagnostics are not an execution gate. Reject Linux for both
   // compartments before inspecting paths or creating any invocation directory.
   if (platform !== "darwin") unsupported();
-  if (!Array.isArray(input.argv) || input.argv.length > NATIVE_CLI_MAX_ARGV_COUNT || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x1f\x7f]/.test(arg)) || joinedArgvBytes(input.argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES) invalid();
+  if (!Array.isArray(input.argv) || input.argv.length > NATIVE_CLI_MAX_ARGV_COUNT || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(arg)) || joinedArgvBytes(input.argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES) invalid();
   if (input.kind === "runtime" && ("authRoot" in input || "authLoopbackListener" in input)) invalid();
   if (input.kind === "credential-cli" && (typeof input.authRoot !== "string" || "modelProxyEndpoints" in input || "codeAliases" in input)) invalid();
   if (input.modelProxyEndpoints !== undefined && (!Array.isArray(input.modelProxyEndpoints) || input.modelProxyEndpoints.length > 16)) invalid();

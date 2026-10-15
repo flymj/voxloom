@@ -22,7 +22,7 @@ export const pluginPrepareParamsSchema = z.object({preparationId:z.string().rege
 export const pluginPrepareResultSchema = z.array(pluginPreparationReceiptSchema).max(PLUGIN_MAX_PACKAGES);
 export const pluginCommandRequestSchema = z.object({
   runRef:z.string().regex(NATIVE_CLI_RUN_REF), bindingId:z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/),
-  argv:z.array(z.string().refine(arg=>!nativeCliArgTooLong(arg) && !/[\x00-\x1f\x7f]/.test(arg))).max(NATIVE_CLI_MAX_ARGV_COUNT).refine(argv=>joinedArgvBytes(argv)<=NATIVE_CLI_MAX_JOINED_ARGV_BYTES),
+  argv:z.array(z.string().refine(arg=>!nativeCliArgTooLong(arg) && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(arg))).max(NATIVE_CLI_MAX_ARGV_COUNT).refine(argv=>joinedArgvBytes(argv)<=NATIVE_CLI_MAX_JOINED_ARGV_BYTES),
 }).strict();
 export type PluginCommandRequest = z.infer<typeof pluginCommandRequestSchema>;
 export const pluginCommandResultSchema = z.object({status:z.enum(NATIVE_CLI_STATUSES),stdout:z.string(),stderr:z.string(),returncode:z.number().int().nullable(),truncated:z.boolean(),reason:z.string().nullable()}).strict()
