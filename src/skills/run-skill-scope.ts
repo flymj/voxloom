@@ -1,0 +1,160 @@
+import type { AgentSkillRef } from "../domain.ts";
+import type { CapabilityGrant } from "../grants/model.ts";
+import { SkillLibrary } from "./skill-library.ts";
+
+/** Whose skill library a shared skill lives in. Platform = the platform root's library. */
+export type SkillOwner = { kind: "platform" } | { kind: "account"; accountId: string };
+export type ExtraSkillOrigin = "account_library" | "group_grant";
+
+export interface ExtraSkillRef { name: string; digest: string; origin: ExtraSkillOrigin; owner: SkillOwner }
+
+/**
+ * Trusted run input field (never accepted from an executor or any external caller): skills layered on top of the
+ * Agent's own selection. `roots` are the immutable snapshot directories; when absent the in-process RuntimeHost
+ * resolves them from `refs` against the owner's library.
+ */
+export interface ExtraSkillScope { refs: ReadonlyArray<ExtraSkillRef>; roots?: readonly string[] }
+
+export interface LibraryEntryInfo { name: string; digest: string; description: string }
+export interface OwnerLibrary { owner: SkillOwner; entries: readonly LibraryEntryInfo[] }
+
+export interface ShadowedSkill { name: string; origin: ExtraSkillOrigin; by: "builtin" | "agent" | ExtraSkillOrigin }
+
+export interface ResolveRunSkillScopeInput {
+  agentSkills: readonly AgentSkillRef[];
+  builtinNames: readonly string[];
+  /** The Agent owner's library (all entries are visible); null when the owner has none / is not resolvable. */
+  ownerLibrary: OwnerLibrary | null;
+  /** Active skill-family grants that apply to this run (already filtered by the GrantResolver: audience, epoch, status). */
+  groupGrants: readonly CapabilityGrant[];
+  libraryOf(owner: SkillOwner): readonly LibraryEntryInfo[];
+}
+
+export interface ResolvedRunSkillScope {
+  /** Null when no library skill is visible. */
+  extraSkillScope: ExtraSkillScope | null;
+  shadowed: ShadowedSkill[];
+  /** The 「SKILL 位置」 section for the run instructions. */
+  awareness: string;
+}
+
+const sameOwner = (a: SkillOwner, b: SkillOwner): boolean =>
+  a.kind === b.kind && (a.kind === "platform" || a.accountId === (b as { accountId: string }).accountId);
+
+/**
+ * Design 3.2 order: builtin > agent-selected > owner account library > group grants. The first layer to claim a
+ * name wins; later claimants are reported as shadowed. Pure: no I/O besides `libraryOf`.
+ */
+export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): ResolvedRunSkillScope {
+  const builtin = new Set(input.builtinNames);
+  const agentNames = input.agentSkills.map((skill) => skill.name);
+  const agent = new Set(agentNames);
+  const taken = new Map<string, "builtin" | "agent" | ExtraSkillOrigin>();
+  for (const name of builtin) taken.set(name, "builtin");
+  for (const name of agent) if (!taken.has(name)) taken.set(name, "agent");
+
+  const refs: ExtraSkillRef[] = [];
+  const shadowed: ShadowedSkill[] = [];
+  const add = (entry: LibraryEntryInfo, origin: ExtraSkillOrigin, owner: SkillOwner): void => {
+    const by = taken.get(entry.name);
+    if (by !== undefined) { shadowed.push({ name: entry.name, origin, by }); return; }
+    taken.set(entry.name, origin);
+    refs.push({ name: entry.name, digest: entry.digest, origin, owner });
+  };
+
+  if (input.ownerLibrary !== null) {
+    for (const entry of [...input.ownerLibrary.entries].sort((a, b) => a.name.localeCompare(b.name))) {
+      add(entry, "account_library", input.ownerLibrary.owner);
+    }
+  }
+  const grants = [...input.groupGrants].filter((grant) => grant.family === "skill" && grant.status === "active")
+    .sort((a, b) => a.grantId.localeCompare(b.grantId));
+  for (const grant of grants) {
+    // A grant to the owner's own library adds nothing new beyond the owner layer.
+    const library = input.libraryOf(grant.principal);
+    const byName = new Map(library.map((entry) => [entry.name, entry]));
+    const wanted = grant.items.some((item) => item.kind === "skill_library")
+      ? [...library].sort((a, b) => a.name.localeCompare(b.name))
+      : grant.items.flatMap((item) => item.kind === "skill" ? [byName.get(item.name)] : [])
+        .filter((entry): entry is LibraryEntryInfo => entry !== undefined);
+    for (const entry of wanted) {
+      if (refs.some((ref) => ref.name === entry.name && ref.digest === entry.digest && sameOwner(ref.owner, grant.principal))) continue;
+      add(entry, "group_grant", grant.principal);
+    }
+  }
+
+  const description = new Map<string, string>();
+  for (const ref of refs) {
+    const entry = (ref.origin === "account_library" ? input.ownerLibrary?.entries : input.libraryOf(ref.owner))?.find((e) => e.name === ref.name);
+    if (entry !== undefined) description.set(`${ref.origin}:${ref.name}`, entry.description);
+  }
+  return {
+    extraSkillScope: refs.length === 0 ? null : { refs },
+    shadowed,
+    awareness: skillLocationAwareness({
+      agent: agentNames,
+      account: refs.filter((ref) => ref.origin === "account_library").map((ref) => ref.name),
+      group: refs.filter((ref) => ref.origin === "group_grant").map((ref) => ref.name),
+      shadowed,
+    }),
+  };
+}
+
+const LAYER_LABEL: Record<ShadowedSkill["by"], string> = {
+  builtin: "内置", agent: "Agent 已选", account_library: "账号级库", group_grant: "群共享",
+};
+
+export function skillLocationAwareness(input: { agent: readonly string[]; account: readonly string[]; group: readonly string[]; shadowed: readonly ShadowedSkill[] }): string {
+  const list = (names: readonly string[]) => names.length === 0 ? "无" : names.join("、");
+  return [
+    "SKILL 位置",
+    `本轮可见的用户技能（按层级，仅列名字）：Agent 已选：${list(input.agent)}；账号级库：${list(input.account)}；群共享：${list(input.group)}。内置说明另行提供，名字保留。`,
+    ...(input.shadowed.length === 0 ? [] : [`被同名遮蔽、本轮不可用：${input.shadowed.map((s) => `${s.name}（${LAYER_LABEL[s.origin]}，被${LAYER_LABEL[s.by]}遮蔽）`).join("、")}。`]),
+    "查找顺序：内置 > Agent 已选 > 所有者账号级库 > 群共享，同名时前者胜出。账号级库对该账号拥有的所有 Agent 自动可见；群共享只在对应群的运行中可见，单聊和其他群看不到。使用共享技能不改变本轮的身份和权限。",
+    "安装位置：对话内只能把技能装到本 Agent（需所有者确认）；账号级库在 Console「Skill 库」管理；群共享由 operator 配置，对话内不能修改。",
+    "可接受的来源：Git、https 归档、本 Agent 工作目录中的路径；不得自行搜索陌生来源。",
+    "新装或变更的技能从下一条消息起生效，本轮不会改变。",
+  ].join("\n");
+}
+
+export interface MaterializeOptions {
+  /** The data root holding `skill-library/` of an owner, or null when this process cannot reach it. */
+  dataRootOf(owner: SkillOwner): string | null;
+  warn?(message: string): void;
+}
+
+/**
+ * Resolves each ref to its immutable library snapshot root (strict: the digest must still match). Refs of owners
+ * this process cannot reach are dropped with a warning; the returned scope has `roots` set.
+ */
+export function materializeExtraSkillScope(scope: ExtraSkillScope, options: MaterializeOptions): ExtraSkillScope {
+  const kept: ExtraSkillRef[] = [];
+  const roots: string[] = [];
+  const groups = new Map<string, { owner: SkillOwner; root: string; refs: ExtraSkillRef[] }>();
+  for (const ref of scope.refs) {
+    const root = options.dataRootOf(ref.owner);
+    if (root === null) { options.warn?.(`shared skill ${ref.name} skipped: its library is not reachable from this process`); continue; }
+    const key = root;
+    const group = groups.get(key) ?? { owner: ref.owner, root, refs: [] };
+    group.refs.push(ref); groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    const resolved = SkillLibrary.open(group.root).scope(group.refs.map((ref) => ref.name));
+    for (const ref of group.refs) {
+      if (resolved.refs.find((r) => r.name === ref.name)?.digest !== ref.digest) {
+        throw new Error(`Shared skill ${ref.name} changed since the run scope was frozen`);
+      }
+    }
+    for (const root of resolved.roots) if (!roots.includes(root)) roots.push(root);
+    kept.push(...group.refs);
+  }
+  return { refs: kept, roots };
+}
+
+/** Library entries of an owner as plain facts; an unreadable or absent library is empty. */
+export function libraryEntriesAt(dataRoot: string | null): LibraryEntryInfo[] {
+  if (dataRoot === null) return [];
+  try {
+    return SkillLibrary.open(dataRoot).list().map(({ name, digest, description }) => ({ name, digest, description }));
+  } catch { return []; }
+}

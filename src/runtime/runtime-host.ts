@@ -3,8 +3,8 @@ import { preflightPluginSkillScope } from "../skills/plugin-skill-projection.ts"
 import type { PreparedPluginRunResources } from "../executor/plugin-resources.ts";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import {
   contracts,
@@ -26,6 +26,7 @@ import type { TelemetrySource } from "../telemetry/store.ts";
 import type { AgentDefinition, AgentSkillRef, RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
+import { materializeExtraSkillScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
 import { mergeDefaultProviderScope } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
@@ -212,6 +213,11 @@ export interface GenericRunInput {
   mcpServers?: readonly string[];
   agentId?: string;
   skills?: readonly AgentSkillRef[];
+  /**
+   * Trusted, host-set only (stripped from untrusted run/resume input): account-library and group-granted skills
+   * layered after the Agent's own selection. Names must not repeat the Agent's skills or builtins.
+   */
+  extraSkillScope?: ExtraSkillScope;
   // Shared Chat uses completion-only execution: no repository, native tools,
   // MCP servers, or capability packs may be activated by this request.
   chatIsolation?: boolean;
@@ -2108,9 +2114,10 @@ export class RuntimeHost implements CodingRuntimePort {
     const customSkillScope = input.agentId === undefined
       ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] as string[] }
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
+    const extraRoots = this.#extraSkillRoots(input, builtinNames);
     let skillScope = mergeDefaultProviderScope(
       hostSkillScopeRoots(this.#paths.root),
-      customSkillScope.roots,
+      [...customSkillScope.roots, ...extraRoots],
     );
     if(input.pluginResources!==undefined) {
       const expectedIds=input.pluginResources.transfers.flatMap(p=>p.skillIds);
@@ -2389,6 +2396,27 @@ export class RuntimeHost implements CodingRuntimePort {
       throw runtimeContractError("Invalid or duplicate repository scope members");
     }
     return members;
+  }
+
+  /** Snapshot roots of the run's account-library / group-granted skills; unreachable owners are skipped with a warning. */
+  #extraSkillRoots(input: GenericRunInput, builtinNames: ReadonlySet<string>): string[] {
+    const extra = input.extraSkillScope;
+    if (extra === undefined || extra.refs.length === 0) return [];
+    const taken = new Set([...builtinNames, ...(input.skills ?? []).map(skill => skill.name)]);
+    for (const ref of extra.refs) {
+      if (taken.has(ref.name)) throw runtimeContractError(`Shared Skill ${ref.name} duplicates an Agent or builtin Skill`);
+      taken.add(ref.name);
+    }
+    if (extra.roots !== undefined) return [...extra.roots];
+    const root = this.#paths.root;
+    const dataRootOf = (owner: SkillOwner): string | null => {
+      if (owner.kind === "platform") return root;
+      // In an account worker the tenant root is `<platform>/users/<accountId>`; in the root process owners sit below it.
+      if (basename(root) === owner.accountId && basename(dirname(root)) === "users") return root;
+      const nested = join(root, "users", owner.accountId);
+      return existsSync(nested) ? nested : null;
+    };
+    return [...(materializeExtraSkillScope(extra, { dataRootOf, warn: (message) => console.warn(message) }).roots ?? [])];
   }
 
   async #prepareRepositoryScope(input: GenericRunInput): Promise<Record<string, unknown> | undefined> {

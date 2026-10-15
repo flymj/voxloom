@@ -443,6 +443,8 @@ export class ChannelTaskCoordinator {
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
         input: text, ...(images?.length ? { images } : {}), policy: this.#p.policyFor({ userId, intake }), idempotencyKey: intake.intakeId, session: { key: session.sessionKey },
         ...(delegation === null ? { requester: authority.requester } : { delegation }),
+        // Group-shared skills follow the installation the message came from; never for a direct chat.
+        ...(intake.provider === "dingtalk" && intake.conversationKind !== "direct" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId } } : {}),
       });
       requestId = view.request.requestId;
     } catch (error) {

@@ -21,6 +21,8 @@ import { readSettings } from "./config/settings.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { createSharedMcpConfirmationRouter, type SharedMcpConfirmationRouter } from "./dispatch/shared-mcp-confirm.ts";
 import { createMcpMountHost, type McpMountHost } from "./mcp/mount-host.ts";
+import { GrantStore } from "./grants/store.ts";
+import { GrantResolver } from "./grants/resolver.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
 import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
@@ -654,6 +656,7 @@ export class AppHost {
   readonly #knowledgeScopes: RunKnowledgeScopeCoordinator;
   readonly #bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
   readonly #channelLedger: ChannelTaskLedger | null;
+  readonly #grantStore: GrantStore | null;
   readonly #streamPump: StreamDeliveryPump | null;
   readonly #deliveryPump: PrivateTaskDeliveryPump | null;
   readonly #privateTaskWorker: { close(): void } | null;
@@ -681,6 +684,7 @@ export class AppHost {
     knowledgeScopes: RunKnowledgeScopeCoordinator;
     bindingChannel: ReturnType<typeof createDingTalkBindingChannel>;
     channelLedger?: ChannelTaskLedger | null;
+    grantStore?: GrantStore | null;
     streamPump?: StreamDeliveryPump | null;
     deliveryPump?: PrivateTaskDeliveryPump | null;
     privateTaskWorker?: { close(): void } | null;
@@ -704,6 +708,7 @@ export class AppHost {
     this.#workspaces = options.workspaces;
     this.#webAccessServer = options.webAccessServer ?? null;
     this.#channelLedger = options.channelLedger ?? null;
+    this.#grantStore = options.grantStore ?? null;
     this.#streamPump = options.streamPump ?? null;
     this.#deliveryPump = options.deliveryPump ?? null;
     this.#privateTaskWorker = options.privateTaskWorker ?? null;
@@ -722,6 +727,7 @@ export class AppHost {
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
     let channelLedger: ChannelTaskLedger | null = null;
+    let grantStore: GrantStore | null = null;
     let runEventLog: RunEventLog | null = null;
     let streamPump: StreamDeliveryPump | null = null;
     let deliveryPump: PrivateTaskDeliveryPump | null = null;
@@ -776,6 +782,12 @@ export class AppHost {
       if (options.accountWorker !== true) {
         try { channelLedger = ChannelTaskLedger.open(paths.root); }
         catch { console.warn("private_task_ledger_unavailable"); }
+      }
+      // Group skill grants are read by this (root) process's dispatcher. The Console process writes them; both open the same
+      // SQLite file (WAL), so this process only ever reads through GrantResolver. An account worker has no grants.
+      if (options.accountWorker !== true) {
+        try { grantStore = GrantStore.open(paths.root); }
+        catch { console.warn("grant_store_unavailable"); }
       }
       if (options.accountWorker !== true) {
         try { runEventLog = new RunEventLog(realpathSync(paths.root)); }
@@ -984,6 +996,11 @@ export class AppHost {
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         paths,
+        sharedSkills: {
+          grants: grantStore === null ? null : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
+          hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+          ...(options.accountWorker === true && workerAccountId !== undefined && workerAccountId !== "" ? { localAccountId: workerAccountId } : {}),
+        },
         sharedMcp: {
           host: sharedMcpHost, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations: sharedMcpConfirmations!,
           // A worker's own tenant is its process scope (a share source equal to it is that scope); the root names source accounts.
@@ -1188,6 +1205,7 @@ export class AppHost {
         knowledgeScopes,
         bindingChannel,
         channelLedger,
+        grantStore,
         streamPump,
         deliveryPump,
         privateTaskWorker,
@@ -1216,6 +1234,7 @@ export class AppHost {
       finally { if (knowledgeScopes !== null) await knowledgeScopes.close(); }
       if (webAccessServer !== null) await webAccessServer.close();
       channelLedger?.close();
+      grantStore?.close();
       workspaces.close();
       registry.close();
       throw error;
@@ -1257,6 +1276,7 @@ export class AppHost {
       }
     }
     try { this.#channelLedger?.close(); } catch (error) { failure ??= error; }
+    try { this.#grantStore?.close(); } catch (error) { failure ??= error; }
     this.#workspaces.close();
     this.#registry.close();
     if (failure !== null) throw failure;
