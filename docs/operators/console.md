@@ -125,6 +125,28 @@ conversation to refer to it without exposing it to other installations.
 
 ## Agent capabilities and limits
 
+### Send a direct message as the DingTalk channel robot
+
+In a DingTalk personal task, ask the Agent to send a message to a verified employee
+`userId`, for example: “用当前钉钉通道的机器人给 userId 172049 发一条上手指南。”
+The Agent uses `agent_self.send_dingtalk_message` with `user_id`, `text` and a stable
+`idempotency_key`. The recipient does not need an existing VoxLoom conversation or
+installation. The parent fixes the source channel, organization and robot; no
+personal DWS account or application credential is passed to the Agent.
+
+The result contains `delivery_id` and `status`. `queued` and `sending` mean pending;
+use `agent_self.dingtalk_message_status` to check delivery. `sent` means the channel
+send succeeded, not that the recipient read the message. Reusing a key returns the
+same delivery; changing its recipient or text is refused. There are at most 20
+distinct sends per task. Failed or uncertain delivery must not be retried with a
+new key.
+
+This tool requires the current task's trusted DingTalk intake and an unchanged,
+enabled source robot. Web, Workbench, scheduled, delegated and group-shared account
+runs cannot borrow a channel. Protected personal-knowledge results cannot be
+published by the tool; protection is checked again at delivery time, even after a
+session reset. A refusal never falls back to the initiator's personal account.
+
 New Agents default to the `assistant` capability. This capability can answer
 questions and use the installation's read-only knowledge, but it does not
 receive coding tools.

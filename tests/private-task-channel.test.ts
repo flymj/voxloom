@@ -16,6 +16,7 @@ import {
 } from "../src/accounts/private-task-channel.ts";
 import { ChannelSendError, type MessageTarget } from "../src/channels/contracts.ts";
 import { PrivateTaskSendRejected } from "../src/dispatch/private-task-delivery.ts";
+import { ChannelTaskCoordinator } from '../src/accounts/personal-tools/channel-coordinator.ts';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const c of cleanups.splice(0).reverse()) { try { c(); } catch { /* closed */ } } });
@@ -245,6 +246,24 @@ describe("worker intake port", () => {
 });
 
 describe("delivery", () => {
+  test('a robot message crosses account-worker IPC with the trusted bot and new recipient intact', async () => {
+    const f = fixture();
+    const id = intake(f, { ingressRobotCode: 'robot' });
+    const requestId = crypto.randomUUID();
+    f.ledger.claimIntake('coordinator', { limit: 1, staleAfterMs: 60000 });
+    f.ledger.settleIntake('coordinator', id, { outcome: 'task', userId: f.accountId, requestId });
+    const coordinator = new ChannelTaskCoordinator({ ledger: f.ledger, tasks: {} as never, resolveSender: () => ({ userId: f.accountId }), admission: () => ({ allowed: true }), loadAgent: () => f.agent, policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }) });
+    const queued = coordinator.sendDingTalkMessage(f.accountId, requestId, { user_id: '172049', text: '你好\n指南', idempotency_key: 'guide' });
+    const targets: MessageTarget[] = [];
+    let link!: PrivateTaskParentLink;
+    const handler = createWorkerDeliveryHandler({ send: async target => { targets.push(target); return { providerMessageId: 'receipt', mode: 'proactive' }; } }, message => link.handle(message), undefined, undefined,
+      connectionId => { const registry = Registry.openReadOnly(f.layout.paths.registryDb); if (registry === null) return null; try { return registry.getConnection(connectionId); } finally { registry.close(); } });
+    link = new PrivateTaskParentLink({ ...f.ctx(), send: message => { handler(message); }, pump: { pollMs: 60000 } });
+    cleanups.push(() => link.stop()); link.startPump(); await link.tick();
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toMatchObject({ senderId: '172049', connectionId: 'c1', expectedDingTalkBot: { clientId: 'app', robotCode: 'robot' } });
+    expect(coordinator.dingTalkMessageStatus(f.accountId, requestId, queued.delivery_id)).toMatchObject({ status: 'sent' });
+  });
   function worker(f: ReturnType<typeof fixture>, behavior: (t: MessageTarget, text: string) => void | Promise<void>, answer = true) {
     const targets: Array<{ target: MessageTarget; text: string }> = [];
     let link!: PrivateTaskParentLink;

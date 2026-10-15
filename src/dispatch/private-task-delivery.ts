@@ -109,7 +109,7 @@ export class PrivateTaskDeliveryPump {
     try {
       assertRegistrationHelpDelivery(delivery, intake);
       // Taint wins: re-read at send time, because the session may have touched personal data after the delivery was queued.
-      if (delivery.targetKind === "robot" && !delivery.dedupeKey.startsWith("publish:")) this.#assertSessionPublic(intake);
+      if ((delivery.targetKind === "robot" && !delivery.dedupeKey.startsWith("publish:")) || delivery.dedupeKey.startsWith('dingtalk-send:')) this.#assertSessionPublic(intake);
       await this.#p.send(delivery, intake);
     } catch (error) {
       const max = this.#p.maxAttempts ?? 5;
@@ -153,8 +153,9 @@ export class PrivateTaskDeliveryPump {
  */
 export function privateTaskSendTarget(delivery: ClaimedDelivery, intake: IntakeView): MessageTarget {
   assertRegistrationHelpDelivery(delivery, intake);
+  assertDingTalkMessageDelivery(delivery, intake);
   const base = { connectionId: delivery.connectionId, conversationId: delivery.conversationId, inboundTransportEventId: `private-task:${delivery.deliveryId}`, replyToMessageId: null, addressing: "conversation" as const,
-    ...(delivery.dedupeKey === "registration_help:private" ? { expectedDingTalkBot: { clientId: intake.sender.clientId, robotCode: intake.ingressRobotCode! } } : {}),
+    ...(delivery.dedupeKey === "registration_help:private" || delivery.dedupeKey?.startsWith('dingtalk-send:') ? { expectedDingTalkBot: { clientId: intake.sender.clientId, robotCode: intake.ingressRobotCode! } } : {}),
   };
   // Workbench: the signed-in account's own conversation. The account is the identity; there is no employee to verify.
   if (intake.sender.subjectKind === "account") {
@@ -218,6 +219,19 @@ export interface PrivateTaskChannelDeliveryPort {
 }
 export type PrivateTaskConnectionResolver = (connectionId: string) => Pick<ChannelConnection, "connectionId" | "provider" | "enabled" | "clientId" | "robotCode"> | null;
 
+/** Only the parent-created outbox address may use the captured source bot to send to another employee. */
+export function assertDingTalkMessageDelivery(delivery: ClaimedDelivery, intake: IntakeView): void {
+  if (!delivery.dedupeKey?.startsWith('dingtalk-send:')) return;
+  if (intake.provider !== 'dingtalk' || intake.outcome !== 'task' || !intake.userId || !intake.requestId || !intake.ingressRobotCode
+    || intake.sender.subjectKind !== 'staff' || delivery.requestId !== intake.requestId
+    || delivery.targetKind !== 'direct' || delivery.audience !== 'public' || delivery.kind !== 'notice' || delivery.robotId !== null
+    || delivery.recipient?.subjectKind !== 'staff' || !delivery.recipient.subjectId
+    || delivery.hostAccountId !== intake.hostAccountId || delivery.connectionId !== intake.connectionId
+    || delivery.conversationId !== intake.conversationId || delivery.conversationKind !== intake.conversationKind) {
+    throw new PrivateTaskSendRejected('robot message identity rejected');
+  }
+}
+
 /** Onboarding is private to the original employee and cannot inherit publishing overrides. */
 export function assertRegistrationHelpDelivery(delivery: ClaimedDelivery, intake: IntakeView): void {
   if (delivery.dedupeKey !== "registration_help:private") return;
@@ -237,7 +251,8 @@ export function assertRegistrationHelpDelivery(delivery: ClaimedDelivery, intake
 /** Resolve at the last host boundary; absent, unreadable or rotated connections fail closed. */
 export function assertRegistrationHelpConnection(delivery: ClaimedDelivery, intake: IntakeView, getConnection?: PrivateTaskConnectionResolver): void {
   assertRegistrationHelpDelivery(delivery, intake);
-  if (delivery.dedupeKey !== "registration_help:private") return;
+  assertDingTalkMessageDelivery(delivery, intake);
+  if (delivery.dedupeKey !== "registration_help:private" && !delivery.dedupeKey?.startsWith('dingtalk-send:')) return;
   try {
     const connection = getConnection?.(intake.connectionId);
     if (connection?.connectionId === intake.connectionId && connection.provider === "dingtalk"

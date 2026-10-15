@@ -49,6 +49,7 @@ import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
 import { SELF_ERROR_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
 import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
@@ -153,6 +154,8 @@ export const linkSchemas = {
   ]),
   machineResult: machineResultSchema,
   selfParams: z.discriminatedUnion("operation", [
+    z.object({ runRef, operation: z.literal('send_dingtalk_message'), args: dingTalkMessageArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal('dingtalk_message_status'), args: dingTalkMessageStatusArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("update_config"), args: selfUpdateConfigArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("schedule_create"), args: scheduleCreateArgsSchema }).strict(),

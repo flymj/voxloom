@@ -111,14 +111,37 @@ function fixture(owner = A) {
   });
   cleanups.push(() => service.close());
   service.executorCallbacks();
-  const start = async () => {
-    const id = (await service.createTask(A, { agent: { ownerAccountId: owner, agentId: agent.agentId, revision: agent.revision }, input: "Task", idempotencyKey: randomUUID() })).request.requestId;
+  const start = async (provider: 'web' | 'dingtalk' = 'web') => {
+    const input = { agent: { ownerAccountId: owner, agentId: agent.agentId, revision: agent.revision }, input: "Task", idempotencyKey: randomUUID() };
+    const task = provider === 'web' ? await service.createTask(A, input) : await service.admitChannelTask(A, { ...input,
+      source: { provider: 'dingtalk', connectionScope: 'dingtalk:app:corp', conversationId: 'conversation', messageId: randomUUID() }, policy: { revision: 1, catalogRevision: 1, actionIds: ['dws.doc.search'] } });
+    const id = task.request.requestId;
     await until(() => s.state.self !== null);
     return { id, port: s.state.self! };
   };
   const notes = async (id: string) => (await service.trace(A, id, { after: 0, limit: 200 })).steps.filter(step => step.kind === "task.self_management");
   return { service, start, notes, agent };
 }
+
+test('robot tool uses the tracked caller and refuses web, cancelled, expired and forged invocations', async () => {
+  const args = { user_id: '172049', text: '你好\n指南', idempotency_key: 'guide' };
+  const seen: unknown[] = [];
+  const receipt = { delivery_id: randomUUID(), user_id: '172049', sender: 'channel_robot' as const, status: 'queued' as const, error_code: null };
+  const publisher = { publishState: () => null, publish: () => ({}), sendDingTalkMessage: (userId: string, requestId: string, payload: unknown) => { seen.push({ userId, requestId, payload }); return receipt; }, dingTalkMessageStatus: () => receipt };
+  const f = fixture(); f.service.setChannelPublisher(publisher);
+  const { id, port } = await f.start('dingtalk');
+  expect(await port.invoke('send_dingtalk_message', args, ctx())).toEqual(receipt);
+  expect(seen).toEqual([{ userId: A, requestId: id, payload: args }]);
+  await expect(port.invoke('send_dingtalk_message', { ...args, userId: B }, ctx())).rejects.toMatchObject({ code: 'self_invalid_input' });
+  const controller = new AbortController(); controller.abort();
+  await expect(port.invoke('send_dingtalk_message', args, { signal: controller.signal, deadlineAt: null })).rejects.toMatchObject({ code: 'self_cancelled' });
+  await expect(port.invoke('send_dingtalk_message', args, { ...ctx(), deadlineAt: 1 })).rejects.toMatchObject({ code: 'self_timed_out' });
+  await f.service.cancelTask(A, id);
+  await expect(port.invoke('send_dingtalk_message', args, ctx())).rejects.toMatchObject({ code: 'self_channel_unavailable' });
+  const web = fixture(); web.service.setChannelPublisher(publisher); const started = await web.start();
+  await expect(started.port.invoke('send_dingtalk_message', args, ctx())).rejects.toMatchObject({ code: 'self_channel_unavailable' });
+  expect(seen).toHaveLength(1);
+});
 
 describe("schedule_* through the service port", () => {
   test("admitting the same occurrence twice returns the same task and creates one", async () => {

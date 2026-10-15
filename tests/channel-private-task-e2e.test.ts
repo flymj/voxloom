@@ -38,7 +38,7 @@ const releases: Array<() => void> = [];
 afterEach(async () => { for (const release of releases.splice(0)) release(); const errors: unknown[] = []; for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch (error) { errors.push(error); } } if (errors.length) throw new AggregateError(errors, "fixture cleanup failed"); });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 
-type Step = "search" | "ask" | "fail" | "hold";
+type Step = "search" | "ask" | "fail" | "hold" | 'robot_send';
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>`. */
 function fakeUpstream(scripts: Record<string, Step[]>) {
   const log = { requests: [] as string[] };
@@ -59,8 +59,8 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
       if (step === "fail") return new Response("upstream down", { status: 500 });
       if (step === "hold") await gate;
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
-      const name = step === "search" ? names.find((n) => n.startsWith("personal_tools_execute")) : step === "ask" ? names.find((n) => n.startsWith("ask_user_question")) : undefined;
-      const args = step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : { prompt: "Which project?" };
+      const name = step === 'robot_send' ? names.find(n => n.includes('send_dingtalk_message')) : step === "search" ? names.find((n) => n.startsWith("personal_tools_execute")) : step === "ask" ? names.find((n) => n.startsWith("ask_user_question")) : undefined;
+      const args = step === 'robot_send' ? { user_id: '172049', text: '雪君你好\n1. 注册\n2. 绑定', idempotency_key: 'onboarding' } : step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : { prompt: "Which project?" };
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = name !== undefined
         ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, null), chunk({}, "tool_calls")]
@@ -109,12 +109,15 @@ async function harness(scripts: Record<string, Step[]>) {
   await (async () => {
     const stderr = { text: "" };
     let proc: ReturnType<typeof Bun.spawn> | null = null;
-    proc = Bun.spawn([process.execPath, join(REPO, "src/main.ts"), "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
+    const entry = process.env.VOXLOOM_TEST_EXECUTOR_BINARY ? [process.env.VOXLOOM_TEST_EXECUTOR_BINARY] : [process.execPath, join(REPO, 'src/main.ts')];
+    proc = Bun.spawn([...entry, "agent-executor", "--data-dir", executorRoot, "--link", join(linkDir, "executor.sock"), "--secret-file", secretFile],
       { cwd: REPO, env: { PATH: process.env.PATH ?? "", HOME: executorRoot, VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK: "1" }, stdout: "pipe", stderr: "pipe" });
     cleanups.push(() => { proc!.kill("SIGKILL"); });
+    let exited: number | null = null;
+    void proc.exited.then(code => { exited = code; });
     void (async () => { for await (const c of proc!.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
     const end = Date.now() + 60_000;
-    while (!server!.isLive()) { if (Date.now() > end) throw new Error("executor did not connect: " + stderr.text.slice(0, 300)); await Bun.sleep(25); }
+    while (!server!.isLive()) { if (exited !== null || Date.now() > end) throw new Error("executor did not connect: " + stderr.text.slice(-2000)); await Bun.sleep(25); }
   })();
   const connectFor = (user: string, provider: PersonalProvider) => {
     installBuiltinFixture(side,user,provider);    const claim = side.claimProvider(user, provider, "auth");
@@ -180,6 +183,22 @@ async function harness(scripts: Record<string, Step[]>) {
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
+
+test('robot message crosses the real executor and is sent by the source channel to a new userId', async () => {
+  const h = await harness({ 'M-ROBOT': ['robot_send'] });
+  h.bind('d-owner', 'direct', 'private_task'); h.user('alice', U1);
+  h.say('d-owner', 'direct', 'alice', 'M-ROBOT 用机器人给 172049 发指南');
+  await h.settle(() => h.sends().some(row => row.target.includes('172049')));
+  const sent = h.sends().filter(row => row.target.includes('172049'));
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.text).toBe('雪君你好\n1. 注册\n2. 绑定');
+  expect(JSON.parse(sent[0]!.target)).toMatchObject({ connectionId: 'c1', conversationKind: 'direct', senderId: '172049', expectedDingTalkBot: { robotCode: 'robot' } });
+  const [intake] = h.intakes();
+  const delivery = h.ledger.listDeliveries({ intakeId: intake!.intakeId }).find(row => row.dedupeKey === 'dingtalk-send:onboarding')!;
+  expect(h.coordinator.dingTalkMessageStatus(U1, intake!.requestId!, delivery.deliveryId)).toMatchObject({ status: 'sent', sender: 'channel_robot' });
+  await h.settle(() => h.upstream.log.requests.some(text => text.includes('channel_robot')));
+  expect(h.upstream.log.requests.some(text => text.includes('channel_robot'))).toBe(true);
+}, 90000);
 
 describe("DingTalk private tasks end to end (real executor child)", () => {
   test("direct, memory, question, failure and continue, cancel, unbound, not allowed, two users, group audience, conversation mode", async () => {

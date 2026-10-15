@@ -5,12 +5,14 @@ import type { PluginAwareness } from "../../skills/plugin-skills.ts";
  */
 import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
 import type { ConnectedAccountAwareness } from "./account-awareness.ts";
+import { DINGTALK_MESSAGE_OPERATIONS } from './dingtalk-message-protocol.ts';
 
 export type SelfSourceProvider = "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a";
 export interface SelfOperationStatus { op: string; available: boolean; code: SelfErrorCode | null }
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
 export const ALL_SELF_OPERATIONS = [
+  ...DINGTALK_MESSAGE_OPERATIONS,
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history",
   "mcp_list", "mcp_tools",
@@ -27,6 +29,7 @@ export function selfOperationStatuses(input: {
   return ALL_SELF_OPERATIONS.map((op): SelfOperationStatus => {
     if (op === "describe") return { op, available: true, code: null };
     if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
+    if ((DINGTALK_MESSAGE_OPERATIONS as readonly string[]).includes(op) && input.sourceProvider !== 'dingtalk') return { op, available: false, code: 'self_channel_unavailable' };
     if (CONFIG_WRITES.has(op) && (input.sourceProvider === "agent" || input.sourceProvider === "a2a")) return { op, available: false, code: "self_delegated_run" };
     if (OWNER_ONLY.has(op) && !input.owned) return { op, available: false, code: "self_not_owner" };
     if (!implemented.has(op)) return { op, available: false, code: "self_unavailable" };
