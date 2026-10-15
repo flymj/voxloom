@@ -13,13 +13,14 @@ import { PersonalPluginService } from "./plugin-service.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   preparePersonalActionPolicy,
   type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalExecutionPort,
 } from "@aerie/agent-core/general-personal-tools";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
+import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor } from "../../executor/link-server.ts";
 import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
@@ -1374,20 +1375,19 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /**
    * Freezes the run's account-library and group-granted skills at start and appends the 「SKILL 位置」 section. The Agent owner's
-   * library is always visible; grants only for a task from a platform group installation. In executor mode the scope is not sent
-   * (TODO(K3): the executor fetches skills through the link); the section then lists no shared skills.
+   * library is always visible; grants only for a task from a platform group installation. The same scope is frozen for executor
+   * runs; there the executor fetches the packages through the link (`skills.fetch`, see {@link #executorSkillPackages}).
    */
   #withSharedSkills(input: GenericRunInput, request: PersonalAdmittedRequest, installation: { installationId: string; hostAccountId: string } | undefined, authority: RunAuthority): GenericRunInput {
     const sharing = this.#skillSharing;
     const platformPaths = this.#execution!.paths;
-    const inProcess = this.#inProcess !== null;
     const ownerId = request.agent.ownerAccountId;
     const rootOf = (owner: SkillOwner): string | null => {
       try { return owner.kind === "platform" ? platformPaths.root : prepareAccountTenant(platformPaths, owner.accountId).root; } catch { return null; }
     };
     const owner: SkillOwner = ownerId === PLATFORM_OWNER_ACCOUNT_ID ? { kind: "platform" } : { kind: "account", accountId: ownerId };
     let groupGrants: ReturnType<GrantResolver["forRun"]> = [];
-    if (sharing?.grants != null && inProcess && installation !== undefined && installation.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) {
+    if (sharing?.grants != null && installation !== undefined && installation.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) {
       try {
         const epoch = sharing.bindingEpoch(installation.installationId);
         if (epoch !== null) groupGrants = sharing.grants.forRun(authority, { installationId: installation.installationId, hostAccountId: installation.hostAccountId, bindingEpoch: epoch }, "skill");
@@ -1395,7 +1395,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     const resolved = resolveRunSkillScope({
       agentSkills: input.skills ?? [], builtinNames: builtinSkillIndex().map(skill => skill.name),
-      ownerLibrary: sharing === undefined || !inProcess ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
+      ownerLibrary: sharing === undefined ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
       groupGrants, libraryOf: who => libraryEntriesAt(rootOf(who)),
     });
     let extra = resolved.extraSkillScope;
@@ -1509,6 +1509,36 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Production path: dispatch (or resume) over the link, then await the end or park of this execution. */
+  /**
+   * The trusted skill record for an executor run: Agent-selected refs (snapshots in the platform Agent store) and the frozen
+   * shared-library refs (snapshots behind `extraSkillScope.roots`), each with the parent-side directory `skills.fetch` may serve.
+   * Throws when a snapshot is gone: the run must not silently lose a selected skill.
+   */
+  #executorSkillPackages(input: GenericRunInput, agentOwnerId: string): NonNullable<Parameters<ExecutorLinkServer["dispatchRun"]>[0]["skillPackages"]> | undefined {
+    const agent = [...(input.skills ?? [])];
+    const extra = (input.extraSkillScope?.refs ?? []).filter((ref): ref is typeof ref & { origin: "account_library" | "group_grant" } => ref.origin !== "agent");
+    if (agent.length === 0 && extra.length === 0) return undefined;
+    const sources: Array<{ name: string; digest: string; dir: string }> = [];
+    if (agent.length > 0) {
+      if (input.agentId === undefined) throw new Error("personal_skills_unavailable");
+      try {
+        // Agent skills live in the Agent owner's data root: the platform root for platform Agents, users/<id> for an account's.
+        const paths = this.#execution!.paths;
+        const store = new AgentSkillStore(agentOwnerId === PLATFORM_OWNER_ACCOUNT_ID ? paths.root : prepareAccountTenant(paths, agentOwnerId).root);
+        store.scope(input.agentId, agent);
+        const snapshots = store.locations(input.agentId).snapshotsDir;
+        for (const ref of agent) sources.push({ name: ref.name, digest: ref.digest, dir: join(snapshots, ref.digest, ref.name) });
+      } catch { throw new Error("personal_skills_unavailable"); }
+    }
+    const roots = input.extraSkillScope?.roots ?? [];
+    for (const ref of extra) {
+      const root = roots.find(candidate => basename(candidate) === ref.digest);
+      if (root === undefined) throw new Error("personal_skills_unavailable");
+      sources.push({ name: ref.name, digest: ref.digest, dir: join(root, ref.name) });
+    }
+    return { agent, extra, sources };
+  }
+
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
     // Checked again at dispatch (and resume): the gate may have closed since the task was admitted.
     const link = tracked.ownerLink ?? tracked.target?.link() ?? null;
@@ -1523,7 +1553,8 @@ export class PersonalToolsService implements PersonalHttpService {
       throw new Error("executor_unavailable");
     }
     // The executor owns the workspace: no admin-side workspace identity or path is sent.
-    const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, ...rest } = input;
+    // extraSkillScope carries parent-side snapshot paths: the executor gets refs through the trusted dispatch record instead.
+    const { workspaceRoot: _root, workspaceId: _id, mcpServers: _mcpServers, extraSkillScope: _extraSkills, ...rest } = input;
     const wire = { ...rest, runRound: tracked.runRound };
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
@@ -1612,9 +1643,11 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       // Preparation awaits cannot dispatch a run whose owner was cancelled in the meantime.
       if(tracked.final!==null || tracked.retired || this.#revoked(tracked))return null;
+      const skillPackages = this.#executorSkillPackages(input, request.agent.ownerAccountId);
       tracked.executionAttempted=true;
       tracked.ownerLink=link;
       const dispatch = link.dispatchRun({
+        ...(skillPackages === undefined ? {} : { skillPackages }),
         ...(plugins===undefined?{}:{plugins}),
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         ...(tracked.mcp ? { mcp: tracked.mcp.grant } : {}),

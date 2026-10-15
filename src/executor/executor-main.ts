@@ -2,6 +2,7 @@ import { preparePluginResources, validatePluginPreparationReceipts, type Prepare
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandResultSchema, type PluginRunSnapshot } from "./plugin-contract.ts";
 import { pluginDispatchParamsSchema } from "./link-server.ts";
 import { MAX_FRAME_BYTES } from "./link-protocol.ts";
+import { createSkillCache, SkillFetchError, type SkillCache, type SkillScopeWire } from "./skill-fetch.ts";
 import { materializePluginCliBin } from "./native-cli-process.ts";
 /**
  * `voxloom agent-executor --data-dir <executorRoot> --link <socketPath> --secret-file <path>`
@@ -219,6 +220,10 @@ interface RunRecord extends MachineCapabilityRun, Omit<SelfCapabilityRun, "runRe
   knowledge: PersonalKnowledgeGrant | null;
   /** Captured from authenticated dispatch, never accepted from run/resume input. */
   mcp: McpRunGrant | null;
+  /** Captured from authenticated dispatch: the skill refs this run may use (no paths). Never accepted from run/resume input. */
+  skillScope: SkillScopeWire | null;
+  /** Cache roots resolved from skillScope (verified digests), reused by resumes of the same run. */
+  skillRoots: string[] | null;
   /** Parent-gated native CLI guidance; null while the parent bridge is unavailable. */
   pluginSnapshot: PluginRunSnapshot | null;
   pluginResources: PreparedPluginRunResources | null;
@@ -257,7 +262,7 @@ export async function awaitExecutorExecution(
 }
 
 const FORBIDDEN_INPUT = ["pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope"] as const;
-// TODO(K3): the trusted dispatch path re-adds extraSkillScope for executor runs (via skills.fetch); until then executor runs get no shared skills.
+// extraSkillScope is re-added only from the authenticated dispatch record (record.skillScope, fetched into skill-cache); never from input.
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
 /** Leave room for the old 1 MiB link envelope, including escaped text and other final fields. */
@@ -464,6 +469,25 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       if (record.mcp !== null) await host.releaseExternalKnowledge(mcpMountServerName(record.mcp));
     };
 
+    // ---- skill delivery (K3): every ref in the authenticated dispatch record is fetched into skill-cache/<digest>/<name>
+    const skillCache: SkillCache = createSkillCache({
+      cacheRoot: join(paths.root, "skill-cache"),
+      fetchPage: async (ref, cursor, runRef) => {
+        if (channel === null || channel.isClosed) throw new SkillFetchError("skill_fetch_failed");
+        try { return linkSchemas.skillFetchResult.parse(await channel.call(PARENT_METHODS.skillsFetch, { runRef, digest: ref.digest, name: ref.name, cursor }, { result: linkSchemas.skillFetchResult })); }
+        catch (error) { throw new SkillFetchError((error as { code?: string }).code === "skill_fetch_denied" ? "skill_fetch_denied" : "skill_fetch_failed"); }
+      },
+    });
+    const resolveSkills = async (record: RunRecord): Promise<void> => {
+      if (record.skillScope === null || record.skillRoots !== null) return;
+      const roots: string[] = [];
+      for (const ref of [...record.skillScope.agent, ...record.skillScope.extra]) {
+        const root = await skillCache.ensure({ name: ref.name, digest: ref.digest }, record.runRef);
+        if (!roots.includes(root)) roots.push(root);
+      }
+      record.skillRoots = roots;
+    };
+
     // ---- run management
     const sanitize = (raw: Record<string, unknown>, record: RunRecord): GenericRunInput => {
       const input: Record<string, unknown> = { ...raw };
@@ -475,6 +499,18 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         input.pluginResources=record.pluginResources;
         const aliases=record.pluginSnapshot!.flatMap(e=>e.commandBindings.map(b=>b.alias));
         if(aliases.length)input.instructions=[...(Array.isArray(input.instructions)?input.instructions:[]),`Prepared plugin command aliases for this run: ${aliases.join(", ")}. Use these through the command tool; host authorization is checked on every invocation.`];
+      }
+      if (record.skillScope !== null && record.skillRoots !== null) {
+        // Agent-selected skills ride the same cache roots: the Runtime would otherwise resolve them in the executor's own (empty) agent store.
+        // Names stay visible to the model through the awareness the parent wrote plus the "agent" refs RuntimeHost lists.
+        input.skills = [];
+        input.extraSkillScope = {
+          refs: [
+            ...record.skillScope.agent.map(ref => ({ ...ref, origin: "agent" as const, owner: { kind: "platform" as const } })),
+            ...record.skillScope.extra,
+          ],
+          roots: [...record.skillRoots],
+        };
       }
       if (record.knowledge === null) {
         if (input.knowloomKbs !== undefined && (!Array.isArray(input.knowloomKbs) || input.knowloomKbs.length > 0)) throw new Error("run_failed");
@@ -546,6 +582,11 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       let runtime: RuntimeHost;
       try { runtime = await runtimeFor(); }
       catch (error) { await traceFailure(record, "executor.runtime_unavailable", "执行服务内的 Runtime 未能启动", error); throw error; }
+      try { await resolveSkills(record); }
+      catch (error) {
+        await traceFailure(record, "executor.skill_fetch_failed", "执行服务未能取得本次运行的 Skill", error);
+        throw new Error("run_failed");
+      }
       let input: GenericRunInput;
       try { input = sanitize(raw, record); }
       catch (error) { await traceFailure(record, "executor.input_rejected", "执行服务拒绝了运行输入", error); throw new Error("run_failed"); }
@@ -723,7 +764,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: p.personal.deadlineAt === null ? null : Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
-            privateModel: p.privateModel ?? null, sessionKey, knowledge, mcp, final: false, tracer,
+            privateModel: p.privateModel ?? null, sessionKey, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
             selfEnabled: p.self === true && p.personal !== null, selfBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, skillsEnabled: p.skills === true && p.personal !== null,
