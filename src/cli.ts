@@ -85,6 +85,7 @@ import {
 } from "./knowledge/knowledge-sources.ts";
 import { skillCommand } from "./skills/cli-skill.ts";
 import { agentSkillCommand } from "./skills/agent-skill-cli.ts";
+import { skillLibraryCommand } from "./skills/skill-library-cli.ts";
 import { runAutomationTick } from "./automation/tick-host.ts";
 import { ensureLocalAutomationResources } from "./automation/scheduler.ts";
 import type { AutomationJobStatus } from "./automation/model.ts";
@@ -140,6 +141,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] skill list [--agent ID] [--json]
   voxloom [--data-dir PATH] skill install SOURCE [--agent ID | --root PATH] [--name NAME] [--force] [--json]
   voxloom [--data-dir PATH] skill remove NAME [--agent ID | --root PATH] [--json]
+  voxloom [--data-dir PATH] skill-library list|install SOURCE|remove NAME (--account ID | --platform) [--force] [--json]  # account/platform skill library; SOURCE is a directory, .zip, .tar.gz/.tgz or SKILL.md; errors: skill_invalid|skill_exists|skill_source_denied|skill_archive_invalid|skill_not_found (exit 2)
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
   voxloom [--data-dir PATH] integrations show|set [--brave-api-key-stdin | --exa-api-key-stdin | --qca-token-stdin] [--qca-endpoint URL] [--json]  # per-account search/QCA keys (secret read from stdin, never shown); the account worker restarts on change
   voxloom [--data-dir PATH] config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]  # allow Agent working-directory writes without the OS sandbox (commands then run with this system account's permissions); enabling needs --ack workspace-write-without-sandbox (risk printed, exit 3 otherwise), disabling is direct; config show reports the setting and workspaceSandbox
@@ -3209,6 +3211,9 @@ export async function runCli(
       }
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);
+      }
+      if (command === "skill-library") {
+        return skillLibraryCommand(invocation.paths, registry.accounts(), args, invocation.json);
       }
       if (command === "grant") {
         const grants = GrantStore.open(invocation.paths.root);
