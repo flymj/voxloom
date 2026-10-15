@@ -37,10 +37,10 @@ import {
 } from "../domain.ts";
 import { builtinSkillIndex } from "./host-skills.ts";
 
-const MAX_FILES = 1024;
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
-const MAX_DEPTH = 32;
+export const MAX_FILES = 1024;
+export const MAX_FILE_BYTES = 8 * 1024 * 1024;
+export const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+export const MAX_DEPTH = 32;
 const RESERVED_BUILTIN_NAMES = new Set(builtinSkillIndex().map(skill => skill.name));
 
 export type AgentSkillPackage = AgentSkillRef & {
@@ -157,7 +157,7 @@ function optionalLstat(path: string): Stats | null {
   }
 }
 
-function canonicalDataDirectory(value: string): string {
+export function canonicalDataDirectory(value: string): string {
   if (value.trim() === "") throw new Error("Agent Skill data directory is required");
   const requested = resolve(value);
   const existing = optionalLstat(requested);
@@ -558,28 +558,28 @@ function readMetadata(path: string): PackageMetadata {
   return { schemaVersion: 1, digest, source: record.source };
 }
 
-export class AgentSkillStore {
-  readonly #dataDir: string;
+/** Directory layout of one skill collection. `boundary` is the trusted ancestor every component is verified from. */
+export interface SkillStoreLayout {
+  boundary: string;
+  root: string;
+  skills: string;
+  metadata: string;
+  snapshots: string;
+  staging: string;
+  /** Runs before a stage creates directories (for example creating the boundary itself). */
+  prepare?: (() => void) | undefined;
+}
 
-  constructor(dataDir: string) {
-    this.#dataDir = canonicalDataDirectory(dataDir);
+/** Generic store over one skill collection directory; AgentSkillStore and SkillLibrary are thin layouts of it. */
+export class SkillStore {
+  readonly #layout: SkillStoreLayout;
+
+  constructor(layout: SkillStoreLayout) {
+    this.#layout = layout;
   }
 
-  locations(agentId: string): AgentSkillStoreLocations {
-    const id = idSchema.parse(agentId).toLowerCase();
-    const agentRoot = join(this.#dataDir, "agents", id);
-    return {
-      skillsDir: join(agentRoot, "skills"),
-      snapshotsDir: join(agentRoot, "skill-snapshots"),
-      sourcesDir: join(agentRoot, "skill-sources"),
-    };
-  }
-
-  list(agentId: string): AgentSkillPackage[] {
-    const id = idSchema.parse(agentId).toLowerCase();
-    const agentRoot = join(this.#dataDir, "agents", id);
-    const skillsRoot = join(agentRoot, "skills");
-    const metadataRoot = join(agentRoot, "skill-metadata");
+  list(): AgentSkillPackage[] {
+    const { skills: skillsRoot, metadata: metadataRoot } = this.#layout;
     const stat = optionalLstat(skillsRoot);
     if (stat === null) return [];
     assertSafeExisting(skillsRoot, "directory");
@@ -608,20 +608,21 @@ export class AgentSkillStore {
   }
 
   install(
-    agentId: string,
     source: string,
-    options: { name?: string | undefined; force?: boolean | undefined } = {},
+    options: { name?: string | undefined; force?: boolean | undefined; recordedSource?: string | undefined } = {},
   ): AgentSkillPackage {
-    const prepared = this.stage(agentId, source, { name: options.name });
-    return this.installPrepared(agentId, prepared, { force: options.force });
+    const prepared = this.stage(source, { name: options.name });
+    return this.installPrepared(prepared, {
+      force: options.force,
+      ...(options.recordedSource === undefined ? {} : { source: options.recordedSource }),
+    });
   }
 
   stage(
-    agentId: string,
     source: string,
     options: { name?: string | undefined } = {},
   ): AgentSkillPreparedInstall {
-    const id = idSchema.parse(agentId).toLowerCase();
+    const { boundary, snapshots: snapshotsRoot, staging: stagingRoot } = this.#layout;
     const canonicalSource = sourceDirectory(source);
     const sourceInspection = inspectPackage(canonicalSource);
     const name = assertUserSkillName(options.name ?? sourceInspection.name);
@@ -629,29 +630,22 @@ export class AgentSkillStore {
       throw new Error(`Agent Skill manifest name ${sourceInspection.name} does not match requested name ${name}`);
     }
 
-    this.#ensureRoot();
-    const agentRoot = join(this.#dataDir, "agents", id);
-    const skillsRoot = join(agentRoot, "skills");
-    const metadataRoot = join(agentRoot, "skill-metadata");
-    const snapshotsRoot = join(agentRoot, "skill-snapshots");
-    const stagingRoot = join(agentRoot, ".skill-staging");
-    for (const path of [agentRoot, skillsRoot, metadataRoot, snapshotsRoot, stagingRoot]) {
-      ensureDirectory(this.#dataDir, path);
-    }
+    this.#layout.prepare?.();
+    for (const path of this.#ownedDirectories()) ensureDirectory(boundary, path);
 
     const staging = join(stagingRoot, randomUUID());
-    ensureDirectory(this.#dataDir, staging);
+    ensureDirectory(boundary, staging);
     const stagedCatalog = join(staging, "catalog");
     const stagedSource = join(stagedCatalog, name);
     try {
-      ensureDirectory(this.#dataDir, stagedCatalog);
+      ensureDirectory(boundary, stagedCatalog);
       copyPackage(sourceInspection, stagedSource);
       const stagedInspection = inspectPackage(stagedSource);
       if (stagedInspection.name !== name) throw new Error("Agent Skill manifest changed while staging");
       validateRuntimeCatalog(stagedCatalog, name, stagedSource);
 
       const digestRoot = join(snapshotsRoot, stagedInspection.digest);
-      ensureDirectory(this.#dataDir, digestRoot);
+      ensureDirectory(boundary, digestRoot);
       const snapshot = join(digestRoot, name);
       const snapshotStat = optionalLstat(snapshot);
       if (snapshotStat === null) {
@@ -679,7 +673,6 @@ export class AgentSkillStore {
   }
 
   installPrepared(
-    agentId: string,
     prepared: AgentSkillPreparedInstall,
     options: {
       force?: boolean | undefined;
@@ -687,21 +680,14 @@ export class AgentSkillStore {
       source?: string | undefined;
     } = {},
   ): AgentSkillPackage {
-    const id = idSchema.parse(agentId).toLowerCase();
+    const { boundary, skills: skillsRoot, metadata: metadataRoot, snapshots: snapshotsRoot, staging: stagingRoot } = this.#layout;
     const name = assertUserSkillName(prepared.name);
     const digest = agentSkillRefSchema.shape.digest.parse(prepared.digest);
     const source = options.source ?? prepared.source;
     if (typeof source !== "string" || source.trim() === "" || source.includes("\0")) {
       throw new Error("Agent Skill source description is required");
     }
-    const agentRoot = join(this.#dataDir, "agents", id);
-    const skillsRoot = join(agentRoot, "skills");
-    const metadataRoot = join(agentRoot, "skill-metadata");
-    const snapshotsRoot = join(agentRoot, "skill-snapshots");
-    const stagingRoot = join(agentRoot, ".skill-staging");
-    for (const path of [agentRoot, skillsRoot, metadataRoot, snapshotsRoot, stagingRoot]) {
-      ensureDirectory(this.#dataDir, path);
-    }
+    for (const path of this.#ownedDirectories()) ensureDirectory(boundary, path);
     const snapshot = join(snapshotsRoot, digest, name);
     const snapshotInspection = inspectPackage(snapshot);
     if (snapshotInspection.name !== name || snapshotInspection.digest !== digest ||
@@ -723,7 +709,7 @@ export class AgentSkillStore {
     if (optionalLstat(metadata) !== null) assertSafeExisting(metadata, "file");
 
     const staging = join(stagingRoot, randomUUID());
-    ensureDirectory(this.#dataDir, staging);
+    ensureDirectory(boundary, staging);
     const stagedCurrent = join(staging, "current");
     const stagedMetadata = join(staging, "metadata.json");
     const backupCurrent = join(staging, "previous-current");
@@ -769,16 +755,14 @@ export class AgentSkillStore {
     }
   }
 
-  remove(agentId: string, name: string, selected: readonly AgentSkillRef[] = []): void {
-    const id = idSchema.parse(agentId).toLowerCase();
+  remove(name: string, selected: readonly AgentSkillRef[] = []): void {
     const canonicalName = assertCanonicalName(name);
     const selectedRefs = agentSkillsSchema.parse([...selected]);
     if (selectedRefs.some((ref) => ref.name === canonicalName)) {
       throw new Error(`Agent Skill ${canonicalName} is currently selected`);
     }
-    const agentRoot = join(this.#dataDir, "agents", id);
-    const current = join(agentRoot, "skills", canonicalName);
-    const metadata = join(agentRoot, "skill-metadata", `${canonicalName}.json`);
+    const current = join(this.#layout.skills, canonicalName);
+    const metadata = join(this.#layout.metadata, `${canonicalName}.json`);
     if (optionalLstat(current) === null) throw new Error(`Agent Skill ${canonicalName} is not installed`);
     assertSafeExisting(current, "directory");
     if (optionalLstat(metadata) !== null) assertSafeExisting(metadata, "file");
@@ -786,33 +770,30 @@ export class AgentSkillStore {
     rmSync(metadata, { force: true });
   }
 
-  select(agentId: string, names: readonly string[]): AgentSkillRef[] {
-    idSchema.parse(agentId);
+  select(names: readonly string[]): AgentSkillRef[] {
     const canonicalNames = names.map(assertUserSkillName);
     if (new Set(canonicalNames).size !== canonicalNames.length) {
       throw new Error("Agent Skill selection contains duplicate names");
     }
-    const installed = new Map(this.list(agentId).map((item) => [item.name, item]));
+    const installed = new Map(this.list().map((item) => [item.name, item]));
     const selected = canonicalNames.map((name) => {
       const found = installed.get(name);
       if (found === undefined) throw new Error(`Agent Skill ${name} is missing`);
       return { name: found.name, digest: found.digest };
     });
-    this.scope(agentId, selected);
+    this.scope(selected);
     return selected;
   }
 
   scope(
-    agentId: string,
     refs: readonly AgentSkillRef[],
   ): { schema_version: "flyclaw.runtime.skill-scope.v1"; roots: string[] } {
-    const id = idSchema.parse(agentId).toLowerCase();
     const selected = agentSkillsSchema.parse([...refs]);
     for (const ref of selected) assertUserSkillName(ref.name);
     const roots: string[] = [];
     const expectedRuntimeSkills: Array<{ name: string; path: string }> = [];
     for (const ref of selected) {
-      const digestRoot = join(this.#dataDir, "agents", id, "skill-snapshots", ref.digest);
+      const digestRoot = join(this.#layout.snapshots, ref.digest);
       const snapshot = join(digestRoot, ref.name);
       if (optionalLstat(snapshot) === null) {
         throw new Error(`Agent Skill snapshot is missing for ${ref.name}@${ref.digest}`);
@@ -826,6 +807,91 @@ export class AgentSkillStore {
     }
     validateRuntimeScope(roots, expectedRuntimeSkills);
     return { schema_version: "flyclaw.runtime.skill-scope.v1", roots };
+  }
+
+  #ownedDirectories(): string[] {
+    const l = this.#layout;
+    return [l.root, l.skills, l.metadata, l.snapshots, l.staging];
+  }
+}
+
+export class AgentSkillStore {
+  readonly #dataDir: string;
+
+  constructor(dataDir: string) {
+    this.#dataDir = canonicalDataDirectory(dataDir);
+  }
+
+  #store(agentId: string): SkillStore {
+    const id = idSchema.parse(agentId).toLowerCase();
+    const root = join(this.#dataDir, "agents", id);
+    return new SkillStore({
+      boundary: this.#dataDir,
+      root,
+      skills: join(root, "skills"),
+      metadata: join(root, "skill-metadata"),
+      snapshots: join(root, "skill-snapshots"),
+      staging: join(root, ".skill-staging"),
+      prepare: () => this.#ensureRoot(),
+    });
+  }
+
+  locations(agentId: string): AgentSkillStoreLocations {
+    const id = idSchema.parse(agentId).toLowerCase();
+    const agentRoot = join(this.#dataDir, "agents", id);
+    return {
+      skillsDir: join(agentRoot, "skills"),
+      snapshotsDir: join(agentRoot, "skill-snapshots"),
+      sourcesDir: join(agentRoot, "skill-sources"),
+    };
+  }
+
+  list(agentId: string): AgentSkillPackage[] {
+    return this.#store(agentId).list();
+  }
+
+  install(
+    agentId: string,
+    source: string,
+    options: { name?: string | undefined; force?: boolean | undefined } = {},
+  ): AgentSkillPackage {
+    const prepared = this.stage(agentId, source, { name: options.name });
+    return this.installPrepared(agentId, prepared, { force: options.force });
+  }
+
+  stage(
+    agentId: string,
+    source: string,
+    options: { name?: string | undefined } = {},
+  ): AgentSkillPreparedInstall {
+    return this.#store(agentId).stage(source, options);
+  }
+
+  installPrepared(
+    agentId: string,
+    prepared: AgentSkillPreparedInstall,
+    options: {
+      force?: boolean | undefined;
+      replay?: boolean | undefined;
+      source?: string | undefined;
+    } = {},
+  ): AgentSkillPackage {
+    return this.#store(agentId).installPrepared(prepared, options);
+  }
+
+  remove(agentId: string, name: string, selected: readonly AgentSkillRef[] = []): void {
+    this.#store(agentId).remove(name, selected);
+  }
+
+  select(agentId: string, names: readonly string[]): AgentSkillRef[] {
+    return this.#store(agentId).select(names);
+  }
+
+  scope(
+    agentId: string,
+    refs: readonly AgentSkillRef[],
+  ): { schema_version: "flyclaw.runtime.skill-scope.v1"; roots: string[] } {
+    return this.#store(agentId).scope(refs);
   }
 
   #ensureRoot(): void {
