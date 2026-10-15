@@ -292,6 +292,7 @@ const channelSmokeSchema = testSendSchema.extend({
   userId: z.string().trim().min(1).max(512).nullable().default(null),
 }).strict();
 const settingsPatchSchema = z.object({
+  webAccessEnabled: z.boolean().optional(),
   knowloomMcpUrl: z.string().trim().max(2_000).optional(),
   codingBriefTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),

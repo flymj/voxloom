@@ -533,3 +533,23 @@ describe("无沙箱写入工作目录开关", () => {
     expect(patches(h)).toEqual([{ workspaceWriteWithoutSandbox: true }, { workspaceWriteWithoutSandbox: false }]); h.dispose();
   });
 });
+test("web access can be enabled after confirmation and disabled from settings", async () => {
+  let enabled = false;
+  const h = await harness((p, o) => {
+    if (p !== "/settings") return;
+    if (o?.method === "PATCH") { enabled = o.body.webAccessEnabled; return {}; }
+    return { schemaVersion: 1, webAccessEnabled: enabled, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 };
+  });
+  await h.page.refresh(); await click(h, "运行设置");
+  expect(h.page.node.textContent).toContain("重启");
+  let box = h.byId("setting-web-access"); expect(box.checked).toBe(false);
+  box.checked = true; box.dispatch("change"); await flush();
+  expect(writes(h)).toHaveLength(0); await click(h, "取消");
+  expect(h.byId("setting-web-access").checked).toBe(false);
+  box = h.byId("setting-web-access"); box.checked = true; box.dispatch("change"); await flush(); await confirm(h);
+  expect(writes(h).at(-1).options.body).toEqual({ webAccessEnabled: true });
+  expect(h.byId("setting-web-access").checked).toBe(true);
+  box = h.byId("setting-web-access"); box.checked = false; box.dispatch("change"); await flush();
+  expect(writes(h).at(-1).options.body).toEqual({ webAccessEnabled: false });
+  expect(h.document.body.querySelector("dialog")).toBeNull(); h.dispose();
+});

@@ -336,6 +336,21 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       finally { acting = false; }
     });
   }
+  async function setWebAccess(next: boolean) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", { webAccessEnabled: next }, "PATCH", epoch, next ? "允许网页搜索和访问外网；查询可能发送至外部服务。确认启用？" : undefined);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = error instanceof ApiError ? error.message : "操作结果未确认，请重新读取。"; render(); } }
+      finally { acting = false; }
+    });
+  }
+  function webAccessRow() {
+    const box = el("div", "settings-web-access");
+    box.append(check("setting-web-access", "允许网页搜索和访问外网", settings.webAccessEnabled === true, value => { void setWebAccess(value); }), note("保存后需重启服务（个人账号需重启账号工作进程）生效；钉钉会话还需在「会话 → 管理」中启用网页访问。"));
+    return box;
+  }
   const sandboxLabels: Record<string, string> = { active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" };
   function workspaceWriteRow() {
     const box = el("div", "settings-workspace-write");
@@ -368,7 +383,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知") + " · 网页访问：" + (settings.webAccessEnabled ? "已启用（只读）" : "未启用（只读）")), button("清除 MCP 地址", () => { void clearSetting(); })); content.append(workspaceWriteRow()); renderStatus(); content.append(connection); if (!form) settingsForm();
+      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知")), button("清除 MCP 地址", () => { void clearSetting(); })); content.append(webAccessRow(), workspaceWriteRow()); renderStatus(); content.append(connection); if (!form) settingsForm();
     }
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
