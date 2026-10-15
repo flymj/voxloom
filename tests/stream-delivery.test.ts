@@ -685,6 +685,7 @@ test("a failed run with a recorded error presents a service-side failure without
     full: true,
     final: true,
     error: false,
+    terminalStatus: "failed",
   });
   // The recorded error is internal diagnostics; the card must not echo it,
   // and must not ask the person to rephrase a service-side failure.

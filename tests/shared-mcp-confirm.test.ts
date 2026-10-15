@@ -166,11 +166,11 @@ test("reply parsing strips a leading @mention, including one with spaces in the 
 
 const server = (): McpServerConfig => ({
   serverId: "crm", label: "CRM", url: "https://crm.example.test/mcp", transport: "streamable-http" as const,
-  auth: { kind: "none" as const }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString(),
+  auth: { kind: "bearer" as const }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString(),
 });
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: false, tools: [{ name: "submit", tier: "write" as const }] }] };
 
-function setup() {
+function setup(options: { credentialConfigured?: boolean; bound?: boolean; mountFailure?: "throw" | "null"; malformedIntent?: boolean } = {}) {
   const f = makeDispatchFixture();
   const root = mkdtempSync(join(tmpdir(), "voxloom-shared-confirm-"));
   roots.push(root);
@@ -180,12 +180,15 @@ function setup() {
   const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "submit", access: "write" }], fingerprint: sharedMcpFingerprint(server()), confirmedAt: 1 };
   const sharing = f.registry.setInstallationGroupSharing(bound.installationId, { mode: "mcp", sourceAccountId: null, pluginIds: [] }, bound.revision, "operator");
   const installation = f.registry.setInstallationSharedMcp(sharing.installationId, [entry], sharing.revision);
-  Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: "public_read" }) });
+  Object.assign(f.runtime, { completePrompt: async (input: { message: string }) => {
+    expect(JSON.parse(input.message).shared_tools).toMatchObject([{ server: "crm", tools: [{ name: "submit", access: "write" }] }]);
+    return options.malformedIntent ? "not JSON" : JSON.stringify({ intent: "shared_operation" });
+  } });
   let closes = 0;
   const host = {
-    list: () => [{ serverId: "crm", label: "CRM", readOnly: false, credentialConfigured: true }],
+    list: () => [{ serverId: "crm", label: "CRM", readOnly: false, credentialConfigured: options.credentialConfigured ?? true }],
     tools: async () => ({ ok: false as const, reason: "failed" as const }),
-    prepare: async () => ({ grant: GRANT, close: async () => { closes++; } }),
+    prepare: async () => { if (options.mountFailure === "throw") throw new Error("private-mcp-provider-error"); if (options.mountFailure === "null") return null; return { grant: GRANT, close: async () => { closes++; } }; },
     close: async () => {},
   } as unknown as McpMountHost;
   const prompts: SharedMcpPrompt[] = [];
@@ -195,11 +198,12 @@ function setup() {
     audit: (id, detail) => { audits.push(detail); f.registry.recordSharedMcpWrite(id, detail); },
     countApprovedSince: (id, since) => f.registry.countSharedMcpWrites(id, { outcome: "approved", since }),
   });
+  let personalSubmissions = 0;
   const dispatcher: Dispatcher = new Dispatcher({
     ...f.dependencies, paths, sharedMcp: { host, ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, confirmations, hostLabel: "平台" },
     privateTaskIntake: { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, port: {
-      inspectSender: () => ({ bound: false, services: [] }) as never,
-      async submit() { return { created: true }; },
+      inspectSender: () => ({ bound: options.bound ?? false, services: [] }) as never,
+      async submit() { personalSubmissions++; return { created: true }; },
     } },
   });
   const connection = f.registry.getConnection("c1")!;
@@ -213,7 +217,7 @@ function setup() {
     if (input.message !== "提交订单") return;
     outcomes.push(await confirmations.port.request({ runRef: input.correlationId, serverId: "crm", tool: "submit", argsSummary: "id=7", signal: new AbortController().signal }));
   };
-  return { f, installation, event, dispatcher, prompts, audits, outcomes, closes: () => closes };
+  return { f, installation, event, dispatcher, prompts, audits, outcomes, closes: () => closes, personalSubmissions: () => personalSubmissions };
 }
 
 async function until(check: () => boolean): Promise<void> {
@@ -288,3 +292,52 @@ test("another sender's reply is not intercepted and cannot settle the call", asy
   expect(h.outcomes).toEqual(["approved"]);
   expect(h.f.runtime.calls).toHaveLength(2);
 });
+
+for (const bound of [false, true]) {
+  test(`unavailable shared credentials fail without personal fallback (${bound ? "bound" : "unbound"})`, async () => {
+    const h = setup({ credentialConfigured: false, bound });
+    const accepted = h.f.registry.acceptEvent(h.event("missing-shared-credentials", "提交订单"));
+    await h.dispatcher.tick();
+    expect(h.personalSubmissions()).toBe(0);
+    expect(h.f.runtime.calls).toHaveLength(0);
+    expect(h.f.registry.getRun(accepted.inboxId)).toMatchObject({ status: "failed" });
+    expect(h.f.channel.sent.at(-1)?.message.text).toContain("本群共享工具暂不可用");
+  });
+}
+
+for (const mountFailure of ["throw", "null"] as const) {
+  test(`shared tool mount failure (${mountFailure}) is terminal`, async () => {
+    const h = setup({ mountFailure, bound: true });
+    const accepted = h.f.registry.acceptEvent(h.event("mount-failure", "提交订单"));
+    await h.dispatcher.tick();
+    expect(h.personalSubmissions()).toBe(0);
+    expect(h.f.runtime.calls).toHaveLength(0);
+    expect(h.f.registry.getRun(accepted.inboxId)).toMatchObject({ status: "failed" });
+    expect(h.f.channel.updates.at(-1)).toMatchObject({ final: true, error: false, terminalStatus: "failed" });
+    expect(h.f.channel.updates.at(-1)!.content).toContain("本群共享工具暂不可用");
+    expect(h.f.channel.updates.at(-1)!.content).not.toContain("private-mcp-provider-error");
+  });
+}
+test("unreliable intent cannot switch a shared group to a personal account", async () => {
+  const h = setup({ malformedIntent: true, bound: true });
+  const accepted = h.f.registry.acceptEvent(h.event("intent-failure", "提交订单"));
+  await h.dispatcher.tick();
+  expect(h.personalSubmissions()).toBe(0);
+  expect(h.f.runtime.calls).toHaveLength(0);
+  expect(h.f.registry.getRun(accepted.inboxId)).toMatchObject({ status: "failed" });
+  expect(h.f.channel.sent.at(-1)?.message.text).toContain("未切换个人账号");
+});
+
+for (const bound of [false, true]) {
+  test(`a streamed group answer stays shared and intact (${bound ? "bound" : "unbound"})`, async () => {
+    const h = setup({ bound });
+    h.f.runtime.runResultText = "已用群共享能力完成分析；无需个人账号。";
+    h.f.registry.acceptEvent(h.event("shared-answer", "用群共享工具分析订单"));
+    await h.dispatcher.tick();
+    expect(h.f.runtime.calls).toHaveLength(1);
+    expect(h.f.runtime.calls[0]!.externalMcp).toEqual(GRANT);
+    expect(h.personalSubmissions()).toBe(0);
+    expect(h.f.channel.updates.some(update => !update.final && update.content.includes("已用群共享能力"))).toBe(true);
+    expect(h.f.channel.updates.at(-1)).toMatchObject({ content: h.f.runtime.runResultText, final: true, error: false });
+  });
+}
