@@ -1,6 +1,5 @@
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSettings } from "../config/settings.ts";
-import { runChannelUsers } from "./personal-tools/channel-cli.ts";
 import { z } from "zod";
 import type { Registry } from "../storage/registry.ts";
 import { accountFailure, accountJson, readAccountJson } from "./http.ts";
@@ -84,7 +83,7 @@ export async function handleAccountAdminRequest(
     if (request.method === "GET" && path === "/api/admin/v1/users") {
       const settings = options.paths === undefined ? null : readSettings(options.paths);
       return accountJson(200, accounts.listUsers().map(user => ({ ...user,
-        ...(settings === null ? {} : { channelTaskPermission: { mode: settings.channelTaskAccess, enabled: settings.channelTaskUsers.includes(user.userId) } }),
+        ...(settings === null ? {} : { channelTaskPermission: { mode: settings.channelTaskAccess, enabled: accounts.channelTaskPermission(user.userId) ?? settings.channelTaskUsers.includes(user.userId) } }),
       })));
     }
     if (path === "/api/admin/v1/invitations") {
@@ -160,7 +159,7 @@ export async function handleAccountAdminRequest(
       const body = z.object({ enabled: z.boolean() }).strict().parse(await readAccountJson(request, 8 * 1024));
       if (options.paths === undefined) return accountJson(503, { code: "unavailable", message: "Channel task settings unavailable." });
       if (readSettings(options.paths).channelTaskAccess !== "allowlist") return accountJson(409, { code: "channel_access_managed", message: "Task admission is managed by bound-user rules, not an allowlist." });
-      runChannelUsers({ paths: options.paths, action: body.enabled ? "add" : "remove", user: userId });
+      accounts.setChannelTaskPermission(userId, body.enabled);
       return accountJson(200, { userId, enabled: body.enabled });
     }
     const userMatch = path.match(/^\/api\/admin\/v1\/users\/([^/]+)\/(reset-password|enable|disable)$/u);

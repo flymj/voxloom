@@ -322,7 +322,7 @@ const settingsSchema = z
       .refine((items) => new Set(items.map((item) => item.path)).size === items.length, "skill root paths must be unique"),
     /**
      * Admission policy of channel (DingTalk) private tasks: the account user ids allowed to start tasks from a chat.
-     * Empty means channel tasks are closed. Lowercase UUIDs.
+     * Legacy accounts without a database permission use this list. New accounts have transactional default grants. Lowercase UUIDs.
      */
     channelTaskUsers: z
       .array(z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u))

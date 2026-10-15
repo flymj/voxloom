@@ -11,7 +11,7 @@ const root = "/api/auth/v1/dingtalk";
 const scope = "仅建立身份关联，不代表 a1/DWS 已授权，也不会开启 Agent 执行权限。";
 /** The same boundary in the length a one-line row can carry. */
 const scopeShort = "可选 · 仅关联身份，不授权 a1/DWS，不开启 Agent 执行权限";
-const steps = ["生成短时绑定码", "复制完整指令，私聊已接入的钉钉机器人", "重新读取，核对观察到的真实身份", "本人确认绑定"];
+const steps = ["生成短时绑定码", "复制完整指令，私聊已接入的钉钉机器人", "收到机器人“绑定成功”回复即完成认证，无需再次确认", "可重新读取网页状态，查看已绑定身份"];
 const commandWarning = "完整指令仅生成成功时显示一次；重新读取、关闭面板或离开后不再回显。请勿发到群聊。需要新指令时重新生成，频繁生成可能受限。";
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid binding response");
@@ -209,7 +209,7 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
       guard(ticket); const result = object(await ctx.request(root + "/challenges", { method: "POST", body: {} })); guard(ticket);
       const challenge = parseChallenge(result.challenge);
       if (challenge.status !== "waiting" || !active(challenge) || typeof result.code !== "string" || !/^vlb_[A-Za-z0-9_-]{22}$/u.test(result.code) || result.command !== "绑定 " + result.code) throw new Error("Invalid issued command");
-      snapshot = { challenge, bindings: snapshot!.bindings }; feedback = "绑定码已生成，本次绑定尚未确认。";
+      snapshot = { challenge, bindings: snapshot!.bindings }; feedback = "绑定码已生成。请私聊机器人发送完整指令，收到“绑定成功”即完成认证。";
       return result.command as string;
     });
   }

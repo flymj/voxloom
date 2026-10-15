@@ -13,6 +13,8 @@ export type ChannelAdmissionReason =
 
 export interface ChannelAdmissionInput {
   userId: string;
+  /** Transactional per-account grant; null/absent falls back to the legacy list. */
+  accountTaskPermission?: boolean | null;
   intake: Pick<IntakeView, "hostAccountId" | "ingressIsolated">;
   settings: { channelTaskAccess: ChannelTaskAccess; channelTaskUsers: readonly string[]; localExecution: "allowed" | "disabled" };
   /** The Console process itself resolved local execution as disabled at its own start. */
@@ -32,7 +34,7 @@ const deny = (reason: ChannelAdmissionReason): ChannelAdmissionDecision => ({ al
 export function decideChannelAdmission(input: ChannelAdmissionInput): ChannelAdmissionDecision {
   const { settings, intake, isolation } = input;
   if (settings.channelTaskAccess !== "bound_users") {
-    return settings.channelTaskUsers.includes(input.userId) ? { allowed: true } : deny("sender_not_allowed");
+    return (input.accountTaskPermission ?? settings.channelTaskUsers.includes(input.userId)) ? { allowed: true } : deny("sender_not_allowed");
   }
   if (settings.localExecution !== "disabled") return deny("local_execution_enabled");
   if (!input.consoleIsolated) return deny("console_not_isolated");

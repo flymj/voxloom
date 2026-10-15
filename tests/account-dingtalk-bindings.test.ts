@@ -65,6 +65,33 @@ function bind(store: DingTalkBindingStore, userId = ALICE, identity = IDENTITY, 
 }
 
 describe("account DingTalk bindings", () => {
+  test("a valid private command completes binding atomically and same identity can retry", () => {
+    const { store, accounts } = fixture();
+    const { code } = store.issue(ALICE, NOW);
+    expect(store.complete(code, IDENTITY, 'private-event', NOW + 1)).toBe('bound');
+    expect(store.resolve(key(IDENTITY))).toEqual(accounts.getUser(ALICE));
+    expect(store.status(ALICE, NOW + 1).challenge?.status).toBe('confirmed');
+    expect(store.complete(code, IDENTITY, 'retry-event', NOW + 2)).toBe('already_bound');
+    expect(store.complete(code, { ...IDENTITY, subjectId: 'other' }, 'other-event', NOW + 2)).toBe('unavailable');
+    store.unbind(ALICE, store.status(ALICE, NOW + 2).bindings[0]!.bindingId, NOW + 3);
+    expect(store.complete(code, IDENTITY, 'late-event', NOW + 4)).toBe('unavailable');
+  });
+
+  test("automatic binding rejects expired codes and rolls back identity conflicts and failed commits", () => {
+    const { store, db } = fixture();
+    const a = store.issue(ALICE, NOW);
+    expect(store.complete(a.code, IDENTITY, 'late', NOW + TTL)).toBe('unavailable');
+    const b = store.issue(BOB, NOW);
+    expect(store.complete(b.code, IDENTITY, 'bob', NOW + 1)).toBe('bound');
+    bindingError(() => store.complete(a.code, IDENTITY, 'alice', NOW + 2), 409);
+    expect(store.status(ALICE, NOW + 2).challenge?.status).toBe('waiting');
+    expect(store.status(ALICE, NOW + 2).bindings).toEqual([]);
+    db.exec("CREATE TRIGGER reject_auto BEFORE UPDATE OF status ON account_dingtalk_binding_challenges WHEN NEW.status='confirmed' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END");
+    bindingError(() => store.complete(a.code, { ...IDENTITY, subjectId: 'fresh' }, 'fresh', NOW + 3), 500);
+    expect(store.status(ALICE, NOW + 3).challenge?.status).toBe('waiting');
+    expect(store.status(ALICE, NOW + 3).bindings).toEqual([]);
+  });
+
   test("exports the shared store and repeatable schema through AccountStore", async () => {
     const { db, accounts, store } = fixture();
     const module = await import("../src/accounts/dingtalk-bindings.ts");

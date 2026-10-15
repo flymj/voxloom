@@ -6,7 +6,7 @@ import { PLATFORM_OWNER_ACCOUNT_ID, type SubmitIntakeInput } from "./personal-to
 import type { ChannelSenderContext } from "../dispatch/private-task-intake.ts";
 
 /** Host-only identity lookup. No credentials, account IDs or execution grants enter the model. */
-export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<AccountStore, "getUser" | "dingtalkBindings">,
+export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<AccountStore, "getUser" | "dingtalkBindings"> & Partial<Pick<AccountStore, 'channelTaskPermission'>>,
   settings: { channelTaskAccess: "allowlist" | "bound_users"; channelTaskUsers: readonly string[] }, platformRoot?: string): ChannelSenderContext {
   const { sender } = input;
   if (input.capabilitySource !== undefined && input.capabilitySource !== null) {
@@ -15,7 +15,7 @@ export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<Ac
     const source = input.capabilitySource;
     if (input.provider !== "dingtalk" || (input.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID && source.accountId !== input.hostAccountId)
       || accounts.getUser(source.accountId)?.enabled !== true) return { bound: false, personalExecution: false };
-    return { bound: true, personalExecution: settings.channelTaskAccess === "bound_users" || settings.channelTaskUsers.includes(source.accountId),
+    return { bound: true, personalExecution: settings.channelTaskAccess === "bound_users" || (accounts.channelTaskPermission?.(source.accountId) ?? settings.channelTaskUsers.includes(source.accountId)),
       ...(platformRoot === undefined ? {} : { services: channelServices(platformRoot, source.accountId).filter(service => source.pluginIds.includes(service.provider)) }) };
   }
   if (input.provider === "workbench") {
@@ -27,7 +27,7 @@ export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<Ac
   const user = accounts.dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId,
     subjectKind: sender.subjectKind, subjectId: sender.subjectId });
   if (user === null) return { bound: false, personalExecution: false };
-  return { bound: true, personalExecution: settings.channelTaskAccess === "bound_users" || settings.channelTaskUsers.includes(user.userId),
+  return { bound: true, personalExecution: settings.channelTaskAccess === "bound_users" || (accounts.channelTaskPermission?.(user.userId) ?? settings.channelTaskUsers.includes(user.userId)),
     ...(platformRoot === undefined ? {} : { services: channelServices(platformRoot, user.userId) }) };
 }
 

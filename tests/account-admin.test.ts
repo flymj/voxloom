@@ -82,11 +82,13 @@ test("operator grants and revokes DingTalk tasks without changing other users or
   expect((await change(true)).status).toBe(200);
   const users = await (await call("/users")).json() as Array<{ userId: string; channelTaskPermission: { mode: string; enabled: boolean } }>;
   expect(users.find(user => user.userId === first.user.userId)?.channelTaskPermission).toEqual({ mode: "allowlist", enabled: true });
-  expect(users.find(user => user.userId === second.user.userId)?.channelTaskPermission).toEqual({ mode: "allowlist", enabled: false });
+  expect(users.find(user => user.userId === second.user.userId)?.channelTaskPermission).toEqual({ mode: "allowlist", enabled: true });
   const denied = await fetch(`${console.origin}/api/admin/v1${path}`, { method: "POST", headers: { cookie: `voxloom_session=${first.sessionToken}`, origin: console.origin, "content-type": "application/json" }, body: JSON.stringify({ enabled: false }) });
   expect(denied.status).toBe(403);
   expect((await change(false)).status).toBe(200);
   expect((await change(false)).status).toBe(200);
+  expect(accounts.channelTaskPermission(first.user.userId)).toBe(false);
+  expect(accounts.channelTaskPermission(second.user.userId)).toBe(true);
   expect((await call("/users/missing/channel-task-permission", { enabled: true })).status).toBe(404);
   expect((await call(path, { enabled: "yes" })).status).toBe(400);
 });

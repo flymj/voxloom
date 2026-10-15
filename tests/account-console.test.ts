@@ -55,8 +55,19 @@ async function fixture() {
     method, headers: { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin: parent.origin, "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  return { parent, registry, accounts, alice: alice!, bob: bob!, stores, dispatches, call };
+  return { parent, registry, accounts, paths, alice: alice!, bob: bob!, stores, dispatches, call };
 }
+
+test("new registrations are enabled and can start channel tasks without operator approval", async () => {
+  const f = await fixture();
+  const response = await fetch(f.parent.origin + '/api/auth/v1/register', { method: 'POST',
+    headers: { origin: f.parent.origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ username: 'new-user', password: 'Account-password-123' }) });
+  expect(response.status).toBe(201);
+  const { user } = await response.json() as { user: { userId: string; enabled: boolean } };
+  expect(user.enabled).toBe(true);
+  expect(f.accounts.channelTaskPermission(user.userId)).toBe(true);
+});
 
 test("private leaf console transport token is ephemeral rather than tool-readable", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-private-console-")));

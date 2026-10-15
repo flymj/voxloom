@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { isAbsolute, join, parse, resolve } from "node:path";
-import type { DingTalkIdentity, DingTalkBindingStore } from "./dingtalk-bindings.ts";
+import { DingTalkBindingError, type DingTalkIdentity, type DingTalkBindingStore } from "./dingtalk-bindings.ts";
 import type { AccountTenantLayout } from "./tenant-layout.ts";
 
 export interface DingTalkBindingObservation {
@@ -11,9 +11,9 @@ export interface DingTalkBindingObservation {
   identity: DingTalkIdentity;
   eventId: string;
 }
-export type DingTalkBindingObservationResult = "observed" | "already_observed" | "unavailable";
+export type DingTalkBindingObservationResult = "observed" | "already_observed" | "bound" | "already_bound" | "unavailable";
 export type ObserveDingTalkBinding = (input: DingTalkBindingObservation) => Promise<DingTalkBindingObservationResult>;
-type BindingAccounts = { dingtalkBindings(): Pick<DingTalkBindingStore, "observe"> };
+type BindingAccounts = { dingtalkBindings(): Pick<DingTalkBindingStore, "complete"> };
 
 const REQUEST = "dingtalk_binding_observe";
 const RESPONSE = "dingtalk_binding_observe_result";
@@ -114,7 +114,7 @@ export class DingTalkBindingIpcClient {
   readonly #message = (message: unknown): void => {
     if (!record(message, ["type", "requestId", "result"]) || message.type !== RESPONSE || !requestId(message.requestId)) return;
     const result = message.result;
-    if (result === "observed" || result === "already_observed" || result === "unavailable" || result === "error") {
+    if (result === "observed" || result === "already_observed" || result === "bound" || result === "already_bound" || result === "unavailable" || result === "error") {
       this.#finish(message.requestId, result);
     }
   };
@@ -153,8 +153,8 @@ export function createDingTalkBindingChannel(options: {
   return {
     async observe(input) {
       if (closed || !validObservation(input)) throw unavailable();
-      try { return options.accounts().dingtalkBindings().observe(input.code, input.identity, input.eventId); }
-      catch { throw unavailable(); }
+      try { return options.accounts().dingtalkBindings().complete(input.code, input.identity, input.eventId); }
+      catch (error) { if (error instanceof DingTalkBindingError && error.code === 'BINDING_CONFLICT') return 'unavailable'; throw unavailable(); }
     },
     close() { closed = true; },
   };
@@ -212,10 +212,10 @@ export function handleDingTalkBindingObservation(message: unknown, context: {
     if (record(message, ["type", "requestId", ...INPUT_KEYS]) && observationFields(message) && context.allowed()) {
       const input = message as unknown as DingTalkBindingObservation;
       if (connectionBelongsToWorker(context.layout, context.userId, input) && context.allowed()) {
-        result = context.accounts.dingtalkBindings().observe(input.code, input.identity, input.eventId);
+        result = context.accounts.dingtalkBindings().complete(input.code, input.identity, input.eventId);
       }
     }
-  } catch { /* Never expose callback identities, codes, SQL or driver errors. */ }
+  } catch (error) { if (error instanceof DingTalkBindingError && error.code === 'BINDING_CONFLICT') result = 'unavailable'; /* Never expose callback identities, codes, SQL or driver errors. */ }
   try { context.send({ type: RESPONSE, requestId: id, result }); } catch { /* Child loss is not success. */ }
   return true;
 }

@@ -8,6 +8,7 @@
 import { ChannelLedgerError, ChannelTaskLedger } from "./channel-ledger.ts";
 import { readSettings, writeSettings } from "../../config/settings.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
+import { Registry } from '../../storage/registry.ts';
 
 export interface IntakeDeliveryRow { kind: string; targetKind: string; state: string; attempts: number; errorCode: string | null }
 export interface IntakeStreamRow { mode: string; createState: string; targetVersion: number; ackedVersion: number; terminalVersion: number | null; degraded: boolean }
@@ -67,10 +68,27 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 export function runChannelUsers(input: { paths: VoxLoomPaths; action: "list" | "add" | "remove"; user?: string | undefined }): { users: string[] } {
   const current = readSettings(input.paths).channelTaskUsers;
-  if (input.action === "list") return { users: [...current] };
+  const snapshot = Registry.openReadOnly(input.paths.registryDb);
+  let registered = false;
+  let effective = [...current];
+  try {
+    if (snapshot !== null) {
+      const accounts = snapshot.accounts();
+      registered = input.user !== undefined && accounts.getUser(input.user.toLowerCase()) !== null;
+      effective = [...new Set([...current.filter(id => accounts.channelTaskPermission(id) !== false),
+        ...accounts.listUsers().filter(user => accounts.channelTaskPermission(user.userId) === true).map(user => user.userId)])];
+    }
+  } finally { snapshot?.close(); }
+  if (input.action === "list") return { users: effective };
   if (input.user === undefined) throw new Error(`--user is required for ${input.action}`);
   const user = input.user.toLowerCase();
   if (!UUID.test(user)) throw new Error("--user must be a UUID (the VoxLoom account id)");
+  if (registered) {
+    const registry = Registry.open(input.paths.registryDb);
+    try { registry.accounts().setChannelTaskPermission(user, input.action === 'add'); }
+    finally { registry.close(); }
+    return { users: input.action === 'add' ? [...new Set([...effective, user])] : effective.filter(id => id !== user) };
+  }
   const next = input.action === "add" ? (current.includes(user) ? [...current] : [...current, user]) : current.filter((id) => id !== user);
   if (next.length === current.length && next.every((id, i) => id === current[i])) return { users: next };
   return { users: [...writeSettings(input.paths, { channelTaskUsers: next }).channelTaskUsers] };

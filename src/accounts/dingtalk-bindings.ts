@@ -269,6 +269,28 @@ export class DingTalkBindingStore {
     });
   }
 
+  /** Possession of a short-lived web-issued code plus trusted private ingress completes authentication. */
+  complete(code: string, identity: DingTalkIdentity, eventId: string, now?: number): "bound" | "already_bound" | "unavailable" {
+    return guarded(() => {
+      if (typeof code !== 'string' || !/^vlb_[A-Za-z0-9_-]{22}$/u.test(code)) return 'unavailable';
+      const candidate = checkedIdentity(identity, true);
+      text(eventId, 512);
+      if (now !== undefined) timestamp(now);
+      return this.db.transaction(() => {
+        const at = timestamp(now ?? Date.now());
+        const row = this.db.query(`SELECT c.* FROM account_dingtalk_binding_challenges c JOIN app_users u ON u.user_id=c.user_id
+          WHERE c.code_digest=? AND u.enabled=1 AND c.expires_at>? AND c.status IN ('waiting','observed','confirmed')`)
+          .get(digest(code), at) as ChallengeRow | null;
+        if (row === null) return 'unavailable';
+        if (row.status !== 'waiting' && (row.client_id !== candidate.clientId || row.corp_id !== candidate.corpId
+          || row.subject_kind !== candidate.subjectKind || row.subject_id !== candidate.subjectId)) return 'unavailable';
+        if (row.status === 'waiting' && this.observe(code, candidate, eventId, at) !== 'observed') return 'unavailable';
+        this.confirm(row.user_id, row.challenge_id, at);
+        return row.status === 'confirmed' ? 'already_bound' : 'bound';
+      }).immediate();
+    });
+  }
+
   confirm(userId: string, challengeId: string, now?: number): DingTalkBinding {
     return guarded(() => {
       text(userId, 128);

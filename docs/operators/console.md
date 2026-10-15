@@ -7,6 +7,13 @@ sidecar, or a cloud control plane.
 
 ## Start and stop
 
+New accounts registered in Console or Workbench are enabled and automatically
+receive DingTalk task permission. Operators can still revoke that permission.
+To bind an identity, generate a short-lived command on the account page and send
+it to the connected robot in a private chat. A valid command completes binding
+immediately: the robot replies **绑定成功**, with no further web confirmation.
+Expired or rejected commands reply **绑定未完成** and explain how to retry.
+
 Build VoxLoom, then start the console against the same data directory used by
 the message service:
 
