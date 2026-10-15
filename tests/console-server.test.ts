@@ -40,6 +40,20 @@ function headers(origin: string, token = "test-console-token") {
   };
 }
 
+test("settings API persists the web access switch and rejects non-booleans", async () => {
+  const value = fixture();
+  const console = await startAdminConsole({ paths: value.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  stops.push(console.stop);
+  const url = `${console.origin}/api/admin/v1/settings`;
+  for (const enabled of [true, false]) {
+    const response = await fetch(url, { method: "PATCH", headers: headers(console.origin), body: JSON.stringify({ webAccessEnabled: enabled }) });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ webAccessEnabled: enabled });
+    expect(await (await fetch(url, { headers: headers(console.origin) })).json()).toMatchObject({ webAccessEnabled: enabled });
+  }
+  expect((await fetch(url, { method: "PATCH", headers: headers(console.origin), body: JSON.stringify({ webAccessEnabled: "true" }) })).status).toBe(400);
+});
+
 test("model listing exposes surfaced string effort levels without raw profile metadata", async () => {
   const value = fixture();
   const calls: string[] = [];
