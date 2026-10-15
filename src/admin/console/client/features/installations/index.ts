@@ -5,6 +5,7 @@ import { createKbPicker, parseVisibleKbs, type KbPicker, type VisibleKb } from "
 import { parseAgentKnowledgePatch, parseInstallationMutation, parseKbCatalog, repositories, type Agent, type Conversation, type Installation, type KbCatalogEntry, type Workspace } from "./model.ts";
 import { installationEditorDefinition } from "./editor.ts";
 import { createSharedMcpSection } from "./shared-mcp.ts";
+import { createSharedSkillsSection } from "./shared-skills.ts";
 import { dreamJournal, type DreamJournal } from "./view.ts";
 
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
@@ -157,6 +158,8 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
           if (next && next.groupShareMode === "mcp") void edit(next);
         } });
       if (shared) dialog.append(shared);
+      const sharedSkills = createSharedSkillsSection({ item: saved, conversation, operator: ctx.session.operator === true, request: (path, init) => ctx.request(path, init as never), writable, isCurrent: () => current() && e === epoch });
+      if (sharedSkills) dialog.append(sharedSkills);
     }
     // Esc must not discard a draft or abandon an in-flight write silently.
     dialog.addEventListener("cancel", (event) => { event.preventDefault(); void attemptClose(); });

@@ -1,5 +1,6 @@
 import { AccountHttpError, accountFailure, accountJson, readAccountJson, type AccountHttp } from "./http.ts";
 import type { AccountWorkerPool } from "./worker-manager.ts";
+import { isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 
 interface ProxyOptions {
   auth: AccountHttp;
@@ -73,6 +74,32 @@ function accountStream(response: Response, allowed: () => boolean, abort: AbortC
   });
 }
 
+/** Multipart upload body for the skill library route, bounded; the worker re-parses it. */
+async function readUploadBytes(request: Request): Promise<Uint8Array> {
+  if (!/^multipart\/form-data;/iu.test(request.headers.get("content-type") ?? "")) {
+    throw new AccountHttpError(415, "multipart_required", "Multipart form data is required.");
+  }
+  const tooLarge = () => new AccountHttpError(413, "payload_too_large", "Upload is too large.");
+  if (Number(request.headers.get("content-length") ?? "0") > SKILL_UPLOAD_BODY_LIMIT) throw tooLarge();
+  if (request.body === null) throw new AccountHttpError(400, "invalid_request", "A body is required.");
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > SKILL_UPLOAD_BODY_LIMIT) { await reader.cancel(); throw tooLarge(); }
+      chunks.push(chunk.value);
+    }
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
+}
+
 export async function proxyAccountRequest(request: Request, options: ProxyOptions): Promise<Response> {
   let cleanup = () => {};
   let streaming = false;
@@ -103,9 +130,10 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
     if ((!bootstrap || expectedAccount !== null) && expectedAccount !== user.userId) {
       throw new AccountHttpError(409, "account_changed", "The active account changed. Reload before continuing.");
     }
-    let body: string | undefined;
+    const upload = options.kind === "console" && isSkillLibraryUploadRequest(request);
+    let body: string | Uint8Array | undefined;
     if (mutation) {
-      body = JSON.stringify(await readAccountJson(request));
+      body = upload ? await readUploadBytes(request) : JSON.stringify(await readAccountJson(request));
       requireUser();
     }
     if (options.kind === "console" && request.method === "GET" && url.pathname === "/api/admin/v1/session") {
@@ -123,7 +151,7 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
     const abort = new AbortController();
     const clientAbort = () => abort.abort();
     request.signal.addEventListener("abort", clientAbort, { once: true });
-    const timeout = setTimeout(() => abort.abort(), 60_000);
+    const timeout = setTimeout(() => abort.abort(), upload ? 300_000 : 60_000);
     timeout.unref?.();
     cleanup = () => { clearTimeout(timeout); request.signal.removeEventListener("abort", clientAbort); abort.abort(); };
     if (request.signal.aborted) abort.abort();
@@ -133,7 +161,7 @@ export async function proxyAccountRequest(request: Request, options: ProxyOption
         authorization: `Bearer ${worker.token}`,
         origin: worker.origin,
         accept: request.headers.get("accept") ?? "application/json",
-        ...(mutation ? { "content-type": "application/json" } : {}),
+        ...(mutation ? { "content-type": upload ? request.headers.get("content-type")! : "application/json" } : {}),
       },
       ...(body === undefined ? {} : { body }),
       signal: abort.signal,

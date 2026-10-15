@@ -12,7 +12,7 @@ const mappings = [
   ["library", "resources/libraries", "知识库"], ["knowledge", "resources/conversation-knowledge", "群知识"],
   ["connections", "resources/connections", "入站连接"], ["installations", "resources/destinations", "Agent 会话"],
   ["robots", "personal/delivery-robots", "推送机器人"], ["workspaces", "resources/repositories", "代码仓库"],
-  ["targets", "personal/machines", "执行机器"], ["capabilityShares", "personal/capability-shares", "我的能力被共享到"], ["extensions", "resources/skills", "技能"], ["personalMcp", "resources/mcp", "我的 MCP"],
+  ["targets", "personal/machines", "执行机器"], ["capabilityShares", "personal/capability-shares", "我的能力被共享到"], ["extensions", "resources/skills", "技能"], ["skillLibrary", "resources/skill-library", "Skill 库"], ["personalMcp", "resources/mcp", "我的 MCP"],
   ["settings", "resources/models", "模型与运行"],
   ["accounts", "platform/accounts", "帐号管理"], ["groups", "platform/user-groups", "用户组"], ["provisions", "platform/shared-resources", "共享资源"],
 ] as const;
@@ -195,7 +195,7 @@ describe("navigation convergence", () => {
     const found: string[] = [];
     for (const [label, views] of [["用户与授权", [["帐号", "access/accounts", "accessAccounts"], ["用户组", "access/groups", "accessGroups"], ["平台 Agent", "access/agents", "accessAgents"]]],
       ["运行与健康", [["需要处理", "health", "healthExceptions"], ["运行记录", "health/runs", "healthRuns"], ["诊断", "health/diagnostics", "healthDiagnostics"], ["定时任务", "health/schedules", "healthSchedules"], ["主动广播", "health/announcements", "healthAnnouncements"]]],
-      ["供给", [["平台供给", "supply", "provisions"], ["知识库", "supply/knowledge", "platformKnowledge"], ["MCP 服务", "supply/mcp", "platformMcp"]]],
+      ["供给", [["平台供给", "supply", "provisions"], ["知识库", "supply/knowledge", "platformKnowledge"], ["MCP 服务", "supply/mcp", "platformMcp"], ["Skill 库", "supply/skill-library", "skillLibrary"]]],
       ["群接入", [["会话管理", "rooms", "installations"], ["帐号接入概览", "rooms/inbox", "rooms"]]]] as const) {
       h.button(label).click(); await tick();
       const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === label + "视图")!;
@@ -206,7 +206,7 @@ describe("navigation convergence", () => {
         expect(h.button(label).getAttribute("aria-current")).toBe("page");
       }
     }
-    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(13);
+    expect(new Set(found).size).toBe(found.length); expect(found.length).toBe(14);
   });
 
   test.each(["#platform", "#platform/accounts", "#platform/shared-resources", "#platform/user-groups", "#accounts", "#groups", "#provisions"])("personal %s is denied before platform reads", async hash => {

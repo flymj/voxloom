@@ -108,7 +108,7 @@ export class SkillLibrary {
 
   install(
     source: SkillLibrarySource,
-    options: { force?: boolean | undefined; actor: string },
+    options: { force?: boolean | undefined; actor: string; /** Provenance label recorded instead of the (temporary) local path, for uploads staged by the service. */ origin?: string | undefined },
   ): SkillLibraryEntry {
     const actor = this.#actor(options.actor);
     const file = source.kind === "path" ? source.path : source.file;
@@ -119,7 +119,7 @@ export class SkillLibrary {
       let recorded: string;
       if (source.kind === "path") {
         directory = description;
-        recorded = `path:${description}`;
+        recorded = options.origin ?? `path:${description}`;
       } else {
         mkdirSync(join(this.#root, ".staging"), { recursive: true, mode: 0o700 });
         temporary = join(this.#root, ".staging", `archive-${randomUUID()}`);
@@ -129,7 +129,7 @@ export class SkillLibrary {
           if (error instanceof SkillArchiveError) throw new SkillLibraryError("skill_archive_invalid", error.message);
           throw error;
         }
-        recorded = `${source.kind}:${description}`;
+        recorded = options.origin ?? `${source.kind}:${description}`;
       }
       let installed: AgentSkillPackage;
       try {
@@ -223,6 +223,7 @@ export class SkillLibrary {
       throw new SkillLibraryError("skill_invalid", `Skill source does not exist: ${path}`);
     }
     if (inside(this.#dataRoot, canonical) &&
+      !inside(join(this.#root, ".staging"), canonical) &&
       !inside(join(this.#dataRoot, "projects"), canonical) &&
       !inside(join(this.#dataRoot, "agent-homes"), canonical)) {
       throw new SkillLibraryError("skill_source_denied", "Skill source cannot read private service state");

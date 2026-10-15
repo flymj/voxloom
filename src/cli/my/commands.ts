@@ -1,6 +1,8 @@
 // `voxloom my ...`: signed-in personal commands against a running service. Teams, agents and tasks are dispatched
 // through TEAM_ACTIONS / TASK_ACTIONS below.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { skillArchiveKind } from "../../skills/skill-archive.ts";
 import { autoRoleName, CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../../accounts/agent-capability.ts";
 import { extractAcks, CONFIRMATION_REQUIRED_EXIT_CODE } from "../../agent-config-cli.ts";
 import { parseOptions, required, success, type CliResult, type ParsedOptions } from "../../cli-support.ts";
@@ -80,7 +82,8 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "task") return task(action, rest, context);
   if (group === "capability-shares") return capabilityShares(action, rest, context);
   if (group === "grants") return grants(action, rest, context);
-  throw new Error("用法：voxloom my login|status|logout|team|agent|task|capability-shares|grants ...");
+  if (group === "skill-library") return skillLibrary(action, rest, context);
+  throw new Error("用法：voxloom my login|status|logout|team|agent|task|capability-shares|grants|skill-library ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -474,6 +477,69 @@ async function grants(action: string | undefined, rest: readonly string[], conte
     return success(json ? { withdrawn: true, id } : `已撤回授予 ${id}`, json);
   }
   throw new Error("用法：voxloom my grants list|withdraw --id ID");
+}
+
+// ---------- skill library ----------
+
+const UPLOAD_FILE_LIMIT = 2048;
+
+/** Folder upload: every regular file as `files` with a parallel `paths` entry relative to the folder's parent. */
+function folderForm(directory: string): FormData {
+  const form = new FormData();
+  const top = basename(directory);
+  const walk = (dir: string, prefix: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : 1)) {
+      const full = join(dir, entry.name);
+      const stat = lstatSync(full);
+      if (stat.isSymbolicLink()) throw new Error(`不接受符号链接：${full}`);
+      if (stat.isDirectory()) walk(full, `${prefix}/${entry.name}`);
+      else if (stat.isFile()) {
+        if (form.getAll("files").length >= UPLOAD_FILE_LIMIT) throw new Error(`文件数超过上限 ${UPLOAD_FILE_LIMIT}`);
+        form.append("files", new File([readFileSync(full)], entry.name));
+        form.append("paths", `${prefix}/${entry.name}`);
+      } else throw new Error(`不接受特殊文件：${full}`);
+    }
+  };
+  walk(directory, top);
+  return form;
+}
+
+function uploadForm(source: string): FormData {
+  const path = resolve(source);
+  let stat;
+  try { stat = lstatSync(path); } catch { throw new Error(`来源不存在：${source}`); }
+  if (stat.isSymbolicLink()) throw new Error("来源不能是符号链接");
+  if (stat.isDirectory()) return folderForm(path);
+  const kind = skillArchiveKind(path);
+  if (!stat.isFile() || kind === null) throw new Error("来源必须是目录、.zip、.tar.gz、.tgz 或 SKILL.md");
+  const form = new FormData();
+  form.append(kind === "skill_md" ? "skill_md" : "archive", new File([readFileSync(path)], basename(path)));
+  return form;
+}
+
+async function skillLibrary(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  const usage = "用法：voxloom my skill-library list|install SOURCE [--force]|remove NAME";
+  if (action !== "list" && action !== "install" && action !== "remove") throw new Error(usage);
+  const operand = action === "list" ? undefined : rest[0];
+  if (action !== "list" && (operand === undefined || operand.startsWith("--"))) throw new Error(usage);
+  const options = parseOptions(action === "list" ? rest : rest.slice(1), ["--server"], ["--force"]);
+  if (options.flags.has("--force") && action !== "install") throw new Error("--force 仅用于 install");
+  const client = clientFor(context, options);
+  const base = "/api/admin/v1/skill-library";
+  if (action === "list") {
+    const result = await client.request<any>("GET", base);
+    const entries: any[] = result?.entries ?? [];
+    return success(json ? entries : entries.length === 0 ? "你的 skill 库是空的" : entries.map((entry) => `${entry.name}\t${String(entry.digest).slice(0, 12)}\t${entry.source}\t${entry.description}`).join("\n"), json);
+  }
+  if (action === "install") {
+    const form = uploadForm(operand!);
+    const result = await client.request<any>("POST", base + "/upload", { form, query: { force: options.flags.has("--force") ? "true" : "false" } });
+    const entry = result?.entry;
+    return success(json ? entry : `已安装 ${entry?.name}（${String(entry?.digest).slice(0, 12)}）`, json);
+  }
+  await client.request("DELETE", `${base}/${encodeURIComponent(operand!)}`, { body: {} });
+  return success(json ? { removed: { name: operand } } : `已移除 ${operand}`, json);
 }
 
 // ---------- tasks ----------

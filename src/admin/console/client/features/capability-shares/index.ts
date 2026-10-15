@@ -2,6 +2,21 @@ import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status, tableScroll } from "../../ui/dom.ts";
 
 const PATH = "/api/auth/v1/capability-shares";
+const GRANTS = "/api/auth/v1/grants";
+export interface SkillShare { grantId: string; revision: number; status: "active" | "suspended"; audience: string; names: string[] | "all" }
+/** Tolerant read of the signed-in account's grants: only live skill grants, malformed rows dropped. */
+export function parseSkillShares(value: unknown): SkillShare[] {
+  const list = (value as { grants?: unknown } | null)?.grants;
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((raw: Record<string, unknown>): SkillShare[] => {
+    if (!raw || raw.family !== "skill" || typeof raw.grantId !== "string" || typeof raw.revision !== "number" || (raw.status !== "active" && raw.status !== "suspended") || !Array.isArray(raw.items)) return [];
+    const all = raw.items.some((i: Record<string, unknown>) => i?.kind === "skill_library");
+    const names = raw.items.flatMap((i: Record<string, unknown>) => i?.kind === "skill" && typeof i.name === "string" ? [i.name] : []);
+    if (!all && !names.length) return [];
+    const audience = typeof raw.audienceName === "string" && raw.audienceName ? raw.audienceName : String((raw.audience as { ref?: unknown } | undefined)?.ref ?? "");
+    return [{ grantId: raw.grantId, revision: raw.revision, status: raw.status, audience: audience || "（未知群）", names: all ? "all" : names }];
+  });
+}
 interface Tool { name: string; access: "read" | "write" }
 interface Use { createdAt: number; senderId?: string; serverId: string; tool: string; outcome: string }
 export interface CapabilityShare {
@@ -38,7 +53,9 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
   const header = el("header", "page-head"), title = el("div"), list = el("div", "object-list"), message = status();
   title.append(el("h1", "", "我的能力被共享到"), note("别人（管理员）把你的 MCP 工具或插件能力共享到了哪些群。你可以随时撤回，撤回后该群立即不能再使用。"));
   const reload = button("重新读取", () => { void refresh(); });
-  header.append(title, reload); node.append(header, message, list);
+  header.append(title, reload);
+  const skillList = el("div", "object-list");
+  node.append(header, message, list, skillList);
   let disposed = false, busy = false, epoch = 0;
   const current = () => !disposed && ctx.isCurrent();
   function row(s: CapabilityShare) {
@@ -67,8 +84,37 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     for (const s of shares) body.append(row(s));
     table.append(thead, body); list.append(tableScroll(table));
   }
+  function renderSkills(shares: SkillShare[]) {
+    skillList.replaceChildren();
+    if (!shares.length) return;
+    skillList.append(el("h3", "", "共享给群的 Skill"), note("你的 Skill 库（全部或选定几个）被分享给了这些群。撤回后该群下一次运行起不再看到，需管理员重新配置并经你同意才能恢复。"));
+    const table = el("table", "agents-table fluid dense"), head = el("tr"), body = el("tbody");
+    for (const label of ["群", "共享内容", "状态", "操作"]) head.append(el("th", "", label));
+    const thead = el("thead"); thead.append(head);
+    for (const s of shares) {
+      const tr = el("tr");
+      tr.append(el("td", "", s.audience), el("td", "", s.names === "all" ? "整个 Skill 库（含以后新增）" : "Skill：" + s.names.join("、")), el("td", "", s.status === "active" ? "生效" : "已暂停"),
+        (() => { const td = el("td"); td.append(button("撤回此 Skill 共享", () => { void withdrawSkill(s); })); return td; })());
+      body.append(tr);
+    }
+    table.append(thead, body); skillList.append(tableScroll(table));
+  }
+  async function refreshSkills(e: number) {
+    try { const value = await ctx.request(GRANTS); if (!current() || e !== epoch) return; renderSkills(parseSkillShares(value)); }
+    catch { if (current() && e === epoch) skillList.replaceChildren(); }
+  }
+  async function withdrawSkill(s: SkillShare) {
+    if (busy || !current()) return;
+    const answer = await ctx.dialogs.ask("撤回 Skill 共享", `撤回后，群「${s.audience}」下一次运行起将不再看到你分享的 Skill，且需管理员重新配置并经你同意才能恢复。`, [["no", "取消"], ["yes", "确认撤回"]], "no");
+    if (!current() || answer !== "yes") return;
+    busy = true;
+    try { await ctx.request(`${GRANTS}/${encodeURIComponent(s.grantId)}/withdraw`, { method: "POST", body: { expectedRevision: s.revision } }); if (!current()) return; message.textContent = "已撤回。"; await refresh(); }
+    catch { if (current()) { await refresh(); if (current()) message.textContent = "撤回失败；该共享可能已变化，列表已重新读取。"; } }
+    finally { busy = false; }
+  }
   async function refresh() {
     if (!current()) return; const e = ++epoch;
+    void refreshSkills(e);
     try { ctx.guard(); const value = await ctx.request(PATH); if (!current() || e !== epoch) return; render(parseCapabilityShares(value)); message.textContent = ""; }
     catch { if (current() && e === epoch) message.textContent = "读取失败；请重新读取。"; }
   }
@@ -82,5 +128,5 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     finally { busy = false; }
   }
   void refresh();
-  return { node, isDirty: () => false, isBusy: () => busy, beforeLeave: async () => !busy || !current(), refresh, dispose() { disposed = true; epoch++; list.replaceChildren(); message.textContent = ""; } };
+  return { node, isDirty: () => false, isBusy: () => busy, beforeLeave: async () => !busy || !current(), refresh, dispose() { disposed = true; epoch++; list.replaceChildren(); skillList.replaceChildren(); message.textContent = ""; } };
 }

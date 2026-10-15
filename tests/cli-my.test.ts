@@ -515,3 +515,34 @@ test("my grants list shows the grants I lend and withdraw revokes them; others' 
   expect((await my(["grants", "list"])).stdout).toContain("没有授予记录");
   expect((await my(["grants", "bogus"])).stderr).toContain("用法");
 });
+
+test("my skill-library lists, installs a folder / zip / SKILL.md into the signed-in account's library and removes", async () => {
+  const { f, paths, my, login } = await cli();
+  await login();
+  expect((await my(["skill-library", "list"])).stdout).toContain("空的");
+  const base = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-my-skills-"));
+  cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  const skill = (dir: string, name: string) => {
+    mkdirSync(join(dir, "refs"), { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} description\n---\n\nbody\n`);
+    writeFileSync(join(dir, "refs", "a.md"), "a");
+  };
+  skill(join(base, "folder-skill"), "folder-skill");
+  const installed = await my(["skill-library", "install", join(base, "folder-skill")], { json: true });
+  expect(installed.code).toBe(0);
+  expect(JSON.parse(installed.stdout)).toMatchObject({ name: "folder-skill", source: "upload:folder:folder-skill" });
+  expect(existsSync(join(f.paths.root, "users", f.alice.user.userId, "skill-library", "skills", "folder-skill", "refs", "a.md"))).toBe(true);
+  const again = await my(["skill-library", "install", join(base, "folder-skill")]);
+  expect(again.code).toBe(2);
+  expect(again.stderr).toContain("already installed");
+  expect((await my(["skill-library", "install", join(base, "folder-skill"), "--force"])).code).toBe(0);
+  mkdirSync(join(base, "md"));
+  writeFileSync(join(base, "md", "SKILL.md"), "---\nname: md-skill\ndescription: d\n---\n\nbody\n");
+  expect((await my(["skill-library", "install", join(base, "md", "SKILL.md")])).stdout).toContain("md-skill");
+  const list = await my(["skill-library", "list"]);
+  expect(list.stdout).toContain("folder-skill");
+  expect(list.stdout).toContain("md-skill");
+  expect((await my(["skill-library", "remove", "md-skill"])).stdout).toContain("已移除");
+  expect((await my(["skill-library", "remove", "md-skill"])).code).toBe(2);
+  expect((await my(["skill-library", "install", join(base, "missing")])).stderr).toContain("来源不存在");
+});

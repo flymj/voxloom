@@ -176,6 +176,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
+  voxloom [--data-dir PATH] installation shared-skills --installation ID --source ACCOUNT_ID (--all | --skills a,b | --clear) [--ack] [--json]  # lend an account's skill library (all, or named skills) to a DingTalk group via a skill grant; creates or updates it, --clear revokes; a new or widened grant needs --ack (preview printed, exit 2 otherwise)
   voxloom [--data-dir PATH] grant list [--family F] [--audience installation:ID] [--principal account:ID|platform] [--status S] [--json]  # unified capability grants (phase 1: skill family only; mcp and plugin stay on installation group-sharing)
   voxloom [--data-dir PATH] grant show --id ID [--json]
   voxloom [--data-dir PATH] grant create --family skill --principal account:ID|platform --audience installation:ID --items JSON [--policy JSON] [--ack] [--json]  # a new grant needs --ack (preview printed, exit 2 otherwise)
@@ -228,6 +229,7 @@ const HELP = `Usage:
   voxloom my team check --team ID|preview --team ID [--revision N]|run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]|runs --team ID [--limit N]|limits  # check exits 1 unless the team is ready
   voxloom my agent list|show --agent ID|update --agent ID (--ability TEXT | --profile-file FILE) [--expected-revision N]
   voxloom my grants list|withdraw --id ID  # grants where you are the source (read-only list) and withdraw
+  voxloom my skill-library list|install SOURCE [--force]|remove NAME  # your own skill library; SOURCE is a directory, .zip, .tar.gz/.tgz or SKILL.md (uploaded to the running service)
   voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
@@ -2173,6 +2175,40 @@ async function grantCommand(service: GrantAdminService, args: readonly string[],
   throw new Error("usage: grant list|show|create|update|suspend|resume|revoke");
 }
 
+/** `installation shared-skills`: create, update or revoke the skill grant one source account lends to one group installation. */
+async function sharedSkillsCommand(service: GrantAdminService, args: readonly string[], json: boolean): Promise<CliResult> {
+  const options = parseOptions(args, ["--installation", "--source", "--skills"], ["--all", "--clear", "--ack"]);
+  const installation = required(options, "--installation");
+  const source = required(options, "--source");
+  const skills = options.values.get("--skills");
+  const modes = [options.flags.has("--all"), skills !== undefined, options.flags.has("--clear")].filter(Boolean).length;
+  if (modes !== 1) throw new Error("pass exactly one of --all, --skills a,b or --clear");
+  const principal = `account:${source}`;
+  try {
+    const existing = service.list({ family: "skill", audience: `installation:${installation}`, principal }).find((grant) => grant.status !== "revoked");
+    if (options.flags.has("--clear")) {
+      if (existing === undefined) return success(json ? { cleared: false } : "nothing to clear", json);
+      const grant = service.revoke(existing.grantId, existing.revision);
+      return success(json ? { cleared: true, grant } : `revoked ${grant.grantId}`, json);
+    }
+    const names = skills === undefined ? [] : [...new Set(skills.split(",").map((name) => name.trim()).filter((name) => name !== ""))];
+    if (skills !== undefined && names.length === 0) throw new Error("--skills needs at least one skill name");
+    const items = skills === undefined ? [{ kind: "skill_library", all: true }] : names.map((name) => ({ kind: "skill", name }));
+    const acknowledged = options.flags.has("--ack") ? ["grant:skill"] : [];
+    const grant = existing === undefined
+      ? service.create({ family: "skill", principal, audience: `installation:${installation}`, items, acknowledged })
+      : service.update(existing.grantId, { items }, existing.revision, acknowledged);
+    return success(json ? { grant } : grantLine(grant), json);
+  } catch (error) {
+    if (error instanceof GrantConfirmationRequired) {
+      if (json) return { code: 2, stdout: JSON.stringify({ code: error.code, details: error.details }), stderr: "" };
+      return { code: 2, stdout: "", stderr: `${error.details.preview}\n${error.details.changes.map((c) => `  - ${c}`).join("\n")}\n需要确认：加上 --ack 重新执行。\n` };
+    }
+    if (error instanceof GrantError || error instanceof GrantRequestError) throw new Error(`${error.code}: ${error.message}`);
+    throw error;
+  }
+}
+
 function memoryUseOption(value: string | undefined): "profile" | "retrieval" | undefined {
   if (value === undefined) return undefined;
   if (value !== "profile" && value !== "retrieval") throw new Error("--use must be profile or retrieval");
@@ -3208,6 +3244,10 @@ export async function runCli(
         } finally {
           await runtime.close();
         }
+      }
+      if (command === "installation" && args[0] === "shared-skills") {
+        const grants = GrantStore.open(invocation.paths.root);
+        try { return await sharedSkillsCommand(new GrantAdminService(grants, registry), args.slice(1), invocation.json); } finally { grants.close(); }
       }
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);

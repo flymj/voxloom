@@ -14,6 +14,8 @@ export interface ApiOptions {
   readonly method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
   readonly responseType?: "json" | "bytes";
   readonly body?: unknown;
+  /** Multipart body (skill library upload); the browser sets the boundary content type. Exclusive with `body`. */
+  readonly form?: FormData;
   readonly accountId?: string;
   readonly preserveSession?: boolean;
   readonly signal?: AbortSignal;
@@ -160,14 +162,17 @@ export function createConsoleApi(deps: ApiDependencies) {
         || !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(method)
         || (responseType === "bytes" && method !== "GET")) throw invalidRequest();
       const headers = new Headers();
-      let body: string | undefined;
+      let body: string | FormData | undefined;
       try {
         const accountId = options.accountId ?? (context.principal.kind === "account" ? context.principal.userId : undefined);
         if (accountId !== undefined) headers.set("x-voxloom-account-id", accountId);
         if (target.admin && context.principal.kind === "operator") {
           headers.set("Authorization", "Bearer " + context.principal.token);
         }
-        if (options.body !== undefined) {
+        if (options.form !== undefined) {
+          if (options.body !== undefined || method !== "POST") throw invalidRequest();
+          body = options.form;
+        } else if (options.body !== undefined) {
           body = JSON.stringify(options.body);
           if (body === undefined) throw invalidRequest();
           headers.set("Content-Type", "application/json");
