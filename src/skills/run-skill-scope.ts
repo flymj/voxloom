@@ -113,7 +113,7 @@ export function skillLocationAwareness(input: { agent: readonly string[]; accoun
     `本轮可见的用户技能（按层级，仅列名字）：Agent 已选：${list(input.agent)}；账号级库：${list(input.account)}；群共享：${list(input.group)}。内置说明另行提供，名字保留。`,
     ...(input.shadowed.length === 0 ? [] : [`被同名遮蔽、本轮不可用：${input.shadowed.map((s) => `${s.name}（${LAYER_LABEL[s.origin]}，被${LAYER_LABEL[s.by]}遮蔽）`).join("、")}。`]),
     "查找顺序：内置 > Agent 已选 > 所有者账号级库 > 群共享，同名时前者胜出。账号级库对该账号拥有的所有 Agent 自动可见；群共享只在对应群的运行中可见，单聊和其他群看不到。使用共享技能不改变本轮的身份和权限。",
-    "安装位置：对话内只能把技能装到本 Agent（需所有者确认）；账号级库在 Console「Skill 库」管理；群共享由 operator 配置，对话内不能修改。",
+    "安装位置：有共享 Skill 的群内，安装默认写入唯一共享来源账号的技能库，多来源需在 Console 指定；其他对话安装到本 Agent（启用需所有者确认）。群共享授权范围由 operator 在 Console 配置，安装不会扩大它。",
     "可接受的来源：Git、https 归档、本 Agent 工作目录中的路径；不得自行搜索陌生来源。",
     "新装或变更的技能从下一条消息起生效，本轮不会改变。",
   ].join("\n");

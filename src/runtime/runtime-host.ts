@@ -1,3 +1,6 @@
+import { GroupSkillRunStore, resolveSkillRunAuthority } from "../skills/group-skill-run-store.ts";
+import { currentGroupSkillGrants, groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallScope } from "../skills/group-skill-install.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import { preparedPluginSkillSnapshot, pluginSkillIndex, readRunPluginResource } from "../skills/plugin-skills.ts";
 import { preflightPluginSkillScope } from "../skills/plugin-skill-projection.ts";
 import type { PreparedPluginRunResources } from "../executor/plugin-resources.ts";
@@ -199,6 +202,8 @@ export interface GenericRunInput {
   hostCapabilityBinding?: inProcess.HostCapabilityBinding;
   /** Trusted, host-set only (the executor adds it after stripping raw input); honoured with a forwarding port only. */
   hostSkillBinding?: inProcess.HostSkillBinding;
+  /** Host-only group library installation target, frozen by the dispatcher from effective grants. */
+  groupSkillInstall?: GroupSkillInstallScope;
   // Metadata only: this does not grant tools, repository access or host control.
   telemetry?: { source: TelemetrySource; installationId?: string; taskId?: string; attemptId?: string };
   // Human-triggered provenance; host control grants are attached only when set.
@@ -712,6 +717,7 @@ export class RuntimeHost implements CodingRuntimePort {
   pluginCommandsSupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #paths: VoxLoomPaths;
+  #skillInstallRuns: GroupSkillRunStore | null = null;
   readonly #sessionStore: RuntimeSessionStore;
   readonly #workspaces: Pick<WorkspaceManager, "open">;
   readonly #agentSkillManager: AgentSkillManagerService | null;
@@ -815,10 +821,11 @@ export class RuntimeHost implements CodingRuntimePort {
         ? new AgentSkillManagerService({ paths: options.paths, registry: options.sessionStore,
           sourceResolver: createAgentSkillSourceResolver(options.paths) })
         : null;
+      let host: RuntimeHost;
       if (agentSkillManager !== null) runtimeOptions.hostSkillManagement = {
         provider_id: "voxloom.agent-skills",
         revision: "1",
-        invoke: (context, operation, args) => agentSkillManager.invoke(context, operation, args),
+        invoke: (context, operation, args) => host.#invokeManagedSkills(context, operation, args),
       };
       else if (options.hostSkillManagement !== undefined) runtimeOptions.hostSkillManagement = options.hostSkillManagement;
       const workspaces = options.workspaces ?? new WorkspaceManager(options.paths.workspacesDir);
@@ -857,7 +864,7 @@ export class RuntimeHost implements CodingRuntimePort {
       // into a private map first (host readers use sealedSecret).
       sealShellSecrets();
       const handle = inProcess.startInProcessRuntime(runtimeOptions);
-      const host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
+      host = new RuntimeHost(handle, options, previousPackRoots, agentSkillManager, workspaces);
       try {
         // Local file dependencies do not pin a package version in Bun's lock.
         // Fail closed if an older Runtime silently ignores either host option.
@@ -1826,6 +1833,8 @@ export class RuntimeHost implements CodingRuntimePort {
       this.#telemetry = null;
       this.#chatCompletionDb?.close();
       this.#chatCompletionDb = null;
+      this.#skillInstallRuns?.close();
+      this.#skillInstallRuns = null;
       activeHost = false;
       unsealShellSecrets();
       if (this.#previousPackRoots === undefined) delete process.env[PACK_ROOTS_ENV];
@@ -2125,6 +2134,7 @@ export class RuntimeHost implements CodingRuntimePort {
       skillScope={...skillScope,roots:[input.pluginResources.projectionRoot,...skillScope.roots]};
     }
     const repositoryScope = await this.#prepareRepositoryScope(input);
+    this.#rememberSkillInstallRun(clientRequestId, input, runtimeSessionId);
     const hostSkillBinding = this.#hostSkillBinding(input);
     const groupMemory = this.#groupMemoryGrant(input, clientRequestId);
     const robotPush = this.#robotPushGrant(input, clientRequestId);
@@ -2348,6 +2358,44 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.agentId === undefined || input.hostSkillBinding.subject_id !== input.agentId ||
       input.hostSkillBinding.subject_revision !== input.instructionRevision) throw runtimeContractError("Host Skill binding does not match the Agent identity");
     return input.hostSkillBinding;
+  }
+
+  #rememberSkillInstallRun(clientRequestId: string, input: GenericRunInput, sessionId: string): void {
+    if (!(this.#sessionStore instanceof Registry) || input.agentId === undefined || input.hostGrant === undefined) return;
+    const grant = input.hostGrant;
+    this.#skillInstallRuns ??= new GroupSkillRunStore(this.#paths.runtimeDataDir);
+    this.#skillInstallRuns.freeze(clientRequestId, { agentId: input.agentId, revision: input.instructionRevision, sessionId,
+      scope: input.groupSkillInstall === undefined ? undefined : { ...input.groupSkillInstall }, chatIsolation: input.chatIsolation === true,
+      humanGrant: { installationId: grant.installationId, source: grant.source, senderId: grant.senderId } });
+  }
+
+  async #invokeManagedSkills(context: Parameters<inProcess.HostSkillManagementPort["invoke"]>[0], operation: Parameters<inProcess.HostSkillManagementPort["invoke"]>[1], args: Parameters<inProcess.HostSkillManagementPort["invoke"]>[2]) {
+    this.#skillInstallRuns ??= new GroupSkillRunStore(this.#paths.runtimeDataDir);
+    const trusted = await resolveSkillRunAuthority(this.#skillInstallRuns, context, async runId => {
+      const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runId });
+      return record(result.run, "host skills run");
+    });
+    const scope = trusted.scope;
+    if (scope === undefined) return this.#agentSkillManager!.invoke(context, operation, args);
+    if (operation === "enable") throw runtimeContractError("Group Skill installation does not change Agent selections");
+    if (operation !== "install") return { target: "group_skill_source_account_library", activation: { current_run_frozen: true, install: "future_run" }, instructions: ["本群安装到共享 Skill 来源账号的技能库；enable 不改变 Agent 配置。"] };
+    if (scope.accountId === null) return { status: "refused", code: "group_skill_source_ambiguous", message: "本群有多个或非账号技能来源，请在 Console 指定来源账号后安装。" };
+    const parsed = groupSkillInstallArgsSchema.parse(args);
+    const registry = this.#sessionStore as Registry;
+    const grants = () => {
+      const installation = registry.getInstallation(scope.installationId);
+      const grant = trusted.humanGrant;
+      if (scope.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID || !installation?.enabled || installation.state !== "active"
+        || installation.agentId !== context.subject_id || installation.bindingEpoch !== scope.bindingEpoch
+        || !registry.getAgent(context.subject_id)?.enabled || !grant || grant.installationId !== scope.installationId
+        || grant.source !== "conversation" || grant.senderId.trim() === "" || trusted.chatIsolation) return [];
+      return currentGroupSkillGrants(this.#paths, registry, scope);
+    };
+    const authorize = () => !context.signal.aborted && registry.isHostSkillSessionCurrent(context.session_id) && groupSkillInstallAccount(grants()) === scope.accountId;
+    if (!authorize()) throw runtimeContractError("Group Skill installation authority has been revoked");
+    const installed = await installGroupLibrarySkill(this.#paths, { accountId: scope.accountId, agent: { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, agentId: context.subject_id },
+      args: parsed, actor: `group:${scope.installationId}`, signal: context.signal, authorize });
+    return groupSkillInstallResult(installed.entries, installed.failures, grants());
   }
 
   #hostSkillBinding(input: GenericRunInput): inProcess.HostSkillBinding | undefined {

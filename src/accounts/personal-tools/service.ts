@@ -1,3 +1,4 @@
+import { groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallContext, type GroupSkillInstallScope } from "../../skills/group-skill-install.ts";
 import { pluginAwareness, type PluginAwareness } from "../../skills/plugin-skills.ts";
 import type { RunPluginSnapshot } from "./plugin-snapshots.ts";
 import { buildPluginResourceTransfers, preparePluginResources } from "../../executor/plugin-resources.ts";
@@ -270,6 +271,7 @@ interface Tracked {
   self: SelfContextInput | null;
   /** Newest Agent revision this run wrote through update_config; the run itself stays on the pinned revision. */
   latestRevision: number | null;
+  groupSkillInstall: GroupSkillInstallScope | null;
   /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
   projector: RunTraceProjector;
   /** Child of an agent_call: the chain's absolute deadline; no resume may extend the run past it. */
@@ -315,7 +317,10 @@ export interface PersonalToolsServiceOptions {
    * same SQLite file the grant API writes) apply only to a task from a platform group installation, whose current binding epoch
    * `bindingEpoch` reads. Absent: runs get no extra skills.
    */
-  skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null };
+  skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null;
+    /** Host-only ledger + live installation validation. Never derived from model input. */
+    groupInstallation?: (request: PersonalTaskRequest) => GroupSkillInstallContext | null;
+  };
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /**
@@ -1326,7 +1331,7 @@ export class PersonalToolsService implements PersonalHttpService {
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
-      sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, projector: new RunTraceProjector(this.#traceMasks),
+      sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
       deadlineCapAt: options?.deadlineCapAt ?? null,
       runRound: 0, producer: null, sink: null, teamEnvelope: null,
     };
@@ -1363,6 +1368,13 @@ export class PersonalToolsService implements PersonalHttpService {
         input = withoutShared as GenericRunInput;
       }
       input = this.#withSharedSkills(input, request, options?.installation, tracked.authority);
+      const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
+      if (group !== null && options?.installation?.installationId === group.installationId && options.installation.hostAccountId === group.hostAccountId) {
+        const grants = this.#skillSharing?.grants?.forRun(tracked.authority, group, "skill") ?? [];
+        if (grants.length > 0) tracked.groupSkillInstall = { ...group, accountId: groupSkillInstallAccount(grants) };
+      }
+      if (tracked.groupSkillInstall !== null) input = { ...input, instructions: [...input.instructions,
+        "本群 host_skills.install 默认安装到当前群共享 Skill 的来源账号技能库，不修改本 Agent；多来源账号时须在 Console 指定。新技能下条消息起生效，子集授权外的技能须在 Console 共享。host_skills.enable 不用于账号库。"] };
       if (tracked.deadlineCapAt !== null) {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
@@ -1678,12 +1690,12 @@ export class PersonalToolsService implements PersonalHttpService {
               const parsed = dingTalkMessageArgsSchema.safeParse(args);
               if (!parsed.success) throw new SelfExecutionError('self_invalid_input');
               if (!this.#channelPublisher?.sendDingTalkMessage) throw new SelfExecutionError('self_channel_unavailable');
-              return this.#channelPublisher.sendDingTalkMessage(tracked.userId, tracked.requestId, parsed.data);
+              return this.#channelPublisher.sendDingTalkMessage(principalAccountId(tracked.authority), tracked.requestId, parsed.data);
             }
             const parsed = dingTalkMessageStatusArgsSchema.safeParse(args);
             if (!parsed.success) throw new SelfExecutionError('self_invalid_input');
             if (!this.#channelPublisher?.dingTalkMessageStatus) throw new SelfExecutionError('self_channel_unavailable');
-            return this.#channelPublisher.dingTalkMessageStatus(tracked.userId, tracked.requestId, parsed.data.delivery_id);
+            return this.#channelPublisher.dingTalkMessageStatus(principalAccountId(tracked.authority), tracked.requestId, parsed.data.delivery_id);
           }
           if (operation === "update_config") {
             // Every outcome leaves a keys-only receipt note: no values, no ids beyond the new revision.
@@ -1756,6 +1768,28 @@ export class PersonalToolsService implements PersonalHttpService {
         skills: { invoke: async (operation, args, context) => {
           const receipt = operation === "install" || operation === "enable";
           try {
+            if (operation === "enable" && tracked.groupSkillInstall !== null) throw new SelfExecutionError("self_unavailable");
+            if (operation === "install" && tracked.groupSkillInstall !== null) {
+              if (!(await this.#selfUsable(tracked))) throw new SelfExecutionError("self_unavailable");
+              const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+              const scope = tracked.groupSkillInstall;
+              if (scope.accountId === null) return { status: "refused", code: "group_skill_source_ambiguous", message: "本群有多个或非账号技能来源，请在 Console 指定来源账号后安装。" };
+              const parsed = groupSkillInstallArgsSchema.safeParse(args);
+              if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+              const grants = () => {
+                const current = this.#skillSharing?.groupInstallation?.(request);
+                if (!current || current.installationId !== scope.installationId || current.hostAccountId !== scope.hostAccountId || current.bindingEpoch !== scope.bindingEpoch) return [];
+                return this.#skillSharing?.grants?.forRun(tracked.authority, current, "skill") ?? [];
+              };
+              const authorize = () => tracked.final === null && !tracked.retired && !this.#revoked(tracked)
+                && this.#isUserEnabled(principalAccountId(tracked.authority)) && groupSkillInstallAccount(grants()) === scope.accountId;
+              if (!authorize()) throw new SelfExecutionError("self_unavailable");
+              const result = await installGroupLibrarySkill(this.#execution!.paths, { accountId: scope.accountId, agent: request.agent, args: parsed.data,
+                actor: principalAccountId(tracked.authority), signal: context.signal, authorize });
+              const response = groupSkillInstallResult(result.entries, result.failures, grants());
+              this.#note(tracked, "task.self_management", String(response.message), { operation: "host_skills.install", outcome: response.status }, response.status === "applied" ? "info" : "warn");
+              return response;
+            }
             if (delegation !== null && receipt) throw new SelfExecutionError("self_unavailable");
             if (this.#execution === null || !(await this.#selfUsable(tracked)) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
             const body = await invokeAgentSkills({

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { realpathSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { llmGateway } from "@aerie/agent-core";
@@ -18,7 +18,7 @@ const ADMISSION = "admission-ref-SECRET-0000000000000000";
 const tick = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) { try { fn(); } catch { /* best effort */ } } });
-const tmp = (prefix: string): string => { const dir = mkdtempSync(join(tmpdir(), prefix)); cleanup.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
+const tmp = (prefix: string): string => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanup.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
 function makeSource(name: string, marker: string, extra: Record<string, string> = {}, exec: string[] = []): string {
   const dir = join(tmp("sf-src-"), name);

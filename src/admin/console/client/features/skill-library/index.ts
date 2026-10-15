@@ -25,7 +25,7 @@ const sourceLabel = (source: string) => source.startsWith("upload:folder:") ? "�
 export function createSkillLibraryPage(ctx: FeatureContext): FeaturePage {
   const operator = ctx.session.operator === true;
   const node = el("section", "feature-page skill-library"); node.dataset.design = "v2"; node.dataset.feature = "skill-library";
-  const header = el("header", "page-head"), title = el("div"), message = status(), listBox = el("div", "object-list"), auditBox = el("div"), uploadBox = el("div", "form-section");
+  const header = el("header", "page-head"), title = el("div"), message = status(), listBox = el("div", "object-list"), auditBox = el("div"), importBox = el("div", "form-section"), linkBox = el("div"), uploadBox = el("div");
   title.append(el("h1", "", "Skill 库"), note(operator
     ? "平台或某个账号自己的 Skill 库。库里的 Skill 会出现在该账号的每次运行里，也可以在「Agent 会话 → 群共享 → 共享 Skill」中分享给钉钉群。"
     : "你自己的 Skill 库：这里的 Skill 会出现在你的每次运行里，也可以由管理员分享给钉钉群（你可在「我的能力被共享到」撤回）。"));
@@ -38,13 +38,26 @@ export function createSkillLibraryPage(ctx: FeatureContext): FeaturePage {
   ownerSelect.addEventListener("change", () => { if (busy) { ownerSelect.value = owner; return; } owner = ownerSelect.value; void refresh(); });
   const mode = select("skill-library-mode", MODES, "archive");
   const picker = input("skill-library-file", "", "file");
+  const source = input("skill-library-source", "", "url");
+  source.placeholder = "https://code.alibaba-inc.com/ai-committee/skills/";
+  const ref = input("skill-library-ref", "");
+  const subdirectory = input("skill-library-subdirectory", "");
   const force = check("skill-library-force", "覆盖同名", false, () => {});
+  const importButton = button("链接导入", () => { void importLink(); }, "button primary");
   const uploadButton = button("上传", () => { void upload(); }, "button primary");
   mode.addEventListener("change", configurePicker);
-  uploadBox.append(el("h3", "", "上传 Skill"),
-    note("压缩包或文件夹的根目录（或唯一的顶层目录）里要有 SKILL.md；单个 SKILL.md 也可以。最大 64 MiB，同名 Skill 需勾选「覆盖同名」。"),
-    field("上传方式", mode), field("选择文件", picker), force, uploadButton);
-  node.append(header, ownerRow, message, listBox, uploadBox, auditBox);
+  linkBox.append(el("h3", "", "链接导入"),
+    field("仓库链接", source, "例如：https://code.alibaba-inc.com/ai-committee/skills/"),
+    note("私有仓库需要服务器具备访问权限；无法访问时，可以下载仓库 ZIP 后上传压缩包。"),
+    field("分支或版本（可选）", ref, "留空使用仓库的默认分支。"),
+    field("子目录（可选）", subdirectory, "只导入仓库中的某个目录时填写。"), importButton);
+  uploadBox.append(el("h3", "", "上传压缩包"),
+    note("压缩包或文件夹可以包含一个或多个 Skill，每个 Skill 目录中需有 SKILL.md；也支持上传单个 SKILL.md。上传最大 64 MiB，同名 Skill 需勾选「覆盖同名」。"),
+    field("上传方式", mode), field("选择文件", picker), uploadButton);
+  importBox.append(el("h2", "", "导入 Skill"), note(operator
+    ? "导入到所选账号的 Skill 库；选择平台时导入平台库。下一次运行生效。"
+    : "导入到你的账号 Skill 库，下一次运行生效。"), force, linkBox, uploadBox);
+  node.append(header, ownerRow, message, listBox, importBox, auditBox);
   let disposed = false, busy = false, epoch = 0;
   const current = () => !disposed && ctx.isCurrent();
   const suffix = () => { const q = ownerQuery(operator ? owner : ""); return q === "" ? "" : "?" + q; };
@@ -55,7 +68,7 @@ export function createSkillLibraryPage(ctx: FeatureContext): FeaturePage {
     picker.setAttribute("accept", mode.value === "archive" ? ".zip,.tar.gz,.tgz" : mode.value === "skill_md" ? ".md" : "");
   }
   function syncControls() {
-    for (const control of [mode, picker, uploadButton, reload, ownerSelect]) control.disabled = busy;
+    for (const control of [source, ref, subdirectory, importButton, mode, picker, uploadButton, reload, ownerSelect]) control.disabled = busy;
     const boxes = force.querySelectorAll("input"); for (const box of boxes) box.disabled = busy;
   }
   function render(view: SkillLibraryView) {
@@ -105,6 +118,39 @@ export function createSkillLibraryPage(ctx: FeatureContext): FeaturePage {
     const e = error as { code?: unknown; message?: unknown } | null;
     return e && typeof e.code === "string" && e.code !== "request_failed" && typeof e.message === "string" ? e.message : fallback;
   };
+  function importResult(value: unknown): string {
+    const result = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+    const entries = parseSkillLibrary(result).entries;
+    const failures = Array.isArray(result.failures) ? result.failures : [];
+    const legacyName = text((result.entry as { name?: unknown } | null)?.name);
+    const count = entries.length || (legacyName ? 1 : 0);
+    if (failures.length) {
+      const details = failures.map(raw => {
+        const item = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+        return (text(item.name) ? text(item.name) + "：" : "") + (text(item.message) || "导入失败");
+      });
+      return `导入结果：成功 ${count} 个，失败 ${failures.length} 个。${count ? "已导入的 Skill 下一次运行生效。" : ""}${details.join("；")}`;
+    }
+    if (!count) return "未收到明确的导入结果，请重新读取确认结果后再操作。";
+    return legacyName && !entries.length ? `已安装 ${legacyName}，下一次运行生效。` : `导入成功 ${count} 个 Skill，下一次运行生效。`;
+  }
+  async function importLink() {
+    if (busy || !current()) return;
+    if (!source.value.trim()) { message.textContent = "请先填写仓库链接。"; return; }
+    const body = {
+      source: source.value.trim(),
+      ...(ref.value.trim() ? { ref: ref.value.trim() } : {}),
+      ...(subdirectory.value.trim() ? { subdirectory: subdirectory.value.trim() } : {}),
+      force: force.querySelector("input")?.checked === true,
+    };
+    busy = true; syncControls(); message.textContent = "正在导入…";
+    try {
+      const value = await ctx.request(PATH + "/import" + suffix(), { method: "POST", body }); if (!current()) return;
+      await refresh();
+      if (current()) message.textContent = importResult(value);
+    } catch (error) { if (current()) message.textContent = failure(error, "导入结果未确认，请重新读取确认结果后再操作。"); }
+    finally { busy = false; if (current()) syncControls(); }
+  }
   async function upload() {
     if (busy || !current()) return;
     const files = Array.from((picker as unknown as { files?: ArrayLike<File> }).files ?? []);
@@ -121,10 +167,9 @@ export function createSkillLibraryPage(ctx: FeatureContext): FeaturePage {
     busy = true; syncControls(); message.textContent = "正在上传…";
     try {
       const value = await ctx.request(PATH + "/upload?" + query, { method: "POST", form }); if (!current()) return;
-      const name = text((value as { entry?: { name?: unknown } } | null)?.entry?.name);
-      picker.value = ""; busy = false; await refresh();
-      if (current()) message.textContent = name ? `已安装 ${name}。` : "已安装。";
-    } catch (error) { if (current()) message.textContent = failure(error, "上传失败，请重试。"); }
+      picker.value = ""; await refresh();
+      if (current()) message.textContent = importResult(value);
+    } catch (error) { if (current()) message.textContent = failure(error, "上传失败，结果未确认；请重新读取确认结果后再操作。"); }
     finally { busy = false; if (current()) syncControls(); }
   }
   async function remove(entry: SkillEntry) {

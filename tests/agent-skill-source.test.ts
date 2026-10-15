@@ -102,3 +102,55 @@ test("the Agent's own working directory is a local source; another Agent's home 
     await expect(resolver.resolve({ ...base, source: join(f.paths.agentHomesDir, subjectId, "clone", "..", "..", other, "skill") })).rejects.toThrow("private");
   } finally { f.close(); }
 });
+
+test("collection mode exports multiple packages while single-package mode remains strict", async () => {
+  const f = fixture();
+  try {
+    mkdirSync(join(f.repo, "skills", "report"));
+    writeFileSync(join(f.repo, "skills", "report", "SKILL.md"), "---\nname: report\ndescription: report\n---\nReport guidance.\n"); f.commit();
+    const invocations: string[][] = [];
+    const git = async (args: string[], options: Parameters<typeof runSkillGit>[1]) => {
+      invocations.push(args);
+      return runSkillGit(args.map(arg => arg === "https://skills.example/collection.git" ? f.repo : arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg), { ...options, env: { ...options.env, GIT_ALLOW_PROTOCOL: "file:https:ssh" } });
+    };
+    const input = { subjectId, source: "https://skills.example/collection.git", signal: new AbortController().signal };
+    await expect(createAgentSkillSourceResolver(f.paths, { git }).resolve(input)).rejects.toThrow("must contain SKILL.md");
+    invocations.length = 0;
+    const result = await createAgentSkillSourceResolver(f.paths, { git, allowCollection: true }).resolve(input);
+    expect(invocations.filter(args => args.includes("fetch"))).toHaveLength(1);
+    expect(invocations.some(args => args.includes("--filter=blob:none") || args.includes("remote.origin.promisor"))).toBe(false);
+    expect(existsSync(join(result.path, "skills", "research", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(result.path, "skills", "report", "SKILL.md"))).toBe(true);
+    await result.cleanup?.(); expect(existsSync(result.path)).toBe(false);
+  } finally { f.close(); }
+});
+
+test("Alibaba code web links use the corresponding SSH repository and retain their source provenance", async () => {
+  const f = fixture(); const remotes: string[] = [];
+  try {
+    const source = "https://code.alibaba-inc.com/ai-committee/skills.git";
+    const resolver = createAgentSkillSourceResolver(f.paths, { git: async (args, options) => {
+      if (args.includes("remote") && args.includes("add")) remotes.push(args.at(-1)!);
+      return runSkillGit(args.map(arg => arg === "git@gitlab.alibaba-inc.com:ai-committee/skills.git" ? f.repo : arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg), { ...options, env: { ...options.env, GIT_ALLOW_PROTOCOL: "file:https:ssh" } });
+    } });
+    const result = await resolver.resolve({ subjectId, source, subdirectory: "skills/research", signal: new AbortController().signal });
+    expect(remotes).toEqual(["git@gitlab.alibaba-inc.com:ai-committee/skills.git"]);
+    expect(result.provenance.source).toBe(source);
+    await result.cleanup?.();
+  } finally { f.close(); }
+});
+
+test("collection imports ignore unrelated repository links but reject links inside any Skill", async () => {
+  const f = fixture();
+  try {
+    symlinkSync("skills", join(f.repo, "repository-skill-shortcut")); f.commit();
+    const resolver = createAgentSkillSourceResolver(f.paths, { allowCollection: true, git: async(args, options) => runSkillGit(args.map(arg => arg === "https://skills.example/collection.git" ? f.repo : arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg), { ...options, env: { ...options.env, GIT_ALLOW_PROTOCOL: "file:https:ssh" } }) });
+    const input = { subjectId, source: "https://skills.example/collection.git", signal: new AbortController().signal };
+    const resolved = await resolver.resolve(input);
+    expect(existsSync(join(resolved.path, "repository-skill-shortcut"))).toBe(false);
+    expect(existsSync(join(resolved.path, "skills/research/SKILL.md"))).toBe(true);
+    await resolved.cleanup?.();
+    symlinkSync("SKILL.md", join(f.repo, "skills/research/unsafe-resource")); f.commit();
+    await expect(resolver.resolve(input)).rejects.toThrow("regular files");
+  } finally { f.close(); }
+});

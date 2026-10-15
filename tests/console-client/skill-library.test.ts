@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { featureHarness, flush } from "./support/feature-harness.ts";
+import { deferred, featureHarness, flush } from "./support/feature-harness.ts";
 
 const entry = (name: string, extra: Record<string, unknown> = {}) => ({ name, description: name + " 说明", digest: "a".repeat(64), source: "upload:z.zip", installedAt: "2026-10-15T08:00:00.000Z", ...extra });
 interface State { entries: any[]; audit?: any[]; post?: (path: string, options: any) => unknown; del?: (path: string) => unknown }
@@ -92,4 +92,88 @@ test("operator picks the owner: every call carries ?owner=; an account user's ca
   const own = await open({ entries: [] });
   expect(own.page.node.querySelector("#skill-library-owner")!.parentNode!.hidden).toBe(true);
   expect(own.calls.every((c: any) => !c.path.includes("owner"))).toBe(true); own.dispose();
+});
+
+test("repository link imports into the selected account with optional branch and subdirectory", async () => {
+  const h = await open({ entries: [], post: () => ({ owner: "account:acc1", entries: [entry("one"), entry("two")] }) }, true);
+  expect(h.page.node.textContent).toContain("链接导入");
+  expect(h.page.node.textContent).toContain("上传压缩包");
+  expect(h.page.node.textContent).toContain("下一次运行生效");
+  h.button("链接导入").click(); await flush();
+  expect(h.calls.filter(c => c.options?.method === "POST")).toHaveLength(0);
+  expect(h.page.node.textContent).toContain("请先填写");
+  h.input("skill-library-owner", "account:acc1", "change"); await flush();
+  h.input("skill-library-source", " https://code.alibaba-inc.com/ai-committee/skills/ ");
+  h.input("skill-library-ref", " main ");
+  h.input("skill-library-subdirectory", " skills/writing ");
+  h.byId("skill-library-force").checked = true;
+  h.button("链接导入").click(); await flush();
+  const post = h.calls.find(c => c.options?.method === "POST")!;
+  expect(post.path).toBe("/skill-library/import?owner=account%3Aacc1");
+  expect(post.options.body).toEqual({ source: "https://code.alibaba-inc.com/ai-committee/skills/", ref: "main", subdirectory: "skills/writing", force: true });
+  expect(h.page.node.textContent).toContain("成功 2 个");
+  h.dispose();
+});
+
+test("own-account link imports omit owner and empty optional fields", async () => {
+  const h = await open({ entries: [], post: () => ({ owner: "account:user_test", entries: [entry("one")] }) });
+  h.input("skill-library-source", "https://code.alibaba-inc.com/ai-committee/skills/");
+  h.button("链接导入").click(); await flush();
+  const post = h.calls.find(c => c.options?.method === "POST")!;
+  expect(post.path).toBe("/skill-library/import");
+  expect(post.options.body).toEqual({ source: "https://code.alibaba-inc.com/ai-committee/skills/", force: false });
+  expect(h.page.node.textContent).toContain("成功 1 个"); h.dispose();
+});
+
+test("partial imports report successful and failed counts and failure details", async () => {
+  const h = await open({ entries: [entry("one")], post: () => ({ owner: "platform", entries: [entry("one")], failures: [{ name: "two", message: "同名 Skill 已存在" }, { message: "无法读取 Skill" }] }) });
+  h.input("skill-library-source", "https://code.alibaba-inc.com/ai-committee/skills/");
+  h.button("链接导入").click(); await flush();
+  expect(h.page.node.textContent).toContain("成功 1 个，失败 2 个");
+  expect(h.page.node.textContent).toContain("two：同名 Skill 已存在");
+  expect(h.page.node.textContent).toContain("无法读取 Skill");
+  expect(h.calls.at(-1)!.path).toBe("/skill-library"); h.dispose();
+});
+
+test("in-flight imports lock link, upload and owner controls; unknown failures never resubmit", async () => {
+  const result = deferred<unknown>();
+  const h = await open({ entries: [], post: () => result.promise }, true);
+  h.input("skill-library-source", "https://code.alibaba-inc.com/ai-committee/skills/");
+  pickFiles(h, [new File(["x"], "z.zip")]);
+  h.button("链接导入").click(); await flush();
+  expect(h.page.isBusy()).toBe(true);
+  expect(await h.page.beforeLeave()).toBe(false);
+  for (const id of ["skill-library-source", "skill-library-ref", "skill-library-subdirectory", "skill-library-mode", "skill-library-file", "skill-library-owner", "skill-library-force"]) expect(h.byId(id).disabled).toBe(true);
+  expect(h.button("上传").disabled).toBe(true);
+  expect(h.button("链接导入").disabled).toBe(true);
+  h.button("上传").click(); h.button("链接导入").click();
+  result.reject(new Error("connection lost")); await flush();
+  expect(h.page.isBusy()).toBe(false);
+  expect(h.page.node.textContent).toContain("重新读取");
+  expect(h.page.node.textContent).toContain("确认结果");
+  h.button("重新读取").click(); await flush();
+  expect(h.calls.filter(c => c.options?.method === "POST")).toHaveLength(1);
+  for (const id of ["skill-library-source", "skill-library-mode", "skill-library-owner"]) expect(h.byId(id).disabled).toBe(false);
+  h.dispose();
+});
+
+test("upload locks link controls until completion and reports multi-skill partial success", async () => {
+  const result = deferred<unknown>();
+  const h = await open({ entries: [], post: () => result.promise }, true);
+  pickFiles(h, [new File(["x"], "z.zip")]); h.button("上传").click(); await flush();
+  for (const id of ["skill-library-source", "skill-library-ref", "skill-library-subdirectory", "skill-library-owner"]) expect(h.byId(id).disabled).toBe(true);
+  expect(h.button("链接导入").disabled).toBe(true);
+  result.resolve({ owner: "platform", entries: [entry("one"), entry("two")], failures: [{ name: "three", message: "内容无效" }] }); await flush();
+  expect(h.page.node.textContent).toContain("成功 2 个，失败 1 个");
+  expect(h.page.node.textContent).toContain("three：内容无效");
+  expect(h.byId("skill-library-source").disabled).toBe(false); h.dispose();
+});
+
+test("an ambiguous import response cannot claim success or send a second import", async () => {
+  const h = await open({ entries: [], post: () => ({ owner: "platform" }) });
+  h.input("skill-library-source", "https://code.alibaba-inc.com/ai-committee/skills/");
+  h.button("链接导入").click(); await flush();
+  expect(h.page.node.textContent).toContain("未收到明确的导入结果");
+  expect(h.page.node.textContent).not.toContain("导入成功");
+  expect(h.calls.filter(c => c.options?.method === "POST")).toHaveLength(1); h.dispose();
 });
