@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { z } from "zod";
 import { LinkChannel, type LinkTransport } from "../src/executor/link-channel.ts";
 import { invokeSelfThroughLink } from "../src/executor/self-forward.ts";
+import { linkSchemas } from '../src/executor/link-server.ts';
+import type { DingTalkMessageResult } from '../src/accounts/personal-tools/dingtalk-message-protocol.ts';
 import { describeSelf } from "../src/accounts/personal-tools/self-context.ts";
 import { connectedAccountAwareness } from "../src/accounts/personal-tools/account-awareness.ts";
 
@@ -67,4 +69,16 @@ test("configuration changes continue through the original mutation endpoint", as
     expect(params).toEqual({ runRef: "run-1", operation: "update_config", args }); return result;
   } });
   expect(await invokeSelfThroughLink(client, "run-1", "update_config", args, context())).toEqual(result);
+});
+
+test('robot send and delivery status preserve typed results over the executor link', async () => {
+  const { server, client } = await pair();
+  const result: DingTalkMessageResult = { delivery_id: '33333333-3333-4333-8333-333333333333', user_id: '172049', sender: 'channel_robot', status: 'queued', error_code: null };
+  const calls: unknown[] = [];
+  server.register('self.invoke', { params: linkSchemas.selfParams, result: linkSchemas.selfResult, codes: [], handler: p => { calls.push(p); return result; } });
+  const args = { user_id: '172049', text: '你好\n指南', idempotency_key: 'guide' };
+  expect(await invokeSelfThroughLink(client, 'run-1', 'send_dingtalk_message', args, context())).toEqual(result);
+  result.status = 'sent';
+  expect(await invokeSelfThroughLink(client, 'run-1', 'dingtalk_message_status', { delivery_id: result.delivery_id }, context())).toEqual(result);
+  expect(calls).toEqual([{ runRef: 'run-1', operation: 'send_dingtalk_message', args }, { runRef: 'run-1', operation: 'dingtalk_message_status', args: { delivery_id: result.delivery_id } }]);
 });

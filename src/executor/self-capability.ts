@@ -1,13 +1,18 @@
 import { inProcess } from "@aerie/agent-core";
+import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageResultSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import {
   MCP_OPERATIONS, SCHEDULE_OPERATIONS, SELF_ERROR_CODES, mcpListResultSchema, mcpToolsResultSchema, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
   type SelfErrorCode, type SelfOperation,
 } from "../accounts/personal-tools/self-protocol.ts";
 
 export const SELF_PROVIDER_ID = "voxloom.agent-self";
-export const SELF_INSTRUCTION = "你可以调用 agent_self.describe 查看自己当前的配置、模型、技能、所有权以及可用的自我管理操作；先读「关于你自己」，不确定时再调用。";
+export const SELF_INSTRUCTION = "你可以调用 agent_self.describe 查看自己当前的配置、模型、技能、所有权以及可用的自我管理操作；先读「关于你自己」，不确定时再调用。钉钉来源任务中，用户让你主动给指定 userId 发消息时，默认使用 agent_self.send_dingtalk_message，通过当前通道的机器人发送，并用 agent_self.dingtalk_message_status 核对投递结果。只有用户明确要求以个人身份发送时才使用 DWS；机器人通道不可用或发送失败时不得改用个人账号。";
 
 const messages: Record<SelfErrorCode, string> = {
+  self_channel_unavailable: '本次任务没有可用的钉钉机器人通道。请从已接入的钉钉会话发起；不会改用个人账号发送。',
+  self_channel_conflict: '同一幂等键已用于不同收件人或正文，请核对发送记录。',
+  self_channel_limit: '本次任务的机器人主动消息数量已达上限（20 条）。',
+  self_channel_private_result: '本次任务含受保护的个人知识内容，不能由 Agent 自行向其他人发布。',
   self_invalid_input: "自我管理操作的参数无效。",
   self_not_owner: "这是共享 Agent，只有它的所有者才能修改它的配置。",
   self_scheduled_run: "定时触发的运行不能修改自己。",
@@ -50,7 +55,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
   };
 }
 
@@ -58,6 +63,16 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
   return {
     provider_id: SELF_PROVIDER_ID, revision: "1", namespace: "agent_self",
     operations: {
+      send_dingtalk_message: {
+        description: '用户要求用钉钉通道机器人给指定 userId 主动发单聊消息时使用。使用本次钉钉任务所属通道的机器人身份，绝不使用发起人的 DWS 个人账号；收件人无需先建立会话。user_id 必须是该组织内已核实的员工 userId，不能使用 openDingTalkId 或猜测姓名。text 为要发的正文，支持多行；只发送用户明确要求的内容。同一消息固定使用一个 idempotency_key，重试不得换键。queued/sending 仅表示投递中，必须用 dingtalk_message_status 查询到 sent 才能说已发送；failed 时如实报告，未知状态不要换键重发。',
+        parameters: { type: 'object', additionalProperties: false, required: ['user_id', 'text', 'idempotency_key'], properties: {
+          user_id: { type: 'string', pattern: '^[A-Za-z0-9_.@-]{1,128}$' }, text: { type: 'string', minLength: 1, maxLength: 16000 }, idempotency_key: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' },
+        } },
+      },
+      dingtalk_message_status: {
+        description: '查询本次任务排队的钉钉机器人消息状态。delivery_id 来自 send_dingtalk_message；只有 sent 表示通道发送成功，不代表收件人已读。不要把 queued/sending 当成已发送。',
+        parameters: { type: 'object', additionalProperties: false, required: ['delivery_id'], properties: { delivery_id: { type: 'string', pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' } } },
+      },
       describe: {
         description: "返回你自己当前的配置：名称、版本、所有权、模型、技能、资源、任务来源，以及可用与不可用的自我管理操作。不接受任何参数；身份由系统确定。",
         parameters: { type: "object", properties: {}, additionalProperties: false },
@@ -130,7 +145,8 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         const resultSchema = invocation.data.operation === "describe" ? selfDescribeResultSchema
           : invocation.data.operation === "update_config" ? selfUpdateConfigResultSchema
           : invocation.data.operation === "mcp_list" ? mcpListResultSchema
-          : invocation.data.operation === "mcp_tools" ? mcpToolsResultSchema : scheduleResultSchemas[invocation.data.operation];
+          : invocation.data.operation === "mcp_tools" ? mcpToolsResultSchema
+          : invocation.data.operation === 'send_dingtalk_message' || invocation.data.operation === 'dingtalk_message_status' ? dingTalkMessageResultSchema : scheduleResultSchemas[invocation.data.operation];
         const safe = resultSchema.safeParse(result);
         if (!safe.success) throw refusal("self_failed");
         return safe.data;

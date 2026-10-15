@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { DINGTALK_MESSAGE_OPERATIONS } from '../src/accounts/personal-tools/dingtalk-message-protocol.ts';
 import { inProcess } from "@aerie/agent-core";
 import { LinkError } from "../src/executor/link-protocol.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
@@ -7,7 +8,7 @@ import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID,
 const clientId = "voxloom:self-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS] }],
+  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: SELF_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
@@ -33,7 +34,7 @@ test("describe round-trips through the admitted run and a Runtime continuation",
     async invoke(runRef, operation, args) { calls.push({ runRef, operation, args }); return described; },
   });
   expect(provider.namespace).toBe("agent_self");
-  expect(Object.keys(provider.operations)).toEqual(["describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
+  expect(Object.keys(provider.operations)).toEqual([...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
 });

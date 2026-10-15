@@ -122,6 +122,7 @@ const deliveryRequest = z.strictObject({
     provider: z.enum(["dingtalk", "workbench"]).optional(), hostAccountId: TEXT.optional(), connectionId: TEXT.optional(),
     conversationId: TEXT.optional(), conversationKind: z.enum(["direct", "group"]).optional(), clientId: TEXT.optional(), corpId: TEXT.optional(), ingressRobotCode: TEXT.optional(),
     agentId: TEXT.optional(), agentRevision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    outcome: z.literal('task').optional(), userId: z.string().uuid().optional(), requestId: z.string().uuid().optional(),
     resultRobot: z.strictObject({ robotId: TEXT, bindingId: TEXT }).nullable().optional(),
   }),
 });
@@ -824,10 +825,11 @@ export class PrivateTaskParentLink {
           },
           intake: {
             subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId,
-            ...(delivery.dedupeKey === "registration_help:private" ? { provider: intake.provider, hostAccountId: intake.hostAccountId,
+            ...(delivery.dedupeKey === "registration_help:private" || delivery.dedupeKey.startsWith('dingtalk-send:') ? { provider: intake.provider, hostAccountId: intake.hostAccountId,
               connectionId: intake.connectionId, conversationId: intake.conversationId, conversationKind: intake.conversationKind,
               clientId: intake.sender.clientId, corpId: intake.sender.corpId,
               ...(typeof intake.ingressRobotCode === "string" ? { ingressRobotCode: intake.ingressRobotCode } : {}) } : {}),
+            ...(delivery.dedupeKey.startsWith('dingtalk-send:') ? { outcome: intake.outcome, userId: intake.userId, requestId: intake.requestId } : {}),
             ...(delivery.targetKind === "robot" ? { agentId: intake.agentId, agentRevision: intake.agentRevision, resultRobot: intake.resultRobot } : {}),
           },
         });

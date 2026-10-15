@@ -6,6 +6,8 @@ import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
  * single-user restriction of the first release lives only in the `admission` port.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { DINGTALK_MESSAGE_PREFIX, dingTalkMessageArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
+import { SelfExecutionError } from './self-protocol.ts';
 import type { AgentDefinition } from "../../domain.ts";
 import type { EnqueueDeliveryInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
@@ -1010,6 +1012,45 @@ export class ChannelTaskCoordinator {
   #ownIntake(userId: string, requestId: string): IntakeView | null {
     const intake = this.#p.ledger.findIntakeByRequest(requestId);
     return intake !== null && intake.userId === userId ? intake : null;
+  }
+
+  /** The trusted intake fixes the bot and organization. Model arguments can only select a staff recipient and body. */
+  sendDingTalkMessage(userId: string, requestId: string, input: DingTalkMessageArgs): DingTalkMessageResult {
+    const parsed = dingTalkMessageArgsSchema.safeParse(input);
+    if (!parsed.success) throw new SelfExecutionError('self_invalid_input');
+    const args = parsed.data;
+    const intake = this.#messageIntake(userId, requestId);
+    const deliveries = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId });
+    const key = `${DINGTALK_MESSAGE_PREFIX}${args.idempotency_key}`;
+    const existing = deliveries.find(row => row.dedupeKey === key);
+    if (existing) {
+      if (existing.recipient?.subjectId !== args.user_id || existing.bodyDigest !== createHash('sha256').update(args.text, 'utf8').digest('hex')) throw new SelfExecutionError('self_channel_conflict');
+      return this.#messageReceipt(existing);
+    }
+    if (this.#taintedResult(intake, deliveries)) throw new SelfExecutionError('self_channel_private_result');
+    if (deliveries.filter(row => row.dedupeKey.startsWith(DINGTALK_MESSAGE_PREFIX)).length >= 20) throw new SelfExecutionError('self_channel_limit');
+    const queued = this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId, dedupeKey: key, kind: 'notice', audience: 'public',
+      targetKind: 'direct', recipient: { subjectKind: 'staff', subjectId: args.user_id }, text: args.text });
+    this.#remember(queued.deliveryId, { provider: intake.provider, intakeId: intake.intakeId, userId, requestId, kind: 'notice' });
+    this.#step(userId, requestId, 'channel.robot_message_queued', '已将机器人单聊消息加入通道投递队列', { delivery_id: queued.deliveryId });
+    return this.dingTalkMessageStatus(userId, requestId, queued.deliveryId);
+  }
+
+  dingTalkMessageStatus(userId: string, requestId: string, deliveryId: string): DingTalkMessageResult {
+    const intake = this.#messageIntake(userId, requestId);
+    const row = this.#p.ledger.listDeliveries({ intakeId: intake.intakeId }).find(item => item.deliveryId === deliveryId && item.dedupeKey.startsWith(DINGTALK_MESSAGE_PREFIX));
+    if (!row) throw new SelfExecutionError('self_channel_unavailable');
+    return this.#messageReceipt(row);
+  }
+
+  #messageIntake(userId: string, requestId: string): IntakeView {
+    const intake = this.#ownIntake(userId, requestId);
+    if (!intake || intake.provider !== 'dingtalk' || intake.outcome !== 'task' || !intake.ingressRobotCode || intake.sender.subjectKind !== 'staff') throw new SelfExecutionError('self_channel_unavailable');
+    return intake;
+  }
+
+  #messageReceipt(row: DeliveryView): DingTalkMessageResult {
+    return { delivery_id: row.deliveryId, user_id: row.recipient!.subjectId, sender: 'channel_robot', status: row.state, error_code: row.errorCode };
   }
 
   /** True when the result was kept private: the group's own `result` delivery is only the safe status, or (before it exists) the session is tainted. */

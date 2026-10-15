@@ -3,12 +3,13 @@ import { z } from "zod";
 import { agentCreateObjectSchema } from "../../domain.ts";
 import { MCP_SERVER_ID_PATTERN } from "../../config/settings.ts";
 import { connectedAccountAwarenessSchema } from "./account-awareness.ts";
+import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, dingTalkMessageResultSchema, type DingTalkMessageOperation } from './dingtalk-message-protocol.ts';
 
 export const SCHEDULE_OPERATIONS = ["schedule_create", "schedule_list", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history"] as const;
 export type ScheduleOperation = (typeof SCHEDULE_OPERATIONS)[number];
 export const MCP_OPERATIONS = ["mcp_list", "mcp_tools"] as const;
 export type McpOperation = (typeof MCP_OPERATIONS)[number];
-export type SelfOperation = "describe" | "update_config" | ScheduleOperation | McpOperation;
+export type SelfOperation = "describe" | "update_config" | ScheduleOperation | McpOperation | DingTalkMessageOperation;
 export interface SelfExecutionPort {
   invoke(operation: SelfOperation, args: Record<string, unknown>, context: {
     signal: AbortSignal; deadlineAt: number | null;
@@ -16,6 +17,7 @@ export interface SelfExecutionPort {
 }
 
 export const SELF_ERROR_CODES = [
+  'self_channel_unavailable', 'self_channel_conflict', 'self_channel_limit', 'self_channel_private_result',
   "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable",
   "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
 ] as const;
@@ -56,6 +58,8 @@ export const scheduleRevisionArgsSchema = z.object({ schedule_id: scheduleId, ex
 export const scheduleHistoryArgsSchema = z.object({ schedule_id: scheduleId, limit: z.number().int().min(1).max(20).optional() }).strict();
 export const mcpToolsArgsSchema = z.object({ server_id: z.string().regex(MCP_SERVER_ID_PATTERN) }).strict();
 export const selfInvocationSchema = z.discriminatedUnion("operation", [
+  z.object({ operation: z.literal('send_dingtalk_message'), args: dingTalkMessageArgsSchema }).strict(),
+  z.object({ operation: z.literal('dingtalk_message_status'), args: dingTalkMessageStatusArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_create"), args: scheduleCreateArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_list"), args: z.object({}).strict() }).strict(),
   z.object({ operation: z.literal("schedule_update"), args: scheduleUpdateArgsSchema }).strict(),
@@ -135,7 +139,7 @@ export const scheduleResultSchemas = {
   schedule_create: scheduleCreateResultSchema, schedule_list: scheduleListResultSchema, schedule_update: scheduleStateResultSchema, schedule_pause: scheduleStateResultSchema,
   schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
 } as const;
-export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema]);
+export const selfResultSchema = z.union([selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, dingTalkMessageResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
 export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;

@@ -72,6 +72,7 @@ import { SelfApprovalError, SelfApprovals, type FrozenSelfChange } from "./self-
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
+import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, isSkillsPending, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-protocol.ts";
 import { A2aCallAdapter } from "./a2a-client.ts";
@@ -281,8 +282,10 @@ interface Tracked {
   sink: ParentEventSink | null;
 }
 
-/** The channel side that can queue an explicit publication; wired by the Console, never reachable from chat or model output. */
+/** Parent-owned channel ports. Console publication and the separately gated robot-message tool share the durable outbox. */
 export interface ChannelPublisherPort {
+  sendDingTalkMessage?(userId: string, requestId: string, input: DingTalkMessageArgs): DingTalkMessageResult;
+  dingTalkMessageStatus?(userId: string, requestId: string, deliveryId: string): DingTalkMessageResult;
   /** Persist visibility restrictions before protected content can enter the model context. */
   protectKnowledge?(userId: string, requestId: string): void;
   publishState(userId: string, requestId: string): { conversationKind: "direct" | "group"; tainted: boolean; targets: PersonalPublishStateView["targets"] } | null;
@@ -735,6 +738,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
   #implementedSelfOperations(): ReadonlySet<string> {
     const ops = new Set<string>(["describe", ...SCHEDULE_OPERATIONS]);
+    if (this.#channelPublisher?.sendDingTalkMessage && this.#channelPublisher?.dingTalkMessageStatus && !this.#rehearsal) for (const op of DINGTALK_MESSAGE_OPERATIONS) ops.add(op);
     if (this.#updateAgent !== undefined) ops.add("update_config");
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
@@ -1666,6 +1670,21 @@ export class PersonalToolsService implements PersonalHttpService {
           const execution = this.#execution;
           // A group-shared account run may only describe itself: nothing it does there may change the account's Agent, schedules or MCP servers.
           if (delegation !== null && operation !== "describe") throw new SelfExecutionError("self_unavailable");
+          if (operation === 'send_dingtalk_message' || operation === 'dingtalk_message_status') {
+            if (!(await usable()) || this.#rehearsal || live().source.provider !== 'dingtalk') throw new SelfExecutionError('self_channel_unavailable');
+            if (context.signal.aborted) throw new SelfExecutionError('self_cancelled');
+            if (context.deadlineAt !== null && context.deadlineAt <= Date.now()) throw new SelfExecutionError('self_timed_out');
+            if (operation === 'send_dingtalk_message') {
+              const parsed = dingTalkMessageArgsSchema.safeParse(args);
+              if (!parsed.success) throw new SelfExecutionError('self_invalid_input');
+              if (!this.#channelPublisher?.sendDingTalkMessage) throw new SelfExecutionError('self_channel_unavailable');
+              return this.#channelPublisher.sendDingTalkMessage(principalAccountId(tracked.authority), tracked.requestId, parsed.data);
+            }
+            const parsed = dingTalkMessageStatusArgsSchema.safeParse(args);
+            if (!parsed.success) throw new SelfExecutionError('self_invalid_input');
+            if (!this.#channelPublisher?.dingTalkMessageStatus) throw new SelfExecutionError('self_channel_unavailable');
+            return this.#channelPublisher.dingTalkMessageStatus(principalAccountId(tracked.authority), tracked.requestId, parsed.data.delivery_id);
+          }
           if (operation === "update_config") {
             // Every outcome leaves a keys-only receipt note: no values, no ids beyond the new revision.
             try {
