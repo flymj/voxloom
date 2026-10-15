@@ -46,7 +46,7 @@ function redact(text: string, secrets: readonly string[] = []): string {
     return safe;
 }
 function refused(reason: string): NativeCliOutcome { return { status: 'failed', stdout: '', stderr: '', returncode: null, truncated: false, reason }; }
-function validArgv(argv: readonly string[]) { return Array.isArray(argv) && argv.length > 0 && argv.length <= NATIVE_CLI_MAX_ARGV_COUNT && argv.every(a => typeof a === 'string' && !nativeCliArgTooLong(a) && !/[\x00-\x1f\x7f]/.test(a) && !NATIVE_CLI_FORBIDDEN_ARG.has(a.split('=', 1)[0]!)) && joinedArgvBytes(argv) <= NATIVE_CLI_MAX_JOINED_ARGV_BYTES; }
+function validArgv(argv: readonly string[]) { return Array.isArray(argv) && argv.length > 0 && argv.length <= NATIVE_CLI_MAX_ARGV_COUNT && argv.every(a => typeof a === 'string' && !nativeCliArgTooLong(a) && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(a) && !NATIVE_CLI_FORBIDDEN_ARG.has(a.split('=', 1)[0]!)) && joinedArgvBytes(argv) <= NATIVE_CLI_MAX_JOINED_ARGV_BYTES; }
 /** Legacy transport facade. Alias selection and command semantics come from package manifests. */
 export function createNativeCliHost(options: NativeCliHostOptions): {
     execute(input: NativeCliExecInput): Promise<NativeCliOutcome>;

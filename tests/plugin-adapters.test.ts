@@ -49,6 +49,17 @@ async function commandFixture(body: string, hostOverride?: PersonalProcessHost) 
     return { root, store, user, pkg, registry, host, request, claim, runScope, close: async () => { await host.shutdown(); store.close(); removeBuiltinFixture(root); } };
 }
 const returned = "return {prepared,deadlineAt:ctx.deadline,cleanup(){},credentialMasks:[]};";
+test('plugin host launches a multiline body as a single literal argument', async () => {
+    const f = await commandFixture(returned);
+    try {
+        const body = '雪君你好\n1. 注册\r\n2. 绑定\n\t完整指南';
+        const launch = await f.host.prepare({ ...f.request, argv: ['chat', '--markdown', body] });
+        expect(launch.prepared.command.slice(1)).toEqual(['chat', '--markdown', body]);
+        const result = await f.host.runPrepared(launch, () => f.store.armExec(f.claim, f.request.generation, f.runScope));
+        expect(result).toMatchObject({ stdout: 'ok', returncode: 0, cleanup: 'confirmed' });
+        f.store.releaseClaim(f.claim);
+    } finally { await f.close(); }
+});
 for (const [name, body] of [['copied', 'return {prepared:{...prepared},deadlineAt:ctx.deadline,cleanup(){},credentialMasks:[]};'], ['altered', "prepared.command[0]='/bin/echo';" + returned]] as const)
     test(`host rejects ${name} plans before arming`, async () => { const f = await commandFixture(body); try {
         await expect(f.host.prepare(f.request)).rejects.toThrow('plugin_launch_plan_invalid');

@@ -41,7 +41,7 @@ function invalid(): never { throw new Error("Invalid DWS launch request"); }
 
 export function buildDwsLaunch(input: DwsLaunchInput): DwsLaunch {
   if (!input || (input.mode !== "unsandboxed" && input.mode !== "sandboxed")) invalid();
-  if (!Array.isArray(input.argv) || input.argv.length > 256 || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x1f\x7f]/.test(arg))) invalid();
+  if (!Array.isArray(input.argv) || input.argv.length > 256 || input.argv.some((arg) => typeof arg !== "string" || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(arg))) invalid();
   if (typeof input.deadline !== "number" || !Number.isFinite(input.deadline)) invalid();
   // Validates the layout, owner/mode and symlinks, and yields the fixed DWS_* values.
   const dws = preparePersonalProviderEnvironment({ executable: "dws", version: "1.0.62", authRoot: input.dir });

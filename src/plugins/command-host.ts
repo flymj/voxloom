@@ -78,7 +78,7 @@ interface PrivateLaunch {
     intent?: PersonalProcessIntent;
     result?: PersonalProcessOutcome;
 }
-function validArgv(argv: readonly string[]) { if (!Array.isArray(argv) || argv.length > NATIVE_CLI_MAX_ARGV_COUNT || argv.some(a => typeof a !== 'string' || nativeCliArgTooLong(a) || /[\x00-\x1f\x7f]/.test(a)) || joinedArgvBytes(argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES)
+function validArgv(argv: readonly string[]) { if (!Array.isArray(argv) || argv.length > NATIVE_CLI_MAX_ARGV_COUNT || argv.some(a => typeof a !== 'string' || nativeCliArgTooLong(a) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(a)) || joinedArgvBytes(argv) > NATIVE_CLI_MAX_JOINED_ARGV_BYTES)
     throw Error('native_cli_arg_forbidden'); }
 /** Operator configuration only; never inherit an ambient proxy or proxy local OAuth callbacks. */
 export function pluginProxyEnvironment(pluginId: string, env: Record<string, string | undefined> = process.env): Record<string, string> {
