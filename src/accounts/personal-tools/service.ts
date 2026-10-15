@@ -510,6 +510,8 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
 /** The descendant (agent_call child) behind a running task's aggregated attention, as a channel needs it. */
 /** The pending write-tier MCP confirmation a channel must put in front of the requester (owner-private; includes the reply code). */
 export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number }
+/** The pending self-change approval (Agent config / skills) a channel puts in front of the owner; owner-private, includes the reply code. */
+export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills"; summary: string; code: string; expiresAt: number; minutes: number }
 export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
 
 export class PersonalToolsService implements PersonalHttpService {
@@ -1196,7 +1198,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** What a channel needs to tell the sender: status, the latest stop reason, the question and the result text. Nothing else. */
-  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null; mcpConfirmation?: ChannelMcpConfirmation | null }> {
+  async channelTaskOutcome(userId: string, taskId: string): Promise<{ status: PersonalTaskView["status"]; reason: string | null; question: string | null; resultText: string | null; usedPersonalData: boolean; finishedFinal: "completed" | "failed" | "cancelled" | null; child: ChannelChildAttention | null; mcpConfirmation?: ChannelMcpConfirmation | null; selfConfirmation?: ChannelSelfConfirmation | null }> {
     const view = this.#view(userId, taskId, false);
     // Durable: true as soon as the first operation was released, whatever the task's fate afterwards.
     const usedPersonalData = guarded(() => this.#store.countReleasedOperations(userId, taskId)) > 0;
@@ -1232,7 +1234,12 @@ export class PersonalToolsService implements PersonalHttpService {
       approvalId: pendingMcp.approvalId, serverId: pendingMcp.serverId, tool: pendingMcp.tool, argsSummary: pendingMcp.argsSummary, code: pendingMcp.code,
       agentName: pendingMcp.agentName, minutes: Math.max(1, Math.floor(this.#mcpApprovals.ttlMs / 60_000)),
     };
-    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal, child, mcpConfirmation };
+    const pendingSelf = view.status === "waiting_for_approval" && pendingMcp === null ? this.#selfApprovals.firstPending(userId, taskId) : null;
+    const selfConfirmation: ChannelSelfConfirmation | null = pendingSelf === null ? null : {
+      approvalId: pendingSelf.approvalId, kind: pendingSelf.kind, summary: pendingSelf.summary, code: pendingSelf.code, expiresAt: pendingSelf.expiresAt,
+      minutes: Math.max(1, Math.ceil((pendingSelf.expiresAt - Date.now()) / 60_000)),
+    };
+    return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? null, usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation };
   }
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
@@ -2613,6 +2620,21 @@ export class PersonalToolsService implements PersonalHttpService {
     if (view === null) return false;
     this.#note({ userId, requestId: taskId }, decision === "approve" ? "approval.approved" : "approval.rejected", decision === "approve" ? "你在对话中批准了一项写操作" : "你在对话中拒绝了一项写操作", { approval: view.approvalId }, decision === "approve" ? "info" : "warn");
     return true;
+  }
+
+  /**
+   * The requester's channel reply 「确认 CODE」/「取消 CODE」 for a pending self-change approval of this task. Same decision path as the
+   * Console (CAS on the approval's current revision, owner only). "unknown" when nothing matches or the decision is refused.
+   */
+  async decideSelfConfirmation(userId: string, taskId: string, code: string, decision: "approve" | "reject"): Promise<"applied" | "rejected" | "stale" | "failed" | "unknown"> {
+    try { guarded(() => this.#store.readRequest(userId, taskId)); } catch { return "unknown"; }
+    const live = this.#tracked.get(taskId);
+    if (!live || live.final !== null) return "unknown";
+    const found = this.#selfApprovals.findPendingByCode(userId, taskId, code);
+    if (found === null) return "unknown";
+    try { await this.#decideSelfApproval(userId, taskId, found.approvalId, found.revision, decision); } catch { return "unknown"; }
+    const state = this.#selfApprovals.stateOf(found.approvalId);
+    return state === "applied" || state === "rejected" || state === "stale" || state === "failed" ? state : "unknown";
   }
 
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {

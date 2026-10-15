@@ -86,3 +86,19 @@ test("Git source stops oversized repository downloads and removes the temporary 
     expect(repository).not.toBe(""); expect(existsSync(repository)).toBe(false);
   } finally { f.close(); }
 });
+
+test("the Agent's own working directory is a local source; another Agent's home stays refused", async () => {
+  const f = fixture();
+  try {
+    const resolver = createAgentSkillSourceResolver(f.paths);
+    const other = "22222222-2222-4222-8222-222222222222";
+    const mine = join(f.paths.agentHomesDir, subjectId, "clone", "skill"); mkdirSync(mine, { recursive: true });
+    writeFileSync(join(mine, "SKILL.md"), "---\nname: mine\ndescription: mine\n---\nBody\n");
+    const theirs = join(f.paths.agentHomesDir, other, "skill"); mkdirSync(theirs, { recursive: true });
+    const base = { subjectId, signal: new AbortController().signal };
+    const result = await resolver.resolve({ ...base, source: mine });
+    expect(result.provenance).toEqual({ kind: "local", source: mine });
+    await expect(resolver.resolve({ ...base, source: theirs })).rejects.toThrow("private");
+    await expect(resolver.resolve({ ...base, source: join(f.paths.agentHomesDir, subjectId, "clone", "..", "..", other, "skill") })).rejects.toThrow("private");
+  } finally { f.close(); }
+});

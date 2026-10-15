@@ -26,6 +26,7 @@ export async function hostSkillsRoute(input: {
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     if (error instanceof z.ZodError) return { status: 400, body: { code: "invalid_request", message: "Invalid host skills request." } };
+    if (/^skill_source_denied:/u.test(message)) return { status: 400, body: { code: "skill_source_denied", message: "That Skill source is not allowed." } };
     if (/mutation is stale/u.test(message)) return { status: 409, body: { code: "revision_conflict", message: "This Agent changed. Refresh and review before applying again." } };
     if (/does not exist/u.test(message)) return { status: 404, body: { code: "not_found", message: "Not found." } };
     if (/already installed/u.test(message)) return { status: 400, body: { code: "skill_exists", message: "That Skill is already installed; pass force to replace it." } };

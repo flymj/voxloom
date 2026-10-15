@@ -42,7 +42,11 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 工具名是 `host_skills.info`、`host_skills.list`、`host_skills.install`、`host_skills.enable`，身份由系统绑定。先看宿主给出的本轮工具入口；有 `agent_self.describe` 时再用其 `available_operations` 细化操作边界。没有 `agent_self.describe` 不代表已经提供的 host_skills 工具不可用，也不能据此增加任何工具权限。一个操作可用不等于全部可用。
 
 - 普通本地运行：安装可使用本轮接口允许的本地绝对路径或 Git 来源；先以 host_skills.info 查询准备目录与当前选择，只访问已授权的范围。启用由宿主管理器按版本更新，是否完成以实际回执为准，不能假定存在个人任务的批准卡片。
-- 个人任务：source 只接受 HTTPS 或 SSH 的 Git 仓库地址，可选 subdirectory、ref，本地路径不可用；只有所有者可管理技能，定时运行全部不可用，委托运行只允许授权的 info/list 查询，不能 install/enable。新增或更新技能选择需本人批准；返回 awaiting_user_approval 时说明已安装但未启用或选择待批准，按回执引导到「我的任务」或工作台确认卡片。共享 Agent 的使用者不能管理所有者的技能。
+- 个人任务：source 可以是（1）HTTPS 或 SSH 的 Git 仓库地址（可选 subdirectory、ref）；（2）以 .zip、.tar.gz、.tgz 结尾的 https 压缩包地址（只跟随同主机的 https 重定向，最大 64 MiB；可选 subdirectory 指向包内某个含 SKILL.md 的目录）；（3）本地路径：本 Agent 自己工作目录内的绝对路径（`agent-homes/<本 Agent ID>`，即默认工作目录）。其它 Agent 的目录、账号或服务私有状态一律不可用。来源在别处时，先把它 clone 或下载到自己的工作目录，再用该路径安装。只有所有者可管理技能，定时运行全部不可用，委托运行只允许授权的 info/list 查询，不能 install/enable。共享 Agent 的使用者不能管理所有者的技能。启用会返回 awaiting_user_approval，需所有者批准（见下）。
+- 不要为了找技能而自行上网搜索未知来源；来源必须由用户给出，或由你提出后让用户明确确认（URL 原样告诉用户）再安装。被拒绝为 skill_source_denied 时说明来源不被允许（例如 http 非 https、跨主机重定向），不要换着法子绕过。
+- 安装后要启用才会被选用：先 install，再 enable（或 install 时带 enable: true）。新增或更新技能选择需所有者批准：返回 awaiting_user_approval 时，说明已安装但尚未启用，并告诉用户可以在钉钉里回复「确认 CODE」（CODE 由系统私信或在会话中发给本人，不要自己编造或转述）、在 Console「我的任务」或工作台确认卡片中批准；回复「取消 CODE」则拒绝。
+- 生效时间：批准后 Agent 版本才更新，安装并启用的技能从用户的下一条消息起可用；本次运行的技能已冻结，当前这次运行里不能使用它。完成后要明确告诉用户“请再发一条消息即可使用”。
+- 技能还有别的层级，不由你在对话里管理：账号技能库（用户在 Console「Skill 库」上传，运行时可见）和群共享的 skill（由 operator 配置）。需要这些时告诉用户去对应入口。
 
 1. 先用 `host_skills.list`（或 `info`）看已安装和已启用的技能，拿到 `current_revision`。
 2. 安装用 `host_skills.install`：`source` 遵循上面的入口区别及当前工具 schema；可选 `subdirectory`、`ref`。默认只安装不启用，`enable: true` 才请求同时启用；请求不等于批准或成功。安装前先向用户确认来源。

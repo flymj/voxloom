@@ -9,6 +9,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { AgentChangeItem } from "../../admin/agent-change.ts";
+import { newMcpConfirmationCode, normalizeMcpConfirmationCode } from "./mcp-approvals.ts";
 
 export const SELF_APPROVAL_TTL_MS = 600_000;
 const PER_TASK_MAX = 20;
@@ -46,8 +47,14 @@ export interface FrozenSelfChange {
   expectedRevision: number;
   patch: Record<string, unknown>;
   items: AgentChangeItem[];
+  /** True when this change also installed a skill package in the same call (wording of the DingTalk confirmation only). */
+  installed?: boolean;
 }
+/** What a channel shows the requester for a pending approval. Owner-private: carries the reply code, never part of a view. */
+export interface SelfApprovalConfirmation { approvalId: string; kind: SelfApprovalKind; summary: string; code: string; revision: number; expiresAt: number }
 interface Record_ extends SelfApprovalView {
+  code: string;
+  summary: string;
   userId: string;
   ownerAccountId: string;
   agentId: string;
@@ -104,6 +111,17 @@ export function renderChangeItems(items: readonly AgentChangeItem[]): SelfApprov
   });
 }
 
+/** Host wording of what the owner is asked to allow; skill names come from the classifier keys, never from model text. */
+function summarize(change: FrozenSelfChange, items: readonly SelfApprovalItemView[]): string {
+  if (change.kind === "agent_skills") {
+    const names = items.filter(item => item.field === "skills" && (item.action === "add" || item.action === "change"))
+      .map(item => item.label.replace(/^[^：]*：/u, "")).slice(0, 5);
+    const list = names.length === 0 ? "技能" : names.join("、");
+    return `${change.installed === true ? "安装并启用" : "启用"} skill ${list}`;
+  }
+  return "修改配置";
+}
+
 export class SelfApprovals {
   readonly #records = new Map<string, Record_>();
   readonly #now: () => number;
@@ -122,9 +140,13 @@ export class SelfApprovals {
     const mine = [...this.#records.values()].filter(record => record.requestId === input.requestId);
     if (mine.length >= PER_TASK_MAX) this.#drop(mine[0]!.approvalId);
     if (this.#records.size >= TOTAL_MAX) this.#drop(this.#records.keys().next().value!);
+    let code = newMcpConfirmationCode();
+    while ([...this.#records.values()].some(record => record.requestId === input.requestId && record.state === "pending" && record.code === code)) code = newMcpConfirmationCode();
+    const items = renderChangeItems(input.change.items);
     const record: Record_ = {
+      code, summary: summarize(input.change, items),
       approvalId: randomUUID(), requestId: input.requestId, kind: input.change.kind, state: "pending", revision: 1,
-      agentRevision: input.change.expectedRevision, items: renderChangeItems(input.change.items), createdAt: time, expiresAt: time + SELF_APPROVAL_TTL_MS, outcome: null,
+      agentRevision: input.change.expectedRevision, items, createdAt: time, expiresAt: time + SELF_APPROVAL_TTL_MS, outcome: null,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: structuredClone(input.change.patch), confirmKeys,
     };
     this.#records.set(record.approvalId, record);
@@ -142,6 +164,32 @@ export class SelfApprovals {
     return [...this.#records.values()].filter(record => record.userId === userId && record.requestId === requestId)
       .map(record => { this.#expire(record, time); return this.#view(record); });
   }
+
+  /** The oldest still-pending approval of this task, with the code the requester quotes in the conversation. */
+  firstPending(userId: string, requestId: string): SelfApprovalConfirmation | null {
+    const time = this.#now();
+    for (const record of this.#records.values()) {
+      if (record.userId !== userId || record.requestId !== requestId) continue;
+      this.#expire(record, time);
+      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt };
+    }
+    return null;
+  }
+
+  /** Matches a conversation reply to a pending approval of this user's task by code; null when none has it. */
+  findPendingByCode(userId: string, requestId: string, code: string): SelfApprovalConfirmation | null {
+    const normalized = normalizeMcpConfirmationCode(code);
+    if (normalized === null) return null;
+    const time = this.#now();
+    for (const record of this.#records.values()) {
+      if (record.userId !== userId || record.requestId !== requestId || record.code !== normalized) continue;
+      this.#expire(record, time);
+      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt };
+    }
+    return null;
+  }
+
+  stateOf(approvalId: string): SelfApprovalState | null { return this.#records.get(approvalId)?.state ?? null; }
 
   hasPending(requestId: string): boolean {
     const time = this.#now();

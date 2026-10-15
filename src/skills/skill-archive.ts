@@ -90,10 +90,19 @@ class Collector {
   }
 }
 
-function writeOut(collector: Collector, outputDir: string): void {
+function writeOut(collector: Collector, outputDir: string, subdirectory = ""): void {
   const files = collector.files;
   let strip = "";
-  if (!files.has("SKILL.md")) {
+  if (subdirectory !== "") {
+    // `subdirectory` is relative to the archive root, or to its single top-level directory (the usual repository-archive layout).
+    const tops = new Set<string>();
+    for (const path of files.keys()) if (!path.startsWith("__MACOSX/")) tops.add(path.split("/")[0]!);
+    const candidates = [`${subdirectory}/`, ...(tops.size === 1 ? [`${[...tops][0]!}/${subdirectory}/`] : [])];
+    const found = candidates.find(prefix => files.has(`${prefix}SKILL.md`));
+    if (found === undefined) refuse(`Archive subdirectory must contain SKILL.md: ${subdirectory}`);
+    strip = found!;
+    for (const path of [...files.keys()]) if (!path.startsWith(strip)) files.delete(path);
+  } else if (!files.has("SKILL.md")) {
     const tops = new Set<string>();
     for (const path of [...files.keys(), ...collector.directories]) {
       if (path.startsWith("__MACOSX/") || path === "__MACOSX") continue;
@@ -334,7 +343,7 @@ export function skillArchiveKind(file: string): SkillArchiveKind | null {
  * Extract a .zip, .tar.gz/.tgz or bare SKILL.md into `stagingDir` (created, must not hold other content)
  * and return the directory holding SKILL.md, ready for the normal store install path.
  */
-export function extractSkillArchive(file: string, stagingDir: string): string {
+export function extractSkillArchive(file: string, stagingDir: string, options: { subdirectory?: string } = {}): string {
   const kind = skillArchiveKind(file);
   if (kind === null) refuse("Archive must be a .zip, .tar.gz, .tgz or SKILL.md file");
   let size: number;
@@ -353,6 +362,6 @@ export function extractSkillArchive(file: string, stagingDir: string): string {
     if (buffer.length < 2 || buffer[0] !== 0x1f || buffer[1] !== 0x8b) refuse("Not a gzip archive");
     readTarGz(buffer, collector);
   }
-  writeOut(collector, stagingDir);
+  writeOut(collector, stagingDir, kind === "skill_md" ? "" : options.subdirectory ?? "");
   return stagingDir;
 }
