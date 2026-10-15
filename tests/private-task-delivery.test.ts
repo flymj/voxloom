@@ -231,7 +231,7 @@ test("private replies use the channel's finalized presentation port with a stabl
   });
   await send(delivery, f.ledger.getIntake(id)!);
   await send(delivery, f.ledger.getIntake(id)!);
-  expect(calls[0]!.presentation).toMatchObject({ kind: "text", text: "private answer", title: "任务已完成" });
+  expect(calls[0]!.presentation).toMatchObject({ kind: "text", text: "private answer", title: "本轮运行已结束" });
   expect(calls[0]!.target.senderId).toBe("staff-1");
   expect(calls[0]!.idempotencyKey).toBe(calls[1]!.idempotencyKey);
 });

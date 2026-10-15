@@ -13,6 +13,7 @@ import { PersonalControlStore } from "../src/accounts/personal-tools/control-sto
 import { PersonalControlError } from "../src/accounts/personal-tools/control-validation.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import type { TaskDelegation } from "../src/accounts/personal-tools/team-snapshot.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
@@ -95,15 +96,37 @@ const delegation = (over: Partial<TaskDelegation> = {}): TaskDelegation => ({
   kind: "account_share", installationId: "inst-1", pluginIds: ["example"],
   requester: { subjectKind: "staff", subjectId: "staff-id1-9f3a", displayName: "Ada" }, ...over,
 });
-const admit = (w: World, extra: { delegation?: TaskDelegation; messageId?: string } = {}) => w.service.admitChannelTask(X, {
+const admit = (w: World, extra: { delegation?: TaskDelegation; messageId?: string; installation?: { installationId: string; hostAccountId: string } } = {}) => w.service.admitChannelTask(X, {
   source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: extra.messageId ?? randomUUID() },
   agent: { ownerAccountId: w.owner, agentId: w.agent.agentId, revision: w.agent.revision },
   input: "do the thing", policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(),
   ...(extra.delegation === undefined ? {} : { delegation: extra.delegation }),
+  ...(extra.installation === undefined ? {} : { installation: extra.installation }),
 });
 const waitDispatch = async (w: World, count: number) => { await until(() => w.dispatches.length >= count); return w.dispatches[count - 1]!; };
 
 describe("a delegated run through the service", () => {
+  for (const globalWeb of [false, true]) for (const groupWeb of [false, true]) {
+    test(`shared web requires deployment and group settings (${globalWeb}/${groupWeb})`, async () => {
+      const w = await world();
+      writeSettings(resolvePaths(w.root), { webAccessEnabled: globalWeb });
+      w.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+      w.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
+      let binding = w.registry.bindGroup("c1", "g1", w.agent.agentId, null);
+      binding = w.registry.setInstallationGroupSharing(binding.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, binding.revision, "operator");
+      binding = w.registry.setInstallationWebAccess(binding.installationId, groupWeb, binding.revision);
+      await admit(w, { delegation: delegation({ installationId: binding.installationId, pluginIds: ["a1"] }), installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+      const run = await waitDispatch(w, 1);
+      expect(run.input.webAccessEnabled).toBe(globalWeb && groupWeb);
+      expect((run.personal!.policyInput as { allowedActionIds: string[] }).allowedActionIds).toContain("a1.ci.run.get");
+    });
+  }
+  test("shared web without a trusted installation remains off", async () => {
+    const w = await world();
+    writeSettings(resolvePaths(w.root), { webAccessEnabled: true });
+    await admit(w, { delegation: delegation() });
+    expect((await waitDispatch(w, 1)).input.webAccessEnabled).toBe(false);
+  });
   test("it gets no MCP, knowledge, machines or agent_call, and only the selected plugins' read actions", async () => {
     const w = await world();
     const control = await admit(w);
@@ -154,6 +177,8 @@ describe("a delegated run through the service", () => {
     await admit(w, { delegation: delegation({ pluginIds: ["example", "other"] }) });
     const run = await waitDispatch(w, 1);
     const section = (run.input.instructions as string[]).find(text => text.startsWith("本轮账号与服务"))!;
+    expect(section).toContain("不要要求群成员注册");
+    expect(section).toContain("网页访问");
     expect(section).toContain("本轮以共享账号 Xavier 的身份运行，发起人是 Ada；只可使用共享插件 example、other；结果公开在本群。");
     expect(section).not.toContain(SHARED_AGENT_SENTENCE);
     await admit(w);

@@ -1,3 +1,5 @@
+import { tenantRegistryFile } from "../../chat/directory.ts";
+import { Registry } from "../../storage/registry.ts";
 import { groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallContext, type GroupSkillInstallScope } from "../../skills/group-skill-install.ts";
 import { pluginAwareness, type PluginAwareness } from "../../skills/plugin-skills.ts";
 import type { RunPluginSnapshot } from "./plugin-snapshots.ts";
@@ -738,7 +740,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #delegationSentence(userId: string, delegation: TaskDelegation): string {
     const account = this.#ownerDisplayName?.(userId) ?? userId;
     const requester = delegation.requester.displayName.trim() === "" ? `成员 ${delegation.requester.subjectId.slice(-4)}` : delegation.requester.displayName;
-    return `本轮以共享账号 ${account} 的身份运行，发起人是 ${requester}；只可使用共享插件 ${delegation.pluginIds.join("、")}；结果公开在本群。`;
+    return `本轮以共享账号 ${account} 的身份运行，发起人是 ${requester}；只可使用共享插件 ${delegation.pluginIds.join("、")}；结果公开在本群。网页访问按本轮实际提供的联网工具执行，不因群成员未绑定账号而禁用。需要查阅 CI 日志时，先检查并使用已共享的 a1 能力和实际工具回执；不能仅凭链接格式断言无法读取。不要要求群成员注册、绑定个人账号或安装个人插件来使用本群已共享的能力。若共享能力不可用，明确说明共享账号未连接、未共享、权限不足或实际访问失败；无法确认时先检查，不猜测。`;
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
   #implementedSelfOperations(): ReadonlySet<string> {
@@ -1365,7 +1367,24 @@ export class PersonalToolsService implements PersonalHttpService {
       if (tracked.authority.delegation !== null) {
         // A group-shared account run gets neither the Agent's knowledge bases nor its MCP servers: those are the Agent owner's, not the shared account's.
         const { knowloomKbs: _kbs, mcpServers: _mcp, ...withoutShared } = input;
-        input = withoutShared as GenericRunInput;
+        // The shared owner identity does not bypass the conversation's web switch.
+        // Resolve only the coordinator's trusted installation, never model input.
+        let groupWeb = false;
+        let registry: Registry | null = null;
+        try {
+          const ref = options?.installation;
+          const file = ref === undefined ? null : tenantRegistryFile(execution.paths, ref.hostAccountId);
+          if (ref?.installationId === tracked.authority.delegation.installationId && file !== null) {
+            registry = Registry.openReadOnly(file);
+            const binding = registry?.getInstallation(ref.installationId);
+            groupWeb = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
+              && binding.groupShareMode === "account" && binding.shareSourceAccountId === principalAccountId(tracked.authority)
+              && binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId
+              && binding.webAccessEnabled;
+          }
+        } catch { /* An unavailable binding grants no network access. */ }
+        finally { registry?.close(); }
+        input = { ...withoutShared, webAccessEnabled: input.webAccessEnabled === true && groupWeb } as GenericRunInput;
       }
       input = this.#withSharedSkills(input, request, options?.installation, tracked.authority);
       const group = this.#skillSharing?.groupInstallation?.(request) ?? null;

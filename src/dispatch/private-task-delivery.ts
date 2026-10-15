@@ -308,7 +308,7 @@ export function createChannelDeliverySend(
     if (channels.sendFinalized !== undefined) {
       await channels.sendFinalized({ target, idempotencyKey: `private-task:${delivery.deliveryId}`,
         replyToMessageId: target.inboundTransportEventId,
-        presentation: { kind: "text", format: "text", text: delivery.text, title: delivery.kind === "result" ? "任务已完成"
+        presentation: { kind: "text", format: "text", text: delivery.text, title: delivery.kind === "result" ? "本轮运行已结束"
           : delivery.kind === "failure" ? (delivery.text.startsWith("任务已取消。") ? "任务已取消" : "任务未完成")
           : delivery.kind === "question" ? "等待回复"
           : delivery.kind === "approval_needed" ? "等待确认"

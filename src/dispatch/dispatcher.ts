@@ -751,6 +751,16 @@ export class Dispatcher {
       const trustedChannel = channelConversation && this.#trustedChannelIngress(event, installation, channelAgent);
       const intentWorkspace = trustedChannel ? this.#workspaces?.open(installation) : undefined;
       const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
+      // Account sharing selects the execution identity for every group request.
+      // Classification must not divert public URLs or CI reads into a tool-free
+      // or host-owned answer before the coordinator validates the shared owner.
+      if (trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "account") {
+        if (capabilitySourceOf(installation) === null) {
+          throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
+        }
+        await this.#handlePrivateTaskInbox(inbox, installation, channelAgent!, now);
+        return;
+      }
       // Identity and available authority precede intent. Read-only requests may still need personal plugins.
       const senderProbe = trustedChannel ? decidePrivateTaskIntake({
         event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
@@ -1525,7 +1535,7 @@ export class Dispatcher {
                     : { attachments: foregroundAttachments }),
                   ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
                   knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
-                  webAccessEnabled: chatPushIntent === null && sharedRun === null ? installation.webAccessEnabled : false,
+                  webAccessEnabled: chatPushIntent === null ? installation.webAccessEnabled : false,
                   ...(sharedRun === null ? {} : { externalMcp: sharedRun.grant }),
                   ...(foreground.memory === null ? {} : { memory: foreground.memory }),
                   ...(foreground.epoch === null || workspace === undefined ? {} : {
