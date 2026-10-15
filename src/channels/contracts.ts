@@ -78,6 +78,8 @@ export interface StreamUpdate {
   full: boolean;
   final: boolean;
   error: boolean;
+  /** Business failure, independent of the transport flag that may hide the body. */
+  terminalStatus?: "failed";
   generationMeta?: string;
   attachments?: readonly string[];
 }

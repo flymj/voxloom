@@ -1,3 +1,4 @@
+import type { ChannelGuestAnswer } from "./channel-guest.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 /**
  * Console-process side of the channel ledger: turns queued intake (what a DingTalk sender asked an installed Agent) into
@@ -118,7 +119,7 @@ export interface ChannelTaskCoordinatorPorts {
   streaming?: ChannelStreamingPorts;
   personalRunEventStreaming?: () => boolean;
   /** Completion-only Q&A with host-scoped conversation knowledge. It MUST expose no execution tools. */
-  guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[]; senderContext?: { bound: true; taskDenialReason: string } }) => Promise<{ answer: string; authenticationRequired: boolean }>;
+  guestAnswer?: (input: { intake: IntakeView; agent: AgentDefinition; text: string; images?: readonly RuntimeImageAttachment[]; senderContext?: { bound: true; taskDenialReason: string } }) => Promise<ChannelGuestAnswer>;
   /** Operator-configured reachable Console origin, never a value from the incoming message. */
   consoleOrigin?: string;
   owner?: string;
@@ -358,7 +359,7 @@ export class ChannelTaskCoordinator {
       if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
       const answer = await this.#p.guestAnswer({ intake, agent, text, ...(images?.length ? { images } : {}) });
       if (answer.authenticationRequired) return this.#park(intake, answer.answer);
-      return this.#guestReply(intake, answer.answer);
+      return this.#guestReply(intake, answer);
     }
     return this.#proceed(intake, ownAuthority(intake.sender, who.userId), text, intake.expiresAt !== null, images);
   }
@@ -379,10 +380,12 @@ export class ChannelTaskCoordinator {
     return this.#proceed(intake, sharedAuthority(intake.sender, resolved.accountId, delegation), text, false, images);
   }
 
-  #guestReply(intake: IntakeView, answer: string): void {
-    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId, { outcome: "reply", reason: "guest_answer" }, answer.trim() === "" ? [] : [
-      { dedupeKey: "guest_answer", kind: "result", audience: "conversation", targetKind: "conversation", text: answer },
-    ]);
+  #guestReply(intake: IntakeView, answer: ChannelGuestAnswer): void {
+    const failed = answer.failureReason !== undefined;
+    this.#p.ledger.settleIntakeWithDeliveries(this.#owner, intake.intakeId,
+      { outcome: failed ? "rejected" : "reply", reason: answer.failureReason ?? "guest_answer" }, answer.answer.trim() === "" ? [] : [
+        { dedupeKey: "guest_answer", kind: failed ? "failure" : "result", audience: "conversation", targetKind: "conversation", text: answer.answer },
+      ]);
   }
 
   /** The private chat's default Agent is not the owner of a group task's clarification. */
@@ -430,7 +433,7 @@ export class ChannelTaskCoordinator {
         if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
         if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
         const answer = await this.#p.guestAnswer({ intake, agent, text, senderContext: { bound: true, taskDenialReason: gate.reason }, ...(images?.length ? { images } : {}) });
-        if (!answer.authenticationRequired) return this.#guestReply(intake, answer.answer);
+        if (!answer.authenticationRequired) return this.#guestReply(intake, answer);
       }
       return this.#reject(intake, gate.reason);
     }

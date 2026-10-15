@@ -24,7 +24,7 @@ test("shared tools add one rule and shared_tools; without them prompt and messag
   expect(seen[1]).toEqual(seen[0]!);
   expect(seen[0]!.message).toBe(JSON.stringify({ request: input.message, recent_conversation: null }));
   expect(seen[0]!.systemPrompt).not.toContain("shared_tools");
-  const rule = "本群另有群所有者共享的工具（shared_tools，access 为 read 或 write）；能用 shared_tools 完成的请求（只读，或需发起人确认的写操作）属于 public_read；明确要求用本人账号、或超出这些工具的写入/执行请求仍是 personal_operation；shared_tools 只用于判断意图，不授予权限。";
+  const rule = "本群另有群所有者配置的共享工具（shared_tools，access 为 read 或 write，配置不代表当前可用）；能用 shared_tools 完成的请求（只读，或需发起人确认的写操作）属于 shared_operation；明确要求用本人账号、或超出这些工具的写入/执行请求仍是 personal_operation；shared_tools 只用于判断意图，不授予权限。";
   expect(seen[2]!.systemPrompt.split("\n")).toContain(rule);
   expect(seen[2]!.systemPrompt.replace(`${rule}\n`, "")).toBe(seen[0]!.systemPrompt);
   expect(JSON.parse(seen[2]!.message)).toEqual({ request: input.message, recent_conversation: null, shared_tools: sharedTools });
@@ -33,16 +33,15 @@ test("missing classifier never grants a public route", async () => {
   expect(await isPublicReadIntent({}, input)).toBe(false);
 });
 
-test.each(['{"needs_personal_capability":true}', '{"needs_personal_capability":false}', '{}', 'not json', '{"needs_personal_capability":true,"user_id":"forged"}'])("capability recovery accepts only a strict routing signal: %s", async result => {
-  const { needsPersonalCapability } = await import("../src/dispatch/channel-intent.ts");
-  expect(await needsPersonalCapability({ completePrompt: async request => {
-    expect(request.requestId).toBe("voxloom:channel-capability:inbox");
-    expect(JSON.parse(request.message)).toMatchObject({ request: input.message, bound: true });
-    return result;
-  } }, { inboxId: "inbox", modelId: "model", message: input.message, answer: "需要个人Code能力", bound: true })).toBe(result === '{"needs_personal_capability":true}');
+test("shared operation is accepted only when the host supplies shared tools", async () => {
+  const runtime = { completePrompt: async () => '{"intent":"shared_operation"}' };
+  expect(await isPublicReadIntent(runtime, input)).toBe(false);
+  expect(await isPublicReadIntent(runtime, { ...input, sharedTools: [{ server: "crm", tools: [{ name: "submit", access: "write" }] }] })).toBe(true);
 });
-test("capability recovery failure cannot invent a grant or hide the existing answer", async () => {
-  const { needsPersonalCapability } = await import("../src/dispatch/channel-intent.ts");
-  expect(await needsPersonalCapability({ completePrompt: async () => { throw new Error("offline"); } },
-    { inboxId: "inbox", modelId: "model", message: input.message, answer: "回答", bound: false })).toBe(false);
+test("shared skill catalog informs routing without granting execution", async () => {
+  await isPublicReadIntent({ completePrompt: async request => {
+    expect(JSON.parse(request.message).shared_skills).toEqual(["code-review"]);
+    expect(request.systemPrompt).toContain("技能本身不授予个人凭据或执行权限");
+    return '{"intent":"public_read"}';
+  } }, { ...input, sharedSkills: ["code-review"] });
 });

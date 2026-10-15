@@ -347,7 +347,7 @@ export class StreamDelivery {
             // final flag — DingTalk renders an empty bubble when the update
             // carries the error flag. A failed Runtime turn is recoverable
             // conversation, not a transport crash.
-            await this.#sendUpdate(publicReplyText(run), true, false);
+            await this.#sendUpdate(publicReplyText(run), true, false, "", "failed");
             result = { presented: true };
           }
         } finally {
@@ -470,6 +470,7 @@ export class StreamDelivery {
     final: boolean,
     error: boolean,
     generationMeta = "",
+    terminalStatus?: "failed",
   ): Promise<void> {
     content = this.#pathPolicy.sanitize(content);
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
@@ -485,6 +486,7 @@ export class StreamDelivery {
         final,
         error,
         generationMeta,
+        ...(terminalStatus === undefined ? {} : { terminalStatus }),
       });
       this.#registry.recordCardState(this.#inbox.inboxId, {
         status: final ? "finalized" : "streaming",

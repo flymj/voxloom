@@ -352,7 +352,7 @@ test("a bound sender's capability directory is checked before shared-code intent
   expect(f.fixture.runtime.calls[0]!.instructions.join("\n")).toContain('"connection":"connected"');
 });
 
-test("a public read that discovers a personal capability need hands the original request to the identity flow", async () => {
+test("a completed shared answer cannot be reclassified into a personal task", async () => {
   const f = taskFixture();
   const port = Object.assign(createLedgerIntakePort(f.ledger), { inspectSender: () => ({ bound: false, personalExecution: false }) });
   const dependencies = f.dependencies(port);
@@ -364,8 +364,8 @@ test("a public read that discovers a personal capability need hands the original
   const dispatcher = new Dispatcher(dependencies);
   await dispatcher.tick();
   const rows = f.claim();
-  expect(rows).toHaveLength(1);
-  expect(rows[0]).toMatchObject({ text, messageId: "capability-handoff" });
+  expect(rows).toHaveLength(0);
+  expect(f.fixture.channel.updates.at(-1)).toMatchObject({ content: f.fixture.runtime.runResultText, final: true, error: false });
   expect(f.fixture.runtime.calls).toHaveLength(1);
   await dispatcher.tick();
   expect(f.claim()).toHaveLength(0);

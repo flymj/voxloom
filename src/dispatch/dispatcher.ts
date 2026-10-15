@@ -1,5 +1,5 @@
 import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
-import { isPublicReadIntent, needsPersonalCapability, type ChannelIntentCompletion } from "./channel-intent.ts";
+import { classifyChannelIntent, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
 import type { RunAuthority } from "../accounts/run-authority.ts";
 import type { GrantResolver } from "../grants/resolver.ts";
@@ -765,15 +765,26 @@ export class Dispatcher {
       const sharedEntries = trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
         ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [];
-      const publicReadConversation = trustedChannel && !privateQuestionReply && await isPublicReadIntent(this.#runtime, {
+      const configuredShared = trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "mcp"
+        ? installation.sharedMcp : [];
+      const intentSkills = trustedChannel ? this.#resolveSkillLayers({ agent: channelAgent!, installation, event, publicReadConversation: true, chatPushIntent: false }) : null;
+      const channelIntent = trustedChannel && !privateQuestionReply ? await classifyChannelIntent(this.#runtime, {
         inboxId: inbox.inboxId,
         modelId: channelAgent!.modelId,
         message: event.text,
         ...(senderContext === null ? {} : { senderContext }),
-        ...(sharedEntries.length === 0 ? {} : { sharedTools: sharedToolsSummary(sharedEntries) }),
+        ...(configuredShared.length === 0 ? {} : { sharedTools: sharedToolsSummary(configuredShared) }),
+        sharedSkills: intentSkills?.extraSkillScope?.refs.filter(ref => ref.origin === "group_grant").map(ref => ref.name) ?? [],
         context: recentConversationContext(intentWorkspace, this.#pathPolicy(installation), inbox.inboxId,
           intentWorkspace?.memory().learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId }).messages),
-      });
+      }) : "personal_operation";
+      if (channelIntent === "unavailable") {
+        throw new RuntimeHostError("channel_intent_unavailable", "channel_intent_unavailable", false);
+      }
+      const publicReadConversation = trustedChannel && !privateQuestionReply && channelIntent !== "personal_operation";
+      if (channelIntent === "shared_operation" && configuredShared.length !== sharedEntries.length) {
+        throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
+      }
       // Classify the requested operation independently of the installation mode.
       // The public route has only shared read authority; personal actions retain identity checks.
       if (channelConversation && !publicReadConversation) {
@@ -1400,6 +1411,9 @@ export class Dispatcher {
             getInstallation: (id) => this.#registry.getInstallation(id),
           });
         }
+        if (channelIntent === "shared_operation" && sharedRun === null) {
+          throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
+        }
         // Skills beyond the Agent's own selection: the owner's library (platform root library, or the worker's own tenant) and,
         // in the root process only, skill grants for this group installation. The authority is used for resolution only.
         const skillLayers = this.#resolveSkillLayers({ agent, installation, event, publicReadConversation, chatPushIntent: chatPushIntent !== null });
@@ -1480,10 +1494,10 @@ export class Dispatcher {
                   instructions:
                     [
                       agent.instructions,
-                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮缺少的个人能力，宿主会核对发起人账号并续接；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。"] : []),
+                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。"] : []),
                       ...(publicReadConversation && senderContext !== null ? [
                         `宿主核对的发起人能力目录（不包含凭据，不是执行授权）：${JSON.stringify(senderContext)}`,
-                        "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，宿主会核对并续接原请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
+                        "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，请用户明确提出使用个人账号的后续请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
                       ] : []),
                       ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
                       ...this.#workbenchInstructions(event, agent),
@@ -1551,16 +1565,8 @@ export class Dispatcher {
           errorText: result.errorText,
         });
       }
-      // A public read may discover an account/tool dependency after inspecting evidence.
-      // Re-submit only the original human request; the model cannot supply an identity or execution grant.
-      if (publicReadConversation && run.status === "completed" && await needsPersonalCapability(this.#runtime, {
-        inboxId: inbox.inboxId, modelId: agent.modelId, message: event.text, answer: run.resultText,
-        bound: senderContext?.bound === true,
-      })) {
-        await delivery.finish({ ...run, resultText: "这一步需要个人能力，正在核对你的账号和权限并继续原请求。" });
-        await this.#handlePrivateTaskInbox(inbox, installation, agent, now);
-        return;
-      }
+      // Routing is decided before execution. Answer text is untrusted and cannot
+      // switch principals or replace an answer that has already been streamed.
       // L6: the reply carries its Run's immutable source epoch (lineage →
       // coding run → unknown); never the current epoch.
       const answerEpoch = workspace === undefined ? null : resolveSourceEpoch(
@@ -1872,7 +1878,11 @@ export class Dispatcher {
     const resultText = error instanceof RuntimeHostError &&
         error.code === "runtime_question_attachments_unsupported"
       ? "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。"
-      : "";
+      : error instanceof RuntimeHostError && error.code === "shared_capability_unavailable"
+        ? "本群共享工具暂不可用，未执行操作。请联系群管理员检查共享配置和来源账号的凭据后重试。"
+        : error instanceof RuntimeHostError && error.code === "channel_intent_unavailable"
+          ? "无法可靠判断本次请求需要的共享能力，未执行操作，也未切换个人账号。请重试或补充要使用的工具。"
+          : "";
     return this.#registry.recordRun({
       inboxId: inbox.inboxId,
       installationId: installation.installationId,

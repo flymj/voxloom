@@ -110,3 +110,15 @@ test("guest outcome and its deliveries commit atomically, so a failed write leav
   expect(f.ledger.getIntake(id)).toMatchObject({ state: "settled", outcome: "reply" });
   expect(f.ledger.listDeliveries({ intakeId: id })).toHaveLength(1);
 });
+
+for (const bound of [false, true]) {
+  test(`guest failure remains a failure for ${bound ? "bound" : "unbound"} senders`, async () => {
+    const f = fixture();
+    if (bound) { f.bind(); f.defaultAllowlist(); }
+    f.ports.guestAnswer = async () => ({ answer: "模型服务暂时不可用，请稍后重试。", authenticationRequired: false, failureReason: "completion_unavailable" });
+    const id = f.submit(); await f.coordinator().tick();
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "completion_unavailable" });
+    expect(f.claim()).toMatchObject([{ kind: "failure", text: "模型服务暂时不可用，请稍后重试。" }]);
+    expect(f.sessionCount()).toBe(0);
+  });
+}

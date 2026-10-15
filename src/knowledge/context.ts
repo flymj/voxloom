@@ -37,6 +37,8 @@ export type KnowledgeRetrieverFactory = (
  * whether the memory section has facts, so it does not claim "no evidence".
  */
 export interface KnowledgeBuildOptions {
+  /** Callers that render a failure status must receive retrieval errors. */
+  throwOnError?: boolean;
   discloseSources?: boolean;
   discloseCodePaths?: boolean;
   memoryHitCount?: number;
@@ -311,7 +313,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
       return { instruction: null, allowedPathLiterals: [] };
     }
     const memoryHits = options.memoryHitCount ?? 0;
-    const local = hasLocalKnowledge ? this.#localSection(store, query, options.inboxId) : null;
+    const local = hasLocalKnowledge ? this.#localSection(store, query, options.inboxId, options.throwOnError) : null;
     if (kbs.length === 0) {
       if (local === null) return { instruction: UNAVAILABLE, allowedPathLiterals: [] };
       const instruction = local.hits === 0
@@ -332,6 +334,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
       discloseCodePaths,
       guard,
       memoryHits,
+      options.throwOnError,
     );
   }
 
@@ -343,13 +346,15 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     discloseCodePaths: boolean,
     guard: string,
     memoryHits = 0,
+    throwOnError = false,
   ): Promise<KnowledgeRunContext> {
     const project = discloseSources ? permissiveFacts : internalFacts;
     const searches = await Promise.all(kbs.map(async (kb) => {
       try {
         const markdown = (await this.#knowloom!.search(kb, query)).trim();
         return { facts: project(markdown), unavailable: false };
-      } catch {
+      } catch (error) {
+        if (throwOnError) throw error;
         return { facts: null, unavailable: true };
       }
     }));
@@ -382,6 +387,7 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
     store: WorkspaceStore,
     query: string,
     inboxId?: string,
+    throwOnError = false,
   ): { section: string; hits: number; trustedText: string[] } | null {
     try {
       const result = this.#factory(store).search(query, inboxId === undefined ? {} : { inboxId });
@@ -397,7 +403,8 @@ export class WorkspaceKnowledgeContext implements KnowledgeContextPort {
         hits: facts.length,
         trustedText,
       };
-    } catch {
+    } catch (error) {
+      if (throwOnError) throw error;
       return null;
     }
   }

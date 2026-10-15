@@ -65,3 +65,15 @@ test.each([
   await api.updateStream({ accessToken: "fixture", streamId: "same-card", operationId: "final", contentKey: "content", content, error, full: true, final: true });
   expect(bodies.at(-1)?.cardData.cardParamMap.title).toBe(title);
 });
+
+test("business failure title preserves readable body without the transport error flag", async () => {
+  const bodies: Record<string, any>[] = [];
+  const api = new DingTalkOpenApi(async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ success: true, result: true }), { status: 200 });
+  });
+  await api.updateStream({ accessToken: "fixture", streamId: "failed-card", operationId: "final", contentKey: "content",
+    content: "本群共享工具暂不可用。", error: false, terminalStatus: "failed", full: true, final: true });
+  expect(bodies[0]).toMatchObject({ content: "本群共享工具暂不可用。", isError: false });
+  expect(bodies.at(-1)?.cardData.cardParamMap).toMatchObject({ title: "任务未完成", content: "本群共享工具暂不可用。", flowStatus: "3" });
+});

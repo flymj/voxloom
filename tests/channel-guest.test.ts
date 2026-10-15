@@ -40,7 +40,9 @@ function fixture(kbs = ["kb_shared"]) {
   const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const body = await req.json() as { id: number; params: { name: string; arguments: Record<string, unknown> } };
     calls.push({ name: body.params.name, args: body.params.arguments, authorization: req.headers.get("authorization") ?? "" });
-    if (body.params.name !== "list_kbs") await duringRead?.();
+    if (body.params.name !== "list_kbs") {
+      try { await duringRead?.(); } catch { return new Response("private upstream error", { status: 503 }); }
+    }
     const text = body.params.name === "list_kbs"
       ? JSON.stringify({ schema: "knowloom.kb-list.v1", status: "completed", knowledge_bases: ["kb_shared", "kb_private"].map(kb_id => ({ kb_id, name: kb_id, document_count: 1, state: "ready", queryable: true, reason_codes: [], active_job_id: null })) })
       : "Shared fact: the setup takes three steps.";
@@ -111,7 +113,7 @@ test("disabling an installation's static bundle during completion discards its a
     { segmentId: "static", docId: "guide", sectionId: "one", segmentSet: "section", text: "gueststatic PUBLIC STATIC FACT", sourceLocatorJson: "{}", contentDigest: "one" },
   ], [{ term: "gueststatic", segmentId: "static", documentFrequency: 1 }]);
   f.duringCompletion(() => { store.disableStaticBundle("static", 1); });
-  expect(await f.run({ text: "gueststatic 是什么？" })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run({ text: "gueststatic 是什么？" })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
 });
 
 test("explicit onboarding questions receive embedded documentation and a trusted Console origin", async () => {
@@ -131,21 +133,21 @@ test("explicit onboarding questions receive embedded documentation and a trusted
 for (const malformed of ["not JSON", '{"answer":"done","authenticationRequired":"false"}', '{"answer":"done","authenticationRequired":false,"recipient":"somebody"}', '{"answer":"","authenticationRequired":false}']) {
   test(`malformed completion is closed: ${malformed}`, async () => {
     const f = fixture([]); f.completion(malformed);
-    expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+    expect(await f.run()).toMatchObject({ authenticationRequired: false, failureReason: "invalid_completion" });
   });
 }
 
 for (const field of ["connectionId", "conversationId", "installationId", "agentId", "agentOwnerId"] as const) {
   test(`a mismatched ${field} cannot borrow the installation's KB grant`, async () => {
     const f = fixture();
-    expect(await f.run({ intake: { ...f.intake, [field]: "00000000-0000-4000-8000-000000000001" } })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+    expect(await f.run({ intake: { ...f.intake, [field]: "00000000-0000-4000-8000-000000000001" } })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
     expect(f.calls).toEqual([]); expect(f.prompts).toEqual([]);
   });
 }
 
 test("a sender client from another bot cannot use this conversation", async () => {
   const f = fixture();
-  expect(await f.run({ intake: { ...f.intake, sender: { ...f.intake.sender, clientId: "app-2" } } })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run({ intake: { ...f.intake, sender: { ...f.intake.sender, clientId: "app-2" } } })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
   expect(f.calls).toEqual([]); expect(f.prompts).toEqual([]);
 });
 
@@ -153,40 +155,40 @@ test("another robot under the original client cannot borrow an ingress bot's kno
   const f = fixture();
   const connection = f.registry.getConnection("c1")!;
   f.registry.configureConnection("c1", { ...connection, robotCode: "replacement-bot" }, connection.revision);
-  expect(await f.run({ intake: { ...f.intake, ingressRobotCode: "bot-1" } })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run({ intake: { ...f.intake, ingressRobotCode: "bot-1" } })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
   expect(f.calls).toEqual([]); expect(f.prompts).toEqual([]);
 });
 
 test("revocation during retrieval discards retrieved facts", async () => {
   const f = fixture();
   f.duringRead(() => { f.registry.updateAgent(f.agent.agentId, f.agent.revision, { knowloomKbs: [] }); });
-  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
   expect(f.prompts).toEqual([]);
 });
 
 test("revocation during completion discards the answer", async () => {
   const f = fixture();
   f.duringCompletion(() => { f.registry.updateAgent(f.agent.agentId, f.agent.revision, { knowloomKbs: [] }); });
-  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
 });
 
 test("a disabled connection cannot answer using its former installation", async () => {
   const f = fixture();
   f.registry.setConnectionEnabled("c1", false, f.registry.getConnection("c1")!.revision);
-  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
   expect(f.calls).toEqual([]); expect(f.prompts).toEqual([]);
 });
 
 test("rebinding the same Agent during completion invalidates the previous conversation grant", async () => {
   const f = fixture();
   f.duringCompletion(() => { f.registry.bindGroup("c1", "group-1", f.agent.agentId, f.installation.revision); });
-  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
 });
 
 test("changing the knowledge source during completion invalidates the retrieved answer", async () => {
   const f = fixture();
   f.duringCompletion(() => { writeFileSync(join(f.paths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "http://127.0.0.1:9/mcp" })); });
-  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await f.run()).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
 });
 
 test("a forged supplied Agent definition cannot add another KB or instructions", async () => {
@@ -251,7 +253,7 @@ test("a tenant-hosted guest question uses only that owner's KB endpoint and toke
   expect(prompts[0]).toContain("OWNER AUTHORIZED SHARED FACT");
   expect(prompts[0]).not.toContain(token);
   f.registry.accounts().setUserEnabled(owner, false);
-  expect(await answer({ intake: f.ledger.getIntake(row.intakeId)!, agent, text: "如何使用共享知识？" })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false });
+  expect(await answer({ intake: f.ledger.getIntake(row.intakeId)!, agent, text: "如何使用共享知识？" })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
   expect(prompts).toHaveLength(1);
 });
 
@@ -263,4 +265,23 @@ test("bound Q&A receives authoritative binding status instead of guest onboardin
   expect(prompt).toContain("sender_not_allowed");
   expect(prompt).not.toContain("本轮是尚未绑定帐号的访客问答");
   expect(prompt).toContain("不要要求重新注册或绑定");
+});
+
+test("provider exceptions expose a safe reason without leaking provider details", async () => {
+  const f = fixture([]);
+  f.duringCompletion(() => { throw new Error("secret-provider-token"); });
+  const result = await f.run();
+  expect(result).toMatchObject({ authenticationRequired: false, failureReason: "completion_unavailable" });
+  expect(result.answer).toContain("模型服务");
+  expect(result.answer).not.toContain("secret-provider-token");
+});
+
+test("knowledge service errors fail before model completion", async () => {
+  const f = fixture();
+  f.duringRead(() => { throw new Error("private-upstream-failure"); });
+  const result = await f.run();
+  expect(result).toMatchObject({ authenticationRequired: false, failureReason: "knowledge_unavailable" });
+  expect(result.answer).toContain("共享知识检索失败");
+  expect(result.answer).not.toContain("private-upstream-failure");
+  expect(f.prompts).toHaveLength(0);
 });

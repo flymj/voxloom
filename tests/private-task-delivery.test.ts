@@ -309,3 +309,15 @@ test("legacy onboarding without a frozen receiving robot fails closed", async ()
     () => ({ connectionId: "conn", provider: "dingtalk", enabled: true, clientId: "app", robotCode: "robot" }));
   await f.pump({ send }).tick(); expect(sends).toBe(0); expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "failed", errorCode: "send_rejected" });
 });
+
+test("guest failures retain their reason and render an unfinished card", async () => {
+  const f = setup(); const id = f.submit();
+  f.enqueue(id, "guest_answer", "模型服务调用失败，请稍后重试。", { kind: "failure", audience: "conversation", targetKind: "conversation" });
+  const delivery = f.ledger.claimDeliveries("test", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, now: f.clock.t, limit: 1 })[0]!;
+  const calls: FinalizedSend[] = [];
+  await createChannelDeliverySend({
+    send: async () => { throw new Error("unexpected plain message"); },
+    sendFinalized: async input => { calls.push(input); return { providerMessageId: "card", mode: "proactive" }; },
+  })(delivery, f.ledger.getIntake(id)!);
+  expect(calls[0]!.presentation).toMatchObject({ kind: "text", title: "任务未完成", text: "模型服务调用失败，请稍后重试。" });
+});
