@@ -580,7 +580,8 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           generationMeta: input.error || input.terminalStatus === "failed" ? "" : input.generationMeta ?? "",
           title: input.error || input.terminalStatus === "failed" ? "任务未完成" : input.content.startsWith("任务已取消") ? "任务已取消"
             : input.content.startsWith("任务未开始") ? "任务未开始"
-            : /^(本轮运行已结束|任务已完成)/u.test(input.content) ? "任务已完成" : "任务已结束",
+            : input.content.startsWith("本轮运行已结束") ? "本轮运行已结束"
+            : input.content.startsWith("任务已完成") ? "任务已完成" : "任务已结束",
           flowStatus: "3",
           ...aiCardLayoutParams(input.contentKey),
           ...loopArrayParam(input.attachments),

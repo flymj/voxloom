@@ -51,7 +51,7 @@ test("finalized card retries a duplicate stable create after delivery failure ac
 });
 
 test.each([
-  { content: "本轮运行已结束\nAnswer", error: false, title: "任务已完成" },
+  { content: "本轮运行已结束\nAnswer", error: false, title: "本轮运行已结束" },
   { content: "任务已取消", error: false, title: "任务已取消" },
   { content: "任务未开始", error: false, title: "任务未开始" },
   { content: "任务被中止了。", error: false, title: "任务已结束" },

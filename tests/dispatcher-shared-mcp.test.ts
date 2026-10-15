@@ -26,14 +26,15 @@ const server = (patch: Partial<McpServerConfig> = {}) => ({
 const SOURCE = "11111111-1111-4111-8111-111111111111";
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
 
-function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server> } = {}) {
+function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server> } = {}) {
   const f = makeDispatchFixture();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-")));
   roots.push(root);
   const paths: VoxLoomPaths = resolvePaths(root);
   writeSettings(paths, { mcpServers: [server()] });
   const kind = options.kind ?? "group";
-  const bound = f.bind("conv", "Assistant", "Answer", { conversationKind: kind });
+  const initial = f.bind("conv", "Assistant", "Answer", { conversationKind: kind });
+  const bound = f.registry.setInstallationWebAccess(initial.installationId, options.web ?? false, initial.revision);
   const config = options.sourceConfig ?? server();
   if (options.source && options.localAccountId === undefined) writeSettings(prepareAccountTenant(paths, options.source).paths, { mcpServers: [config] });
   const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
@@ -69,8 +70,8 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   return { f, paths, installation, event, prepares, closes: () => closes, dispatcher, intents };
 }
 
-test.each([false, true])("a public-read group request mounts the shared grant read-only with web off (bound sender=%s)", async bound => {
-  const h = setup({ bound });
+test.each([false, true])("a public-read group request mounts the shared grant read-only with configured web access (bound sender=%s)", async bound => {
+  const h = setup({ bound, web: true });
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   expect(h.prepares).toHaveLength(1);
@@ -83,7 +84,7 @@ test.each([false, true])("a public-read group request mounts the shared grant re
   expect([...prepare.restrict!.tools.get("crm")!]).toEqual([["lookup", "read"]]);
   const run = h.f.runtime.calls[0]!;
   expect(run.externalMcp).toEqual(GRANT);
-  expect(run.webAccessEnabled).toBe(false);
+  expect(run.webAccessEnabled).toBe(true);
   expect(run.requestedCapabilities).toEqual(["read"]);
   expect(run.instructions.join("\n")).toContain("本群共享工具");
   expect(run.instructions.join("\n")).toContain("只读：crm__lookup");
@@ -290,3 +291,18 @@ test("in an account worker a source equal to the local account resolves to the p
   expect(h.prepares).toHaveLength(1);
   expect(h.prepares[0]!.ownerAccountId).toBe(PLATFORM_OWNER_ACCOUNT_ID);
 });
+
+for (const bound of [false, true]) for (const intent of ["public_read", "shared_operation", "personal_operation", "unavailable"]) {
+  test(`account-shared group always delegates to owner (bound=${bound}, classifier=${intent})`, async () => {
+    const h = setup({ bound, intent, mode: "account", source: SOURCE, web: true });
+    let classified = false;
+    Object.assign(h.f.runtime, { completePrompt: async () => { classified = true; return JSON.stringify({ intent }); } });
+    h.f.registry.acceptEvent(h.event);
+    await h.dispatcher.tick();
+    expect(classified).toBe(false);
+    expect(h.intents).toHaveLength(1);
+    expect(h.intents[0]!.capabilitySource).toEqual({ accountId: SOURCE, pluginIds: ["a1"], bindingEpoch: h.installation.bindingEpoch });
+    expect(h.prepares).toHaveLength(0);
+    expect(h.f.runtime.calls).toHaveLength(0);
+  });
+}
