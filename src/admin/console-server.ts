@@ -94,6 +94,7 @@ import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
+import { GrantResolver } from "../grants/resolver.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
@@ -828,6 +829,11 @@ export async function startAdminConsole(options: {
         rehearsal: rehearsal.enabled,
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
+        // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
+        skillSharing: {
+          grants: { forRun: (authority, context, family) => grantStore === null ? [] : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }).forRun(authority, context, family) },
+          bindingEpoch: installationId => registry.getInstallation(installationId)?.bindingEpoch ?? null,
+        },
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),

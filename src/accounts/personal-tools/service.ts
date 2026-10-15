@@ -79,6 +79,11 @@ import { A2aCallAdapter } from "./a2a-client.ts";
 const RECONCILE_BOUND_MS = 30_000;
 import { AgentCallError } from "./agent-call-protocol.ts";
 import { AgentCallCoordinator, type AgentCallParentIdentity, type CallableAgent } from "./agent-calls.ts";
+import { PLATFORM_OWNER_ACCOUNT_ID } from "./channel-ledger.ts";
+import type { GrantResolver } from "../../grants/resolver.ts";
+import { builtinSkillIndex } from "../../skills/host-skills.ts";
+import { libraryEntriesAt, materializeExtraSkillScope, resolveRunSkillScope, type SkillOwner } from "../../skills/run-skill-scope.ts";
+import { prepareAccountTenant } from "../tenant-layout.ts";
 import { authorityForAccount, principalAccountId, requesterAccountId, type RunAuthority, type RunRequester } from "../run-authority.ts";
 import { memberOf, parseTeamContext, roleOf, serializeTeamContext, taskDelegationSchema, teamSummary, type TaskDelegation, type TeamContextEnvelope, type TeamRole, type TeamSnapshot } from "./team-snapshot.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
@@ -304,6 +309,12 @@ export interface PersonalToolsServiceOptions {
   updateAgent?: SelfUpdateAgent;
   /** Host-only forward of the Runtime's host_skills.* tools to the Agent owner's account worker. Absent: unavailable. */
   invokeAgentSkills?: InvokeAgentSkills;
+  /**
+   * Account-library and group-shared skills for runs. The owner's library is always visible; `grants` (the Console process reads the
+   * same SQLite file the grant API writes) apply only to a task from a platform group installation, whose current binding epoch
+   * `bindingEpoch` reads. Absent: runs get no extra skills.
+   */
+  skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null };
   /** Absent: tasks are admitted only and report `unavailable`. */
   execution?: PersonalExecutionWiring;
   /**
@@ -505,6 +516,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #plugins: PersonalPluginService;
   readonly #resolveAgent: PersonalToolsServiceOptions["resolveAgent"];
   readonly #execution: PersonalExecutionWiring | null;
+  readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #runEventLog: RunEventLog;
   readonly #tracked = new Map<string, Tracked>();
   readonly #byClient = new Map<string, Tracked>();
@@ -586,6 +598,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }, 3_600_000);
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
+    this.#skillSharing = options.skillSharing;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
     this.#nativeCliMultiUser = options.nativeCliMultiUser === true;
     let dwsDriver: PersonalActionDriver | null = null;
@@ -1048,7 +1061,9 @@ export class PersonalToolsService implements PersonalHttpService {
     /** A group member's task run on a shared account: the trusted coordinator sets it, never a model or a client. */
     delegation?: TaskDelegation;
     /** Who asked, for a task the account runs itself. Delegated tasks derive it from the delegation; omitted means the account itself. */
-    requester?: RunRequester }): Promise<PersonalTaskView> {
+    requester?: RunRequester;
+    /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
+    installation?: { installationId: string; hostAccountId: string } }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench") fail("INVALID_INPUT");
     let delegation: TaskDelegation | undefined;
     if (input.delegation !== undefined) {
@@ -1068,8 +1083,11 @@ export class PersonalToolsService implements PersonalHttpService {
     const policy = delegation === undefined ? input.policy : delegatedPolicy(input.policy, delegation.pluginIds);
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
       // The delegation carries only the sender's subject; client/corp ids arrive with the coordinator's sender in G1-2.
-      delegation === undefined ? (input.requester === undefined ? undefined : { requester: input.requester })
-        : { delegation, requester: { kind: "channel_member", sender: { clientId: "", corpId: "", ...delegation.requester }, accountId: null } });
+      {
+        ...(delegation === undefined ? (input.requester === undefined ? {} : { requester: input.requester })
+          : { delegation, requester: { kind: "channel_member" as const, sender: { clientId: "", corpId: "", ...delegation.requester }, accountId: null } }),
+        ...(input.installation === undefined || input.source.provider !== "dingtalk" ? {} : { installation: input.installation }),
+      });
   }
 
   /**
@@ -1218,7 +1236,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; delegation?: TaskDelegation; requester?: RunRequester }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; delegation?: TaskDelegation; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string } }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1268,7 +1286,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; delegation?: TaskDelegation; requester?: RunRequester }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; delegation?: TaskDelegation; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string } }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -1336,6 +1354,7 @@ export class PersonalToolsService implements PersonalHttpService {
         const { knowloomKbs: _kbs, mcpServers: _mcp, ...withoutShared } = input;
         input = withoutShared as GenericRunInput;
       }
+      input = this.#withSharedSkills(input, request, options?.installation, tracked.authority);
       if (tracked.deadlineCapAt !== null) {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
@@ -1351,6 +1370,40 @@ export class PersonalToolsService implements PersonalHttpService {
       return;
     }
     void this.#execute(tracked, input);
+  }
+
+  /**
+   * Freezes the run's account-library and group-granted skills at start and appends the 「SKILL 位置」 section. The Agent owner's
+   * library is always visible; grants only for a task from a platform group installation. In executor mode the scope is not sent
+   * (TODO(K3): the executor fetches skills through the link); the section then lists no shared skills.
+   */
+  #withSharedSkills(input: GenericRunInput, request: PersonalAdmittedRequest, installation: { installationId: string; hostAccountId: string } | undefined, authority: RunAuthority): GenericRunInput {
+    const sharing = this.#skillSharing;
+    const platformPaths = this.#execution!.paths;
+    const inProcess = this.#inProcess !== null;
+    const ownerId = request.agent.ownerAccountId;
+    const rootOf = (owner: SkillOwner): string | null => {
+      try { return owner.kind === "platform" ? platformPaths.root : prepareAccountTenant(platformPaths, owner.accountId).root; } catch { return null; }
+    };
+    const owner: SkillOwner = ownerId === PLATFORM_OWNER_ACCOUNT_ID ? { kind: "platform" } : { kind: "account", accountId: ownerId };
+    let groupGrants: ReturnType<GrantResolver["forRun"]> = [];
+    if (sharing?.grants != null && inProcess && installation !== undefined && installation.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) {
+      try {
+        const epoch = sharing.bindingEpoch(installation.installationId);
+        if (epoch !== null) groupGrants = sharing.grants.forRun(authority, { installationId: installation.installationId, hostAccountId: installation.hostAccountId, bindingEpoch: epoch }, "skill");
+      } catch { groupGrants = []; }
+    }
+    const resolved = resolveRunSkillScope({
+      agentSkills: input.skills ?? [], builtinNames: builtinSkillIndex().map(skill => skill.name),
+      ownerLibrary: sharing === undefined || !inProcess ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
+      groupGrants, libraryOf: who => libraryEntriesAt(rootOf(who)),
+    });
+    let extra = resolved.extraSkillScope;
+    if (extra !== null) {
+      try { extra = materializeExtraSkillScope(extra, { dataRootOf: rootOf, warn: m => console.warn(m) }); }
+      catch (error) { console.warn(`shared skills unavailable: ${error instanceof Error ? error.message.slice(0, 200) : "error"}`); extra = null; }
+    }
+    return { ...input, instructions: [...input.instructions, resolved.awareness], ...(extra === null || extra.refs.length === 0 ? {} : { extraSkillScope: extra }) };
   }
 
   /**

@@ -1,6 +1,11 @@
 import { isPublicReadIntent, needsPersonalCapability, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
 import type { RunAuthority } from "../accounts/run-authority.ts";
+import type { GrantResolver } from "../grants/resolver.ts";
+import { builtinSkillIndex } from "../skills/host-skills.ts";
+import { libraryEntriesAt, resolveRunSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
+import { existsSync } from "node:fs";
+import { join as joinPath } from "node:path";
 import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, sharedToolsSummary, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
@@ -197,6 +202,11 @@ export interface DispatcherDependencies {
   paths?: VoxLoomPaths;
   /** Group-shared read-only MCP tools: the process-scope mount host and the account whose settings it reads. */
   sharedMcp?: SharedMcpDependency;
+  /**
+   * Account-library and group-shared skills. `grants` is set only in the root process (platform installations); an
+   * account worker has none and uses its own tenant root as the owner library (`localAccountId`).
+   */
+  sharedSkills?: { grants: GrantResolver | null; hostAccountId: string; localAccountId?: string | undefined };
   codingExecutorIdentity?: string;
   codingExecutorCapabilities?: CodingRuntimePort["capabilities"];
   codingBriefTimeoutMs?: number;
@@ -294,6 +304,23 @@ export function foregroundMemorySessionGuard(
   return workspace.memoryInjections().sessionDependenciesValid(session.runtimeSessionId, now);
 }
 
+function sameSkillOwner(a: SkillOwner, b: SkillOwner): boolean {
+  return a.kind === b.kind && (a.kind === "platform" || a.accountId === (b as { accountId: string }).accountId);
+}
+
+/** The run's authority as the dispatcher knows it: the message sender is a channel member whose bound account is not resolved here. */
+function foregroundRunAuthority(principal: RunAuthority["principal"], event: ChannelEvent): RunAuthority {
+  return {
+    principal,
+    requester: {
+      kind: "channel_member", accountId: null,
+      // subjectId is event.senderId exactly (the confirmer id); the other fields are descriptive only.
+      sender: { clientId: event.recipientClientId ?? "", corpId: event.senderCorpId ?? "", subjectKind: event.senderSubjectKind ?? "open", subjectId: event.senderId, displayName: event.senderDisplayName },
+    },
+    delegation: null,
+  };
+}
+
 export class Dispatcher {
   readonly #registry: Registry;
   readonly #runtime: RuntimePort;
@@ -314,6 +341,7 @@ export class Dispatcher {
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
   readonly #sharedMcp: SharedMcpDependency | undefined;
+  readonly #sharedSkills: DispatcherDependencies["sharedSkills"];
   readonly #workspaceWarned = new Set<string>();
   readonly #maxConcurrentInbox: () => number;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -350,6 +378,7 @@ export class Dispatcher {
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     this.#paths = dependencies.paths;
     this.#sharedMcp = dependencies.sharedMcp;
+    this.#sharedSkills = dependencies.sharedSkills;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
     this.#maxConcurrentInbox = typeof maxConcurrentInbox === "function"
       ? maxConcurrentInbox
@@ -1362,15 +1391,7 @@ export class Dispatcher {
         ) {
           // Principal is the MCP source (share source account, or the host's own scope); requester stays the sender, who confirms writes.
           // The sender's bound account is not part of ChannelSenderContext, so it is null here; it only feeds describe/trace.
-          const authority: RunAuthority = {
-            principal: sharedMcpPrincipal(this.#sharedMcp, installation),
-            requester: {
-              kind: "channel_member", accountId: null,
-              // subjectId is event.senderId exactly (the confirmer id); the other fields are descriptive only.
-              sender: { clientId: event.recipientClientId ?? "", corpId: event.senderCorpId ?? "", subjectKind: event.senderSubjectKind ?? "open", subjectId: event.senderId, displayName: event.senderDisplayName },
-            },
-            delegation: null,
-          };
+          const authority = foregroundRunAuthority(sharedMcpPrincipal(this.#sharedMcp, installation), event);
           sharedRun = await prepareSharedMcpRun({
             dependency: this.#sharedMcp, paths: this.#paths, installation, entries: sharedEntries,
             inboxId: inbox.inboxId, authority,
@@ -1378,6 +1399,9 @@ export class Dispatcher {
             getInstallation: (id) => this.#registry.getInstallation(id),
           });
         }
+        // Skills beyond the Agent's own selection: the owner's library (platform root library, or the worker's own tenant) and,
+        // in the root process only, skill grants for this group installation. The authority is used for resolution only.
+        const skillLayers = this.#resolveSkillLayers({ agent, installation, event, publicReadConversation, chatPushIntent: chatPushIntent !== null });
         try {
           for (let assembly = 0; result === undefined; assembly += 1) {
             const foreground = assembleForeground();
@@ -1430,6 +1454,7 @@ export class Dispatcher {
                   },
                   // A push-intent turn carries no Agent Skills, knowledge bases or web access.
                   skills: chatPushIntent === null ? agent.skills : [],
+                  ...(skillLayers?.extraSkillScope == null ? {} : { extraSkillScope: skillLayers.extraSkillScope }),
                   requestedCapabilities: publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
                   ...(agentWorkspaceScope !== null ? {
                     repositoryRoot: agentWorkspaceScope.repositoryRoot,
@@ -1461,6 +1486,7 @@ export class Dispatcher {
                       ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
                       ...this.#workbenchInstructions(event, agent),
                       ...(sharedRun === null ? [] : [sharedRun.instruction]),
+                      ...(skillLayers === null ? [] : [skillLayers.awareness]),
                       ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
                       ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
                       ...(codingContextInstruction === null ? [] : [codingContextInstruction]),
@@ -1891,6 +1917,37 @@ export class Dispatcher {
         canFrontConversation(item) &&
         item.agentId !== currentAgentId,
     );
+  }
+
+  /** Owner-library entries plus group grants for one foreground run; null for chat-only and push-intent turns. */
+  #resolveSkillLayers(input: { agent: AgentDefinition; installation: ConversationInstallation; event: ChannelEvent; publicReadConversation: boolean; chatPushIntent: boolean }) {
+    const deps = this.#sharedSkills;
+    if (deps === undefined || this.#paths === undefined || input.event.provider === "chat" || input.chatPushIntent) return null;
+    const root = this.#paths.root;
+    const owner: SkillOwner = deps.localAccountId === undefined ? { kind: "platform" } : { kind: "account", accountId: deps.localAccountId };
+    const libraryRootOf = (who: SkillOwner): string | null => {
+      if (sameSkillOwner(who, owner)) return root;
+      if (who.kind === "platform") return deps.localAccountId === undefined ? root : null;
+      const nested = joinPath(root, "users", who.accountId);
+      return deps.localAccountId === undefined && existsSync(nested) ? nested : null;
+    };
+    let groupGrants: import("../grants/model.ts").CapabilityGrant[] = [];
+    if (deps.grants !== null && deps.localAccountId === undefined && input.event.provider === "dingtalk" && input.event.conversationKind !== "direct") {
+      try {
+        const authority = foregroundRunAuthority({ kind: "host", hostAccountId: deps.hostAccountId }, input.event);
+        groupGrants = deps.grants.forRun(authority,
+          { installationId: input.installation.installationId, hostAccountId: deps.hostAccountId, bindingEpoch: input.installation.bindingEpoch }, "skill");
+      } catch (error) {
+        console.warn(`skill grants unavailable for ${input.installation.installationId}: ${errorText(error).slice(0, 200)}`);
+      }
+    }
+    return resolveRunSkillScope({
+      agentSkills: input.agent.skills,
+      builtinNames: builtinSkillIndex().map(skill => skill.name),
+      ownerLibrary: { owner, entries: libraryEntriesAt(root) },
+      groupGrants,
+      libraryOf: (who) => libraryEntriesAt(libraryRootOf(who)),
+    });
   }
 
   #workbenchInstructions(
