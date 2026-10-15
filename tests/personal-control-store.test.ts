@@ -123,13 +123,21 @@ describe("private SQLite control store", () => {
     safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400);
   });
 
-  test("rejects replaceable ancestors and insecure storage without repairing modes", () => {
+  test.each([0o777, 0o775])("accepts shared mount ancestors with mode %s without changing permissions", mode => {
     const path = root();
     const parent = join(path, "replaceable");
-    mkdirSync(parent); chmodSync(parent, 0o777);
+    mkdirSync(parent); chmodSync(parent, mode);
     const platform = join(parent, "platform");
     mkdirSync(platform, { mode: 0o700 });
+    const store = PersonalControlStore.open(platform, { isUserEnabled: () => true }); store.close();
+    expect(lstatSync(parent).mode & 0o777).toBe(mode);
+    expect(lstatSync(join(platform, 'control')).mode & 0o777).toBe(0o700);
+    chmodSync(platform, 0o777);
     safeError(() => PersonalControlStore.open(platform, { isUserEnabled: () => true }), 400);
+  });
+
+  test("rejects insecure private storage without repairing modes", () => {
+    const path = root();
     mkdirSync(join(path, "control"), { mode: 0o755 }); chmodSync(join(path, "control"), 0o755);
     safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400);
     expect(lstatSync(join(path, "control")).mode & 0o777).toBe(0o755);

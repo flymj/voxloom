@@ -50,9 +50,11 @@ function canonical(path: string, kind: "directory" | "binary") {
       const final = index === components.length - 1;
       const stat = lstatSync(current);
       if (stat.isSymbolicLink() || (final && kind === "binary" ? !stat.isFile() : !stat.isDirectory())) invalid();
-      if (stat.uid !== 0 && stat.uid !== uid) invalid();
-      // Match control-store's exception for root-owned sticky temporary ancestors.
-      if ((stat.mode & 0o022) !== 0 && !(!final && stat.uid === 0 && (stat.mode & 0o1000) !== 0)) invalid();
+      // Auth directories may live beneath shared mounts; executable verification retains its separate policy.
+      if (kind === 'binary' || final) {
+        if (stat.uid !== 0 && stat.uid !== uid) invalid();
+        if ((stat.mode & 0o022) !== 0 && !(!final && stat.uid === 0 && (stat.mode & 0o1000) !== 0)) invalid();
+      }
       if (final && kind === "directory" && (stat.uid !== uid || (stat.mode & 0o7777) !== 0o700)) invalid();
       if (final && kind === "binary" && (stat.nlink !== 1 || !(stat.mode & 0o111) || (stat.mode & 0o6000) !== 0)) invalid();
     }

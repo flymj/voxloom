@@ -276,14 +276,14 @@ describe("personal provider environment: pinned STATIC contract, not CLI conform
     }
   });
 
-  test("walks ancestors, rejecting group/world writes but allowing root-owned sticky temp parents", () => {
+  test("allows shared auth directory ancestors while preserving executable path checks", () => {
     const f = fixture();
     expect(lstatSync(fixtureParent).uid).toBe(0);
     expect(lstatSync(fixtureParent).mode & 0o1000).toBe(0o1000);
     for (const mode of [0o720, 0o702, 0o777]) {
       chmodSync(f.root, mode);
       expect(lstatSync(f.root).mode & 0o7777).toBe(mode);
-      rejects({ executable: "a1", version: "0.2.72", authRoot: f.a1Root });
+      expect(prepare({ executable: "a1", version: "0.2.72", authRoot: f.a1Root }).A1_AUTH_PROVIDER).toBe('buc');
       rejects({ executable: "acode", version: "1.4.7", authRoot: f.a1Root, a1Binary: f.a1Binary });
       expect(lstatSync(f.root).mode & 0o7777).toBe(mode);
     }
