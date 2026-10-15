@@ -92,6 +92,8 @@ import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
+import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService } from "../grants/http.ts";
+import { GrantStore } from "../grants/store.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
@@ -736,6 +738,8 @@ export async function startAdminConsole(options: {
     void knowledgeProvisioner.reconcile();
   };
   let personalService: PersonalToolsService | null = null;
+  // Root only: the unified capability grant store (never opened in account workers).
+  let grantStore: GrantStore | null = null;
   let machineDirectory: AccountMachineDirectory | null = null;
   let channelCoordinator: ChannelTaskCoordinator | null = null;
   let channelLedger: ChannelTaskLedger | null = null;
@@ -1006,6 +1010,9 @@ export async function startAdminConsole(options: {
           return knowledge?.reconcile();
         },
       });
+      grantStore = GrantStore.open(options.paths.root);
+      accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry));
+      accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
         ...(personalService === null ? {} : { delegatedTasks: (accountId, installationId, limit) => personalService!.delegatedTasks(accountId, installationId, limit) }) });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
@@ -1110,6 +1117,7 @@ export async function startAdminConsole(options: {
         await personalService?.drain().catch(() => {});
         personalService?.close();
         machineDirectory?.close();
+        grantStore?.close();
         bindParentLinkRunEventsSink(null);
         await Promise.all([closingKnowledge, accountContext.workers?.close()]);
         await closeRuntime();
@@ -1131,6 +1139,7 @@ export async function startAdminConsole(options: {
     await personalService?.drain().catch(() => {});
     personalService?.close();
     machineDirectory?.close();
+    grantStore?.close();
     bindParentLinkRunEventsSink(null);
     await Promise.all([knowledge?.close(), accountContext.workers?.close()]);
     await closeRuntime();
@@ -1296,6 +1305,9 @@ interface ConsoleAccountContext {
   mcp?: (request: Request) => Promise<Response | null>;
   /** Parent only: what a source account sees of the groups borrowing its capabilities, and its withdraw action. */
   capabilityShares?: CapabilityShares;
+  /** Parent only: `/api/admin/v1/grants*` (operator) and the signed-in account's own grants / withdraw. */
+  grants?: (request: Request) => Promise<Response | null>;
+  grantShares?: GrantAccountHttp;
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -1334,6 +1346,8 @@ async function handleRequest(
   if (personal != null) return personal;
   const capabilityShares = await accounts.capabilityShares?.handle(request);
   if (capabilityShares != null) return capabilityShares;
+  const grantShares = await accounts.grantShares?.handle(request);
+  if (grantShares != null) return grantShares;
   const authentication = await accounts.auth?.handle(request);
   if (authentication != null) return authentication;
   if (!/^\/api\/admin\/v1(?:\/|$)/u.test(url.pathname)) {
@@ -1391,6 +1405,13 @@ async function handleRequest(
     }
     if (accounts.worker && /^\/api\/admin\/v1\/(?:provisions|knowledge\/catalog)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform provisions are unavailable in account workers." });
+    }
+    if (accounts.worker && /^\/api\/admin\/v1\/grants(?:\/|$)/u.test(url.pathname)) {
+      return jsonResponse(403, { code: "operator_required", message: "Capability grants are managed by the platform operator." });
+    }
+    if (accounts.grants !== undefined) {
+      const grantsResponse = await accounts.grants(request);
+      if (grantsResponse !== null) return grantsResponse;
     }
     if (accounts.worker && accounts.sources !== undefined) {
       // User-added KB MCP sources live in the account; the root console never serves them.

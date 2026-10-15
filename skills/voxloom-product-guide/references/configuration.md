@@ -52,6 +52,15 @@
 - CLI：`voxloom installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]`；`voxloom installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]`，`--servers` 形如 `[{"serverId":"quotes","tools":[{"name":"get_quote","access":"read"}]}]`（纯字符串工具名按读处理）；新增而缺少 `--ack` / `--ack-write` 时只打印预览并以非零状态退出。写调用记录：`voxloom installation shared-mcp-audit --installation ID [--json]`；来源账号查看与撤回：`voxloom my capability-shares list|withdraw --installation ID`。
 - 删除仍被共享的 MCP 服务会返回 `in_use` 并列出引用它的会话。
 
+### 统一授予记录（grant）
+
+grant 是统一的授予记录：谁（来源账号或平台）把什么（MCP 工具、插件或 skill）授予谁（目前只有钉钉群 installation 的成员），带版本号、审计和 policy。同一对象下，MCP 与插件这两类凭据型授予最多一个；新增或扩大授予需要确认（`--ack`）。
+
+本期只有 skill 族可以通过接口和 CLI 创建与修改，它在第二阶段才在运行时生效；mcp 和 plugin 族暂不可创建（返回 `grant_family_not_enforced`），仍按上面的「群共享」配置。
+
+- operator CLI：`voxloom grant list [--family F] [--audience installation:ID] [--principal account:ID|platform] [--json]`；`grant show --id ID`；`grant create --family skill --principal account:ID|platform --audience installation:ID --items JSON [--policy JSON] [--ack]`；`grant update --id ID [--items JSON] [--policy JSON] --expected-revision N [--ack]`；`grant suspend|resume|revoke --id ID --expected-revision N`。缺少 `--ack` 时只打印预览并以退出码 2 结束。
+- HTTP：operator 使用 `/api/admin/v1/grants`（账号 worker 返回 403 `operator_required`）；账号本人使用 `/api/auth/v1/grants` 列出自己授出的记录，`POST /api/auth/v1/grants/:id/withdraw` 撤回；CLI 为 `voxloom my grants list|withdraw --id ID`。
+
 ## Agent 定义
 
 | 字段 | 用途 |

@@ -79,7 +79,8 @@ async function dispatch(args: readonly string[], context: MyContext): Promise<Cl
   if (group === "agent") return agent(action, rest, context);
   if (group === "task") return task(action, rest, context);
   if (group === "capability-shares") return capabilityShares(action, rest, context);
-  throw new Error("用法：voxloom my login|status|logout|team|agent|task|capability-shares ...");
+  if (group === "grants") return grants(action, rest, context);
+  throw new Error("用法：voxloom my login|status|logout|team|agent|task|capability-shares|grants ...");
 }
 
 function rejectPassword(args: readonly string[]): void {
@@ -450,6 +451,29 @@ async function capabilityShares(action: string | undefined, rest: readonly strin
     return success(json ? { withdrawn: true, installationId } : `已撤回 ${installationId} 的共享`, json);
   }
   throw new Error("用法：voxloom my capability-shares list|withdraw --installation ID");
+}
+
+// ---------- grants ----------
+
+async function grants(action: string | undefined, rest: readonly string[], context: MyContext): Promise<CliResult> {
+  const json = context.json;
+  if (action === "list") {
+    const options = parseOptions(rest, ["--server"]);
+    const result = await clientFor(context, options).request<any>("GET", "/api/auth/v1/grants");
+    const list: any[] = result?.grants ?? [];
+    const line = (grant: any): string => {
+      const items = (grant.items as any[]).map((item) => item.kind === "mcp_tool" ? `${item.serverId}/${item.tool}:${item.access}` : item.kind === "plugin" ? item.pluginId : item.kind === "skill" ? item.name : "整个 skill 库").join("、");
+      return `${grant.grantId}  ${grant.family}  ${grant.status}  rev=${grant.revision}  ${grant.audienceName ?? grant.audience.ref}  ${items}`;
+    };
+    return success(json ? list : list.length === 0 ? "没有授予记录" : list.map(line).join("\n"), json);
+  }
+  if (action === "withdraw") {
+    const options = parseOptions(rest, ["--server", "--id"]);
+    const id = required(options, "--id");
+    await clientFor(context, options).request("POST", `/api/auth/v1/grants/${encodeURIComponent(id)}/withdraw`, { body: {} });
+    return success(json ? { withdrawn: true, id } : `已撤回授予 ${id}`, json);
+  }
+  throw new Error("用法：voxloom my grants list|withdraw --id ID");
 }
 
 // ---------- tasks ----------
