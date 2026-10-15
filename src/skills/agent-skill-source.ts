@@ -1,11 +1,41 @@
 import { spawn } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { idSchema } from "../domain.ts";
+import { agentHomePath } from "../workspaces/agent-workspaces.ts";
 import type { AgentSkillSourceResolver } from "./agent-skill-manager.ts";
+import { extractSkillArchive } from "./skill-archive.ts";
+
+/** A refusal with a stable code; the code is also the message prefix so it survives plain `Error` transport. */
+export class SkillSourceError extends Error {
+  constructor(readonly code: "skill_source_denied", message: string) { super(`${code}: ${message}`); this.name = "SkillSourceError"; }
+}
+const ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
+const ARCHIVE_TIMEOUT_MS = 75_000;
+const ARCHIVE_MAX_REDIRECTS = 3;
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const archiveExtension = (pathname: string): ".zip" | ".tar.gz" | ".tgz" | null => {
+  const lower = pathname.toLowerCase();
+  return lower.endsWith(".zip") ? ".zip" : lower.endsWith(".tar.gz") ? ".tar.gz" : lower.endsWith(".tgz") ? ".tgz" : null;
+};
+/** The URL when `value` is shaped like a downloadable skill archive (any scheme; the scheme is judged by the caller). */
+function archiveUrl(value: string): URL | null {
+  if (/[\u0000-\u0020\u007f]/u.test(value)) return null;
+  let url: URL;
+  try { url = new URL(value); } catch { return null; }
+  if (!["http:", "https:"].includes(url.protocol)) return null;
+  return archiveExtension(url.pathname) === null ? null : url;
+}
+
+/** The Agent's own working directory, resolved (it may not exist yet). */
+export function ownAgentHome(paths: VoxLoomPaths, agentId: string): string {
+  const home = agentHomePath(paths, agentId);
+  try { return realpathSync(home); } catch { return home; }
+}
 
 export interface SkillGitOptions { signal: AbortSignal; env: NodeJS.ProcessEnv; maxBytes?: number }
 export type SkillGitRunner = (args: string[], options: SkillGitOptions) => Promise<Buffer>;
@@ -90,12 +120,84 @@ function checkDownloadBudget(repository: string): void {
   walk(repository, 0);
 }
 
-export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: { git?: SkillGitRunner } = {}): AgentSkillSourceResolver {
+export type SkillArchiveFetch = (url: string, init: { redirect: "manual"; signal: AbortSignal; headers: Record<string, string> }) => Promise<Response>;
+
+/**
+ * https only; at most 3 redirects, each to https on the very same host and port; content-length and streamed size capped;
+ * the body is hashed while it is written. Returns the file path and its sha256.
+ */
+async function downloadArchive(start: URL, directory: string, fetchImpl: SkillArchiveFetch, signal: AbortSignal, maxBytes: number): Promise<{ file: string; sha256: string }> {
+  const deny = (reason: string): never => { throw new SkillSourceError("skill_source_denied", reason); };
+  if (start.protocol !== "https:") deny("Skill archive sources must use https");
+  if (start.username || start.password) deny("Skill archive URL must not carry credentials");
+  const origin = start.host;
+  let current = start;
+  let response: Response | undefined;
+  for (let hop = 0; ; hop += 1) {
+    signal.throwIfAborted();
+    response = await fetchImpl(current.href, { redirect: "manual", signal, headers: { accept: "application/zip, application/gzip, application/octet-stream" } });
+    if (!REDIRECTS.has(response.status)) break;
+    if (hop >= ARCHIVE_MAX_REDIRECTS) deny("Skill archive download redirected too many times");
+    const location = response.headers.get("location");
+    try { await response.body?.cancel(); } catch { /* nothing to read */ }
+    if (!location) deny("Skill archive redirect has no location");
+    let next: URL;
+    try { next = new URL(location!, current); } catch { return deny("Skill archive redirect is invalid"); }
+    if (next.protocol !== "https:" || next.host !== origin || next.username || next.password) deny("Skill archive redirects may only stay on the same https host");
+    current = next;
+  }
+  if (!response.ok) throw new Error(`Skill archive download failed (HTTP ${response.status})`);
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) throw new Error("Skill archive exceeds the 64 MiB download limit");
+  if (response.body === null) throw new Error("Skill archive response has no body");
+  const extension = archiveExtension(current.pathname) ?? archiveExtension(start.pathname) ?? ".zip";
+  const file = join(directory, `archive${extension}`);
+  const hash = createHash("sha256");
+  const fd = openSync(file, "wx", 0o600);
+  let received = 0;
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      if (received > maxBytes) { void reader.cancel().catch(() => undefined); throw new Error("Skill archive exceeds the 64 MiB download limit"); }
+      hash.update(value);
+      writeSync(fd, value);
+    }
+  } finally { closeSync(fd); }
+  return { file, sha256: hash.digest("hex") };
+}
+
+export interface AgentSkillSourceOptions {
+  git?: SkillGitRunner;
+  /** Test seam; defaults to the global fetch. */
+  fetch?: SkillArchiveFetch;
+  archiveTimeoutMs?: number;
+  archiveMaxBytes?: number;
+}
+
+export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: AgentSkillSourceOptions = {}): AgentSkillSourceResolver {
   const git = options.git ?? runSkillGit;
   return { async resolve(input) {
     input.signal.throwIfAborted();
     const subject = idSchema.parse(input.subjectId).toLowerCase();
     const sub = subdirectory(input.subdirectory);
+    const remote = archiveUrl(input.source);
+    if (remote !== null) {
+      if (remote.protocol !== "https:") throw new SkillSourceError("skill_source_denied", "Skill archive sources must use https");
+      if (input.ref !== undefined) throw new Error("A Git ref cannot be used with a Skill archive source");
+      const temporary = mkdtempSync(join(tmpdir(), "vox-skill-archive-"));
+      const cleanup = () => rmSync(temporary, { recursive: true, force: true });
+      try {
+        const signal = AbortSignal.any([input.signal, AbortSignal.timeout(options.archiveTimeoutMs ?? ARCHIVE_TIMEOUT_MS)]);
+        const { file, sha256 } = await downloadArchive(remote, temporary, options.fetch ?? ((url, init) => fetch(url, init)), signal, options.archiveMaxBytes ?? ARCHIVE_MAX_BYTES);
+        const output = join(temporary, "package");
+        extractSkillArchive(file, output, sub === "" ? {} : { subdirectory: sub });
+        return { path: output, provenance: { kind: "archive", source: remote.href, sha256 }, cleanup };
+      } catch (error) { cleanup(); throw error; }
+    }
     if (isAbsolute(input.source)) {
       if (input.ref !== undefined) throw new Error("A Git ref cannot be used with a local Skill source");
       const source = realpathSync(input.source);
@@ -104,8 +206,11 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: { g
       const data = realpathSync(paths.root);
       const ownSources = join(data, "agents", subject, "skill-sources");
       const projects = join(data, "projects");
-      if (inside(data, selected) && !inside(ownSources, selected) && !inside(projects, selected)) throw new Error("Skill source cannot read private service state or other Agents");
-      if (!inside(ownSources, selected)) assertAccountResourcePath(paths, selected);
+      // The Agent's own working directory (agent-homes/<agentId>) is a source; other Agents' homes are private state.
+      const ownHome = ownAgentHome(paths, input.subjectId);
+      const own = inside(ownSources, selected) || inside(ownHome, selected);
+      if (inside(data, selected) && !own && !inside(projects, selected)) throw new Error("Skill source cannot read private service state or other Agents");
+      if (!own) assertAccountResourcePath(paths, selected);
       return { path: selected, provenance: { kind: "local", source: selected } };
     }
     gitSource(input.source);

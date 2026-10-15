@@ -118,6 +118,20 @@ export function mcpConfirmationText(input: { agentName: string; serverId: string
 export function mcpConfirmationGroupSafeText(taskShortId: string): string {
   return `任务 ${taskShortId} 在等发起人确认一项写操作，详情已私信发给发起人。`;
 }
+/** A self-change approval (install/enable skill, change config) waiting for the Agent owner in the conversation. */
+export function selfConfirmationText(input: { summary: string; code: string; minutes: number }): string {
+  return `Agent 请求${input.summary}，回复「确认 ${input.code}」同意，「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
+}
+export function selfConfirmationGroupSafeText(taskShortId: string): string {
+  return `任务 ${taskShortId} 的 Agent 请求修改自身配置或技能，等待发起人确认，详情已私信发给发起人。`;
+}
+/** Group variant when the initiator cannot be messaged privately: content-free, addressed to them, confirm in Console. */
+export function selfConfirmationConsoleText(taskShortId: string): string {
+  return `任务 ${taskShortId} 的 Agent 请求修改自身配置或技能，请发起人在 Console「我的任务」确认。`;
+}
+export const SELF_CONFIRMED_TEXT = "已确认，变更已写入；新安装或启用的 skill 从下一条消息起可用。";
+export const SELF_CANCELLED_TEXT = "已取消，未做任何修改。";
+export const SELF_CONFIRM_FAILED_TEXT = "确认没有生效（Agent 已被修改或写入失败），请让 Agent 重新提出。";
 export const MCP_CONFIRMED_TEXT = "已确认，正在执行";
 export const MCP_CANCELLED_TEXT = "已取消";
 export const MCP_CONFIRMATION_UNKNOWN_TEXT = "没有找到对应的待确认操作，可能已过期或已处理。";

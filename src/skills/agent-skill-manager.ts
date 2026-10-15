@@ -6,6 +6,7 @@ import { z } from "zod";
 
 import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { ownAgentHome } from "./agent-skill-source.ts";
 import { agentSkillRefSchema, agentSkillsSchema, idSchema, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import type { AgentSkillOperationRecord, Registry } from "../storage/registry.ts";
 import {
@@ -26,10 +27,12 @@ export interface HostSkillManagementContext {
 }
 
 export interface AgentSkillSourceProvenance {
-  kind: "local" | "git";
+  kind: "local" | "git" | "archive";
   source: string;
   ref?: string;
   commit?: string;
+  /** Archive sources: digest of the downloaded bytes. */
+  sha256?: string;
 }
 
 export interface ResolvedAgentSkillSource {
@@ -137,6 +140,7 @@ function sourceLabel(provenance: AgentSkillSourceProvenance): string {
     const revision = provenance.commit ?? provenance.ref;
     return revision === undefined ? `git:${provenance.source}` : `git:${provenance.source}@${revision}`;
   }
+  if (provenance.kind === "archive") return `archive:${provenance.source}#sha256=${provenance.sha256 ?? ""}`;
   return `local:${provenance.source}`;
 }
 
@@ -245,7 +249,7 @@ export class AgentSkillManagerService {
         signal: context.signal,
       });
       throwIfAborted(context.signal);
-      const authorizedSource = resolved.provenance.kind === "git"
+      const authorizedSource = resolved.provenance.kind !== "local"
         ? this.#validatedResolvedPath(resolved.path)
         : this.#authorizeSource(identity.subject_id, resolved.path);
       const staged = this.#store.stage(identity.subject_id, authorizedSource);
@@ -316,13 +320,14 @@ export class AgentSkillManagerService {
     const locations = this.#store.locations(subjectId);
     const ownSources = resolve(locations.sourcesDir);
     const accountProjects = resolve(dataRoot, "projects");
+    const ownHome = ownAgentHome(this.#paths, subjectId);
     if (isInside(dataRoot, canonical)) {
-      if (!isInside(ownSources, canonical) && !isInside(accountProjects, canonical)) {
+      if (!isInside(ownSources, canonical) && !isInside(accountProjects, canonical) && !isInside(ownHome, canonical)) {
         throw new Error("Agent Skill source is private VoxLoom state or belongs to another Agent");
       }
       return canonical;
     }
-    return assertAccountResourcePath(this.#paths, canonical);
+    return isInside(ownHome, canonical) ? canonical : assertAccountResourcePath(this.#paths, canonical);
   }
 
   #validatedResolvedPath(candidate: string): string {

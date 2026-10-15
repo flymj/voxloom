@@ -1247,3 +1247,82 @@ describe("write-tier MCP confirmation by DingTalk reply", () => {
     p.f.release();
   }, 60_000);
 });
+
+describe("self-change approval confirmation by DingTalk reply", () => {
+  const change = { kind: "agent_skills" as const, expectedRevision: 1, patch: { skills: [{ name: "demo", digest: "a".repeat(64) }] }, installed: true,
+    items: [{ key: "skills+:demo", field: "skills", tier: "confirm" as const, before: null, after: { name: "demo", digest: "a".repeat(64) } }] };
+  async function parked(conversation: Partial<SubmitIntakeInput> = {}) {
+    const { SelfApprovals } = await import("../src/accounts/personal-tools/self-approvals.ts");
+    const { selfConfirmationGroupSafeText, selfConfirmationText } = await import("../src/accounts/personal-tools/channel-messages.ts");
+    const f = await fixture({ "MARK-S": "hold" });
+    const w = watched(f);
+    const approvals = new SelfApprovals();
+    const tasks = {
+      ...w.tasks,
+      channelTaskOutcome: async (u: string, id: string) => {
+        const outcome = await w.tasks.channelTaskOutcome(u, id);
+        const pending = approvals.firstPending(u, id);
+        if (pending === null) return outcome;
+        return { ...outcome, status: "waiting_for_approval" as const, selfConfirmation: { ...pending, minutes: 10 } };
+      },
+      decideSelfConfirmation: async (u: string, id: string, code: string, decision: "approve" | "reject") => {
+        const found = approvals.findPendingByCode(u, id, code);
+        if (found === null) return "unknown" as const;
+        const apply = approvals.decide(u, id, found.approvalId, found.revision, decision);
+        if (apply !== null) approvals.finish(apply.approvalId, "applied");
+        return apply === null ? "rejected" as const : "applied" as const;
+      },
+    };
+    const c = fresh(f.ports({ tasks: tasks as never }));
+    const first = f.submit("MARK-S", conversation);
+    await f.pump(c, settled(f, first));
+    const requestId = f.ledger.getIntake(first)!.requestId!;
+    const view = approvals.create({ userId: U1, requestId, ownerAccountId: U1, agentId: f.agent.agentId, change });
+    const code = approvals.firstPending(U1, requestId)!.code;
+    const text = selfConfirmationText({ summary: "安装并启用 skill demo", code, minutes: 10 });
+    return { f, c, first, requestId, approvals, view, code, text, safe: selfConfirmationGroupSafeText(requestId.slice(0, 8)) };
+  }
+
+  test("direct: full text with the code goes to the requester; 确认 CODE applies it", async () => {
+    const p = await parked();
+    await p.f.pump(p.c, () => p.f.deliveries(p.first).some((d) => d.dedupeKey.startsWith("self:")));
+    const out = p.f.deliveries(p.first).filter((d) => d.dedupeKey.startsWith("self:"));
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ kind: "approval_needed", targetKind: "direct" });
+    expect(p.f.bodyOf(p.first, out[0]!.dedupeKey)).toBe(p.text);
+    expect(p.text).toContain(`「确认 ${p.code}」同意，「取消 ${p.code}」拒绝`);
+    expect(p.f.deliveries(p.first).some((d) => d.dedupeKey.startsWith("approval:"))).toBe(false);
+    const confirm = p.f.submit(`确认 ${p.code.toLowerCase()}`);
+    await p.f.pump(p.c, settled(p.f, confirm));
+    expect(p.f.ledger.getIntake(confirm)).toMatchObject({ outcome: "command", reason: "self_confirmed", userId: U1, requestId: p.requestId });
+    expect(p.f.bodyOf(confirm, "mcp_reply")).toContain("下一条消息");
+    expect(p.approvals.stateOf(p.view.approvalId)).toBe("applied");
+    p.f.release();
+  }, 60_000);
+
+  test("取消 CODE rejects; an unknown code decides nothing", async () => {
+    const p = await parked();
+    const wrong = p.f.submit("确认 ZZZZZZ");
+    await p.f.pump(p.c, settled(p.f, wrong));
+    expect(p.f.ledger.getIntake(wrong)).toMatchObject({ outcome: "command", reason: "mcp_code_unknown" });
+    expect(p.approvals.stateOf(p.view.approvalId)).toBe("pending");
+    const cancel = p.f.submit(`取消 ${p.code}`);
+    await p.f.pump(p.c, settled(p.f, cancel));
+    expect(p.f.ledger.getIntake(cancel)).toMatchObject({ reason: "self_cancelled" });
+    expect(p.approvals.stateOf(p.view.approvalId)).toBe("rejected");
+    p.f.release();
+  }, 60_000);
+
+  test("group: content-free line in the group, code privately; another member's reply is ignored", async () => {
+    const p = await parked({ ...GROUP });
+    await p.f.pump(p.c, () => p.f.deliveries(p.first).filter((d) => d.dedupeKey.startsWith("self:")).length >= 2);
+    const out = p.f.deliveries(p.first).filter((d) => d.dedupeKey.startsWith("self:"));
+    expect(p.f.bodyOf(p.first, out.find((d) => d.targetKind === "direct")!.dedupeKey)).toBe(p.text);
+    expect(p.f.bodyOf(p.first, out.find((d) => d.targetKind === "conversation")!.dedupeKey)).toBe(p.safe);
+    expect(p.safe).not.toContain(p.code);
+    const other = p.f.submit(`确认 ${p.code}`, { ...GROUP, sender: ID2 });
+    await p.f.pump(p.c, settled(p.f, other));
+    expect(p.approvals.stateOf(p.view.approvalId)).toBe("pending");
+    p.f.release();
+  }, 60_000);
+});

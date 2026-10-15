@@ -109,7 +109,7 @@ export async function invokeAgentSkills(input: {
     const items = classifiedItems(body.items);
     if (items === null || !items.some(item => item.tier === "confirm")) throw new SelfExecutionError("self_failed");
     const partial = installed === null ? {} : { ...installed, enabled: false, effective: "installed_unselected" };
-    return { pending: { kind: "agent_skills", expectedRevision: revision as number, patch: { skills: target }, items }, partial };
+    return { pending: { kind: "agent_skills", expectedRevision: revision as number, patch: { skills: target }, items, ...(installed === null ? {} : { installed: true }) }, partial };
   }
   if (response.status === 404) throw new SelfExecutionError("self_unavailable");
   if (response.status !== 200 || !Number.isSafeInteger(body.revision) || (body.revision as number) < 1) throw new SelfExecutionError("self_failed");
