@@ -52,6 +52,7 @@ import { SELF_ERROR_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeA
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
 import { MACHINE_ERROR_CODES, MachineExecutionError, machineExecArgsSchema, machineListArgsSchema, machineResultSchema, type MachineExecutionPort } from "../accounts/machine-protocol.ts";
+import { readSkillPackagePage, skillFetchParamsSchema, skillFetchResultSchema, skillScopeWireSchema, skillSourceKey, SkillFetchError } from "./skill-fetch.ts";
 import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
@@ -69,6 +70,7 @@ export const PARENT_METHODS = Object.freeze({
   agentsInvoke: "agents.invoke",
   artifactsInvoke: "artifacts.invoke",
   skillsInvoke: "skills.invoke",
+  skillsFetch: "skills.fetch",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
 export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict"] as const;
@@ -144,6 +146,8 @@ export const linkSchemas = {
     knowledge: personalKnowledgeGrantSchema.nullable().optional(),
     /** A parent-issued grant for the loopback MCP mount proxy, captured separately from model-controlled run input. */
     mcp: mcpRunGrantSchema.nullable().optional(),
+    /** Trusted skill refs (Agent-selected + shared library) the executor may fetch with `skills.fetch`; no paths. */
+    skillScope: skillScopeWireSchema.optional(),
   }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
   runRefParams: z.object({ runRef }).strict(),
@@ -179,6 +183,8 @@ export const linkSchemas = {
     args: jsonObject,
   }).strict(),
   skillsResult: skillsResultSchema,
+  skillFetchParams: skillFetchParamsSchema.extend({ runRef }).strict(),
+  skillFetchResult: skillFetchResultSchema,
   dispatched: z.object({ runtimeRunId: id256, taskId: id256 }).strict(),
   status: z.object({ status: z.string().min(1).max(64) }).strict(),
   empty: z.object({}).strict(),
@@ -443,6 +449,15 @@ export interface ExecutorLinkServer {
     knowledge?: PersonalKnowledgeGrant | null;
     /** Mounted MCP servers behind the parent's loopback proxy; older dispatch schemas fail `executor_mcp_unsupported`. */
     mcp?: McpRunGrant | null;
+    /**
+     * The run's skill refs plus the parent-side snapshot directory behind each. Refs go to the executor; directories never do.
+     * Every ref needs a source; `skills.fetch` serves only these (digest, name) pairs while the run is live.
+     */
+    skillPackages?: {
+      agent: Array<{ name: string; digest: string }>;
+      extra: Array<{ name: string; digest: string; origin: "account_library" | "group_grant"; owner: { kind: "platform" } | { kind: "account"; accountId: string } }>;
+      sources: ReadonlyArray<{ name: string; digest: string; dir: string }>;
+    } | null;
     /** User-owned model information: when present, a private proxy grant is minted and sent to the executor. */
     privateModel?: {
       route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model"> & Partial<Pick<PrivateModelRoute, "requestProfile">>;
@@ -479,6 +494,8 @@ interface RunEntry {
   agents: AgentCallExecutionPort | null;
   artifacts: AgentArtifactExecutionPort | null;
   skills: SkillsExecutionPort | null;
+  /** `<digest>/<name>` -> snapshot directory the executor may fetch for this run; absent entries are refused. */
+  skillSources: ReadonlyMap<string, string>;
   machineAbort: AbortController;
 }
 interface Session {
@@ -711,6 +728,18 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           if (error instanceof SelfExecutionError) throw new SelfExecutionError(error.code);
           throw new SelfExecutionError("self_failed");
         } finally { if (timer !== null) clearTimeout(timer); }
+      },
+    });
+    channel.register(PARENT_METHODS.skillsFetch, {
+      params: linkSchemas.skillFetchParams, result: linkSchemas.skillFetchResult, codes: ["skill_fetch_denied", "skill_fetch_failed"],
+      async handler(p) {
+        // Only (digest, name) pairs registered for this live run; the directory comes from the parent's own registry, never the request.
+        const entry = lookup(session, p.runRef);
+        const dir = entry?.skillSources.get(skillSourceKey(p.digest, p.name));
+        if (!entry || entry.refused || entry.machineAbort.signal.aborted || dir === undefined) throw new SkillFetchError("skill_fetch_denied");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new SkillFetchError("skill_fetch_denied");
+        try { return readSkillPackagePage(dir, p.cursor); }
+        catch (error) { throw new SkillFetchError(error instanceof SkillFetchError ? error.code : "skill_fetch_failed"); }
       },
     });
     channel.register("personal.bindRun", {
@@ -982,12 +1011,19 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
-    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, session: privateSession, knowledge, mcp }) {
+    async dispatchRun({ plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, agents, artifacts, skills, session: privateSession, knowledge, mcp, skillPackages }) {
       if ((machines !== undefined || self !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
       const parsedMcp = mcp == null ? null : mcpRunGrantSchema.safeParse(mcp);
       if (parsedMcp !== null && (personal === null || !parsedMcp.success)) throw new ExecutorLinkError("executor_call_failed");
+      const parsedSkillScope = skillPackages == null ? null : skillScopeWireSchema.safeParse({ agent: skillPackages.agent, extra: skillPackages.extra });
+      const skillSources = new Map<string, string>();
+      if (parsedSkillScope !== null) {
+        if (personal === null || !parsedSkillScope.success) throw new ExecutorLinkError("executor_call_failed");
+        for (const source of skillPackages!.sources) skillSources.set(skillSourceKey(source.digest, source.name), source.dir);
+        if ([...parsedSkillScope.data.agent, ...parsedSkillScope.data.extra].some(ref => !skillSources.has(skillSourceKey(ref.digest, ref.name)))) throw new ExecutorLinkError("executor_call_failed");
+      }
       if (privateSession !== undefined && privateSession !== null && (personal === null || !linkSchemas.dispatchParams.shape.session.unwrap().unwrap().safeParse(privateSession).success)) {
         throw new ExecutorLinkError("executor_call_failed");
       }
@@ -998,7 +1034,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, machineAbort: new AbortController() };
+      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       let dispatchSent = false;
       try {
@@ -1031,6 +1067,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
           ...(parsedKnowledge?.success === true ? { knowledge: parsedKnowledge.data } : {}),
           ...(parsedMcp?.success === true ? { mcp: parsedMcp.data } : {}),
+          ...(parsedSkillScope?.success === true && (parsedSkillScope.data.agent.length > 0 || parsedSkillScope.data.extra.length > 0) ? { skillScope: parsedSkillScope.data } : {}),
           privateModel: grantId === null || privateModel === undefined || privateModel === null ? null : {
             grantId,
             modelId: privateModel.route.modelId,
@@ -1045,7 +1082,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         const hasMcp = parsedMcp?.success === true;
         // A peer rejecting a locally valid knowledge dispatch has an incompatible
         // contract. Never retry by dropping the grant, or label malformed local fields as a version fault.
-        if ((hasKnowledge || hasMcp || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
+        if ((hasKnowledge || hasMcp || "skillScope" in params || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
         dispatchSent = true;
         const started = await rpc(session, "run.dispatch", params, linkSchemas.dispatched,
           hasMcp ? "executor_mcp_unsupported" : hasKnowledge ? "executor_knowledge_unsupported" : undefined);

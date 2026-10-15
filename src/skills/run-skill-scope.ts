@@ -6,7 +6,9 @@ import { SkillLibrary } from "./skill-library.ts";
 export type SkillOwner = { kind: "platform" } | { kind: "account"; accountId: string };
 export type ExtraSkillOrigin = "account_library" | "group_grant";
 
-export interface ExtraSkillRef { name: string; digest: string; origin: ExtraSkillOrigin; owner: SkillOwner }
+/** "agent": an Agent-selected skill delivered through the same scope on the executor path (K3); never produced by the resolver. */
+export type ExtraSkillRefOrigin = ExtraSkillOrigin | "agent";
+export interface ExtraSkillRef { name: string; digest: string; origin: ExtraSkillRefOrigin; owner: SkillOwner }
 
 /**
  * Trusted run input field (never accepted from an executor or any external caller): skills layered on top of the

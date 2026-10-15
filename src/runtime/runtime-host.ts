@@ -2159,7 +2159,7 @@ export class RuntimeHost implements CodingRuntimePort {
             commonAgentAwareness({
               modelId: input.modelId,
               revision: input.instructionRevision,
-              skillNames: input.skills?.map(skill => skill.name) ?? [],
+              skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),
               ...(hostCapabilityBinding === undefined ? {} : { hostCapabilityBinding }),
               ...(hostSkillBinding === undefined ? {} : { hostSkillBinding }),
               skillSources: hostSkillBinding !== undefined && hostSkillBinding === input.hostSkillBinding ? "git" : "local_and_git",
