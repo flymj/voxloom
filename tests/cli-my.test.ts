@@ -10,6 +10,8 @@ import { canonicalOrigin } from "../src/cli/my/session.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { GRANT_PLATFORM_HOST_ID } from "../src/grants/model.ts";
+import { GrantStore } from "../src/grants/store.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
@@ -59,7 +61,7 @@ async function fixture() {
     method, headers: { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin: parent.origin, "content-type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  return { parent, registry, accounts, alice: alice!, bob: bob!, stores, dispatches, call };
+  return { parent, paths, registry, accounts, alice: alice!, bob: bob!, stores, dispatches, call };
 }
 
 
@@ -478,4 +480,38 @@ test("capability-shares list shows the groups borrowing my capabilities and with
   const bogus = await my(["capability-shares", "bogus"]);
   expect(bogus.code).not.toBe(0);
   expect(bogus.stderr).toContain("用法");
+});
+
+test("my grants list shows the grants I lend and withdraw revokes them; others' grants are 404", async () => {
+  const { f, my, login } = await cli();
+  await login();
+  const alice = f.alice.user.userId, bob = f.bob.user.userId;
+  const agent = f.registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  f.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "销售群", seenAt: 1 });
+  f.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g2", conversationKind: "group", displayName: "运营群", seenAt: 1 });
+  const g1 = f.registry.bindGroup("c1", "g1", agent.agentId, null);
+  const g2 = f.registry.bindGroup("c1", "g2", agent.agentId, null);
+  expect((await my(["grants", "list"])).stdout).toContain("没有授予记录");
+  const store = GrantStore.open(f.paths.root);
+  cleanups.push(() => store.close());
+  const draft = (installation: typeof g1, accountId: string) => ({ family: "skill" as const, principal: { kind: "account" as const, accountId },
+    audience: { kind: "installation_members" as const, hostAccountId: GRANT_PLATFORM_HOST_ID, ref: installation.installationId, bindingEpoch: installation.bindingEpoch },
+    items: [{ kind: "skill" as const, name: "weekly-report" }] });
+  const mine = store.create({ kind: "operator" }, draft(g1, alice), { acknowledged: ["grant:skill"] });
+  const theirs = store.create({ kind: "operator" }, draft(g2, bob), { acknowledged: ["grant:skill"] });
+  const listed = await my(["grants", "list"]);
+  expect(listed.code).toBe(0);
+  expect(listed.stdout).toContain(mine.grantId);
+  expect(listed.stdout).toContain("销售群");
+  expect(listed.stdout).not.toContain(theirs.grantId);
+  expect(JSON.parse((await my(["grants", "list"], { json: true })).stdout)[0]).toMatchObject({ grantId: mine.grantId, audienceName: "销售群" });
+  const foreign = await my(["grants", "withdraw", "--id", theirs.grantId]);
+  expect(foreign.code).toBe(2);
+  expect(store.get(theirs.grantId)!.status).toBe("active");
+  const withdrawn = await my(["grants", "withdraw", "--id", mine.grantId]);
+  expect(withdrawn.code).toBe(0);
+  expect(store.get(mine.grantId)!.status).toBe("revoked");
+  expect((await my(["grants", "list"])).stdout).toContain("没有授予记录");
+  expect((await my(["grants", "bogus"])).stderr).toContain("用法");
 });

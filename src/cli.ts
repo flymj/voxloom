@@ -41,6 +41,9 @@ import {
   redact,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
+import { GrantAdminService, GrantRequestError } from "./grants/http.ts";
+import type { CapabilityGrant } from "./grants/model.ts";
+import { GrantConfirmationRequired, GrantError, GrantStore, type GrantRevisionConflict } from "./grants/store.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
 import { WorkspaceManager } from "./workspaces/workspace-manager.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "./accounts/personal-tools/channel-ledger.ts";
@@ -171,6 +174,11 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
+  voxloom [--data-dir PATH] grant list [--family F] [--audience installation:ID] [--principal account:ID|platform] [--status S] [--json]  # unified capability grants (phase 1: skill family only; mcp and plugin stay on installation group-sharing)
+  voxloom [--data-dir PATH] grant show --id ID [--json]
+  voxloom [--data-dir PATH] grant create --family skill --principal account:ID|platform --audience installation:ID --items JSON [--policy JSON] [--ack] [--json]  # a new grant needs --ack (preview printed, exit 2 otherwise)
+  voxloom [--data-dir PATH] grant update --id ID [--items JSON] [--policy JSON] --expected-revision N [--ack] [--json]  # widening items or policy needs --ack
+  voxloom [--data-dir PATH] grant suspend|resume|revoke --id ID --expected-revision N [--json]
   voxloom [--data-dir PATH] group ...  # compatibility alias for conversation
   voxloom [--data-dir PATH] knowledge import|list|show|disable|search [options] [--json]
   voxloom [--data-dir PATH] knowledge source list|remove|test [--id ID] [--json]  # alias of "mcp list|remove|test" for --profile knowloom servers
@@ -217,6 +225,7 @@ const HELP = `Usage:
   voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
   voxloom my team check --team ID|preview --team ID [--revision N]|run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]|runs --team ID [--limit N]|limits  # check exits 1 unless the team is ready
   voxloom my agent list|show --agent ID|update --agent ID (--ability TEXT | --profile-file FILE) [--expected-revision N]
+  voxloom my grants list|withdraw --id ID  # grants where you are the source (read-only list) and withdraw
   voxloom my capability-shares list|withdraw --installation ID  # groups that borrow your capabilities (read-only) and withdraw
   voxloom my task show|collaboration|cancel --task ID|reply --task ID --input TEXT|approve|reject --task ID --approval ID [--expected-revision N]
   voxloom [--data-dir PATH] personal recover --user UUID --provider dws [--dry-run] [--json]  # admin uid only; a real run needs the console stopped, --dry-run does not
@@ -2095,6 +2104,73 @@ async function conversationCommand(
   throw new Error("unknown conversation command");
 }
 
+function grantJson(raw: string | undefined, name: string): unknown {
+  if (raw === undefined) return undefined;
+  try { return JSON.parse(raw); } catch { throw new Error(`${name} must be valid JSON`); }
+}
+
+function grantLine(grant: CapabilityGrant): string {
+  const who = grant.principal.kind === "platform" ? "platform" : `account:${grant.principal.accountId}`;
+  const items = grant.items.map((i) => i.kind === "mcp_tool" ? `${i.serverId}/${i.tool}:${i.access}` : i.kind === "plugin" ? i.pluginId : i.kind === "skill" ? i.name : "*").join(",");
+  return `${grant.grantId}  ${grant.family}  ${grant.status}  rev=${grant.revision}  principal=${who}  audience=${grant.audience.kind}:${grant.audience.ref}  items=${items}`;
+}
+
+async function grantCommand(service: GrantAdminService, args: readonly string[], json: boolean): Promise<CliResult> {
+  const action = args[0] ?? "";
+  const rest = args.slice(1);
+  try {
+    if (action === "list") {
+      const options = parseOptions(rest, ["--family", "--audience", "--principal", "--status"]);
+      const grants = service.list({ family: options.values.get("--family"), audience: options.values.get("--audience"),
+        principal: options.values.get("--principal"), status: options.values.get("--status") });
+      if (json) return success({ grants }, true);
+      return success(grants.length === 0 ? "no grants" : grants.map(grantLine).join("\n"), false);
+    }
+    if (action === "show") {
+      const options = parseOptions(rest, ["--id"]);
+      return success(service.get(required(options, "--id")), json);
+    }
+    if (action === "create") {
+      const options = parseOptions(rest, ["--family", "--principal", "--audience", "--items", "--policy"], ["--ack"]);
+      const family = required(options, "--family");
+      const grant = service.create({
+        family, principal: required(options, "--principal"), audience: required(options, "--audience"),
+        items: grantJson(required(options, "--items"), "--items"), policy: grantJson(options.values.get("--policy"), "--policy"),
+        acknowledged: options.flags.has("--ack") ? [`grant:${family}`] : [],
+      });
+      return success(json ? { grant } : grantLine(grant), json);
+    }
+    if (action === "update") {
+      const options = parseOptions(rest, ["--id", "--items", "--policy", "--expected-revision"], ["--ack"]);
+      const id = required(options, "--id");
+      const items = grantJson(options.values.get("--items"), "--items");
+      const policy = grantJson(options.values.get("--policy"), "--policy");
+      if (items === undefined && policy === undefined) throw new Error("pass --items and/or --policy");
+      const family = service.get(id).grant.family;
+      const grant = service.update(id, { items, policy }, integer(options, "--expected-revision")!, options.flags.has("--ack") ? [`grant:${family}`] : []);
+      return success(json ? { grant } : grantLine(grant), json);
+    }
+    if (action === "suspend" || action === "resume" || action === "revoke") {
+      const options = parseOptions(rest, ["--id", "--expected-revision"]);
+      const id = required(options, "--id");
+      const revision = integer(options, "--expected-revision")!;
+      const grant = action === "suspend" ? service.suspend(id, revision) : action === "resume" ? service.resume(id, revision) : service.revoke(id, revision);
+      return success(json ? { grant } : grantLine(grant), json);
+    }
+  } catch (error) {
+    if (error instanceof GrantConfirmationRequired) {
+      if (json) return { code: 2, stdout: JSON.stringify({ code: error.code, details: error.details }), stderr: "" };
+      return { code: 2, stdout: "", stderr: `${error.details.preview}\n${error.details.changes.map((c) => `  - ${c}`).join("\n")}\n需要确认：加上 --ack 重新执行。\n` };
+    }
+    if (error instanceof GrantError || error instanceof GrantRequestError) {
+      const code = error instanceof GrantError ? error.code : error.code;
+      throw new Error(`${code}: ${error.message}${error instanceof GrantError && error.code === "grant_revision_conflict" ? ` (current revision ${(error as GrantRevisionConflict).currentRevision})` : ""}`);
+    }
+    throw error;
+  }
+  throw new Error("usage: grant list|show|create|update|suspend|resume|revoke");
+}
+
 function memoryUseOption(value: string | undefined): "profile" | "retrieval" | undefined {
   if (value === undefined) return undefined;
   if (value !== "profile" && value !== "retrieval") throw new Error("--use must be profile or retrieval");
@@ -3133,6 +3209,10 @@ export async function runCli(
       }
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);
+      }
+      if (command === "grant") {
+        const grants = GrantStore.open(invocation.paths.root);
+        try { return await grantCommand(new GrantAdminService(grants, registry), args, invocation.json); } finally { grants.close(); }
       }
       if (command === "mcp") return await (await import("./mcp/cli.ts")).mcpCommand(invocation.paths, credentials, args, invocation.json);
       if (command === "knowledge" && args[0] === "source") {
