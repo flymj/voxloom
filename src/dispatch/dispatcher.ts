@@ -1,3 +1,4 @@
+import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
 import { isPublicReadIntent, needsPersonalCapability, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
 import type { RunAuthority } from "../accounts/run-authority.ts";
@@ -1455,6 +1456,7 @@ export class Dispatcher {
                   // A push-intent turn carries no Agent Skills, knowledge bases or web access.
                   skills: chatPushIntent === null ? agent.skills : [],
                   ...(skillLayers?.extraSkillScope == null ? {} : { extraSkillScope: skillLayers.extraSkillScope }),
+                  ...(skillLayers?.groupSkillInstall == null ? {} : { groupSkillInstall: skillLayers.groupSkillInstall }),
                   requestedCapabilities: publicReadConversation ? ["read"] : agentWorkspaceScope?.requestedCapabilities ?? authority.requestedCapabilities,
                   ...(agentWorkspaceScope !== null ? {
                     repositoryRoot: agentWorkspaceScope.repositoryRoot,
@@ -1941,13 +1943,17 @@ export class Dispatcher {
         console.warn(`skill grants unavailable for ${input.installation.installationId}: ${errorText(error).slice(0, 200)}`);
       }
     }
-    return resolveRunSkillScope({
+    const resolved = resolveRunSkillScope({
       agentSkills: input.agent.skills,
       builtinNames: builtinSkillIndex().map(skill => skill.name),
       ownerLibrary: { owner, entries: libraryEntriesAt(root) },
       groupGrants,
       libraryOf: (who) => libraryEntriesAt(libraryRootOf(who)),
     });
+    return { ...resolved, groupSkillInstall: groupGrants.length === 0 ? null : {
+      installationId: input.installation.installationId, hostAccountId: deps.hostAccountId,
+      bindingEpoch: input.installation.bindingEpoch, accountId: groupSkillInstallAccount(groupGrants),
+    } };
   }
 
   #workbenchInstructions(

@@ -171,6 +171,7 @@ async function downloadArchive(start: URL, directory: string, fetchImpl: SkillAr
 }
 
 export interface AgentSkillSourceOptions {
+  allowCollection?: boolean;
   git?: SkillGitRunner;
   /** Test seam; defaults to the global fetch. */
   fetch?: SkillArchiveFetch;
@@ -194,7 +195,7 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
         const signal = AbortSignal.any([input.signal, AbortSignal.timeout(options.archiveTimeoutMs ?? ARCHIVE_TIMEOUT_MS)]);
         const { file, sha256 } = await downloadArchive(remote, temporary, options.fetch ?? ((url, init) => fetch(url, init)), signal, options.archiveMaxBytes ?? ARCHIVE_MAX_BYTES);
         const output = join(temporary, "package");
-        extractSkillArchive(file, output, sub === "" ? {} : { subdirectory: sub });
+        extractSkillArchive(file, output, { subdirectory: sub, allowCollection: options.allowCollection ?? false });
         return { path: output, provenance: { kind: "archive", source: remote.href, sha256 }, cleanup };
       } catch (error) { cleanup(); throw error; }
     }
@@ -234,25 +235,42 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
     }, 100);
     try {
       await execute(["init", "--bare", "--quiet", repository]);
-      await inRepo(["remote", "add", "origin", input.source]);
-      await inRepo(["config", "remote.origin.promisor", "true"]);
-      await inRepo(["config", "remote.origin.partialclonefilter", "blob:none"]);
-      await inRepo(["fetch", "--quiet", "--depth=1", "--filter=blob:none", "--no-tags", "--no-recurse-submodules", "origin", ref]);
+      // Alibaba code web links name the same repositories served by the GitLab SSH endpoint.
+      // Use the server's existing SSH identity instead of requiring an interactive HTTPS login.
+      let transport = input.source;
+      if (input.source.startsWith("https://")) {
+        const url = new URL(input.source);
+        if (url.hostname === "code.alibaba-inc.com" && !url.port) transport = `git@gitlab.alibaba-inc.com:${url.pathname.slice(1)}`;
+      }
+      await inRepo(["remote", "add", "origin", transport]);
+      if (!options.allowCollection) {
+        await inRepo(["config", "remote.origin.promisor", "true"]);
+        await inRepo(["config", "remote.origin.partialclonefilter", "blob:none"]);
+      }
+      // Collections consume every selected blob: one bounded fetch avoids an SSH connection per file.
+      await inRepo(["fetch", "--quiet", "--depth=1", ...(options.allowCollection ? [] : ["--filter=blob:none"]), "--no-tags", "--no-recurse-submodules", "origin", ref]);
       const commit = (await inRepo(["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).toString("utf8").trim();
       if (!/^[0-9a-f]{40,64}$/u.test(commit)) throw new Error("Invalid resolved Skill Git commit");
       const listing = (await inRepo(["ls-tree", "-r", "-l", "-z", commit, "--", ...(sub ? [sub] : [])])).toString("utf8");
       const files: Array<{ path: string; oid: string; size: number; mode: number }> = [];
       let total = 0;
-      for (const entry of listing.split("\0").filter(Boolean)) {
-        const match = /^(\d{6}) (\w+) ([0-9a-f]+)\s+(\d+|-)\t([\s\S]+)$/u.exec(entry);
-        if (!match || !["100644", "100755"].includes(match[1]!) || match[2] !== "blob") throw new Error("Skill Git package accepts only regular files");
-        const path = sub ? match[5]!.slice(sub.length + 1) : match[5]!;
-        if ((sub && !match[5]!.startsWith(`${sub}/`)) || subdirectory(path) !== path || !path || path.split("/").includes(".git") || path.split("/").length > 33) throw new Error("Invalid Skill Git package path");
-        const size = Number(match[4]); total += size;
+      const entries = listing.split("\0").filter(Boolean).map(entry => /^(\d{6}) (\w+) ([0-9a-f]+)\s+(\d+|-)\t([\s\S]+)$/u.exec(entry));
+      if (entries.some(entry => entry === null)) throw new Error("Invalid Skill Git tree listing");
+      const packageRoots = entries.flatMap(entry => {
+        const path = entry![5]!;
+        return path === "SKILL.md" || path.endsWith("/SKILL.md") ? [path.slice(0, -"SKILL.md".length)] : [];
+      });
+      for (const match of entries) {
+        // Repository management files and unrelated submodules are not Skill package resources.
+        if (options.allowCollection && !packageRoots.some(root => match![5]!.startsWith(root))) continue;
+        if (!["100644", "100755"].includes(match![1]!) || match![2] !== "blob") throw new Error("Skill Git package accepts only regular files");
+        const path = sub ? match![5]!.slice(sub.length + 1) : match![5]!;
+        if ((sub && !match![5]!.startsWith(`${sub}/`)) || subdirectory(path) !== path || !path || path.split("/").includes(".git") || path.split("/").length > 33) throw new Error("Invalid Skill Git package path");
+        const size = Number(match![4]); total += size;
         if (size > 8 * 1024 * 1024 || total > 64 * 1024 * 1024 || files.length >= 1024) throw new Error("Skill Git package exceeds package limits");
-        files.push({ path, oid: match[3]!, size, mode: match[1] === "100755" ? 0o700 : 0o600 });
+        files.push({ path, oid: match![3]!, size, mode: match![1] === "100755" ? 0o700 : 0o600 });
       }
-      if (!files.some(file => file.path === "SKILL.md")) throw new Error("Skill Git subdirectory must contain SKILL.md");
+      if (!files.some(file => file.path === "SKILL.md" || (options.allowCollection === true && file.path.endsWith("/SKILL.md")))) throw new Error("Skill Git subdirectory must contain SKILL.md");
       mkdirSync(output, { mode: 0o700 });
       for (const file of files) {
         signal.throwIfAborted();

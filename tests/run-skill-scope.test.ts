@@ -64,7 +64,7 @@ test("two grants: the first by grant id wins a conflicting name", () => {
 test("nothing visible: null scope, awareness still explains where skills live", () => {
   const r = resolveRunSkillScope({ agentSkills: [], builtinNames: [], ownerLibrary: null, groupGrants: [], libraryOf });
   expect(r.extraSkillScope).toBeNull();
-  for (const phrase of ["SKILL 位置", "查找顺序", "对话内只能把技能装到本 Agent", "需所有者确认", "Console「Skill 库」", "operator 配置", "Git、https 归档、本 Agent 工作目录中的路径", "不得自行搜索陌生来源", "下一条消息起生效"]) {
+  for (const phrase of ["SKILL 位置", "查找顺序", "群内，安装默认写入唯一共享来源账号", "启用需所有者确认", "operator 在 Console 配置", "安装不会扩大它", "Git、https 归档、本 Agent 工作目录中的路径", "不得自行搜索陌生来源", "下一条消息起生效"]) {
     expect(r.awareness).toContain(phrase);
   }
 });

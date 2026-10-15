@@ -75,6 +75,7 @@ test("share a subset of X's library to a group, see it in a foreground run and a
   f.registry.acceptEvent(eventFor("msg-1"));
   await dispatcher.tick();
   expect(names(f.runtime.calls[0] as never)).toEqual(["alpha", "gamma"]);
+  expect(f.runtime.calls[0]!.groupSkillInstall).toMatchObject({ accountId: x.userId, installationId: installation.installationId, bindingEpoch: installation.bindingEpoch });
 
   // The member's channel private task from the same group.
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [

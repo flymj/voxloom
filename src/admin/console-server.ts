@@ -837,6 +837,17 @@ export async function startAdminConsole(options: {
         skillSharing: {
           grants: { forRun: (authority, context, family) => grantStore === null ? [] : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }).forRun(authority, context, family) },
           bindingEpoch: installationId => registry.getInstallation(installationId)?.bindingEpoch ?? null,
+          groupInstallation: request => {
+            if (request.source.provider !== "dingtalk") return null;
+            const intake = channelLedger?.findKnowledgeIntake(request.source, request.agent);
+            if (!intake || intake.conversationKind !== "group" || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return null;
+            const installation = registry.getInstallation(intake.installationId);
+            const connection = registry.getConnection(intake.connectionId);
+            if (!installation || !installation.enabled || installation.state !== "active" || installation.agentId !== request.agent.agentId
+              || installation.connectionId !== intake.connectionId || installation.conversationId !== request.source.conversationId
+              || !connection?.enabled) return null;
+            return { installationId: installation.installationId, hostAccountId: intake.hostAccountId, bindingEpoch: installation.bindingEpoch };
+          },
         },
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
@@ -1008,9 +1019,29 @@ export async function startAdminConsole(options: {
       fetch: async (request) => {
         if (!isSkillLibraryUploadRequest(request) && request.body !== null) {
           const declared = request.headers.get("content-length");
-          if (declared === null || !(Number(declared) <= MAX_BODY_BYTES)) {
+          if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > MAX_BODY_BYTES)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
           }
+          // Chunked requests and in-process callers need not declare a length. Bound actual bytes
+          // before handing them to JSON routes or forwarding them into an account worker.
+          const reader = request.body.getReader();
+          const chunks: Uint8Array[] = []; let size = 0;
+          try {
+            for (;;) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              size += chunk.value.byteLength;
+              if (size > MAX_BODY_BYTES) {
+                await reader.cancel();
+                return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
+              }
+              chunks.push(chunk.value);
+            }
+          } catch { return jsonResponse(400, { code: "invalid_request", message: "Request body could not be read." }); }
+          finally { reader.releaseLock(); }
+          const bytes = new Uint8Array(size); let offset = 0;
+          for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+          request = new Request(request, { body: bytes });
         }
         const response = await handleRequest(request, admin, registry, token, origin, loopback, accountContext, options.paths.root, options.paths.root);
         return await versionTelemetryErrorResponse(request, response);

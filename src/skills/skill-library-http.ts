@@ -1,8 +1,13 @@
+import { z } from "zod";
+import { resolvePaths } from "../config/paths.ts";
+import { createAgentSkillSourceResolver } from "./agent-skill-source.ts";
+import type { AgentSkillSourceResolver } from "./agent-skill-manager.ts";
+import { importLibraryLink, installLibrarySource, type SkillImportResult } from "./skill-library-import.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
-import { accountJson } from "../accounts/http.ts";
+import { accountJson, readAccountJson, AccountHttpError } from "../accounts/http.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { skillArchiveKind } from "./skill-archive.ts";
@@ -21,9 +26,9 @@ export const isSkillLibraryPath = (pathname: string): boolean => pathname === PR
 export const isSkillLibraryUploadRequest = (request: Request): boolean =>
   request.method === "POST" && new URL(request.url).pathname === UPLOAD_PATH;
 
-export type SkillLibraryHttpOptions =
+export type SkillLibraryHttpOptions = (
   | { kind: "root"; paths: VoxLoomPaths; accountExists: (accountId: string) => boolean }
-  | { kind: "worker"; root: string; accountId: string };
+  | { kind: "worker"; root: string; accountId: string }) & { sourceResolver?: AgentSkillSourceResolver };
 
 class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -34,7 +39,7 @@ const STATUS: Record<string, number> = {
 };
 
 function failure(error: unknown): Response {
-  if (error instanceof HttpError) return accountJson(error.status, { code: error.code, message: error.message });
+  if (error instanceof HttpError || error instanceof AccountHttpError) return accountJson(error.status, { code: error.code, message: error.message });
   if (error instanceof SkillLibraryError) return accountJson(STATUS[error.code] ?? 400, { code: error.code, message: error.message });
   return accountJson(500, { code: "internal_error", message: "The request could not be completed." });
 }
@@ -120,6 +125,14 @@ async function stage(request: Request, libraryRoot: string): Promise<Staged> {
   }
 }
 
+function importResponse(owner: string, result: SkillImportResult): Response {
+  if (!result.entries.length && result.failures.length) {
+    const first = result.failures[0]!;
+    return accountJson(STATUS[first.code ?? ""] ?? 400, { owner, ...result, code: first.code ?? "skill_invalid", message: first.message });
+  }
+  return accountJson(result.failures.length ? 207 : 201, { owner, ...result, entry: result.entries[0] });
+}
+
 /** `/api/admin/v1/skill-library*`: operator picks the owner on the root console; a worker is always its own account. */
 export function createSkillLibraryHandler(options: SkillLibraryHttpOptions): (request: Request) => Promise<Response | null> {
   const resolveOwner = (request: Request): { owner: string; root: string; actor: string } => {
@@ -149,10 +162,24 @@ export function createSkillLibraryHandler(options: SkillLibraryHttpOptions): (re
         const force = url.searchParams.get("force") === "true";
         const staged = await stage(request, library.root);
         try {
-          const entry = library.install(staged.source, { force, actor, origin: staged.origin });
-          return accountJson(201, { owner, entry });
+          const result = await installLibrarySource(library, staged.source, { force, actor, origin: staged.origin });
+          return importResponse(owner, result);
         } finally {
           rmSync(staged.cleanup, { recursive: true, force: true });
+        }
+      }
+      if (rest === "/import" && request.method === "POST") {
+        let body: unknown;
+        try { body = await readAccountJson(request, 8192); } catch (error) { if (error instanceof AccountHttpError) throw error; throw new HttpError(400, "invalid_request", "无法读取 JSON 请求。"); }
+        const parsed = z.object({ source: z.string().min(1).max(4096), ref: z.string().min(1).max(256).optional(), subdirectory: z.string().min(1).max(1024).optional(), force: z.boolean().optional() }).strict().safeParse(body);
+        if (!parsed.success) throw new HttpError(400, "skill_invalid", "请填写有效的仓库或压缩包链接。");
+        const resolver = options.sourceResolver ?? createAgentSkillSourceResolver(resolvePaths(root), { allowCollection: true });
+        try {
+          const result = await importLibraryLink(library, resolver, parsed.data, { actor, signal: request.signal });
+          return importResponse(owner, result);
+        } catch (error) {
+          if (error instanceof SkillLibraryError) throw error;
+          throw new HttpError(400, "skill_source_unavailable", "无法读取来源，请确认链接、分支、子目录及服务器的仓库访问权限；也可以上传压缩包。");
         }
       }
       const named = /^\/([^/]+)$/u.exec(rest);

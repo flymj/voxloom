@@ -91,13 +91,33 @@ async function httpFixture(feishuSmoke?: ConstructorParameters<typeof AdminServi
   }));
   const robotSnapshot = async () => (await (await request(`/robots/${value.robot.robotId}`)).json() as { robot: typeof value.robot }).robot;
   const channelSnapshot = async () => (await (await request("/channels")).json() as Array<typeof value.channel>).find(item => item.connectionId === value.channel.connectionId)!;
-  return { ...value, request, robotSnapshot, channelSnapshot, testSpy, smokeSpy };
+  return { ...value, request, rawRequest: handle, origin: host.origin, token: host.token, robotSnapshot, channelSnapshot, testSpy, smokeSpy };
 }
 
 async function assertConflict(response: Response) {
   expect(response.status).toBe(409);
   expect(await response.json()).toMatchObject({ code: "revision_conflict", message: "This item changed. Refresh and review before saving again." });
 }
+
+test("Console JSON ingress accepts absent length headers and bounds actual chunked bytes before transport", async () => {
+  const value = await httpFixture();
+  const snapshot = await value.robotSnapshot();
+  expect((await value.request(`/robots/${snapshot.robotId}/test`, "POST", expectations(snapshot))).status).toBe(200);
+  const sent = value.robotCalls.length;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) { controller.enqueue(new Uint8Array(128 * 1024 + 1)); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const headers = { authorization: `Bearer ${value.token}`, origin: value.origin, "content-type": "application/json" };
+  const response = await value.rawRequest(new Request(`${value.origin}/api/admin/v1/robots/${snapshot.robotId}/test`, { method: "POST", headers, body: stream }));
+  expect(response.status).toBe(413);
+  expect(cancelled).toBe(true);
+  expect(value.robotCalls.length).toBe(sent);
+  const lying = await value.rawRequest(new Request(`${value.origin}/api/admin/v1/robots/${snapshot.robotId}/test`, { method: "POST", headers: { ...headers, "content-length": "1" }, body: "x".repeat(128 * 1024 + 1) }));
+  expect(lying.status).toBe(413);
+  expect(value.robotCalls.length).toBe(sent);
+});
 
 describe("Console test-send snapshot CAS", () => {
   test("robot snapshot authorized before rotation is rejected without credential reads, transport or quota; a fresh snapshot sends once", async () => {
