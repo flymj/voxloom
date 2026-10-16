@@ -54,7 +54,7 @@ function streamResponse(toolCall: boolean): Response {
   }), { headers: { "content-type": "text/event-stream", "x-request-id": "upstream-chain" } });
 }
 
-function chain(kind: "shared" | "private", toolCall = false) {
+function chain(kind: "shared" | "private", toolCall = false, upstreamUrl = ZEN_URL) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "voxloom-zen-chain-"));
   roots.push(root);
   const seen: CapturedRequest[] = [];
@@ -77,7 +77,7 @@ function chain(kind: "shared" | "private", toolCall = false) {
   if (kind === "shared") {
     providerId = "aliased-zen";
     writeProvisionsRoot(root, withProviderProvision(readProvisionsRoot(root), {
-      providerId, label: "Aliased Zen", baseUrl: ZEN_URL, apiKey: "sk-shared-chain",
+      providerId, label: "Aliased Zen", baseUrl: upstreamUrl, apiKey: "sk-shared-chain",
       apiFormat: "openai", models: [UPSTREAM_MODEL], sharedModels: [UPSTREAM_MODEL],
     }));
     runtimeModels = buildExecutorModelConfig(root).runtimeModels;
@@ -87,7 +87,7 @@ function chain(kind: "shared" | "private", toolCall = false) {
     const tenantRoot = join(root, "users", "alice");
     mkdirSync(join(tenantRoot, "runtime"), { recursive: true });
     writeFileSync(join(tenantRoot, "runtime", "runtime-models.json"), JSON.stringify({
-      providers: { "owner-alias": { base_url: ZEN_URL, api_format: "openai", credential_ref: "file:zen-key" } },
+      providers: { "owner-alias": { base_url: upstreamUrl, api_format: "openai", credential_ref: "file:zen-key" } },
       catalog: { "owner-model": { provider: "owner-alias", model: UPSTREAM_MODEL, capabilities: ["tool_use"] } },
     }));
     writeFileSync(join(tenantRoot, "runtime", "runtime-credentials.json"), JSON.stringify({ "zen-key": "sk-owner-chain" }));
@@ -106,7 +106,7 @@ function chain(kind: "shared" | "private", toolCall = false) {
   expect(encoded).not.toContain("opencode.ai");
   expect(encoded).not.toContain("sk-shared-chain");
   expect(encoded).not.toContain("sk-owner-chain");
-  expect(runtimeModels.providers[providerId]).toHaveProperty("request_profile", "opencode-zen");
+  expect(runtimeModels.providers[providerId]).toHaveProperty("request_profile", upstreamUrl === ZEN_URL ? "opencode-zen" : "opencode-go");
   const configPath = join(root, "executor", "runtime-models.json");
   mkdirSync(join(root, "executor"), { recursive: true });
   writeFileSync(configPath, encoded);
@@ -194,3 +194,16 @@ test("private provider alias survives the proxy chain and maps a returned read c
   expect(exposure.resolve_runtime_name(String(toolCall.payload.name), { model_request_id: "request-chain" })).toBe("read_file");
   expect((fixture.seen[0]!.body.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name)).toEqual(["read", "bash"]);
 });
+
+for (const kind of ["shared", "private"] as const) {
+  test(`${kind} Go model preserves session affinity through both proxies without Zen payload shaping`, async () => {
+    const fixture = chain(kind, false, "https://opencode.ai/zen/go/v1");
+    const events = await collect(fixture);
+    expect(events.at(-1)?.kind).toBe("model.stop");
+    const request = fixture.seen[0]!;
+    expect(request.url).toBe("https://opencode.ai/zen/go/v1/chat/completions");
+    expect(request.headers.get("x-opencode-session")).toBe(SESSION_ID);
+    expect(request.body.tools ?? []).toEqual([]);
+    expect(request.headers.get("authorization")).toBe(`Bearer ${kind === "shared" ? "sk-shared-chain" : "sk-owner-chain"}`);
+  });
+}

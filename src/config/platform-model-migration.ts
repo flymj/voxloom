@@ -211,7 +211,7 @@ export async function applyPlatformModelMigration(
             ),
             apiFormat: format,
             ...(provider.request_profile === "standard" ||
-            provider.request_profile === "opencode-zen"
+            provider.request_profile === "opencode-zen" || provider.request_profile === "opencode-go"
               ? { requestProfile: provider.request_profile }
               : {}),
           });
