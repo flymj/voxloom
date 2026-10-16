@@ -123,7 +123,7 @@ describe("real Console app bundle", () => {
     const pages = [
       ["connections", "入站连接", "/channels", "connections"], ["installations", "Agent 会话", "/conversations/discovered", "destinations"],
       ["robots", "推送机器人", "/robots", "delivery-robots"], ["knowledge", "群知识", "/knowloom/kbs", "conversation-knowledge"],
-      ["workspaces", "代码仓库", "/workspace-root", "repositories"], ["extensions", "技能", "/agents", "skills"],
+      ["workspaces", "代码仓库", "/workspace-root", "repositories"], ["extensions", "技能", "/skill-library/overview", "skills"],
       ["settings", "模型与运行", "/models", "models"],
     ];
     const h = await harness({ transport: path => /\/(channels|installations|robots|robot-bindings|coding-workspaces|conversations\/discovered|knowloom\/kbs)$/.test(path) ? Promise.resolve(Response.json([])) : undefined });

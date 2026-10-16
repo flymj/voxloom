@@ -137,6 +137,39 @@
 .vl-fold-summary { color: var(--muted); font-weight: 400; }
 .vl-fold-body { padding: 4px 12px 12px; }
 
+/* Skill page (U4) */
+.vs-owner { display: flex; align-items: center; gap: 8px; padding: 0 0 10px; color: var(--muted); font-size: 11px; }
+.vs-warn { color: var(--vl-warn-fg); }
+.vs-detail { padding: 14px 16px; }
+.vs-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vs-detail-head h2 { margin: 0; overflow-wrap: anywhere; }
+.vs-meta { margin: 4px 0; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.vs-block { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vs-block h3 { margin: 0 0 6px; font-size: 12px; }
+.vs-evidence { margin: 4px 0 8px; padding-left: 18px; font-size: 11px; color: var(--muted); }
+.vs-override-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vs-actions { display: flex; gap: 8px; margin-top: 16px; }
+.vs-tabs { display: flex; gap: 4px; margin: 0 0 12px; border-bottom: 1px solid var(--line); }
+.vs-tab { padding: 6px 14px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); cursor: pointer; }
+.vs-tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+.vs-target { margin: 14px 0 0; border: 1px solid var(--line); border-radius: var(--radius); }
+.vs-banner:empty { display: none; }
+.vs-checklist, .vs-results { margin: 8px 0 0; padding: 0; list-style: none; }
+.vs-check { padding: 9px 0; border-bottom: 1px solid var(--line); }
+.vs-check.invalid { opacity: .75; }
+.vs-check-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vs-path { font-size: 10px; }
+.vs-problem { color: var(--vl-error-fg); font-size: 11px; }
+.vs-conflict { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--vl-warn-fg); font-size: 11px; }
+.vs-result { display: flex; gap: 8px; align-items: center; padding: 7px 8px; border-radius: 5px; }
+.vs-result.ok { background: var(--vl-ok-bg); color: var(--vl-ok-fg); }
+.vs-result.fail { background: var(--vl-error-bg); color: var(--vl-error-fg); }
+tr[data-new="1"] td { background: var(--vl-ok-bg); }
+.vs-effective { display: grid; gap: 6px; }
+.vs-eff-line, .vs-eff-head { margin: 0; }
+.vs-eff-label { color: var(--muted); }
+.vs-enable-list { margin: 4px 0; padding: 8px 12px; list-style: none; border: 1px solid var(--line); border-radius: var(--radius); }
+
 /* Phone width: 16px gutters, nothing pushes the page sideways */
 @media (max-width: 800px) {
   :root { --vl-gutter: 16px; }

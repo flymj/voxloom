@@ -3,9 +3,9 @@ import type { FeaturePage } from "../types.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, validateAgentSelection, validateAgentSkills, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory, sandboxLabel, validWorkspacePath } from "./model.ts";
-import { type SkillPicker, type SkillPickerContext } from "../extensions/skill-picker.ts";
-import { createSkillTablePicker } from "../extensions/skill-table-picker.ts";
-import { parseCatalog } from "../extensions/model.ts";
+import { type SkillPickerContext } from "../extensions/skill-picker.ts";
+import { sameRefs } from "../extensions/model.ts";
+import { createSkillEffectiveView, type SkillEffectiveView } from "../skills/effective-view.ts";
 import { createKbPicker, parseVisibleKbs, renderKbNames, type KbPicker } from "../../ui/kb-picker.ts";
 import { parseAvailable, type McpAvailable } from "../mcp/model.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
@@ -102,7 +102,7 @@ export function createAgentList(filters: ListFilters, actions: {
     const content = el("div", "detail-body");
     const properties = el("dl", "properties");
     const targetProperties = agent.kind === "qca" ? [["远端 Agent", agent.qcaAgentId], ["远端环境", agent.qcaEnvironmentId]] : agent.kind === "a2a" ? [["Agent Card", agent.a2aCardUrl], ["认证", agent.a2aAuth === "bearer" ? "Bearer 令牌" + (agent.a2aTokenConfigured ? "（已配置）" : "（未配置）") : "无"]] : [["模型", agent.modelId]];
-    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.length ? "已绑定 " + agent.knowloomKbs.length + " 个知识库" : "未关联"], ["技能", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess], ...workspaceRows(agent), ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"]] : []), ...(agent.kind === "local" && agent.a2aPublished ? [["Agent Card", `/a2a/agents/${agent.agentId}/.well-known/agent-card.json`]] : [])]) { const cell = el("dd", "", value); properties.append(el("dt", "", key), cell); if (key === "知识库" && actions.knowledge) renderKbNames(cell, agent.knowloomKbs, actions.knowledge, () => selected === agent.agentId); }
+    for (const [key, value] of [["执行位置", kindLabel(agent.kind, true)], ...targetProperties, ["修订", "v" + agent.revision], ["状态", agent.enabled ? "已启用" : "已停用"], ["能力", agent.capabilityPacks.join(" · ")], ["知识库", agent.knowloomKbs.length ? "已绑定 " + agent.knowloomKbs.length + " 个知识库" : "未关联"], ["Skill", agent.skills.map(skill => skill.name).join("、") || "未绑定"], ["PZone", agent.pzoneAccess], ...workspaceRows(agent), ...(agent.kind === "local" ? [["对外发布（A2A）", agent.a2aPublished ? "已发布" : "未发布"]] : []), ...(agent.kind === "local" && agent.a2aPublished ? [["Agent Card", `/a2a/agents/${agent.agentId}/.well-known/agent-card.json`]] : [])]) { const cell = el("dd", "", value); properties.append(el("dt", "", key), cell); if (key === "知识库" && actions.knowledge) renderKbNames(cell, agent.knowloomKbs, actions.knowledge, () => selected === agent.agentId); }
     const buttons = el("div", "buttons"); const edit = button("完整配置", () => actions.edit(agent.agentId), actions.openWorkspace ? "button" : "button primary");
     if (actions.openWorkspace) {
       const workspace = button("打开工作区", () => actions.openWorkspace?.(agent.agentId), "button primary");
@@ -149,6 +149,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
   confirmInstructionReset?(): Promise<boolean>;
   skills?: SkillPickerContext;
+  /** 「去管理」 in the Skill summary: open the Skill page. */
+  manageSkills?(): void;
   /** Scope for GET /knowledge/visible; without it the plain textarea is used. */
   kbs?: SkillPickerContext;
   /** Scope for GET /mcp/available; without it no MCP section is shown. */
@@ -302,7 +304,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     change({ kind: next, ...(next === "local" ? {} : { a2aPublished: false }), ...(next === "a2a" ? a2aStash : { a2aCardUrl: "", a2aAuth: "none" as const, a2aSkills: [] }), ...(next === "local" ? localDraft : remoteDrafts[next]), ...(next === "local" && draft.pendingSkills ? { skills: selectionValue(draft.pendingSkills).skills } : {}) });
     conversion.textContent = next === "a2a" ? "已切换为外部 A2A Agent：使用远端模型 a2a:remote，仅通过 agent_call 被调用，不使用本地技能、思考强度，也不能接待会话。填写 Agent Card 地址后保存；返回本地会恢复本地草稿。" : "已切换执行模型与能力：QCA 使用远端模型 qca:remote、仅编程能力，不使用本地思考强度或技能；返回本地会恢复本地草稿。不会自动授权或运行；公开范围等其他配置保持不变，QCA 不能接待会话，保存前请明确检查。";
     renderRemote(); renderCapabilities(); renderPublish(); refreshModels(); renderSkills();
-    if (activeSection === "resources") { void loadSkills(); void loadKbs(); }
+    if (actions.compact || activeSection === "resources") { void loadSkills(); void loadKbs(); }
   });
   const capabilityTitle = el("h3", "", "基础能力");
   const qcaReload = button("重新读取 QCA 目录", actions.reloadModels, "button small");
@@ -442,61 +444,50 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     finally { if (!disposed && ctx.isCurrent()) refreshKbs.disabled = fields.disabled; }
   }
   resources.append(knowledgeHost, mcpHost);
-  if (!actions.compact) resources.append(el("h3", "", "已绑定技能"));
-  const skills = el("div"), skillMessage = note("", "hint warning");
-  let picker: SkillPicker | null = null, loadedPicker: SkillPicker | null = null, pickerBusy = false;
-  function disposePicker() { picker?.dispose(); picker = null; loadedPicker = null; }
+  if (!actions.compact) resources.append(el("h3", "", "Skill"));
+  const skills = el("div");
+  let effective: SkillEffectiveView | null = null, loadedEffective: SkillEffectiveView | null = null, effectiveBusy = false;
+  function disposeEffective() { effective?.dispose(); effective = null; loadedEffective = null; }
   function renderSkills() {
-    disposePicker(); skills.replaceChildren(); skillMessage.textContent = "";
+    disposeEffective(); skills.replaceChildren();
     if (draft.kind !== "local") {
-      skills.append(note("远端 Agent 不使用本地技能，远端技能由平台管理。"));
-      if (draft.pendingSkills) skills.append(note("本地技能草稿已保留；切回本地后可继续配置。保存 QCA 前须先处理该草稿。", "hint warning"));
+      skills.append(note("远端 Agent 不使用本地 Skill，远端 Skill 由平台管理。"));
+      if (draft.pendingSkills) skills.append(note("本地 Skill 草稿已保留；切回本地后可继续配置。保存 QCA 前须先处理该草稿。", "hint warning"));
       return;
     }
     if (!state.objectId || state.original?.kind !== "local") {
-      const prompt = state.objectId ? "先保存切换为本地，再选择技能。" : "先保存创建，再选择技能。";
+      const prompt = state.objectId ? "先保存切换为本地，再启用 Skill。" : "先保存创建，再启用 Skill。";
       skills.append(note(prompt + "保存后会留在这里继续配置，不会运行 Agent。"), button("保存并继续配置", () => { switchSection("resources"); requestSave(); }, "button primary")); return;
     }
     if (!actions.skills) {
-      for (const skill of draft.skills) skills.append(note(skill.name + " · " + skill.digest, "mono"));
+      for (const skill of draft.skills) skills.append(note(skill.name, "mono"));
       return;
     }
     const ctx = actions.skills, objectId = state.objectId, revision = state.revision;
     const current = () => !disposed && node.isConnected && ctx.isCurrent() && state.objectId === objectId && state.revision === revision && draft.kind === "local";
     const baseline = state.original?.skills ?? [];
-    const created = createSkillTablePicker({ ...ctx, isCurrent: current }, {
-      agentId: objectId, selected: baseline, ...(draft.pendingSkills ? { initialDraft: draft.pendingSkills } : {}),
-      onChange(selection, next) {
-        if (!current() || picker !== created || fields.disabled) return;
-        // Loading and busy notifications are not edits. Keep provenance/status
-        // only once a real selection differs from the saved baseline.
-        const pendingSkills = next.dirty ? selection : undefined;
-        if (JSON.stringify(pendingSkills) === JSON.stringify(draft.pendingSkills)) return;
-        change({ skills: pendingSkills ? selectionValue(selection).skills : structuredClone(baseline), pendingSkills });
+    const created: SkillEffectiveView = createSkillEffectiveView({
+      request: path => ctx.request(path), guard: () => ctx.guard(), isCurrent: current, agentId: objectId,
+      draft: () => draft.skills, baseline: () => baseline,
+      onChange(refs, selection) {
+        if (!current() || effective !== created || fields.disabled) return;
+        const dirty = !sameRefs(refs, baseline);
+        change({ skills: dirty ? refs : structuredClone(baseline), pendingSkills: dirty ? selection : undefined });
       },
+      manage: () => actions.manageSkills?.(),
     });
-    picker = created; pickerBusy = fields.disabled; picker.setBusy(pickerBusy);
-    skills.append(skillMessage, picker.node, note("名称与摘要固定保留；勾选只修改草稿，顶部保存配置时统一应用。"));
+    effective = created; effectiveBusy = fields.disabled; created.setBusy(effectiveBusy);
+    skills.append(created.node);
   }
   async function loadSkills() {
-    const ctx = actions.skills, target = picker;
-    if (!ctx || !target || disposed || !node.isConnected || fields.disabled || loadedPicker === target) return;
-    const objectId = state.objectId, revision = state.revision;
-    const current = () => !disposed && node.isConnected && ctx.isCurrent() && picker === target && state.objectId === objectId && state.revision === revision;
-    loadedPicker = target;
-    const metadata = (async () => {
-      try {
-        ctx.guard(); const payload = await ctx.request("/agents/" + encodeURIComponent(objectId!) + "/skills");
-        if (!current()) return;
-        target.updateInstalled(parseCatalog(payload).skills);
-      } catch { if (current()) skillMessage.textContent = "已安装技能读取失败；固定快照与选择草稿仍保留，保存时会重新检查安装版本。"; }
-    })();
-    // The picker must be connected before any read is started.
-    await Promise.all([metadata, target.load()]);
+    const target = effective;
+    if (!target || disposed || !node.isConnected || fields.disabled || loadedEffective === target) return;
+    loadedEffective = target;
+    await target.load();
   }
   if (actions.compact) {
     const skillFold = el("details", "agent-skills-fold");
-    skillFold.append(el("summary", "", "技能 · " + draft.skills.length + " 个已绑定"), skills); resources.append(skillFold);
+    skillFold.append(el("summary", "", "Skill · " + draft.skills.length + " 个已启用"), skills); resources.append(skillFold);
   } else resources.append(skills);
   resources.append(check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"), check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
   for (const key of limitKeys) {
@@ -632,7 +623,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     node,
     section: () => activeSection,
     load: async () => { if (actions.compact || activeSection === "resources") await Promise.all([loadSkills(), loadKbs()]); },
-    dispose() { disposed = true; if (bindingTimer !== null) clearInterval(bindingTimer); disposePicker(); },
+    dispose() { disposed = true; if (bindingTimer !== null) clearInterval(bindingTimer); disposeEffective(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;
       refreshModels(); renderRemote();
@@ -655,11 +646,11 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       if (changedIdentity) {
         const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
         for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
-        renderSkills(); if (activeSection === "resources") { void loadSkills(); void loadKbs(); } }
+        renderSkills(); if (actions.compact || activeSection === "resources") { void loadSkills(); void loadKbs(); } }
       renderWorkspaces();
       if (mcpRows !== null) for (const [id, box] of mcpBoxes) { box.checked = (draft.mcpServers ?? []).includes(id); box.disabled = saving; }
       if (kbPicker) { if (JSON.stringify(kbPicker.selected()) !== JSON.stringify(draft.knowloomKbs)) kbPicker.setSelected(draft.knowloomKbs); kbPicker.setBusy(saving); }
-      if (picker && pickerBusy !== saving) { pickerBusy = saving; picker.setBusy(saving); }
+      if (effective && effectiveBusy !== saving) { effectiveBusy = saving; effective.setBusy(saving); } else effective?.render();
       for (const control of navButtons.values()) control.disabled = saving;
       revision.textContent = next.objectId ? `${next.objectId} · 基于 v${next.revision}` : "新配置 · 尚未创建";
       revisionPill.textContent = next.objectId ? "v" + next.revision : "新建";

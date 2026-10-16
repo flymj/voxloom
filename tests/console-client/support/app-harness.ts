@@ -9,7 +9,7 @@ export class NodeStub {
   children: NodeStub[] = []; parentNode: NodeStub | null = null;
   attributes = new Map<string, string>(); listeners = new Map<string, Array<(event: any) => void>>();
   value = ""; checked = false; disabled = false; hidden = false; open = false;
-  validity = { badInput: false }; dataset: Record<string, string> = {};
+  validity = { badInput: false }; dataset: Record<string, string> = {}; style: Record<string, string> = {};
   type = ""; name = ""; id = ""; className = ""; scrollTop = 0; returnValue = "";
   private text = "";
   constructor(public tagName: string, public ownerDocument: any) {}

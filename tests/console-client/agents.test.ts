@@ -201,7 +201,7 @@ test("QCA report parser rejects malformed identities instead of inventing ready 
 });
 
 let editorBundle: Promise<string> | undefined;
-async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }, kbs?: (path: string) => Promise<unknown>, mcp?: (path: string) => Promise<unknown>) {
+async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoices = { options: [], efforts: {}, qca: qcaReady }, existing = false, confirmInstructionReset?: () => Promise<boolean>, persistence?: { original: AgentRecord; request: AgentRequest }, kbs?: (path: string) => Promise<unknown>, mcp?: (path: string) => Promise<unknown>, skills?: (path: string) => Promise<unknown>, manageSkills?: () => void) {
   editorBundle ??= (async () => {
     const root = mkdtempSync(join(tmpdir(), "voxloom-agent-editor-"));
     try {
@@ -234,6 +234,8 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
     workspaceStatus: () => original?.workspaceStatus,
     ...(kbs ? { kbs: { isCurrent: () => true, guard() {}, request: kbs } } : {}),
     ...(mcp ? { mcp: { isCurrent: () => true, guard() {}, request: mcp } } : {}),
+    ...(skills ? { skills: { isCurrent: () => true, guard() {}, request: skills } } : {}),
+    ...(manageSkills ? { manageSkills } : {}),
   });
   document.body.append(ui.node); controller.subscribe(state => { if (state.draft) draft = structuredClone(state.draft); ui.update(state); });
   const byId = (id: string): TestNode => { const node = document.body.querySelector("#" + id); expect(node, id).toBeTruthy(); return node!; };
@@ -626,4 +628,37 @@ test("saving without MCP changes sends no mcpServers or acknowledged keys", asyn
   const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 2, displayName: "A", modelId: "fixture:model", instructions: "I", mcpServers: ["docs"] });
   await m.saveAgent((async (_p: string, o: any) => { bodies.push(o.body); return { ...original, displayName: "B", revision: 3 }; }) as any, original, { ...m.agentDraft(original), displayName: "B" });
   expect(bodies).toEqual([{ expectedRevision: 2, displayName: "B" }]);
+});
+
+// --- Skill effective view (U4) ---
+const skillAccess = (level: string) => ({ declared: null, detected: { level, evidence: [] }, override: null, effective: level });
+const skillOverview = { owner: "account:u", library: [
+  { name: "dws-helper", digest: "c".repeat(64), description: "d", source: { kind: "upload", display: "dws.zip" }, installedAt: "2026-10-15T08:00:00.000Z", updateAvailable: null, access: skillAccess("high"), level: "high" },
+  { name: "runbook", digest: "b".repeat(64), description: "r", source: { kind: "upload", display: "r.zip" }, installedAt: "2026-10-15T08:00:00.000Z", updateAvailable: null, access: skillAccess("read"), level: "read" },
+], agents: [{ agentId: "existing", displayName: "A", installed: [
+  { name: "search", digest: "a".repeat(64), description: "Find", enabled: true, access: skillAccess("write"), level: "write" },
+  { name: "notes", digest: "e".repeat(64), description: "Notes", enabled: false, access: skillAccess("read"), level: "read" },
+] }], shared: [], effective: [] };
+test("Agent editor Skill section is the read-only effective view: counts, markers, 去管理 link and no discovery-directory block", async () => {
+  const paths: string[] = []; let managed = 0;
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", skills: [{ name: "search", digest: "a".repeat(64) }] }, undefined, true, undefined, undefined, undefined, undefined, async path => { paths.push(path); return skillOverview; }, () => { managed++; });
+  h.button("知识与技能").click(); await flush();
+  expect(paths.filter(path => path.startsWith("/skill-library"))).toEqual(["/skill-library/overview"]);
+  const text = h.document.body.textContent;
+  for (const part of ["Skill · 本 Agent 运行可见 3 个", "Agent 专属（已启用）：search", "已安装未启用：notes", "账号库（自动）：", "dws-helper 高", "runbook"]) expect(text).toContain(part);
+  expect(text).not.toContain("发现目录"); expect(text).not.toContain("/home/"); expect(text).not.toContain("技能选择");
+  h.button("去管理").click(); expect(managed).toBe(1);
+});
+test("启用… writes installed Skills into draft.skills with a retained selection; unticking restores the saved list", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", skills: [{ name: "search", digest: "a".repeat(64) }] }, undefined, true, undefined, undefined, undefined, undefined, async () => skillOverview);
+  h.button("知识与技能").click(); await flush();
+  h.button("启用…").click();
+  const box = h.document.body.querySelectorAll("input").find((n: TestNode) => n.getAttribute("aria-label") === "启用 notes")!;
+  box.checked = true; box.dispatch("change");
+  expect(h.draft().skills).toEqual([{ name: "search", digest: "a".repeat(64) }, { name: "notes", digest: "e".repeat(64) }]);
+  expect((h.draft().pendingSkills?.retained ?? []).map(item => item.name)).toEqual(["search", "notes"]);
+  expect(h.document.body.textContent).toContain("Skill · 本 Agent 运行可见 4 个");
+  const again = h.document.body.querySelectorAll("input").find((n: TestNode) => n.getAttribute("aria-label") === "启用 notes")!;
+  again.checked = false; again.dispatch("change");
+  expect(h.draft().skills).toEqual([{ name: "search", digest: "a".repeat(64) }]); expect(h.draft().pendingSkills).toBeUndefined();
 });
