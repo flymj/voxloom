@@ -323,13 +323,14 @@ export class ChannelTaskCoordinator {
     if (live !== null && !fresh && live.status === "waiting_for_input") {
       // Native question answers currently accept text only; never discard a new image silently.
       if (images?.length) { this.#reject(intake, "reply_refused", "question_images_unsupported"); return true; }
+      const replyReason = this.#questionReplyReason(live.requestId);
       try { await this.#p.tasks.replyChannelTask(userId, live.requestId, text); } catch (error) {
         const code = error instanceof PersonalControlError ? error.code : null;
         if (code === "INVALID_INPUT") this.#reject(intake, "input_invalid");
         else this.#reject(intake, "reply_refused");
         return true;
       }
-      settle("reply", undefined, live.requestId);
+      settle("reply", replyReason, live.requestId);
       this.#step(userId, live.requestId, "channel.reply", `${channelLabel(intake.provider)}消息作为回复送达任务`, { chars: Array.from(t).length });
       return true;
     }
@@ -389,6 +390,14 @@ export class ChannelTaskCoordinator {
       ]);
   }
 
+  #questionReplyReason(requestId: string): string | undefined {
+    try {
+      const page = this.#p.streaming?.readPage(requestId, 0, Number.MAX_SAFE_INTEGER);
+      const question = page?.events.findLast(e => e.event.kind === "question");
+      return question === undefined ? undefined : `reply_to_question_${question.readSeq}`;
+    } catch { return undefined; }
+  }
+
   /** The private chat's default Agent is not the owner of a group task's clarification. */
   async #privateQuestionReply(intake: IntakeView, authority: RunAuthority, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
     const userId = principalAccountId(authority);
@@ -412,9 +421,10 @@ export class ChannelTaskCoordinator {
     const agent = this.#p.loadAgent({ ownerAccountId: source.agentOwnerId, agentId: source.agentId });
     if (agent === null || !agent.enabled) { this.#reject(intake, "agent_unavailable"); return true; }
     if (images?.length) { this.#reject(intake, "reply_refused", "question_images_unsupported"); return true; }
+    const replyReason = this.#questionReplyReason(source.requestId!);
     try { await this.#p.tasks.replyChannelTask(userId, source.requestId!, text); }
     catch { this.#reject(intake, "reply_refused"); return true; }
-    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "reply", userId, requestId: source.requestId! });
+    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "reply", userId, requestId: source.requestId!, ...(replyReason === undefined ? {} : { reason: replyReason }) });
     this.#step(userId, source.requestId!, "channel.reply", "私聊回复已送回群中原任务", { chars: Array.from(text).length });
     return true;
   }

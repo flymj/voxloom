@@ -18,18 +18,21 @@ function fixture() {
   const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "fixture-message", sender: { clientId: "app", corpId: "fixture", subjectKind: "staff", subjectId: "staff", displayName: "Test" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
   ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
   let time = 0, seq = 0, updatesHang = false;
+  const createGate = Promise.withResolvers<void>(); let holdCreate = false;
   const listeners = new Set<() => void>();
   const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
   const calls: Array<{ op: string; content: string; final?: boolean; error?: boolean }> = [], traces: StreamTraceStep[] = [];
   const fallback = Promise.withResolvers<void>(); let holdFallback = false;
   const send: StreamSendPort = {
     capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false }),
-    startStream: async p => { calls.push({ op: "start", content: p.content }); return { providerMessageId: "one", mode: "proactive" }; },
+    startStream: async p => { calls.push({ op: "start", content: p.content }); if (holdCreate) await createGate.promise; return { providerMessageId: "one", mode: "proactive" }; },
     updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
     sendFinalized: async p => { calls.push({ op: "fallback", content: p.presentation.kind === "text" ? p.presentation.text : "" }); if (holdFallback) await fallback.promise; return { providerMessageId: "finalized", mode: "proactive" }; },
   };
-  const pump = (conversationKind: "direct" | "group" = "direct") => {
-    const p = new StreamDeliveryPump({ ledger, log, send, visibility: () => ({ conversationKind, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
+  const replies: Array<{ streamId: string; questionReadSeq: number }> = [];
+  let reactionFails = false;
+  const pump = (conversationKind: "direct" | "group" = "direct", publicGroupResult = false) => {
+    const p = new StreamDeliveryPump({ ledger, log, send, replyStarted: async (record, window) => { replies.push({ streamId: record.streamId, ...window }); if (reactionFails) throw new Error("reaction unavailable"); }, visibility: () => ({ conversationKind, publicGroupResult, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
     cleanup.push(() => p.stop()); p.start(); return p;
   };
   async function tick(ms = 1000) { time += ms; for (const fn of listeners) fn(); await Bun.sleep(0); }
@@ -42,7 +45,7 @@ function fixture() {
       ledger.markStreamTerminal(id, version);
     }
   }
-  return { root, id, user, ledger, log, calls, traces, pump, tick, publish, hangUpdates: () => { updatesHang = true; }, holdFallback: () => { holdFallback = true; }, resolveFallback: () => fallback.resolve() };
+  return { root, id, user, ledger, log, calls, traces, replies, pump, tick, publish, failReaction: () => { reactionFails = true; }, holdCreate: () => { holdCreate = true; }, releaseCreate: () => createGate.resolve(), hangUpdates: () => { updatesHang = true; }, holdFallback: () => { holdFallback = true; }, resolveFallback: () => fallback.resolve() };
 }
 
 test("interim timeout waits for actual terminal; fallback survives pump restart and acknowledges durably", async () => {
@@ -171,4 +174,63 @@ test("sealed group question fallback preserves the public question and excludes 
   const fallback = f.calls.find(c => c.op === "fallback")!;
   expect(fallback.content).toContain("Which public project?");
   expect(fallback.content).not.toContain("PRIVATE BODY");
+});
+
+
+test("processing cards keep the receipt reaction until an answer is actually delivered", async () => {
+  const f = fixture();
+  f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: 100 }, event: { kind: "status", code: "running" } }]);
+  f.ledger.publishStreamVersion(f.id, 1, "processing");
+  f.pump(); await f.tick();
+  expect(f.replies).toEqual([]);
+  f.publish(2, "First real answer"); await f.tick();
+  expect(f.replies).toEqual([{ streamId: f.id, questionReadSeq: 0 }]);
+});
+
+
+test("reaction recall failure cannot retry or duplicate a delivered answer", async () => {
+  const f = fixture(); f.failReaction(); f.pump();
+  f.publish(1, "Final answer", true); await f.tick(); await f.tick();
+  expect(f.calls.filter(c => c.op === "start")).toHaveLength(1);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+  expect(f.traces.some(t => t.kind === "channel.reaction_removal_failed")).toBe(true);
+});
+
+test("a group card with only hidden model text has not started a visible answer", async () => {
+  const f = fixture(); f.pump("group");
+  f.publish(1, "PRIVATE MODEL TEXT"); await f.tick();
+  expect(f.replies).toEqual([]);
+});
+
+
+test("a processing send in flight cannot consume a body that has not been delivered yet", async () => {
+  const f = fixture(); f.holdCreate();
+  f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: 100 }, event: { kind: "status", code: "running" } }]);
+  f.ledger.publishStreamVersion(f.id, 1, "processing"); f.pump(); await f.tick();
+  f.publish(2, "Answer produced while placeholder is in flight");
+  f.releaseCreate(); await Bun.sleep(0);
+  expect(f.replies).toEqual([]);
+  await f.tick();
+  expect(f.replies).toEqual([{ streamId: f.id, questionReadSeq: 0 }]);
+});
+
+
+test("a shared group keeps the reaction until the committed final answer is visible", async () => {
+  const f = fixture(); f.pump("group", true);
+  f.publish(1, "NOT YET PUBLIC"); await f.tick();
+  expect(f.replies).toEqual([]);
+  f.publish(2, "PUBLIC FINAL", true); await f.tick();
+  expect(f.replies).toEqual([{ streamId: f.id, questionReadSeq: 0 }]);
+});
+
+
+test("a reset candidate that is absent from the actual card cannot clear the reaction", async () => {
+  const f = fixture();
+  f.log.appendBatch(f.id, f.user, false, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 100 }, event: { kind: "body.delta", outputId: "draft", delta: "Discarded" } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 101 }, event: { kind: "body.reset", outputId: "draft", reasonCode: "fixture_reset" } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 1, "reset"); f.pump(); await f.tick();
+  expect(f.calls[0]!.content).not.toContain("Discarded");
+  expect(f.replies).toEqual([]);
 });
