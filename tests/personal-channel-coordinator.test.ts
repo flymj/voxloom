@@ -1326,3 +1326,37 @@ describe("self-change approval confirmation by DingTalk reply", () => {
     p.f.release();
   }, 60_000);
 });
+
+test("answering each streamed question starts a distinct durable card, including after coordinator restart", async () => {
+  const f = await fixture({ "MARK-SPLIT": "ask2" }, { "MARK-SPLIT": "FINAL AFTER ANSWERS" });
+  const streaming: NonNullable<ChannelTaskCoordinatorPorts["streaming"]> = {
+    modeInput: () => ({ verdict: { verifiedAt: 1, connectionId: "conn", templateId: "tpl", createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: true, maxUpdateChars: 2000, minUpdateIntervalMs: 1000, notes: "fixture" }, connectionTemplateConfigured: true, producerSupported: true }),
+    sink: ({ userId, taskId }) => f.service.taskEventSink(taskId, userId),
+    readPage: (taskId, after, limit) => f.service.runEventLog.readPage(taskId, after, limit),
+    producerDrained: () => true,
+  };
+  const id = f.submit("MARK-SPLIT please");
+  let c = fresh(f.ports({ streaming }));
+  await f.pump(c, () => f.ledger.streamRecord(id)?.targetVersion !== undefined && f.service.runEventLog.readPage(f.ledger.getIntake(id)!.requestId!, 0, 100).events.some(e => e.event.kind === "question"));
+  const task = f.ledger.getIntake(id)!.requestId!;
+  // Simulate a crash after successor persistence but before the old card was sealed.
+  const question = f.service.runEventLog.readPage(task, 0, 100).events.find(e => e.event.kind === "question")!;
+  const prior = f.ledger.streamRecord(id)!;
+  f.ledger.ensureStreamRecord({ streamId: `${id}:after-question:${question.readSeq}`, intakeId: id,
+    targetKind: prior.targetKind, hostAccountId: prior.hostAccountId, connectionId: prior.connectionId,
+    conversationId: prior.conversationId, conversationKind: prior.conversationKind, recipient: prior.recipient!, mode: prior.mode });
+  expect(f.ledger.streamRecord(id)!.terminalVersion).toBeNull();
+  c = fresh(f.ports({ streaming }));
+  f.submit("Project Atlas");
+  await f.pump(c, () => f.ledger.listStreamRecords(id).length === 2 && f.service.runEventLog.readPage(task, 0, 100).events.filter(e => e.event.kind === "question").length >= 2);
+  const first = f.ledger.streamRecord(id)!;
+  expect(first.terminalVersion).not.toBeNull();
+  c = fresh(f.ports({ streaming }));
+  f.submit("master");
+  await f.pump(c, () => f.ledger.listStreamRecords(id).length === 3 && f.ledger.listStreamRecords(id).every(r => r.terminalVersion !== null));
+  expect(f.ledger.streamRecord(id)!.targetVersion).toBe(first.targetVersion);
+  const versions = f.ledger.listStreamRecords(id).map(r => [r.streamId, r.targetVersion]);
+  await fresh(f.ports({ streaming })).tick();
+  expect(f.ledger.listStreamRecords(id).map(r => [r.streamId, r.targetVersion])).toEqual(versions);
+  expect(f.deliveries(id)).toHaveLength(0);
+}, 90_000);
