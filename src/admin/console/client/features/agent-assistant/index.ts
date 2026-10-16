@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { agentWorkspaceHash } from "../../core/routes.ts";
+import { agentEditHash } from "../../core/routes.ts";
 import { button, el, status } from "../../ui/dom.ts";
 import { loadAgents, parseAgent, type AgentRecord } from "../agents/model.ts";
 import {
@@ -19,7 +19,7 @@ export function createAgentAssistantPage(ctx: FeatureContext, agentId: string, t
   const header = el("header", "page-head"), identity = el("div"), title = el("h1", "", "配置助手"), summary = el("p", "hint");
   identity.append(title, summary);
   const tools = el("div", "buttons");
-  tools.append(button("返回工作区", () => { if (live()) ctx.navigate(agentWorkspaceHash(agentId)); }), button("重新读取", () => { void reload(); }));
+  tools.append(button("返回 Agent 配置", () => { if (live()) ctx.navigate(agentEditHash(agentId)); }), button("重新读取", () => { void reload(); }));
   header.append(identity, tools);
   const message = status(), notice = el("div", "assistant-notice");
   const chatPanel = el("section", "panel form-panel"), proposalHost = el("section", "panel form-panel assistant-proposal"), historyPanel = el("section", "panel form-panel");

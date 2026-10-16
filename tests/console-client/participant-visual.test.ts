@@ -37,7 +37,7 @@ describe("participant shell structure", () => {
     expect(counts.some((count: any) => count.parentNode.parentNode === nav && count.parentNode.textContent.startsWith("我的任务") && count.textContent === "2，2 件待处理")).toBe(true);
     for (const name of ["brand", "workspace-label", "rail-help", "rail-person"]) expect(within(first(sidebar, name), "sidebar"), name).toBe(true);
     expect(first(sidebar, "brand").querySelectorAll("*").filter((n: any) => hasClass(n.parentNode, "brand-symbol")).length).toBe(3);
-    expect(childOf(first(sidebar, "avatar"), "rail-person")).toBe(true);
+    expect(within(first(sidebar, "avatar"), "rail-person")).toBe(true);
     expect(byClass(h.root, "topbar").length).toBe(1);
     expect(byClass(first(h.root, "topbar"), "breadcrumbs").length).toBe(1);
   });

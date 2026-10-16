@@ -97,7 +97,7 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
     if (!agents.length) {
       const empty = el("div", "first-use");
       empty.append(el("h3", "", "暂时没有可用的助手"), note("你的用户组还没有可以使用的助手，管理员开放后会出现在这里。想自己定制一个，可以在次级入口里创建与配置。"),
-        button("创建与配置 Agent", () => { if (current()) ctx.navigate("#agents"); }, "button text"));
+        button("管理 Agents", () => { if (current()) ctx.navigate("#agents"); }, "button text"));
       picker.append(empty); return;
     }
     const list = el("div", "pick-list"); list.setAttribute("role", "radiogroup"); list.setAttribute("aria-label", "选择助手");

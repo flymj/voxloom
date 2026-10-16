@@ -128,14 +128,15 @@ describe("正式设置页", () => {
     // Real shell navigation / category transition and the actual scoped dialogs,
     // not the feature harness's unguarded fallback-only reset behavior.
     const h = await appHarness({ catalog: catalog() }); await h.login();
-    h.button("知识库").click(); await tick(); h.button("模型与运行").click(); await tick();
+    h.button("设置").click(); await tick();
     h.button("编辑供应商 private").click(); await tick();
+    const act = () => action === "我的账号" ? h.menuButton(action) : h.button(action);
     const secret = h.input("provider-apiKey", "old-secret"), label = h.input("provider-label", "keep-while-live");
-    h.button(action).click(); await tick(); h.button("继续编辑").click(); await tick();
-    expect(h.location.hash).toBe("#resources/models"); expect(h.byId("provider-label")).toBe(label);
+    act().click(); await tick(); h.button("继续编辑").click(); await tick();
+    expect(h.location.hash).toBe("#settings"); expect(h.byId("provider-label")).toBe(label);
     expect(label.value).toBe("keep-while-live"); expect(secret.value).toBe("old-secret");
     const before = h.calls.length;
-    h.button(action).click(); await tick(); const question = h.document.body.querySelector("dialog")!;
+    act().click(); await tick(); const question = h.document.body.querySelector("dialog")!;
     expect(question).toBeTruthy();
     h.store.set("voxloom.console.logout-epoch", "settings-reset"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     expect(secret.value).toBe(""); expect(label.value).toBe(""); expect(h.document.body.querySelector("dialog")).toBeNull();
@@ -143,21 +144,25 @@ describe("正式设置页", () => {
     await h.login(); question.dispatch("close"); await tick();
     expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.calls.some(call => call.init.method === "PUT")).toBe(false);
     expect(h.calls.some(call => call.path.endsWith("/settings") || call.path.endsWith("/integrations"))).toBe(false);
-    h.button("知识库").click(); await tick(); h.button("模型与运行").click(); await tick();
+    h.button("设置").click(); await tick();
     h.button("编辑供应商 private").click(); await tick();
     expect(h.byId("provider-label").value).toBe("私人"); expect(h.byId("provider-apiKey").value).toBe("");
   });
 
-  for (const operator of [false, true]) test(`personal settings are a host navigation action, never a competing form (operator=${operator})`, async () => {
+  for (const operator of [false, true]) test(`settings has exactly two tabs and a header refresh; identity lives in the avatar menu (operator=${operator})`, async () => {
     const h = await harness(undefined, operator); await h.page.refresh();
     expect(h.page.node.textContent).not.toContain("个人集成");
     expect(h.page.node.textContent).toContain("运行参数");
     expect(() => h.button("个人集成")).toThrow(); expect(h.page.node.querySelector("#integrations")).toBeNull();
+    expect(() => h.button("我的账号")).toThrow();
+    const tabs = h.page.node.querySelectorAll("div").find((n: any) => n.className === "table-toolbar" && n.querySelectorAll("button").some((b: any) => b.textContent === "运行设置"))!;
+    expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["模型与供应商", "运行设置"]);
+    const head = h.page.node.querySelectorAll("header")[0]!;
+    expect(head.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["重新读取"]);
     await click(h, "编辑供应商 private"); const draft = h.input("provider-label", "keep until host asks");
-    await click(h, "我的账号");
-    expect(h.navigations).toEqual(["#account"]); expect(h.byId("provider-label")).toBe(draft); expect(h.page.isDirty()).toBe(true);
-    expect(h.document.body.querySelector("dialog")).toBeNull();
-    expect(h.calls.map(call => call.path)).toEqual(["/models"]); h.dispose();
+    await click(h, "重新读取"); await click(h, "继续编辑");
+    expect(h.navigations).toEqual([]); expect(h.byId("provider-label")).toBe(draft); expect(h.page.isDirty()).toBe(true);
+    h.dispose();
   });
   // Legacy admin-service:19 and account-ui:171: select the live form option
   // and assert its request, rather than searching generated script strings.

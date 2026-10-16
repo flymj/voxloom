@@ -3,18 +3,37 @@ import { deferred, fakeAgent, fakeCatalog, harness, tick } from "./support/app-h
 import { parseRoute, canonicalHash, routeHash, workspaceRoutes } from "../../src/admin/console/client/core/routes.ts";
 import type { Routine } from "../../src/admin/console/client/features/routines/model.ts";
 
+/** [feature key, canonical `root/view`, tab or page label]. Every view of the participant route table. */
 const mappings = [
-  ["personalTasks", "tasks/mine", "我的任务"],
-  ["overview", "tasks/overview", "概览"], ["ops", "tasks/boards", "任务看板"],
-  ["runs", "tasks/history", "运行记录"], ["telemetry", "tasks/diagnostics", "诊断"],
-  ["routines", "tasks/schedules", "定时任务"], ["announcements", "tasks/announcements", "主动广播"],
-  ["workAccounts", "personal/accounts", "工作帐号"],
-  ["library", "resources/libraries", "知识库"], ["knowledge", "resources/conversation-knowledge", "群知识"],
-  ["connections", "resources/connections", "入站连接"], ["installations", "resources/destinations", "Agent 会话"],
-  ["robots", "personal/delivery-robots", "推送机器人"], ["workspaces", "resources/repositories", "代码仓库"],
-  ["targets", "personal/machines", "执行机器"], ["capabilityShares", "personal/capability-shares", "我的能力被共享到"], ["extensions", "resources/skills", "技能"], ["skillLibrary", "resources/skill-library", "Skill 库"], ["personalMcp", "resources/mcp", "我的 MCP"],
-  ["settings", "resources/models", "模型与运行"],
+  ["personalTasks", "tasks/mine", "任务"], ["personalSchedules", "tasks/schedules", "定时任务"],
+  ["overview", "tasks/overview", "概览"], ["ops", "tasks/boards", "任务看板"], ["runs", "tasks/history", "运行记录"], ["telemetry", "tasks/diagnostics", "诊断"],
+  ["routines", "tasks/routines", "会话推送计划"], ["announcements", "tasks/announcements", "主动广播"],
+  ["workAccounts", "personal/accounts", "工作帐号"], ["personalMcp", "personal/mcp", "MCP"], ["skillLibrary", "personal/skills", "Skill"],
+  ["library", "personal/libraries", "知识库"], ["workspaces", "personal/repositories", "代码仓库"], ["targets", "personal/machines", "执行机器"],
+  ["installations", "channels/sessions", "会话"], ["connections", "channels/connections", "入站连接"], ["robots", "channels/robots", "推送机器人"], ["knowledge", "channels/knowledge", "群知识"],
+  ["capabilityShares", "shares/groups", "共享给群"], ["settings", "settings/models", "设置"],
   ["accounts", "platform/accounts", "帐号管理"], ["groups", "platform/user-groups", "用户组"], ["provisions", "platform/shared-resources", "共享资源"],
+] as const;
+/** The bare spelling of single-page roots and the short task-list spelling. */
+const bareHash = (target: string) => target.startsWith("shares/") ? "#shares" : target.startsWith("settings/") ? "#settings" : "#" + target;
+/** Every pre-U5 participant spelling: [old hash, canonical new hash, feature key, breadcrumb text]. */
+const aliasMatrix = [
+  ["#resources/skills", "#personal/skills", "skillLibrary", "个人资源 / Skill"], ["#resources/skill-library", "#personal/skills", "skillLibrary", "个人资源 / Skill"],
+  ["#extensions", "#personal/skills", "skillLibrary", "个人资源 / Skill"], ["#skillLibrary", "#personal/skills", "skillLibrary", "个人资源 / Skill"],
+  ["#resources/mcp", "#personal/mcp", "personalMcp", "个人资源 / MCP"], ["#personalMcp", "#personal/mcp", "personalMcp", "个人资源 / MCP"],
+  ["#resources/libraries", "#personal/libraries", "library", "个人资源 / 知识库"], ["#resources", "#personal/libraries", "library", "个人资源 / 知识库"], ["#library", "#personal/libraries", "library", "个人资源 / 知识库"],
+  ["#resources/repositories", "#personal/repositories", "workspaces", "个人资源 / 代码仓库"], ["#workspaces", "#personal/repositories", "workspaces", "个人资源 / 代码仓库"],
+  ["#personal/machines", "#personal/machines", "targets", "个人资源 / 执行机器"], ["#resources/machines", "#personal/machines", "targets", "个人资源 / 执行机器"], ["#targets", "#personal/machines", "targets", "个人资源 / 执行机器"],
+  ["#personal/accounts", "#personal/accounts", "workAccounts", "个人资源 / 工作帐号"], ["#workAccounts", "#personal/accounts", "workAccounts", "个人资源 / 工作帐号"],
+  ["#resources/connections", "#channels/connections", "connections", "会话与渠道 / 入站连接"], ["#connections", "#channels/connections", "connections", "会话与渠道 / 入站连接"],
+  ["#resources/destinations", "#channels/sessions", "installations", "会话与渠道 / 会话"], ["#installations", "#channels/sessions", "installations", "会话与渠道 / 会话"],
+  ["#personal/delivery-robots", "#channels/robots", "robots", "会话与渠道 / 推送机器人"], ["#resources/delivery-robots", "#channels/robots", "robots", "会话与渠道 / 推送机器人"], ["#robots", "#channels/robots", "robots", "会话与渠道 / 推送机器人"],
+  ["#resources/conversation-knowledge", "#channels/knowledge", "knowledge", "会话与渠道 / 群知识"], ["#channels/sessions?knowledge=1", "#channels/knowledge", "knowledge", "会话与渠道 / 群知识"], ["#knowledge", "#channels/knowledge", "knowledge", "会话与渠道 / 群知识"],
+  ["#personal/capability-shares", "#shares", "capabilityShares", "共享给群"], ["#capabilityShares", "#shares", "capabilityShares", "共享给群"],
+  ["#resources/models", "#settings", "settings", "设置"], ["#settings", "#settings", "settings", "设置"],
+  ["#routines", "#tasks/schedules", "personalSchedules", "我的任务 / 定时任务"], ["#tasks/schedules", "#tasks/schedules", "personalSchedules", "我的任务 / 定时任务"],
+  ["#personalTasks", "#tasks", "personalTasks", "我的任务 / 任务"], ["#tasks/mine", "#tasks", "personalTasks", "我的任务 / 任务"],
+  ["#teams", "#teams", "teams", "Agents / 协作团队"],
 ] as const;
 const primary = (h: Awaited<ReturnType<typeof harness>>) => h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
 // The nav badge reads the summary on every navigation; it is shell chrome, not page data.
@@ -37,14 +56,40 @@ async function operatorHarness(extra?: (path: string) => Promise<Response> | und
 }
 
 describe("pure route contract", () => {
-  test("every old route round-trips through one closed workspace descriptor", () => {
+  test("the participant route table is one closed descriptor and every view round-trips", () => {
     expect(Object.values(workspaceRoutes).flatMap(group => group.views.map(child => child.key)).sort()).toEqual(mappings.map(([key]) => key).sort());
+    // At most six tabs per row, exact labels for the visible ones.
+    for (const group of Object.values(workspaceRoutes)) expect(group.views.filter(child => !("hidden" in child)).length).toBeLessThanOrEqual(6);
+    expect(workspaceRoutes.personal.views.map(child => child.label)).toEqual(["工作帐号", "MCP", "Skill", "知识库", "代码仓库", "执行机器"]);
+    expect(workspaceRoutes.channels.views.map(child => child.label)).toEqual(["会话", "入站连接", "推送机器人", "群知识"]);
+    expect(workspaceRoutes.tasks.views.filter(child => !("hidden" in child)).map(child => child.label)).toEqual(["任务", "定时任务"]);
     for (const [key, target] of mappings) {
-      const parsed = parseRoute("#" + key);
-      expect(parsed).toMatchObject({ page: "feature", root: target.split("/")[0], view: target.split("/")[1], key });
-      expect(routeHash(parsed)).toBe("#" + target); expect(parseRoute("#" + target)).toEqual(parsed);
-      expect(canonicalHash(canonicalHash("#" + key))).toBe("#" + target);
+      const [root, view] = target.split("/");
+      const parsed = parseRoute("#" + target);
+      expect(parsed).toMatchObject({ page: "feature", root, view, key });
+      expect(parseRoute(bareHash(target))).toEqual(parsed);
+      const hash = routeHash(parsed);
+      expect(hash).toBe(bareHash(target) === "#tasks/mine" ? "#tasks/mine" : bareHash(target));
+      expect(canonicalHash(canonicalHash("#" + target))).toBe(hash); expect(canonicalHash(hash)).toBe(hash);
     }
+  });
+  test("every old participant hash is redirected to its new route, and the new hash is stable", () => {
+    for (const [old, canonical, key] of aliasMatrix) {
+      const parsed = parseRoute(old, "participant");
+      expect(parsed).toMatchObject({ page: "feature", key });
+      const hash = canonicalHash(old, "participant");
+      expect(hash).toBe(canonical); expect(canonicalHash(hash, "participant")).toBe(hash);
+      expect(routeHash(parseRoute(hash, "participant"), "participant")).toBe(hash);
+    }
+    // Plugin sub-routes of 工作帐号 keep their own hashes.
+    for (const hash of ["#personal/accounts/marketplace", "#personal/accounts/plugins/fourth"]) expect(canonicalHash(hash, "participant")).toBe(hash);
+    // The Agent detail link is the editor now; the assistant link survives.
+    expect(parseRoute("#agents/abc", "participant")).toEqual({ page: "edit", id: "abc" });
+    expect(canonicalHash("#agents/abc", "participant")).toBe("#agents/abc/edit");
+    expect(canonicalHash("#agents/abc/assistant", "participant")).toBe("#agents/abc/assistant");
+    // Retired task views keep working as deep links without a tab.
+    for (const [old, target] of [["#overview", "#tasks/overview"], ["#ops", "#tasks/boards"], ["#runs", "#tasks/history"], ["#telemetry", "#tasks/diagnostics"], ["#announcements", "#tasks/announcements"]] as const) expect(canonicalHash(old, "participant")).toBe(target);
+    for (const [old, target] of [["#accounts", "#platform/accounts"], ["#groups", "#platform/user-groups"], ["#provisions", "#platform/shared-resources"]] as const) expect(canonicalHash(old, "participant")).toBe(target);
   });
   test("Agent roots, new and encoded deep links remain identifiers, not permissions", () => {
     for (const hash of ["", "#", "#agents"]) expect(parseRoute(hash)).toEqual({ page: "list", selected: null });
@@ -71,11 +116,11 @@ describe("pure route contract", () => {
     for (const hash of ["#tasks/" + uuid + "/process", "#tasks/" + uuid + "/collab/x", "#tasks/" + uuid + "/collab?x=1", "#tasks/not-a-uuid/collab"]) expect(parseRoute(hash)).toEqual({ page: "not-found" });
     expect(parseRoute("#tasks/" + uuid + "/collab", "operator")).toEqual({ page: "not-found" });
   });
-  test("Agent workspace routes round-trip validated encoded IDs without taking new or malformed links", () => {
+  test("the plain Agent link opens the editor with validated encoded IDs and never takes new or malformed links", () => {
     for (const id of ["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"]) {
       const hash = "#agents/" + encodeURIComponent(id);
-      expect(parseRoute(hash)).toEqual({ page: "feature", root: "agents", key: "agentWorkspace", id });
-      expect(canonicalHash(hash)).toBe(hash);
+      expect(parseRoute(hash)).toEqual({ page: "edit", id });
+      expect(canonicalHash(hash)).toBe(hash + "/edit"); expect(canonicalHash(hash + "/edit")).toBe(hash + "/edit");
     }
     expect(parseRoute("#agents/new")).toEqual({ page: "new" });
     for (const hash of ["#agents/%6eew", "#agents/", "#agents/%", "#agents/%FF", "#agents/%2f", "#agents/%5c", "#agents/..", "#agents/%00", "#agents/ok/extra", "#agents/ok?x=1", "#agents/ok\n"]) {
@@ -88,7 +133,7 @@ describe("pure route contract", () => {
 });
 
 describe("navigation convergence", () => {
-  test.each([["#health", "运行记录"], ["#resources", "入站连接"], ["#access", "用户组"]])("focused secondary navigation survives a successful %s view replacement", async (hash, label) => {
+  test.each([["#health", "运行记录"], ["#channels", "入站连接"], ["#access", "用户组"]])("focused secondary navigation survives a successful %s view replacement", async (hash, label) => {
     const asOperator = hash === "#access" || hash === "#health";
     const h = asOperator ? await operatorHarness() : await harness(); if (!asOperator) await h.login();
     h.location.hash = hash!; await tick(); const source = h.button(label!); source.focus(); source.click(); await tick();
@@ -102,19 +147,15 @@ describe("navigation convergence", () => {
     h.history.forward(); await tick(); expect(h.document.activeElement === h.button(label!)).toBe(true);
   });
 
-  test("focused flat configuration navigation survives Agent-editor and resource transitions", async () => {
+  test("focused Agents tab row survives Agent-editor and team transitions", async () => {
     const h = await harness(); await h.login();
-    const incoming = h.button("入站连接"); incoming.focus(); incoming.click(); await tick();
-    expect(incoming.isConnected).toBe(false);
-    expect(h.document.activeElement === h.button("入站连接")).toBe(true);
-    const agents = h.button("Agents"); agents.focus(); agents.click(); await tick();
+    const teams = h.button("协作团队"); teams.focus(); teams.click(); await tick();
+    expect(teams.isConnected).toBe(false); expect(h.location.hash).toBe("#teams");
+    expect(h.document.activeElement === h.button("协作团队")).toBe(true); expect(h.document.activeElement?.getAttribute("aria-current")).toBe("page");
+    const agents = h.button("助手"); agents.focus(); agents.click(); await tick();
     expect(agents.isConnected).toBe(false);
     expect(h.location.hash).toBe("#agents/" + encodeURIComponent(fakeAgent().agentId) + "/edit");
-    expect(h.document.activeElement === h.button("Agents")).toBe(true);
-    expect(h.document.activeElement?.getAttribute("aria-current")).toBe("page");
-    const returning = h.button("入站连接"); returning.focus(); returning.click(); await tick();
-    expect(returning.isConnected).toBe(false);
-    expect(h.document.activeElement === h.button("入站连接")).toBe(true);
+    expect(h.document.activeElement === h.button("助手")).toBe(true);
     expect(h.document.activeElement?.getAttribute("aria-current")).toBe("page");
   });
 
@@ -137,7 +178,7 @@ describe("navigation convergence", () => {
   test("reset while a focused navigation awaits a leave answer cannot autofocus the next account", async () => {
     const h = await harness({ catalog: { ...fakeCatalog, providers: { p: { label: "Provider", base_url: "", api_format: "openai", credential_status: "available" } } } }); await h.login();
     h.location.hash = "#settings"; await tick(); h.button("编辑供应商 p").click(); await tick(); h.input("provider-label", "Old account draft");
-    const tab = h.button("入站连接"); tab.focus(); tab.click(); await tick(); const question = h.document.body.querySelector("dialog")!;
+    const tab = h.button("会话与渠道"); tab.focus(); tab.click(); await tick(); const question = h.document.body.querySelector("dialog")!;
     h.store.set("voxloom.console.logout-epoch", "focus-reset"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     const username = h.byId("auth-username"); username.focus(); await h.login(); const afterLogin = h.document.activeElement;
     question.dispatch("close"); await tick();
@@ -154,37 +195,42 @@ describe("navigation convergence", () => {
     expect(h.location.hash).toBe("#not-found"); expect(h.root.textContent).toContain("未找到页面");
   });
 
-  // The operator's old platform rows land on the new roots (spec §4.6); everything else keeps its participant child.
+  // The operator's old platform rows land on the new roots (spec §4.6); every participant spelling lands on its new home.
   const operatorLanding: Record<string, [string, string, string]> = { accounts: ["access/accounts", "accessAccounts", "用户与授权 / 帐号"], groups: ["access/groups", "accessGroups", "用户与授权 / 用户组"], provisions: ["supply", "provisions", "供给"] };
-  test.each(mappings)("legacy #%s selects its exact canonical child %s", async (legacy, target, label) => {
-    const platform = target.startsWith("platform/");
-    const h = platform ? await operatorHarness() : await harness();
-    if (!platform) await h.login();
+  test.each(["accounts", "groups", "provisions"])("operator: legacy #%s lands on the operator root", async legacy => {
+    const h = await operatorHarness();
     h.location.hash = "#" + legacy; await tick();
-    const [hash, feature, crumbText] = platform ? operatorLanding[legacy]! : [legacy === "personalTasks" ? "tasks" : target, legacy, label];
-    // Participants spell their own task list #tasks; every other row keeps the canonical child.
-    expect(h.location.hash).toBe("#" + hash);
+    const [hash, feature, crumbText] = operatorLanding[legacy]!;
+    expect(h.location.hash).toBe("#" + hash); expect(mounted(h)).toEqual([feature]);
+    expect(h.root.querySelectorAll("*").find(node => node.className === "breadcrumbs")!.textContent).toContain(crumbText);
+    expect(h.calls.filter(call => call.init.method !== "GET" && !call.path.endsWith("/login"))).toEqual([]);
+  });
+  test.each(aliasMatrix.map(row => [...row] as [string, string, string, string]))("legacy %s redirects to %s and mounts %s", async (legacy, target, feature, crumbText) => {
+    const h = await harness(); await h.login();
+    h.location.hash = legacy; await tick();
+    expect(h.location.hash).toBe(target);
     expect(mounted(h)).toEqual([feature]);
-    const crumb = h.root.querySelectorAll("*").find(node => node.className === "breadcrumbs")!;
-    expect(crumb.textContent).toContain(crumbText);
+    expect(h.root.querySelectorAll("*").find(node => node.className === "breadcrumbs")!.textContent).toContain(crumbText);
     expect(h.calls.filter(call => call.init.method !== "GET" && !call.path.endsWith("/login"))).toEqual([]);
   });
 
-  test.each([["tasks", "tasks/mine", "personalTasks"], ["resources", "resources/libraries", "library"], ["platform", "access/accounts", "accessAccounts"]])("#%s has an explicit default", async (root, target, feature) => {
+  test.each([["tasks", "tasks", "personalTasks"], ["personal", "personal/accounts", "workAccounts"], ["channels", "channels/sessions", "installations"], ["shares", "shares", "capabilityShares"], ["settings", "settings", "settings"], ["platform", "access/accounts", "accessAccounts"]])("#%s has an explicit default", async (root, target, feature) => {
     const h = root === "platform" ? await operatorHarness() : await harness(); if (root !== "platform") await h.login();
-    h.location.hash = "#" + root; await tick(); expect(h.location.hash).toBe("#" + (root === "tasks" ? "tasks" : target)); expect(mounted(h)).toEqual([feature]);
+    h.location.hash = "#" + root; await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([feature]);
   });
 
-  test("participant: three destinations, no platform nav; resources stay reachable from the secondary area", async () => {
+  test("participant: six main destinations plus settings; every resource tab is reachable from its group", async () => {
     const h = await harness(); await h.login("home");
-    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "个人资源", "我的账号"]);
-    expect(h.button("我的账号").ancestors().some(node => node.className === "topbar")).toBe(false);
+    expect(primary(h).querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""))).toEqual(["首页", "我的任务", "Agents", "个人资源", "会话与渠道", "共享给群"]);
+    expect(h.menuButton("我的账号").ancestors().some(node => node.className === "topbar")).toBe(false);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
-    h.button("创建与配置 Agent").click(); await tick();
-    const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "创建与配置")!;
-    const expected = mappings.filter(([, path]) => path.startsWith("resources/"));
-    expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(["Agents", "协作团队", ...expected.map(([, , name]) => name)]);
-    for (const [key, target, name] of expected) { h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); }
+    for (const [group, root] of [["个人资源", "personal"], ["会话与渠道", "channels"]] as const) {
+      h.button(group).click(); await tick();
+      const subnav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === group + "视图")!;
+      const expected = mappings.filter(([, path]) => path.startsWith(root + "/"));
+      expect(subnav.querySelectorAll("button").map(node => node.textContent)).toEqual(expected.map(([, , name]) => name));
+      for (const [key, target, name] of expected) { h.button(name).click(); await tick(); expect(h.location.hash).toBe("#" + target); expect(mounted(h)).toEqual([key]); }
+    }
   });
 
   test("operator: four primary destinations; complete secondary coverage including platform knowledge", async () => {
@@ -229,7 +275,7 @@ describe("navigation convergence", () => {
     expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.root.textContent).toContain("未找到此任务或无法访问");
     expect(mounted(h)).toEqual(["personalTasks"]); expect(h.document.getElementById("agent-search")).toBeNull();
     const before = h.calls.length; h.button("重新读取我的任务").click(); await tick();
-    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid, "/api/auth/v1/personal-tasks?limit=20", "/api/auth/v1/personal-tasks/summary", "/api/auth/v1/agents", "/api/auth/v1/personal-schedules"]); // the page now loads the list, counts, agent names and the person's schedules beside the task
+    expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid, "/api/auth/v1/personal-tasks?limit=20", "/api/auth/v1/personal-tasks/summary", "/api/auth/v1/agents"]); // the page loads the list, counts and agent names beside the task; schedules live on the 定时任务 tab
     h.button("我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); expect(mounted(h)).toEqual(["personalTasks"]);
     expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);
   });
@@ -244,7 +290,7 @@ describe("navigation convergence", () => {
     const h = await harness({ transport: path => path.endsWith("/overview") ? Promise.resolve(Response.json(overview)) : path.endsWith("/channels") ? Promise.resolve(Response.json([])) : undefined });
     await h.login(); const before = h.calls.length;
     h.location.hash = "#overview"; await tick(); expect(pageCalls(h, before).map(call => call.path)).toEqual(["/api/admin/v1/overview"]);
-    h.button("接入连接").click(); await tick(); expect(h.location.hash).toBe("#resources/connections"); expect(mounted(h)).toEqual(["connections"]);
+    h.button("接入连接").click(); await tick(); expect(h.location.hash).toBe("#channels/connections"); expect(mounted(h)).toEqual(["connections"]);
     expect(h.calls.slice(before).every(call => call.init.headers.get("x-voxloom-account-id") === "user_fake")).toBe(true);
     expect(h.calls.slice(before).some(call => call.path.includes("knowledge/manage") || call.path.endsWith("/robots"))).toBe(false);
   });
@@ -274,27 +320,27 @@ describe("navigation convergence", () => {
     h.location.hash = "#settings"; await tick(); h.button("编辑供应商 p").click(); await tick();
     h.input("provider-label", "Saved model draft");
     const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "settings")!;
-    const tab = h.button("入站连接"); tab.focus(); tab.click(); await tick(); expect(page.isConnected).toBe(true);
+    const tab = h.button("会话与渠道"); tab.focus(); tab.click(); await tick(); expect(page.isConnected).toBe(true);
     h.button("继续编辑").click(); await tick(); expect(h.byId("provider-label").value).toBe("Saved model draft");
     expect(h.document.activeElement === tab).toBe(true); expect(tab.isConnected).toBe(true);
-    h.button("入站连接").click(); await tick(); h.button("保存并离开").click(); await tick();
-    expect(page.isConnected).toBe(true); expect(h.location.hash).toBe("#resources/models");
-    const blocked = h.button("群知识"); blocked.focus(); blocked.click(); await tick(); expect(h.location.hash).toBe("#resources/models");
+    h.button("会话与渠道").click(); await tick(); h.button("保存并离开").click(); await tick();
+    expect(page.isConnected).toBe(true); expect(h.location.hash).toBe("#settings");
+    const blocked = h.button("共享给群"); blocked.focus(); blocked.click(); await tick(); expect(h.location.hash).toBe("#settings");
     expect(h.document.activeElement === blocked).toBe(true); expect(blocked.isConnected).toBe(true);
     expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
     gate.resolve(Response.json({})); await tick();
-    expect(h.location.hash).toBe("#resources/connections"); expect(mounted(h)).toEqual(["connections"]); expect(page.isConnected).toBe(false);
-    expect(h.document.activeElement?.isConnected).toBe(true); expect(h.document.activeElement === h.button("入站连接")).toBe(true);
+    expect(h.location.hash).toBe("#channels/sessions"); expect(mounted(h)).toEqual(["installations"]); expect(page.isConnected).toBe(false);
+    expect(h.document.activeElement?.isConnected).toBe(true);
     expect(h.calls.filter(call => call.init.method === "PUT")).toHaveLength(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual([...initialHistory, "#resources/models", "#resources/connections"]);
+    expect(h.history.entries.map(entry => entry.hash)).toEqual([...initialHistory, "#settings", "#channels/sessions"]);
     h.history.back(); await tick(); expect(mounted(h)).toEqual(["settings"]);
-    h.history.forward(); await tick(); expect(mounted(h)).toEqual(["connections"]);
+    h.history.forward(); await tick(); expect(mounted(h)).toEqual(["installations"]);
   });
 
   test("the late Routine sentinel renders when its request is still current", async () => {
     const pending = deferred<Response>();
     const h = await harness({ transport: path => path.endsWith("/routines") ? pending.promise : undefined }); await h.login();
-    h.location.hash = "#routines"; await tick(); expect(h.root.textContent).not.toContain(lateRoutine.displayName);
+    h.location.hash = "#tasks/routines"; await tick(); expect(h.root.textContent).not.toContain(lateRoutine.displayName);
     pending.resolve(Response.json([lateRoutine])); await tick();
     expect(h.root.textContent).toContain(lateRoutine.displayName); expect(h.button(lateRoutine.displayName).isConnected).toBe(true);
   });
@@ -303,9 +349,9 @@ describe("navigation convergence", () => {
     const pending = deferred<Response>(); let userId = "user_first";
     const lateRobot = { robotId: "r_old", provider: "dingtalk_robot", createdAt: 0, updatedAt: 0, lastError: "", sendsLastMinute: 0, displayName: "Obsolete private robot", aliases: [], enabled: true, revision: 1, securityMode: "sign", credentialStatus: "ok", credentialGeneration: 1, ratePerMinute: 15, health: "unknown", blockedUntil: 0, bindingCount: 0 };
     const h = await harness({ transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId, username: userId, enabled: true } })) : path.endsWith("/login") ? Promise.resolve(Response.json({ userId })) : path.endsWith("/robots") ? pending.promise : undefined });
-    await h.login(); h.location.hash = "#robots"; await tick(); const old = h.button("执行机器");
-    h.button("创建与配置 Agent").click(); await tick();  h.button("入站连接").click(); await tick(); const before = h.calls.length; old.click(); await tick();
-    expect(h.location.hash).toBe("#resources/connections"); expect(h.calls.length).toBe(before);
+    await h.login(); h.location.hash = "#robots"; await tick(); const old = h.button("入站连接");
+    h.button("Agents").click(); await tick(); h.button("个人资源").click(); await tick(); h.button("知识库").click(); await tick(); const before = h.calls.length; old.click(); await tick();
+    expect(h.location.hash).toBe("#personal/libraries"); expect(h.calls.length).toBe(before);
     h.store.set("voxloom.console.logout-epoch", "new-owner"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
     userId = "user_second"; await h.login(); const after = h.calls.length;
     old.click(); pending.resolve(Response.json([lateRobot])); await tick();
@@ -363,10 +409,12 @@ describe("operator route mapping", () => {
     expect(operatorMatrix.length + operatorNotFound.length).toBeGreaterThanOrEqual(60);
   });
 });
-describe("participant, pending and default parsing are byte-for-byte what they were", () => {
+describe("participant, pending and default parsing are byte-for-byte what they were (except the U5 moves)", () => {
+  // U5 moved these on purpose; the alias matrix above pins their new destinations.
+  const moved = new Set(["#agents/abc", "#tasks/schedules", "#routines", "#resources", "#resources/libraries", "#resources/conversation-knowledge", "#resources/connections", "#resources/destinations", "#resources/repositories", "#resources/skills", "#resources/models", "#resources/delivery-robots", "#personal/delivery-robots", "#installations", "#resources/mcp"]);
   const table = snapshot as Record<string, Record<"participant" | "pending" | "default", { route: unknown; canonical: string }>>;
   test("snapshot size", () => { expect(Object.keys(table).length).toBeGreaterThanOrEqual(50); });
-  test.each(Object.keys(table))("%j", (hash: string) => {
+  test.each(Object.keys(table).filter(hash => !moved.has(hash)))("%j", (hash: string) => {
     expect({ route: parseRoute(hash, "participant"), canonical: canonicalHash(hash, "participant") }).toEqual(table[hash]!.participant as never);
     expect({ route: parseRoute(hash, "pending"), canonical: canonicalHash(hash, "pending") }).toEqual(table[hash]!.pending as never);
     expect({ route: parseRoute(hash), canonical: canonicalHash(hash) }).toEqual(table[hash]!.default as never);

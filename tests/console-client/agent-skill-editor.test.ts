@@ -52,7 +52,7 @@ test("Agent resources show the read-only effective view from the overview; no so
 test("去管理 opens the Skill page", async () => {
   const h = await open();
   h.button("去管理").click(); await tick();
-  expect(h.location.hash).toBe("#resources/skills");
+  expect(h.location.hash).toBe("#personal/skills");
 });
 
 test("启用… ticks installed Skills into the draft; nothing is written until Save, and unticking returns to clean", async () => {
@@ -142,7 +142,7 @@ test("saving freezes the Skill controls, prevents duplicate writes, and fences o
 test("save-and-leave uses the same atomic apply rather than a metadata PATCH", async () => {
   const h = await open(path => path.endsWith("/skills/apply") ? json(applied({ displayName: "Saved on leave" })) : undefined);
   enable(h); h.input("field-displayName", "Saved on leave"); h.location.hash = "#settings"; await tick(); h.button("保存并离开").click(); await tick();
-  expect(h.location.hash).toBe("#resources/models"); expect(writes(h)).toHaveLength(1); expect(writes(h)[0]!.path).toEndWith("/skills/apply");
+  expect(h.location.hash).toBe("#settings"); expect(writes(h)).toHaveLength(1); expect(writes(h)[0]!.path).toEndWith("/skills/apply");
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(false);
 });
 

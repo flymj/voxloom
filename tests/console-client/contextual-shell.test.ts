@@ -247,7 +247,7 @@ test("busy clean overlay blocks buttons, logout, Back and unload, then releases 
   const h = await fixture(), parent = await h.mount(); let busy = true;
   const e = editor(h, { page: { isBusy: () => busy } }), result = e.open(), history = h.history.entries;
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
-  h.button("首页").click(); await tick(); h.button("退出登录").click(); await tick();
+  h.button("首页").click(); await tick(); h.menuButton("退出登录").click(); await tick();
   expect(h.root.textContent).toContain("当前编辑器有进行中的操作");
   h.history.back(); await tick(); expect(h.history.index).toBe(1); expect(h.history.entries).toEqual(history);
   expect(h.calls.some(call => call.path.endsWith("/logout"))).toBe(false); expect(h.events).toEqual([]); intact(h, parent);
@@ -430,7 +430,7 @@ test("overlapping same-feature leaves remain locked until every pending leave ha
   const h = await fixture(), parent = await h.mount(), first = deferred<boolean>(), second = deferred<boolean>();
   h.input("parent-draft", "Overlapping leaves"); let leaves = 0;
   parent.page.beforeLeave = () => ++leaves === 1 ? first.promise : second.promise;
-  h.button("首页").click(); await tick(); h.button("我的账号").click(); await tick(); expect(leaves).toBe(2);
+  h.button("首页").click(); await tick(); h.menuButton("我的账号").click(); await tick(); expect(leaves).toBe(2);
   first.resolve(false); await tick(); await expectOpeningBlocked(h); intact(h, parent);
   second.resolve(false); await tick();
   const next = editor(h), result = next.open(); await next.actions.cancel();

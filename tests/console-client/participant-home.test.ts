@@ -99,7 +99,7 @@ describe("assistant picker", () => {
     expect(radios(h).length).toBe(0);
     expect(submit(h).disabled).toBe(true);
     const link = cls(h, "first-use")[0].querySelectorAll("button")[0];
-    expect(link.textContent).toBe("创建与配置 Agent");
+    expect(link.textContent).toBe("管理 Agents");
     link.click(); expect(h.navigations).toEqual(["#agents"]);
   });
   test("a failed agent read reports it instead of claiming there are none", async () => {

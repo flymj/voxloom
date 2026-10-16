@@ -327,7 +327,64 @@ test("an overview failure shows a Chinese error bar with retry", async () => {
 });
 
 test("the agent routes use the same page for #resources/skills and #resources/skill-library", async () => {
-  const routes = await Bun.file("src/admin/console/client/app.ts").text();
-  expect(routes).toContain('extensions: { label: "Skill", create: createSkillsPage');
+  const routes = await Bun.file(import.meta.dir + "/../../src/admin/console/client/app.ts").text();
   expect(routes).toContain('skillLibrary: { label: "Skill", create: createSkillsPage');
+  // Every old spelling lands on the one 个人资源 / Skill route.
+  const { canonicalHash } = await import(["../..", "src/admin/console/client/core/routes.ts"].join("/"));
+  for (const old of ["#resources/skills", "#resources/skill-library", "#extensions", "#skillLibrary"]) expect(canonicalHash(old, "participant")).toBe("#personal/skills");
+});
+
+// ---- operator 「来源与发现目录」 (U5) ----
+const sources = (h: any) => h.page.node.querySelectorAll("section").find((n: any) => n.dataset.section === "skill-sources");
+async function openOperator(hosts = ["github.com", "gitlab.com"], roots: Array<{ id: string; label: string; path: string }> = [{ id: "team", label: "团队", path: "/srv/skills/team" }]) {
+  const state = { hosts: [...hosts] };
+  const h = await featureHarness("./features/skills/index.ts", "createSkillsPage", async (path, options) => {
+    if (path.startsWith("/skill-library/overview")) return overview({ owner: path.includes("account") ? "account:u1" : "platform" });
+    if (path === "/users") return [{ userId: "u1", username: "alice", displayName: "Alice" }];
+    if (path === "/settings" && options?.method === "PATCH") { if (options.body.skillSourceHosts) state.hosts = options.body.skillSourceHosts; return { skillSourceHosts: state.hosts, skillRoots: roots, skillRootStatus: roots.map(r => ({ id: r.id, ok: true })) }; }
+    if (path === "/settings") return { skillSourceHosts: state.hosts, skillRoots: roots, skillRootStatus: roots.map(r => ({ id: r.id, ok: true })) };
+    throw new Error("unexpected " + path);
+  }, true);
+  await flush(); await flush(); return { h, state };
+}
+test("operator sees a closed 来源与发现目录 section with the host and root counts", async () => {
+  const { h } = await openOperator();
+  const section = sources(h);
+  expect(section).toBeTruthy();
+  expect(section.textContent).toContain("来源与发现目录"); expect(section.textContent).toContain("2 个来源主机 · 1 个发现目录");
+  expect(section.querySelectorAll("button").find((b: any) => b.className === "vl-fold-head").getAttribute("aria-expanded")).toBe("false");
+  h.dispose();
+});
+test("account users never see the section and the page never reads /settings", async () => {
+  const h = await open();
+  expect(h.page.node.textContent).not.toContain("来源与发现目录");
+  expect(h.calls.some((c: any) => c.path === "/settings")).toBe(false);
+  h.dispose();
+});
+test("adding and removing a source host PATCHes the whole list; the root editor is reused", async () => {
+  const { h, state } = await openOperator();
+  const head = sources(h).querySelectorAll("button").find((b: any) => b.className === "vl-fold-head"); head.click(); await flush();
+  expect(sources(h).textContent).toContain("github.com"); expect(sources(h).textContent).toContain("/srv/skills/team"); expect(sources(h).textContent).toContain("Skill 发现目录");
+  h.input("skill-source-host", "GitHub.Example.com"); h.button("添加主机").click(); await flush();
+  const patches = () => h.calls.filter((c: any) => c.path === "/settings" && c.options?.method === "PATCH");
+  expect(patches().map((c: any) => c.options.body)).toEqual([{ skillSourceHosts: ["github.com", "gitlab.com", "github.example.com"] }]);
+  h.button("删除主机 gitlab.com").click(); await flush();
+  expect(patches().at(-1)!.options.body).toEqual({ skillSourceHosts: ["github.com", "github.example.com"] });
+  expect(state.hosts).toEqual(["github.com", "github.example.com"]);
+  head.click(); await flush();
+  expect(sources(h).textContent).toContain("2 个来源主机 · 1 个发现目录");
+  head.click(); await flush();
+  h.input("skill-source-host", "https://bad/path"); h.button("添加主机").click(); await flush();
+  expect(patches()).toHaveLength(2); expect(sources(h).textContent).toContain("请输入主机名");
+  h.dispose();
+});
+test("the section follows the owner: hidden when an account library is selected", async () => {
+  const { h } = await openOperator();
+  expect(sources(h).hidden).toBe(false);
+  const owner = h.page.node.querySelectorAll("select").find((s: any) => s.getAttribute("aria-label") === "库的归属")!;
+  owner.value = "account:u1"; owner.dispatch("change"); await flush(); await flush();
+  expect(sources(h).hidden).toBe(true);
+  owner.value = "platform"; owner.dispatch("change"); await flush(); await flush();
+  expect(sources(h).hidden).toBe(false);
+  h.dispose();
 });

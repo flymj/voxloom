@@ -19,7 +19,8 @@ const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents", 
 const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number; source: string; agent: string; initiator: string; collab: string } = { owner: undefined, filter: "all", query: "", limit: pageSize, source: "", agent: "", initiator: "", collab: "" };
 const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
 
-export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, initialTab?: "collab"): FeaturePage {
+/** `view` picks the 我的任务 tab: the task workspace, or the 定时任务 list (the personal-schedules API, same data as before). */
+export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, initialTab?: "collab", view: "tasks" | "schedules" = "tasks"): FeaturePage {
   const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status(), mode = el("div", "rehearsal-slot");
   node.dataset.design = "v2";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
@@ -33,12 +34,14 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   const terminalTasks = new Set<string>(), lastLive = new Map<string, boolean>();
   function dispose() { if (disposed) return; disposed = true; epoch++; renderEpoch++; loading = false; scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || ctx.session.user?.userId !== owner || ctx.session.operator !== operator) { dispose(); return false; } return true; }
-  const retry = button("重新读取我的任务", () => { if (current()) void refresh(); }, "button small"); retry.hidden = true;
-  const start = button("开始新任务", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary");
-  heading.append(el("h1", "", "我的任务"), note("网页、Aerie 和钉钉发起的工作，统一归到本人。"));
-  const tools = el("div", "buttons"); tools.append(retry, start); header.append(heading, tools);
+  const onlySchedules = view === "schedules";
+  const retry = button(onlySchedules ? "重新读取定时任务" : "重新读取我的任务", () => { if (current()) void refresh(); }, "button small"); retry.hidden = true;
+  const start = button(onlySchedules ? "到首页对话" : "开始新任务", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary");
+  heading.append(el("h1", "", onlySchedules ? "定时任务" : "我的任务"), note(onlySchedules ? "按计划自动运行的助手任务；执行结果会保存在「我的任务」。" : "网页、Aerie 和钉钉发起的工作，统一归到本人。"));
+  const tools = el("div", "buttons"); tools.append(retry, ...(onlySchedules ? [] : [start])); header.append(heading, tools);
   const scheduleSlot = el("div", "schedules-slot");
   node.append(header, mode, scheduleSlot, message, content);
+  if (!onlySchedules) scheduleSlot.remove();
   if (operator) { retry.remove(); start.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
   /** Keep the empty state visible so the first schedule can be discovered through ordinary conversation. */
   function renderSchedules() {
@@ -261,22 +264,31 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
 
   }
   function pick(filter: TaskFilter) { if (!current() || loading || acting || memory.filter === filter) return; memory.filter = filter; memory.limit = pageSize; void refresh(); }
-  async function refresh(notice = "") {
+  /** The 定时任务 tab: only the schedules are read; the task list and summary belong to the 任务 tab. */
+  async function refreshSchedules(notice = "") {
+    if (!current() || operator || !owner || loading) return;
+    const ticket = ++epoch; loading = true; retry.disabled = true; retry.hidden = true; message.textContent = "正在读取定时任务…";
+    try {
+      const read = await settle(ctx.request(schedulesPath));
+      if (!current() || ticket !== epoch) return;
+      applySchedules(read); retry.hidden = !schedulesFailed; message.textContent = notice || (schedulesFailed ? "定时任务暂时无法读取，请重新读取。" : "");
+    } finally { if (current() && ticket === epoch) { loading = false; retry.disabled = false; } }
+  }
+  async function refresh(notice = ""): Promise<void> {
+    if (onlySchedules) return refreshSchedules(notice);
     if (!current() || operator || !owner || loading) return;
     const ticket = ++epoch; loading = true; retry.disabled = true; retry.hidden = true; renderEpoch++; scrub(content); message.textContent = "正在读取个人任务…";
     try {
       uuid(owner); if (taskId !== undefined) uuid(taskId);
       const query = memory.filter === "all" ? "" : "&filter=" + memory.filter;
-      const [one, many, summary, directory, scheduleRead] = await Promise.all([
+      const [one, many, summary, directory] = await Promise.all([
         taskId === undefined ? Promise.resolve(null) : settle(ctx.request(base + "/" + taskId)),
         settle(ctx.request(base + "?limit=" + memory.limit + query)),
         settle(ctx.request(base + "/summary")),
         namesLoaded ? Promise.resolve(null) : settle(ctx.request(agentsPath)),
-        settle(ctx.request(schedulesPath)),
       ]);
       if (!current() || ticket !== epoch) return;
       renderEpoch++;
-      applySchedules(scheduleRead);
       let failure: unknown = null;
       detail = null; list = null; listFailed = false;
       if (one) { if (!one.ok) failure = one.error; else try { detail = taskView(one.value, owner, taskId); } catch (error) { failure = error; } }

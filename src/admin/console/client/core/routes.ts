@@ -1,40 +1,42 @@
 /** Navigation identifiers only. Session/API authorization remains with the host and features. */
 export const workspaceRoutes = {
   tasks: {
-    label: "任务", defaultView: "mine",
+    label: "我的任务", defaultView: "mine",
     views: [
-      { view: "mine", key: "personalTasks", label: "我的任务" },
-      { view: "overview", key: "overview", label: "概览" },
-      { view: "boards", key: "ops", label: "任务看板" },
-      { view: "history", key: "runs", label: "运行记录" },
-      { view: "diagnostics", key: "telemetry", label: "诊断" },
-      { view: "schedules", key: "routines", label: "定时任务" },
-      { view: "announcements", key: "announcements", label: "主动广播" },
-    ],
-  },
-  resources: {
-    label: "资源", defaultView: "libraries",
-    views: [
-      { view: "libraries", key: "library", label: "知识库" },
-      { view: "conversation-knowledge", key: "knowledge", label: "群知识" },
-      { view: "connections", key: "connections", label: "入站连接" },
-      { view: "destinations", key: "installations", label: "Agent 会话" },
-      { view: "repositories", key: "workspaces", label: "代码仓库" },
-      { view: "skills", key: "extensions", label: "技能" },
-      { view: "skill-library", key: "skillLibrary", label: "Skill 库" },
-      { view: "mcp", key: "personalMcp", label: "我的 MCP" },
-      { view: "models", key: "settings", label: "模型与运行" },
+      { view: "mine", key: "personalTasks", label: "任务" },
+      { view: "schedules", key: "personalSchedules", label: "定时任务" },
+      // Deep-link only (no tab): kept so old bookmarks keep working.
+      { view: "overview", key: "overview", label: "概览", hidden: true },
+      { view: "boards", key: "ops", label: "任务看板", hidden: true },
+      { view: "history", key: "runs", label: "运行记录", hidden: true },
+      { view: "diagnostics", key: "telemetry", label: "诊断", hidden: true },
+      { view: "routines", key: "routines", label: "会话推送计划", hidden: true },
+      { view: "announcements", key: "announcements", label: "主动广播", hidden: true },
     ],
   },
   personal: {
     label: "个人资源", defaultView: "accounts",
     views: [
       { view: "accounts", key: "workAccounts", label: "工作帐号" },
-      { view: "delivery-robots", key: "robots", label: "推送机器人" },
+      { view: "mcp", key: "personalMcp", label: "MCP" },
+      { view: "skills", key: "skillLibrary", label: "Skill" },
+      { view: "libraries", key: "library", label: "知识库" },
+      { view: "repositories", key: "workspaces", label: "代码仓库" },
       { view: "machines", key: "targets", label: "执行机器" },
-      { view: "capability-shares", key: "capabilityShares", label: "我的能力被共享到" },
     ],
   },
+  channels: {
+    label: "会话与渠道", defaultView: "sessions",
+    views: [
+      { view: "sessions", key: "installations", label: "会话" },
+      { view: "connections", key: "connections", label: "入站连接" },
+      { view: "robots", key: "robots", label: "推送机器人" },
+      // V2 merges 群知识 into the conversation detail; until then it is a temporary fourth tab.
+      { view: "knowledge", key: "knowledge", label: "群知识" },
+    ],
+  },
+  shares: { label: "共享给群", defaultView: "groups", views: [{ view: "groups", key: "capabilityShares", label: "共享给群" }] },
+  settings: { label: "设置", defaultView: "models", views: [{ view: "models", key: "settings", label: "设置" }] },
   platform: {
     label: "平台管理", defaultView: "accounts",
     views: [
@@ -44,6 +46,30 @@ export const workspaceRoutes = {
     ],
   },
 } as const;
+/** Roots with one page: their canonical hash is `#root`, with no view segment. */
+const bareRoots: ReadonlySet<string> = new Set(["shares", "settings"]);
+/**
+ * Every pre-U5 participant spelling and where it lands now. Applied before the table lookup, so each old hash keeps
+ * working and canonicalises to its new home.
+ */
+export const participantAliases: Readonly<Record<string, string>> = {
+  "#personalTasks": "#tasks",
+  "#resources": "#personal/libraries", "#resources/libraries": "#personal/libraries", "#library": "#personal/libraries",
+  "#resources/repositories": "#personal/repositories", "#workspaces": "#personal/repositories",
+  "#resources/skills": "#personal/skills", "#resources/skill-library": "#personal/skills", "#extensions": "#personal/skills", "#skillLibrary": "#personal/skills",
+  "#resources/mcp": "#personal/mcp", "#personalMcp": "#personal/mcp",
+  "#resources/machines": "#personal/machines", "#targets": "#personal/machines",
+  "#workAccounts": "#personal/accounts",
+  "#resources/connections": "#channels/connections", "#connections": "#channels/connections",
+  "#resources/destinations": "#channels/sessions", "#installations": "#channels/sessions",
+  "#resources/delivery-robots": "#channels/robots", "#personal/delivery-robots": "#channels/robots", "#robots": "#channels/robots",
+  // The group-knowledge content merges into the conversation detail in V2; the hint form is accepted already.
+  "#resources/conversation-knowledge": "#channels/knowledge", "#channels/sessions?knowledge=1": "#channels/knowledge", "#resources/conversation-knowledge?knowledge=1": "#channels/knowledge", "#knowledge": "#channels/knowledge",
+  "#personal/capability-shares": "#shares", "#capabilityShares": "#shares",
+  "#resources/models": "#settings",
+  "#routines": "#tasks/schedules", "#overview": "#tasks/overview", "#ops": "#tasks/boards", "#runs": "#tasks/history", "#telemetry": "#tasks/diagnostics", "#announcements": "#tasks/announcements",
+  "#accounts": "#platform/accounts", "#groups": "#platform/user-groups", "#provisions": "#platform/shared-resources",
+};
 /**
  * The operator console's own roots (operator spec §4). Kept apart from `workspaceRoutes` so participant parsing,
  * which iterates that table, cannot reach them. Each view has its own feature key; the page factory gets the view.
@@ -79,7 +105,6 @@ export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
 }[WorkspaceRoot];
 export type FeatureRoute = { page: "feature"; root: "personal"; view: "accounts"; key: "workAccounts"; pluginView: "marketplace" | "manage"; pluginId?: string } | WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
-  | { page: "feature"; root: "agents"; key: "agentWorkspace"; id: string }
   | { page: "feature"; root: "agents"; key: "agentAssistant"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
   | FeatureRoute | { page: "task"; id: string; tab?: "collab" } | { page: "home" } | { page: "not-found" };
@@ -155,6 +180,8 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
     if (hash === "" || hash === "#") return { page: "home" };
     if (hash === "#tasks" || hash === "#tasks/mine" || hash === "#personalTasks") return personalTasksRoute();
   }
+  const alias = Object.hasOwn(participantAliases, hash) ? participantAliases[hash] : undefined;
+  if (alias !== undefined) return parseRoute(alias, audience);
   if (hash === "" || hash === "#" || hash === "#agents") return { page: "list", selected: null };
   if (hash === "#agents/new") return { page: "new" };
   if (hash === "#account") return { page: "feature", root: "account", key: "account" };
@@ -180,20 +207,19 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
     const id = identifier(assistant[1]!);
     return id === null || id === "new" ? notFound() : { page: "feature", root: "agents", key: "agentAssistant", id };
   }
+  // The Agent detail page is gone: the plain Agent link opens the editor.
   const agent = /^#agents\/([^/?#]+)$/.exec(hash);
   if (agent) {
     const id = identifier(agent[1]!);
-    return id === null || id === "new" ? notFound() : { page: "feature", root: "agents", key: "agentWorkspace", id };
+    return id === null || id === "new" ? notFound() : { page: "edit", id };
   }
   if (hash === "#personal/accounts/marketplace") return {page: "feature", root: "personal", view: "accounts", key: "workAccounts", pluginView: "marketplace"};
   const plugin = /^#personal\/accounts\/plugins\/([a-z][a-z0-9-]{0,63})$/.exec(hash);
   if (plugin) return {page: "feature", root: "personal", view: "accounts", key: "workAccounts", pluginView: "manage", pluginId: plugin[1]!};
-  if (hash === "#resources/delivery-robots") return parseRoute("#personal/delivery-robots", audience);
-  if (hash === "#resources/machines") return parseRoute("#personal/machines", audience);
   for (const root of Object.keys(workspaceRoutes) as WorkspaceRoot[]) {
     const group = workspaceRoutes[root];
     for (const child of group.views) {
-      if (hash === "#" + child.key || hash === `#${root}/${child.view}` || (hash === "#" + root && child.view === group.defaultView)) {
+      if (hash === `#${root}/${child.view}` || (hash === "#" + root && child.view === group.defaultView)) {
         return { page: "feature", root, view: child.view, key: child.key } as WorkspaceRoute;
       }
     }
@@ -210,10 +236,6 @@ export const agentAssistantHash = (id: string): string => {
   const encoded = encodeURIComponent(id);
   return identifier(encoded) === null || id === "new" ? "#not-found" : "#agents/" + encoded + "/assistant";
 };
-export const agentWorkspaceHash = (id: string): string => {
-  const encoded = encodeURIComponent(id);
-  return identifier(encoded) === null || id === "new" ? "#not-found" : "#agents/" + encoded;
-};
 /** Unknown input is deliberately discarded, never retained as a return URL. */
 export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"): string {
   switch (route.page) {
@@ -223,7 +245,7 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "edit": return agentEditHash(route.id);
     case "feature": if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
       if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : (root === "supply" && route.view === "offer") || (root === "rooms" && route.view === "manage") ? "#" + root : `#${root}/${route.view}`; }
-      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? (route.key === "agentAssistant" ? agentAssistantHash(route.id) : agentWorkspaceHash(route.id)) : `#${route.root}/${"view" in route ? route.view : ""}`;
+      return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? agentAssistantHash(route.id) : bareRoots.has(route.root) ? "#" + route.root : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id + (route.tab === "collab" ? "/collab" : "");
     case "not-found": return "#not-found";
   }

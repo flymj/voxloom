@@ -37,8 +37,10 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   let testingModel: string | undefined;
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "设置"));
-  titleWrap.append(titleLine, note("模型目录与高级运行参数；凭据只写不回显。个人身份与授权请前往我的账号。"));
-  header.append(titleWrap);
+  titleWrap.append(titleLine, note("模型目录与高级运行参数；凭据只写不回显。个人身份与授权请前往头像菜单的「我的账号」。"));
+  // 重新读取 lives in the page header, not in the tab row.
+  const reread = button("重新读取", () => { void refresh(); });
+  header.append(titleWrap, reread);
   node.append(header, tabs, message, content, editor, report); report.hidden = true;
   let category: Category = "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, reportEpoch = 0;
@@ -388,7 +390,8 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   async function choose(target: Category) { await transition(async () => { category = target; content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
-  tabs.append(button("模型与供应商", () => { void choose("models"); }), button("我的账号", () => { if (current()) ctx.navigate("#account"); }), button("运行设置", () => { void choose("settings"); }), button("重新读取", () => { void refresh(); }));
+  // Two tabs only (spec §6.13); 我的账号 moved to the avatar menu.
+  tabs.append(button("模型与供应商", () => { void choose("models"); }), button("运行设置", () => { void choose("settings"); }));
   return { node, isBusy: busy, isDirty: () => !!form?.isDirty(), refresh,
     async beforeLeave() {
       if (!current()) return true; if (busy()) return false;

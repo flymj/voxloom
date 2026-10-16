@@ -23,7 +23,7 @@ function server(state: { schedules: any[] | Error; runs?: any[]; post?: (path: s
   };
 }
 async function open(state: Parameters<typeof server>[0], operator = false) {
-  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", server(state), operator, [], owner);
+  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", server(state), operator, [undefined, undefined, "schedules"], owner);
   await h.page.refresh(); await flush(); return h;
 }
 const posts = (h: any) => h.calls.filter((c: any) => c.options?.method === "POST");
@@ -71,7 +71,7 @@ test("delete asks first; declining posts nothing, confirming posts delete", asyn
 test("a 409 reloads the section and says the schedule changed", async () => {
   let revision = 3;
   const session = Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } });
-  const h = await (appHarness as any)({ hash: "#tasks", stored: { "voxloom.console.auth-mode": "" }, transport: (p: string, init: any) => {
+  const h = await (appHarness as any)({ hash: "#tasks/schedules", stored: { "voxloom.console.auth-mode": "" }, transport: (p: string, init: any) => {
     if (p.endsWith("/session")) return Promise.resolve(session.clone());
     if (p.includes("personal-schedules")) {
       if (init.method === "POST") { revision = 4; return Promise.resolve(Response.json({ code: "revision_conflict", message: "PRIVATE", currentRevision: 4 }, { status: 409 })); }
@@ -106,7 +106,7 @@ test("an empty list keeps scheduling discoverable and opens a conversation witho
   expect(posts(h)).toEqual([]);
   expect(h.page.node.textContent).not.toContain("定时任务暂时无法读取"); h.dispose();
 });
-test("a failed read shows one short error line and the task list still works", async () => {
+test("a failed read shows one short error line", async () => {
   const h = await open({ schedules: new Error("down") });
   expect(h.page.node.textContent).toContain("定时任务暂时无法读取"); expect(section(h).querySelectorAll("button").map((b: any) => b.textContent)).not.toContain("暂停"); h.dispose();
 });
@@ -118,4 +118,17 @@ test("an operator session never requests the schedule routes", async () => {
   const h = await open({ schedules: [schedule()] }, true);
   expect(h.calls.filter((c: any) => c.path.includes("personal-schedules"))).toEqual([]);
   expect(h.page.node.textContent).toContain("平台模式不能读取个人任务"); h.dispose();
+});
+
+test("the 任务 tab no longer carries the schedules card or reads the schedule route", async () => {
+  const h = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", server({ schedules: [schedule()] }), false, [], owner);
+  await h.page.refresh(); await flush();
+  expect(h.calls.some((c: any) => c.path.startsWith(schedulesPath))).toBe(false);
+  expect(h.page.node.querySelector(".schedules-section")).toBeNull();
+  expect(h.page.node.textContent).not.toContain("暂无定时任务"); h.dispose();
+});
+test("the 定时任务 tab reads only the schedule route", async () => {
+  const h = await open({ schedules: [schedule()] });
+  expect(h.calls.filter((c: any) => !c.path.startsWith(schedulesPath))).toEqual([]);
+  expect(h.page.node.querySelector("h1").textContent).toBe("定时任务"); h.dispose();
 });

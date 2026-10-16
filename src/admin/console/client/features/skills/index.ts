@@ -3,6 +3,7 @@ import { button, el, note, select as selectControl } from "../../ui/dom.ts";
 import { confirmCheckbox, dataTable, type MenuItem, describeError, emptyState, errorBar, levelBadge, masterDetail, pageShell, relativeTime, statusBadge, toast } from "../../ui/index.ts";
 import { parseAgents } from "../extensions/model.ts";
 import { openAddSkillDrawer } from "./add-drawer.ts";
+import { createSkillSources } from "./sources-section.ts";
 import { LEVEL_TEXT, availability, levelRank, parseOverview, sharedWith, shadowedBy, shortDigest, subtitleOf, visibleTo, type Level, type Overview, type SkillRow } from "./model.ts";
 
 type Row = SkillRow;
@@ -41,7 +42,10 @@ export function createSkillsPage(ctx: FeatureContext): FeaturePage {
   const listHost = el("div", "vl-fill vs-list"); listHost.append(note("正在读取 Skill…"));
   const detailHost = el("div", "vs-detail");
   const md = masterDetail({ list: listHost, detail: detailHost, minListWidth: 520, drawerTitle: "Skill 详情" });
-  node.append(shell.el, ownerRow, errorHost, md.el);
+  // Operator only: allow-listed source hosts and shared discovery roots. Account users never get the section.
+  const sources = operator ? createSkillSources(ctx) : null;
+  node.append(shell.el, ownerRow, ...(sources ? [sources.el] : []), errorHost, md.el);
+  let sourcesLoaded = false;
   md.onSelect(id => { selectedId = id; renderDetail(); });
 
   // --- data -------------------------------------------------------------------------------------------------------
@@ -65,6 +69,8 @@ export function createSkillsPage(ctx: FeatureContext): FeaturePage {
       await loadAccounts(); if (!current() || mine !== epoch) return;
       const value = await ctx.request(withOwner("/skill-library/overview")); if (!current() || mine !== epoch) return;
       overview = parseOverview(value); updatedAt = Date.now(); errorHost.replaceChildren();
+      sources?.setVisible(owner === "platform");
+      if (sources && !sourcesLoaded) { sourcesLoaded = true; void sources.load(); }
       paint();
     } catch (error) {
       if (!current() || mine !== epoch) return;
@@ -319,9 +325,9 @@ export function createSkillsPage(ctx: FeatureContext): FeaturePage {
   renderDetail();
   void load();
   return {
-    node, isDirty: () => false, isBusy: () => busy,
-    beforeLeave: async () => !busy || !current(),
+    node, isDirty: () => false, isBusy: () => busy || Boolean(sources?.isBusy()),
+    beforeLeave: async () => !(busy || sources?.isBusy()) || !current(),
     refresh: load,
-    dispose() { disposed = true; epoch++; shell.dispose(); md.dispose(); addPanel?.close(); addPanel = null; listHost.replaceChildren(); detailHost.replaceChildren(); },
+    dispose() { disposed = true; epoch++; sources?.dispose(); shell.dispose(); md.dispose(); addPanel?.close(); addPanel = null; listHost.replaceChildren(); detailHost.replaceChildren(); },
   };
 }

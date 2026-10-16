@@ -50,15 +50,15 @@ describe("leaving the personal knowledge page", () => {
       return undefined;
     } });
     await h.login(); await tick();
-    h.button("知识库").click(); await tick();
-    expect(h.location.hash).toBe("#resources/libraries");
+    h.location.hash = "#personal/libraries"; await tick();
+    expect(h.location.hash).toBe("#personal/libraries");
     // Positive control: the same predicate must observe real gateway reads here,
     // so the operator-side negative assertion cannot pass through a bad prefix.
     expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(true);
     h.input("managed-create-name", "草稿库");
     h.button("Agents").click(); await tick();
     // Dirty draft: leaving is refused until the operator chooses explicitly.
-    expect(h.location.hash).toBe("#resources/libraries");
+    expect(h.location.hash).toBe("#personal/libraries");
     expect(h.root.textContent).toContain("离开个人知识库");
     h.button("放弃并离开").click(); await tick();
     expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
@@ -129,8 +129,8 @@ async function inFlightUpload(): Promise<{ h: Awaited<ReturnType<typeof harness>
   const server = uploadServer();
   const h = await harness({ transport: server.transport });
   await h.login(); await tick();
-  h.button("知识库").click(); await tick();
-  expect(h.location.hash).toBe("#resources/libraries");
+  h.location.hash = "#personal/libraries"; await tick();
+  expect(h.location.hash).toBe("#personal/libraries");
   h.input("managed-kb", kbId, "change"); await tick();
   h.button("创建上传暂存").click(); await tick();
   h.button("确认操作").click(); await tick();
@@ -150,7 +150,7 @@ const shellMessage = (h: Awaited<ReturnType<typeof harness>>) => {
   expect(node, "missing the shell message node").toBeTruthy();
   return node!;
 };
-/** Personal session parked on #resources/libraries with a dirty create-form draft. */
+/** Personal session parked on #personal/libraries with a dirty create-form draft. */
 async function draftHarness() {
   const h = await harness({ transport: path => {
     if (path.endsWith("/knowledge/manage/capabilities")) {
@@ -160,8 +160,8 @@ async function draftHarness() {
     return undefined;
   } });
   await h.login(); await tick();
-  h.button("知识库").click(); await tick();
-  expect(h.location.hash).toBe("#resources/libraries");
+  h.location.hash = "#personal/libraries"; await tick();
+  expect(h.location.hash).toBe("#personal/libraries");
   h.input("managed-create-name", "草稿库");
   return h;
 }
@@ -172,15 +172,15 @@ const stageWrite: [string, string] = [MANAGED + "/uploads", "POST"];
 describe("an in-flight managed-knowledge upload owns the page", () => {
   test("Back restores the history pointer instead of leaving, then the page still works", async () => {
     const { h, server } = await inFlightUpload();
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#resources/libraries"]);
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#personal/libraries"]);
     expect(h.history.index).toBe(1);
     expect(writes(h)).toEqual([stageWrite, beginWrite, chunkWrite]);
     h.history.back(); await tick();
     // traverse() must put the browser back on the source entry: an unacknowledged
     // chunk is never abandoned by a navigation, and the pointer is not stranded.
     expect(h.history.index).toBe(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#resources/libraries"]);
-    expect(h.location.hash).toBe("#resources/libraries");
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#personal/libraries"]);
+    expect(h.location.hash).toBe("#personal/libraries");
     expect(h.root.querySelectorAll("*").some((node: any) => node.getAttribute("data-feature") === "library")).toBe(true);
     // No leave question, no abort/seal, and above all no further chunk write.
     expect(h.document.body.querySelectorAll("dialog")).toHaveLength(0);
@@ -234,9 +234,9 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     h.button("Agents").click(); await tick();
     // The refusal itself is correct: the route and pointer do not move and the
     // in-flight upload issues no extra request and no leave question.
-    expect(h.location.hash).toBe("#resources/libraries");
+    expect(h.location.hash).toBe("#personal/libraries");
     expect(h.history.index).toBe(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#resources/libraries"]);
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#personal/libraries"]);
     expect(h.calls.length).toBe(before);
     expect(h.document.body.querySelectorAll("dialog")).toHaveLength(0);
     expect(message.hidden).toBe(false);
@@ -254,8 +254,8 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     h.history.back(); await tick();
     h.button("继续编辑").click(); await tick();
     expect(h.history.index).toBe(1);
-    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#resources/libraries"]);
-    expect(h.location.hash).toBe("#resources/libraries");
+    expect(h.history.entries.map(entry => entry.hash)).toEqual(["#agents/agent_fake_one/edit", "#personal/libraries"]);
+    expect(h.location.hash).toBe("#personal/libraries");
     expect(message.hidden).toBe(false);
     expect(message.textContent).toBe("当前页面有未处理的操作或草稿，请先处理后再返回。");
     // An explanation, not a lock: the draft survives and an explicit choice leaves.
@@ -271,7 +271,7 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     const before = h.calls.length;
     h.button("Agents").click(); await tick();
     h.button("继续编辑").click(); await tick();
-    expect(h.location.hash).toBe("#resources/libraries");
+    expect(h.location.hash).toBe("#personal/libraries");
     expect(h.history.index).toBe(1);
     expect(h.calls.length).toBe(before);
     expect(h.byId("managed-create-name").value).toBe("草稿库");

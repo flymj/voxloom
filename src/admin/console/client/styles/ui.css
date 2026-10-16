@@ -212,3 +212,5 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
 .vm-summary dd { margin: 0; overflow-wrap: anywhere; }
 .vm-panel[hidden] { display: none; }
 .vm-placeholder { padding: 24px 16px; }
+.skill-hosts-panel { margin-bottom: 10px; }
+.skill-host-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; }

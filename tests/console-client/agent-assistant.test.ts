@@ -44,7 +44,7 @@ describe("配置助手 header, history and wording", () => {
     for (const part of ["配置助手 · 客服助手", "revision 3", "配置助手", "恢复", "编辑器", "未知", "新增知识库 kb-sales", "单任务执行上限（秒）"]) expect(t).toContain(part);
     expect(t).toContain(new Date(revisions[0]!.createdAt).toLocaleString("zh-CN"));
     expect(h.calls.find((c: any) => c.path.includes("/revisions?"))!.path).toBe(`/agents/${ID}/revisions?limit=50`);
-    h.button("返回工作区").click(); expect(h.navigations).toEqual(["#agents/" + ID]);
+    h.button("返回 Agent 配置").click(); expect(h.navigations).toEqual(["#agents/" + ID + "/edit"]);
     h.dispose();
   });
   test("confirmation text is generated from the item, not from model text", () => {
