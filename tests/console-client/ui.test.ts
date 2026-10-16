@@ -40,7 +40,7 @@ describe("dataTable", () => {
   const rows = [{ id: "a", name: "A" }, { id: "b", name: "B" }, { id: "c", name: "C" }];
   const make = (extra: any = {}) => {
     const picked: string[] = [], opened: string[] = [];
-    const t = dataTable({ columns: [{ key: "name", label: "名称" }, { key: "id", label: "ID" }], rows, rowId: r => r.id,
+    const t = dataTable({ columns: [{ key: "name", label: "名称" }, { key: "id", label: "ID" }], rows, rowId: (r: { id: string }) => r.id,
       onSelect: id => picked.push(id), onOpen: id => opened.push(id), empty: emptyState({ message: "还没有条目" }), ...extra });
     doc.body.append(t.el);
     return { t, picked, opened };
