@@ -33,6 +33,9 @@ export interface McpApprovalView {
   serverId: string;
   tool: string;
   argsSummary: string;
+  /** `high`: a high-risk tool, confirmed per call with its reason; never covered by any "approve all" (none exists). */
+  level: "write" | "high";
+  reason?: "destructive" | "external_send" | undefined;
   /** Confirmation code quoted in the DingTalk reply; owner-private. */
   code: string;
   createdAt: number;
@@ -81,7 +84,7 @@ export class McpApprovals {
   get ttlMs(): number { return this.#ttl; }
 
   /** A new pending approval and the promise that settles with its fate. Expiry settles it on its own. */
-  create(input: { userId: string; requestId: string; agentName: string; serverId: string; tool: string; argsSummary: string }): { view: McpApprovalView; settled: Promise<McpApprovalOutcome> } {
+  create(input: { userId: string; requestId: string; agentName: string; serverId: string; tool: string; argsSummary: string; level?: "write" | "high" | undefined; reason?: "destructive" | "external_send" | undefined }): { view: McpApprovalView; settled: Promise<McpApprovalOutcome> } {
     const mine = [...this.#records.values()].filter(record => record.requestId === input.requestId);
     if (mine.length >= PER_TASK_MAX) this.#drop(mine[0]!.approvalId);
     if (this.#records.size >= TOTAL_MAX) this.#drop(this.#records.keys().next().value!);
@@ -94,6 +97,7 @@ export class McpApprovals {
     const record: Record_ = {
       approvalId: randomUUID(), requestId: input.requestId, kind: "mcp_tool", agentName: input.agentName.slice(0, 120), state: "pending", revision: 1,
       serverId: input.serverId, tool: input.tool.slice(0, 128), argsSummary: input.argsSummary.slice(0, 300), code,
+      level: input.level === "high" ? "high" : "write", ...(input.level === "high" && input.reason !== undefined ? { reason: input.reason } : {}),
       createdAt: time, expiresAt: time + this.#ttl, outcome: null, userId: input.userId, settle, timer: null,
     };
     record.timer = setTimeout(() => this.#expire(record, Number.POSITIVE_INFINITY), this.#ttl);
@@ -179,7 +183,7 @@ export class McpApprovals {
   }
   #view(record: Record_): McpApprovalView {
     return { approvalId: record.approvalId, requestId: record.requestId, kind: "mcp_tool", agentName: record.agentName, state: record.state, revision: record.revision,
-      serverId: record.serverId, tool: record.tool, argsSummary: record.argsSummary, code: record.code,
+      serverId: record.serverId, tool: record.tool, argsSummary: record.argsSummary, level: record.level, ...(record.reason === undefined ? {} : { reason: record.reason }), code: record.code,
       createdAt: record.createdAt, expiresAt: record.expiresAt, outcome: record.outcome };
   }
 }

@@ -13,12 +13,12 @@ import { startMockMcpServer, type MockMcpServer } from "./fixtures/mcp-server.ts
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const stop of cleanups.splice(0).reverse()) stop(); });
 
-function setup(options: { agents?: Record<string, string[]> } = {}) {
+function setup(options: { agents?: Record<string, string[]>; extraTools?: Array<{ name: string; annotations?: Record<string, unknown> }> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "voxloom-mcp-status-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const paths = resolvePaths(dir);
   const credentials = CredentialStore.open(paths.credentialsFile);
-  const upstream: MockMcpServer = startMockMcpServer();
+  const upstream: MockMcpServer = startMockMcpServer(options.extraTools === undefined ? {} : { extraTools: options.extraTools });
   cleanups.push(() => upstream.stop());
   let clock = 1_000_000;
   const handler = createMcpHttpHandler({
@@ -58,7 +58,7 @@ test("refresh=stale probes once, persists 0600 under control/mcp-status, and ski
   writeSettings(f.paths, { mcpServers: [f.server("quotes")] });
   f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: f.upstream.accessToken });
   const first = await f.get("/servers?refresh=stale");
-  expect(first.body.servers[0].status).toEqual({ state: "connected", checkedAt: f.clock(), counts: { read: 2, write: 1, denied: 0 } });
+  expect(first.body.servers[0].status).toEqual({ state: "connected", checkedAt: f.clock(), counts: { read: 2, write: 1, high: 0, denied: 0 } });
   const file = join(f.paths.root, "control", "mcp-status", "quotes.json");
   expect(statSync(file).mode & 0o777).toBe(0o600);
   expect(statSync(join(f.paths.root, "control", "mcp-status")).mode & 0o777).toBe(0o700);
@@ -126,4 +126,23 @@ test("unreachable server and an explicit POST test both write the cache", async 
   // delete drops the cache file
   await f.get("/servers/gone", { method: "DELETE" });
   expect(store.read("gone")).toBeNull();
+});
+
+test("counts split read / write / high / denied; a high tool is hidden (denied) on a read-only server; overrides move tools between counts", async () => {
+  const f = setup({ extraTools: [{ name: "wipe_all", annotations: { destructiveHint: true } }, { name: "send_mail", annotations: { openWorldHint: true } }] });
+  writeSettings(f.paths, { mcpServers: [f.server("quotes"), f.server("ro", { readOnly: true }), f.server("tuned", { tools: { levels: { wipe_all: "read", get_quote: "high" }, deny: ["broken"] } })] });
+  for (const id of ["quotes", "ro", "tuned"]) f.credentials.putMcpCredential(id, { kind: "bearer", accessToken: f.upstream.accessToken });
+  const { body } = await f.get("/servers?refresh=stale");
+  const counts = (id: string) => body.servers.find((server: any) => server.serverId === id).status.counts;
+  // get_quote, broken: read; submit_order: write; wipe_all, send_mail: high
+  expect(counts("quotes")).toEqual({ read: 2, write: 1, high: 2, denied: 0 });
+  expect(counts("ro")).toEqual({ read: 2, write: 0, high: 0, denied: 3 });
+  // wipe_all lowered to read, get_quote raised to high, broken denied by policy
+  expect(counts("tuned")).toEqual({ read: 1, write: 1, high: 2, denied: 1 });
+  // A stored entry from before levels existed has no `high` and reads back as 0.
+  const store = new McpStatusStore(f.paths.root);
+  const entry = store.read("quotes")!;
+  const legacy = { ...entry, result: { ...entry.result, counts: { read: 2, write: 1, denied: 0 } } };
+  store.write(legacy as never);
+  expect(store.read("quotes")!.result.counts).toEqual({ read: 2, write: 1, high: 0, denied: 0 });
 });

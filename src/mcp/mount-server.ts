@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 
 import type { McpServerConfig } from "../config/settings.ts";
 import { McpClient, McpError, MCP_PROTOCOL_VERSION, type McpTool } from "./client.ts";
-import { classifyTool } from "./servers.ts";
+import { classifyTool, type McpHighReason, type McpToolLevel } from "./servers.ts";
 
 /**
  * Loopback MCP proxy that mounts the configured upstream MCP servers into one run. The upstream credential never
@@ -24,6 +24,10 @@ export interface McpConfirmationRequest {
   tool: string;
   /** Truncated, secret-scrubbed one-line argument summary for the user. */
   argsSummary: string;
+  /** Risk level of the tool (write or high); `high` must be confirmed per call with the reason shown. */
+  level?: "write" | "high" | undefined;
+  /** Why a `high` tool is high risk (absent for a user-set override without an upstream declaration). */
+  reason?: McpHighReason | undefined;
   /** Aborts when the run is revoked or the caller goes away; the port must then settle `expired`. */
   signal: AbortSignal;
 }
@@ -34,7 +38,7 @@ export interface McpConfirmationPort {
 
 export type McpAuditOutcome =
   | "ok" | "upstream_error" | "refused_read_only" | "unknown_tool" | "rejected" | "expired" | "invalid_arguments"
-  | "revoked" | "budget_exceeded";
+  | "revoked" | "budget_exceeded" | "refused_level";
 
 export interface McpAuditLine {
   kind: "mcp_tool_call";
@@ -42,6 +46,8 @@ export interface McpAuditLine {
   serverId: string;
   tool: string;
   tier: "read" | "write";
+  /** Risk level (a `high` tool has tier `write`). */
+  level: McpToolLevel;
   outcome: McpAuditOutcome;
   /** Only on restricted (group-shared) grants, from `McpGrantRestriction.context`. */
   installationId?: string;
@@ -55,9 +61,11 @@ export interface McpAuditLine {
  */
 export interface McpGrantRestriction {
   /** serverId -> (tool name -> access); a tool (or server) not listed is invisible and uncallable. */
-  tools: ReadonlyMap<string, ReadonlyMap<string, "read" | "write">>;
-  /** Upper bound on write-tier tools/call in this grant (checked before asking for confirmation). */
+  tools: ReadonlyMap<string, ReadonlyMap<string, McpToolLevel>>;
+  /** Upper bound on write-tier tools/call (write and high) in this grant (checked before asking for confirmation). */
   maxWriteCalls?: number | undefined;
+  /** Upper bound on high-risk tools/call in this grant (also counted in maxWriteCalls). */
+  maxHighCalls?: number | undefined;
   /** Re-evaluated on every tools/list (tool = null, per server) and tools/call. False or a throw means revoked. */
   guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
   /** Upper bound on upstream-bound tools/call in this grant. */
@@ -107,6 +115,7 @@ const MAX_ARGS_SUMMARY = 300;
 const MAX_NAME = 128;
 const SECRET_KEY = /token|secret|password|passwd|authorization|api[-_]?key|credential|cookie/iu;
 const REFUSED_READ_ONLY = "tool is write-tier; server mounted read-only";
+const REFUSED_LEVEL = "tool risk level no longer matches what was shared";
 const TRUNCATED_MARK = "…（结果已截断）";
 
 interface Grant {
@@ -121,6 +130,7 @@ interface Grant {
   restrict: McpGrantRestriction | undefined;
   calls: number;
   writeCalls: number;
+  highCalls: number;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -170,11 +180,11 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
   let closed = false;
   let server: ReturnType<typeof Bun.serve> | undefined;
 
-  const emit = (grant: Grant, serverId: string, tool: string, tier: "read" | "write", outcome: McpAuditOutcome): void => {
+  const emit = (grant: Grant, serverId: string, tool: string, level: McpToolLevel, outcome: McpAuditOutcome): void => {
     try {
       const context = grant.restrict?.context;
       audit({
-        kind: "mcp_tool_call", runRef: grant.runRef, serverId, tool: flat(tool, MAX_NAME), tier, outcome,
+        kind: "mcp_tool_call", runRef: grant.runRef, serverId, tool: flat(tool, MAX_NAME), tier: level === "read" ? "read" : "write", level, outcome,
         ...(context === undefined ? {} : { installationId: context.installationId, senderId: context.senderId }),
       });
     } catch {
@@ -200,17 +210,27 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
   };
 
   /**
-   * Unrestricted: allowed by allow/deny, and not write-tier on a read-only mount. Restricted: only listed tools, a `read`
-   * entry must still be read-tier, a `write` entry must be write-tier on a writable server.
+   * Unrestricted: allowed by allow/deny, and not write-tier on a read-only mount. Restricted: only listed tools; a `read`
+   * entry must still be level read, a `write` entry level write, a `high` entry level write or high, both on a writable server.
    */
-  const visibility = (grant: Grant, config: McpServerConfig, tool: McpTool): { visible: boolean; write: boolean; listed: boolean } => {
+  const visibility = (grant: Grant, config: McpServerConfig, tool: McpTool): {
+    visible: boolean; write: boolean; listed: boolean; level: McpToolLevel; reason: McpHighReason | undefined; levelMismatch: boolean;
+  } => {
     const verdict = classifyTool(config, tool);
     const restrict = grant.restrict;
-    if (restrict === undefined) return { visible: verdict.allowed && !(config.readOnly && verdict.confirm), write: verdict.confirm, listed: true };
+    const base = { write: verdict.confirm, level: verdict.level, reason: verdict.reason };
+    if (restrict === undefined) {
+      return { ...base, visible: verdict.allowed && !(config.readOnly && verdict.confirm), listed: true, levelMismatch: false };
+    }
     const access = restrict.tools.get(config.serverId)?.get(tool.name);
-    const visible = access === "read" ? verdict.allowed && !verdict.confirm
-      : access === "write" ? verdict.allowed && verdict.confirm && config.readOnly === false : false;
-    return { visible, write: verdict.confirm, listed: access !== undefined };
+    const writable = config.readOnly === false;
+    const visible = !verdict.allowed ? false
+      : access === "read" ? verdict.level === "read"
+        : access === "write" ? verdict.level === "write" && writable
+          : access === "high" ? (verdict.level === "write" || verdict.level === "high") && writable : false;
+    // A write entry whose upstream became high risk, or a high entry whose upstream became read, on a writable server.
+    const levelMismatch = writable && ((access === "write" && verdict.level === "high") || (access === "high" && verdict.level === "read"));
+    return { ...base, visible, listed: access !== undefined, levelMismatch };
   };
 
   /** Restricted grants re-check their guard each time; a throwing guard counts as revoked. */
@@ -253,9 +273,12 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       if (config === null || !guarded(grant, serverId, null)) continue;
       try {
         for (const tool of await catalog(grant, config, signal)) {
-          const { visible, write } = visibility(grant, config, tool);
+          const { visible, write, level, reason } = visibility(grant, config, tool);
           if (!visible) continue;
-          const note = write ? (grant.restrict === undefined ? "（写操作，执行前需用户确认）" : "（写操作，执行前需发起人在群里确认）") : "";
+          const who = grant.restrict === undefined ? "用户" : "发起人在群里";
+          const note = !write ? "" : level === "high"
+            ? `（高风险${reason === "external_send" ? "：对外发送" : reason === "destructive" ? "：破坏性" : ""}，执行前需${who}确认）`
+            : grant.restrict === undefined ? "（写操作，执行前需用户确认）" : "（写操作，执行前需发起人在群里确认）";
           out.push({
             name: `${serverId}${MCP_MOUNT_NAME_SEPARATOR}${tool.name}`,
             ...(tool.title === undefined ? {} : { title: tool.title }),
@@ -307,13 +330,13 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       emit(grant, serverId, tool, "read", "unknown_tool");
       return toolError(id, "unknown tool");
     }
-    const { visible, write, listed } = visibility(grant, config, definition);
-    const tier = write ? "write" : "read";
+    const { visible, write, listed, level, reason, levelMismatch } = visibility(grant, config, definition);
+    const tier = level;
     if (!visible) {
       const verdict = classifyTool(config, definition);
       const refused = verdict.allowed && listed;
-      emit(grant, serverId, tool, tier, refused ? "refused_read_only" : "unknown_tool");
-      return toolError(id, refused ? REFUSED_READ_ONLY : "unknown tool");
+      emit(grant, serverId, tool, tier, !refused ? "unknown_tool" : levelMismatch ? "refused_level" : "refused_read_only");
+      return toolError(id, !refused ? "unknown tool" : levelMismatch ? REFUSED_LEVEL : REFUSED_READ_ONLY);
     }
     const restrict = grant.restrict;
     if (restrict !== undefined) {
@@ -321,15 +344,20 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
         emit(grant, serverId, tool, tier, "budget_exceeded");
         return toolError(id, "write call budget exhausted for this run");
       }
+      if (level === "high" && restrict.maxHighCalls !== undefined && grant.highCalls >= restrict.maxHighCalls) {
+        emit(grant, serverId, tool, tier, "budget_exceeded");
+        return toolError(id, "high-risk call budget exhausted for this run");
+      }
       if (restrict.maxCalls !== undefined && grant.calls >= restrict.maxCalls) {
         emit(grant, serverId, tool, tier, "budget_exceeded");
         return toolError(id, "tool call budget exhausted for this run");
       }
     }
     if (write) {
-      if (restrict !== undefined) grant.writeCalls += 1;
+      if (restrict !== undefined) { grant.writeCalls += 1; if (level === "high") grant.highCalls += 1; }
       const outcome = await options.confirmation.request({
         runRef: grant.runRef, serverId, tool, argsSummary: summarizeMcpArguments(rawArgs), signal,
+        level: level === "high" ? "high" : "write", ...(level === "high" ? { reason } : {}),
       }).catch((): McpConfirmationOutcome => "expired");
       if (outcome !== "approved") {
         emit(grant, serverId, tool, tier, outcome === "rejected" ? "rejected" : "expired");
@@ -459,7 +487,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       const token = randomBytes(32).toString("base64url");
       const grant: Grant = {
         grantId: randomUUID(), token, runRef: input.runRef, serverIds: new Set(input.serverIds), scope: input.scope,
-        clients: new Map(), catalogs: new Map(), active: new Set(), restrict: input.restrict, calls: 0, writeCalls: 0,
+        clients: new Map(), catalogs: new Map(), active: new Set(), restrict: input.restrict, calls: 0, writeCalls: 0, highCalls: 0,
       };
       grants.set(token, grant);
       byId.set(grant.grantId, grant);

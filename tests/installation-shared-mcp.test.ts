@@ -32,11 +32,11 @@ const server = (serverId: string, url: string, extra: Record<string, unknown> = 
   readOnly: true, timeoutMs: 5000, createdAt: new Date().toISOString(), ...extra,
 });
 
-function setup(options: { tools?: "real" | SharedMcpToolsSource } = {}) {
+function setup(options: { tools?: "real" | SharedMcpToolsSource; extraTools?: Parameters<typeof startMockMcpServer>[0] extends infer O ? (O extends { extraTools?: infer T } ? T : never) : never } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-shared-mcp-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
-  const mock = startMockMcpServer();
+  const mock = startMockMcpServer(options.extraTools === undefined ? {} : { extraTools: options.extraTools });
   cleanups.push(() => mock.stop());
   writeSettings(paths, { mcpServers: [server("quotes", mock.url)] });
   const credentials = CredentialStore.open(paths.credentialsFile);
@@ -335,4 +335,64 @@ test("audit API and CLI show the latest 20 shared write records", async () => {
   const text = await runCli(["--data-dir", f.root, "installation", "shared-mcp-audit", "--installation", f.id]);
   expect(text.code).toBe(0);
   expect(text.stdout).toContain("quotes/t24");
+});
+
+const HIGH_TOOLS = [{ name: "wipe_all", annotations: { destructiveHint: true } }, { name: "send_mail", annotations: { openWorldHint: true } }];
+const highWipe = { name: "wipe_all", access: "high" as const };
+
+test("high-risk entries: validation by upstream level, group_share_high implies write and share, preview lists reasons and the cap", async () => {
+  const f = setup({ extraTools: HIGH_TOOLS });
+  const revision = () => f.admin.installation(f.id).revision;
+  const attempt = (servers: unknown, acknowledged?: string[]) =>
+    f.admin.setInstallationSharedMcp(f.id, { servers, expectedRevision: revision(), ...(acknowledged === undefined ? {} : { acknowledged }) });
+  const all = ["group_share", "group_share_write", "group_share_high"];
+  // read-only server: a high tool cannot be shared at all
+  await expect(attempt([{ serverId: "quotes", tools: [highWipe] }], all)).rejects.toMatchObject({ code: "shared_mcp_server_read_only" });
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { readOnly: false })] });
+  // upstream high cannot be shared as write or read; upstream read cannot be shared as high
+  await expect(attempt([{ serverId: "quotes", tools: [{ name: "wipe_all", access: "write" }] }], all)).rejects.toMatchObject({ code: "shared_mcp_tool_not_write" });
+  await expect(attempt([{ serverId: "quotes", tools: ["wipe_all"] }], all)).rejects.toMatchObject({ code: "shared_mcp_tool_not_read_only" });
+  await expect(attempt([{ serverId: "quotes", tools: [{ name: "get_quote", access: "high" }] }], all)).rejects.toMatchObject({ code: "shared_mcp_tool_not_write" });
+  // a write-level upstream may be shared as high (the sharer treats it as riskier than declared)
+  const extra = [readGet, { name: "submit_order", access: "high" as const }];
+  await expect(attempt([{ serverId: "quotes", tools: extra }], ["group_share", "group_share_write"])).rejects.toMatchObject({ details: { changes: ["group_share_high"] } });
+  // the API defaults nothing: no ack at all asks for the strongest key first, with a preview
+  const servers = [{ serverId: "quotes", tools: [readGet, writeSubmit, highWipe, { name: "send_mail", access: "high" }] }];
+  const refused = await attempt(servers).catch((error) => error);
+  expect(refused).toMatchObject({ code: "confirmation_required", details: { changes: ["group_share_high"] } });
+  const preview = (refused as { details: { preview: string } }).details.preview;
+  expect(preview).toContain("wipe_all（破坏性）");
+  expect(preview).toContain("send_mail（对外发送）");
+  expect(preview).toContain("群内任何成员都可以发起这些高风险操作，每次需发起人在群里确认；每小时最多 5 次");
+  expect(preview).toContain("submit_order");
+  expect(f.admin.installation(f.id).sharedMcp).toEqual([]);
+  // group_share_high alone covers the read, write and high parts
+  const set = await attempt(servers, ["group_share_high"]);
+  expect(set.sharedMcp[0]!.tools).toEqual([
+    { name: "get_quote", access: "read" }, { name: "send_mail", access: "high" }, { name: "submit_order", access: "write" }, { name: "wipe_all", access: "high" },
+  ]);
+  // unchanged re-save needs nothing; lowering high -> write is not possible for an upstream high tool, but dropping it is a shrink
+  expect((await attempt(servers)).sharedMcp[0]!.confirmedAt).toBe(set.sharedMcp[0]!.confirmedAt);
+  const shrunk = await attempt([{ serverId: "quotes", tools: [readGet, writeSubmit] }]);
+  expect(shrunk.sharedMcp[0]!.tools).toEqual([readGet, writeSubmit]);
+  // write -> high on an existing tool needs the high key again (persisted and parsed back)
+  await expect(attempt([{ serverId: "quotes", tools: [readGet, { name: "submit_order", access: "high" }] }], ["group_share_write"]))
+    .rejects.toMatchObject({ details: { changes: ["group_share_high"] } });
+  const raised = await attempt([{ serverId: "quotes", tools: [readGet, { name: "submit_order", access: "high" }] }], ["group_share_high"]);
+  expect(f.registry.getInstallation(f.id)!.sharedMcp[0]!.tools).toEqual([readGet, { name: "submit_order", access: "high" }]);
+  // high -> write lowering is a shrink without any key
+  const lowered = await attempt([{ serverId: "quotes", tools: [readGet, writeSubmit] }]);
+  expect(lowered.revision).toBeGreaterThan(raised.revision);
+});
+
+test("sharedMcpPreviewText and normalizeSharedMcp know the high access", () => {
+  expect(normalizeSharedMcp([{ serverId: "q", tools: [{ name: "a", access: "high" }, "b"] }])[0]!.tools).toEqual([{ name: "a", access: "high" }, { name: "b", access: "read" }]);
+  expect(() => normalizeSharedMcp([{ serverId: "q", tools: [{ name: "a", access: "root" }] }])).toThrow(SharedMcpError);
+  expect(() => normalizeSharedMcp([{ serverId: "q", tools: [{ name: "a", access: "high" }, { name: "a", access: "write" }] }])).toThrow(SharedMcpError);
+  const text = sharedMcpPreviewText([{ serverId: "q", label: "Q", tools: [{ name: "a", access: "high" }] }], new Map([["q\0a", "external_send" as const]]));
+  expect(text).toContain("高风险工具：\n「Q」：a（对外发送）");
+  expect(text).not.toContain("写操作工具");
+  expect(text).toContain("每小时最多 5 次");
+  expect(isShareExpansion([{ serverId: "q", tools: [{ name: "a", access: "high" }] }], [{ serverId: "q", tools: [{ name: "a", access: "write" }] }])).toBe(false);
+  expect(isShareExpansion([{ serverId: "q", tools: [{ name: "a", access: "write" }] }], [{ serverId: "q", tools: [{ name: "a", access: "high" }] }])).toBe(true);
 });

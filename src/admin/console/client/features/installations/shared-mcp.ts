@@ -29,8 +29,8 @@ export function sharedMcpPreview(entries: Array<{ label: string; tools: string[]
     e.writeTools?.length ? `本群任何成员@机器人时，可以请求用「${e.label}」的凭据执行以下写工具；每次执行前需发起人在群里回复确认，并受每小时次数限制。\n写工具：${e.writeTools.join("、")}` : "",
   ].filter(Boolean).join("\n")).join("\n");
 }
-type Access = "read" | "write";
-const accessTag = (access: Access) => el("span", "tag", access === "write" ? "写" : "读");
+type Access = "read" | "write" | "high";
+const accessTag = (access: Access) => el("span", "tag", access === "high" ? "高" : access === "write" ? "写" : "读");
 const OUTCOMES: Record<string, string> = { requested: "待确认", approved: "已确认", rejected: "被拒绝", expired: "已过期", ok: "成功", upstream_error: "上游失败", hourly_limit: "超每小时限额", budget_exceeded: "超额度" };
 /** serverId -> tool name -> access. */
 const clone = (entries: SharedMcpEntry[]) => new Map(entries.map(e => [e.serverId, new Map(e.tools.map(t => [t.name, t.access] as const))] as const));

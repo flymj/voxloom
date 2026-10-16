@@ -62,6 +62,8 @@ export interface McpTestedTool {
   confirm: boolean;
   /** False when `tools.deny` / `tools.allow` exclude it. */
   allowed: boolean;
+  /** Effective risk level (read / write / high). */
+  level: McpToolLevel;
 }
 
 export type McpTestResult =
@@ -302,45 +304,104 @@ function matchesAny(patterns: readonly string[] | undefined, name: string): bool
   return patterns?.some((pattern) => globToRegExp(pattern).test(name)) ?? false;
 }
 
+/** Three risk levels. `high` carries a reason: `destructive` (delete / overwrite / irreversible) or `external_send`. */
+export type McpToolLevel = "read" | "write" | "high";
+export type McpHighReason = "destructive" | "external_send";
+export type McpLevelSource = "annotation" | "undeclared" | "override" | "legacy_confirm";
+
+const LEVEL_RANK: Record<McpToolLevel, number> = { read: 0, write: 1, high: 2 };
+export const mcpLevelRank = (level: McpToolLevel): number => LEVEL_RANK[level];
+
+export interface McpToolLevelVerdict {
+  level: McpToolLevel;
+  source: McpLevelSource;
+  reason?: McpHighReason;
+  /** What the upstream annotations alone say (ignores overrides and legacy confirm). */
+  declared: { level: McpToolLevel; reason?: McpHighReason; undeclared: boolean };
+}
+
+type ToolLike = { name: string; annotations?: Record<string, unknown> | undefined };
+
+/** Annotation default: readOnlyHint true -> read; destructiveHint true -> high(destructive); openWorldHint true -> high(external_send); else write. */
+export function declaredToolLevel(tool: ToolLike): McpToolLevelVerdict["declared"] {
+  const flag = (key: string): boolean | undefined => {
+    const value = tool.annotations?.[key];
+    return typeof value === "boolean" ? value : undefined;
+  };
+  if (flag("readOnlyHint") === true) return { level: "read", undeclared: false };
+  if (flag("destructiveHint") === true) return { level: "high", reason: "destructive", undeclared: false };
+  if (flag("openWorldHint") === true) return { level: "high", reason: "external_send", undeclared: false };
+  return { level: "write", undeclared: flag("readOnlyHint") === undefined };
+}
+
+/**
+ * The effective level of one tool: the user's `tools.levels` override wins; otherwise the annotation default, raised to at
+ * least `write` when the name matches the legacy `tools.confirm` globs.
+ */
+export function resolveToolLevel(config: Pick<McpServerConfig, "tools">, tool: ToolLike): McpToolLevelVerdict {
+  const declared = declaredToolLevel(tool);
+  const override = config.tools?.levels?.[tool.name];
+  if (override !== undefined) {
+    const reason = override === "high" ? (declared.level === "high" ? declared.reason : undefined) : undefined;
+    return { level: override, source: "override", ...(reason === undefined ? {} : { reason }), declared };
+  }
+  if (declared.level === "read" && matchesAny(config.tools?.confirm, tool.name)) {
+    return { level: "write", source: "legacy_confirm", declared };
+  }
+  return {
+    level: declared.level,
+    source: declared.undeclared && declared.level === "write" ? "undeclared" : "annotation",
+    ...(declared.reason === undefined ? {} : { reason: declared.reason }),
+    declared,
+  };
+}
+
 export interface McpToolClassification {
   /** False when `deny` matches, or an `allow` list exists and nothing in it matches. */
   allowed: boolean;
   /**
-   * Write tier: the tool does not advertise `annotations.readOnlyHint === true`, or its name matches `tools.confirm`.
-   * A read-only mount hides and refuses write-tier tools; a writable mount holds every call for user confirmation.
+   * Write tier (level write or high). A read-only mount hides and refuses these; a writable mount holds every call
+   * for user confirmation.
    */
   confirm: boolean;
   readOnlyHint?: boolean;
+  level: McpToolLevel;
+  levelSource: McpLevelSource;
+  reason?: McpHighReason;
 }
 
 /**
- * Pure policy for one tool. `confirm` (write tier) when the name matches `tools.confirm`, or the tool does not
- * advertise `annotations.readOnlyHint === true`; independent of the server's `readOnly` switch, which only decides
- * whether write-tier tools are hidden (`readOnly`) or confirmed per call. Patterns allow `*`.
+ * Pure policy for one tool. `confirm` (write tier) when the effective level is not `read`; independent of the server's
+ * `readOnly` switch, which only decides whether write-tier tools are hidden (`readOnly`) or confirmed per call.
  */
 export function classifyTool(
   config: Pick<McpServerConfig, "readOnly" | "tools">,
-  tool: { name: string; annotations?: Record<string, unknown> | undefined },
+  tool: ToolLike,
 ): McpToolClassification {
   const hint = tool.annotations?.readOnlyHint;
   const readOnlyHint = typeof hint === "boolean" ? hint : undefined;
   const tools = config.tools;
   const allowed = !matchesAny(tools?.deny, tool.name)
     && (tools?.allow === undefined || tools.allow.length === 0 || matchesAny(tools.allow, tool.name));
-  const confirm = matchesAny(tools?.confirm, tool.name) || readOnlyHint !== true;
-  return { allowed, confirm, ...(readOnlyHint === undefined ? {} : { readOnlyHint }) };
+  const verdict = resolveToolLevel(config, tool);
+  return {
+    allowed, confirm: verdict.level !== "read", level: verdict.level, levelSource: verdict.source,
+    ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+    ...(readOnlyHint === undefined ? {} : { readOnlyHint }),
+  };
 }
 
-/** read: runs freely; write: held for the user's confirmation on a writable server; denied: hidden and refused. */
+/** read: runs freely; write: held for the user's confirmation on a writable server (also for `high`); denied: hidden and refused. */
 export type McpToolTier = "read" | "write" | "denied";
 
 /**
  * The run-time tier of one tool, matching what the mount proxy shows: excluded by allow/deny, or write-tier on a read-only
- * server, is `denied` (not listed, not callable); write-tier on a writable server is `write`; everything else `read`.
+ * server, is `denied` (not listed, not callable); write-tier (level write or high) on a writable server is `write`;
+ * everything else `read`. The risk level is exposed separately by `classifyTool` / `resolveToolLevel`.
  */
 export function mcpToolTier(
   config: Pick<McpServerConfig, "readOnly" | "tools">,
-  tool: { name: string; annotations?: Record<string, unknown> | undefined },
+  tool: ToolLike,
 ): McpToolTier {
   const verdict = classifyTool(config, tool);
   if (!verdict.allowed || (config.readOnly && verdict.confirm)) return "denied";
@@ -447,7 +508,7 @@ export async function probeMcpDraft(
   bearer: string | undefined,
   options: McpServiceOptions = {},
 ): Promise<
-  | { ok: true; serverInfo: { name: string; version: string } | null; tools: Array<{ name: string; description: string; readOnlyHint: boolean | null; destructiveHint: boolean | null; openWorldHint: boolean | null; tier: McpToolTier; share: McpToolTier }> }
+  | { ok: true; serverInfo: { name: string; version: string } | null; tools: Array<{ name: string; description: string; readOnlyHint: boolean | null; destructiveHint: boolean | null; openWorldHint: boolean | null; tier: McpToolTier; share: McpToolTier; level: McpToolLevel; levelSource: McpLevelSource; reason?: McpHighReason }> }
   | { ok: false; reason: Extract<McpTestResult, { ok: false }>["reason"]; detail?: string }
 > {
   if (config.auth.kind !== "none" && bearer === undefined) return { ok: false, reason: "not_authenticated", detail: "No credential supplied." };
@@ -468,7 +529,9 @@ export async function probeMcpDraft(
     return {
       ok: true,
       serverInfo: info?.serverInfo ?? null,
-      tools: tools.map((tool) => ({
+      tools: tools.map((tool) => {
+        const verdict = resolveToolLevel(config, tool);
+        return {
         name: tool.name,
         description: tool.description.replace(/\s+/gu, " ").trim().slice(0, 160),
         readOnlyHint: hint(tool, "readOnlyHint"),
@@ -476,7 +539,11 @@ export async function probeMcpDraft(
         openWorldHint: hint(tool, "openWorldHint"),
         tier: mcpToolTier(config, tool),
         share: mcpToolTier({ ...config, readOnly: false }, tool),
-      })),
+        level: verdict.level,
+        levelSource: verdict.source,
+        ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+        };
+      }),
     };
   } catch (error) {
     const failed = failure(error);
@@ -493,6 +560,7 @@ function describeTool(config: McpServerConfig, tool: McpTool): McpTestedTool {
     ...(verdict.readOnlyHint === undefined ? {} : { readOnlyHint: verdict.readOnlyHint }),
     confirm: verdict.confirm,
     allowed: verdict.allowed,
+    level: verdict.level,
   };
 }
 

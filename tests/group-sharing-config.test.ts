@@ -29,12 +29,12 @@ const server = (serverId: string, url: string) => ({
   readOnly: true, timeoutMs: 5000, createdAt: new Date().toISOString(),
 });
 
-function setup(options: { worker?: string } = {}) {
+function setup(options: { worker?: string; sourceTools?: Array<{ name: string; annotations?: Record<string, unknown> }> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-group-sharing-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   const platformMock = startMockMcpServer();
-  const sourceMock = startMockMcpServer({ accessToken: "at-source-account-token" });
+  const sourceMock = startMockMcpServer({ accessToken: "at-source-account-token", ...(options.sourceTools === undefined ? {} : { extraTools: options.sourceTools }) });
   cleanups.push(() => platformMock.stop());
   cleanups.push(() => sourceMock.stop());
   writeSettings(paths, { mcpServers: [server("quotes", platformMock.url)] });
@@ -291,4 +291,17 @@ test("admin API: group-sharing PUT, candidates, list fields, tools?source= for t
   cleanups.push(worker.stop);
   const refused = await fetch(`${worker.origin}/api/admin/v1/mcp/servers/quotes/tools?source=${source}`, { headers: { authorization: "Bearer worker-console-token", origin: worker.origin } });
   expect(refused.status).toBe(403);
+});
+
+test("high-risk shares resolve in the source's scope: levels come from X's server, group_share_high is required", async () => {
+  const f = setup({ sourceTools: [{ name: "wipe_all", annotations: { destructiveHint: true } }] });
+  writeSettings(f.tenantX, { mcpServers: [{ ...server("quotes", f.sourceMock.url), readOnly: false }] });
+  const sourced = await f.admin.setInstallationGroupSharing(f.id, { mode: "mcp", sourceAccountId: X, expectedRevision: rev(f), acknowledged: ["account_share"] });
+  const servers = [{ serverId: "quotes", tools: ["get_quote", { name: "wipe_all", access: "high" }] }];
+  const refused = await f.admin.setInstallationSharedMcp(f.id, { servers, expectedRevision: sourced.revision, acknowledged: ["group_share", "group_share_write"] }).catch((error) => error);
+  expect(refused).toMatchObject({ code: "confirmation_required", details: { changes: ["group_share_high"], preview: expect.stringContaining("wipe_all（破坏性）") } });
+  // the platform's own "quotes" has no wipe_all, so the same request cannot be satisfied there
+  const set = await f.admin.setInstallationSharedMcp(f.id, { servers, expectedRevision: sourced.revision, acknowledged: ["group_share_high"] });
+  expect(set.sharedMcp[0]!.tools).toEqual([{ name: "get_quote", access: "read" }, { name: "wipe_all", access: "high" }]);
+  expect(f.admin.installationSharedMcpView(set).sharedMcp[0]!.tools).toContainEqual({ name: "wipe_all", access: "high" });
 });

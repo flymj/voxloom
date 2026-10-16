@@ -8,7 +8,7 @@ import type { McpServerConfig } from "../src/config/settings.ts";
 import { startMcpMountServer, summarizeMcpArguments, type McpAuditLine, type McpConfirmationOutcome, type McpMountServerHandle } from "../src/mcp/mount-server.ts";
 import { createMcpClient } from "../src/mcp/servers.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
-import { startMockMcpServer, type MockMcpServer } from "./fixtures/mcp-server.ts";
+import { startMockMcpServer, type MockMcpOptions, type MockMcpServer } from "./fixtures/mcp-server.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -22,8 +22,8 @@ function config(server: MockMcpServer, overrides: Partial<McpServerConfig> = {})
   } as McpServerConfig;
 }
 
-async function setup(overrides: Partial<McpServerConfig> = {}, answer: McpConfirmationOutcome | (() => Promise<McpConfirmationOutcome>) = "approved", defaultAudit = false) {
-  const upstream = startMockMcpServer();
+async function setup(overrides: Partial<McpServerConfig> = {}, answer: McpConfirmationOutcome | (() => Promise<McpConfirmationOutcome>) = "approved", defaultAudit = false, upstreamOptions: MockMcpOptions = {}) {
+  const upstream = startMockMcpServer(upstreamOptions);
   cleanup.push(() => upstream.stop());
   const dir = mkdtempSync(join(tmpdir(), "voxloom-mcp-mount-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -31,12 +31,12 @@ async function setup(overrides: Partial<McpServerConfig> = {}, answer: McpConfir
   store.putMcpCredential("quotes", { kind: "bearer", accessToken: upstream.accessToken });
   const configs = new Map<string, McpServerConfig>([["quotes", config(upstream, overrides)]]);
   const audit: McpAuditLine[] = [];
-  const asked: Array<{ runRef: string; serverId: string; tool: string; argsSummary: string }> = [];
+  const asked: Array<{ runRef: string; serverId: string; tool: string; argsSummary: string; level?: string | undefined; reason?: string | undefined }> = [];
   const mount: McpMountServerHandle = await startMcpMountServer({
     resolveServer: (id) => configs.get(id) ?? null,
     createClient: (c) => createMcpClient(store, c),
     confirmation: { request: async (input) => {
-      asked.push({ runRef: input.runRef, serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary });
+      asked.push({ runRef: input.runRef, serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary, level: input.level, reason: input.reason });
       return typeof answer === "function" ? await answer() : answer;
     } },
     ...(defaultAudit ? {} : { audit: (line: McpAuditLine) => void audit.push(line) }),
@@ -78,7 +78,7 @@ test("a read tool executes immediately and returns upstream content", async () =
   const called = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } });
   expect(called.body.result.content[0].text).toBe("quote AAPL 123.45");
   expect(asked).toEqual([]);
-  expect(audit).toEqual([{ kind: "mcp_tool_call", runRef: "run-1", serverId: "quotes", tool: "get_quote", tier: "read", outcome: "ok" }]);
+  expect(audit).toEqual([{ kind: "mcp_tool_call", runRef: "run-1", serverId: "quotes", tool: "get_quote", tier: "read", level: "read", outcome: "ok" }]);
 });
 
 test("write call on a read-only mount is refused without asking or reaching upstream", async () => {
@@ -176,9 +176,9 @@ test("argument summaries are bounded and hide secret-looking keys", () => {
 // ---- restricted (group-shared) grants ----
 import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
 
-type Allow = string | [string, "read" | "write"];
-async function restricted(overrides: Partial<McpServerConfig> = {}, extra: Partial<McpGrantRestriction> = {}, allow: Allow[] = ["get_quote"], answer: McpConfirmationOutcome = "approved") {
-  const env = await setup(overrides, answer);
+type Allow = string | [string, "read" | "write" | "high"];
+async function restricted(overrides: Partial<McpServerConfig> = {}, extra: Partial<McpGrantRestriction> = {}, allow: Allow[] = ["get_quote"], answer: McpConfirmationOutcome = "approved", upstreamOptions: MockMcpOptions = {}) {
+  const env = await setup(overrides, answer, false, upstreamOptions);
   const context = { installationId: "inst-1", senderId: "sender-1" };
   const grant = env.mount.issueGrant({
     runRef: "run-r", serverIds: ["quotes"],
@@ -307,8 +307,97 @@ test("maxResultChars truncates text content and marks it", async () => {
 test("restricted audit lines carry installationId and senderId; unrestricted lines do not", async () => {
   const { grant, rpc, audit } = await restricted();
   await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
-  expect(audit.at(-1)).toEqual({ kind: "mcp_tool_call", runRef: "run-r", serverId: "quotes", tool: "get_quote", tier: "read", outcome: "ok", installationId: "inst-1", senderId: "sender-1" });
+  expect(audit.at(-1)).toEqual({ kind: "mcp_tool_call", runRef: "run-r", serverId: "quotes", tool: "get_quote", tier: "read", level: "read", outcome: "ok", installationId: "inst-1", senderId: "sender-1" });
   const plain = await setup();
   await plain.rpc(plain.grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
   expect(Object.keys(plain.audit[0]!)).not.toContain("installationId");
+});
+
+// ---- risk levels ----
+const LEVEL_TOOLS = {
+  extraTools: [
+    { name: "wipe_all", annotations: { destructiveHint: true } },
+    { name: "send_mail", annotations: { openWorldHint: true } },
+    { name: "rename_note", annotations: { readOnlyHint: false } },
+    { name: "peek_open", annotations: { readOnlyHint: true, openWorldHint: true, destructiveHint: true } },
+  ],
+};
+
+test("levels come from annotations: read, high(destructive), high(external_send), undeclared write", async () => {
+  const { grant, rpc, asked, audit } = await setup({ readOnly: false }, "approved", false, LEVEL_TOOLS);
+  const names = (await rpc(grant.token, "tools/list")).body.result.tools.map((tool: { name: string }) => tool.name).sort();
+  expect(names).toContain("quotes__wipe_all");
+  const described = (await rpc(grant.token, "tools/list")).body.result.tools.find((tool: { name: string }) => tool.name === "quotes__wipe_all");
+  expect(described.description).toContain("高风险：破坏性");
+  await rpc(grant.token, "tools/call", { name: "quotes__peek_open", arguments: {} });
+  expect(asked).toEqual([]); // readOnlyHint wins over the other hints
+  expect(audit.at(-1)).toMatchObject({ tier: "read", level: "read", outcome: "ok" });
+  await rpc(grant.token, "tools/call", { name: "quotes__wipe_all", arguments: {} });
+  await rpc(grant.token, "tools/call", { name: "quotes__send_mail", arguments: {} });
+  await rpc(grant.token, "tools/call", { name: "quotes__rename_note", arguments: {} });
+  await rpc(grant.token, "tools/call", { name: "quotes__submit_order", arguments: {} });
+  expect(asked.map((item) => [item.tool, item.level, item.reason])).toEqual([
+    ["wipe_all", "high", "destructive"], ["send_mail", "high", "external_send"], ["rename_note", "write", undefined], ["submit_order", "write", undefined],
+  ]);
+  expect(audit.filter((line) => line.outcome === "ok").map((line) => [line.tool, line.tier, line.level])).toEqual([
+    ["peek_open", "read", "read"], ["wipe_all", "write", "high"], ["send_mail", "write", "high"], ["rename_note", "write", "write"], ["submit_order", "write", "write"],
+  ]);
+});
+
+test("a high-risk tool is hidden on a read-only mount and never reaches upstream when rejected", async () => {
+  const ro = await setup({}, "approved", false, LEVEL_TOOLS);
+  expect((await ro.rpc(ro.grant.token, "tools/list")).body.result.tools.map((tool: { name: string }) => tool.name)).not.toContain("quotes__wipe_all");
+  const refused = await ro.rpc(ro.grant.token, "tools/call", { name: "quotes__wipe_all", arguments: {} });
+  expect(refused.body.result.isError).toBe(true);
+  expect(ro.asked).toEqual([]);
+  const rejected = await setup({ readOnly: false }, "rejected", false, LEVEL_TOOLS);
+  const declined = await rejected.rpc(rejected.grant.token, "tools/call", { name: "quotes__wipe_all", arguments: {} });
+  expect(declined.body.result.content[0].text).toBe("user declined");
+  expect(rejected.upstream.calls.some((call) => call.tool === "wipe_all")).toBe(false);
+  expect(rejected.audit.at(-1)).toMatchObject({ level: "high", outcome: "rejected" });
+});
+
+test("tools.levels overrides the annotation default; legacy confirm forces at least write", async () => {
+  const lowered = await setup({ readOnly: false, tools: { levels: { wipe_all: "write", get_quote: "high", rename_note: "read" } } }, "approved", false, LEVEL_TOOLS);
+  await lowered.rpc(lowered.grant.token, "tools/call", { name: "quotes__rename_note", arguments: {} });
+  expect(lowered.asked).toEqual([]);
+  expect(lowered.audit.at(-1)).toMatchObject({ level: "read", tier: "read" });
+  await lowered.rpc(lowered.grant.token, "tools/call", { name: "quotes__wipe_all", arguments: {} });
+  expect(lowered.asked.at(-1)).toMatchObject({ tool: "wipe_all", level: "write" });
+  await lowered.rpc(lowered.grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(lowered.asked.at(-1)).toMatchObject({ tool: "get_quote", level: "high" });
+  const legacy = await setup({ readOnly: false, tools: { confirm: ["get_*"] } }, "approved", false);
+  await legacy.rpc(legacy.grant.token, "tools/call", { name: "quotes__get_quote", arguments: {} });
+  expect(legacy.asked.at(-1)).toMatchObject({ tool: "get_quote", level: "write" });
+});
+
+test("restricted high entry: needs a writable server, asks with level high, and is capped by maxHighCalls", async () => {
+  const env = await restricted({ readOnly: false }, { maxWriteCalls: 4, maxHighCalls: 2 }, [["wipe_all", "high"], ["submit_order", "write"]], "approved", LEVEL_TOOLS);
+  expect(await listedNames(env.rpc, env.grant.token)).toEqual(["quotes__submit_order", "quotes__wipe_all"]);
+  const wipe = () => env.rpc(env.grant.token, "tools/call", { name: "quotes__wipe_all", arguments: {} });
+  expect((await wipe()).body.result.isError).toBeUndefined();
+  expect((await wipe()).body.result.isError).toBeUndefined();
+  const over = await wipe();
+  expect(over.body.result.content[0].text).toBe("high-risk call budget exhausted for this run");
+  expect(env.audit.at(-1)).toMatchObject({ level: "high", outcome: "budget_exceeded" });
+  expect(env.asked.filter((item) => item.level === "high")).toHaveLength(2);
+  // A write call still fits under maxWriteCalls (2 used by the high calls).
+  expect((await env.rpc(env.grant.token, "tools/call", { name: "quotes__submit_order", arguments: {} })).body.result.isError).toBeUndefined();
+  // A high entry on a read-only server is invisible.
+  const ro = await restricted({ readOnly: true }, {}, [["wipe_all", "high"]], "approved", LEVEL_TOOLS);
+  expect(await listedNames(ro.rpc, ro.grant.token)).toEqual([]);
+});
+
+test("a write entry whose upstream became high risk is invisible and refused with refused_level; a high entry accepts a write-level upstream", async () => {
+  const env = await restricted({ readOnly: false }, {}, [["wipe_all", "write"], ["submit_order", "high"]], "approved", LEVEL_TOOLS);
+  expect(await listedNames(env.rpc, env.grant.token)).toEqual(["quotes__submit_order"]);
+  const called = await env.rpc(env.grant.token, "tools/call", { name: "quotes__wipe_all", arguments: {} });
+  expect(called.body.result.isError).toBe(true);
+  expect(called.body.result.content[0].text).toBe("tool risk level no longer matches what was shared");
+  expect(env.audit.at(-1)).toMatchObject({ level: "high", outcome: "refused_level" });
+  expect(env.asked).toEqual([]);
+  expect(env.toolCalls().some((call) => call.tool === "wipe_all")).toBe(false);
+  // An override that lowers the upstream high tool to write makes the old write share valid again.
+  const lowered = await restricted({ readOnly: false, tools: { levels: { wipe_all: "write" } } }, {}, [["wipe_all", "write"]], "approved", LEVEL_TOOLS);
+  expect(await listedNames(lowered.rpc, lowered.grant.token)).toEqual(["quotes__wipe_all"]);
 });

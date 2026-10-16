@@ -533,7 +533,7 @@ export interface InstallationRepositoryBinding {
   isDefault: boolean;
 }
 
-export type SharedMcpAccess = "read" | "write";
+export type SharedMcpAccess = "read" | "write" | "high";
 export interface InstallationSharedMcpTool { name: string; access: SharedMcpAccess }
 
 /** One MCP server whose tools (read, or write with the initiator's confirmation) the operator shared with a group conversation. */

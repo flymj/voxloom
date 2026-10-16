@@ -1153,7 +1153,7 @@ test("two privately delivered group questions never pick the newest task implici
 describe("write-tier MCP confirmation by DingTalk reply", () => {
   const WAITING = "上一个任务正在等你在 Console 确认一项操作。发送“取消”可以终止它。";
   /** The real approval store behind a task parked in waiting_for_approval; the service's own status is stubbed like the approval notice test. */
-  async function parked(conversation: Partial<SubmitIntakeInput> = {}) {
+  async function parked(conversation: Partial<SubmitIntakeInput> = {}, risk: { level: "high"; reason: "destructive" | "external_send" } | null = null) {
     const { McpApprovals } = await import("../src/accounts/personal-tools/mcp-approvals.ts");
     const { mcpConfirmationGroupSafeText, mcpConfirmationText } = await import("../src/accounts/personal-tools/channel-messages.ts");
     const f = await fixture({ "MARK-H": "hold" });
@@ -1167,7 +1167,8 @@ describe("write-tier MCP confirmation by DingTalk reply", () => {
         const pending = approvals.firstPending(u, id);
         if (pending === null) return outcome;
         return { ...outcome, status: "waiting_for_approval" as const, mcpConfirmation: { approvalId: pending.approvalId, agentName: pending.agentName,
-          serverId: pending.serverId, tool: pending.tool, argsSummary: pending.argsSummary, code: pending.code, minutes: 4 } };
+          serverId: pending.serverId, tool: pending.tool, argsSummary: pending.argsSummary, code: pending.code, minutes: 4,
+          level: pending.level, ...(pending.reason === undefined ? {} : { reason: pending.reason }) } };
       },
       decideMcpConfirmation: async (u: string, id: string, code: string, decision: "approve" | "reject") => approvals.decideByCode(u, id, code, decision) !== null,
     };
@@ -1175,9 +1176,9 @@ describe("write-tier MCP confirmation by DingTalk reply", () => {
     const first = f.submit("MARK-H", conversation);
     await f.pump(c, settled(f, first));
     const requestId = f.ledger.getIntake(first)!.requestId!;
-    created = approvals.create({ userId: U1, requestId, agentName: "Assistant", serverId: "quotes", tool: "submit_order", argsSummary: '{"symbol":"AAPL"}' });
-    const text = mcpConfirmationText({ agentName: "Assistant", serverId: "quotes", tool: "submit_order", argsSummary: '{"symbol":"AAPL"}', code: created.view.code, minutes: 4 });
-    return { f, c, first, requestId, approvals, created, text, safe: mcpConfirmationGroupSafeText(requestId.slice(0, 8)) };
+    created = approvals.create({ userId: U1, requestId, agentName: "Assistant", serverId: "quotes", tool: "submit_order", argsSummary: '{"symbol":"AAPL"}', ...(risk ?? {}) });
+    const text = mcpConfirmationText({ agentName: "Assistant", serverId: "quotes", tool: "submit_order", argsSummary: '{"symbol":"AAPL"}', code: created.view.code, minutes: 4, ...(risk ?? {}) });
+    return { f, c, first, requestId, approvals, created, text, safe: mcpConfirmationGroupSafeText(requestId.slice(0, 8), risk?.level) };
   }
 
   test("direct: the exact confirmation text goes to the requester; 确认 <code> approves and is acknowledged", async () => {
@@ -1197,6 +1198,26 @@ describe("write-tier MCP confirmation by DingTalk reply", () => {
     expect(p.f.bodyOf(confirm, "mcp_reply")).toBe("已确认，正在执行");
     expect(await p.created.settled).toBe("approved");
     expect(p.approvals.list(U1, p.requestId)[0]!.state).toBe("approved");
+    p.f.release();
+  }, 60_000);
+
+  test("a high-risk call is delivered with the risk wording and reason, and still needs its own reply code", async () => {
+    const p = await parked({}, { level: "high", reason: "external_send" });
+    await p.f.pump(p.c, () => p.f.deliveries(p.first).some((d) => d.dedupeKey.startsWith("mcp:")));
+    const out = p.f.deliveries(p.first).filter((d) => d.dedupeKey.startsWith("mcp:"));
+    expect(out).toHaveLength(1);
+    const body = p.f.bodyOf(p.first, out[0]!.dedupeKey);
+    expect(body).toBe(p.text);
+    expect(body).toContain("【高风险】");
+    expect(body).toContain("高风险：对外发送");
+    expect(body).toContain("每次都需要你单独确认");
+    expect(body).toContain(`回复「确认 ${p.created.view.code}」执行`);
+    expect(p.created.view).toMatchObject({ level: "high", reason: "external_send" });
+    expect(p.safe).toContain("高风险操作");
+    expect(p.safe).not.toContain(p.created.view.code);
+    const confirm = p.f.submit(`确认 ${p.created.view.code}`);
+    await p.f.pump(p.c, settled(p.f, confirm));
+    expect(await p.created.settled).toBe("approved");
     p.f.release();
   }, 60_000);
 

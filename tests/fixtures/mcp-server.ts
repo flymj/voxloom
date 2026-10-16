@@ -29,6 +29,8 @@ export interface MockMcpOptions {
   authenticateAsText?: boolean;
   /** Seconds the issued access tokens claim to live. Default 3600. */
   expiresIn?: number;
+  /** Extra tools served (and answered with "done <name>") next to the default ones; an entry with an existing name replaces it. */
+  extraTools?: Array<{ name: string; description?: string; annotations?: Record<string, unknown> }>;
 }
 
 export interface MockMcpServer {
@@ -64,6 +66,8 @@ const TOOLS = [
 ];
 
 export function startMockMcpServer(options: MockMcpOptions = {}): MockMcpServer {
+  // Read live so a test can change `options.extraTools` (or an annotation) while the server runs.
+  const extraToolsNow = () => (options.extraTools ?? []).map((tool) => ({ description: tool.description ?? tool.name, inputSchema: { type: "object" }, ...tool }));
   let counter = 0;
   const state = {
     accessToken: options.accessToken ?? "at-initial-token",
@@ -166,7 +170,7 @@ export function startMockMcpServer(options: MockMcpOptions = {}): MockMcpServer 
         case "tools/list":
           result = {
             tools: protectedEndpoint
-              ? TOOLS
+              ? [...TOOLS.filter((tool) => !extraToolsNow().some((extra) => extra.name === tool.name)), ...extraToolsNow()]
               : [{ name: "authenticate", description: "Redeem a one-time code", inputSchema: { type: "object" } }],
           };
           break;
@@ -190,6 +194,8 @@ export function startMockMcpServer(options: MockMcpOptions = {}): MockMcpServer 
                 ? { content: [{ type: "text", text: `Authenticated.\n${JSON.stringify(credential)}` }] }
                 : { content: [{ type: "text", text: "Authenticated." }], structuredContent: credential };
             }
+          } else if (protectedEndpoint && extraToolsNow().some((tool) => tool.name === name)) {
+            result = { content: [{ type: "text", text: `done ${name}` }] };
           } else {
             return json(200, { jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool ${name}` } });
           }

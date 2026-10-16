@@ -816,6 +816,7 @@ export async function startAdminConsole(options: {
       credentials,
       principal: options.accountWorker === true ? `account:${basename(options.paths.root)}` : "operator",
       tools: (serverId) => mcpMount.tools(PLATFORM_OWNER_ACCOUNT_ID, serverId),
+      onToolLevelChange: (change) => registry.recordMcpToolLevelChange(change),
       ...(options.accountWorker === true ? {} : {
         sourceTools: async (accountId: string, serverId: string): Promise<McpScopeToolsResult> =>
           registry.accounts().getUser(accountId)?.enabled === true ? await mcpMount.tools(accountId, serverId) : { ok: false, reason: "unknown_server" },

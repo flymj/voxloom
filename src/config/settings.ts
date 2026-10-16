@@ -129,6 +129,11 @@ const mcpUrlSchema = (what: string) =>
 const mcpToolPatternSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:*-]+$/u);
 const mcpToolPatternsSchema = z.array(mcpToolPatternSchema).max(MAX_MCP_TOOL_PATTERNS);
 
+export const MCP_TOOL_LEVELS = ["read", "write", "high"] as const;
+const mcpToolLevelsSchema = z
+  .record(z.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/u), z.enum(MCP_TOOL_LEVELS))
+  .refine((levels) => Object.keys(levels).length <= MAX_MCP_TOOL_PATTERNS, "too many tool level overrides");
+
 const mcpAuthSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
   z.object({ kind: z.literal("bearer") }).strict(),
@@ -182,7 +187,10 @@ const mcpServerSchema = z
       .object({
         allow: mcpToolPatternsSchema.optional(),
         deny: mcpToolPatternsSchema.optional(),
+        /** Legacy glob input: forces at least the `write` level. New writes use `levels`. */
         confirm: mcpToolPatternsSchema.optional(),
+        /** Exact tool name -> user override of the annotation-derived level. */
+        levels: mcpToolLevelsSchema.optional(),
       })
       .strict()
       .optional(),

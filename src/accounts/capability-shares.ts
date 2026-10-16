@@ -12,7 +12,7 @@ export interface CapabilityShareView {
   agentName: string;
   mode: Exclude<GroupShareMode, "none">;
   pluginIds: string[];
-  sharedMcp: { serverId: string; tools: { name: string; access: "read" | "write" }[] }[];
+  sharedMcp: { serverId: string; tools: { name: string; access: "read" | "write" | "high" }[] }[];
   lastChange: { by: string; at: number } | null;
   /**
    * MCP mode: the latest shared write audit rows. Account mode: the latest delegated tasks this account ran for the group

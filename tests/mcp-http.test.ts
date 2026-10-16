@@ -1,6 +1,6 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -401,4 +401,69 @@ test("operator: GET then PUT with the listed auth is a no-op for a full OAuth se
   const put = await f.call("/mcp/servers/full", "PUT", { label: listed.label, url: listed.url, readOnly: listed.readOnly, auth: { ...rest, headless: headlessConfig } });
   expect(put.status).toBe(200);
   expect(readSettings(f.paths).mcpServers[0]).toEqual(before);
+});
+
+test("operator: tool levels in the listing; lowering needs a per-tool ack and is audited; raising does not", async () => {
+  const f = await operator();
+  const extra = [{ name: "wipe_all", annotations: { destructiveHint: true } }, { name: "send_mail", annotations: { openWorldHint: true } }];
+  const up = mock({ extraTools: extra });
+  const registry = Registry.open(f.paths.registryDb);
+  cleanups.push(() => registry.close());
+  await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: up.accessToken, readOnly: false, acknowledged: ["write"] }));
+  const tools = async () => (await (await f.call("/mcp/servers/quotes/tools")).json() as { tools: Array<Record<string, any>> }).tools;
+  const first = await tools();
+  expect(first.find((tool) => tool.name === "get_quote")).toMatchObject({ level: "read", levelSource: "annotation" });
+  expect(first.find((tool) => tool.name === "submit_order")).toMatchObject({ level: "write", levelSource: "undeclared", tier: "write" });
+  expect(first.find((tool) => tool.name === "wipe_all")).toMatchObject({ level: "high", reason: "destructive", tier: "write", share: "write" });
+  expect(first.find((tool) => tool.name === "send_mail")).toMatchObject({ level: "high", reason: "external_send" });
+  // Raising (write -> high) needs no acknowledgement.
+  const raise = await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: false, tools: { levels: { submit_order: "high" } } }));
+  expect(raise.status).toBe(200);
+  expect((await tools()).find((tool) => tool.name === "submit_order")).toMatchObject({ level: "high", levelSource: "override", declared: { level: "write" } });
+  // Lowering needs the per-tool ack, and nothing is written without it.
+  const lower = { readOnly: false, tools: { levels: { submit_order: "write", wipe_all: "read" } } };
+  const refused = await f.call("/mcp/servers/quotes", "PUT", body(up, lower));
+  expect(refused.status).toBe(409);
+  const refusedBody = await refused.json() as { code: string; message: string; changes: string[]; details: { changes: string[] } };
+  expect(refusedBody).toMatchObject({ code: "confirmation_required", message: "你确认此工具不会修改数据或对外发送" });
+  expect(refusedBody.changes.sort()).toEqual(["tool_level:submit_order", "tool_level:wipe_all"]);
+  expect(refusedBody.details.changes.sort()).toEqual(refusedBody.changes.sort());
+  expect(readSettings(f.paths).mcpServers[0]!.tools?.levels).toEqual({ submit_order: "high" });
+  // Acknowledging only one still refuses the other.
+  const partial = await f.call("/mcp/servers/quotes", "PUT", body(up, { ...lower, acknowledged: ["tool_level:submit_order"] }));
+  expect(partial.status).toBe(409);
+  expect((await partial.json() as { changes: string[] }).changes).toEqual(["tool_level:wipe_all"]);
+  const ok = await f.call("/mcp/servers/quotes", "PUT", body(up, { ...lower, acknowledged: ["tool_level:submit_order", "tool_level:wipe_all"] }));
+  expect(ok.status).toBe(200);
+  expect(readSettings(f.paths).mcpServers[0]!.tools?.levels).toEqual({ submit_order: "write", wipe_all: "read" });
+  const rows = (registry as unknown as { db: { query: (sql: string) => { all: () => Array<{ detail_json: string; entity_id: string }> } } }).db
+    .query("SELECT detail_json, entity_id FROM audit WHERE action='mcp.tool_level'").all();
+  const details = rows.map((row) => JSON.parse(row.detail_json) as Record<string, string>);
+  expect(details.map((row) => [row.serverId, row.tool, row.from, row.to]).sort()).toEqual([
+    ["quotes", "submit_order", "default", "high"], ["quotes", "submit_order", "high", "write"], ["quotes", "wipe_all", "default", "read"],
+  ]);
+  // Removing an override that lowers (read override over a high declaration) is a lowering too; an unreachable lookup is judged conservatively.
+  const dropRead = await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: false, tools: { levels: { submit_order: "write" } } }));
+  expect(dropRead.status).toBe(200); // wipe_all override removed -> back to high declared: raising
+  // Legacy confirm input is still accepted.
+  expect((await f.call("/mcp/servers/quotes", "PUT", body(up, { readOnly: false, tools: { confirm: ["get_*"] } }))).status).toBe(200);
+  expect(readSettings(f.paths).mcpServers[0]!.tools).toEqual({ confirm: ["get_*"] });
+});
+
+test("operator: an overridden tool whose upstream declaration changed is flagged declarationChanged", async () => {
+  const f = await operator();
+  const up = mock({ extraTools: [{ name: "sync_all", annotations: { destructiveHint: true } }] });
+  await f.call("/mcp/servers/quotes", "PUT", body(up, { bearer: up.accessToken, readOnly: false, acknowledged: ["write", "tool_level:sync_all", "tool_level:get_quote"], tools: { levels: { sync_all: "write", get_quote: "read" } } }));
+  const find = async (name: string) => ((await (await f.call("/mcp/servers/quotes/tools")).json() as { tools: Array<Record<string, any>> }).tools).find((tool) => tool.name === name)!;
+  const first = await find("sync_all");
+  expect(first).toMatchObject({ level: "write", levelSource: "override", declared: { level: "high", reason: "destructive" } });
+  expect(first.declarationChanged).toBeUndefined();
+  // The first sighting under an override is remembered per tool, and only overridden tools are tracked.
+  const file = join(f.paths.root, "control", "mcp-status", "quotes.declared.json");
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ sync_all: "high:destructive", get_quote: "read:" });
+  // Earlier the upstream said plain write: the declaration has changed since.
+  writeFileSync(file, JSON.stringify({ sync_all: "write:", get_quote: "read:" }));
+  const changed = await find("sync_all");
+  expect(changed.declarationChanged).toBe(true);
+  expect((await find("get_quote")).declarationChanged).toBeUndefined();
 });

@@ -27,6 +27,7 @@ import {
 import { listMcpServers } from "../mcp/servers.ts";
 import {
   isShareExpansion,
+  isHighExpansion,
   isWriteExpansion,
   normalizeSharedMcp,
   sharedMcpEntryStatus,
@@ -1951,6 +1952,7 @@ export class AdminService {
     const scope = requested.length === 0 ? null : this.#sharedScope(installation);
     const configs = scope?.configs ?? [];
     const labels = new Map<string, string>();
+    const reasons = new Map<string, "destructive" | "external_send">();
     const fingerprints = new Map<string, string>();
     for (const entry of requested) {
       const config = configs.find((item) => item.serverId === entry.serverId);
@@ -1978,13 +1980,18 @@ export class AdminService {
         if (found === undefined) {
           throw new SharedMcpError("shared_mcp_tool_unknown", `Tool ${tool} does not exist on ${entry.serverId}.`, { serverId: entry.serverId, tool });
         }
-        if (access === "write") {
+        if (found.reason !== undefined) reasons.set(`${entry.serverId}\0${tool}`, found.reason);
+        if (access === "write" || access === "high") {
           if (config.readOnly !== false) {
             throw new SharedMcpError("shared_mcp_server_read_only", `MCP server ${entry.serverId} is read-only; its write tools cannot be shared.`, { serverId: entry.serverId, tool });
           }
           // `share` is the tier as if the server were writable.
           if (found.share !== "write") {
             throw new SharedMcpError("shared_mcp_tool_not_write", `Tool ${tool} on ${entry.serverId} is not a confirmable write tool.`, { serverId: entry.serverId, tool });
+          }
+          // A write entry needs a write-level tool; an upstream high-risk tool must be shared as high so it carries its own confirmation.
+          if (access === "write" && found.level === "high") {
+            throw new SharedMcpError("shared_mcp_tool_not_write", `Tool ${tool} on ${entry.serverId} is high risk; share it as a high-risk tool.`, { serverId: entry.serverId, tool });
           }
           continue;
         }
@@ -2003,18 +2010,22 @@ export class AdminService {
       return before !== undefined && before.fingerprint !== fingerprints.get(entry.serverId);
     });
     const acknowledged = input.acknowledged ?? [];
+    const rekeyed = (entry: (typeof requested)[number]) => previous.find((item) => item.serverId === entry.serverId)?.fingerprint !== fingerprints.get(entry.serverId);
     const writeExpansion = isWriteExpansion(previous, requested)
-      || requested.some((entry) => entry.tools.some((tool) => tool.access === "write")
-        && previous.find((item) => item.serverId === entry.serverId)?.fingerprint !== fingerprints.get(entry.serverId));
-    // `group_share_write` is the stronger confirmation and also covers the group_share part of the same request.
-    const needShare = (reconfirm || isShareExpansion(previous, requested)) && !acknowledged.includes("group_share") && !acknowledged.includes("group_share_write");
-    const needWrite = writeExpansion && !acknowledged.includes("group_share_write");
-    if (needShare || needWrite) {
-      const previewOf = (entries: typeof requested) => sharedMcpPreviewText(entries.map((entry) => ({ ...entry, label: labels.get(entry.serverId) ?? entry.serverId })));
-      // A write change is confirmed with its own key (which also covers the read part of the same request).
+      || requested.some((entry) => entry.tools.some((tool) => tool.access !== "read") && rekeyed(entry));
+    const highExpansion = isHighExpansion(previous, requested)
+      || requested.some((entry) => entry.tools.some((tool) => tool.access === "high") && rekeyed(entry));
+    // Each stronger key also covers the weaker parts of the same request: group_share_high > group_share_write > group_share.
+    const has = (key: string) => acknowledged.includes(key);
+    const needHigh = highExpansion && !has("group_share_high");
+    const needShare = (reconfirm || isShareExpansion(previous, requested)) && !has("group_share") && !has("group_share_write") && !has("group_share_high");
+    const needWrite = writeExpansion && !has("group_share_write") && !has("group_share_high");
+    if (needHigh || needShare || needWrite) {
+      const previewOf = (entries: typeof requested) => sharedMcpPreviewText(entries.map((entry) => ({ ...entry, label: labels.get(entry.serverId) ?? entry.serverId })), reasons);
+      const readOnly = requested.map((entry) => ({ ...entry, tools: entry.tools.filter((tool) => tool.access === "read") })).filter((entry) => entry.tools.length > 0);
       throw new AdminSharedMcpConfirmationError({
-        changes: needWrite ? ["group_share_write"] : ["group_share"],
-        preview: previewOf(needWrite ? requested : requested.map((entry) => ({ ...entry, tools: entry.tools.filter((tool) => tool.access === "read") })).filter((entry) => entry.tools.length > 0)),
+        changes: needHigh ? ["group_share_high"] : needWrite ? ["group_share_write"] : ["group_share"],
+        preview: previewOf(needHigh || needWrite ? requested : readOnly),
       });
     }
     const now = Date.now();

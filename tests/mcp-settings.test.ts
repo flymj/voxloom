@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import { readSettings, writeSettings, type McpServerInput } from "../src/config/settings.ts";
-import { classifyTool } from "../src/mcp/servers.ts";
+import { classifyTool, mcpToolTier, resolveToolLevel } from "../src/mcp/servers.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 
 const roots: string[] = [];
@@ -70,9 +70,9 @@ test("oauth auth, headers and tool patterns validate and default", () => {
 
 test("classifyTool: read-only default, hints, patterns", () => {
   const readOnly = { readOnly: true };
-  expect(classifyTool(readOnly, { name: "get_quote", annotations: { readOnlyHint: true } })).toEqual({ allowed: true, confirm: false, readOnlyHint: true });
-  expect(classifyTool(readOnly, { name: "submit_order" })).toEqual({ allowed: true, confirm: true });
-  expect(classifyTool(readOnly, { name: "x", annotations: { readOnlyHint: false } })).toEqual({ allowed: true, confirm: true, readOnlyHint: false });
+  expect(classifyTool(readOnly, { name: "get_quote", annotations: { readOnlyHint: true } })).toMatchObject({ allowed: true, confirm: false, readOnlyHint: true, level: "read" });
+  expect(classifyTool(readOnly, { name: "submit_order" })).toMatchObject({ allowed: true, confirm: true, level: "write", levelSource: "undeclared" });
+  expect(classifyTool(readOnly, { name: "x", annotations: { readOnlyHint: false } })).toMatchObject({ allowed: true, confirm: true, readOnlyHint: false, level: "write" });
   const writable = { readOnly: false };
   expect(classifyTool(writable, { name: "submit_order" }).confirm).toBe(true);
   expect(classifyTool({ readOnly: false, tools: { confirm: ["submit_*"] } }, { name: "submit_order" }).confirm).toBe(true);
@@ -106,4 +106,41 @@ test("mcp credentials: validation, 0600 file, redaction deny-list", () => {
   store.putCliSession("https://example.test", JSON.stringify({ session_token: "session-token-secret", id_token: "id-token-secret" }));
   expect(store.redactionSecrets()).toEqual(expect.arrayContaining(["session-token-secret", "id-token-secret"]));
   expect(readFileSync(paths.credentialsFile, "utf8")).toContain("mcp:bear");
+});
+
+test("tools.levels: exact names, three levels, at most 64, round-trips; confirm stays accepted", () => {
+  const { paths } = fixture();
+  const set = (tools: unknown) => writeSettings(paths, { mcpServers: [server("a", "https://mcp.example.com", { tools: tools as never })] });
+  expect(set({ levels: { wipe: "high", look: "read", edit: "write" }, confirm: ["x_*"] }).mcpServers[0]?.tools)
+    .toEqual({ levels: { wipe: "high", look: "read", edit: "write" }, confirm: ["x_*"] });
+  expect(readSettings(paths).mcpServers[0]?.tools?.levels).toEqual({ wipe: "high", look: "read", edit: "write" });
+  expect(() => set({ levels: { "get_*": "read" } })).toThrow();
+  expect(() => set({ levels: { wipe: "critical" } })).toThrow();
+  expect(() => set({ levels: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`t${i}`, "read"])) })).toThrow();
+  expect(() => set({ levels: Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`t${i}`, "read"])) })).not.toThrow();
+});
+
+test("resolveToolLevel: annotation defaults, override, legacy confirm, tier mapping", () => {
+  const cfg = { readOnly: false } as const;
+  const level = (annotations?: Record<string, unknown>, config: Parameters<typeof resolveToolLevel>[0] & { readOnly?: boolean } = cfg) =>
+    resolveToolLevel(config, { name: "t", ...(annotations === undefined ? {} : { annotations }) });
+  expect(level({ readOnlyHint: true })).toMatchObject({ level: "read", source: "annotation" });
+  expect(level({ readOnlyHint: true, destructiveHint: true, openWorldHint: true })).toMatchObject({ level: "read" });
+  expect(level({ destructiveHint: true })).toMatchObject({ level: "high", reason: "destructive", source: "annotation" });
+  expect(level({ openWorldHint: true })).toMatchObject({ level: "high", reason: "external_send" });
+  expect(level({ readOnlyHint: false, destructiveHint: true, openWorldHint: true })).toMatchObject({ level: "high", reason: "destructive" });
+  expect(level({ readOnlyHint: false })).toMatchObject({ level: "write", source: "annotation" });
+  expect(level({ destructiveHint: false, openWorldHint: false })).toMatchObject({ level: "write", source: "undeclared" });
+  expect(level(undefined)).toMatchObject({ level: "write", source: "undeclared" });
+  const overridden = level({ destructiveHint: true }, { tools: { levels: { t: "read" } } });
+  expect(overridden).toMatchObject({ level: "read", source: "override", declared: { level: "high", reason: "destructive" } });
+  expect(level({ readOnlyHint: true }, { tools: { levels: { t: "high" } } })).toMatchObject({ level: "high", source: "override" });
+  expect(level({ readOnlyHint: true }, { tools: { confirm: ["t"] } })).toMatchObject({ level: "write", source: "legacy_confirm" });
+  expect(level({ destructiveHint: true }, { tools: { confirm: ["t"] } })).toMatchObject({ level: "high", source: "annotation" });
+  expect(level({ readOnlyHint: true }, { tools: { confirm: ["t"], levels: { t: "read" } } })).toMatchObject({ level: "read", source: "override" });
+  // high maps to the write tier for visibility; allow/deny still deny
+  const tool = { name: "t", annotations: { destructiveHint: true } };
+  expect(mcpToolTier({ readOnly: false }, tool)).toBe("write");
+  expect(mcpToolTier({ readOnly: true }, tool)).toBe("denied");
+  expect(mcpToolTier({ readOnly: false, tools: { deny: ["t"] } }, tool)).toBe("denied");
 });

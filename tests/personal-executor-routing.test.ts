@@ -1507,8 +1507,8 @@ describe("cancelled executor execution closure",()=>{
       const task = await f.service.createTask(A, f.input("MARK-MCP-RO"));
       const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
       expect(done.status).toBe("completed");
-      const grant = f.calls.dispatchArgs[0]!.mcp as { url: string; token: string; servers: Array<{ serverId: string; label: string; readOnly: boolean; tools?: Array<{ name: string; tier: string }>; more?: number }> };
-      expect(grant.servers).toEqual([{ serverId: "quotes", label: "Quotes", readOnly: true, tools: [{ name: "broken", tier: "read" }, { name: "get_quote", tier: "read" }], more: 0 }]);
+      const grant = f.calls.dispatchArgs[0]!.mcp as { url: string; token: string; servers: Array<{ serverId: string; label: string; readOnly: boolean; tools?: Array<{ name: string; tier: string; level?: string }>; more?: number }> };
+      expect(grant.servers).toEqual([{ serverId: "quotes", label: "Quotes", readOnly: true, tools: [{ name: "broken", tier: "read", level: "read" }, { name: "get_quote", tier: "read", level: "read" }], more: 0 }]);
       // The run instruction the model saw lists the visible tools by tier; the write-tier tool of a read-only mount is not named.
       const seen = f.upstream.log.lastMessages;
       expect(seen).toContain("quotes__get_quote");

@@ -8,7 +8,10 @@ import { McpApprovals, parseMcpConfirmationReply } from "../accounts/personal-to
 import type { McpConfirmationPort } from "../mcp/mount-server.ts";
 
 export const SHARED_MCP_CONFIRMATION_TTL_MS = 240_000;
-export const SHARED_MCP_WRITE_HOURLY_LIMIT = 20;
+import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT } from "../mcp/shared-mcp.ts";
+
+/** Approved shared calls per installation and hour: write 20, high-risk 5 (counted separately by level). */
+export { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT };
 
 export interface SharedMcpRunContext {
   installationId: string;
@@ -31,6 +34,7 @@ export interface SharedMcpConfirmationAudit {
   tool: string;
   inboxId: string;
   argsSummary: string;
+  level: "write" | "high";
 }
 
 export interface SharedMcpPrompt {
@@ -49,6 +53,9 @@ export interface SharedMcpConfirmationRouter {
   decideReply(input: { connectionId: string; conversationId: string; senderId: string; text: string }): SharedMcpReplyDecision | null;
 }
 
+const reasonLabel = (reason: "destructive" | "external_send" | undefined): string =>
+  reason === "external_send" ? "对外发送" : reason === "destructive" ? "破坏性" : "不可逆或影响较大";
+
 const TAIL_REPLY = /(?:确认|取消)\s+[A-Za-z0-9]{6}\s*[。.!！]?\s*$/u;
 
 /** The reply with a leading @mention removed. Handles both a stripped text and one that still starts with 「@name」. */
@@ -65,21 +72,24 @@ export function createSharedMcpConfirmationRouter(options: {
   approvals?: McpApprovals | undefined;
   send: (prompt: SharedMcpPrompt) => void | Promise<void>;
   audit: (installationId: string, detail: SharedMcpConfirmationAudit) => void;
-  countApprovedSince: (installationId: string, sinceMs: number) => number;
+  /** Approved calls of `level` since `sinceMs` (rows recorded before levels existed count as write). */
+  countApprovedSince: (installationId: string, sinceMs: number, level: "write" | "high") => number;
   now?: (() => number) | undefined;
   ttlMs?: number | undefined;
   hourlyLimit?: number | undefined;
+  highHourlyLimit?: number | undefined;
 }): SharedMcpConfirmationRouter {
   const now = options.now ?? Date.now;
   const ttlMs = options.ttlMs ?? SHARED_MCP_CONFIRMATION_TTL_MS;
   const hourlyLimit = options.hourlyLimit ?? SHARED_MCP_WRITE_HOURLY_LIMIT;
+  const highHourlyLimit = options.highHourlyLimit ?? SHARED_MCP_HIGH_HOURLY_LIMIT;
   const approvals = options.approvals ?? new McpApprovals({ ttlMs, now });
   const runs = new Map<string, SharedMcpRunContext>();
   /** approvalId -> run, only while pending: what makes `unknown_code` possible for a sender. */
   const pending = new Map<string, string>();
-  const audit = (context: SharedMcpRunContext, runRef: string, outcome: SharedMcpAuditOutcome, serverId: string, tool: string, argsSummary: string): void => {
+  const audit = (context: SharedMcpRunContext, runRef: string, outcome: SharedMcpAuditOutcome, serverId: string, tool: string, argsSummary: string, level: "write" | "high"): void => {
     try {
-      options.audit(context.installationId, { outcome, senderId: context.senderId, serverId, tool, inboxId: runRef, argsSummary });
+      options.audit(context.installationId, { outcome, senderId: context.senderId, serverId, tool, inboxId: runRef, argsSummary, level });
     } catch {
       // auditing must never break a call
     }
@@ -90,22 +100,25 @@ export function createSharedMcpConfirmationRouter(options: {
       const context = runs.get(input.runRef);
       if (context === undefined) return "rejected";
       if (input.signal.aborted) return "expired";
-      if (options.countApprovedSince(context.installationId, now() - 3_600_000) >= hourlyLimit) {
-        audit(context, input.runRef, "hourly_limit", input.serverId, input.tool, input.argsSummary);
+      const level = input.level === "high" ? "high" : "write";
+      if (options.countApprovedSince(context.installationId, now() - 3_600_000, level) >= (level === "high" ? highHourlyLimit : hourlyLimit)) {
+        audit(context, input.runRef, "hourly_limit", input.serverId, input.tool, input.argsSummary, level);
         return "rejected";
       }
       const created = approvals.create({
         userId: context.senderId, requestId: input.runRef, agentName: context.hostLabel,
         serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary,
+        level, reason: input.reason,
       });
       const { view, settled } = created;
       pending.set(view.approvalId, input.runRef);
       const onAbort = (): void => approvals.abandon(view.approvalId);
       input.signal.addEventListener("abort", onAbort, { once: true });
-      audit(context, input.runRef, "requested", view.serverId, view.tool, view.argsSummary);
+      audit(context, input.runRef, "requested", view.serverId, view.tool, view.argsSummary, level);
       try {
         const minutes = Math.max(1, Math.ceil(ttlMs / 60_000));
-        const text = `@${context.senderDisplayName} 机器人将使用本群共享的写操作「${view.serverId}/${view.tool}」（参数：${view.argsSummary}），由 ${context.hostLabel} 的账号执行。`
+        const kind = level === "high" ? `高风险操作（${reasonLabel(input.reason)}）` : "写操作";
+        const text = `@${context.senderDisplayName} 机器人将使用本群共享的${kind}「${view.serverId}/${view.tool}」（参数：${view.argsSummary}），由 ${context.hostLabel} 的账号执行。`
           + `回复「@机器人 确认 ${view.code}」执行，或「@机器人 取消 ${view.code}」拒绝，${minutes} 分钟内有效。`;
         await options.send({ runRef: input.runRef, approvalId: view.approvalId, context, text });
       } catch {
@@ -115,7 +128,7 @@ export function createSharedMcpConfirmationRouter(options: {
       const outcome = await settled;
       input.signal.removeEventListener("abort", onAbort);
       pending.delete(view.approvalId);
-      audit(context, input.runRef, outcome, view.serverId, view.tool, view.argsSummary);
+      audit(context, input.runRef, outcome, view.serverId, view.tool, view.argsSummary, level);
       return outcome;
     },
   };

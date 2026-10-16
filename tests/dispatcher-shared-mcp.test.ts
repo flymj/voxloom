@@ -79,7 +79,7 @@ test.each([false, true])("a public-read group request mounts the shared grant re
   expect(prepare).toMatchObject({ ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, serverIds: ["crm"] });
   expect(prepare.runRef).toBe(h.f.runtime.calls[0]!.correlationId);
   expect(prepare.confirmation).toBeUndefined();
-  expect(prepare.restrict).toMatchObject({ maxWriteCalls: 4, maxCalls: 16, maxResultChars: 32_768, context: { installationId: h.installation.installationId, senderId: h.event.senderId } });
+  expect(prepare.restrict).toMatchObject({ maxWriteCalls: 4, maxHighCalls: 2, maxCalls: 16, maxResultChars: 32_768, context: { installationId: h.installation.installationId, senderId: h.event.senderId } });
   expect(prepare.restrict).not.toHaveProperty("readOnly");
   expect([...prepare.restrict!.tools.get("crm")!]).toEqual([["lookup", "read"]]);
   const run = h.f.runtime.calls[0]!;

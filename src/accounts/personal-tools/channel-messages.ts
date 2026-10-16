@@ -111,12 +111,16 @@ export function approvalNeededText(taskShortId: string): string { return `任务
  * A write-tier MCP tool call waiting for the requester: the exact reply forms are fixed, the code ties the reply to this call.
  * `argsSummary` is already bounded and secret-scrubbed by the host; `minutes` is the real confirmation window.
  */
-export function mcpConfirmationText(input: { agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number }): string {
+export function mcpConfirmationText(input: { agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number; level?: "write" | "high" | undefined; reason?: "destructive" | "external_send" | undefined }): string {
+  if (input.level === "high") {
+    const why = input.reason === "external_send" ? "对外发送" : input.reason === "destructive" ? "破坏性" : "不可逆或影响较大";
+    return `【高风险】${input.agentName} 请求执行 ${input.serverId} 的 ${input.tool}（高风险：${why}，执行后可能无法撤回）：${input.argsSummary}。每次都需要你单独确认：回复「确认 ${input.code}」执行，回复「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
+  }
   return `${input.agentName} 请求执行 ${input.serverId} 的 ${input.tool}（写操作）：${input.argsSummary}。回复「确认 ${input.code}」执行，回复「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
 }
 /** The content-free variant a group sees in place of {@link mcpConfirmationText}. */
-export function mcpConfirmationGroupSafeText(taskShortId: string): string {
-  return `任务 ${taskShortId} 在等发起人确认一项写操作，详情已私信发给发起人。`;
+export function mcpConfirmationGroupSafeText(taskShortId: string, level?: "write" | "high"): string {
+  return `任务 ${taskShortId} 在等发起人确认一项${level === "high" ? "高风险操作" : "写操作"}，详情已私信发给发起人。`;
 }
 /** A self-change approval (install/enable skill, change config) waiting for the Agent owner in the conversation. */
 export function selfConfirmationText(input: { summary: string; code: string; minutes: number }): string {

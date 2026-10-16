@@ -8,6 +8,9 @@ import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import type { RunAuthority, RunPrincipal } from "../accounts/run-authority.ts";
 import { sharedMcpEntryStatus, sharedMcpFingerprint } from "../mcp/shared-mcp.ts";
 
+/** High-risk calls per shared run (they also count toward the 4 write calls). */
+export const SHARED_MCP_MAX_HIGH_CALLS = 2;
+
 /** Group-shared MCP dependency of the Dispatcher: the process-scope mount host and the account whose configuration it reads. */
 export interface SharedMcpDependency {
   host: McpMountHost;
@@ -55,7 +58,7 @@ export function validSharedEntries(
 }
 
 /** Secret-free summary for intent classification. */
-export function sharedToolsSummary(entries: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[]): { server: string; tools: { name: string; access: "read" | "write" }[] }[] {
+export function sharedToolsSummary(entries: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[]): { server: string; tools: { name: string; access: "read" | "write" | "high" }[] }[] {
   return entries.map((entry) => ({ server: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.access })) }));
 }
 
@@ -137,6 +140,7 @@ export async function prepareSharedMcpRun(input: {
       restrict: {
         tools: captured,
         maxWriteCalls: 4,
+        maxHighCalls: SHARED_MCP_MAX_HIGH_CALLS,
         guard,
         maxCalls: 16,
         maxResultChars: 32_768,

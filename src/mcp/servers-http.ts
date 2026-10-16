@@ -5,6 +5,7 @@ import { z } from "zod";
 import { accountJson, AccountHttpError, readAccountJson } from "../accounts/http.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { parseMcpServerConfig, readSettings } from "../config/settings.ts";
+import { mcpLevelRank, type McpToolLevel } from "./servers.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { McpError } from "./client.ts";
 import {
@@ -45,6 +46,8 @@ export interface McpHttpContext {
   /** Display names for `usedBy` (absent: the id). */
   agentName?: ((agentId: string) => string | undefined) | undefined;
   installationLabel?: ((installationId: string) => string | undefined) | undefined;
+  /** A user override of a tool's risk level was saved (persistent audit `mcp.tool_level`). */
+  onToolLevelChange?: ((change: { serverId: string; tool: string; from: string; to: string; principal: string }) => void) | undefined;
   /** Who OAuth flows are bound to: "operator" on the root console, the account id in a worker. */
   principal: string;
   service?: McpServiceOptions | undefined;
@@ -78,6 +81,7 @@ const putBodySchema = z.object({
     allow: z.array(z.string().max(128)).max(64).optional(),
     deny: z.array(z.string().max(128)).max(64).optional(),
     confirm: z.array(z.string().max(128)).max(64).optional(),
+    levels: z.record(z.string().max(128), z.enum(["read", "write", "high"])).optional(),
   }).strict().optional(),
   bearer: z.string().max(8_192).optional(),
   acknowledged: z.array(z.string().max(500)).max(200).default([]),
@@ -225,6 +229,42 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     for (const [id, flow] of flows) if (flow.expiresAt <= now()) flows.delete(id);
   };
 
+  /** Tools of `touched` whose effective level goes down. Unknown upstream facts are judged conservatively. */
+  async function lowerings(
+    serverId: string, touched: readonly string[], before: Record<string, McpToolLevel>, after: Record<string, McpToolLevel>,
+  ): Promise<string[]> {
+    let declared: Map<string, McpToolLevel> | null = null;
+    const needsLive = touched.some((tool) => before[tool] === undefined || after[tool] === undefined);
+    if (needsLive && ctx.tools !== undefined && exists(serverId)) {
+      try {
+        const listed = await ctx.tools(serverId);
+        if (listed.ok) declared = new Map(listed.tools.map((tool) => [tool.name, tool.declared.level] as const));
+      } catch { /* judged conservatively below */ }
+    }
+    return touched.filter((tool) => {
+      const from = before[tool] ?? declared?.get(tool) ?? "high";
+      const to = after[tool] ?? declared?.get(tool) ?? "read";
+      return mcpLevelRank(to) < mcpLevelRank(from);
+    });
+  }
+
+  function recordLevelChanges(
+    serverId: string, touched: readonly string[], before: Record<string, McpToolLevel>, after: Record<string, McpToolLevel>,
+  ): void {
+    if (touched.length === 0) return;
+    try {
+      const store = new McpStatusStore(ctx.paths.root);
+      const baseline = store.readDeclared(serverId);
+      for (const tool of touched) delete baseline[tool]; // a changed override starts a new baseline
+      store.writeDeclared(serverId, baseline);
+    } catch { /* best effort */ }
+    for (const tool of touched) {
+      try {
+        ctx.onToolLevelChange?.({ serverId, tool, from: before[tool] ?? "default", to: after[tool] ?? "default", principal: ctx.principal });
+      } catch { /* the audit is best effort; the change is already saved */ }
+    }
+  }
+
   async function put(request: Request, serverId: string): Promise<Response> {
     const body = putBodySchema.parse(await readAccountJson(request));
     const all = readSettings(ctx.paths).mcpServers;
@@ -232,6 +272,21 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     if (stored?.profile === "knowloom") return fail(409, "already_exists", "This id is used by a knowledge source.");
     if (!body.readOnly && (stored === undefined || stored.readOnly) && !body.acknowledged.includes("write")) {
       return fail(409, "confirmation_required", "Allowing write tools needs explicit confirmation.", { changes: ["write"] });
+    }
+    // Lowering a tool's risk level (write -> read, high -> write / read) is the user vouching for the tool: it is acknowledged
+    // per tool and audited. Raising needs nothing. A level without an override is judged against the live upstream declaration.
+    const before = stored?.tools?.levels ?? {};
+    const after = body.tools?.levels ?? {};
+    const touched = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((tool) => before[tool] !== after[tool]);
+    if (touched.length > 0) {
+      const lowered = await lowerings(serverId, touched, before, after);
+      const missing = lowered.filter((tool) => !body.acknowledged.includes(`tool_level:${tool}`));
+      if (missing.length > 0) {
+        return fail(409, "confirmation_required", "你确认此工具不会修改数据或对外发送", {
+          changes: missing.map((tool) => `tool_level:${tool}`),
+          details: { changes: missing.map((tool) => `tool_level:${tool}`) },
+        });
+      }
     }
     const common = {
       serverId,
@@ -245,11 +300,13 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     };
     if (stored === undefined) {
       const created = addMcpServer(ctx.paths, ctx.credentials, { ...common, headers: body.headers });
+      recordLevelChanges(serverId, touched, before, after);
       return accountJson(201, created);
     }
     const updated = updateMcpServer(ctx.paths, ctx.credentials, {
       ...common, headers: body.headers, keepHeaders: true, keepTimeout: true,
     });
+    recordLevelChanges(serverId, touched, before, after);
     return accountJson(200, updated);
   }
 

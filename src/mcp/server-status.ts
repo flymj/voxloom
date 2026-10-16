@@ -10,7 +10,8 @@ export type McpStatusState =
   | "connected" | "missing_credential" | "unauthorized" | "unreachable" | "invalid" | "no_tools" | "unchecked";
 export type McpCredentialState = "not_needed" | "configured" | "missing";
 
-export interface McpStatusCounts { read: number; write: number; denied: number }
+/** read / write / high are disjoint visible counts (a high-risk tool is counted under `high` only); denied is hidden. */
+export interface McpStatusCounts { read: number; write: number; high: number; denied: number }
 export interface McpStatusResult {
   ok: boolean;
   reason?: string;
@@ -43,6 +44,7 @@ export class McpStatusStore {
       if (value.serverId !== serverId || !Number.isFinite(value.checkedAt) || typeof value.fingerprint !== "string"
         || typeof value.result?.ok !== "boolean" || counts === undefined
         || ![counts.read, counts.write, counts.denied].every(Number.isSafeInteger)) return null;
+      if (!Number.isSafeInteger(counts.high)) counts.high = 0;
       return value as McpStatusEntry;
     } catch { return null; }
   }
@@ -61,6 +63,32 @@ export class McpStatusStore {
   remove(serverId: string): void {
     const file = this.#file(serverId);
     if (file !== null) rmSync(file, { force: true });
+    const declared = this.#declaredFile(serverId);
+    if (declared !== null) rmSync(declared, { force: true });
+  }
+
+  #declaredFile(serverId: string): string | null { return SAFE_ID.test(serverId) ? join(this.#dir, `${serverId}.declared.json`) : null; }
+
+  /** Upstream declaration (`level:reason`) of each user-overridden tool as first seen; used to flag a later change. */
+  readDeclared(serverId: string): Record<string, string> {
+    const file = this.#declaredFile(serverId);
+    if (file === null) return {};
+    try {
+      const value = JSON.parse(readFileSync(file, "utf8")) as unknown;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+      return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    } catch { return {}; }
+  }
+
+  writeDeclared(serverId: string, declared: Record<string, string>): void {
+    const file = this.#declaredFile(serverId);
+    if (file === null) return;
+    mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${randomUUID()}`;
+    try {
+      writeFileSync(temporary, JSON.stringify(declared), { mode: 0o600 });
+      renameSync(temporary, file);
+    } finally { rmSync(temporary, { force: true }); }
   }
 }
 
@@ -82,10 +110,11 @@ export function mcpFingerprint(config: McpServerConfig, store: CredentialStore):
 }
 
 /** Tier counts as the run-time mount would apply them. */
-export function countTools(config: Pick<McpServerConfig, "readOnly">, tools: ReadonlyArray<{ allowed: boolean; confirm: boolean }>): McpStatusCounts {
-  const counts = { read: 0, write: 0, denied: 0 };
+export function countTools(config: Pick<McpServerConfig, "readOnly">, tools: ReadonlyArray<{ allowed: boolean; confirm: boolean; level?: "read" | "write" | "high" }>): McpStatusCounts {
+  const counts = { read: 0, write: 0, high: 0, denied: 0 };
   for (const tool of tools) {
     if (!tool.allowed || (config.readOnly && tool.confirm)) counts.denied += 1;
+    else if (tool.level === "high") counts.high += 1;
     else if (tool.confirm) counts.write += 1;
     else counts.read += 1;
   }
@@ -96,7 +125,7 @@ export function resultOf(config: McpServerConfig, tested: McpTestResult): McpSta
   if (tested.ok) {
     return { ok: true, ...(tested.serverInfo === null ? {} : { serverInfo: tested.serverInfo }), counts: countTools(config, tested.tools) };
   }
-  return { ok: false, reason: tested.reason, counts: { read: 0, write: 0, denied: 0 } };
+  return { ok: false, reason: tested.reason, counts: { read: 0, write: 0, high: 0, denied: 0 } };
 }
 
 function stateOfResult(result: McpStatusResult): McpStatusState {

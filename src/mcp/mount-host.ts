@@ -15,7 +15,11 @@ import { accountIntegrationEnvironment } from "../config/account-integrations.ts
 import { WEB_ACCESS_SERVER_NAME, resolveWebAccessConfig } from "../web/access-config.ts";
 import { startWebAccessServer, type WebAccessServerHandle } from "../web/access-server.ts";
 import { McpClient, McpError, type McpTool } from "./client.ts";
-import { createMcpClient, mcpToolTier, type McpServiceOptions, type McpToolTier } from "./servers.ts";
+import {
+  classifyTool, createMcpClient, declaredToolLevel, mcpLevelRank, mcpToolTier,
+  type McpHighReason, type McpLevelSource, type McpServiceOptions, type McpToolLevel, type McpToolTier,
+} from "./servers.ts";
+import { McpStatusStore } from "./server-status.ts";
 
 /** One run's mount: the grant that goes to the executor, and the call that revokes it. */
 export interface McpMountLease {
@@ -37,6 +41,14 @@ export interface McpScopeTool {
   /** Tier if the server were writable: what a group share can offer (`read`, `write` or `denied`). */
   share: McpToolTier;
   description: string;
+  /** Effective risk level (read / write / high) and where it came from. */
+  level: McpToolLevel;
+  levelSource: McpLevelSource;
+  reason?: McpHighReason;
+  /** What the upstream annotations alone say, shown next to an override. */
+  declared: { level: McpToolLevel; reason?: McpHighReason };
+  /** True when an overridden tool's upstream declaration differs from what it was when first seen under the override. */
+  declarationChanged?: boolean;
 }
 
 export type McpScopeToolsResult =
@@ -159,6 +171,30 @@ export function createMcpMountHost(options: {
       await client.close().catch(() => {});
     }
   };
+  /**
+   * Tool names whose upstream declaration changed since they were first seen under a user override. The baseline is kept
+   * per server next to the status cache and dropped for tools that no longer have an override.
+   */
+  const declarationChanges = (root: string, config: McpServerConfig, tools: readonly McpTool[]): Set<string> => {
+    const changed = new Set<string>();
+    const levels = config.tools?.levels;
+    const store = new McpStatusStore(root);
+    try {
+      const before = store.readDeclared(config.serverId);
+      const next: Record<string, string> = {};
+      for (const tool of tools) {
+        if (levels?.[tool.name] === undefined) continue;
+        const declared = declaredToolLevel(tool);
+        const key = `${declared.level}:${declared.reason ?? ""}`;
+        next[tool.name] = before[tool.name] ?? key;
+        if (next[tool.name] !== key) changed.add(tool.name);
+      }
+      if (JSON.stringify(before) !== JSON.stringify(next)) store.writeDeclared(config.serverId, next);
+    } catch {
+      // best effort: a note about a changed declaration must never fail the listing
+    }
+    return changed;
+  };
   let starting: Promise<McpMountServerHandle> | null = null;
   const server = (confirmation: McpConfirmationPort): Promise<McpMountServerHandle> => {
     starting ??= startMcpMountServer({
@@ -197,15 +233,24 @@ export function createMcpMountHost(options: {
       if (config.auth.kind !== "none" && scope.credentials.getMcpCredential(serverId) === null) return { ok: false, reason: "not_authenticated" };
       try {
         const raw = await fetchTools(ownerAccountId, scope, config, AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]));
+        const changed = declarationChanges(scope.paths.root, config, raw);
         return {
           ok: true,
           server: { serverId: config.serverId, label: config.label, readOnly: config.readOnly },
-          tools: raw.map((tool) => ({
-            name: tool.name,
-            tier: mcpToolTier(config, tool),
-            share: mcpToolTier({ ...config, readOnly: false }, tool),
-            description: tool.description.replace(/\s+/gu, " ").trim().slice(0, DESCRIPTION_MAX),
-          })),
+          tools: raw.map((tool) => {
+            const verdict = classifyTool(config, tool);
+            return {
+              name: tool.name,
+              tier: mcpToolTier(config, tool),
+              share: mcpToolTier({ ...config, readOnly: false }, tool),
+              description: tool.description.replace(/\s+/gu, " ").trim().slice(0, DESCRIPTION_MAX),
+              level: verdict.level,
+              levelSource: verdict.levelSource,
+              ...(verdict.reason === undefined ? {} : { reason: verdict.reason }),
+              declared: (({ level, reason }) => ({ level, ...(reason === undefined ? {} : { reason }) }))(declaredToolLevel(tool)),
+              ...(changed.has(tool.name) ? { declarationChanged: true } : {}),
+            };
+          }),
         };
       } catch (error) {
         return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
@@ -225,23 +270,24 @@ export function createMcpMountHost(options: {
         // Restricted: only allow-listed tools are named; `readOnly` is true only while every listed tool is a read.
         const base = {
           serverId: item.serverId, label: item.label,
-          readOnly: restrict === undefined ? item.readOnly : ![...(access?.values() ?? [])].includes("write"),
+          readOnly: restrict === undefined ? item.readOnly : ![...(access?.values() ?? [])].some((level) => level !== "read"),
         };
         try {
           const visible = (await fetchTools(ownerAccountId, scope, item, signal))
             .filter((tool) => restrict === undefined || access?.has(tool.name) === true)
-            .map((tool) => {
-              const level = access?.get(tool.name);
-              // A write entry is judged as on a writable server, and only counts while the server really is writable.
+            .flatMap((tool) => {
+              const verdict = classifyTool({ ...item, readOnly: false }, tool);
+              const shared = access?.get(tool.name);
+              // Same rule as the proxy: a restricted entry counts only while the upstream level still fits it, and the server is writable.
               const tier = restrict === undefined ? mcpToolTier(item, tool)
-                : level === "write" ? (item.readOnly ? "denied" : mcpToolTier({ ...item, readOnly: false }, tool))
-                  : mcpToolTier({ ...item, readOnly: true }, tool);
-              return { name: tool.name, tier, level };
+                : !verdict.allowed ? "denied"
+                  : shared === "read" ? (verdict.level === "read" ? "read" : "denied")
+                    : shared === "write" ? (!item.readOnly && verdict.level === "write" ? "write" : "denied")
+                      : shared === "high" ? (!item.readOnly && verdict.level !== "read" ? "write" : "denied") : "denied";
+              if (tier === "denied" || !GRANT_TOOL_NAME.test(tool.name)) return [];
+              return [{ name: tool.name, tier, level: verdict.level, ...(verdict.level === "high" && verdict.reason !== undefined ? { reason: verdict.reason } : {}) }];
             })
-            .filter((tool): tool is { name: string; tier: "read" | "write"; level: "read" | "write" | undefined } =>
-              tool.tier !== "denied" && GRANT_TOOL_NAME.test(tool.name) && (restrict === undefined || tool.tier === tool.level))
-            .map(({ name, tier }) => ({ name, tier }))
-            .sort((a, b) => (a.tier === b.tier ? 0 : a.tier === "read" ? -1 : 1) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+            .sort((a, b) => mcpLevelRank(a.level) - mcpLevelRank(b.level) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
           return { ...base, tools: visible.slice(0, MCP_INSTRUCTION_TOOLS_PER_SERVER), more: Math.max(0, visible.length - MCP_INSTRUCTION_TOOLS_PER_SERVER) };
         } catch {
           return base;

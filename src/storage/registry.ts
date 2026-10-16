@@ -793,6 +793,8 @@ export interface SharedMcpWriteDetail {
   tool: string;
   inboxId?: string | undefined;
   argsSummary?: string | undefined;
+  /** Risk level of the tool; rows from before levels existed have none (they were all write). */
+  level?: "write" | "high" | undefined;
 }
 export type SharedMcpWriteRecord = SharedMcpWriteDetail & { auditId: string; createdAt: number };
 
@@ -1673,7 +1675,7 @@ function parseSharedMcp(raw: string | null | undefined): InstallationSharedMcpSe
       for (const tool of tools as unknown[]) {
         const entry = tool as { name?: unknown; access?: unknown } | null;
         if (typeof tool === "string") parsedTools.push({ name: tool, access: "read" });
-        else if (typeof entry === "object" && entry !== null && typeof entry.name === "string" && (entry.access === "read" || entry.access === "write")) {
+        else if (typeof entry === "object" && entry !== null && typeof entry.name === "string" && (entry.access === "read" || entry.access === "write" || entry.access === "high")) {
           parsedTools.push({ name: entry.name, access: entry.access });
         } else valid = false;
       }
@@ -5419,10 +5421,12 @@ export class Registry {
     this.audit(SHARED_MCP_WRITE_ACTION, "installation", installationId, { ...detail });
   }
 
-  countSharedMcpWrites(installationId: string, filter: { outcome: string; since: number }): number {
+  countSharedMcpWrites(installationId: string, filter: { outcome: string; since: number; level?: "write" | "high" }): number {
+    // A row without a level predates levels and was a write.
+    const levelClause = filter.level === undefined ? "" : " AND COALESCE(json_extract(detail_json,'$.level'),'write')=?";
     const row = this.db
-      .query("SELECT COUNT(*) AS n FROM audit WHERE entity_type='installation' AND entity_id=? AND action=? AND created_at>=? AND json_extract(detail_json,'$.outcome')=?")
-      .get(installationId, SHARED_MCP_WRITE_ACTION, filter.since, filter.outcome) as { n: number };
+      .query(`SELECT COUNT(*) AS n FROM audit WHERE entity_type='installation' AND entity_id=? AND action=? AND created_at>=? AND json_extract(detail_json,'$.outcome')=?${levelClause}`)
+      .get(installationId, SHARED_MCP_WRITE_ACTION, filter.since, filter.outcome, ...(filter.level === undefined ? [] : [filter.level])) as { n: number };
     return row.n;
   }
 
@@ -8150,6 +8154,11 @@ export class Registry {
       this.audit(`automation_job.${status}`, "automation_job", jobId, {});
       return this.getAutomationJob(jobId)!;
     }).immediate();
+  }
+
+  /** A user override of an MCP tool's risk level (`mcp.tool_level`); `from` / `to` are the previous and new override or "default". */
+  recordMcpToolLevelChange(detail: { serverId: string; tool: string; from: string; to: string; principal?: string | undefined }): void {
+    this.audit("mcp.tool_level", "mcp_server", detail.serverId, { ...detail });
   }
 
   private audit(

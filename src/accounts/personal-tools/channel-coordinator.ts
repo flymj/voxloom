@@ -802,7 +802,7 @@ export class ChannelTaskCoordinator {
     const addressable = w.intake.sender.subjectKind === "staff";
     const plans: DeliveryPlan[] = w.intake.conversationKind === "direct"
       ? [{ targetKind: "direct", audience: "initiator", text: full, dedupeSuffix: "" }]
-      : [{ targetKind: "conversation", audience: "conversation", text: mcpConfirmationGroupSafeText(shortId), dedupeSuffix: "" },
+      : [{ targetKind: "conversation", audience: "conversation", text: mcpConfirmationGroupSafeText(shortId, mcp.level), dedupeSuffix: "" },
         ...(addressable ? [{ targetKind: "direct" as const, audience: "initiator" as const, text: full, dedupeSuffix: ":private" as const }] : [])];
     const decided = { plans };
     try {

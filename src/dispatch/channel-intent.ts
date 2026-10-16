@@ -19,7 +19,7 @@ export async function classifyChannelIntent(runtime: ChannelIntentCompletion, in
   senderContext?: import("./private-task-intake.ts").ChannelSenderContext;
   /** Group-shared tools (read, or write with the initiator's confirmation); only informs intent and grants nothing. */
   sharedSkills?: string[];
-  sharedTools?: { server: string; tools: { name: string; access: "read" | "write" }[] }[];
+  sharedTools?: { server: string; tools: { name: string; access: "read" | "write" | "high" }[] }[];
 }): Promise<ChannelIntent> {
   if (runtime.completePrompt === undefined) return input.sharedTools?.length ? "unavailable" : "personal_operation";
   const sharedTools = input.sharedTools !== undefined && input.sharedTools.length > 0 ? input.sharedTools : undefined;

@@ -28,19 +28,23 @@ const context = (patch: Partial<SharedMcpRunContext> = {}): SharedMcpRunContext 
 });
 const request = (runRef = "run-1", signal = new AbortController().signal) => ({ runRef, serverId: "crm", tool: "submit", argsSummary: "id=7", signal });
 
-function router(options: { ttlMs?: number; count?: number; now?: () => number } = {}) {
+function router(options: { ttlMs?: number; count?: number | ((level: "write" | "high") => number); now?: () => number } = {}) {
   const prompts: SharedMcpPrompt[] = [];
   const audits: SharedMcpConfirmationAudit[] = [];
   const counted: number[] = [];
+  const countedLevels: string[] = [];
   const instance = createSharedMcpConfirmationRouter({
     approvals: new McpApprovals({ ttlMs: options.ttlMs ?? 240_000 }),
     ttlMs: options.ttlMs,
     send: prompt => { prompts.push(prompt); },
     audit: (_installation, detail) => { audits.push(detail); },
-    countApprovedSince: (_installation, since) => { counted.push(since); return options.count ?? 0; },
+    countApprovedSince: (_installation, since, level) => {
+      counted.push(since); countedLevels.push(level);
+      return typeof options.count === "function" ? options.count(level) : options.count ?? 0;
+    },
     ...(options.now === undefined ? {} : { now: options.now }),
   });
-  return { instance, prompts, audits, counted };
+  return { instance, prompts, audits, counted, countedLevels };
 }
 const codeOf = (prompt: SharedMcpPrompt) => /确认 ([A-Z0-9]{6})」/u.exec(prompt.text)![1]!;
 /** Inbox availability carries a few ms of ingress delay; a tick slightly ahead always claims. */
@@ -341,3 +345,47 @@ for (const bound of [false, true]) {
     expect(h.f.channel.updates.at(-1)).toMatchObject({ content: h.f.runtime.runResultText, final: true, error: false });
   });
 }
+
+test("hourly caps are per level: write 20, high 5; the count is asked for the call's level", async () => {
+  // 5 approved high calls block a high call, but the same count still lets a write call through.
+  const h = router({ count: 5 });
+  h.instance.register("run-1", context());
+  await expect(h.instance.port.request({ ...request(), level: "high", reason: "destructive" })).resolves.toBe("rejected");
+  expect(h.countedLevels).toEqual(["high"]);
+  expect(h.audits).toMatchObject([{ outcome: "hourly_limit", level: "high" }]);
+  const write = router({ count: (level) => (level === "high" ? 5 : 19) });
+  write.instance.register("run-1", context());
+  const pending = write.instance.port.request(request());
+  await tick();
+  expect(write.countedLevels).toEqual(["write"]);
+  expect(write.audits[0]).toMatchObject({ outcome: "requested", level: "write" });
+  write.instance.decideReply(reply(`确认 ${codeOf(write.prompts[0]!)}`));
+  await expect(pending).resolves.toBe("approved");
+  // 4 high calls leave room for a fifth, which names the risk and the reason in the prompt.
+  const high = router({ count: (level) => (level === "high" ? 4 : 99) });
+  high.instance.register("run-1", context());
+  const fifth = high.instance.port.request({ ...request(), level: "high", reason: "external_send" });
+  await tick();
+  expect(high.prompts[0]!.text).toContain("高风险操作（对外发送）");
+  expect(high.prompts[0]!.text).toContain("「crm/submit」");
+  expect(high.audits[0]).toMatchObject({ outcome: "requested", level: "high" });
+  high.instance.decideReply(reply(`确认 ${codeOf(high.prompts[0]!)}`));
+  await expect(fifth).resolves.toBe("approved");
+  expect(high.audits.map(row => [row.outcome, row.level])).toEqual([["requested", "high"], ["approved", "high"]]);
+});
+
+test("the registry counts approved shared writes per level; rows without a level count as write", async () => {
+  const { Registry } = await import("../src/storage/registry.ts");
+  const { resolvePaths: resolve } = await import("../src/config/paths.ts");
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-shared-level-"));
+  roots.push(dir);
+  const registry = Registry.open(resolve(dir).registryDb);
+  try {
+    const row = (outcome: string, level?: "write" | "high") => registry.recordSharedMcpWrite("inst-1", { outcome, serverId: "crm", tool: "t", ...(level === undefined ? {} : { level }) });
+    row("approved"); row("approved", "write"); row("approved", "high"); row("approved", "high"); row("rejected", "high");
+    const since = Date.now() - 1000;
+    expect(registry.countSharedMcpWrites("inst-1", { outcome: "approved", since, level: "high" })).toBe(2);
+    expect(registry.countSharedMcpWrites("inst-1", { outcome: "approved", since, level: "write" })).toBe(2);
+    expect(registry.countSharedMcpWrites("inst-1", { outcome: "approved", since })).toBe(4);
+  } finally { registry.close(); }
+});

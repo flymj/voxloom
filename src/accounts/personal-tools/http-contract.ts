@@ -346,6 +346,7 @@ const mcpApproval = z.object({
   approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.literal("mcp_tool"), agentName: z.string().max(120),
   state: z.enum(["pending", "approved", "rejected", "expired"]), revision: positive,
   serverId: z.string().min(1).max(64), tool: z.string().min(1).max(128), argsSummary: z.string().max(300), code: z.string().regex(/^[A-Z0-9]{6}$/u),
+  level: z.enum(["write", "high"]), reason: z.enum(["destructive", "external_send"]).optional(),
   createdAt: integer, expiresAt: integer, outcome: z.string().min(1).max(200).nullable(),
 }).strict() satisfies z.ZodType<McpApprovalView>;
 const approval = z.object({

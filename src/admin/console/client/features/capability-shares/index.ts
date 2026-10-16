@@ -17,7 +17,7 @@ export function parseSkillShares(value: unknown): SkillShare[] {
     return [{ grantId: raw.grantId, revision: raw.revision, status: raw.status, audience: audience || "（未知群）", names: all ? "all" : names }];
   });
 }
-interface Tool { name: string; access: "read" | "write" }
+interface Tool { name: string; access: "read" | "write" | "high" }
 interface Use { createdAt: number; senderId?: string; serverId: string; tool: string; outcome: string }
 export interface CapabilityShare {
   installationId: string; conversationName: string; agentName: string; mode: "mcp" | "account"; pluginIds: string[];
@@ -36,7 +36,7 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
       installationId: r.installationId, conversationName: text(r.conversationName) || r.installationId, agentName: text(r.agentName), mode: r.mode,
       pluginIds: Array.isArray(r.pluginIds) ? r.pluginIds.filter((p): p is string => typeof p === "string") : [],
       sharedMcp: (Array.isArray(r.sharedMcp) ? r.sharedMcp : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" && Array.isArray(s.tools)
-        ? [{ serverId: s.serverId, tools: s.tools.flatMap((t: Record<string, unknown>): Tool[] => t && typeof t.name === "string" ? [{ name: t.name, access: t.access === "write" ? "write" : "read" }] : []) }] : []),
+        ? [{ serverId: s.serverId, tools: s.tools.flatMap((t: Record<string, unknown>): Tool[] => t && typeof t.name === "string" ? [{ name: t.name, access: t.access === "write" || t.access === "high" ? t.access : "read" }] : []) }] : []),
       lastChange: change && typeof change === "object" && typeof change.at === "number" ? { by: text(change.by), at: change.at } : null,
       recentUse: (Array.isArray(r.recentUse) ? r.recentUse : []).flatMap((u: Record<string, unknown>): Use[] => u && typeof u.createdAt === "number" ? [{ createdAt: u.createdAt, ...(typeof u.senderId === "string" ? { senderId: u.senderId } : {}), serverId: text(u.serverId), tool: text(u.tool), outcome: text(u.outcome) }] : []),
     }];
@@ -65,7 +65,7 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
       what.append(el("div", "", "选定 MCP 能力"));
       for (const server of s.sharedMcp) {
         const line = el("div", "hint"); line.append(el("strong", "", server.serverId + "："));
-        for (const t of server.tools) { line.append(" ", el("span", "", t.name), " ", el("span", "tag", t.access === "write" ? "写" : "读")); }
+        for (const t of server.tools) { line.append(" ", el("span", "", t.name), " ", el("span", "tag", t.access === "high" ? "高" : t.access === "write" ? "写" : "读")); }
         what.append(line);
       }
     }

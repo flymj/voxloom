@@ -764,7 +764,7 @@ export class AppHost {
       sharedMcpConfirmations = createSharedMcpConfirmationRouter({
         send: (prompt) => dispatcher?.sendSharedMcpPrompt(prompt),
         audit: (installationId, detail) => registry.recordSharedMcpWrite(installationId, detail),
-        countApprovedSince: (installationId, since) => registry.countSharedMcpWrites(installationId, { outcome: "approved", since }),
+        countApprovedSince: (installationId, since, level) => registry.countSharedMcpWrites(installationId, { outcome: "approved", since, level }),
       });
       sharedMcpHost = createMcpMountHost({
         paths, credentials, confirmation: sharedMcpConfirmations.port,
@@ -774,7 +774,7 @@ export class AppHost {
           if (line.tier !== "write" || line.installationId === undefined) return;
           if (line.outcome !== "ok" && line.outcome !== "upstream_error" && line.outcome !== "budget_exceeded") return;
           try {
-            registry.recordSharedMcpWrite(line.installationId, { outcome: line.outcome, senderId: line.senderId, serverId: line.serverId, tool: line.tool, inboxId: line.runRef });
+            registry.recordSharedMcpWrite(line.installationId, { outcome: line.outcome, level: line.level === "high" ? "high" : "write", senderId: line.senderId, serverId: line.serverId, tool: line.tool, inboxId: line.runRef });
           } catch { /* auditing must never break a call */ }
         },
       });

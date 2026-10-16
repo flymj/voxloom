@@ -517,7 +517,7 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
  */
 /** The descendant (agent_call child) behind a running task's aggregated attention, as a channel needs it. */
 /** The pending write-tier MCP confirmation a channel must put in front of the requester (owner-private; includes the reply code). */
-export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number }
+export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number; level?: "write" | "high"; reason?: "destructive" | "external_send" }
 /** The pending self-change approval (Agent config / skills) a channel puts in front of the owner; owner-private, includes the reply code. */
 export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills"; summary: string; code: string; expiresAt: number; minutes: number }
 export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
@@ -1240,7 +1240,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const pendingMcp = view.status === "waiting_for_approval" ? this.#mcpApprovals.firstPending(userId, taskId) : null;
     const mcpConfirmation: ChannelMcpConfirmation | null = pendingMcp === null ? null : {
       approvalId: pendingMcp.approvalId, serverId: pendingMcp.serverId, tool: pendingMcp.tool, argsSummary: pendingMcp.argsSummary, code: pendingMcp.code,
-      agentName: pendingMcp.agentName, minutes: Math.max(1, Math.floor(this.#mcpApprovals.ttlMs / 60_000)),
+      agentName: pendingMcp.agentName, level: pendingMcp.level, ...(pendingMcp.reason === undefined ? {} : { reason: pendingMcp.reason }), minutes: Math.max(1, Math.floor(this.#mcpApprovals.ttlMs / 60_000)),
     };
     const pendingSelf = view.status === "waiting_for_approval" && pendingMcp === null ? this.#selfApprovals.firstPending(userId, taskId) : null;
     const selfConfirmation: ChannelSelfConfirmation | null = pendingSelf === null ? null : {
@@ -2641,11 +2641,12 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { /* the generic name is enough */ }
     const { view, settled } = this.#mcpApprovals.create({
       userId: this.#requesterUserId(tracked), requestId: tracked.requestId, agentName, serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary,
+      level: input.level, reason: input.reason,
     });
     const onAbort = () => this.#mcpApprovals.abandon(view.approvalId);
     if (input.signal.aborted) onAbort();
     else input.signal.addEventListener("abort", onAbort, { once: true });
-    this.#note(tracked, "task.waiting_for_approval", "等待你确认一项写操作（MCP 工具）", { approval: view.approvalId, server_id: view.serverId, tool: view.tool, expires_at: view.expiresAt }, "warn");
+    this.#note(tracked, "task.waiting_for_approval", view.level === "high" ? "等待你确认一项高风险操作（MCP 工具）" : "等待你确认一项写操作（MCP 工具）", { approval: view.approvalId, server_id: view.serverId, tool: view.tool, level: view.level, expires_at: view.expiresAt }, "warn");
     try { this.#agentCalls?.onChildHold(tracked.requestId, "waiting_for_approval"); } catch { /* observation only */ }
     try {
       return await settled;
