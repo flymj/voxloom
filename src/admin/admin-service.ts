@@ -66,6 +66,7 @@ import {
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
+import { SkillLibraryError } from "../skills/skill-library.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
@@ -1019,7 +1020,9 @@ export class AdminService {
     const agent = this.agent(agentId);
     if (agent.kind !== "local") throw new Error("Remote Agents do not support local skill installation");
     const paths = this.#requirePaths();
-    const authorizedSource = assertAccountResourcePath(paths, source);
+    let authorizedSource: string;
+    try { authorizedSource = assertAccountResourcePath(paths, source); }
+    catch { throw new SkillLibraryError("skill_source_denied", "该路径不存在，或不在本账号可用的目录内；请选择工作目录下的技能目录，或改用链接 / 上传导入。"); }
     return new AgentSkillStore(paths.root).install(agentId, authorizedSource, options);
   }
 

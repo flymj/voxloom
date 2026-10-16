@@ -4,9 +4,12 @@ import { z } from "zod";
 
 import { accountJson, AccountHttpError, readAccountJson } from "../accounts/http.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { readSettings } from "../config/settings.ts";
+import { parseMcpServerConfig, readSettings } from "../config/settings.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { McpError } from "./client.ts";
+import {
+  credentialStateOf, MCP_STATUS_CONCURRENCY, McpStatusStore, needsProbe, probeAndRecord, statusOf,
+} from "./server-status.ts";
 import type { McpScopeToolsResult } from "./mount-host.ts";
 import {
   addMcpServer,
@@ -15,15 +18,15 @@ import {
   clearMcpCredential,
   listMcpServers,
   McpServerError,
+  probeMcpDraft,
   removeMcpServer,
   setMcpCredential,
-  testMcpServer,
   updateMcpServer,
   type McpListedServer,
   type McpServiceOptions,
 } from "./servers.ts";
 
-const ROUTE = /^\/api\/admin\/v1\/mcp\/(?:(available)|servers(?:\/([^/]+)(?:\/(test|tools|credential|oauth\/begin|oauth\/finish))?)?)$/u;
+const ROUTE = /^\/api\/admin\/v1\/mcp\/(?:(available)|(test-draft)|servers(?:\/([^/]+)(?:\/(test|tools|credential|oauth\/begin|oauth\/finish))?)?)$/u;
 const FLOW_TTL_MS = 10 * 60_000;
 const MAX_FLOWS = 16;
 
@@ -39,6 +42,9 @@ export interface McpHttpContext {
   tools?: ((serverId: string) => Promise<McpScopeToolsResult>) | undefined;
   /** Operator only (absent in account workers): `tools/list` of a server in another account's scope, for `?source=`. */
   sourceTools?: ((accountId: string, serverId: string) => Promise<McpScopeToolsResult>) | undefined;
+  /** Display names for `usedBy` (absent: the id). */
+  agentName?: ((agentId: string) => string | undefined) | undefined;
+  installationLabel?: ((installationId: string) => string | undefined) | undefined;
   /** Who OAuth flows are bound to: "operator" on the root console, the account id in a worker. */
   principal: string;
   service?: McpServiceOptions | undefined;
@@ -75,6 +81,16 @@ const putBodySchema = z.object({
   }).strict().optional(),
   bearer: z.string().max(8_192).optional(),
   acknowledged: z.array(z.string().max(500)).max(200).default([]),
+}).strict();
+const draftBodySchema = z.object({
+  label: z.string().max(200),
+  url: z.string().max(2_000),
+  auth: authSchema,
+  headers: z.record(z.string().max(64), z.string().max(512)).optional(),
+  timeoutMs: z.number().int().optional(),
+  readOnly: z.boolean().default(true),
+  tools: putBodySchema.shape.tools,
+  bearer: z.string().max(8_192).optional(),
 }).strict();
 const credentialBodySchema = z.union([
   z.object({ bearer: z.string().max(8_192) }).strict(),
@@ -124,6 +140,87 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
   const require = (serverId: string): void => {
     if (!exists(serverId)) throw new McpServerError("not_found", "MCP server not found.");
   };
+  const cache = new McpStatusStore(ctx.paths.root);
+  const inflight = new Map<string, Promise<unknown>>();
+  const probeDeps = () => ({ store: ctx.credentials, cache, now, service: ctx.service });
+  /** One probe per server at a time; concurrent callers share it. */
+  const probeOnce = <T>(serverId: string, run: () => Promise<T>): Promise<T> => {
+    const running = inflight.get(serverId) as Promise<T> | undefined;
+    if (running !== undefined) return running;
+    const started = run().finally(() => inflight.delete(serverId));
+    inflight.set(serverId, started);
+    return started;
+  };
+  const usedBy = (serverId: string) => ({
+    agents: ctx.agentsUsing(serverId).map((agentId) => ({ agentId, displayName: ctx.agentName?.(agentId) ?? agentId })),
+    installations: (ctx.installationsSharing?.(serverId) ?? []).map((installationId) => ({ installationId, label: ctx.installationLabel?.(installationId) ?? installationId })),
+  });
+  /** `refresh`: absent = cached only, `stale` = unchecked / older than 10 min / changed fingerprint, `all` = everything. */
+  async function listing(refresh: string | null): Promise<Response> {
+    if (refresh !== null && refresh !== "stale" && refresh !== "all") return fail(400, "invalid_request", "refresh must be stale or all.");
+    const servers = visible();
+    if (refresh !== null) {
+      const configs = readSettings(ctx.paths).mcpServers.filter((config) =>
+        config.profile !== "knowloom" && needsProbe(config, ctx.credentials, cache, now(), refresh));
+      try {
+        const queue = [...configs];
+        const worker = async (): Promise<void> => {
+          for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+            const config = next;
+            try { await probeOnce(config.serverId, () => probeAndRecord(config, probeDeps())); } catch { /* the entry keeps its last status */ }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(MCP_STATUS_CONCURRENCY, queue.length) }, worker));
+      } catch {
+        return fail(502, "status_probe_failed", "MCP server status could not be refreshed.");
+      }
+    }
+    const configs = new Map(readSettings(ctx.paths).mcpServers.map((config) => [config.serverId, config]));
+    return accountJson(200, {
+      servers: servers.map((server) => {
+        const config = configs.get(server.serverId)!;
+        return {
+          ...server,
+          status: statusOf(config, ctx.credentials, cache),
+          credentialState: credentialStateOf(config, ctx.credentials),
+          usedBy: usedBy(server.serverId),
+        };
+      }),
+    });
+  }
+
+  function suggestId(body: { label: string; url: string }): string {
+    const taken = new Set(readSettings(ctx.paths).mcpServers.map((item) => item.serverId));
+    const kebab = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-+|-+$/gu, "").slice(0, 40).replace(/-+$/u, "");
+    let host = "";
+    try { host = new URL(body.url).hostname.replace(/^www\./u, "").replace(/\.[a-z]{2,}$/u, ""); } catch { /* validated later */ }
+    let base = kebab(body.label) || kebab(host) || "mcp";
+    if (!/^[a-z0-9]/u.test(base)) base = `mcp-${base}`;
+    if (!taken.has(base)) return base;
+    for (let n = 2; ; n += 1) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
+  }
+
+  async function testDraft(request: Request): Promise<Response> {
+    const raw = await readAccountJson(request);
+    if (typeof raw === "object" && raw !== null && (raw as { auth?: { kind?: unknown } }).auth?.kind === "oauth") {
+      return fail(422, "draft_oauth_unsupported", "OAuth servers must be saved before they can be tested.");
+    }
+    const body = draftBodySchema.parse(raw);
+    if (body.bearer !== undefined && body.auth.kind !== "bearer") throw new McpServerError("invalid_request", "A bearer token only applies to bearer authentication.");
+    const suggestedId = suggestId(body);
+    const config = parseMcpServerConfig({
+      serverId: "draft", label: body.label.trim(), url: body.url, transport: "streamable-http", auth: body.auth,
+      ...(body.headers === undefined || Object.keys(body.headers).length === 0 ? {} : { headers: body.headers }),
+      ...(body.timeoutMs === undefined ? {} : { timeoutMs: body.timeoutMs }),
+      readOnly: body.readOnly, ...(body.tools === undefined ? {} : { tools: body.tools }),
+      createdAt: new Date(now()).toISOString(),
+    });
+    const probed = await probeMcpDraft(config, body.bearer, ctx.service ?? {});
+    return accountJson(200, probed.ok
+      ? { ok: true, suggestedId, serverInfo: probed.serverInfo, tools: probed.tools }
+      : { ok: false, suggestedId, serverInfo: null, tools: [], reason: probed.reason, ...(probed.detail === undefined ? {} : { detail: probed.detail }) });
+  }
+
   const prune = (): void => {
     for (const [id, flow] of flows) if (flow.expiresAt <= now()) flows.delete(id);
   };
@@ -211,23 +308,32 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     try {
       if (match[1] !== undefined) {
         if (method !== "GET") return notAllowed();
+        // `credentialConfigured` here answers "will a call fail for want of a credential": servers without auth are fine.
         return accountJson(200, {
-          servers: visible().map((server) => ({
-            serverId: server.serverId, label: server.label, readOnly: server.readOnly, credentialConfigured: server.credentialConfigured,
-          })),
+          servers: visible().map((server) => {
+            const credentialState = server.auth.kind === "none" ? "not_needed" : server.credentialConfigured ? "configured" : "missing";
+            return {
+              serverId: server.serverId, label: server.label, readOnly: server.readOnly,
+              credentialConfigured: credentialState !== "missing", credentialState,
+            };
+          }),
         });
       }
-      if (match[2] === undefined) {
+      if (match[2] !== undefined) {
+        if (method !== "POST") return notAllowed();
+        return await testDraft(request);
+      }
+      if (match[3] === undefined) {
         if (method !== "GET") return notAllowed();
-        return accountJson(200, { servers: visible() });
+        return await listing(new URL(request.url).searchParams.get("refresh"));
       }
       let serverId: string;
       try {
-        serverId = decodeURIComponent(match[2]);
+        serverId = decodeURIComponent(match[3]);
       } catch {
         return fail(400, "invalid_request", "MCP server id is invalid.");
       }
-      const action = match[3];
+      const action = match[4];
       if (action === undefined) {
         if (method === "PUT") return await put(request, serverId);
         if (method === "DELETE") {
@@ -239,6 +345,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
             return fail(409, "in_use", "Agents or group conversations still use this MCP server.", { agents, installations });
           }
           removeMcpServer(ctx.paths, ctx.credentials, serverId);
+          cache.remove(serverId);
           return new Response(null, { status: 204 });
         }
         return notAllowed();
@@ -267,7 +374,10 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       if (action === "test") {
         await readOptionalBody(request);
         require(serverId);
-        return accountJson(200, await testMcpServer(ctx.paths, ctx.credentials, serverId, ctx.service ?? {}));
+        const config = readSettings(ctx.paths).mcpServers.find((item) => item.serverId === serverId)!;
+        // The explicit test also refreshes the persisted status, so the list shows what the user just saw.
+        const { tested } = await probeOnce(serverId, () => probeAndRecord(config, probeDeps()));
+        return accountJson(200, tested);
       }
       if (action === "credential") return await credential(request, serverId);
       if (action === "oauth/begin") return await begin(request, serverId);

@@ -241,6 +241,8 @@ const mcpServerListSchema = z
   .refine((items) => items.filter((item) => item.profile !== "knowloom").length <= MAX_MCP_SERVERS, "too many MCP servers")
   .refine((items) => items.filter((item) => item.profile === "knowloom").length <= MAX_KNOWLEDGE_SOURCES, "too many knowledge sources");
 
+/** Validate and normalize one MCP server entry (URL rules, auth, timeout) without touching settings. Throws ZodError. */
+export function parseMcpServerConfig(input: unknown): McpServerConfig { return mcpServerSchema.parse(input); }
 export type McpServerConfig = z.output<typeof mcpServerSchema>;
 export type McpServerInput = z.input<typeof mcpServerSchema>;
 

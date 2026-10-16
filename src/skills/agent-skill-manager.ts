@@ -55,6 +55,8 @@ export interface AgentSkillSourceResolver {
   allowedHosts?: () => readonly string[];
   /** Branch and tag names of a remote repository, for tree and blob links. */
   listRemoteRefs?: (repoUrl: string, signal?: AbortSignal) => Promise<string[]>;
+  /** Commit a ref (default: HEAD) currently points to, via `git ls-remote`; null when the ref does not exist. */
+  remoteCommit?: (repoUrl: string, ref: string | undefined, signal?: AbortSignal) => Promise<string | null>;
 }
 
 export interface AgentSkillManagerServiceOptions {

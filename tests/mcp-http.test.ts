@@ -78,7 +78,7 @@ test("operator: create, ack for write, update in place, list, delete; bearer is 
   const listed = await (await f.call("/mcp/servers")).text();
   expect(listed).not.toContain(TOKEN);
   expect((await f.call("/mcp/available")).status).toBe(200);
-  expect(await (await f.call("/mcp/available")).json()).toEqual({ servers: [{ serverId: "quotes", label: "Quotes", readOnly: true, credentialConfigured: true }] });
+  expect(await (await f.call("/mcp/available")).json()).toEqual({ servers: [{ serverId: "quotes", label: "Quotes", readOnly: true, credentialConfigured: true, credentialState: "configured" }] });
   expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(204);
   expect((await f.call("/mcp/servers/quotes", "DELETE", {})).status).toBe(404);
   expect(f.store().getMcpCredential("quotes")).toBeNull();

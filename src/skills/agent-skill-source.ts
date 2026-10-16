@@ -207,13 +207,32 @@ export function createRemoteRefLister(git: SkillGitRunner = runSkillGit): (repoU
   };
 }
 
+/** Commit a branch, tag or HEAD points to (`git ls-remote`); a 40-hex ref is already a commit. Null when the ref is gone. */
+export function createRemoteCommitResolver(git: SkillGitRunner = runSkillGit): (repoUrl: string, ref: string | undefined, signal?: AbortSignal) => Promise<string | null> {
+  return async (repoUrl, ref, signal) => {
+    gitSource(repoUrl);
+    if (ref !== undefined && /^[0-9a-f]{40}$/u.test(ref)) return ref;
+    if (ref !== undefined && (ref === "" || ref.startsWith("-") || /[\u0000-\u0020\u007f:]/u.test(ref))) throw new Error("Invalid Skill Git ref");
+    const combined = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30_000)]);
+    const patterns = ref === undefined || ref === "HEAD" ? ["HEAD"] : [`refs/heads/${ref}`, `refs/tags/${ref}`, `refs/tags/${ref}^{}`];
+    const output = (await git([...GIT_CONFIG, "ls-remote", gitTransport(repoUrl), ...patterns], { signal: combined, env: gitEnvironment(), maxBytes: 1024 * 1024 })).toString("utf8");
+    const found = new Map<string, string>();
+    for (const line of output.split("\n")) {
+      const match = /^([0-9a-f]{40,64})\t(\S+)$/u.exec(line.trim());
+      if (match !== null) found.set(match[2]!, match[1]!);
+    }
+    if (ref === undefined || ref === "HEAD") return found.get("HEAD") ?? null;
+    return found.get(`refs/heads/${ref}`) ?? found.get(`refs/tags/${ref}^{}`) ?? found.get(`refs/tags/${ref}`) ?? null;
+  };
+}
+
 export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: AgentSkillSourceOptions = {}): AgentSkillSourceResolver {
   const git = options.git ?? runSkillGit;
   const listRemoteRefs = options.listRemoteRefs ?? createRemoteRefLister(git);
   const hosts = (): readonly string[] | undefined => options.allowedHosts?.();
   const asSourceError = (error: unknown): unknown => error instanceof SkillLinkError ? new SkillSourceError(error.code, error.message) : error;
   const fetchImpl: SkillArchiveFetch = options.fetch ?? ((url, init) => fetch(url, init));
-  return { ...(options.allowedHosts ? { allowedHosts: options.allowedHosts } : {}), listRemoteRefs, async resolve(input) {
+  return { ...(options.allowedHosts ? { allowedHosts: options.allowedHosts } : {}), listRemoteRefs, remoteCommit: createRemoteCommitResolver(git), async resolve(input) {
     input.signal.throwIfAborted();
     const subject = idSchema.parse(input.subjectId).toLowerCase();
     let link: SkillLinkResult | undefined;

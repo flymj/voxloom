@@ -96,6 +96,9 @@ import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
+import { AgentSkillStore, type AgentSkillPackage } from "../skills/agent-skill-store.ts";
+import { SkillLibraryError } from "../skills/skill-library.ts";
+import { describeSkillSource, type SkillSourceDisplay } from "../skills/skill-source-display.ts";
 import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
@@ -774,9 +777,40 @@ export async function startAdminConsole(options: {
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     sources: { paths: options.paths, credentials },
-    skillLibrary: createSkillLibraryHandler(options.accountWorker === true
-      ? { kind: "worker", root: options.paths.root, accountId: basename(options.paths.root) }
-      : { kind: "root", paths: options.paths, accountExists: (id) => registry.accounts().getUser(id) != null }),
+    skillLibrary: createSkillLibraryHandler({
+      ...(options.accountWorker === true
+        ? { kind: "worker" as const, root: options.paths.root, accountId: basename(options.paths.root) }
+        : { kind: "root" as const, paths: options.paths, accountExists: (id: string) => registry.accounts().getUser(id) != null }),
+      // Agents live in this process only for the platform (root) or the worker's own account.
+      overview: {
+        agents: (owner) => {
+          if (options.accountWorker === true ? owner !== `account:${basename(options.paths.root)}` : owner !== "platform") return null;
+          const store = new AgentSkillStore(options.paths.root);
+          return admin.listAgents().map((agent) => {
+            let installed: Array<{ name: string; digest: string; description: string }> = [];
+            try { installed = store.list(agent.agentId).map(({ name, digest, description }) => ({ name, digest, description })); } catch { /* unreadable store: none listed */ }
+            return { agentId: agent.agentId, displayName: agent.displayName, selected: agent.skills ?? [], installed };
+          });
+        },
+        ...(options.accountWorker === true ? {} : {
+          sharedGrants: (owner: string) => grantStore === null ? null : {
+            grants: grantStore.list({ family: "skill", principal: owner === "platform" ? { kind: "platform" } : { kind: "account", accountId: owner.slice("account:".length) } }),
+            installationLabel: (installationId: string) => admin.listInstallations().find((item) => item.installationId === installationId)?.conversationId ?? installationId,
+          },
+        }),
+      },
+      agentConflict: (owner, name) => {
+        if (options.accountWorker === true ? owner !== `account:${basename(options.paths.root)}` : owner !== "platform") return null;
+        const store = new AgentSkillStore(options.paths.root);
+        for (const agent of admin.listAgents()) {
+          try {
+            const found = store.list(agent.agentId).find((skill) => skill.name === name);
+            if (found !== undefined) return { where: `agent:${agent.agentId}`, digest: found.digest };
+          } catch { /* unreadable store */ }
+        }
+        return null;
+      },
+    }),
     mcp: createMcpHttpHandler({
       paths: options.paths,
       credentials,
@@ -786,6 +820,8 @@ export async function startAdminConsole(options: {
         sourceTools: async (accountId: string, serverId: string): Promise<McpScopeToolsResult> =>
           registry.accounts().getUser(accountId)?.enabled === true ? await mcpMount.tools(accountId, serverId) : { ok: false, reason: "unknown_server" },
       }),
+      agentName: (agentId) => admin.listAgents().find((agent) => agent.agentId === agentId)?.displayName,
+      installationLabel: (installationId) => admin.listInstallations().find((item) => item.installationId === installationId)?.conversationId,
       agentsUsing: (serverId) => admin.listAgents().filter((agent) => agent.mcpServers.includes(serverId)).map((agent) => agent.agentId),
       installationsSharing: (serverId) => admin.listInstallations()
         .filter((installation) => (installation.shareSourceAccountId === null || options.accountWorker === true)
@@ -1568,6 +1604,9 @@ async function handleRequest(
         message: "One or more fields are invalid.",
       });
     }
+    if (error instanceof SkillLibraryError) {
+      return jsonResponse(400, { code: error.code, message: error.message });
+    }
     if (error instanceof Error && error.message.endsWith("not found")) {
       return jsonResponse(404, { code: "not_found", message: "Item not found." });
     }
@@ -1576,6 +1615,12 @@ async function handleRequest(
       message: publicErrorMessage(error),
     });
   }
+}
+
+/** An Agent skill as the Console sees it: no server paths, only where it lives and what it came from. */
+function publicAgentSkill(skill: AgentSkillPackage): Omit<AgentSkillPackage, "path" | "source"> & { location: "agent"; source: SkillSourceDisplay } {
+  const { path: _path, source, ...rest } = skill;
+  return { ...rest, location: "agent", source: describeSkillSource(source) };
 }
 
 /** Same trusted owner label AdminService uses for its isolated account Registry. */
@@ -1722,7 +1767,7 @@ async function routeRequest(
   if (agentSkills !== null) {
     const agentId = decodeURIComponent(agentSkills[1]!);
     if (request.method === "GET") {
-      return jsonResponse(200, { skills: admin.listAgentSkills(agentId), selected: admin.agent(agentId).skills ?? [] });
+      return jsonResponse(200, { skills: admin.listAgentSkills(agentId).map(publicAgentSkill), selected: admin.agent(agentId).skills ?? [] });
     }
     if (request.method === "POST") {
       const body = z.object({
@@ -1731,7 +1776,7 @@ async function routeRequest(
         force: z.boolean().default(false),
       }).strict().parse(await requestBody(request));
       const { source, ...options } = body;
-      return jsonResponse(201, { installed: admin.installAgentSkill(agentId, source, options) });
+      return jsonResponse(201, { installed: publicAgentSkill(admin.installAgentSkill(agentId, source, options)) });
     }
   }
   const agentSkillRemove = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/([^/]+)$/u);

@@ -412,7 +412,16 @@ export async function testMcpServer(
   serverId: string,
   options: McpServiceOptions = {},
 ): Promise<McpTestResult> {
-  const config = find(paths, serverId);
+  return testMcpConfig(find(paths, serverId), store, options);
+}
+
+/** The same probe for any config (saved or transient); `store` supplies the credential for `config.serverId`. */
+export async function testMcpConfig(
+  config: McpServerConfig,
+  store: CredentialStore,
+  options: McpServiceOptions = {},
+): Promise<McpTestResult> {
+  const serverId = config.serverId;
   if (config.auth.kind !== "none" && store.getMcpCredential(serverId) === null) {
     return { ok: false, serverInfo: null, tools: [], reason: "not_authenticated", detail: "No credential stored; run `voxloom mcp auth`." };
   }
@@ -429,6 +438,51 @@ export async function testMcpServer(
     return failure(error);
   } finally {
     await client.close();
+  }
+}
+
+/** Draft probe: a probe result plus the raw tool facts the add flow shows (hints, descriptions, tiers). Nothing is stored. */
+export async function probeMcpDraft(
+  config: McpServerConfig,
+  bearer: string | undefined,
+  options: McpServiceOptions = {},
+): Promise<
+  | { ok: true; serverInfo: { name: string; version: string } | null; tools: Array<{ name: string; description: string; readOnlyHint: boolean | null; destructiveHint: boolean | null; openWorldHint: boolean | null; tier: McpToolTier; share: McpToolTier }> }
+  | { ok: false; reason: Extract<McpTestResult, { ok: false }>["reason"]; detail?: string }
+> {
+  if (config.auth.kind !== "none" && bearer === undefined) return { ok: false, reason: "not_authenticated", detail: "No credential supplied." };
+  const credential: McpCredential | null = bearer === undefined ? null : { kind: "bearer", accessToken: bearer };
+  const transient = {
+    getMcpCredential: () => credential,
+    putMcpCredential: () => 0,
+    deleteMcpCredential: () => undefined,
+  } as unknown as CredentialStore;
+  const client = createMcpClient(transient, config, options);
+  const hint = (tool: McpTool, key: string): boolean | null => {
+    const value = tool.annotations?.[key];
+    return typeof value === "boolean" ? value : null;
+  };
+  try {
+    const info = await client.initialize();
+    const tools = await client.listTools();
+    return {
+      ok: true,
+      serverInfo: info?.serverInfo ?? null,
+      tools: tools.map((tool) => ({
+        name: tool.name,
+        description: tool.description.replace(/\s+/gu, " ").trim().slice(0, 160),
+        readOnlyHint: hint(tool, "readOnlyHint"),
+        destructiveHint: hint(tool, "destructiveHint"),
+        openWorldHint: hint(tool, "openWorldHint"),
+        tier: mcpToolTier(config, tool),
+        share: mcpToolTier({ ...config, readOnly: false }, tool),
+      })),
+    };
+  } catch (error) {
+    const failed = failure(error);
+    return { ok: false, reason: failed.reason, ...(failed.detail === undefined ? {} : { detail: failed.detail }) };
+  } finally {
+    await client.close().catch(() => undefined);
   }
 }
 
