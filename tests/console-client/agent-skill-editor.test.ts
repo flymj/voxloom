@@ -22,9 +22,13 @@ function overview(extra: { installed?: unknown[]; library?: unknown[] } = {}) {
   };
 }
 type Harness = Awaited<ReturnType<typeof harness>>;
+/** The list no longer redirects: step onto the editor like a click on 编辑 would. */
+async function toEditor(h: Harness, id = "agent_fake_one") { h.location.hash = "#agents/" + id + "/edit"; await tick(); await tick(); }
 async function open(transport?: NonNullable<Parameters<typeof harness>[0]>["transport"], data = overview()) {
   const h = await harness({ transport: (path, init) => transport?.(path, init) ?? (path.endsWith("/skill-library/overview") ? json(data) : undefined) });
   await h.login(); await tick();
+  // The list no longer redirects: step onto the editor like a click on 编辑 would.
+  h.location.hash = "#agents/agent_fake_one/edit"; await tick(); await tick();
   expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); return h;
 }
 /** Open 「启用…」 and tick one installed Skill. */
@@ -73,7 +77,7 @@ test("top Save applies metadata and retained Skills atomically and trusts exactl
   const h = await open(path => path.endsWith("/skills/apply") ? json(actual) : undefined);
   enable(h); h.input("field-displayName", "Edited metadata"); h.button("保存配置").click(); await tick();
   expect(writes(h).map(c => ({ path: c.path, body: c.body }))).toEqual([{ path: "/api/admin/v1/agents/agent_fake_one/skills/apply", body: { expectedRevision: 3, sources: [], retained: [pin], agentPatch: { displayName: "Edited metadata" } } }]);
-  expect(h.byId("field-displayName").value).toBe("Server canonical name"); expect(h.root.textContent).toContain("基于 v9");
+  expect(h.byId("field-displayName").value).toBe("Server canonical name"); expect(h.root.textContent).toContain("v9");
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(false);
 });
 
@@ -96,8 +100,10 @@ test("bundled Agent partial failure shows installed-unselected diagnostics and k
 test("new Agent: identity is created first, then Skills can be enabled and a failed apply keeps the draft", async () => {
   const h = await harness({ agents: [], transport: path => path.endsWith("/skills/apply") ? Promise.resolve(Response.json({}, { status: 409 })) : path.endsWith("/skill-library/overview") ? json({ ...overview(), agents: [{ agentId: "agent_fake_created", displayName: "New Agent", installed: [{ name: "search", digest: a, description: "Find evidence", enabled: false, access: access("write"), level: "write" }] }] }) : undefined });
   await h.login(); h.button("创建 Agent").click(); await tick();
-  expect(h.root.textContent).toContain("先保存创建，再启用 Skill"); expect(h.calls.some(call => call.path.includes("/skill-library/overview"))).toBe(false);
-  h.input("field-displayName", "New Agent"); h.input("field-modelId", "fake-model", "change"); h.button("保存并继续配置").click(); await tick();
+  // The create drawer asks only for identity; Skills come after the Agent exists.
+  expect(h.calls.some(call => call.path.includes("/skill-library/overview"))).toBe(false);
+  h.input("create-displayName", "New Agent"); h.input("create-modelId", "fake-model", "change");
+  h.root.ownerDocument.body.querySelectorAll("button").filter((n: NodeStub) => n.textContent === "创建 Agent").at(-1)!.click(); await tick(); await tick();
   expect(h.location.hash).toBe("#agents/agent_fake_created/edit"); expect(h.byId("field-displayName").value).toBe("New Agent");
   enable(h); h.button("保存配置").click(); await tick();
   expect(writes(h).map(c => c.path)).toEqual(["/api/admin/v1/agents", "/api/admin/v1/agents/agent_fake_created/skills/apply"]);
@@ -120,7 +126,7 @@ test("public-Agent confirmation still precedes any atomic Skill write", async ()
 for (const reset of ["route", "account"]) test(`a late overview read is fenced on ${reset} disposal`, async () => {
   const late = deferred<Response>();
   const h = await harness({ transport: path => path.endsWith("/skill-library/overview") ? late.promise : undefined });
-  await h.login(); await tick();
+  await h.login(); await toEditor(h);
   const editorNode = h.root.querySelectorAll("section").find(n => n.className.includes("editor-page"))!;
   if (reset === "route") { h.location.hash = "#settings"; await tick(); }
   else { h.store.set("voxloom.console.logout-epoch", "new-account"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); }
@@ -148,14 +154,14 @@ test("save-and-leave uses the same atomic apply rather than a metadata PATCH", a
 
 test("persisted QCA has no Skill reads and exec remains disabled", async () => {
   const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })] });
-  await h.login(); await tick();
+  await h.login(); await toEditor(h);
   expect(h.root.textContent).toContain("远端 Agent 不使用本地 Skill"); expect(h.calls.some(c => /\/(skills|skill-sources|skill-library)/.test(c.path))).toBe(false);
   expect(h.byId("field-capability-exec").disabled).toBe(true);
 });
 
 test("QCA to local conversion is saved before the Skill view mounts", async () => {
   const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_fake_remote", qcaEnvironmentId: "env_fake_remote" })], transport: path => path.endsWith("/skill-library/overview") ? json(overview()) : undefined });
-  await h.login(); await tick();
+  await h.login(); await toEditor(h);
   h.input("field-kind", "local", "change"); h.input("field-modelId", "fake-model", "change"); await tick();
   expect(h.calls.some(c => /\/(skills|skill-sources|skill-library)/.test(c.path))).toBe(false);
   expect(h.root.textContent).toContain("先保存切换为本地，再启用 Skill");
@@ -214,5 +220,5 @@ test("skill-carrying save also asks for MCP acknowledgement and retries the appl
   h.button("保存配置").click(); await tick(); h.button("确认添加并保存").click(); await tick();
   expect(writes(h)).toHaveLength(3);
   expect(writes(h)[1]!.body.acknowledged).toBeUndefined(); expect(writes(h)[2]!.body.acknowledged).toEqual(["mcpServers+:crm"]);
-  expect(h.root.textContent).toContain("基于 v9");
+  expect(h.root.textContent).toContain("v9");
 });

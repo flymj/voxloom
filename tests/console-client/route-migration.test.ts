@@ -154,7 +154,7 @@ describe("navigation convergence", () => {
     expect(h.document.activeElement === h.button("协作团队")).toBe(true); expect(h.document.activeElement?.getAttribute("aria-current")).toBe("page");
     const agents = h.button("助手"); agents.focus(); agents.click(); await tick();
     expect(agents.isConnected).toBe(false);
-    expect(h.location.hash).toBe("#agents/" + encodeURIComponent(fakeAgent().agentId) + "/edit");
+    expect(h.location.hash).toBe("#agents");
     expect(h.document.activeElement === h.button("助手")).toBe(true);
     expect(h.document.activeElement?.getAttribute("aria-current")).toBe("page");
   });
@@ -187,10 +187,10 @@ describe("navigation convergence", () => {
   });
 
   test("unknown fragments are scrubbed even while a dirty history leave stays on its source", async () => {
-    const h = await harness(); await h.login(); h.button("创建 Agent").click(); await tick(); h.input("field-displayName", "Keep draft");
+    const h = await harness(); await h.login(); h.input("field-displayName", "Keep draft");
     h.location.hash = "#unknown?token=private-fixture"; await tick();
     expect(JSON.stringify(h.history.entries)).not.toContain("private-fixture"); h.button("继续编辑").click(); await tick();
-    expect(h.location.hash).toBe("#agents/new"); expect(h.byId("field-displayName").value).toBe("Keep draft");
+    expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.byId("field-displayName").value).toBe("Keep draft");
     h.history.forward(); await tick(); h.button("放弃并离开").click(); await tick();
     expect(h.location.hash).toBe("#not-found"); expect(h.root.textContent).toContain("未找到页面");
   });
@@ -280,8 +280,11 @@ describe("navigation convergence", () => {
     expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);
   });
 
-  test.each(["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"])("valid encoded Agent ID %s opens the selected compact editor", async id => {
+  test.each(["agent_fake_one", "Legacy.Agent-01:local", "旧 Agent+one"])("valid encoded Agent ID %s selects its row in the list and 编辑 opens the editor", async id => {
     const h = await harness({ hash: "#agents?selected=" + encodeURIComponent(id), stored: restored, agents: [fakeAgent({ agentId: id })] });
+    expect(h.location.hash).toBe("#agents?selected=" + encodeURIComponent(id));
+    expect(h.root.querySelectorAll("tr").find(row => row.dataset.rowId === id)).toBeTruthy();
+    h.button("编辑").click(); await tick(); await tick();
     expect(h.location.hash).toBe("#agents/" + encodeURIComponent(id) + "/edit");
     expect(h.byId("field-displayName").value).toBe("Fake Agent");
   });

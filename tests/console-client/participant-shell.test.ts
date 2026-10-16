@@ -130,18 +130,18 @@ describe("participant nav badge", () => {
 
 describe("deep links and the secondary area", () => {
   test.each([
-    ["#agents", "#agents/agent_fake_one/edit", ["agents"]], ["#tasks/mine", "#tasks", ["personalTasks"]], ["#personalTasks", "#tasks", ["personalTasks"]],
+    ["#agents", "#agents", ["agents"]], ["#tasks/mine", "#tasks", ["personalTasks"]], ["#personalTasks", "#tasks", ["personalTasks"]],
     ["#resources/models", "#settings", ["settings"]], ["#resources", "#personal/libraries", ["library"]], ["#account", "#account", ["account"]],
   ] as const)("old deep link %s keeps working as %s", async (legacy, canonical, features) => {
     const { h } = await signedIn({ hash: legacy });
     expect(h.location.hash).toBe(canonical);
-    if (features[0] === "agents") expect(h.document.getElementById("agent-search")).toBeTruthy(); else expect(mounted(h)).toEqual([...features]);
+    if (features[0] === "agents") expect(h.root.querySelectorAll("tr").some(row => row.dataset.rowId === "agent_fake_one")).toBe(true); else expect(mounted(h)).toEqual([...features]);
     expect(h.root.textContent).not.toContain("未找到页面");
   });
 
   test("#home survives a reload and a fresh visit lands on it; #agents stays explicit", async () => {
     expect((await signedIn({ hash: "#home" })).h.location.hash).toBe("#home");
-    expect((await signedIn({ hash: "#agents" })).h.location.hash).toBe("#agents/agent_fake_one/edit");
+    expect((await signedIn({ hash: "#agents" })).h.location.hash).toBe("#agents");
     expect((await signedIn({ hash: "#tasks/" + taskId })).h.location.hash).toBe("#tasks/" + taskId);
   });
 
@@ -161,7 +161,7 @@ describe("deep links and the secondary area", () => {
     expect(entries).not.toContain("创建与配置 Agent"); expect(entries).not.toContain("设置");
     expect(h.root.textContent).not.toContain("创建与配置 Agent");
     h.button("Agents").click(); await tick();
-    expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.document.getElementById("agent-search")).toBeTruthy();
+    expect(h.location.hash).toBe("#agents"); expect(h.root.querySelectorAll("tr").some(row => row.dataset.rowId === "agent_fake_one")).toBe(true);
     expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
     for (const label of ["首页", "我的任务", "个人资源", "会话与渠道", "共享给群"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
     expect(nav(h, "Agents视图").querySelectorAll("button").map(node => node.textContent)).toEqual(["助手", "协作团队"]);
@@ -173,7 +173,7 @@ describe("deep links and the secondary area", () => {
     h.button("设置").click(); await tick(); expect(h.location.hash).toBe("#settings"); expect(mounted(h)).toEqual(["settings"]);
     expect(settings.isConnected ? h.button("设置").getAttribute("aria-current") : "page").toBe("page");
     expect(crumb(h)).toBe("个人工作空间/设置");
-    h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
+    h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
     h.location.hash = "#agents/agent_fake_one"; await tick(); expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
     expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
   });
@@ -230,10 +230,13 @@ describe("deep links and the secondary area", () => {
     h.button("任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); expect(mounted(h)).toEqual(["personalTasks"]);
   });
 
-  test("the Agent editor is part of the secondary area too", async () => {
+  test("the Agent list, create drawer and editor are part of the secondary area too", async () => {
     const { h } = await signedIn();
     h.button("Agents").click(); await tick(); h.button("创建 Agent").click(); await tick();
-    expect(h.location.hash).toBe("#agents/new"); expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
+    expect(h.location.hash).toBe("#agents"); expect(h.byId("create-displayName")).toBeTruthy(); expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
+    expect(crumb(h)).toBe("个人工作空间/Agents / 助手");
+    h.location.hash = "#agents/agent_fake_one/edit"; await tick(); await tick();
+    expect(h.byId("field-displayName").value).toBe("Fake Agent"); expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
     expect(crumb(h)).toBe("个人工作空间/Agents / 助手");
   });
 });

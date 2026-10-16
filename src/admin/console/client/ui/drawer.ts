@@ -3,26 +3,37 @@ import { button, el } from "./dom.ts";
 /** drawer({title,width=560,onClose}): right-side panel over a backdrop.
  *  Mounted on document.body; ESC, the backdrop and the x button close it.
  *  Returns {root, body, footer, close, setBusy}. setBusy(true) disables every
- *  footer button and marks aria-busy. `onClose` fires exactly once. */
+ *  footer button and marks aria-busy. `onClose` fires exactly once. The optional
+ *  `confirmClose` can veto the x / backdrop / ESC closes (e.g. unsaved input). */
 export interface Drawer {
   readonly root: HTMLElement; readonly body: HTMLElement; readonly footer: HTMLElement;
   close(): void; setBusy(busy: boolean): void;
 }
-export function drawer(options: { title: string; width?: number | undefined; onClose?: () => void; host?: HTMLElement }): Drawer {
+export function drawer(options: { title: string; width?: number | undefined; onClose?: () => void; host?: HTMLElement; confirmClose?: () => boolean | Promise<boolean> }): Drawer {
   const root = el("div", "vl-drawer");
   const backdrop = el("div", "vl-drawer-backdrop");
   const panel = el("section", "vl-drawer-panel");
   panel.setAttribute("role", "dialog"); panel.setAttribute("aria-modal", "true"); panel.setAttribute("aria-label", options.title);
   panel.style.width = `${options.width ?? 560}px`;
   const head = el("header", "vl-drawer-head");
-  const closeButton = button("×", () => close(), "vl-icon-button"); closeButton.setAttribute("aria-label", "关闭");
+  const closeButton = button("×", () => { void requestClose(); }, "vl-icon-button"); closeButton.setAttribute("aria-label", "关闭");
   head.append(el("h2", "", options.title), closeButton);
   const body = el("div", "vl-drawer-body vl-scroll");
   const footer = el("footer", "vl-drawer-foot");
   panel.append(head, body, footer);
   root.append(backdrop, panel);
   let closed = false;
-  const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
+  const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") void requestClose(); };
+  // User-initiated closes (x, backdrop, ESC) may be vetoed by `confirmClose`; the returned close() never is.
+  let asking = false;
+  async function requestClose() {
+    if (closed || asking) return;
+    if (options.confirmClose) {
+      asking = true;
+      try { if (!(await options.confirmClose())) return; } finally { asking = false; }
+    }
+    close();
+  }
   function close() {
     if (closed) return;
     closed = true;
@@ -30,7 +41,7 @@ export function drawer(options: { title: string; width?: number | undefined; onC
     root.remove();
     options.onClose?.();
   }
-  backdrop.addEventListener("click", () => close());
+  backdrop.addEventListener("click", () => { void requestClose(); });
   root.addEventListener("keydown", onKey as EventListener);
   document.addEventListener?.("keydown", onKey as EventListener);
   (options.host ?? document.body).append(root);

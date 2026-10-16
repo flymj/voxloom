@@ -177,9 +177,9 @@ export function putBody(s: McpServer, patch: { readOnly?: boolean; levels?: Reco
 }
 
 // --- compact list for the Agent editor (GET /mcp/available shape) -----------------------------------------------------
-export interface McpAvailable { serverId: string; label: string; readOnly: boolean; credentialConfigured: boolean }
+export interface McpAvailable { serverId: string; label: string; readOnly: boolean; credentialConfigured: boolean; credentialState?: string }
 export function parseAvailable(value: unknown): McpAvailable[] {
   const list = obj(value)?.servers;
   if (!Array.isArray(list)) throw bad();
-  return list.flatMap(item => { const r = obj(item); return r && typeof r.serverId === "string" ? [{ serverId: r.serverId, label: str(r.label) || r.serverId, readOnly: r.readOnly !== false, credentialConfigured: r.credentialConfigured === true }] : []; });
+  return list.flatMap(item => { const r = obj(item); return r && typeof r.serverId === "string" ? [{ serverId: r.serverId, label: str(r.label) || r.serverId, readOnly: r.readOnly !== false, credentialConfigured: r.credentialConfigured === true, ...(typeof r.credentialState === "string" ? { credentialState: r.credentialState } : {}) }] : []; });
 }

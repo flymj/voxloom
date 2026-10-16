@@ -1,11 +1,12 @@
 import { createSessionController, type AuthMode, type SessionView } from "./core/session.ts";
 import { createEditor, type EditorDocument } from "./core/editor.ts";
 import { ApiError, staleScope } from "./core/errors.ts";
-import { agentDraft, emptyAgentDraft, loadAgents, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
+import { agentDraft, emptyAgentDraft, loadAgents, loadSessionCounts, loadModels, saveAgent, toggleAgent, validateAgentDraft, validateAgentSelection, type AgentDraft, type AgentRecord, type ModelChoices } from "./features/agents/model.ts";
 import { createAgentEditor, createAgentList, type ListFilters } from "./features/agents/view.ts";
-import { servicePortrait } from "./features/agents/service-profile.ts";
-import { createAgentWorkspace } from "./features/agents/workspace.ts";
+import { openCreateAgentDrawer } from "./features/agents/create-drawer.ts";
 import { createAgentAssistantPage } from "./features/agent-assistant/index.ts";
+import { createAgentHistory } from "./features/agent-assistant/history.ts";
+import { drawer, type Drawer } from "./ui/drawer.ts";
 import { button, el, field, icon, input, note, status } from "./ui/dom.ts";
 import { createDialogs } from "./ui/dialog.ts";
 import { createContextualEditorHost, type ContextualEditorHost } from "./ui/contextual-editor.ts";
@@ -39,7 +40,7 @@ import { createSkillsPage } from "./features/skills/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
-import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
+import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentAssistantHash as assistantHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
 import { agentTabs, createTabRow, createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
@@ -139,7 +140,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   let countHook: (() => void) | null = null;
   const navigationButtons = new Map<string, HTMLButtonElement>();
   let editorReloading = false;
-  let embeddedBinding: FeaturePage | null = null;
+  let sessionCounts: Map<string, number> | null = null, assistantRequested = false;
+  let createUI: { close(): void; refreshModels(): void } | null = null;
+  let assistantUI: { panel: Drawer; close(): void } | null = null;
+  let historyUI: ReturnType<typeof createAgentHistory> | null = null;
   const dialogs = createDialogs(root);
   function resetFeature() {
     featureEpoch++;
@@ -154,8 +158,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (transaction) transaction.pending++;
     return () => { if (transaction) transaction.pending--; };
   }
-  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty() || embeddedBinding?.isDirty() || contextualEditor?.isDirty());
-  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy() || embeddedBinding?.isBusy() || contextualEditor?.isBusy());
+  const dirty = () => Boolean(editor?.view().dirty || activeFeature?.isDirty() || contextualEditor?.isDirty());
+  const saving = () => editor?.view().status === "saving" || Boolean(activeFeature?.isBusy() || contextualEditor?.isBusy());
   let position = historyPosition(window.history.state) ?? 0;
   let observed: HistoryEntry = { position, hash: window.location.hash };
   let historyNavigation: number | null = null;
@@ -208,7 +212,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     return settled && valid();
   }
   function current(epoch: number) { return !disposed && epoch === generation && session.view().status === "ready"; }
-  function resetEditor() { embeddedBinding?.dispose(); embeddedBinding = null; if (editor) { contextualEditor?.dispose(); contextualEditor = null; } offEditor?.(); offEditor = null; editorUI?.dispose(); editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
+  function resetEditor() { closeAssistant(); historyUI?.dispose(); historyUI = null; if (editor) { contextualEditor?.dispose(); contextualEditor = null; } offEditor?.(); offEditor = null; editorUI?.dispose(); editor?.reset(); editor = null; editorUI = null; editorReloading = false; }
   function reset() {
     generation++; loadEpoch++; modelEpoch++; navEpoch++; actionEpoch++;
     historyNavigation = null;
@@ -223,7 +227,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     records = []; models = { options: [], efforts: {} }; loaded = false; loading = false;
     listMessage = ""; modelMessage = ""; actionBusy = false;
     filters = { search: "", kind: "all", enabled: "all" }; listScroll = 0; returnHash = "#agents";
-    listUI = null; pageHost = null; shellMessage = null;
+    listUI = null; pageHost = null; shellMessage = null; sessionCounts = null; assistantRequested = false; closeCreate();
     if (!initialRestore) { currentHash = "#agents"; landingPending = true; replaceHash(currentHash); }
   }
   const session = createSessionController({
@@ -294,13 +298,21 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       const result = await loadAgents(request);
       if (!current(epoch) || load !== loadEpoch) return;
       records = result; loaded = true;
+      if (audience === "participant") void loadCounts();
     } catch (error) { if (current(epoch) && load === loadEpoch) listMessage = errorMessage(error); }
     finally {
       if (current(epoch) && load === loadEpoch) {
         loading = false; updateList(); countHook?.();
-        if (!editor && (route(currentHash).page === "edit" || (audience === "participant" && route(currentHash).page === "list"))) renderRoute();
+        if (!editor && (route(currentHash).page === "edit" || (route(currentHash).page === "feature" && (route(currentHash) as { key?: string }).key === "agentAssistant"))) renderRoute();
       }
     }
+  }
+  /** Session counts are an enhancement: when /installations cannot be read the list shows a dash. */
+  async function loadCounts() {
+    const epoch = generation;
+    try { const counts = await loadSessionCounts(request); if (!current(epoch)) return; sessionCounts = counts; }
+    catch { if (!current(epoch)) return; sessionCounts = null; }
+    updateList(); if (editor) editorUI?.update(editor.view(), editorReloading);
   }
   async function reloadModels() {
     if (!ready) return;
@@ -308,7 +320,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const apply = (next: ModelChoices) => {
       if (!current(epoch) || load !== modelEpoch) return;
       models = next; modelMessage = next.modelMessage ?? "";
-      editorUI?.updateModels(models, modelMessage);
+      editorUI?.updateModels(models, modelMessage); createUI?.refreshModels();
     };
     try {
       apply(await loadModels(request, apply));
@@ -365,7 +377,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
   }
   async function navigate(hash: string, logout = false, toPersonal = false) {
     const next = canonical(hash), epoch = generation;
-    if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || embeddedBinding?.isBusy() || historyNavigation !== null || historyMove) {
+    if (!ready || actionBusy || editorReloading || contextualEditor?.isBusy() || activeFeature?.isBusy() || historyNavigation !== null || historyMove) {
       // A refused navigation must say why; a silent return reads as a dead console.
       if (!ready) return;
       if (actionBusy || editorReloading) notice("当前有操作正在进行，请等待完成后再切换。");
@@ -380,10 +392,6 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     const restoreNavigationFocus = hasWorkspaceNavigationFocus();
     const navigation = ++navEpoch, finishLeave = beginFeatureLeave();
     try {
-      if (embeddedBinding) {
-        const child = embeddedBinding;
-        if (!(await contextualEditor?.beforeLeave() ?? true) || !(await child.beforeLeave()) || embeddedBinding !== child) { notice("会话配置有未保存修改，请先保存或取消。"); return; }
-      }
       if (editor) {
         const target = editor;
         if (!await target.leave(dirtyQuestion) || !current(epoch) || navigation !== navEpoch || editor !== target) return;
@@ -451,10 +459,6 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       }
       if (!valid()) return;
       if (blocked) { notice("当前有操作正在进行，请等待完成后再返回。"); return; }
-      if (embeddedBinding) {
-        const child = embeddedBinding;
-        if (!(await contextualEditor?.beforeLeave() ?? true) || !(await child.beforeLeave()) || embeddedBinding !== child) { notice("会话配置有未保存修改，请先保存或取消。"); return; }
-      }
       if (editor) {
         const target = editor;
         if (!await target.leave(dirtyQuestion) || !valid() || editor !== target) return;
@@ -819,11 +823,12 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     // Home and My tasks both read the summary themselves (Home for the rehearsal banner), and that read feeds the badge.
     if (!tasksPageActive() && value.page !== "home") void refreshAttention();
     if (!participant && !(value.page === "feature" && (value.key === "healthExceptions" || value.key === "rooms"))) void refreshRooms();
-    if (value.page === "feature") { listUI = null; renderFeature(value); return; }
+    if (value.page === "feature" && value.key !== "agentAssistant") { listUI = null; closeCreate(); renderFeature(value); return; }
     if (value.page === "task") { listUI = null; renderFeature({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }, value.id, value.tab); return; }
     if (value.page === "home") { listUI = null; renderFeature({ page: "feature", root: "home", key: "home" }); return; }
     if (activeFeature) resetFeature();
     workspaceNavigation = null;
+    if (value.page !== "list" && value.page !== "new") closeCreate();
     if (value.page === "not-found") {
       listUI = null;
       const page = el("section", "page"), source = currentHash, [back, backHash] = fallbackTarget();
@@ -832,38 +837,96 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         button(back, () => { if (live()) void navigate(backHash); }));
       pageHost.replaceChildren(page); return;
     }
-    if (participant && value.page === "list" && loaded && records.length) {
-      const id = value.selected ?? records[0]!.agentId;
-      currentHash = editHash(id); replaceHash(currentHash); renderRoute(); return;
-    }
-    if (value.page === "list") {
-      editorUI?.dispose(); editorUI = null;
-      const activeList = () => current(epoch) && listUI === list && route(currentHash).page === "list";
+    if (value.page === "list" || value.page === "new") {
+      editorUI?.dispose(); editorUI = null; closeAssistant();
+      const activeList = () => current(epoch) && listUI === list && (route(currentHash).page === "list" || route(currentHash).page === "new");
       const list = createAgentList(filters, {
-        knowledge: async path => { if (!activeList()) throw staleScope(); const result = await request(path); if (!activeList()) throw staleScope(); return result; },
-        ...(audience === "operator" ? { title: "平台 Agent", remove: (target: AgentRecord) => { if (activeList()) void removeAgent(target); } } : {}),
-        create: () => { if (activeList()) void navigate("#agents/new"); },
+        ...(audience === "operator" ? { title: "平台 Agent", remove: (target: AgentRecord) => { if (activeList()) void removeAgent(target); } } : { sessionCount: (id: string) => sessionCounts?.get(id) ?? (sessionCounts ? 0 : null) }),
+        create: () => { if (activeList()) openCreate(); },
         reload: () => { if (activeList()) void reloadList(); },
-        select: id => { if (activeList()) { currentHash = listHash(id); replaceHash(currentHash); updateList(); } },
+        select: id => { if (activeList() && route(currentHash).page === "list") { currentHash = listHash(id); replaceHash(currentHash); updateList(); } },
         edit: id => { if (activeList()) void navigate(editHash(id)); },
-                toggle: target => { if (activeList()) void toggle(target); },
+        toggle: target => { if (activeList()) void toggle(target); },
+        assistant: id => { if (activeList()) void navigate(assistantHash(id)); },
       });
       listUI = list;
       workspaceNavigation = participant ? agentNavigation("agents") : null;
-      pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), list.node); updateList(); window.scrollTo(0, listScroll); return;
+      pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), list.node); updateList();
+      if (value.page === "new") openCreate(true);
+      return;
     }
-    listUI = null;
+    listUI = null; closeCreate();
+    const editId = value.page === "edit" ? value.id : value.page === "feature" && value.key === "agentAssistant" ? value.id : null;
+    if (value.page === "feature") assistantRequested = true;
     if (editor) { renderEditor(editor); return; }
-    if (value.page === "new") { openEditor(null); return; }
-    const record = records.find(item => item.agentId === value.id);
+    const record = editId === null ? undefined : records.find(item => item.agentId === editId);
     if (record) { openEditor(record); return; }
     const pending = el("section", "page"); pending.append(el("h1", "", "Agent 配置"), note(loading ? "正在读取配置…" : listMessage || (loaded ? "未找到这个 Agent，请重新加载或返回列表。" : "正在等待配置数据…")), button("返回列表", () => { void navigate("#agents"); }), button("重新加载", () => { void reloadList(); })); pageHost.replaceChildren(pending);
+  }
+  /** The Agent create drawer. `deepLink` is the #agents/new route: closing it settles on the plain list. */
+  function openCreate(deepLink = false) {
+    if (createUI || !pageHost) return;
+    const epoch = generation, listInstance = listUI;
+    const live = () => current(epoch) && listUI === listInstance && createUI !== null;
+    createUI = openCreateAgentDrawer({
+      catalog: () => models, modelMessage: () => modelMessage,
+      async create(draft) {
+        if (!live()) throw staleScope();
+        const saved = await saveAgent(request, null, draft);
+        if (!live()) return;
+        upsert(saved); listMessage = "";
+        const handle = createUI; createUI = null; handle?.close();
+        void navigate(editHash(saved.agentId));
+      },
+      onClose() {
+        const wasOpen = createUI !== null; createUI = null;
+        if (wasOpen && current(epoch) && deepLink && currentHash === "#agents/new") { currentHash = "#agents"; replaceHash(currentHash); renderRoute(); }
+      },
+    });
+  }
+  function closeCreate() { const handle = createUI; createUI = null; handle?.close(); }
+  function closeAssistant() { const handle = assistantUI; assistantUI = null; handle?.close(); }
+  /** Opens the 配置助手 drawer over the current editor. Closing it from the #agents/:id/assistant route settles on the editor route. */
+  function openAssistant(agentId: string) {
+    if (assistantUI || !ready) return;
+    const epoch = generation;
+    // Tied to the drawer, not to one editor revision: the editor is rebuilt after every apply while the drawer stays open.
+    let open = true;
+    const live = () => open && current(epoch);
+    const ctx: FeatureContext = {
+      session: session.view(), isCurrent: live, guard: () => { if (!live()) throw staleScope(); },
+      request: async (path, options) => { if (!live()) throw staleScope(); const result = await request(path, options); if (!live()) throw staleScope(); return result; },
+      notify: message => { if (live()) notice(message); }, navigate: hash => { if (live()) void navigate(hash); },
+      dialogs: { ask: async (title, description, choices, fallback) => { if (!live()) return fallback; return dialogs.ask(title, description, choices, fallback); }, reset() {} } as FeatureContext["dialogs"],
+    };
+    const page = createAgentAssistantPage(ctx, agentId, {}, { onAgentChanged: agentChanged });
+    const panel = drawer({
+      title: "配置助手", width: 1040,
+      confirmClose: async () => await page.beforeLeave(),
+      onClose: () => {
+        open = false; if (assistantUI?.panel === panel) assistantUI = null;
+        page.dispose();
+        if (current(epoch) && route(currentHash).page === "feature" && currentHash === assistantHash(agentId)) { currentHash = editHash(agentId); replaceHash(currentHash); }
+      },
+    });
+    assistantUI = { panel, close: () => panel.close() };
+    panel.body.append(page.node); void page.refresh();
+  }
+  /** The assistant (or a restore) wrote a new revision: bring records, list and a clean editor up to date. */
+  function agentChanged(saved: AgentRecord, extra = "") {
+    if (disposed) return;
+    upsert(saved); updateList();
+    if (!editor || editor.view().objectId !== saved.agentId) return;
+    if (!editor.view().dirty && editor.view().status !== "saving") {
+      const keep = assistantUI; assistantUI = null; resetEditor(); assistantUI = keep;
+      openEditor(saved); notice("配置已更新到 v" + saved.revision + "。" + extra);
+    } else notice("服务器版本已更新到 v" + saved.revision + "；你的未保存修改基于旧版本，保存时会提示冲突，可再载入最新。" + extra);
   }
   function openEditor(record: AgentRecord | null) {
     const epoch = generation;
     let original = record ? structuredClone(record) : null;
     const instance = createEditor<AgentDraft>({
-      validate: value => embeddedBinding?.isDirty() || embeddedBinding?.isBusy() || contextualEditor?.isOpen() ? "请先保存或取消会话配置，再保存 Agent。" : validateAgentDraft(value, original === null) ?? validateAgentSelection(value, models, original),
+      validate: value => validateAgentDraft(value, original === null) ?? validateAgentSelection(value, models, original),
       async save(input: EditorDocument<AgentDraft>) {
         const sourcePosition = position;
         const assert = () => {
@@ -917,42 +980,57 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (!pageHost || editor !== instance || !instance.view().draft) return;
     const epoch = generation, viewEpoch = ++editorViewEpoch, snapshot = instance.view();
     const section = editorUI?.section() ?? "basic";
-    embeddedBinding?.dispose(); embeddedBinding = null; contextualEditor?.dispose(); contextualEditor = null;
-    editorUI?.dispose();
+    contextualEditor?.dispose(); contextualEditor = null;
+    editorUI?.dispose(); historyUI?.dispose(); historyUI = null;
     const live = () => current(epoch) && editor === instance && viewEpoch === editorViewEpoch
       && instance.view().objectId === snapshot.objectId && instance.view().revision === snapshot.revision;
     const valid = () => live() && !editorReloading && !actionBusy;
     const guard = () => { if (!live()) throw staleScope(); };
-    if (audience === "participant" && snapshot.objectId) {
-      const bindingContext: FeatureContext = {
-        session: session.view(), isCurrent: live, guard,
-        request: async (path, options) => {
-          guard();
-          if (options?.method && options.method !== "GET" && (instance.view().dirty || instance.view().status === "saving" || actionBusy)) throw new Error("请先保存 Agent 配置，再修改会话。");
-          const result = await request(path, options); guard(); return result;
-        },
-        notify: message => { guard(); notice(message); }, navigate: hash => { guard(); void navigate(hash); }, dialogs,
-        openEditor: async options => { guard(); const result = await overlay.open(options); guard(); return result; },
-      };
-      const overlay = createContextualEditorHost(bindingContext, root); contextualEditor = overlay;
-      embeddedBinding = createAgentWorkspace(bindingContext, snapshot.objectId, true);
+    const participant = audience === "participant";
+    const agentId = snapshot.objectId;
+    const scope = () => ({ isCurrent: live, guard, request: async (path: string, options?: Parameters<typeof request>[1]) => { guard(); const result = await request(path, options); guard(); return result; } });
+    const savedRecord = () => records.find(item => item.agentId === agentId);
+    // 历史 sits in the header; it needs its own feature-style context because it opens a drawer and a confirmation.
+    let historyNode: HTMLElement | undefined;
+    if (agentId) {
+      const historyCtx: FeatureContext = { session: session.view(), isCurrent: live, guard, request: scope().request, notify: message => { if (live()) notice(message); }, navigate: hash => { if (live()) void navigate(hash); },
+        dialogs: { ask: async (title: string, description: string, choices: ReadonlyArray<readonly [string, string]>, fallback: string) => live() ? dialogs.ask(title, description, choices as ReadonlyArray<readonly [never, string]>, fallback as never) : fallback, reset() {} } as unknown as FeatureContext["dialogs"] };
+      historyUI = createAgentHistory(historyCtx, agentId, { current: savedRecord, onAgentChanged: agentChanged });
+      historyNode = historyUI.node;
     }
     editorUI = createAgentEditor(snapshot, models, modelMessage, {
-      compact: audience === "participant", workspaceStatus: () => records.find(item => item.agentId === snapshot.objectId)?.workspaceStatus, ...(embeddedBinding ? { bindings: embeddedBinding } : {}),
-      skills: { isCurrent: live, guard, request: async (path, options) => {
-        guard(); const result = await request(path, options); guard(); return result;
-      } },
+      workspaceStatus: () => savedRecord()?.workspaceStatus,
+      skills: scope(), kbs: scope(), mcp: scope(),
       manageSkills: () => { if (valid()) void navigate("#personal/skills"); },
-      kbs: { isCurrent: live, guard, request: async (path, options) => {
-        guard(); const result = await request(path, options); guard(); return result;
-      } },
-      mcp: { isCurrent: live, guard, request: async (path, options) => {
-        guard(); const result = await request(path, options); guard(); return result;
-      } },
+      ...(participant ? {
+        manageMcp: () => { if (valid()) void navigate("#personal/mcp"); },
+        sessions: { count: () => (agentId && sessionCounts ? sessionCounts.get(agentId) ?? 0 : null), manage: () => { if (valid()) void navigate("#channels/sessions"); } },
+        schedules: () => { if (valid()) void navigate("#tasks/schedules"); },
+        tryIt: () => {
+          if (!valid() || !agentId) return;
+          const owner = session.view().user?.userId;
+          // Home remembers its chosen Agent per user in localStorage (key = owner NUL agent); a blocked store only loses the preselection.
+          try { if (owner) window.localStorage.setItem("voxloom.console.home-agent:" + owner, owner + "\u0000" + agentId); } catch { /* preselection is best effort */ }
+          void navigate("#home");
+        },
+      } : {}),
+      ...(agentId ? { openAssistant: () => { if (valid()) openAssistant(agentId); } } : {}),
+      ...(historyNode ? { history: historyNode } : {}),
+      ...(agentId ? { enabled: () => savedRecord()?.enabled ?? null, toggle: () => {
+        const target = savedRecord();
+        if (!target) return;
+        if (!valid() || instance.view().dirty) { notice("请先保存或取消当前修改，再更改启用状态。"); return; }
+        void toggle(target).then(() => {
+          if (!live()) return;
+          const latest = records.find(item => item.agentId === target.agentId);
+          if (latest && latest.revision !== snapshot.revision) { resetEditor(); openEditor(latest); }
+          else notice(listMessage);
+        });
+      } } : {}),
       change: draft => { if (valid()) { instance.change(draft); notice(""); } },
       save: () => { if (valid()) void instance.save(); },
       back: () => { if (valid()) void navigate(returnHash); },
-      reload: () => { if (valid() && !embeddedBinding?.isDirty() && !embeddedBinding?.isBusy() && !contextualEditor?.isOpen()) void reloadEditor(instance); },
+      reload: () => { if (valid() && !contextualEditor?.isOpen()) void reloadEditor(instance); },
       reloadModels: () => { if (valid()) void reloadModels(); },
       async confirmInstructionReset() {
         if (!valid()) return false;
@@ -960,37 +1038,13 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         return valid() && decision === "confirm";
       },
     }, section);
-    if (audience === "participant") {
-      // One column: the Agent switcher is a compact bar above the setup, so the configuration gets the full width.
-      const desk = el("div", "agent-config-desk"), rail = el("nav", "agent-config-rail"), rows = el("div", "agent-config-rows"), tools = el("div", "agent-config-tools");
-      rail.setAttribute("aria-label", "选择 Agent");
-      const search = input("agent-search", filters.search, "search"); search.placeholder = "搜索 Agent"; search.setAttribute("aria-label", "搜索 Agent");
-      const renderRows = () => {
-        rows.replaceChildren();
-        for (const agent of records.filter(item => (item.displayName + " " + item.modelId).toLowerCase().includes(filters.search.toLowerCase()))) {
-          const choose = button("", () => { if (valid()) void navigate(editHash(agent.agentId)); }, "agent-config-choice" + (agent.agentId === snapshot.objectId ? " selected" : ""));
-          const copy = el("span"); copy.append(el("strong", "", agent.displayName), el("small", "", (agent.enabled ? "已启用" : "已停用") + " · " + agent.modelId));
-          choose.append(servicePortrait(agent.serviceProfile.portrait), copy); choose.setAttribute("aria-current", agent.agentId === snapshot.objectId ? "page" : "false"); rows.append(choose);
-        }
-      };
-      search.addEventListener("input", () => { if (live()) { filters.search = search.value; renderRows(); } }); renderRows();
-      const selectedAgent = records.find(item => item.agentId === snapshot.objectId);
-      if (selectedAgent) tools.append(button(selectedAgent.enabled ? "停用 Agent" : "启用 Agent", () => {
-        if (!valid() || instance.view().dirty || embeddedBinding?.isDirty() || embeddedBinding?.isBusy() || contextualEditor?.isOpen()) { notice("请先保存或取消当前修改，再更改启用状态。"); return; }
-        void toggle(selectedAgent).then(() => {
-          if (!live()) return;
-          const latest = records.find(item => item.agentId === selectedAgent.agentId);
-          if (latest && latest.revision !== snapshot.revision) { resetEditor(); openEditor(latest); }
-          else notice(listMessage);
-        });
-      }));
-      tools.prepend(search, button("创建 Agent", () => { if (valid()) void navigate("#agents/new"); }, "button primary"));
-      rail.append(rows, tools);
-      desk.append(rail, editorUI.node); workspaceNavigation = agentNavigation("agents"); pageHost.replaceChildren(workspaceNavigation, desk);
-    } else pageHost.replaceChildren(editorUI.node);
+    // The editor fills the page: only its own right column scrolls.
+    workspaceNavigation = participant ? agentNavigation("agents") : null;
+    pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), editorUI.node);
     editorUI.update(instance.view(), editorReloading);
-    void embeddedBinding?.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
     void editorUI.load();
+    if (agentId && participant && sessionCounts === null) void loadCounts();
+    if (assistantRequested && agentId) { assistantRequested = false; openAssistant(agentId); }
   }
   async function reloadEditor(instance: Editor) {
     const epoch = generation, initial = instance.view(), navigation = ++navEpoch;

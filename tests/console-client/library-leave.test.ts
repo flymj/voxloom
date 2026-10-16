@@ -61,7 +61,7 @@ describe("leaving the personal knowledge page", () => {
     expect(h.location.hash).toBe("#personal/libraries");
     expect(h.root.textContent).toContain("离开个人知识库");
     h.button("放弃并离开").click(); await tick();
-    expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
+    expect(h.location.hash).toBe("#agents");
   });
 });
 
@@ -244,7 +244,7 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     server.release(); await tick(); await tick();
     h.button("Agents").click(); await tick();
     h.button("放弃并离开").click(); await tick();
-    expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
+    expect(h.location.hash).toBe("#agents");
   });
 
   test("a Back refused by an unhandled draft restores the pointer and says why", async () => {
@@ -262,7 +262,7 @@ describe("an in-flight managed-knowledge upload owns the page", () => {
     expect(h.byId("managed-create-name").value).toBe("草稿库");
     h.button("Agents").click(); await tick();
     h.button("放弃并离开").click(); await tick();
-    expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
+    expect(h.location.hash).toBe("#agents");
   });
 
   test("a button navigation refused by an unhandled draft says why instead of doing nothing", async () => {

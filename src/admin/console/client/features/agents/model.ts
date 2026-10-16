@@ -334,3 +334,49 @@ export async function loadModels(request: AgentRequest, onUpdate?: (value: Model
   ]);
   return choices;
 }
+
+// --- editor / list display helpers (spec §6.1, §6.2) ---------------------------------------------------------------------
+/** Logical name of a working directory: never the absolute path (spec §3 隐私). */
+export function workspaceLabel(entry: Pick<WorkspaceDirectory, "kind" | "path">): string {
+  if (entry.kind === "home") return "工作目录（自动创建）";
+  const parts = entry.path.split("/").filter(Boolean);
+  return parts.slice(-2).join("/") || "工作目录";
+}
+/** One sentence on whether working directories are writable, built from the structured status (the server text carries a CLI command). */
+export function sandboxHint(status: Pick<WorkspaceStatus, "sandbox" | "writeAllowed" | "override">): string {
+  if (status.sandbox === "active") return "沙箱已启用：工作目录按所设访问权限生效";
+  if (status.override) return "已确认无沙箱写入：Agent 命令以当前系统账号权限运行";
+  return "未启用沙箱：工作目录按只读生效，可在设置中开启无沙箱写入";
+}
+/** How many 「高级」 settings differ from their defaults (limits unset, background coding, private chat, no dream time). */
+export function advancedChangedCount(draft: Pick<AgentDraft, "limits" | "codingExecutionMode" | "pzoneAccess" | "dreamTime">): number {
+  return limitKeys.filter(key => draft.limits[key] !== null).length
+    + (draft.codingExecutionMode !== "background" ? 1 : 0) + (draft.pzoneAccess !== "off" ? 1 : 0) + (draft.dreamTime !== null ? 1 : 0);
+}
+const packLabel: Record<string, string> = { assistant: "问答", coding: "编程", exec: "执行" };
+export const capabilityLabel = (pack: string): string => packLabel[pack] ?? pack;
+export const kindName = (kind: AgentDraft["kind"]): string => kind === "local" ? "本地" : kind === "a2a" ? "外部 A2A" : "QCA";
+/** Field labels where `draft` differs from the saved `original`, for the conflict bar's 「查看差异」. */
+export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | null): string[] {
+  if (!original) return [];
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const checks: Array<[string, boolean]> = [
+    ["名称", draft.displayName !== original.displayName], ["模型", draft.modelId !== original.modelId || draft.kind !== original.kind], ["思考强度", draft.thinkingEffort !== original.thinkingEffort],
+    ["指令", draft.instructions !== original.instructions], ["能力范围", !same(draft.capabilityPacks, original.capabilityPacks)], ["Skill", !same(draft.skills, original.skills)],
+    ["MCP", !same(draft.mcpServers ?? [], original.mcpServers ?? [])], ["知识库", !same(draft.knowloomKbs, original.knowloomKbs)], ["工作目录", !same(draft.workspaceDirectories, original.workspaceDirectories)],
+    ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.codingExecutionMode !== original.codingExecutionMode || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],
+    ["对外发布", draft.a2aPublished !== original.a2aPublished], ["披露选项", draft.discloseKnowledgeSources !== original.discloseKnowledgeSources || draft.discloseCodePaths !== original.discloseCodePaths],
+  ];
+  return checks.filter(([, changed]) => changed).map(([label]) => label);
+}
+/** Active session bindings per Agent from GET /installations (participant side). Throws on a malformed payload. */
+export async function loadSessionCounts(request: AgentRequest): Promise<Map<string, number>> {
+  const payload = await request("/installations");
+  if (!Array.isArray(payload)) throw invalidResponse();
+  const counts = new Map<string, number>();
+  for (const row of payload) {
+    if (!object(row) || typeof row.agentId !== "string" || row.provider === "chat" || row.state === "unbound_retained") continue;
+    counts.set(row.agentId, (counts.get(row.agentId) ?? 0) + 1);
+  }
+  return counts;
+}

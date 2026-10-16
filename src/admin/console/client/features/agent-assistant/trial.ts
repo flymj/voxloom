@@ -1,5 +1,6 @@
 import type { FeatureContext } from "../types.ts";
-import { button, el } from "../../ui/dom.ts";
+import { button, el, field } from "../../ui/dom.ts";
+import { foldSection } from "../../ui/index.ts";
 import { newCommandId } from "../../core/command-id.ts";
 import type { AgentRecord } from "../agents/model.ts";
 import { taskView, type TaskView } from "../personal-tasks/model.ts";
@@ -13,8 +14,8 @@ export interface TrialOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 export type CellOutcome = "creating" | "running" | "completed" | "failed" | "cancelled" | "attention" | "unknown" | "timeout" | "error";
-export interface TrialCell { question: string; outcome: CellOutcome; taskId: string | null; answer: string | null; reason: string; startedAt: number; endedAt: number | null }
-export interface TrialRun { revision: number; cells: TrialCell[] }
+export interface TrialCell { question: string; input: string; outcome: CellOutcome; taskId: string | null; answer: string | null; reason: string; startedAt: number; endedAt: number | null }
+export interface TrialRun { revision: number; cells: TrialCell[]; expectation: string }
 
 export const TRIAL_MAX_QUESTIONS = 3, TRIAL_QUESTION_MAX = 4000, POLL_FAILURES_MAX = 3;
 const tasksPath = "/api/auth/v1/personal-tasks";
@@ -47,14 +48,15 @@ export interface TrialPanel { node: HTMLElement; setAgent(agent: AgentRecord | u
 
 export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, lastUserMessage: () => string): TrialPanel {
   const pollMs = options.pollIntervalMs ?? 2000, tickMs = options.tickMs ?? 1000, margin = options.marginMs ?? 60_000, now = options.now ?? Date.now;
-  const node = el("section", "panel form-panel assistant-trial"); node.setAttribute("aria-label", "试运行对比");
+  let before: TrialRun | null = null, after: TrialRun | null = null;
+  const fold = foldSection({ title: "试运行对比", summary: () => (before ? (after ? "已记录改前与改后" : "已记录改前回答") : "") });
+  const node = fold.el; node.setAttribute("aria-label", "试运行对比");
   const reasonHost = el("div"), controls = el("div"), compare = el("div"), message = el("p", "message");
   message.setAttribute("role", "status"); message.setAttribute("aria-live", "polite");
-  node.append(el("h2", "", "试运行对比"), el("p", "hint", "用同样的示例问题在修改前后各运行一次（个人任务，基于已保存的 revision，不会运行未保存的草稿），并排比较最终回答。任务同样会出现在「我的任务」。"), reasonHost, controls, message, compare);
+  fold.body.append(el("p", "hint", "用同样的示例问题在修改前后各运行一次（个人任务，基于已保存的 revision，不会运行未保存的草稿），并排比较最终回答。任务同样会出现在「我的任务」。"), reasonHost, controls, message, compare);
 
   node.hidden = true;
   let disposed = false, agent: AgentRecord | undefined, key = "", timer: ReturnType<typeof setInterval> | null = null;
-  let before: TrialRun | null = null, after: TrialRun | null = null;
   const timers = new Set<ReturnType<typeof setTimeout>>(), elapsedNodes = new Map<TrialCell, HTMLElement>();
   const live = () => !disposed && ctx.isCurrent();
   const ownerId = ctx.session.operator ? "" : ctx.session.user?.userId ?? "";
@@ -67,11 +69,17 @@ export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, las
   const beforeButton = button("记录改前回答", () => { void start("before"); }, "button primary");
   const afterButton = button("运行改后回答", () => { void start("after"); }, "button primary");
   const fill = button("填入最近的对话内容", () => { const text = lastUserMessage().trim().slice(0, TRIAL_QUESTION_MAX); if (text) questionInputs[0]!.value = text; }, "button small");
-  const questionRow = el("div", "assistant-trial-questions"); questionRow.append(...questionInputs);
+  const questionRow = el("div", "assistant-trial-questions");
+  questionInputs.forEach((box, index) => questionRow.append(field(index === 0 ? "示例问题" : `示例问题 ${index + 1}（可选）`, box)));
+  const expectation = el("textarea"); expectation.id = "trial-expectation"; expectation.name = expectation.id; expectation.rows = 2; expectation.maxLength = TRIAL_QUESTION_MAX;
+  expectation.placeholder = "例如：要提到退货期限和运费规则";
+  const context = el("textarea"); context.id = "trial-context"; context.name = context.id; context.rows = 2; context.maxLength = TRIAL_QUESTION_MAX;
+  context.placeholder = "每个问题前都会附上这段背景（可选）";
   const bar = el("div", "buttons"); bar.append(beforeButton, afterButton, fill);
-  controls.append(questionRow, bar);
+  controls.append(questionRow, field("期望要点", expectation, "只在对比结果中展示，供你核对，不会发送给 Agent。"), field("补充上下文", context, "会附在每个示例问题前一起发送。"), bar);
 
   function refreshButtons() {
+    fold.refresh();
     beforeButton.disabled = !!before?.cells.some(running);
     const baseline = before !== null;
     afterButton.disabled = !baseline || !!after?.cells.some(running);
@@ -100,9 +108,11 @@ export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, las
     const existing = kind === "before" ? before : after;
     if (existing?.cells.some(running)) return;
     const questions = kind === "before" ? questionInputs.map(box => box.value.trim()).filter(Boolean) : (before?.cells.map(cell => cell.question) ?? []);
+    const extra = kind === "before" ? context.value.trim() : "";
+    const inputs = kind === "before" ? questions.map(question => (extra ? extra + "\n\n" + question : question)) : (before?.cells.map(cell => cell.input) ?? []);
     if (questions.length === 0) { message.textContent = kind === "before" ? "请至少填写一条示例问题。" : "请先记录改前回答。"; return; }
     message.textContent = "";
-    const startedAt = now(), run: TrialRun = { revision: agent.revision, cells: questions.map(question => ({ question, outcome: "creating", taskId: null, answer: null, reason: "", startedAt, endedAt: null })) };
+    const startedAt = now(), run: TrialRun = { revision: agent.revision, expectation: kind === "before" ? expectation.value.trim() : before?.expectation ?? "", cells: questions.map((question, index) => ({ question, input: inputs[index]!, outcome: "creating", taskId: null, answer: null, reason: "", startedAt, endedAt: null })) };
     if (kind === "before") { before = run; after = null; } else after = run;
     const limit = agent.limits.maxTaskRuntimeSeconds === null ? null : agent.limits.maxTaskRuntimeSeconds * 1000 + margin;
     const ref = { ownerAccountId: ownerId, agentId: agent.agentId, revision: agent.revision };
@@ -118,7 +128,7 @@ export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, las
   async function track(kind: "before" | "after", run: TrialRun, cell: TrialCell, ref: { ownerAccountId: string; agentId: string; revision: number }, limit: number | null) {
     let id: string;
     try {
-      const created = await ctx.request(tasksPath, { method: "POST", body: { agent: ref, input: cell.question, idempotencyKey: newCommandId() } });
+      const created = await ctx.request(tasksPath, { method: "POST", body: { agent: ref, input: cell.input, idempotencyKey: newCommandId() } });
       const value = (created as { request?: { requestId?: unknown } } | null)?.request?.requestId;
       if (typeof value !== "string" || !value) throw Object.assign(new Error("invalid"), { code: "invalid_response", message: "任务创建结果格式异常，请到「我的任务」核对。" });
       id = value;
@@ -169,10 +179,12 @@ export function createTrialPanel(ctx: FeatureContext, options: TrialOptions, las
     compare.append(heading);
     if (after && agent && after.revision === before.revision) compare.append(el("p", "hint", "改后回答使用的版本与改前相同，尚无可比较的差异。"));
     else if (!after && agent && agent.revision === before.revision) compare.append(el("p", "hint", "当前版本仍是改前版本；应用修改或恢复版本后再运行改后回答。"));
-    before.cells.forEach((cell, index) => {
+    const baseline = before;
+    baseline.cells.forEach((cell, index) => {
       const row = el("div", "assistant-trial-row"), grid = el("div", "assistant-trial-grid");
       const other = after?.cells[index];
       row.append(el("p", "assistant-trial-question", `问题 ${index + 1}：${cell.question}`));
+      if (baseline.expectation) row.append(el("p", "hint", `期望要点：${baseline.expectation}`));
       grid.append(cellNode(cell), other ? cellNode(other) : el("p", "hint", "尚未运行改后回答。"));
       row.append(grid); compare.append(row);
     });

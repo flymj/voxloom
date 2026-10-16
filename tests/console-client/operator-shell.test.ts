@@ -127,7 +127,7 @@ test("operator deletes only a disabled Agent after explicit confirmation", async
     if (path.endsWith("/agents") && (!init.method || init.method === "GET")) return Promise.resolve(Response.json([record]));
     if (path.endsWith("/agents/" + record.agentId) && init.method === "DELETE") return Promise.resolve(Response.json({ deleted: true }));
   });
-  h.button("Fake Agent").click(); await tick();
+  h.root.querySelectorAll("tr").find(row => row.dataset.rowId === record.agentId)!.dispatch("click"); await tick();
   h.button("删除 Agent").click(); await tick();
   expect(h.calls.filter(call => call.init.method === "DELETE")).toHaveLength(0);
   h.button("确认删除").click(); await tick(); await tick();
@@ -145,10 +145,10 @@ test("operator knowledge entry lists names and links to Agent configuration", as
   expect(h.root.textContent).not.toContain("未找到页面");
 });
 
-test("Agent detail resolves knowledge labels instead of showing stored IDs", async () => {
+test("Agent summary pane shows counts and never the stored knowledge IDs", async () => {
   const record = fakeAgent({ knowloomKbs: ["kb_internal"] });
   const h = await operator("#access/agents", path => path.endsWith("/agents") ? Promise.resolve(Response.json([record])) : path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json({ kbs: [{ ref: "kb_internal", source: "self", name: "产品文档" }] })) : undefined);
-  h.button("Fake Agent").click(); await tick(); await tick();
-  expect(h.root.textContent).toContain("产品文档");
+  h.root.querySelectorAll("tr").find(row => row.dataset.rowId === record.agentId)!.dispatch("click"); await tick(); await tick();
+  expect(h.root.textContent).toContain("知识库"); expect(h.root.textContent).toContain("1 个");
   expect(h.root.textContent).not.toContain("kb_internal");
 });

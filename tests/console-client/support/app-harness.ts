@@ -129,12 +129,15 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
     return button(text);
   };
   const input = (id: string, value: string, event = "input") => { const node = byId(id); node.value = value; node.dispatch(event); return node; };
-  // A participant who logs in now lands on Home. Most suites exercise the Agent
-  // configuration area, so by default login() steps onto it by replacing the
-  // landing entry (no extra history entry). Pass "home" to keep the real landing.
-  const login = async (landing: "agents" | "home" = "agents") => {
+  // A participant who logs in now lands on Home. Most suites exercise the Agent editor, so by default login() steps
+  // onto the first Agent's editor by replacing the landing entry (no extra history entry; the Agents list no longer
+  // redirects, this is only the test shortcut). Pass "agents" for the list, or "home" to keep the real landing.
+  const login = async (landing: "editor" | "agents" | "home" = "editor") => {
     input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick();
-    if (landing === "agents" && location.hash === "#home") { history.replaceState(history.state, "", "#agents"); window.dispatch("popstate"); await tick(); }
+    if (landing !== "home" && location.hash === "#home") {
+      const target = landing === "editor" && agents.length ? "#agents/" + encodeURIComponent(agents[0]!.agentId) + "/edit" : "#agents";
+      history.replaceState(history.state, "", target); window.dispatch("popstate"); await tick();
+    }
   };
   return { root, document, window, location, history, calls, store, byId, button, menuButton, input, login };
 }
