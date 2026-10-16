@@ -245,6 +245,12 @@ export type McpServerConfig = z.output<typeof mcpServerSchema>;
 export type McpServerInput = z.input<typeof mcpServerSchema>;
 
 export const MAX_SKILL_ROOTS = 16;
+/** Hosts a Skill link (git, archive, raw SKILL.md) may point at; operator-configured, platform scope. */
+export const DEFAULT_SKILL_SOURCE_HOSTS: readonly string[] = ["github.com", "gitlab.com", "code.alibaba-inc.com"];
+export const MAX_SKILL_SOURCE_HOSTS = 32;
+const skillSourceHostSchema = z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u, "skill source hosts are lowercase hostnames");
+const skillSourceHostsSchema = z.array(skillSourceHostSchema).max(MAX_SKILL_SOURCE_HOSTS)
+  .refine((items) => new Set(items).size === items.length, "skill source hosts must be unique");
 
 const skillRootSchema = z
   .object({
@@ -320,6 +326,8 @@ const settingsSchema = z
       .default([])
       .refine((items) => new Set(items.map((item) => item.id)).size === items.length, "skill root ids must be unique")
       .refine((items) => new Set(items.map((item) => item.path)).size === items.length, "skill root paths must be unique"),
+    /** Platform whitelist of hosts Skill links may use (git, archive, raw SKILL.md, redirects). Workers receive the platform value. */
+    skillSourceHosts: skillSourceHostsSchema.default([...DEFAULT_SKILL_SOURCE_HOSTS]),
     /**
      * Admission policy of channel (DingTalk) private tasks: the account user ids allowed to start tasks from a chat.
      * Legacy accounts without a database permission use this list. New accounts have transactional default grants. Lowercase UUIDs.
@@ -410,6 +418,7 @@ export function writeSettings(
     localExecution?: "allowed" | "disabled" | undefined;
     channelTaskAccess?: "allowlist" | "bound_users" | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
+    skillSourceHosts?: string[] | undefined;
     /** Partial: only the named limit changes. */
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   },
@@ -481,6 +490,9 @@ export function writeSettings(
     const roots = z.array(skillRootSchema).max(MAX_SKILL_ROOTS).parse(patch.skillRoots);
     assertSkillRoots(paths.root, roots, options);
     next.skillRoots = roots;
+  }
+  if (patch.skillSourceHosts !== undefined) {
+    next.skillSourceHosts = skillSourceHostsSchema.parse(patch.skillSourceHosts.map((host) => host.trim().toLowerCase()));
   }
   next.knowledgeSources = knowledgeSourcesOf(next.mcpServers);
   const validated = settingsSchema.parse(next);

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { resolvePaths } from "../config/paths.ts";
+import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "./agent-skill-source.ts";
 import type { AgentSkillSourceResolver } from "./agent-skill-manager.ts";
 import { importLibraryLink, installLibrarySource, type SkillImportResult } from "./skill-library-import.ts";
@@ -36,6 +37,7 @@ class HttpError extends Error {
 
 const STATUS: Record<string, number> = {
   skill_invalid: 400, skill_exists: 409, skill_source_denied: 403, skill_archive_invalid: 400, skill_not_found: 404,
+  skill_link_invalid: 400, skill_ref_not_found: 404, skill_link_not_skill_md: 400, skill_source_unreachable: 502,
 };
 
 function failure(error: unknown): Response {
@@ -173,7 +175,7 @@ export function createSkillLibraryHandler(options: SkillLibraryHttpOptions): (re
         try { body = await readAccountJson(request, 8192); } catch (error) { if (error instanceof AccountHttpError) throw error; throw new HttpError(400, "invalid_request", "无法读取 JSON 请求。"); }
         const parsed = z.object({ source: z.string().min(1).max(4096), ref: z.string().min(1).max(256).optional(), subdirectory: z.string().min(1).max(1024).optional(), force: z.boolean().optional() }).strict().safeParse(body);
         if (!parsed.success) throw new HttpError(400, "skill_invalid", "请填写有效的仓库或压缩包链接。");
-        const resolver = options.sourceResolver ?? createAgentSkillSourceResolver(resolvePaths(root), { allowCollection: true });
+        const resolver = options.sourceResolver ?? createAgentSkillSourceResolver(resolvePaths(root), { allowCollection: true, allowedHosts: () => effectiveSkillSourceHosts(resolvePaths(root)) });
         try {
           const result = await importLibraryLink(library, resolver, parsed.data, { actor, signal: request.signal });
           return importResponse(owner, result);

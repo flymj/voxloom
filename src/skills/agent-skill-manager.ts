@@ -27,7 +27,7 @@ export interface HostSkillManagementContext {
 }
 
 export interface AgentSkillSourceProvenance {
-  kind: "local" | "git" | "archive";
+  kind: "local" | "git" | "archive" | "raw";
   source: string;
   ref?: string;
   commit?: string;
@@ -47,8 +47,14 @@ export interface AgentSkillSourceResolver {
     source: string;
     subdirectory?: string;
     ref?: string;
+    /** Single-file raw URL to import when the Git form of a raw link cannot be cloned. */
+    fallbackSkillMd?: string;
     signal: AbortSignal;
   }): Promise<ResolvedAgentSkillSource>;
+  /** Hosts a link may use; absent means no host policy (tests and local-only resolvers). */
+  allowedHosts?: () => readonly string[];
+  /** Branch and tag names of a remote repository, for tree and blob links. */
+  listRemoteRefs?: (repoUrl: string, signal?: AbortSignal) => Promise<string[]>;
 }
 
 export interface AgentSkillManagerServiceOptions {
@@ -141,6 +147,7 @@ function sourceLabel(provenance: AgentSkillSourceProvenance): string {
     return revision === undefined ? `git:${provenance.source}` : `git:${provenance.source}@${revision}`;
   }
   if (provenance.kind === "archive") return `archive:${provenance.source}#sha256=${provenance.sha256 ?? ""}`;
+  if (provenance.kind === "raw") return `raw:${provenance.source}#sha256=${provenance.sha256 ?? ""}`;
   return `local:${provenance.source}`;
 }
 

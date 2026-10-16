@@ -67,6 +67,7 @@ import {
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
+import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { AgentSkillCatalogAdmin, type AgentSkillApplyInput, type AgentSkillApplyResult } from "../skills/skill-catalog-admin.ts";
 import type { SkillCatalogBrowseResult, SkillCatalogRoot, SkillCatalogScanResult } from "../skills/skill-catalog.ts";
@@ -984,7 +985,7 @@ export class AdminService {
   /** Host Skill management for this tenant's own Agents (worker route for personal runs). */
   hostSkillManager(): AgentSkillManagerService {
     return this.#hostSkillManager ??= new AgentSkillManagerService({
-      paths: this.#requirePaths(), registry: this.#registry, sourceResolver: createAgentSkillSourceResolver(this.#requirePaths()),
+      paths: this.#requirePaths(), registry: this.#registry, sourceResolver: createAgentSkillSourceResolver(this.#requirePaths(), { allowedHosts: () => effectiveSkillSourceHosts(this.#requirePaths()) }),
     });
   }
   #hostSkillManager: AgentSkillManagerService | null = null;
@@ -2858,6 +2859,7 @@ export class AdminService {
     /** Agent workspace writes without an OS sandbox; callers confirm the risk first (CLI --ack / Console dialog). */
     workspaceWriteWithoutSandbox?: boolean | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
+    skillSourceHosts?: string[] | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
   }): VoxLoomSettings {
     const next = writeSettings(this.#requirePaths(), patch, { accountWorker: this.#skillCatalogAccountWorker });

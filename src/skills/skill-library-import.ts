@@ -3,7 +3,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } fr
 import { join, relative } from "node:path";
 import type { AgentSkillSourceResolver } from "./agent-skill-manager.ts";
 import { extractSkillArchive, SkillArchiveError } from "./skill-archive.ts";
-import { normalizeSkillLink } from "./skill-link.ts";
+import { createRemoteRefLister } from "./agent-skill-source.ts";
+import { resolveSkillLink } from "./skill-link.ts";
 import { SkillLibrary, SkillLibraryError, type SkillLibraryEntry, type SkillLibrarySource } from "./skill-library.ts";
 
 export interface SkillImportResult { entries: SkillLibraryEntry[]; failures: { name: string; message: string; code?: string }[] }
@@ -56,13 +57,16 @@ export async function installLibrarySource(library: SkillLibrary, source: SkillL
     return result;
   } finally { if (temporary) rmSync(temporary, { recursive: true, force: true }); }
 }
-export async function importLibraryLink(library: SkillLibrary, resolver: AgentSkillSourceResolver, args: { source: string; ref?: string | undefined; subdirectory?: string | undefined; force?: boolean | undefined; subjectId?: string }, options: InstallOptions & { signal: AbortSignal }): Promise<SkillImportResult> {
-  let link: ReturnType<typeof normalizeSkillLink>;
-  try { link = normalizeSkillLink({ source: args.source, ...(args.ref !== undefined ? { ref: args.ref } : {}), ...(args.subdirectory !== undefined ? { subdirectory: args.subdirectory } : {}) }); } catch (error) { throw new SkillLibraryError("skill_invalid", error instanceof Error ? error.message : String(error)); }
-  const resolved = await resolver.resolve({ ...link, subjectId: args.subjectId ?? randomUUID(), signal: options.signal });
+export async function importLibraryLink(library: SkillLibrary, resolver: AgentSkillSourceResolver, args: { source: string; ref?: string | undefined; subdirectory?: string | undefined; force?: boolean | undefined; subjectId?: string }, options: InstallOptions & { signal: AbortSignal; allowedHosts?: readonly string[] | undefined; listRemoteRefs?: ((repoUrl: string, signal?: AbortSignal) => Promise<string[]>) | undefined }): Promise<SkillImportResult> {
+  const lister = options.listRemoteRefs ?? resolver.listRemoteRefs ?? createRemoteRefLister();
+  const link = await resolveSkillLink(args, { allowedHosts: options.allowedHosts ?? resolver.allowedHosts?.(), listRemoteRefs: repo => lister(repo, options.signal) });
+  const request = link.kind === "git"
+    ? { source: link.repo, ...(link.ref ? { ref: link.ref } : {}), ...(link.subdirectory ? { subdirectory: link.subdirectory } : {}), ...(link.fallbackSkillMd ? { fallbackSkillMd: link.fallbackSkillMd } : {}) }
+    : { source: link.url, ...(link.kind === "archive" && args.subdirectory ? { subdirectory: args.subdirectory } : {}) };
+  const resolved = await resolver.resolve({ ...request, subjectId: args.subjectId ?? randomUUID(), signal: options.signal });
   try {
     const provenance = resolved.provenance;
-    const origin = provenance.kind === "git" ? `git:${provenance.source}@${provenance.commit}` : provenance.kind === "archive" ? `archive:${provenance.source}#sha256=${provenance.sha256}` : provenance.source;
+    const origin = provenance.kind === "git" ? `git:${provenance.source}@${provenance.commit}` : provenance.kind === "archive" ? `archive:${provenance.source}#sha256=${provenance.sha256}` : provenance.kind === "raw" ? `raw:${provenance.source}#sha256=${provenance.sha256}` : provenance.source;
     return await installLibrarySource(library, { kind: "path", path: resolved.path }, { ...options, force: args.force ?? false, origin, beforeInstall: () => { options.signal.throwIfAborted(); options.beforeInstall?.(); } });
   } finally { await resolved.cleanup?.(); }
 }

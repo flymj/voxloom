@@ -131,13 +131,13 @@ test("forget during a shared archive download fences the library write", async (
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-    if (String(url) !== "https://example.com/shared.zip") return originalFetch(url, init);
+    if (String(url) !== "https://github.com/org/shared/archive/main.zip") return originalFetch(url, init);
     started.resolve(); await release.promise;
     const { buildZip } = await import("./helpers/archive-builders.ts");
     return new Response(buildZip([{ name: "SKILL.md", data: "---\nname: group-installed\ndescription: Group skill\n---\nInstructions\n" }]));
   }) as typeof fetch;
   cleanups.push(() => { globalThis.fetch = originalFetch; });
-  const script = new llmGateway.ScriptedCorpusGateway([tool("host_skills.install", { source: "https://example.com/shared.zip" }, "download"),
+  const script = new llmGateway.ScriptedCorpusGateway([tool("host_skills.install", { source: "https://github.com/org/shared/archive/main.zip" }, "download"),
     [{ kind: "model.content.delta", payload: { delta: "refused" } }, { kind: "model.stop", payload: { reason: "stop" } }]]);
   const host = await RuntimeHost.start({ paths: f.paths, sessionStore: f.registry, modelGateway: script }); cleanups.push(() => host.close());
   const running = host.run({ correlationId: "forget-root", sessionScopeId: "forget-scope", workspaceId: f.installation.workspaceId,

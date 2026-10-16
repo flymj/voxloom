@@ -17,7 +17,7 @@ function fixture(worker = false) {
   const root = join(base, 'data'); mkdirSync(root); const source = join(base, 'source'); mkdirSync(source);
   for (const name of ['alpha', 'beta']) { mkdirSync(join(source, name)); writeFileSync(join(source, name, 'SKILL.md'), SKILL_MD(name)); }
   const calls: any[] = []; let cleaned = 0;
-  const sourceResolver = { resolve: async (input: any) => { calls.push(input); return { path: source, provenance: { kind: 'git' as const, source: input.source, commit: 'a'.repeat(40) }, cleanup: () => { cleaned++; } }; } };
+  const sourceResolver = { listRemoteRefs: async () => ['main', 'release/1.2'], resolve: async (input: any) => { calls.push(input); return { path: source, provenance: { kind: 'git' as const, source: input.source, commit: 'a'.repeat(40) }, cleanup: () => { cleaned++; } }; } };
   const handler = createSkillLibraryHandler(worker ? { kind: 'worker', root, accountId: 'alice', sourceResolver } : { kind: 'root', paths: resolvePaths(root), accountExists: () => false, sourceResolver });
   const post = (body: unknown, query = '') => handler(new Request(endpoint + '/import' + query, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }));
   return { root, source, calls, handler, post, cleaned: () => cleaned };
@@ -40,7 +40,8 @@ test('imports a repository tree link with its branch and subdirectory', async ()
 test('ordinary accounts cannot select another owner and local/private sources never reach the resolver', async () => {
   const f = fixture(true);
   expect((await f.post({ source: 'https://code.alibaba-inc.com/ai-committee/skills/' }, '?owner=account:bob'))!.status).toBe(403);
-  for (const source of ['/etc/passwd', 'file:///etc/passwd', 'http://localhost/a.zip', 'https://user:secret@host/repo']) expect((await f.post({ source }))!.status).toBe(400);
+  expect((await f.post({ source: '/etc/passwd' }))!.status).toBe(400);
+  for (const source of ['file:///etc/passwd', 'http://localhost/a.zip', 'https://user:secret@host/repo']) expect((await f.post({ source }))!.status).toBe(403);
   expect(f.calls).toEqual([]);
 });
 test('collection archives upload through the same endpoint as single skill archives', async () => {

@@ -32,6 +32,7 @@ import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../ski
 import { materializeExtraSkillScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
 import { mergeDefaultProviderScope } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
+import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
 import { RobotPushBroker, robotPushInstruction } from "../notify/robot-push-broker.ts";
 import { RoutineBroker, routineInstruction } from "../automation/routine-broker.ts";
@@ -819,7 +820,7 @@ export class RuntimeHost implements CodingRuntimePort {
       };
       const agentSkillManager = options.sessionStore instanceof Registry
         ? new AgentSkillManagerService({ paths: options.paths, registry: options.sessionStore,
-          sourceResolver: createAgentSkillSourceResolver(options.paths) })
+          sourceResolver: createAgentSkillSourceResolver(options.paths, { allowedHosts: () => effectiveSkillSourceHosts(options.paths) }) })
         : null;
       let host: RuntimeHost;
       if (agentSkillManager !== null) runtimeOptions.hostSkillManagement = {

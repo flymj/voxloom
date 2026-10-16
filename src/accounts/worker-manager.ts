@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { ACCOUNT_INTEGRATION_ENVIRONMENT, accountIntegrationDigest } from "../config/account-integrations.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { SHARED_SKILL_ROOTS_ENV } from "../config/skill-roots.ts";
+import { SHARED_SKILL_ROOTS_ENV, SKILL_SOURCE_HOSTS_ENV } from "../config/skill-roots.ts";
 import { LOCAL_EXECUTION_ENV, resolveLocalExecution } from "../config/local-execution.ts";
 import {
   accountProvisionsDigest,
@@ -19,7 +19,7 @@ import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts"
 import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
 import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
-import { platformSharedSkillRoots, sharedSkillRootsSnapshot } from "./shared-skill-roots.ts";
+import { platformSharedSkillRoots, platformSkillSourceHosts, sharedSkillConfigSnapshot, sharedSkillRootsSnapshot } from "./shared-skill-roots.ts";
 import {
   accountSandboxEnabled,
   accountWorkerCommand,
@@ -387,8 +387,8 @@ export class AccountWorkerManager implements AccountWorkerPool {
         });
       }
       const sharedSkillRoots = platformSharedSkillRoots(this.#paths.root);
-      const environment = accountWorkerEnvironment(layout, { sharedSkillRoots });
-      worker.sharedSkillRoots = environment[SHARED_SKILL_ROOTS_ENV]!;
+      const environment = accountWorkerEnvironment(layout, { sharedSkillRoots, skillSourceHosts: platformSkillSourceHosts(this.#paths.root) });
+      worker.sharedSkillRoots = sharedSkillConfigSnapshot(environment[SHARED_SKILL_ROOTS_ENV]!, environment[SKILL_SOURCE_HOSTS_ENV]!);
       if (worker.sharedSkillRoots !== sharedSkillRootsSnapshot(this.#paths.root)) {
         void this.#reconfigure(worker);
         return;

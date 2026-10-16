@@ -16,6 +16,8 @@ export interface SkillRootValidationOptions {
 
 /** The parent propagates only its explicitly approved directories, never its complete settings. */
 export const SHARED_SKILL_ROOTS_ENV = "VOXLOOM_SHARED_SKILL_ROOTS";
+/** Same channel for the platform Skill link host whitelist (a JSON string array). */
+export const SKILL_SOURCE_HOSTS_ENV = "VOXLOOM_SKILL_SOURCE_HOSTS";
 
 /** Read the trusted parent snapshot. Malformed or no-longer-safe grants fail closed. */
 export function readSharedSkillRoots(): SkillRootEntry[] {

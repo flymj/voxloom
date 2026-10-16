@@ -22,7 +22,8 @@ import {
 import { extractSkillArchive, SkillArchiveError } from "./skill-archive.ts";
 
 export type SkillLibraryErrorCode =
-  | "skill_invalid" | "skill_exists" | "skill_source_denied" | "skill_archive_invalid" | "skill_not_found";
+  | "skill_invalid" | "skill_exists" | "skill_source_denied" | "skill_archive_invalid" | "skill_not_found"
+  | "skill_link_invalid" | "skill_ref_not_found" | "skill_link_not_skill_md" | "skill_source_unreachable";
 
 export class SkillLibraryError extends Error {
   constructor(readonly code: SkillLibraryErrorCode, message: string) {

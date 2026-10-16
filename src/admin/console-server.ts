@@ -76,6 +76,7 @@ import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.t
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { readSettings } from "../config/settings.ts";
+import { readSharedSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { readSharedSkillRoots, SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
 import { browseSkillRootDirectories, parseSkillRootBrowseQuery, SkillRootBrowseError } from "../skills/skill-root-browser.ts";
 import { createDwsProviderRuntime } from "../accounts/personal-tools/provider-runtime.ts";
@@ -309,6 +310,8 @@ const settingsPatchSchema = z.object({
     label: z.string().trim().min(1).max(60),
     path: z.string().min(1).max(1_024),
   }).strict()).max(16).optional(),
+  // Operator-only platform whitelist of Skill link hosts (normalized and validated by writeSettings).
+  skillSourceHosts: z.array(z.string().max(253)).max(32).optional(),
 }).strict();
 const integrationsPatchSchema = z.object({
   qcaEndpoint: z.string().trim().max(2_000).optional(),
@@ -1923,13 +1926,13 @@ async function routeRequest(
   if (request.method === "GET" && path === "/api/admin/v1/settings") {
     const settings = admin.settings();
     // Live validation result per configured Skill root, so the settings page can flag roots that went stale.
-    return jsonResponse(200, { ...settings, workspaceSandbox: workspaceSandboxState(), ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
+    return jsonResponse(200, { ...settings, ...(accountWorker ? { skillSourceHosts: readSharedSkillSourceHosts() } : {}), workspaceSandbox: workspaceSandboxState(), ...(accountWorker ? { sharedSkillRoots: readSharedSkillRoots() } : {}), skillRootStatus: settings.skillRoots.map((root) => ({
       id: root.id, ...(() => { const code = skillRootFailure(dataRoot, root.path, { accountWorker, sharedRoot: true }); return code === null ? { ok: true } : { ok: false, error: code }; })(),
     })) });
   }
   if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
     const body = await requestBody(request);
-    if (accountWorker && body !== null && typeof body === "object" && Object.hasOwn(body, "skillRoots")) {
+    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts"))) {
       return jsonResponse(403, { code: "operator_required", message: "Skill directory configuration requires operator access." });
     }
     const patch = settingsPatchSchema.parse(body);
