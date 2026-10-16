@@ -66,9 +66,15 @@ export function createExecutionTargetsPage(ctx: FeatureContext): FeaturePage {
   }
   function openEditor(value: TargetRecord | null) {
     if (!live() || busy || editor || stale) return; guard(); original = value; latest = null; blocked = false;
-    editor = profileEditor(value, live, () => { void saveProfile(); }, () => { void closeEditor(); }, () => { void testLogin(); }, () => { void remove(); });
-    editor.mount(node);
-    if (value) editor.message.textContent = loginLabel(value, logins.get(value.targetId));
+    try {
+      editor = profileEditor(value, live, () => { void saveProfile(); }, () => { void closeEditor(); }, () => { void testLogin(); }, () => { void remove(); });
+      editor.mount(node);
+      if (value) editor.message.textContent = loginLabel(value, logins.get(value.targetId));
+      say("");
+    } catch {
+      disposeEditor();
+      say("无法打开机器配置，请重试或刷新页面。");
+    }
     render();
   }
   function disposeEditor() { editor?.dispose(); editor = null; original = null; latest = null; blocked = false; }

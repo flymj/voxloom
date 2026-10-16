@@ -104,8 +104,15 @@ export function parseAssignments(value: unknown, agentId: string): Assignments {
   if (new Set(eligibility.map(item => item.target.targetId)).size !== eligibility.length) return invalid();
   return { bindings, eligibility };
 }
+// Machine identifiers are nonsecret; getRandomValues also works on ordinary HTTP.
+function newMachineId(): string {
+  const crypto = globalThis.crypto;
+  if (typeof crypto?.randomUUID === "function") return `machine-${crypto.randomUUID()}`;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return "machine-" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+}
 export function targetDraft(value?: TargetRecord | null): TargetDraft {
-  return { targetId: value?.targetId ?? `machine-${crypto.randomUUID()}`, displayName: value?.displayName ?? "", host: value?.host ?? "", user: value?.user ?? "", port: String(value?.port ?? 22), defaultCwd: value?.defaultCwd ?? "/", hostKeyPolicy: value?.hostKeyPolicy ?? "accept-new", hostKeyFingerprints: value?.hostKeyFingerprints.join("\n") ?? "", knownHostsAction: "keep", enforcement: value?.enforcement ?? "supervised", pathScopes: value?.pathScopes.join("\n") ?? "", timeoutMs: String(value?.limits.timeoutMs ?? 30000), maxOutputBytes: String(value?.limits.maxOutputBytes ?? 1048576), maxConcurrency: String(value?.limits.maxConcurrency ?? 1), attestationIntervalDays: String(value?.attestationIntervalDays ?? 7), enabled: value?.retiredAt != null ? true : value?.enabled ?? true };
+  return { targetId: value?.targetId ?? newMachineId(), displayName: value?.displayName ?? "", host: value?.host ?? "", user: value?.user ?? "", port: String(value?.port ?? 22), defaultCwd: value?.defaultCwd ?? "/", hostKeyPolicy: value?.hostKeyPolicy ?? "accept-new", hostKeyFingerprints: value?.hostKeyFingerprints.join("\n") ?? "", knownHostsAction: "keep", enforcement: value?.enforcement ?? "supervised", pathScopes: value?.pathScopes.join("\n") ?? "", timeoutMs: String(value?.limits.timeoutMs ?? 30000), maxOutputBytes: String(value?.limits.maxOutputBytes ?? 1048576), maxConcurrency: String(value?.limits.maxConcurrency ?? 1), attestationIntervalDays: String(value?.attestationIntervalDays ?? 7), enabled: value?.retiredAt != null ? true : value?.enabled ?? true };
 }
 export function parseTargetLogin(value: unknown, target: TargetRecord): TargetLogin {
   const login = exact(envelope(value, ["login"]).login, ["targetId", "configVersion", "status", "checkedAt"]);
