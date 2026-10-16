@@ -7,8 +7,9 @@ import {
   GrantActorSchema, GrantAudienceSchema, GrantBindingsSchema, GrantFamilySchema, GrantItemsSchema, GrantPolicySchema, GrantPrincipalSchema,
   defaultPolicy, isCredentialFamily, itemFromParts, itemKey, itemParts, itemsProblem,
   type CapabilityGrant, type GrantActor, type GrantAudience, type GrantBindings, type GrantDraft, type GrantErrorCode, type GrantFamily,
-  type GrantItem, type GrantPatch, type GrantPolicy, type GrantPrincipal, type GrantStatus,
+  type GrantItem, type GrantPatch, type GrantPolicy, type GrantPrincipal, type GrantStatus, type SkillGrantLevels,
 } from "./model.ts";
+import { maxSkillLevel, skillLevelRank, SKILL_LEVEL_LABEL, type SkillAccessLevel } from "../skills/skill-access.ts";
 
 export const GRANT_SCHEMA_VERSION = 1;
 
@@ -41,8 +42,8 @@ export class GrantError extends Error {
   }
 }
 export class GrantConfirmationRequired extends GrantError {
-  readonly details: { preview: string; changes: string[] };
-  constructor(details: { preview: string; changes: string[] }) {
+  readonly details: { preview: string; changes: string[]; required?: string[] };
+  constructor(details: { preview: string; changes: string[]; required?: string[] }) {
     super("confirmation_required", 409, "confirmation_required", { details }); this.name = "GrantConfirmationRequired"; this.details = details;
   }
 }
@@ -50,7 +51,11 @@ export class GrantRevisionConflict extends GrantError {
   constructor(readonly currentRevision: number) { super("grant_revision_conflict", 409, "grant_revision_conflict", { currentRevision }); this.name = "GrantRevisionConflict"; }
 }
 
-export interface GrantAckOptions { acknowledged?: readonly string[] }
+export interface GrantAckOptions {
+  acknowledged?: readonly string[]
+  /** Skill grants: lets the store derive maxLevel and require `grant:skill:write` / `grant:skill:high`. Absent: no level handling. */
+  skillLevels?: SkillGrantLevels | undefined
+}
 export interface GrantAuditRow { auditId: string; grantId: string; action: string; actor: GrantActor; revision: number; detail: Record<string, unknown>; at: number }
 export interface GrantListFilter {
   family?: GrantFamily; status?: GrantStatus;
@@ -88,16 +93,43 @@ function policyLoosenings(before: GrantPolicy, after: GrantPolicy): string[] {
   return out;
 }
 
-function summarizeItems(items: GrantItem[]): string {
+function summarizeItems(items: GrantItem[], levels?: (item: GrantItem) => string): string {
   if (items.some((i) => i.kind === "skill_library")) return "整个 skill 库（包含以后新加入的 skill）";
-  const label = (i: GrantItem) => i.kind === "mcp_tool" ? `${i.serverId}/${i.tool}(${i.access})` : i.kind === "plugin" ? i.pluginId : i.kind === "skill" ? i.name : "";
+  const label = (i: GrantItem) => i.kind === "mcp_tool" ? `${i.serverId}/${i.tool}(${i.access})` : i.kind === "plugin" ? i.pluginId : i.kind === "skill" ? `${i.name}${levels?.(i) ?? ""}` : "";
   const names = items.slice(0, 5).map(label).join("、");
   return `${items.length} 项：${names}${items.length > 5 ? " 等" : ""}`;
 }
 const FAMILY_LABEL: Record<GrantFamily, string> = { mcp: "MCP 工具", plugin: "插件", skill: "Skill" };
-function describeGrant(family: GrantFamily, principal: GrantPrincipal, audience: GrantAudience, items: GrantItem[]): string {
+function describeGrant(family: GrantFamily, principal: GrantPrincipal, audience: GrantAudience, items: GrantItem[], plan?: SkillLevelPlan | null): string {
   const who = principal.kind === "platform" ? "平台" : `账号 ${principal.accountId}`;
-  return `授予类型：${FAMILY_LABEL[family]}；来源：${who}；对象：${audience.kind} ${audience.ref}（宿主 ${audience.hostAccountId}）；内容：${summarizeItems(items)}`;
+  return `授予类型：${FAMILY_LABEL[family]}；来源：${who}；对象：${audience.kind} ${audience.ref}（宿主 ${audience.hostAccountId}）；内容：${summarizeItems(items, plan?.tag)}${plan?.preview ?? ""}`;
+}
+
+interface SkillLevelPlan {
+  maxLevel: SkillAccessLevel; keys: string[]; changes: string[]; preview: string; tag: (item: GrantItem) => string;
+}
+
+/**
+ * Levels of a skill grant. The ceiling (`maxLevel`) is the explicit one if given, else the old one raised to cover the
+ * skills being added; raising it past write / high needs `grant:skill:write` / `grant:skill:high` on top of `grant:skill`.
+ */
+function planSkillLevels(levels: SkillGrantLevels, principal: GrantPrincipal, items: GrantItem[], added: GrantItem[], oldMax: SkillAccessLevel, explicit: SkillAccessLevel | undefined): SkillLevelPlan {
+  const levelOfSkill = (name: string): SkillAccessLevel => levels.levelOf(principal, name) ?? "write";
+  const library = levels.library(principal);
+  const contentOf = (list: GrantItem[]): SkillAccessLevel => maxSkillLevel(...list.map((i) => i.kind === "skill_library" ? library.max : i.kind === "skill" ? levelOfSkill(i.name) : "read"));
+  const maxLevel = explicit ?? maxSkillLevel(oldMax, contentOf(added));
+  const keys = (["write", "high"] as const).filter((l) => skillLevelRank(maxLevel) >= skillLevelRank(l) && skillLevelRank(oldMax) < skillLevelRank(l)).map((l) => `grant:skill:${l}`);
+  const changes: string[] = [];
+  for (const i of added) {
+    const l = i.kind === "skill" ? levelOfSkill(i.name) : i.kind === "skill_library" ? library.max : "read";
+    if (l !== "read") changes.push(`${i.kind === "skill" ? `新增${SKILL_LEVEL_LABEL[l]}级 Skill ${i.name}` : `新增整库共享（含${SKILL_LEVEL_LABEL[l]}级 Skill）`}`);
+  }
+  if (skillLevelRank(maxLevel) > skillLevelRank(oldMax)) changes.push(`最高共享级别提升为${SKILL_LEVEL_LABEL[maxLevel]}`);
+  const tag = (i: GrantItem): string => i.kind === "skill" && levelOfSkill(i.name) !== "read" ? `「${levelOfSkill(i.name) === "high" ? "高风险" : "写"}」` : "";
+  const preview = items.some((i) => i.kind === "skill_library")
+    ? `；库中当前有 ${library.write} 个写、${library.high} 个高风险 Skill；以后加入库的高风险 Skill 需要重新确认；本授予最高共享级别：${SKILL_LEVEL_LABEL[maxLevel]}`
+    : `；本授予最高共享级别：${SKILL_LEVEL_LABEL[maxLevel]}`;
+  return { maxLevel, keys, changes, preview, tag };
 }
 
 export class GrantStore {
@@ -130,9 +162,12 @@ export class GrantStore {
     const policy = parse(GrantPolicySchema, { ...base, ...draft.policy, budgets: draft.policy?.budgets ?? base.budgets }, "policy");
     const bindings = parse(GrantBindingsSchema, draft.bindings ?? {}, "bindings");
     if (!canIssue(actor, { principal, audience })) throw new GrantError("grant_forbidden", 403);
+    const plan = family === "skill" && options.skillLevels !== undefined
+      ? planSkillLevels(options.skillLevels, principal, items, items, "read", draft.policy?.maxLevel) : null;
+    if (plan !== null) policy.maxLevel = plan.maxLevel;
 
     return this.db.transaction(() => {
-      this.requireAck(options, family, describeGrant(family, principal, audience, items), ["新建授予"]);
+      this.requireAck(options, family, describeGrant(family, principal, audience, items, plan), ["新建授予", ...(plan?.changes ?? [])], plan?.keys);
       if (isCredentialFamily(family)) {
         const other = this.db.query(`SELECT grant_id FROM grants WHERE audience_kind=? AND audience_host_account_id=? AND audience_ref=? AND status<>'revoked' AND family<>'skill' AND family<>? LIMIT 1`)
           .get(audience.kind, audience.hostAccountId, audience.ref, family);
@@ -172,13 +207,20 @@ export class GrantStore {
         else if (old.kind === "mcp_tool" && i.kind === "mcp_tool" && old.access === "read" && i.access === "write") changes.push(`升级为写权限 ${summarizeItems([i])}`);
       }
       changes.push(...policyLoosenings(grant.policy, policy));
-      this.requireAck(options, grant.family, describeGrant(grant.family, grant.principal, grant.audience, items), changes);
+      const added = items.filter((i) => !oldKeys.has(itemKey(i)));
+      const plan = grant.family === "skill" && options.skillLevels !== undefined
+        ? planSkillLevels(options.skillLevels, grant.principal, items, added, grant.policy.maxLevel ?? "write", patch.policy?.maxLevel) : null;
+      if (plan !== null) {
+        policy.maxLevel = plan.maxLevel;
+        for (const c of plan.changes) if (!changes.includes(c)) changes.push(c);
+      }
+      this.requireAck(options, grant.family, describeGrant(grant.family, grant.principal, grant.audience, items, plan), changes, plan?.keys);
 
       const at = this.now(), revision = grant.revision + 1;
       this.db.query(`UPDATE grants SET revision=?, policy_json=?, bindings_json=?, updated_at=? WHERE grant_id=?`)
         .run(revision, JSON.stringify(policy), JSON.stringify(bindings), at, grantId);
       if (patch.items !== undefined) { this.db.query(`DELETE FROM grant_items WHERE grant_id=?`).run(grantId); this.writeItems(grantId, items); }
-      this.audit_(grantId, "updated", actor, revision, { items: items.length, expanded: changes.length > 0, changes }, at);
+      this.audit_(grantId, "updated", actor, revision, { items: items.length, expanded: changes.length > 0, changes, ...(policy.maxLevel === undefined ? {} : { maxLevel: policy.maxLevel }) }, at);
       return this.must(grantId);
     }).immediate();
   }
@@ -255,9 +297,12 @@ export class GrantStore {
     return grant;
   }
 
-  private requireAck(options: GrantAckOptions, family: GrantFamily, preview: string, changes: string[]): void {
+  private requireAck(options: GrantAckOptions, family: GrantFamily, preview: string, changes: string[], levelKeys: readonly string[] = []): void {
     if (changes.length === 0) return;
-    if (!options.acknowledged?.includes(`grant:${family}`)) throw new GrantConfirmationRequired({ preview, changes });
+    const required = [`grant:${family}`, ...levelKeys];
+    if (required.some((key) => !options.acknowledged?.includes(key))) {
+      throw new GrantConfirmationRequired({ preview, changes, ...(levelKeys.length === 0 ? {} : { required }) });
+    }
   }
 
   private must(grantId: string): CapabilityGrant {

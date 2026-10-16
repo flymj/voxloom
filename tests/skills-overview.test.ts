@@ -77,8 +77,8 @@ test("overview: library, per-agent installs and enablement, effective set with s
   expect(body.library[0].digest).toMatch(/^[0-9a-f]{64}$/u);
   const research = body.agents.find((a: any) => a.agentId === f.agent.agentId);
   expect(research.installed).toEqual([
-    { name: "ci", digest: f.agentCi.digest, description: "agent version of ci", enabled: true },
-    expect.objectContaining({ name: "private-note", enabled: false }),
+    { name: "ci", digest: f.agentCi.digest, description: "agent version of ci", enabled: true, level: "write", access: expect.objectContaining({ effective: "write", declared: null, override: null }) },
+    expect.objectContaining({ name: "private-note", enabled: false, level: "write" }),
   ]);
   expect(body.agents.find((a: any) => a.agentId === f.idle.agentId).installed).toEqual([]);
 
@@ -88,7 +88,9 @@ test("overview: library, per-agent installs and enablement, effective set with s
   expect(origin("deploy")).toBe("account_library");
   expect(origin("private-note")).toBeUndefined();
   expect(origin(builtinSkillIndex()[0]!.name)).toBe("builtin");
-  expect(effective.visible.every((v: any) => v.level === null)).toBe(true);
+  expect(effective.visible.filter((v: any) => v.origin === "builtin").every((v: any) => v.level === null)).toBe(true);
+  expect(effective.visible.filter((v: any) => v.origin !== "builtin").every((v: any) => v.level === "write")).toBe(true);
+  expect(body.library.every((e: any) => e.level === "write" && e.access.effective === "write")).toBe(true);
   expect(effective.shadowed).toEqual([{ name: "ci", origin: "account_library", by: "agent" }]);
   const idleSet = body.effective.find((e: any) => e.agentId === f.idle.agentId);
   expect(idleSet.visible.filter((v: any) => v.origin === "account_library").map((v: any) => v.name)).toEqual(["ci", "deploy"]);
@@ -144,4 +146,24 @@ test("worker scope cannot read grants or other accounts: sharedUnavailable, agen
   expect(overview.status).toBe(200);
   expect(overview.body).toMatchObject({ owner: "account:alice", library: [], shared: [], sharedUnavailable: true, agentsUnavailable: true, agents: [], effective: [] });
   expect((await f.call("/overview?owner=account:bob")).status).toBe(403);
+});
+
+test("PUT /agents/:id/skills/:name/access overrides an Agent skill's level; lowering needs the acknowledgement; the overview shows it", async () => {
+  const f = await setup();
+  const path = `/agents/${f.agent.agentId}/skills/ci/access`;
+  const refused = await f.call(path, "PUT", { override: "read" });
+  expect(refused.status).toBe(409);
+  expect(refused.body).toMatchObject({ code: "confirmation_required", details: { required: ["skill_level:ci"] } });
+  const lowered = await f.call(path, "PUT", { override: "read", acknowledged: ["skill_level:ci"] });
+  expect(lowered.status).toBe(200);
+  expect(lowered.body.skill).toMatchObject({ name: "ci", level: "read", access: { override: "read", declared: null, effective: "read" } });
+  expect(lowered.text).not.toMatch(ABSOLUTE);
+  const listing = await f.call(`/agents/${f.agent.agentId}/skills`);
+  expect(listing.body.skills.find((s: any) => s.name === "ci").level).toBe("read");
+  const overview = (await f.call("/skill-library/overview")).body;
+  const agent = overview.agents.find((a: any) => a.agentId === f.agent.agentId);
+  expect(agent.installed.find((s: any) => s.name === "ci")).toMatchObject({ level: "read", access: { override: "read" } });
+  expect(overview.effective.find((e: any) => e.agentId === f.agent.agentId).visible.find((v: any) => v.name === "ci").level).toBe("read");
+  expect((await f.call(path, "PUT", { override: null })).body.skill.level).toBe("write");
+  expect((await f.call(`/agents/${f.agent.agentId}/skills/missing/access`, "PUT", { override: "high" })).status).toBeGreaterThanOrEqual(400);
 });

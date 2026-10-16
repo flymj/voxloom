@@ -98,3 +98,49 @@ test("materialize resolves snapshot roots strictly and skips unreachable owners"
   expect(warnings).toHaveLength(1);
   expect(() => materializeExtraSkillScope({ refs: [{ ...ref, digest: "stale" }] }, { dataRootOf: () => data })).toThrow(/changed since/);
 });
+
+const lvl = (name: string, level: "read" | "write" | "high"): LibraryEntryInfo => ({ ...entry(name), level });
+const withMax = (g: CapabilityGrant, maxLevel?: "read" | "write" | "high"): CapabilityGrant => maxLevel === undefined ? g : { ...g, policy: { ...g.policy, maxLevel } };
+const leveled: Record<string, LibraryEntryInfo[]> = { [X]: [lvl("r-skill", "read"), lvl("w-skill", "write"), lvl("h-skill", "high"), entry("unknown-level")] };
+const leveledLib = (o: SkillOwner) => o.kind === "account" ? leveled[o.accountId] ?? [] : [];
+const groupOf = (grants: CapabilityGrant[]) => resolveRunSkillScope({ agentSkills: [], builtinNames: [], ownerLibrary: null, libraryOf: leveledLib, groupGrants: grants });
+const XA: SkillOwner = { kind: "account", accountId: X };
+
+test("refs carry the level; the awareness marks write and high skills; loadedLevels lists them", () => {
+  const r = resolveRunSkillScope({
+    agentSkills: [], builtinNames: [], libraryOf: leveledLib, groupGrants: [withMax(grant(XA, [{ kind: "skill_library", all: true }]), "high")],
+    ownerLibrary: { owner: { kind: "platform" }, entries: [lvl("own-r", "read"), lvl("own-h", "high")] },
+  });
+  expect(r.extraSkillScope!.refs.map(x => [x.name, x.level])).toEqual([
+    ["own-h", "high"], ["own-r", "read"], ["h-skill", "high"], ["r-skill", "read"], ["unknown-level", undefined], ["w-skill", "write"]]);
+  expect(r.awareness).toContain("账号级库：own-h[高]、own-r");
+  expect(r.awareness).toContain("群共享：h-skill[高]、r-skill、unknown-level、w-skill[写]");
+  expect(r.awareness).toContain("[写] 表示");
+  expect(r.loadedLevels).toEqual([
+    { name: "own-h", level: "high", origin: "account_library" }, { name: "h-skill", level: "high", origin: "group_grant" }, { name: "w-skill", level: "write", origin: "group_grant" }]);
+  const onlyRead = resolveRunSkillScope({ agentSkills: [], builtinNames: [], libraryOf: leveledLib, groupGrants: [], ownerLibrary: { owner: { kind: "platform" }, entries: [lvl("a", "read")] } });
+  expect(onlyRead.loadedLevels).toEqual([]);
+  expect(onlyRead.awareness).not.toContain("[写] 表示");
+});
+
+test("maxLevel filters a library grant and an items grant alike; a grant without maxLevel keeps up to write", () => {
+  const all = [{ kind: "skill_library", all: true } as const];
+  const names = (gs: CapabilityGrant[]) => groupOf(gs).extraSkillScope?.refs.map(r => r.name).sort();
+  expect(names([withMax(grant(XA, [...all]), "read")])).toEqual(["r-skill"]);
+  expect(names([withMax(grant(XA, [...all]), "write")])).toEqual(["r-skill", "unknown-level", "w-skill"]);
+  expect(names([withMax(grant(XA, [...all]), "high")])).toEqual(["h-skill", "r-skill", "unknown-level", "w-skill"]);
+  expect(names([grant(XA, [...all])])).toEqual(["r-skill", "unknown-level", "w-skill"]);
+  const items: GrantItem[] = [{ kind: "skill", name: "r-skill" }, { kind: "skill", name: "h-skill" }];
+  expect(names([withMax(grant(XA, items), "write")])).toEqual(["r-skill"]);
+  expect(names([withMax(grant(XA, items), "high")])).toEqual(["h-skill", "r-skill"]);
+  // a skill above the ceiling is not "shadowed", it is simply not shared
+  expect(groupOf([withMax(grant(XA, [...all]), "read")]).shadowed).toEqual([]);
+});
+
+test("libraryEntriesAt reports the effective level", () => {
+  const data = tmp("vox-lib-");
+  const src = join(tmp("vox-src-"), "reader"); mkdirSync(src);
+  writeFileSync(join(src, "SKILL.md"), "---\nname: reader\ndescription: d\nvoxloom-access: read\n---\nb\n");
+  SkillLibrary.open(data).install({ kind: "path", path: src }, { actor: "t" });
+  expect(libraryEntriesAt(data)).toEqual([expect.objectContaining({ name: "reader", level: "read" })]);
+});

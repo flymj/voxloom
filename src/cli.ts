@@ -41,7 +41,7 @@ import {
   redact,
 } from "./secrets/credential-store.ts";
 import { Registry } from "./storage/registry.ts";
-import { GrantAdminService, GrantRequestError } from "./grants/http.ts";
+import { GrantAdminService, GrantRequestError, skillGrantLevelsAt } from "./grants/http.ts";
 import type { CapabilityGrant } from "./grants/model.ts";
 import { GrantConfirmationRequired, GrantError, GrantStore, type GrantRevisionConflict } from "./grants/store.ts";
 import type { InstallationBindingOptions } from "./storage/registry.ts";
@@ -2194,7 +2194,7 @@ async function sharedSkillsCommand(service: GrantAdminService, args: readonly st
     const names = skills === undefined ? [] : [...new Set(skills.split(",").map((name) => name.trim()).filter((name) => name !== ""))];
     if (skills !== undefined && names.length === 0) throw new Error("--skills needs at least one skill name");
     const items = skills === undefined ? [{ kind: "skill_library", all: true }] : names.map((name) => ({ kind: "skill", name }));
-    const acknowledged = options.flags.has("--ack") ? ["grant:skill"] : [];
+    const acknowledged = options.flags.has("--ack") ? ["grant:skill", "grant:skill:write", "grant:skill:high"] : [];
     const grant = existing === undefined
       ? service.create({ family: "skill", principal, audience: `installation:${installation}`, items, acknowledged })
       : service.update(existing.grantId, { items }, existing.revision, acknowledged);
@@ -3247,7 +3247,7 @@ export async function runCli(
       }
       if (command === "installation" && args[0] === "shared-skills") {
         const grants = GrantStore.open(invocation.paths.root);
-        try { return await sharedSkillsCommand(new GrantAdminService(grants, registry), args.slice(1), invocation.json); } finally { grants.close(); }
+        try { return await sharedSkillsCommand(new GrantAdminService(grants, registry, skillGrantLevelsAt(invocation.paths.root)), args.slice(1), invocation.json); } finally { grants.close(); }
       }
       if (command === "installation") {
         return await installationCommand(admin, args, invocation.json);
@@ -3257,7 +3257,7 @@ export async function runCli(
       }
       if (command === "grant") {
         const grants = GrantStore.open(invocation.paths.root);
-        try { return await grantCommand(new GrantAdminService(grants, registry), args, invocation.json); } finally { grants.close(); }
+        try { return await grantCommand(new GrantAdminService(grants, registry, skillGrantLevelsAt(invocation.paths.root)), args, invocation.json); } finally { grants.close(); }
       }
       if (command === "mcp") return await (await import("./mcp/cli.ts")).mcpCommand(invocation.paths, credentials, args, invocation.json);
       if (command === "knowledge" && args[0] === "source") {

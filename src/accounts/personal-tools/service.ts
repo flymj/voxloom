@@ -1391,7 +1391,7 @@ export class PersonalToolsService implements PersonalHttpService {
         finally { registry?.close(); }
         input = { ...input, webAccessEnabled: channelWeb };
       }
-      input = this.#withSharedSkills(input, request, options?.installation, tracked.authority);
+      input = this.#withSharedSkills(input, request, options?.installation, tracked.authority, tracked);
       const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
       if (group !== null && options?.installation?.installationId === group.installationId && options.installation.hostAccountId === group.hostAccountId) {
         const grants = this.#skillSharing?.grants?.forRun(tracked.authority, group, "skill") ?? [];
@@ -1421,7 +1421,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * library is always visible; grants only for a task from a platform group installation. The same scope is frozen for executor
    * runs; there the executor fetches the packages through the link (`skills.fetch`, see {@link #executorSkillPackages}).
    */
-  #withSharedSkills(input: GenericRunInput, request: PersonalAdmittedRequest, installation: { installationId: string; hostAccountId: string } | undefined, authority: RunAuthority): GenericRunInput {
+  #withSharedSkills(input: GenericRunInput, request: PersonalAdmittedRequest, installation: { installationId: string; hostAccountId: string } | undefined, authority: RunAuthority, ids?: TraceIds): GenericRunInput {
     const sharing = this.#skillSharing;
     const platformPaths = this.#execution!.paths;
     const ownerId = request.agent.ownerAccountId;
@@ -1441,6 +1441,11 @@ export class PersonalToolsService implements PersonalHttpService {
       ownerLibrary: sharing === undefined ? null : { owner, entries: libraryEntriesAt(rootOf(owner)) },
       groupGrants, libraryOf: who => libraryEntriesAt(rootOf(who)),
     });
+    if (ids !== undefined && resolved.loadedLevels.length > 0) {
+      const high = resolved.loadedLevels.some(item => item.level === "high");
+      this.#note(ids, "skills.levels", `本轮加载了${high ? "高风险" : "写级"} Skill：${resolved.loadedLevels.map(item => `${item.name}（${item.level === "high" ? "高风险" : "写"}）`).join("、")}`,
+        { skills: resolved.loadedLevels.map(item => ({ name: item.name, level: item.level, origin: item.origin })) }, high ? "warn" : "info");
+    }
     let extra = resolved.extraSkillScope;
     if (extra !== null) {
       try { extra = materializeExtraSkillScope(extra, { dataRootOf: rootOf, warn: m => console.warn(m) }); }

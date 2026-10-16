@@ -220,3 +220,30 @@ test("an uploaded skill is loaded: the owner's next personal run has it in its s
   expect(names(runs[1]!)).toEqual(["fresh-skill"]);
   expect(runs[1]!.extraSkillScope.refs[0]).toMatchObject({ origin: "account_library" });
 });
+
+test("PUT /skill-library/:name/access: raising is free, lowering needs the acknowledgement (409 first), the listing and audit show it", async () => {
+  const h = handlers();
+  const handler = h.workerHandler(ALICE);
+  const put = async (name: string, body: unknown) => {
+    const response = (await handler(new Request(url(`/${name}/access`), { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })))!;
+    return { status: response.status, body: await response.json() as any };
+  };
+  const upload = (await post(handler, "", formOf([["skill_md", file("SKILL.md", `---\nname: lvl\ndescription: levels\nvoxloom-access: write\n---\nbody\n`)]])))!;
+  expect(upload.status).toBe(201);
+  expect(((await upload.json()) as any).entry).toMatchObject({ name: "lvl", level: "write", access: { declared: "write", override: null, effective: "write" } });
+
+  const refused = await put("lvl", { override: "read" });
+  expect(refused.status).toBe(409);
+  expect(refused.body).toMatchObject({ code: "confirmation_required", message: "你确认此 Skill 不会写文件、执行命令或对外发送", details: { required: ["skill_level:lvl"] } });
+
+  const lowered = await put("lvl", { override: "read", acknowledged: ["skill_level:lvl"] });
+  expect(lowered.status).toBe(200);
+  expect(lowered.body.entry).toMatchObject({ level: "read", access: { declared: "write", override: "read", effective: "read" } });
+  expect((await put("lvl", { override: "high" })).body.entry.level).toBe("high");
+  expect((await put("lvl", { override: "bogus" })).status).toBe(400);
+  expect((await put("nope", { override: "high" })).status).toBe(404);
+
+  const listing = await (await handler(new Request(url())))!.json() as any;
+  expect(listing.entries[0]).toMatchObject({ name: "lvl", level: "high", access: { override: "high" } });
+  expect(listing.audit.filter((a: any) => a.action === "access_override").map((a: any) => [a.from, a.to])).toEqual([["read", "high"], ["write", "read"]]);
+});

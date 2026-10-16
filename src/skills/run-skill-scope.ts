@@ -1,6 +1,7 @@
 import type { AgentSkillRef } from "../domain.ts";
 import type { CapabilityGrant } from "../grants/model.ts";
 import { SkillLibrary } from "./skill-library.ts";
+import { skillLevelRank, type SkillAccess, type SkillAccessLevel } from "./skill-access.ts";
 
 /** Whose skill library a shared skill lives in. Platform = the platform root's library. */
 export type SkillOwner = { kind: "platform" } | { kind: "account"; accountId: string };
@@ -8,7 +9,7 @@ export type ExtraSkillOrigin = "account_library" | "group_grant";
 
 /** "agent": an Agent-selected skill delivered through the same scope on the executor path (K3); never produced by the resolver. */
 export type ExtraSkillRefOrigin = ExtraSkillOrigin | "agent";
-export interface ExtraSkillRef { name: string; digest: string; origin: ExtraSkillRefOrigin; owner: SkillOwner }
+export interface ExtraSkillRef { name: string; digest: string; origin: ExtraSkillRefOrigin; owner: SkillOwner; /** Effective access level when known. */ level?: SkillAccessLevel }
 
 /**
  * Trusted run input field (never accepted from an executor or any external caller): skills layered on top of the
@@ -17,7 +18,8 @@ export interface ExtraSkillRef { name: string; digest: string; origin: ExtraSkil
  */
 export interface ExtraSkillScope { refs: ReadonlyArray<ExtraSkillRef>; roots?: readonly string[] }
 
-export interface LibraryEntryInfo { name: string; digest: string; description: string }
+/** `level` is the effective access level; entries without one are treated as write. */
+export interface LibraryEntryInfo { name: string; digest: string; description: string; level?: SkillAccessLevel; access?: SkillAccess }
 export interface OwnerLibrary { owner: SkillOwner; entries: readonly LibraryEntryInfo[] }
 
 export interface ShadowedSkill { name: string; origin: ExtraSkillOrigin; by: "builtin" | "agent" | ExtraSkillOrigin }
@@ -38,7 +40,12 @@ export interface ResolvedRunSkillScope {
   shadowed: ShadowedSkill[];
   /** The 「SKILL 位置」 section for the run instructions. */
   awareness: string;
+  /** Library / group skills of this run that are write or high level, for the run trace and the shared-use record. */
+  loadedLevels: Array<{ name: string; level: "write" | "high"; origin: ExtraSkillOrigin }>;
 }
+
+/** A grant without `maxLevel` predates levels and keeps sharing up to write. */
+export const grantMaxLevel = (grant: CapabilityGrant): SkillAccessLevel => grant.policy.maxLevel ?? "write";
 
 const sameOwner = (a: SkillOwner, b: SkillOwner): boolean =>
   a.kind === b.kind && (a.kind === "platform" || a.accountId === (b as { accountId: string }).accountId);
@@ -61,7 +68,7 @@ export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): Resolved
     const by = taken.get(entry.name);
     if (by !== undefined) { shadowed.push({ name: entry.name, origin, by }); return; }
     taken.set(entry.name, origin);
-    refs.push({ name: entry.name, digest: entry.digest, origin, owner });
+    refs.push({ name: entry.name, digest: entry.digest, origin, owner, ...(entry.level === undefined ? {} : { level: entry.level }) });
   };
 
   if (input.ownerLibrary !== null) {
@@ -79,7 +86,10 @@ export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): Resolved
       ? [...library].sort((a, b) => a.name.localeCompare(b.name))
       : grant.items.flatMap((item) => item.kind === "skill" ? [byName.get(item.name)] : [])
         .filter((entry): entry is LibraryEntryInfo => entry !== undefined);
+    const ceiling = skillLevelRank(grantMaxLevel(grant));
     for (const entry of wanted) {
+      // Above the grant's maxLevel: not shared until the grant is updated and confirmed again.
+      if (skillLevelRank(entry.level ?? "write") > ceiling) continue;
       if (refs.some((ref) => ref.name === entry.name && ref.digest === entry.digest && sameOwner(ref.owner, grant.principal))) continue;
       add(entry, "group_grant", grant.principal);
     }
@@ -95,12 +105,16 @@ export function resolveRunSkillScope(input: ResolveRunSkillScopeInput): Resolved
     shadowed,
     awareness: skillLocationAwareness({
       agent: agentNames,
-      account: refs.filter((ref) => ref.origin === "account_library").map((ref) => ref.name),
-      group: refs.filter((ref) => ref.origin === "group_grant").map((ref) => ref.name),
+      account: refs.filter((ref) => ref.origin === "account_library").map(marked),
+      group: refs.filter((ref) => ref.origin === "group_grant").map(marked),
       shadowed,
     }),
+    loadedLevels: refs.flatMap((ref) => (ref.level === "write" || ref.level === "high") && ref.origin !== "agent"
+      ? [{ name: ref.name, level: ref.level, origin: ref.origin }] : []),
   };
 }
+
+const marked = (ref: ExtraSkillRef): string => ref.level === "write" ? `${ref.name}[写]` : ref.level === "high" ? `${ref.name}[高]` : ref.name;
 
 const LAYER_LABEL: Record<ShadowedSkill["by"], string> = {
   builtin: "内置", agent: "Agent 已选", account_library: "账号级库", group_grant: "群共享",
@@ -112,6 +126,7 @@ export function skillLocationAwareness(input: { agent: readonly string[]; accoun
     "SKILL 位置",
     `本轮可见的用户技能（按层级，仅列名字）：Agent 已选：${list(input.agent)}；账号级库：${list(input.account)}；群共享：${list(input.group)}。内置说明另行提供，名字保留。`,
     ...(input.shadowed.length === 0 ? [] : [`被同名遮蔽、本轮不可用：${input.shadowed.map((s) => `${s.name}（${LAYER_LABEL[s.origin]}，被${LAYER_LABEL[s.by]}遮蔽）`).join("、")}。`]),
+    ...(/\[[写高]\]/u.test([...input.account, ...input.group].join("")) ? ["[写] 表示该技能的步骤可能写文件或执行命令，[高] 表示可能对外发送；技能只是内容，实际能否执行仍由本轮的工具权限和确认决定。"] : []),
     "查找顺序：内置 > Agent 已选 > 所有者账号级库 > 群共享，同名时前者胜出。账号级库对该账号拥有的所有 Agent 自动可见；群共享只在对应群的运行中可见，单聊和其他群看不到。使用共享技能不改变本轮的身份和权限。",
     "安装位置：有共享 Skill 的群内，安装默认写入唯一共享来源账号的技能库，多来源需在 Console 指定；其他对话安装到本 Agent（启用需所有者确认）。群共享授权范围由 operator 在 Console 配置，安装不会扩大它。",
     "可接受的来源：Git、https 归档、本 Agent 工作目录中的路径；不得自行搜索陌生来源。",
@@ -157,6 +172,6 @@ export function materializeExtraSkillScope(scope: ExtraSkillScope, options: Mate
 export function libraryEntriesAt(dataRoot: string | null): LibraryEntryInfo[] {
   if (dataRoot === null) return [];
   try {
-    return SkillLibrary.open(dataRoot).list().map(({ name, digest, description }) => ({ name, digest, description }));
+    return SkillLibrary.open(dataRoot).list().map(({ name, digest, description, level }) => ({ name, digest, description, level }));
   } catch { return []; }
 }

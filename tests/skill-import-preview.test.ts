@@ -151,3 +151,28 @@ describe("upload preview", () => {
 });
 
 function write(repo: string, path: string, content: string) { mkdirSync(join(repo, path, ".."), { recursive: true }); writeFileSync(join(repo, path), content); }
+
+describe("access levels in previews", () => {
+  const md = (name: string, extra = "") => `---\nname: ${name}\ndescription: ${name} d\n${extra}---\nbody\n`;
+  test("each previewed skill carries its declaration, evidence and level; an invalid declaration is a readable problem", async () => {
+    const f = fixture();
+    const zip = buildZip([
+      { name: "pack/reader/SKILL.md", data: md("reader", "voxloom-access: read\n") },
+      { name: "pack/plain/SKILL.md", data: md("plain") },
+      { name: "pack/sender/SKILL.md", data: md("sender", "voxloom-access: read\nallowed-tools: robot_push.send\n") },
+      { name: "pack/runner/SKILL.md", data: md("runner", "voxloom-access: read\n") },
+      { name: "pack/runner/scripts/go.sh", data: "#!/bin/sh\n" },
+      { name: "pack/odd/SKILL.md", data: md("odd", "voxloom-access: nope\n") },
+    ]);
+    const preview = await f.call("/import/preview", "POST", form([["archive", new File([zip as never], "pack.zip")]]));
+    expect(preview.status).toBe(200);
+    const byName = Object.fromEntries(preview.body.skills.map((s: any) => [s.name === "(根目录)" ? s.path : s.name, s]));
+    expect(byName.reader).toMatchObject({ level: "read", access: { declared: "read", detected: { level: "read", evidence: [] } } });
+    expect(byName.plain).toMatchObject({ level: "write", access: { declared: null } });
+    expect(byName.sender).toMatchObject({ level: "high" });
+    expect(byName.sender.access.detected.evidence).toEqual(["allowed-tools 含发送类工具 robot_push.send"]);
+    expect(byName.runner.access.detected.evidence).toEqual(["包内含 scripts/ 目录"]);
+    expect(byName.runner.level).toBe("write");
+    expect(byName["pack/odd"] ?? byName.odd).toMatchObject({ valid: false, problem: expect.stringContaining("voxloom-access") });
+  });
+});

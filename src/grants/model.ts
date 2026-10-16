@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { MCP_SERVER_ID_PATTERN } from "../config/settings.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
+import type { SkillAccessLevel } from "../skills/skill-access.ts";
 
 /** The host account id of platform-owned installations. */
 export const GRANT_PLATFORM_HOST_ID = PLATFORM_OWNER_ACCOUNT_ID;
@@ -53,6 +54,8 @@ export const GrantPolicySchema = z.object({
   delivery: z.enum(["audience_public", "requester_private"]),
   budgets: z.object({ perRun: Budget.optional(), perRunWrites: Budget.optional(), perHourWrites: Budget.optional(), concurrentRuns: Budget.optional() }).strict(),
   network: z.boolean(),
+  /** Skill grants: the highest skill access level this grant shares. Absent on grants that predate levels (treated as write). */
+  maxLevel: z.enum(["read", "write", "high"]).optional(),
 }).strict();
 export type GrantPolicy = z.infer<typeof GrantPolicySchema>;
 
@@ -118,4 +121,12 @@ export function itemsProblem(family: GrantFamily, items: GrantItem[]): string | 
     return "skill and skill_library items cannot be mixed";
   if (family === "skill" && items.filter((i) => i.kind === "skill_library").length > 1) return "duplicate items";
   return null;
+}
+
+/** What the store needs to know about skill levels to word and require confirmations; the admin service supplies it. */
+export interface SkillGrantLevels {
+  /** Effective level of a named skill in the principal's library; null when it is not there. */
+  levelOf(principal: GrantPrincipal, name: string): SkillAccessLevel | null;
+  /** The principal's whole library: counts per level and the highest level present. */
+  library(principal: GrantPrincipal): { read: number; write: number; high: number; max: SkillAccessLevel };
 }

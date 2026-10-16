@@ -93,11 +93,12 @@ import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
-import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService } from "../grants/http.ts";
+import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
 import { AgentSkillStore, type AgentSkillPackage } from "../skills/agent-skill-store.ts";
 import { SkillLibraryError } from "../skills/skill-library.ts";
+import { SkillAccessConfirmationRequired } from "../skills/skill-access.ts";
 import { describeSkillSource, type SkillSourceDisplay } from "../skills/skill-source-display.ts";
 import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
@@ -787,8 +788,8 @@ export async function startAdminConsole(options: {
           if (options.accountWorker === true ? owner !== `account:${basename(options.paths.root)}` : owner !== "platform") return null;
           const store = new AgentSkillStore(options.paths.root);
           return admin.listAgents().map((agent) => {
-            let installed: Array<{ name: string; digest: string; description: string }> = [];
-            try { installed = store.list(agent.agentId).map(({ name, digest, description }) => ({ name, digest, description })); } catch { /* unreadable store: none listed */ }
+            let installed: import("../skills/run-skill-scope.ts").LibraryEntryInfo[] = [];
+            try { installed = store.list(agent.agentId).map(({ name, digest, description, level, access }) => ({ name, digest, description, level, access })); } catch { /* unreadable store: none listed */ }
             return { agentId: agent.agentId, displayName: agent.displayName, selected: agent.skills ?? [], installed };
           });
         },
@@ -815,6 +816,7 @@ export async function startAdminConsole(options: {
       paths: options.paths,
       credentials,
       principal: options.accountWorker === true ? `account:${basename(options.paths.root)}` : "operator",
+      onToolLevelChange: (change) => registry.recordMcpToolLevelChange(change),
       tools: (serverId) => mcpMount.tools(PLATFORM_OWNER_ACCOUNT_ID, serverId),
       onToolLevelChange: (change) => registry.recordMcpToolLevelChange(change),
       ...(options.accountWorker === true ? {} : {
@@ -1100,7 +1102,7 @@ export async function startAdminConsole(options: {
         },
       });
       grantStore = GrantStore.open(options.paths.root);
-      accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry));
+      accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
         ...(personalService === null ? {} : { delegatedTasks: (accountId, installationId, limit) => personalService!.delegatedTasks(accountId, installationId, limit) }) });
@@ -1778,6 +1780,24 @@ async function routeRequest(
       }).strict().parse(await requestBody(request));
       const { source, ...options } = body;
       return jsonResponse(201, { installed: publicAgentSkill(admin.installAgentSkill(agentId, source, options)) });
+    }
+  }
+  const agentSkillAccess = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/([^/]+)\/access$/u);
+  if (agentSkillAccess !== null && request.method === "PUT") {
+    const agentId = decodeURIComponent(agentSkillAccess[1]!);
+    admin.agent(agentId);
+    const body = z.object({
+      override: z.enum(["read", "write", "high"]).nullable(),
+      acknowledged: z.array(z.string().max(200)).max(20).optional(),
+    }).strict().parse(await requestBody(request));
+    try {
+      const updated = new AgentSkillStore(dataRoot).setAccessOverride(agentId, decodeURIComponent(agentSkillAccess[2]!), body.override, { acknowledged: body.acknowledged });
+      return jsonResponse(200, { skill: publicAgentSkill(updated) });
+    } catch (error) {
+      if (error instanceof SkillAccessConfirmationRequired) {
+        return jsonResponse(409, { code: "confirmation_required", message: error.message, details: { required: [error.key] } });
+      }
+      throw error;
     }
   }
   const agentSkillRemove = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/skills\/([^/]+)$/u);

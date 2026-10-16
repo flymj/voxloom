@@ -45,6 +45,8 @@ export type SkillLibraryHttpOptions = (
   /** Another Agent-level skill of that name, for preview conflicts. */
   agentConflict?: ((owner: string, name: string) => { where: string; digest: string } | null) | undefined;
   now?: (() => number) | undefined;
+  /** Current level of an MCP tool ref for the owner's static skill check; unknown refs count as write. */
+  toolLevelOf?: ((owner: string, ref: string) => "read" | "write" | "high" | null) | undefined;
 };
 
 class HttpError extends Error {
@@ -54,13 +56,15 @@ class HttpError extends Error {
 const STATUS: Record<string, number> = {
   skill_invalid: 400, skill_exists: 409, skill_source_denied: 403, skill_archive_invalid: 400, skill_not_found: 404,
   skill_link_invalid: 400, skill_ref_not_found: 404, skill_link_not_skill_md: 400, skill_source_unreachable: 502,
-  preview_expired: 410, preview_changed: 409, skill_update_unavailable: 409,
+  preview_expired: 410, preview_changed: 409, skill_update_unavailable: 409, confirmation_required: 409,
 };
 
 function failure(error: unknown): Response {
   if (error instanceof HttpError || error instanceof AccountHttpError) return accountJson(error.status, { code: error.code, message: error.message });
   if (error instanceof PreviewError) return accountJson(STATUS[error.code]!, { code: error.code, message: error.message });
-  if (error instanceof SkillLibraryError) return accountJson(STATUS[error.code] ?? 400, { code: error.code, message: error.message });
+  if (error instanceof SkillLibraryError) {
+    return accountJson(STATUS[error.code] ?? 400, { code: error.code, message: error.message, ...(error.details === undefined ? {} : { details: error.details }) });
+  }
   return accountJson(500, { code: "internal_error", message: "The request could not be completed." });
 }
 
@@ -161,6 +165,11 @@ const linkBodySchema = z.object({ source: z.string().min(1).max(4096), ref: z.st
 const UNAVAILABLE = "无法读取来源，请确认链接、分支、子目录及服务器的仓库访问权限；也可以上传压缩包。";
 const CHECK_CONCURRENCY = 4;
 const CHECK_TIMEOUT_MS = 20_000;
+
+const accessBodySchema = z.object({
+  override: z.enum(["read", "write", "high"]).nullable(),
+  acknowledged: z.array(z.string().max(200)).max(20).optional(),
+}).strict();
 
 /** The listing shape clients already parse, minus absolute server paths. */
 function publicEntry<T extends { source: string }>(entry: T): T { return { ...entry, source: publicSkillSource(entry.source) }; }
@@ -284,9 +293,10 @@ export function createSkillLibraryHandler(options: SkillLibraryHttpOptions): (re
     if (!isSkillLibraryPath(url.pathname)) return null;
     try {
       const { owner, root, actor } = resolveOwner(request);
-      const library = SkillLibrary.open(root);
+      const toolLevelOf = options.toolLevelOf === undefined ? undefined : (ref: string) => options.toolLevelOf!(owner, ref);
+      const library = SkillLibrary.open(root, { toolLevelOf });
       if (!started.has(library.root)) { started.add(library.root); sweepPreviews(library, now(), true); }
-      const previewDeps: PreviewDeps = { library, now, agentConflict: (name) => options.agentConflict?.(owner, name) ?? null };
+      const previewDeps: PreviewDeps = { library, now, toolLevelOf, agentConflict: (name) => options.agentConflict?.(owner, name) ?? null };
       const provenance = new SkillProvenance(library.root);
       const rest = url.pathname.slice(PREFIX.length);
       const isJson = /^application\/json(?:;|$)/iu.test(request.headers.get("content-type") ?? "");
@@ -349,6 +359,13 @@ export function createSkillLibraryHandler(options: SkillLibraryHttpOptions): (re
       if (rest === "/check-updates" && request.method === "POST") return await checkUpdates(library, root, owner, request.signal);
       const updating = /^\/([^/]+)\/update$/u.exec(rest);
       if (updating !== null && request.method === "POST") return await update(library, root, owner, actor, decodeURIComponent(updating[1]!), request.signal, previewDeps);
+      const access = /^\/([^/]+)\/access$/u.exec(rest);
+      if (access !== null && request.method === "PUT") {
+        const parsed = accessBodySchema.safeParse(await readJson(request, 4096));
+        if (!parsed.success) throw new HttpError(400, "invalid_request", "override 必须是 read、write、high 或 null。");
+        const entry = library.setAccessOverride(decodeURIComponent(access[1]!), parsed.data.override, { actor, acknowledged: parsed.data.acknowledged });
+        return accountJson(200, { owner, entry: publicEntry(entry) });
+      }
       const named = /^\/([^/]+)$/u.exec(rest);
       if (named !== null && request.method === "DELETE") {
         const name = decodeURIComponent(named[1]!);

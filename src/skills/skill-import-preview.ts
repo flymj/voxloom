@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { cpSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
+import { baselineLevel, type SkillAccessLevel, type SkillStoredAccess } from "./skill-access.ts";
 import { AgentSkillInspectionError, inspectAgentSkillPackage } from "./agent-skill-store.ts";
 import { builtinSkillIndex } from "./host-skills.ts";
 import { extractSkillArchive, SkillArchiveError } from "./skill-archive.ts";
@@ -24,6 +25,8 @@ export interface PreviewConflict { where: string; digest: string }
 export interface PreviewSkill {
   path: string; name: string; digest: string; description: string; sizeBytes: number; files: number;
   valid: boolean; problem?: string; conflict: PreviewConflict | null;
+  /** Declaration and static check; `level` is max(declared or write, detected), before any override. */
+  access?: SkillStoredAccess; level?: SkillAccessLevel;
 }
 export interface PreviewResult { token: string; expiresAt: string; source: PreviewSourceInfo; skills: PreviewSkill[] }
 
@@ -45,10 +48,13 @@ export interface PreviewDeps {
   now: () => number;
   /** Another Agent-level skill of that name (agent id and digest), for conflict reporting. */
   agentConflict?: ((name: string) => PreviewConflict | null) | undefined;
+  /** Prices MCP tool refs found in a skill; unknown refs count as write. */
+  toolLevelOf?: ((ref: string) => SkillAccessLevel | null) | undefined;
 }
 
 function problemOf(error: unknown): string {
   if (error instanceof AgentSkillInspectionError) {
+    if (error.detail !== undefined) return error.detail;
     return error.code === "invalid" ? "SKILL.md 无效：请检查 name、description 是否齐全，名称是否为小写字母、数字和连字符。"
       : error.code === "denied" ? "技能目录包含不允许的文件（例如符号链接）。"
         : error.code === "byte-limit" || error.code === "entry-limit" || error.code === "depth-limit" ? "技能目录超过大小或文件数量限制。"
@@ -116,7 +122,7 @@ export async function createPreview(deps: PreviewDeps, input: PreviewInput): Pro
     for (const dir of collectionPackages(root)) {
       const path = relative(root, dir) || ".";
       try {
-        const inspected = await inspectAgentSkillPackage(dir);
+        const inspected = await inspectAgentSkillPackage(dir, { toolLevelOf: deps.toolLevelOf });
         let problem: string | undefined;
         if (builtin.has(inspected.name)) problem = "名称与内置技能冲突，请改名后再导入。";
         else if (seen.has(inspected.name)) problem = "来源中有同名技能，只能导入其中一个。";
@@ -127,6 +133,7 @@ export async function createPreview(deps: PreviewDeps, input: PreviewInput): Pro
           path, name: inspected.name, digest: inspected.digest, description: inspected.description,
           sizeBytes: inspected.totalBytes, files: countFiles(dir), valid: problem === undefined, ...(problem === undefined ? {} : { problem }),
           conflict: inLibrary !== undefined ? { where: "library", digest: inLibrary.digest } : agent,
+          access: inspected.access, level: baselineLevel(inspected.access),
         });
       } catch (error) {
         skills.push({

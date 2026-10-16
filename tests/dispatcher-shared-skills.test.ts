@@ -66,7 +66,7 @@ test("a shared subset of the source library reaches a member's foreground run, o
   expect(run.extraSkillScope!.refs.find(r => r.name === "own-one")).toMatchObject({ origin: "account_library", owner: { kind: "platform" } });
   const text = run.instructions.join("\n");
   expect(text).toContain("SKILL 位置");
-  expect(text).toContain("群共享：alpha、gamma");
+  expect(text).toContain("群共享：alpha[写]、gamma[写]");
   expect(text).not.toContain(ALICE);
 });
 

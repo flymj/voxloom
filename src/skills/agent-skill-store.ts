@@ -8,6 +8,7 @@ import {
   mkdirSync,
   openSync,
   opendirSync,
+  utimesSync,
   readSync,
   readFileSync,
   readdirSync,
@@ -36,6 +37,10 @@ import {
   type AgentSkillRef,
 } from "../domain.ts";
 import { builtinSkillIndex } from "./host-skills.ts";
+import {
+  assertOverrideAcknowledged, composeSkillAccess, SkillAccessDeclarationError, declaredSkillAccess, detectSkillAccess, isSkillAccessLevel,
+  type SkillAccess, type SkillAccessCheckInput, type SkillAccessCheckOptions, type SkillAccessLevel, type SkillStoredAccess,
+} from "./skill-access.ts";
 
 export const MAX_FILES = 1024;
 export const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -47,6 +52,9 @@ export type AgentSkillPackage = AgentSkillRef & {
   description: string;
   path: string;
   source: string;
+  /** Declared / detected / override and the effective level; `level` is `access.effective`. */
+  access: SkillAccess;
+  level: SkillAccessLevel;
 };
 
 export interface AgentSkillStoreLocations {
@@ -73,9 +81,11 @@ export interface AgentSkillInspection {
   digest: string;
   source: string;
   totalBytes: number;
+  /** Declaration plus static-check result (no override: that belongs to an installed copy). */
+  access: SkillStoredAccess;
 }
 
-export interface AgentSkillInspectionOptions {
+export interface AgentSkillInspectionOptions extends SkillAccessCheckOptions {
   maxTotalBytes?: number | undefined;
   maxDepth?: number | undefined;
   signal?: AbortSignal | undefined;
@@ -90,7 +100,7 @@ export type AgentSkillInspectionErrorCode =
   | "byte-limit" | "entry-limit" | "depth-limit" | "cancelled";
 
 export class AgentSkillInspectionError extends Error {
-  constructor(readonly code: AgentSkillInspectionErrorCode, readonly inspectedBytes: number) {
+  constructor(readonly code: AgentSkillInspectionErrorCode, readonly inspectedBytes: number, readonly detail?: string) {
     super({
       invalid: "Invalid SKILL.md manifest or package resources",
       denied: "Skill package path is not allowed",
@@ -133,16 +143,28 @@ function readOnlyStat(path: string): Stats {
 interface PackageInspection {
   name: string;
   description: string;
+  declared: SkillAccessLevel | null;
   digest: string;
   files: PackageFile[];
   totalBytes: number;
+  accessInput: SkillAccessCheckInput;
 }
 
 interface PackageMetadata {
   schemaVersion: 1;
   digest: string;
   source: string;
+  access?: SkillStoredAccess | undefined;
 }
+
+const MAX_REFERENCE_TEXT_BYTES = 256 * 1024;
+const MAX_REFERENCE_TEXTS = 64;
+
+function storedAccessOf(inspection: PackageInspection, options: SkillAccessCheckOptions | undefined): SkillStoredAccess {
+  return { declared: inspection.declared, detected: detectSkillAccess(inspection.accessInput, options) };
+}
+
+interface AccessOverrideRecord { level: SkillAccessLevel; at: number }
 
 function noEntry(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -234,7 +256,9 @@ function ensureDirectory(root: string, path: string): void {
   }
 }
 
-function parseManifest(content: string): { name: string; description: string } {
+function parseManifest(content: string): {
+  name: string; description: string; declared: SkillAccessLevel | null; frontmatter: Record<string, unknown>; body: string;
+} {
   const lines = content.replace(/^\ufeff/u, "").split(/\r?\n/u);
   let start = 0;
   while (start < lines.length && lines[start]!.trim() === "") start += 1;
@@ -267,7 +291,8 @@ function parseManifest(content: string): { name: string; description: string } {
   const name = assertCanonicalName(record.name);
   const description = record.description.trim();
   if (description.length > 16_000) throw new Error("SKILL.md description is too large");
-  return { name, description };
+  const declared = declaredSkillAccess(record);
+  return { name, description, declared, frontmatter: record, body: lines.slice(end + 1).join("\n") };
 }
 
 // One validator and digest recipe: store callers drain synchronously; read-only
@@ -419,8 +444,11 @@ function* inspectPackageSteps(
       }
     }
     const digest = createHash("sha256");
+    const referenceTexts: string[] = [];
     for (const file of files) {
       const content = file === manifestFile ? manifestContent : yield* read(file);
+      if (file !== manifestFile && referenceTexts.length < MAX_REFERENCE_TEXTS && /^references\/.+\.md$/iu.test(file.relative) &&
+        content.byteLength <= MAX_REFERENCE_TEXT_BYTES) referenceTexts.push(content.toString("utf8"));
       digest.update("file\0");
       digest.update(file.relative, "utf8");
       digest.update("\0exec\0");
@@ -435,10 +463,19 @@ function* inspectPackageSteps(
       for (const path of pins.keys()) { yield; check(path); }
     }
     check(directory);
-    return { ...manifest, digest: digest.digest("hex"), files, totalBytes };
+    const { frontmatter, body, ...identity } = manifest;
+    return {
+      ...identity, digest: digest.digest("hex"), files, totalBytes,
+      accessInput: {
+        frontmatter, body, referenceTexts,
+        hasScriptsDir: files.some((file) => file.relative.startsWith("scripts/")),
+        execFiles: files.filter((file) => (file.mode & 0o111) !== 0).map((file) => file.relative),
+      },
+    };
   } catch (error) {
     if (options === undefined) throw error;
-    throw new AgentSkillInspectionError(inspectionErrorCode(error), totalBytes);
+    throw new AgentSkillInspectionError(inspectionErrorCode(error), totalBytes,
+      error instanceof SkillAccessDeclarationError ? error.message : undefined);
   }
 }
 
@@ -477,7 +514,7 @@ export async function inspectAgentSkillPackage(
       const step = steps.next();
       if (step.done) {
         const { name, description, digest, totalBytes } = step.value;
-        return { name, description, digest, source: directory, totalBytes };
+        return { name, description, digest, source: directory, totalBytes, access: storedAccessOf(step.value, options) };
       }
       await new Promise<void>(resolve => setImmediate(resolve));
     }
@@ -555,7 +592,27 @@ function readMetadata(path: string): PackageMetadata {
     throw new Error("Agent Skill metadata is invalid");
   }
   const digest = agentSkillRefSchema.shape.digest.parse(record.digest);
-  return { schemaVersion: 1, digest, source: record.source };
+  return { schemaVersion: 1, digest, source: record.source, access: storedAccessFromJson(record.access) };
+}
+
+function storedAccessFromJson(value: unknown): SkillStoredAccess | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as { declared?: unknown; detected?: { level?: unknown; evidence?: unknown } | null };
+  const detected = raw.detected;
+  if (detected === null || typeof detected !== "object" || !isSkillAccessLevel(detected.level) || !Array.isArray(detected.evidence) ||
+    !detected.evidence.every((line) => typeof line === "string")) return undefined;
+  if (raw.declared !== null && !isSkillAccessLevel(raw.declared)) return undefined;
+  return { declared: raw.declared, detected: { level: detected.level, evidence: [...detected.evidence] } };
+}
+
+function readOverride(path: string): AccessOverrideRecord | null {
+  if (optionalLstat(path) === null) return null;
+  const stat = assertSafeExisting(path, "file");
+  if (stat.size > 4096) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { level?: unknown; at?: unknown };
+    return isSkillAccessLevel(parsed.level) ? { level: parsed.level, at: typeof parsed.at === "number" ? parsed.at : 0 } : null;
+  } catch { return null; }
 }
 
 /** Directory layout of one skill collection. `boundary` is the trusted ancestor every component is verified from. */
@@ -573,9 +630,11 @@ export interface SkillStoreLayout {
 /** Generic store over one skill collection directory; AgentSkillStore and SkillLibrary are thin layouts of it. */
 export class SkillStore {
   readonly #layout: SkillStoreLayout;
+  readonly #check: SkillAccessCheckOptions;
 
-  constructor(layout: SkillStoreLayout) {
+  constructor(layout: SkillStoreLayout, check: SkillAccessCheckOptions = {}) {
     this.#layout = layout;
+    this.#check = check;
   }
 
   list(): AgentSkillPackage[] {
@@ -596,15 +655,56 @@ export class SkillStore {
       if (metadata.digest !== inspection.digest) {
         throw new Error(`Agent Skill digest does not match metadata for ${name}`);
       }
+      let stored = metadata.access;
+      if (stored === undefined) {
+        // Packages installed before access levels: compute once, keep the metadata file's mtime (it is the install time).
+        stored = storedAccessOf(inspection, this.#check);
+        this.#persistAccess(name, metadata, stored);
+      }
+      const access = composeSkillAccess(stored, readOverride(join(metadataRoot, `${name}.override.json`)));
       packages.push({
         name,
         digest: inspection.digest,
         description: inspection.description,
         path,
         source: metadata.source,
+        access,
+        level: access.effective,
       });
     }
     return packages;
+  }
+
+  #persistAccess(name: string, metadata: PackageMetadata, access: SkillStoredAccess): void {
+    const path = join(this.#layout.metadata, `${name}.json`);
+    try {
+      const before = lstatSync(path);
+      const temporary = join(this.#layout.metadata, `.${name}.${randomUUID()}.tmp`);
+      writeFileSync(temporary, `${JSON.stringify({ schemaVersion: 1, digest: metadata.digest, source: metadata.source, access })}\n`, { flag: "wx", mode: 0o600 });
+      utimesSync(temporary, before.atime, before.mtime);
+      renameSync(temporary, path);
+    } catch { /* best effort: it is recomputed on the next list */ }
+  }
+
+  /**
+   * Sets or clears (`null`) the user's level override. Raising needs nothing; lowering below what the declaration and
+   * the check agree on needs `skill_level:<name>` in `acknowledged`. Stored apart from the package metadata so
+   * reinstalling or updating the skill keeps it.
+   */
+  setAccessOverride(name: string, level: SkillAccessLevel | null, options: { acknowledged?: readonly string[] | undefined } = {}): AgentSkillPackage {
+    const canonical = assertCanonicalName(name);
+    const current = this.list().find((item) => item.name === canonical);
+    if (current === undefined) throw new Error(`Agent Skill ${canonical} is not installed`);
+    assertOverrideAcknowledged(canonical, current.access, level, options.acknowledged);
+    const path = join(this.#layout.metadata, `${canonical}.override.json`);
+    if (optionalLstat(path) !== null) assertSafeExisting(path, "file");
+    if (level === null) rmSync(path, { force: true });
+    else {
+      const temporary = join(this.#layout.metadata, `.${canonical}.${randomUUID()}.tmp`);
+      writeFileSync(temporary, `${JSON.stringify({ level, at: Date.now() })}\n`, { flag: "wx", mode: 0o600 });
+      renameSync(temporary, path);
+    }
+    return this.list().find((item) => item.name === canonical)!;
   }
 
   install(
@@ -724,7 +824,7 @@ export class SkillStore {
       if (currentInspection.digest !== digest) {
         throw new Error(`Agent Skill staged digest mismatch for ${name}`);
       }
-      const metadataValue: PackageMetadata = { schemaVersion: 1, digest, source };
+      const metadataValue: PackageMetadata = { schemaVersion: 1, digest, source, access: storedAccessOf(snapshotInspection, this.#check) };
       writeFileSync(stagedMetadata, `${JSON.stringify(metadataValue)}\n`, {
         flag: "wx",
         mode: 0o600,
@@ -743,7 +843,8 @@ export class SkillStore {
       publishedMetadata = true;
       if (backedUpCurrent) rmSync(backupCurrent, { recursive: true, force: true });
       if (backedUpMetadata) rmSync(backupMetadata, { force: true });
-      return { name, digest, description: prepared.description, path: current, source };
+      const access = composeSkillAccess(metadataValue.access!, readOverride(join(metadataRoot, `${name}.override.json`)));
+      return { name, digest, description: prepared.description, path: current, source, access, level: access.effective };
     } catch (error) {
       if (publishedMetadata) rmSync(metadata, { force: true });
       if (backedUpMetadata && optionalLstat(backupMetadata) !== null) renameSync(backupMetadata, metadata);
@@ -768,6 +869,7 @@ export class SkillStore {
     if (optionalLstat(metadata) !== null) assertSafeExisting(metadata, "file");
     rmSync(current, { recursive: true });
     rmSync(metadata, { force: true });
+    rmSync(join(this.#layout.metadata, `${canonicalName}.override.json`), { force: true });
   }
 
   select(names: readonly string[]): AgentSkillRef[] {
@@ -817,9 +919,11 @@ export class SkillStore {
 
 export class AgentSkillStore {
   readonly #dataDir: string;
+  readonly #check: SkillAccessCheckOptions;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, check: SkillAccessCheckOptions = {}) {
     this.#dataDir = canonicalDataDirectory(dataDir);
+    this.#check = check;
   }
 
   #store(agentId: string): SkillStore {
@@ -833,7 +937,7 @@ export class AgentSkillStore {
       snapshots: join(root, "skill-snapshots"),
       staging: join(root, ".skill-staging"),
       prepare: () => this.#ensureRoot(),
-    });
+    }, this.#check);
   }
 
   locations(agentId: string): AgentSkillStoreLocations {
@@ -881,6 +985,12 @@ export class AgentSkillStore {
 
   remove(agentId: string, name: string, selected: readonly AgentSkillRef[] = []): void {
     this.#store(agentId).remove(name, selected);
+  }
+
+  setAccessOverride(
+    agentId: string, name: string, level: SkillAccessLevel | null, options: { acknowledged?: readonly string[] | undefined } = {},
+  ): AgentSkillPackage {
+    return this.#store(agentId).setAccessOverride(name, level, options);
   }
 
   select(agentId: string, names: readonly string[]): AgentSkillRef[] {

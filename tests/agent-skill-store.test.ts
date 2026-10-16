@@ -227,7 +227,7 @@ describe("read-only Agent Skill inspection", () => {
     const result = await inspect(join(source, "SKILL.md"), { maxTotalBytes: expectedBytes });
     expect(result).toEqual({
       name: "research", description: "research description", source,
-      totalBytes: expectedBytes, digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      totalBytes: expectedBytes, digest: expect.stringMatching(/^[a-f0-9]{64}$/), access: expect.anything(),
     });
     const data = join(root, "absent-data");
     expect(existsSync(data)).toBe(false);

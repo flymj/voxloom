@@ -185,3 +185,67 @@ test("every write leaves one audit row", () => {
   expect(store.audit(h.grantId).length).toBe(1);
   expect(store.audit("none")).toEqual([]);
 });
+
+// ---- skill levels: grant:skill:write / grant:skill:high and the maxLevel policy ----
+import type { SkillGrantLevels } from "../src/grants/model.ts";
+const LEVELS: Record<string, "read" | "write" | "high"> = { reader: "read", writer: "write", sender: "high" };
+const levels: SkillGrantLevels = {
+  levelOf: (_p, name) => LEVELS[name] ?? null,
+  library: () => ({ read: 1, write: 1, high: 1, max: "high" }),
+};
+const lv = (...keys: string[]) => ({ acknowledged: ["grant:skill", ...keys], skillLevels: levels });
+function required(fn: () => unknown): { preview: string; changes: string[]; required?: string[] } | null {
+  try { fn(); } catch (e) { if (e instanceof GrantConfirmationRequired) return e.details; throw e; }
+  return null;
+}
+
+test("a read-only skill grant needs only grant:skill and gets maxLevel read", () => {
+  const { store } = open();
+  const g = store.create(op, skillDraft("a", [skillItem("reader")]), lv());
+  expect(g.policy.maxLevel).toBe("read");
+});
+
+test("a write skill needs grant:skill:write, a high skill also grant:skill:high; the preview names them", () => {
+  const { store } = open();
+  const noWrite = required(() => store.create(op, skillDraft("a", [skillItem("reader"), skillItem("writer")]), lv()));
+  expect(noWrite!.required).toEqual(["grant:skill", "grant:skill:write"]);
+  expect(noWrite!.preview).toContain("writer「写」");
+  expect(noWrite!.changes).toContain("新增写级 Skill writer");
+  const written = store.create(op, skillDraft("a", [skillItem("writer")]), lv("grant:skill:write"));
+  expect(written.policy.maxLevel).toBe("write");
+  const noHigh = required(() => store.create(op, skillDraft("b", [skillItem("sender")]), lv("grant:skill:write")));
+  expect(noHigh!.required).toEqual(["grant:skill", "grant:skill:write", "grant:skill:high"]);
+  expect(noHigh!.preview).toContain("sender「高风险」");
+  expect(store.create(op, skillDraft("b", [skillItem("sender")]), lv("grant:skill:write", "grant:skill:high")).policy.maxLevel).toBe("high");
+  expect(store.list().filter((g) => g.family === "skill")).toHaveLength(2);
+});
+
+test("a whole-library grant states the counts and the re-confirmation rule, and its ceiling follows the acks", () => {
+  const { store } = open();
+  const lib: GrantItem[] = [{ kind: "skill_library", all: true }];
+  const d = required(() => store.create(op, skillDraft("a", lib), lv()));
+  expect(d!.preview).toContain("库中当前有 1 个写、1 个高风险 Skill；以后加入库的高风险 Skill 需要重新确认");
+  expect(d!.required).toEqual(["grant:skill", "grant:skill:write", "grant:skill:high"]);
+  // the operator can cap the ceiling below the library's content: then only the lower key is needed
+  const capped = store.create(op, { ...skillDraft("a", lib), policy: { maxLevel: "write" } }, lv("grant:skill:write"));
+  expect(capped.policy.maxLevel).toBe("write");
+});
+
+test("update: raising maxLevel or adding a higher skill needs the matching key; unrelated updates and lowering do not", () => {
+  const { store } = open();
+  const g = store.create(op, skillDraft("a", [skillItem("reader")]), lv());
+  expect(required(() => store.update(op, g.grantId, { items: [skillItem("reader"), skillItem("writer")] }, 1, lv()))!.required)
+    .toEqual(["grant:skill", "grant:skill:write"]);
+  const u2 = store.update(op, g.grantId, { items: [skillItem("reader"), skillItem("writer")] }, 1, lv("grant:skill:write"));
+  expect(u2.policy.maxLevel).toBe("write");
+  // policy.maxLevel up to high is an expansion even with the same items
+  expect(required(() => store.update(op, g.grantId, { policy: { maxLevel: "high" } }, 2, lv("grant:skill:write")))!.required)
+    .toEqual(["grant:skill", "grant:skill:high"]);
+  const u3 = store.update(op, g.grantId, { policy: { maxLevel: "high" } }, 2, lv("grant:skill:high"));
+  expect(u3.policy.maxLevel).toBe("high");
+  // lowering back is not an expansion
+  expect(store.update(op, g.grantId, { policy: { maxLevel: "read" } }, 3, lv()).policy.maxLevel).toBe("read");
+  // without a level lookup nothing changes: the old single key is enough and no ceiling is stored
+  const plain = store.create(op, skillDraft("z", [skillItem("writer")]), ack("skill"));
+  expect(plain.policy.maxLevel).toBeUndefined();
+});

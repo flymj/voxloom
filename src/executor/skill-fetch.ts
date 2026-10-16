@@ -27,7 +27,7 @@ const skillOwnerWire = z.union([
 /** The trusted per-run skill record the parent sends with `run.dispatch`. References only; never paths. */
 export const skillScopeWireSchema = z.object({
   agent: z.array(agentSkillRefSchema).max(64),
-  extra: z.array(agentSkillRefSchema.extend({ origin: z.enum(["account_library", "group_grant"]), owner: skillOwnerWire }).strict()).max(256),
+  extra: z.array(agentSkillRefSchema.extend({ origin: z.enum(["account_library", "group_grant"]), owner: skillOwnerWire, level: z.enum(["read", "write", "high"]).optional() }).strict()).max(256),
 }).strict();
 export type SkillScopeWire = z.infer<typeof skillScopeWireSchema>;
 
