@@ -28,8 +28,8 @@ function fixture() {
     updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
     sendFinalized: async p => { calls.push({ op: "fallback", content: p.presentation.kind === "text" ? p.presentation.text : "" }); if (holdFallback) await fallback.promise; return { providerMessageId: "finalized", mode: "proactive" }; },
   };
-  const pump = () => {
-    const p = new StreamDeliveryPump({ ledger, log, send, visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
+  const pump = (conversationKind: "direct" | "group" = "direct") => {
+    const p = new StreamDeliveryPump({ ledger, log, send, visibility: () => ({ conversationKind, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }), now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => traces.push(s) });
     cleanup.push(() => p.stop()); p.start(); return p;
   };
   async function tick(ms = 1000) { time += ms; for (const fn of listeners) fn(); await Bun.sleep(0); }
@@ -135,4 +135,40 @@ test("failed card retains public progress and the concrete reason", async () => 
  f.pump(); await f.tick();
  expect(f.calls.at(-1)?.content).toContain("personal_tools_unavailable");
  expect(f.calls.at(-1)?.content).toContain("已读取机器清单");
+});
+
+test("a sealed question card cannot consume a resumed answer, even when first sent after completion", async () => {
+  const f = fixture();
+  const [q] = f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: 1 }, event: { kind: "question", text: "Which project?" } }]);
+  const resumed = `${f.id}:after-question:${q!.readSeq}`;
+  f.ledger.ensureStreamRecord({ streamId: resumed, intakeId: f.id, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  f.ledger.publishStreamVersion(f.id, 1, "question"); f.ledger.markStreamTerminal(f.id, 1);
+  f.log.appendBatch(f.id, f.user, true, [
+    { source: { taskId: f.id, runRound: 2, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "answer", text: "NEW ANSWER" } },
+    { source: { taskId: f.id, runRound: 2, sourceSeq: 2 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } },
+  ]);
+  f.ledger.publishStreamVersion(resumed, 1, "answer"); f.ledger.markStreamTerminal(resumed, 1);
+  f.pump(); await f.tick(); await f.tick();
+  const cards = f.calls.filter(c => c.op === "start");
+  expect(cards).toHaveLength(2);
+  expect(cards[0]!.content).toContain("Which project?");
+  expect(cards[0]!.content).not.toContain("NEW ANSWER");
+  expect(cards[0]!.content).not.toContain("本轮运行已结束");
+  expect(cards[1]!.content).toContain("NEW ANSWER");
+  expect(cards[1]!.content).not.toContain("Which project?");
+});
+
+
+test("sealed group question fallback preserves the public question and excludes private answer text", async () => {
+  const f = fixture();
+  f.log.appendBatch(f.id, f.user, false, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "private", text: "PRIVATE BODY" } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 2 }, event: { kind: "question", text: "Which public project?" } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 1, "question"); f.ledger.markStreamTerminal(f.id, 1);
+  f.ledger.requireStreamFallback(f.id);
+  f.pump("group"); await f.tick();
+  const fallback = f.calls.find(c => c.op === "fallback")!;
+  expect(fallback.content).toContain("Which public project?");
+  expect(fallback.content).not.toContain("PRIVATE BODY");
 });

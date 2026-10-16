@@ -23,6 +23,7 @@ import { principalAccountId, type RunAuthority } from "../run-authority.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
 import type { LoggedEvent } from "./run-events/model.ts";
 import { chooseDeliveryMode, type DeliveryMode, type DeliveryModeInput } from "./run-events/mode.ts";
+import { cardAfterQuestion, cardStartSeq } from "./run-events/card-segment.ts";
 import type { ParentEventSink } from "./run-events/parent-sink.ts";
 
 export type DeliveryContentKind = "question" | "approval_needed" | "account_needed" | "result" | "failure";
@@ -497,7 +498,7 @@ export class ChannelTaskCoordinator {
    * selection is retried on a later tick instead of silently falling back to the legacy exit.
    */
   #modeFor(intake: IntakeView, userId: string, requestId: string): { mode: DeliveryMode | null; streamId: string } {
-    const streamId = intake.intakeId;
+    const streamId = this.#latestStreamId(intake.intakeId);
     try {
       // An explicitly requested robot copy retains the established delivery plan.
       if (intake.resultRobot !== null) return { mode: "legacy", streamId };
@@ -516,6 +517,49 @@ export class ChannelTaskCoordinator {
       return { mode: stored !== null ? stored.mode : chosen, streamId };
     } catch (error) {
       return { mode: error instanceof Error && error.message === "run_event_support_pending" && intake.provider !== "workbench" ? null : "legacy", streamId };
+    }
+  }
+
+  #latestStreamId(intakeId: string): string {
+    const records = this.#p.ledger.listStreamRecords(intakeId)
+      .sort((a, b) => cardStartSeq(intakeId, a.streamId) - cardStartSeq(intakeId, b.streamId));
+    // Complete an interrupted rotation: creating the successor proves its predecessor has ended at that question.
+    for (let i = 0; i < records.length - 1; i += 1) {
+      const prior = records[i]!;
+      const end = cardStartSeq(intakeId, records[i + 1]!.streamId);
+      if (prior.terminalVersion !== null || end <= cardStartSeq(intakeId, prior.streamId)) continue;
+      const version = prior.targetVersion + 1;
+      this.#p.ledger.publishStreamVersion(prior.streamId, version, streamPayloadDigest("question", cardStartSeq(intakeId, prior.streamId) + 1, end));
+      this.#p.ledger.markStreamTerminal(prior.streamId, version);
+    }
+    return records.at(-1)?.streamId ?? intakeId;
+  }
+
+  /** Resume the same task with a new delivery identity after each answered question. */
+  #resumeCard(w: Watch, status: string): void {
+    const events = this.#loggedEvents(w);
+    for (;;) {
+      const start = cardStartSeq(w.intake.intakeId, w.streamId);
+      const question = events.find(e => e.readSeq > start && e.event.kind === "question");
+      if (question === undefined) return;
+      const round = Math.max(0, ...events.filter(e => e.readSeq <= question.readSeq).map(e => e.source.runRound));
+      const resumed = events.some(e => e.readSeq > question.readSeq && e.source.runRound > round);
+      if (!resumed && (status === "waiting_for_input" || w.last !== "waiting_for_input")) return;
+      const prior = this.#p.ledger.streamRecord(w.streamId);
+      if (prior === null) return;
+      const streamId = cardAfterQuestion(w.intake.intakeId, question.readSeq);
+      // Persist the successor before closing the old card, so a restart can always find the active segment.
+      this.#p.ledger.ensureStreamRecord({ streamId, intakeId: prior.intakeId, targetKind: prior.targetKind,
+        hostAccountId: prior.hostAccountId, connectionId: prior.connectionId, conversationId: prior.conversationId,
+        conversationKind: prior.conversationKind, ...(prior.recipient === null ? {} : { recipient: prior.recipient }), mode: prior.mode });
+      if (prior.terminalVersion === null) {
+        const version = prior.targetVersion + 1;
+        this.#p.ledger.publishStreamVersion(prior.streamId, version, streamPayloadDigest("question", start + 1, question.readSeq));
+        this.#p.ledger.markStreamTerminal(prior.streamId, version);
+      }
+      w.streamId = streamId;
+      w.lastReadSeq = question.readSeq;
+      w.last = null;
     }
   }
 
@@ -538,7 +582,7 @@ export class ChannelTaskCoordinator {
       }
       // A streaming task never queues terminal deliveries; its stream record's terminal version is the finished mark. A workbench
       // preview is not that: its terminal deliveries are queued as for any other task, so only the delivery keys above decide.
-      const stream = this.#p.ledger.streamRecord(intake.intakeId);
+      const stream = this.#p.ledger.streamRecord(this.#latestStreamId(intake.intakeId));
       if (stream !== null && stream.terminalVersion !== null && intake.provider !== "workbench") continue;
       // After a restart the session may already be in a later epoch; the task is then simply watched under that one.
       try { const authority = authorityOfIntake(intake, intake.userId);
@@ -577,9 +621,9 @@ export class ChannelTaskCoordinator {
           if (e.event.kind === "question") w.counts.question += 1;
           else if (e.event.kind === "status" && e.event.code === "waiting_approval") w.counts.approval += 1;
           else if (e.event.kind === "status" && e.event.code === "waiting_account") w.counts.account += 1;
-          if (e.event.kind === "question" || e.event.kind === "status" || e.event.kind === "terminal") publishedTos.push(e.readSeq);
+          if (e.readSeq > cardStartSeq(w.intake.intakeId, w.streamId) && (e.event.kind === "question" || e.event.kind === "status" || e.event.kind === "terminal")) publishedTos.push(e.readSeq);
         }
-        w.lastReadSeq = Math.max(w.lastReadSeq, record === null ? 0 : publishedTos[Math.min(record.targetVersion, publishedTos.length) - 1] ?? 0);
+        w.lastReadSeq = Math.max(w.lastReadSeq, cardStartSeq(w.intake.intakeId, w.streamId), record === null ? 0 : publishedTos[Math.min(record.targetVersion, publishedTos.length) - 1] ?? 0);
       } else {
         // After a restart, deliveries already queued for earlier states must not be queued again.
         for (const d of this.#p.ledger.listDeliveries({ intakeId: w.intake.intakeId })) {
@@ -592,6 +636,7 @@ export class ChannelTaskCoordinator {
       w.seeded = true;
     }
     const outcome = await this.#p.tasks.channelTaskOutcome(w.userId, w.requestId);
+    if (w.mode === "streaming" && !this.#preview(w)) this.#resumeCard(w, outcome.status);
     // Taint goes from unset to set within an epoch and is checked on every observation, not only when the status changes.
     if (outcome.usedPersonalData && !w.delegated) {
       const current = this.#p.ledger.getSession(w.scopeKey);
@@ -647,7 +692,7 @@ export class ChannelTaskCoordinator {
         published = "status";
       } else if (status === "waiting_for_input") {
         const { n, fresh } = next("question");
-        if (fresh) {
+        if (fresh || this.#p.ledger.streamRecord(w.streamId)?.targetVersion === 0) {
           const existing = this.#loggedEvents(w).findLast(e => e.event.kind === "question");
           logged = existing?.event.kind === "question" && existing.event.text === (outcome.question ?? "") ? existing
             : await sink.writeParentEvent({ kind: "question", text: outcome.question ?? "" }, { taskId: w.requestId, runRound: 0, sourceSeq: 0 });
