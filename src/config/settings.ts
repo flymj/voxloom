@@ -77,7 +77,8 @@ export const MAX_MCP_SERVERS = 32;
 export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
 const MAX_MCP_HEADERS = 16;
 const MAX_MCP_TOOL_PATTERNS = 64;
-const FORBIDDEN_MCP_HEADERS = new Set([
+export const MAX_MCP_SECRET_HEADERS = 8;
+export const FORBIDDEN_MCP_HEADERS = new Set([
   "authorization",
   "proxy-authorization",
   "cookie",
@@ -137,6 +138,8 @@ const mcpToolLevelsSchema = z
 const mcpAuthSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
   z.object({ kind: z.literal("bearer") }).strict(),
+  /** Secret request headers only (names in `secretHeaderNames`, values in the credential store). */
+  z.object({ kind: z.literal("headers") }).strict(),
   z
     .object({
       kind: z.literal("oauth"),
@@ -173,6 +176,20 @@ const mcpHeadersSchema = z
     }
   });
 
+/** Names of the secret request headers; the values live in the credential store (`mcp:<id>`), never in settings. */
+const mcpSecretHeaderNamesSchema = z
+  .array(z.string())
+  .superRefine((names, context) => {
+    if (names.length > MAX_MCP_SECRET_HEADERS) context.addIssue({ code: "custom", message: "too many MCP secret headers" });
+    const seen = new Set<string>();
+    for (const name of names) {
+      if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/u.test(name)) context.addIssue({ code: "custom", message: "MCP secret header name is invalid" });
+      else if (FORBIDDEN_MCP_HEADERS.has(name.toLowerCase())) context.addIssue({ code: "custom", message: `MCP header ${name} is managed by VoxLoom` });
+      if (seen.has(name.toLowerCase())) context.addIssue({ code: "custom", message: `duplicate MCP secret header ${name}` });
+      seen.add(name.toLowerCase());
+    }
+  });
+
 const mcpServerSchema = z
   .object({
     serverId: z.string().regex(MCP_SERVER_ID_PATTERN),
@@ -181,6 +198,7 @@ const mcpServerSchema = z
     transport: z.literal("streamable-http").default("streamable-http"),
     auth: mcpAuthSchema.default({ kind: "none" }),
     headers: mcpHeadersSchema.optional(),
+    secretHeaderNames: mcpSecretHeaderNamesSchema.optional(),
     timeoutMs: z.number().int().min(1_000).max(300_000).default(DEFAULT_MCP_TIMEOUT_MS),
     readOnly: z.boolean().default(true),
     tools: z
@@ -205,6 +223,18 @@ const mcpServerSchema = z
   })
   .strict()
   .superRefine((server, context) => {
+    const secrets = server.secretHeaderNames ?? [];
+    if (secrets.length > 0 && server.auth.kind !== "bearer" && server.auth.kind !== "headers") {
+      context.addIssue({ code: "custom", message: "secret headers need bearer or headers authentication" });
+    }
+    if (server.auth.kind === "headers" && secrets.length === 0) {
+      context.addIssue({ code: "custom", message: "headers authentication needs at least one secret header name" });
+    }
+    const plain = new Set(Object.keys(server.headers ?? {}).map((name) => name.toLowerCase()));
+    for (const name of secrets) {
+      if (plain.has(name.toLowerCase())) context.addIssue({ code: "custom", message: `MCP header ${name} is both plain and secret` });
+    }
+    if (server.profile === "knowloom" && secrets.length > 0) context.addIssue({ code: "custom", message: "a knowloom MCP server takes no secret headers" });
     if (server.profile !== "knowloom") return;
     if (server.auth.kind !== "bearer") context.addIssue({ code: "custom", message: "a knowloom MCP server uses bearer authentication" });
     if (!server.readOnly) context.addIssue({ code: "custom", message: "a knowloom MCP server is read-only" });

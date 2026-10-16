@@ -1,3 +1,4 @@
+import { mcpCredentialComplete } from "./credential-view.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
@@ -160,7 +161,7 @@ export function createMcpMountHost(options: {
     const key = `${owner}\u0000${config.serverId}\u0000${config.url}`;
     const cached = toolCache.get(key);
     if (cached !== undefined && Date.now() - cached.at < TOOL_CACHE_MS) return cached.tools;
-    if (config.auth.kind !== "none" && scope.credentials.getMcpCredential(config.serverId) === null) throw new McpError("unauthorized", "not authenticated");
+    if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(config.serverId))) throw new McpError("unauthorized", "not authenticated");
     const client = clientFor(owner, scope, config);
     try {
       const tools = await client.listTools({ signal });
@@ -223,14 +224,14 @@ export function createMcpMountHost(options: {
         serverId: item.serverId,
         label: item.label,
         readOnly: item.readOnly,
-        credentialConfigured: scope.credentials.getMcpCredential(item.serverId) !== null,
+        credentialConfigured: mcpCredentialComplete(item, scope.credentials.getMcpCredential(item.serverId)) && item.auth.kind !== "none",
       }));
     },
     async tools(ownerAccountId, serverId, signal) {
       const scope = scopeOf(ownerAccountId);
       const config = readSettings(scope.paths).mcpServers.find((item) => item.serverId === serverId && mountable(item));
       if (config === undefined) return { ok: false, reason: "unknown_server" };
-      if (config.auth.kind !== "none" && scope.credentials.getMcpCredential(serverId) === null) return { ok: false, reason: "not_authenticated" };
+      if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(serverId))) return { ok: false, reason: "not_authenticated" };
       try {
         const raw = await fetchTools(ownerAccountId, scope, config, AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]));
         const changed = declarationChanges(scope.paths.root, config, raw);

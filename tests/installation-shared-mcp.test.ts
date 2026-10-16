@@ -1,6 +1,7 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { writeSettings } from "../src/config/settings.ts";
 import { createMcpMountHost } from "../src/mcp/mount-host.ts";
 import {
   isShareExpansion,
+  mcpSharingBindings,
   normalizeSharedMcp,
   sharedMcpFingerprint,
   sharedMcpPreviewText,
@@ -395,4 +397,50 @@ test("sharedMcpPreviewText and normalizeSharedMcp know the high access", () => {
   expect(text).toContain("每小时最多 5 次");
   expect(isShareExpansion([{ serverId: "q", tools: [{ name: "a", access: "high" }] }], [{ serverId: "q", tools: [{ name: "a", access: "write" }] }])).toBe(false);
   expect(isShareExpansion([{ serverId: "q", tools: [{ name: "a", access: "write" }] }], [{ serverId: "q", tools: [{ name: "a", access: "high" }] }])).toBe(true);
+});
+
+test("fingerprint: secret and plain header name sets and the auth kind count, credential values do not; legacy servers keep their fingerprint", async () => {
+  const base = { serverId: "quotes", url: "https://q.example.test/mcp", auth: { kind: "bearer" as const } };
+  // a server with no custom headers hashes exactly as before (existing confirmations stay valid)
+  expect(sharedMcpFingerprint(base)).toBe(createHash("sha256").update("quotes\0https://q.example.test/mcp\0bearer").digest("hex").slice(0, 16));
+  const withSecret = sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-API-Key"] });
+  expect(withSecret).not.toBe(sharedMcpFingerprint(base));
+  expect(sharedMcpFingerprint({ ...base, secretHeaderNames: ["x-api-key"] })).toBe(withSecret); // case-insensitive
+  expect(sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-API-Key", "X-Tenant"] })).toBe(sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-Tenant", "X-API-Key"] }));
+  expect(sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-Tenant"] })).not.toBe(withSecret);
+  expect(sharedMcpFingerprint({ ...base, headers: { "x-mode": "a" } })).toBe(sharedMcpFingerprint({ ...base, headers: { "x-mode": "b" } })); // plain values are not identity
+  expect(sharedMcpFingerprint({ ...base, headers: { "x-mode": "a" } })).not.toBe(sharedMcpFingerprint(base));
+  expect(sharedMcpFingerprint({ ...base, auth: { kind: "headers" }, secretHeaderNames: ["X-API-Key"] })).not.toBe(withSecret);
+  expect(mcpSharingBindings({ ...base, secretHeaderNames: ["X-Tenant", "X-API-Key"] })).toEqual({
+    fingerprint: sharedMcpFingerprint({ ...base, secretHeaderNames: ["X-Tenant", "X-API-Key"] }), authKind: "bearer", secretHeaderNames: ["X-API-Key", "X-Tenant"],
+  });
+});
+
+test("entry status: rotating a bearer or secret header keeps it active; changing the auth kind or header-name set needs reconfirm", async () => {
+  const f = setup();
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key"] })] });
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: f.mock.accessToken, headers: { "X-API-Key": "first-key-value-0001" } });
+  const set = await f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: f.installation.revision, acknowledged: ["group_share"] });
+  const status = () => f.admin.installationSharedMcpView(f.admin.installation(f.id)).sharedMcp[0]!.status;
+  expect(status()).toBe("active");
+  // rotation by the source: same names, new values
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: "rotated-bearer-token-9", headers: { "X-API-Key": "second-key-value-0002" } });
+  expect(status()).toBe("active");
+  // a missing secret header makes it unavailable, not a reconfirm
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: "rotated-bearer-token-9" });
+  expect(status()).toBe("unavailable");
+  f.credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: "rotated-bearer-token-9", headers: { "X-API-Key": "second-key-value-0002", "X-Tenant": "tenant-value-0003" } });
+  // adding a name changes the set
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key", "X-Tenant"] })] });
+  expect(status()).toBe("needs_reconfirm");
+  // back to the confirmed set: active again
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key"] })] });
+  expect(status()).toBe("active");
+  // a plain header name or a different auth kind also changes the identity
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { secretHeaderNames: ["X-API-Key"], headers: { "x-mode": "demo" } })] });
+  expect(status()).toBe("needs_reconfirm");
+  writeSettings(f.paths, { mcpServers: [server("quotes", f.mock.url, { auth: { kind: "headers" }, secretHeaderNames: ["X-API-Key"] })] });
+  expect(status()).toBe("needs_reconfirm");
+  // re-saving the share after such a change needs the group_share acknowledgement again
+  await expect(f.admin.setInstallationSharedMcp(f.id, { servers: quotes, expectedRevision: set.revision })).rejects.toMatchObject({ code: "confirmation_required" });
 });

@@ -29,6 +29,8 @@ export interface MockMcpOptions {
   authenticateAsText?: boolean;
   /** Seconds the issued access tokens claim to live. Default 3600. */
   expiresIn?: number;
+  /** Request headers (lowercase name -> value) every /mcp request must carry, mutable so a test can rotate one; the bearer check is skipped when this is set. */
+  requiredHeaders?: Record<string, string>;
   /** Extra tools served (and answered with "done <name>") next to the default ones; an entry with an existing name replaces it. */
   extraTools?: Array<{ name: string; description?: string; annotations?: Record<string, unknown> }>;
 }
@@ -130,7 +132,11 @@ export function startMockMcpServer(options: MockMcpOptions = {}): MockMcpServer 
         return reply(200);
       }
       if (request.method !== "POST") return reply(405);
-      if (protectedEndpoint && headers.authorization !== `Bearer ${state.accessToken}`) {
+      const headerGate = protectedEndpoint && options.requiredHeaders !== undefined;
+      if (headerGate && !Object.entries(options.requiredHeaders!).every(([name, value]) => headers[name] === value)) {
+        return reply(401, JSON.stringify({ error: "unauthorized" }), { "content-type": "application/json" });
+      }
+      if (protectedEndpoint && !headerGate && headers.authorization !== `Bearer ${state.accessToken}`) {
         return reply(401, JSON.stringify({ error: "unauthorized" }), {
           "content-type": "application/json",
           "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,

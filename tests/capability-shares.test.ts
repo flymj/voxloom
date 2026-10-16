@@ -121,3 +121,48 @@ test("account mode shows the source account's latest delegated tasks for that in
   expect(byId.get(a.installationId)!.recentUse).toEqual([{ auditId: "t-1", taskId: "t-1", createdAt: 42, requesterName: "Ada", senderId: "Ada（9f3a）", status: "completed", outcome: "completed" }]);
   expect(byId.get(b.installationId)!.recentUse).toEqual([]);
 });
+
+test("MCP-mode rows say which server and which stored credential (last4 / update time) the group uses, never a value", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-cap-shares-cred-")));
+  roots.push(root);
+  const registry = Registry.open(resolvePaths(root).registryDb);
+  registries.push(registry);
+  const agent = registry.createAgent({ displayName: "Helper", instructions: "x", modelId: "fixture:model", capabilityPacks: ["assistant"] });
+  registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+  const share = (conversationId: string, name: string, serverId: string) => {
+    registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: "group", displayName: name, seenAt: 1 });
+    const bound = registry.bindGroup("c1", conversationId, agent.agentId, null);
+    const mode = registry.setInstallationGroupSharing(bound.installationId, { mode: "mcp", sourceAccountId: X, pluginIds: [] }, bound.revision, "operator");
+    registry.setInstallationSharedMcp(bound.installationId, [{ serverId, tools: [{ name: "lookup", access: "read" }], fingerprint: "f", confirmedAt: 1 }], mode.revision);
+    return bound.installationId;
+  };
+  const a = share("g-a", "Group A", "quotes");
+  const b = share("g-b", "Group B", "quotes");
+  const gone = share("g-c", "Group C", "removed");
+  const asked: Array<[string, string]> = [];
+  const shares = new CapabilityShares({
+    registry, origin: ORIGIN, auth: { user: () => user(X) },
+    sharedServer: (accountId, serverId) => {
+      asked.push([accountId, serverId]);
+      return serverId === "quotes"
+        ? { label: "Quotes", credential: { state: "configured", bearer: { last4: "1234", updatedAt: 1_000 }, headers: [{ name: "X-API-Key", last4: "9876", updatedAt: 2_000 }] } }
+        : null;
+    },
+  });
+  const response = await shares.handle(new Request(`${ORIGIN}/api/auth/v1/capability-shares`, { method: "GET" }));
+  const text = await response!.text();
+  const { shares: rows } = JSON.parse(text) as { shares: any[] };
+  const byId = new Map(rows.map((row) => [row.installationId, row]));
+  for (const id of [a, b]) {
+    expect(byId.get(id).sharedMcp).toEqual([{
+      serverId: "quotes", label: "Quotes", tools: [{ name: "lookup", access: "read" }],
+      credential: { state: "configured", bearer: { last4: "1234", updatedAt: 1_000 }, headers: [{ name: "X-API-Key", last4: "9876", updatedAt: 2_000 }] },
+    }]);
+  }
+  expect(byId.get(a).conversationName).toBe("Group A");
+  expect(byId.get(b).conversationName).toBe("Group B");
+  // a server that no longer exists in the source's settings keeps its id as the label and has no credential info
+  expect(byId.get(gone).sharedMcp[0]).toMatchObject({ serverId: "removed", label: "removed", credential: null });
+  expect(asked.every(([accountId]) => accountId === X)).toBe(true);
+  expect(text).not.toMatch(/accessToken|"value"|secret/iu);
+});

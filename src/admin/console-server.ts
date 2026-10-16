@@ -76,6 +76,8 @@ import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.t
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { readSettings } from "../config/settings.ts";
+import { mcpToolRefLevel } from "../mcp/servers.ts";
+import { mcpCredentialView } from "../mcp/credential-view.ts";
 import { readSharedSkillSourceHosts } from "../config/skill-source-hosts.ts";
 import { readSharedSkillRoots, SkillRootError, skillRootFailure } from "../config/skill-roots.ts";
 import { browseSkillRootDirectories, parseSkillRootBrowseQuery, SkillRootBrowseError } from "../skills/skill-root-browser.ts";
@@ -775,6 +777,11 @@ export async function startAdminConsole(options: {
   let stopServer: (() => Promise<void>) | null = null;
   // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
   const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true });
+  /** Prices MCP tool refs (`<server>__<tool>`) found in a skill from the MCP settings of the scope the skill is installed in. */
+  const mcpRefLevelIn = (paths: VoxLoomPaths) => (ref: string): "read" | "write" | "high" | null => {
+    try { return mcpToolRefLevel(readSettings(paths).mcpServers, ref); } catch { return null; }
+  };
+  const platformToolLevelOf = mcpRefLevelIn(options.paths);
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     sources: { paths: options.paths, credentials },
@@ -786,7 +793,7 @@ export async function startAdminConsole(options: {
       overview: {
         agents: (owner) => {
           if (options.accountWorker === true ? owner !== `account:${basename(options.paths.root)}` : owner !== "platform") return null;
-          const store = new AgentSkillStore(options.paths.root);
+          const store = new AgentSkillStore(options.paths.root, { toolLevelOf: platformToolLevelOf });
           return admin.listAgents().map((agent) => {
             let installed: import("../skills/run-skill-scope.ts").LibraryEntryInfo[] = [];
             try { installed = store.list(agent.agentId).map(({ name, digest, description, level, access }) => ({ name, digest, description, level, access })); } catch { /* unreadable store: none listed */ }
@@ -800,9 +807,15 @@ export async function startAdminConsole(options: {
           },
         }),
       },
+      toolLevelOf: (owner, ref) => {
+        if (owner.startsWith("account:") && options.accountWorker !== true) {
+          try { return mcpRefLevelIn(prepareAccountTenant(options.paths, owner.slice("account:".length)).paths)(ref); } catch { return null; }
+        }
+        return platformToolLevelOf(ref);
+      },
       agentConflict: (owner, name) => {
         if (options.accountWorker === true ? owner !== `account:${basename(options.paths.root)}` : owner !== "platform") return null;
-        const store = new AgentSkillStore(options.paths.root);
+        const store = new AgentSkillStore(options.paths.root, { toolLevelOf: platformToolLevelOf });
         for (const agent of admin.listAgents()) {
           try {
             const found = store.list(agent.agentId).find((skill) => skill.name === name);
@@ -1104,6 +1117,20 @@ export async function startAdminConsole(options: {
       accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
+        sharedServer: (accountId, serverId) => {
+          const tenant = prepareAccountTenant(options.paths, accountId);
+          const config = readSettings(tenant.paths).mcpServers.find((item) => item.serverId === serverId);
+          if (config === undefined) return null;
+          const view = mcpCredentialView(config, CredentialStore.open(tenant.paths.credentialsFile).getMcpCredential(serverId));
+          return {
+            label: config.label,
+            credential: {
+              state: view.state,
+              bearer: view.bearer === null ? null : { last4: view.bearer.last4, updatedAt: view.bearer.updatedAt },
+              headers: view.headers.filter((header) => header.configured).map(({ name, last4, updatedAt }) => ({ name, last4, updatedAt })),
+            },
+          };
+        },
         ...(personalService === null ? {} : { delegatedTasks: (accountId, installationId, limit) => personalService!.delegatedTasks(accountId, installationId, limit) }) });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         agents: userId => agentResolver!.list(userId),

@@ -177,3 +177,45 @@ describe("library integration", () => {
     expect(first.digest).toBe(listed.digest);
   });
 });
+
+describe("MCP refs are priced from the scope's MCP settings (P3 wiring)", () => {
+  test("mcpToolRefLevel: override high, default write, unknown server null", async () => {
+    const { mcpToolRefLevel } = await import("../src/mcp/servers.ts");
+    const servers = [{
+      serverId: "quotes", label: "Q", url: "https://q.example.test/mcp", transport: "streamable-http", auth: { kind: "none" }, timeoutMs: 5000,
+      readOnly: false, tools: { levels: { wipe_all: "high", get_quote: "read" } }, createdAt: "2026-10-17T00:00:00.000Z",
+    }] as never;
+    expect(mcpToolRefLevel(servers, "quotes__wipe_all")).toBe("high");
+    expect(mcpToolRefLevel(servers, "quotes__get_quote")).toBe("read");
+    expect(mcpToolRefLevel(servers, "quotes__submit_order")).toBe("write");
+    expect(mcpToolRefLevel(servers, "other__wipe_all")).toBeNull();
+    expect(mcpToolRefLevel(servers, "noseparator")).toBeNull();
+  });
+
+  test("the console prices an uploaded skill's MCP ref from the platform's settings: a ref to a high tool makes the skill high", async () => {
+    const { startAdminConsole } = await import("../src/admin/console-server.ts");
+    const { resolvePaths } = await import("../src/config/paths.ts");
+    const { writeSettings } = await import("../src/config/settings.ts");
+    const { removeAccountTestRoot } = await import("./helpers/plugin-account.ts");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-access-console-")));
+    const paths = resolvePaths(join(root, "platform"));
+    mkdirSync(paths.root, { recursive: true });
+    writeSettings(paths, { mcpServers: [{
+      serverId: "quotes", label: "Q", url: "https://q.example.test/mcp", transport: "streamable-http", auth: { kind: "none" }, timeoutMs: 5000,
+      readOnly: false, tools: { levels: { wipe_all: "high", get_quote: "read" } }, createdAt: "2026-10-17T00:00:00.000Z",
+    }] });
+    const host = await startAdminConsole({ paths, port: 0, token: "platform-console-token", qcaReadiness: async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }) as never });
+    try {
+      const upload = async (name: string, body: string) => {
+        const form = new FormData();
+        form.append("skill_md", new File([`---\nname: ${name}\ndescription: ${name} desc\n---\n${body}\n`], "SKILL.md"));
+        const response = await fetch(host.origin + "/api/admin/v1/skill-library/upload", { method: "POST", headers: { authorization: "Bearer platform-console-token", origin: host.origin }, body: form });
+        return await response.json() as { entry: { level: string; access: { detected: { level: string } } } };
+      };
+      const dangerous = await upload("dangerous", "Call quotes__wipe_all when asked.");
+      expect(dangerous.entry).toMatchObject({ level: "high", access: { detected: { level: "high" } } });
+      expect((await upload("harmless", "Call quotes__get_quote for prices.")).entry.access.detected.level).toBe("read");
+      expect((await upload("unknown-server", "Call elsewhere__anything.")).entry.access.detected.level).toBe("write");
+    } finally { await host.stop(); await removeAccountTestRoot(root); }
+  });
+});

@@ -8,7 +8,8 @@ import { testMcpConfig, type McpServiceOptions, type McpTestResult } from "./ser
 
 export type McpStatusState =
   | "connected" | "missing_credential" | "unauthorized" | "unreachable" | "invalid" | "no_tools" | "unchecked";
-export type McpCredentialState = "not_needed" | "configured" | "missing";
+import { mcpCredentialView, type McpCredentialState } from "./credential-view.ts";
+export type { McpCredentialState };
 
 /** read / write / high are disjoint visible counts (a high-risk tool is counted under `high` only); denied is hidden. */
 export interface McpStatusCounts { read: number; write: number; high: number; denied: number }
@@ -92,9 +93,10 @@ export class McpStatusStore {
   }
 }
 
-export function credentialStateOf(config: McpServerConfig, store: CredentialStore): McpCredentialState {
-  if (config.auth.kind === "none") return "not_needed";
-  return store.getMcpCredential(config.serverId) === null ? "missing" : "configured";
+/** U2 state derived from the credential view: a partial credential (some secret parts missing) counts as missing. */
+export function credentialStateOf(config: McpServerConfig, store: CredentialStore): "not_needed" | "configured" | "missing" {
+  const state = mcpCredentialView(config, store.getMcpCredential(config.serverId)).state;
+  return state === "partial" ? "missing" : state;
 }
 
 /**
@@ -102,10 +104,14 @@ export function credentialStateOf(config: McpServerConfig, store: CredentialStor
  * (refresh token for OAuth, so a routine token rotation does not invalidate the result). Never reversible.
  */
 export function mcpFingerprint(config: McpServerConfig, store: CredentialStore): string {
-  const credential = config.auth.kind === "none" ? null : store.getMcpCredential(config.serverId);
-  const secret = credential === null ? "" : credential.kind === "oauth" ? (credential.refreshToken ?? credential.accessToken) : credential.accessToken;
+  const credential = config.auth.kind === "none" && (config.secretHeaderNames?.length ?? 0) === 0 ? null : store.getMcpCredential(config.serverId);
+  const secret = credential === null ? "" : credential.kind === "oauth" ? (credential.refreshToken ?? credential.accessToken)
+    : credential.kind === "bearer" ? credential.accessToken : "";
+  const secretHeaders = Object.entries(credential?.headers ?? {}).sort(([left], [right]) => (left < right ? -1 : 1));
   const hash = createHash("sha256");
-  hash.update(JSON.stringify([config.url, config.auth.kind, Object.keys(config.headers ?? {}).sort(), config.readOnly, config.tools ?? null, secret]));
+  hash.update(JSON.stringify([config.url, config.auth.kind, Object.keys(config.headers ?? {}).sort(), config.readOnly, config.tools ?? null, secret,
+    ...(secretHeaders.length === 0 ? [] : [[...(config.secretHeaderNames ?? [])].sort(), secretHeaders]),
+  ]));
   return hash.digest("hex").slice(0, 32);
 }
 

@@ -91,7 +91,7 @@ test("the credential moves from knowledge-source:<id> to mcp:<id> on first acces
   expect(JSON.stringify(listed)).not.toContain(TOKEN);
   expect(raw()).not.toContain("knowledge-source:team");
   expect(raw()).toContain("mcp:team");
-  expect(f.credentials.getMcpCredential("team")).toEqual({ kind: "bearer", accessToken: TOKEN });
+  expect(f.credentials.getMcpCredential("team")).toMatchObject({ kind: "bearer", accessToken: TOKEN });
   expect(f.credentials.getKnowledgeSourceToken("team")).toBe(TOKEN);
   expect(resolveUserKnowledgeSources(f.paths, f.credentials)[0]?.token).toBe(TOKEN);
   // Removing the server removes whichever family still holds the secret.
@@ -124,7 +124,7 @@ test("knowledge source aliases round-trip through mcp list, with a deprecation n
   const mcp = JSON.parse((await runCli([...base, "mcp", "list", "--json"])).stdout) as Array<Record<string, unknown>>;
   expect(mcp).toMatchObject([{ serverId: "team", profile: "knowloom", auth: { kind: "bearer" }, readOnly: true, credentialConfigured: true }]);
   expect((await runCli([...base, "mcp", "list"])).stdout).toMatch(/PROFILE[\s\S]*knowloom/u);
-  expect(f.credentials.getMcpCredential("team")).toEqual({ kind: "bearer", accessToken: TOKEN });
+  expect(f.credentials.getMcpCredential("team")).toMatchObject({ kind: "bearer", accessToken: TOKEN });
   expect(readFileSync(f.settingsFile, "utf8")).not.toContain("knowledgeSources");
   const listed = JSON.parse((await runCli([...base, "knowledge", "source", "list", "--json"])).stdout);
   expect(listed).toEqual([{ sourceId: "team", label: "Team", url: "https://kb.example.internal/mcp/", tokenConfigured: true }]);

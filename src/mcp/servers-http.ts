@@ -17,11 +17,13 @@ import {
   authenticateMcpHeadless,
   beginMcpBrowserAuth,
   clearMcpCredential,
+  clearMcpSecretHeaders,
   listMcpServers,
   McpServerError,
   probeMcpDraft,
   removeMcpServer,
   setMcpCredential,
+  setMcpSecretHeaders,
   updateMcpServer,
   type McpListedServer,
   type McpServiceOptions,
@@ -57,6 +59,7 @@ export interface McpHttpContext {
 const authSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
   z.object({ kind: z.literal("bearer") }).strict(),
+  z.object({ kind: z.literal("headers") }).strict(),
   z.object({
     kind: z.literal("oauth"),
     resource: z.string().max(2_000).optional(),
@@ -70,6 +73,7 @@ const authSchema = z.discriminatedUnion("kind", [
     }).strict().optional(),
   }).strict(),
 ]);
+const secretHeadersSchema = z.record(z.string().max(64), z.string().min(1).max(2_048));
 const putBodySchema = z.object({
   label: z.string().max(200),
   url: z.string().max(2_000),
@@ -84,6 +88,10 @@ const putBodySchema = z.object({
     levels: z.record(z.string().max(128), z.enum(["read", "write", "high"])).optional(),
   }).strict().optional(),
   bearer: z.string().max(8_192).optional(),
+  /** Declared secret header names (values stay as they are); omitted keeps the stored set. */
+  secretHeaderNames: z.array(z.string().max(64)).max(8).optional(),
+  /** Write-only secret header values; omitted keeps them. Rotate or clear through the credential route. */
+  secretHeaders: secretHeadersSchema.optional(),
   acknowledged: z.array(z.string().max(500)).max(200).default([]),
 }).strict();
 const draftBodySchema = z.object({
@@ -95,9 +103,12 @@ const draftBodySchema = z.object({
   readOnly: z.boolean().default(true),
   tools: putBodySchema.shape.tools,
   bearer: z.string().max(8_192).optional(),
+  secretHeaders: secretHeadersSchema.optional(),
 }).strict();
 const credentialBodySchema = z.union([
   z.object({ bearer: z.string().max(8_192) }).strict(),
+  z.object({ secretHeaders: secretHeadersSchema }).strict(),
+  z.object({ clearHeaders: z.array(z.string().max(64)).min(1).max(8) }).strict(),
   z.object({ code: z.string().min(1).max(8_192) }).strict(),
   z.object({ clear: z.literal(true) }).strict(),
 ]);
@@ -211,15 +222,17 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     }
     const body = draftBodySchema.parse(raw);
     if (body.bearer !== undefined && body.auth.kind !== "bearer") throw new McpServerError("invalid_request", "A bearer token only applies to bearer authentication.");
+    const draftSecretNames = Object.keys(body.secretHeaders ?? {});
     const suggestedId = suggestId(body);
     const config = parseMcpServerConfig({
       serverId: "draft", label: body.label.trim(), url: body.url, transport: "streamable-http", auth: body.auth,
       ...(body.headers === undefined || Object.keys(body.headers).length === 0 ? {} : { headers: body.headers }),
+      ...(draftSecretNames.length === 0 ? {} : { secretHeaderNames: draftSecretNames }),
       ...(body.timeoutMs === undefined ? {} : { timeoutMs: body.timeoutMs }),
       readOnly: body.readOnly, ...(body.tools === undefined ? {} : { tools: body.tools }),
       createdAt: new Date(now()).toISOString(),
     });
-    const probed = await probeMcpDraft(config, body.bearer, ctx.service ?? {});
+    const probed = await probeMcpDraft(config, body.bearer, ctx.service ?? {}, body.secretHeaders);
     return accountJson(200, probed.ok
       ? { ok: true, suggestedId, serverInfo: probed.serverInfo, tools: probed.tools }
       : { ok: false, suggestedId, serverInfo: null, tools: [], reason: probed.reason, ...(probed.detail === undefined ? {} : { detail: probed.detail }) });
@@ -297,6 +310,8 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       readOnly: body.readOnly,
       tools: body.tools,
       bearerToken: body.bearer,
+      secretHeaders: body.secretHeaders,
+      secretHeaderNames: body.secretHeaderNames,
     };
     if (stored === undefined) {
       const created = addMcpServer(ctx.paths, ctx.credentials, { ...common, headers: body.headers });
@@ -314,6 +329,8 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     const body = credentialBodySchema.parse(await readAccountJson(request));
     require(serverId);
     if ("bearer" in body) return accountJson(200, setMcpCredential(ctx.paths, ctx.credentials, serverId, { kind: "bearer", accessToken: body.bearer }));
+    if ("secretHeaders" in body) return accountJson(200, setMcpSecretHeaders(ctx.paths, ctx.credentials, serverId, body.secretHeaders));
+    if ("clearHeaders" in body) return accountJson(200, clearMcpSecretHeaders(ctx.paths, ctx.credentials, serverId, body.clearHeaders));
     if ("clear" in body) return accountJson(200, clearMcpCredential(ctx.paths, ctx.credentials, serverId));
     try {
       return accountJson(200, await authenticateMcpHeadless(ctx.paths, ctx.credentials, serverId, body.code, ctx.service ?? {}));
@@ -368,7 +385,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
         // `credentialConfigured` here answers "will a call fail for want of a credential": servers without auth are fine.
         return accountJson(200, {
           servers: visible().map((server) => {
-            const credentialState = server.auth.kind === "none" ? "not_needed" : server.credentialConfigured ? "configured" : "missing";
+            const credentialState = server.credential.state === "partial" ? "missing" : server.credential.state;
             return {
               serverId: server.serverId, label: server.label, readOnly: server.readOnly,
               credentialConfigured: credentialState !== "missing", credentialState,

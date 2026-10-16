@@ -38,9 +38,31 @@ export class SharedMcpError extends Error {
   }
 }
 
-/** Identity of what the operator confirmed: a different URL or auth kind invalidates the share. Credential rotation does not. */
-export function sharedMcpFingerprint(config: Pick<McpServerConfig, "serverId" | "url" | "auth">): string {
-  return createHash("sha256").update(`${config.serverId}\0${config.url}\0${config.auth.kind}`).digest("hex").slice(0, 16);
+type FingerprintConfig = Pick<McpServerConfig, "serverId" | "url" | "auth"> & Partial<Pick<McpServerConfig, "headers" | "secretHeaderNames">>;
+
+/**
+ * Identity of what the operator confirmed: server id, URL, auth kind, the secret header name set and the plain header
+ * name set. A different value of any of these invalidates the share; rotating a credential (same names) does not.
+ * Servers without any custom header hash exactly as before (`serverId\0url\0auth`), so existing confirmations stay valid.
+ */
+export function sharedMcpFingerprint(config: FingerprintConfig): string {
+  const secret = [...(config.secretHeaderNames ?? [])].map((name) => name.toLowerCase()).sort();
+  const plain = Object.keys(config.headers ?? {}).map((name) => name.toLowerCase()).sort();
+  const base = `${config.serverId}\0${config.url}\0${config.auth.kind}`;
+  const text = secret.length === 0 && plain.length === 0 ? base : `${base}\0secret:${secret.join(",")}\0plain:${plain.join(",")}`;
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+/**
+ * What a future grant (G2 design 2.5 `bindings.fingerprints`) records about an MCP server: the fingerprint and the
+ * identity facts behind it (auth kind and secret header names, no values). No behaviour depends on it yet.
+ */
+export function mcpSharingBindings(config: FingerprintConfig): { fingerprint: string; authKind: McpServerConfig["auth"]["kind"]; secretHeaderNames: string[] } {
+  return {
+    fingerprint: sharedMcpFingerprint(config),
+    authKind: config.auth.kind,
+    secretHeaderNames: [...(config.secretHeaderNames ?? [])].sort(),
+  };
 }
 
 export interface SharedMcpInputEntry {
@@ -88,7 +110,7 @@ export type SharedMcpStatus = "active" | "needs_reconfirm" | "unavailable";
 
 export function sharedMcpEntryStatus(
   entry: Pick<InstallationSharedMcpServer, "fingerprint">,
-  scope: { config: Pick<McpServerConfig, "serverId" | "url" | "auth" | "profile"> | null; credentialConfigured: boolean },
+  scope: { config: (FingerprintConfig & Pick<McpServerConfig, "profile">) | null; credentialConfigured: boolean },
 ): SharedMcpStatus {
   const { config } = scope;
   if (config === null || config.profile === "knowloom") return "unavailable";

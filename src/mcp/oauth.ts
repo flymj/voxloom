@@ -475,16 +475,18 @@ export function credentialTokenProvider(
   };
   return {
     async header() {
-      let credential = store.getMcpCredential(serverId);
-      if (credential === null) return null;
-      if (credential.kind === "oauth" && credential.expiresAt !== undefined && credential.expiresAt - now() <= REFRESH_SKEW_MS) {
+      const stored = store.getMcpCredential(serverId);
+      if (stored === null || stored.kind === "headers") return null;
+      let accessToken = stored.accessToken;
+      if (stored.kind === "oauth" && stored.expiresAt !== undefined && stored.expiresAt - now() <= REFRESH_SKEW_MS) {
         try {
-          credential = (await refresh()) ?? credential;
+          const refreshed = await refresh();
+          if (refreshed !== null && refreshed.kind !== "headers") accessToken = refreshed.accessToken;
         } catch {
           // keep the old token: it may still be accepted, otherwise the 401 path reports the failure
         }
       }
-      return `Bearer ${credential.accessToken}`;
+      return `Bearer ${accessToken}`;
     },
     async onUnauthorized() {
       if (store.getMcpCredential(serverId)?.kind !== "oauth") return false;

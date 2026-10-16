@@ -1,3 +1,4 @@
+import { mcpCredentialComplete } from "../mcp/credential-view.ts";
 import { z } from "zod";
 import {
   agentTeamCreateSchema,
@@ -1746,6 +1747,11 @@ export class AdminService {
     return this.#registry.listSharedMcpWrites(installationId, limit);
   }
 
+  #credentialComplete(configs: ReturnType<typeof readSettings>["mcpServers"], credentials: CredentialStore, serverId: string): boolean {
+    const config = configs.find((item) => item.serverId === serverId);
+    return config !== undefined && config.auth.kind !== "none" && mcpCredentialComplete(config, credentials.getMcpCredential(serverId));
+  }
+
   /** Where the installation's shared MCP entries resolve: the host's own scope, or (platform host) the source account's tenant. */
   #sharedScope(installation: Pick<ConversationInstallation, "shareSourceAccountId">): {
     owner: string;
@@ -1757,7 +1763,7 @@ export class AdminService {
       return {
         owner: this.#sharedMcpTools?.ownerAccountId ?? "",
         configs: readSettings(this.#requirePaths()).mcpServers,
-        credentialConfigured: (serverId) => this.#credentials.getMcpCredential(serverId) !== null,
+        credentialConfigured: (serverId) => this.#credentialComplete(readSettings(this.#requirePaths()).mcpServers, this.#credentials, serverId),
       };
     }
     if (this.#accountHost) throw new SharedMcpError("group_share_source_must_be_host", "Sharing sources other than the account itself are not available here.");
@@ -1766,7 +1772,7 @@ export class AdminService {
     return {
       owner: source,
       configs: readSettings(tenant.paths).mcpServers,
-      credentialConfigured: (serverId) => credentials.getMcpCredential(serverId) !== null,
+      credentialConfigured: (serverId) => this.#credentialComplete(readSettings(tenant.paths).mcpServers, credentials, serverId),
     };
   }
 

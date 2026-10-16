@@ -1,3 +1,4 @@
+import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -306,3 +307,31 @@ for (const bound of [false, true]) for (const intent of ["public_read", "shared_
     expect(h.f.runtime.calls).toHaveLength(0);
   });
 }
+
+test("the guard survives a credential rotation by the source but revokes on an auth-kind or header-name change", async () => {
+  const sourceConfig = server({ url: "https://x-crm.example.test/mcp", auth: { kind: "bearer" }, secretHeaderNames: ["X-API-Key"] });
+  const h = setup({ source: SOURCE, sourceConfig });
+  const sourcePaths = prepareAccountTenant(h.paths, SOURCE).paths;
+  h.f.registry.acceptEvent(h.event);
+  await h.dispatcher.tick();
+  expect(h.prepares).toHaveLength(1);
+  const guard = h.prepares[0]!.restrict!.guard!;
+  expect(guard("crm", "lookup")).toBe(true);
+  // X rotates the stored values: settings (names, kind, url) are unchanged, so the run keeps its lease without a reconfirm
+  const store = CredentialStore.open(sourcePaths.credentialsFile);
+  store.putMcpCredential("crm", { kind: "bearer", accessToken: "first-bearer-value-1", headers: { "X-API-Key": "first-key-value-0001" } });
+  store.putMcpCredential("crm", { kind: "bearer", accessToken: "second-bearer-value-2", headers: { "X-API-Key": "second-key-value-0002" } });
+  expect(guard("crm", "lookup")).toBe(true);
+  // a new secret header name, a plain header name, or another auth kind is a different identity
+  for (const changed of [
+    server({ url: sourceConfig.url, auth: { kind: "bearer" }, secretHeaderNames: ["X-API-Key", "X-Tenant"] }),
+    server({ url: sourceConfig.url, auth: { kind: "bearer" }, secretHeaderNames: ["X-API-Key"], headers: { "x-mode": "demo" } }),
+    server({ url: sourceConfig.url, auth: { kind: "headers" }, secretHeaderNames: ["X-API-Key"] }),
+    server({ url: sourceConfig.url, auth: { kind: "bearer" } }),
+  ]) {
+    writeSettings(sourcePaths, { mcpServers: [changed] });
+    expect(guard("crm", "lookup")).toBe(false);
+    writeSettings(sourcePaths, { mcpServers: [sourceConfig] });
+    expect(guard("crm", "lookup")).toBe(true);
+  }
+});

@@ -88,7 +88,7 @@ test("classifyTool: read-only default, hints, patterns", () => {
 test("mcp credentials: validation, 0600 file, redaction deny-list", () => {
   const { paths, store } = fixture();
   store.putMcpCredential("broker", { kind: "oauth", accessToken: "access-token-value-1", refreshToken: "refresh-token-value-1", expiresAt: 1_800_000_000_000, tokenType: "Bearer" });
-  expect(store.getMcpCredential("broker")).toEqual({ kind: "oauth", accessToken: "access-token-value-1", refreshToken: "refresh-token-value-1", expiresAt: 1_800_000_000_000, tokenType: "Bearer" });
+  expect(store.getMcpCredential("broker")).toMatchObject({ kind: "oauth", accessToken: "access-token-value-1", refreshToken: "refresh-token-value-1", expiresAt: 1_800_000_000_000, tokenType: "Bearer" });
   expect(store.getMcpCredential("other")).toBeNull();
   expect(statSync(paths.credentialsFile).mode & 0o777).toBe(0o600);
   const secrets = store.redactionSecrets();
@@ -143,4 +143,24 @@ test("resolveToolLevel: annotation defaults, override, legacy confirm, tier mapp
   expect(mcpToolTier({ readOnly: false }, tool)).toBe("write");
   expect(mcpToolTier({ readOnly: true }, tool)).toBe("denied");
   expect(mcpToolTier({ readOnly: false, tools: { deny: ["t"] } }, tool)).toBe("denied");
+});
+
+test("secretHeaderNames: names only in settings, validated like header names, forbidden names refused, max 8", () => {
+  const { paths } = fixture();
+  const set = (...items: McpServerInput[]) => writeSettings(paths, { mcpServers: items });
+  const ok = set(server("a", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: ["X-API-Key", "X-Tenant"], headers: { "x-mode": "demo" } })).mcpServers[0]!;
+  expect(ok.secretHeaderNames).toEqual(["X-API-Key", "X-Tenant"]);
+  // headers-only authentication needs at least one name
+  expect(set(server("b", "https://mcp.example.com", { auth: { kind: "headers" }, secretHeaderNames: ["X-Key"] })).mcpServers[0]!.auth.kind).toBe("headers");
+  expect(() => set(server("b", "https://mcp.example.com", { auth: { kind: "headers" } }))).toThrow();
+  // forbidden and malformed names, duplicates (case-insensitive), overlap with a plain header, too many, wrong auth kind
+  for (const bad of ["Authorization", "cookie", "Proxy-Authorization", "bad name", "", "x".repeat(65)]) {
+    expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: [bad] }))).toThrow();
+  }
+  expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: ["X-K", "x-k"] }))).toThrow();
+  expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: ["X-K"], headers: { "x-k": "v" } }))).toThrow();
+  expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: Array.from({ length: 9 }, (_, i) => `X-K${i}`) }))).toThrow();
+  expect(set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: Array.from({ length: 8 }, (_, i) => `X-K${i}`) })).mcpServers[0]!.secretHeaderNames).toHaveLength(8);
+  expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "none" }, secretHeaderNames: ["X-K"] }))).toThrow();
+  expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "oauth" }, secretHeaderNames: ["X-K"] }))).toThrow();
 });

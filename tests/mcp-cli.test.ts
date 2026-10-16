@@ -60,9 +60,9 @@ test("bearer server end-to-end: add, list, test, remove", async () => {
     ok: true,
     serverInfo: { name: "mock-mcp", version: "1.2.3" },
     tools: [
-      { name: "get_quote", readOnlyHint: true, confirm: false, allowed: true },
-      { name: "submit_order", confirm: true, allowed: true },
-      { name: "broken", readOnlyHint: true, confirm: false, allowed: true },
+      { name: "get_quote", readOnlyHint: true, confirm: false, allowed: true, level: "read" },
+      { name: "submit_order", confirm: true, allowed: true, level: "write" },
+      { name: "broken", readOnlyHint: true, confirm: false, allowed: true, level: "read" },
     ],
   });
   expect(server.calls.find((call) => call.rpc === "tools/list")?.headers["x-example-mode"]).toBe("demo");
@@ -92,7 +92,7 @@ test("a wrong bearer fails the test with exit 1 and the metadata URL, without le
   // auth bearer replaces the token and the server then works
   expect((await run(["auth", "--id", "q", "--bearer-stdin"], `${server.accessToken}\n`)).code).toBe(0);
   expect((await run(["test", "--id", "q"])).code).toBe(0);
-  expect(store.getMcpCredential("q")).toEqual({ kind: "bearer", accessToken: server.accessToken });
+  expect(store.getMcpCredential("q")).toMatchObject({ kind: "bearer", accessToken: server.accessToken });
   const noCredential = await run(["add", "--id", "nc", "--label", "N", "--url", server.url, "--auth", "bearer"]);
   expect(noCredential.code).toBe(0);
   expect(JSON.parse((await run(["test", "--id", "nc"])).stdout)).toMatchObject({ ok: false, reason: "not_authenticated" });
