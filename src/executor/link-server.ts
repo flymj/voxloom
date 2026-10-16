@@ -136,7 +136,7 @@ export const linkSchemas = {
       modelId: z.string().min(1).max(128),
       providerId: z.string().min(1).max(128),
       apiFormat: apiFormat,
-      requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
+      requestProfile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
       model: z.string().min(1).max(200),
       label: z.string().min(1).max(420).optional(),
       entry: boundedRecord(64, z.unknown()),
@@ -251,7 +251,7 @@ export const linkSchemas = {
       schema_version: z.literal("flyclaw.runtime.models.v1"),
       providers: boundedRecord(32, z.object({
         label: z.string().min(1).max(200), base_url: z.string().regex(PLACEHOLDER_BASE_URL), api_format: apiFormat,
-        request_profile: z.enum(["standard", "opencode-zen"]).optional(),
+        request_profile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
       }).strict()),
       catalog: boundedRecord(512, z.object({
         id: z.string().min(1).max(128), provider: providerId, model: z.string().min(1).max(200), api_format: apiFormat,
@@ -262,7 +262,7 @@ export const linkSchemas = {
       schemaVersion: z.literal(1), revision: z.number().int().positive(),
       providers: z.array(z.object({
         providerId, label: z.string().min(1).max(200), apiFormat, models: z.array(z.string().min(1).max(200)).max(128),
-        requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
+        requestProfile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
       }).strict()).max(32),
       channels: z.array(z.never()).max(0),
     }).strict(),

@@ -41,7 +41,7 @@ const providerProvisionSchema = z
     baseUrl: z.string().trim().min(1).max(2_000),
     apiKey: z.string().trim().max(4_096).default(""),
     apiFormat: z.enum(["openai", "openai-responses", "anthropic"]),
-    requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
+    requestProfile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
     runtimeSettings:runtimeProviderSettingsSchema.optional(),
     models: z.array(modelIdSchema).max(128).default([]),
     sharedModels: z.array(modelIdSchema).max(128).default([]),
@@ -55,7 +55,7 @@ const sharedProviderProvisionSchema = z
     providerId: providerIdSchema,
     label: z.string().trim().min(1).max(200),
     apiFormat: z.enum(["openai", "openai-responses", "anthropic"]),
-    requestProfile: z.enum(["standard", "opencode-zen"]).optional(),
+    requestProfile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
     models: z.array(modelIdSchema).max(128).default([]),
   })
   .strict();
@@ -127,7 +127,7 @@ export interface ProviderProvisionInput {
   baseUrl: string;
   apiKey: string;
   apiFormat: "openai" | "openai-responses" | "anthropic";
-  requestProfile?: "standard" | "opencode-zen" | undefined;
+  requestProfile?: "standard" | "opencode-zen" | "opencode-go" | undefined;
   runtimeSettings?:z.output<typeof runtimeProviderSettingsSchema> | undefined;
   models?: readonly string[];
   sharedModels?: readonly string[];

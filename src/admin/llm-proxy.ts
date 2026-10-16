@@ -127,7 +127,7 @@ function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: st
   const result = new Headers();
   for (const [name, value] of headers.entries()) {
     const anthropicHeader = upstreamKey === "x-api-key" && ANTHROPIC_REQUEST_HEADERS.has(name);
-    if (!FORWARDED_REQUEST_HEADERS.has(name) && !anthropicHeader && !(profile === "opencode-zen" && ZEN_REQUEST_HEADERS.has(name))) continue;
+    if (!FORWARDED_REQUEST_HEADERS.has(name) && !anthropicHeader && !((profile === "opencode-zen" || profile === "opencode-go") && ZEN_REQUEST_HEADERS.has(name))) continue;
     result.set(name, value);
   }
   if (upstreamKey === "x-api-key" && !result.has("anthropic-version")) result.set("anthropic-version", DEFAULT_ANTHROPIC_VERSION);
