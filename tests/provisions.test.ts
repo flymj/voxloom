@@ -93,7 +93,8 @@ test("shared request profiles survive redaction and Zen to Go changes", () => {
   expect(JSON.stringify(zen)).not.toContain("opencode.ai");
   expect(sharedProviderView(zen)).toEqual(zen);
   const go = sharedProviderView({ ...provider, baseUrl: "https://opencode.ai/zen/go/v1" });
-  expect(go).toMatchObject({ requestProfile: "standard" });
+  expect(go).toMatchObject({ requestProfile: "opencode-go" });
+  expect(sharedProviderView(go)).toEqual(go);
   const snapshot = readSharedProvisionsRoot(fixture().root);
   expect(provisionsDigest({ ...snapshot, providers: [zen] })).not.toBe(provisionsDigest({ ...snapshot, providers: [go] }));
 });

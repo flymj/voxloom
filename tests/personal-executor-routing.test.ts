@@ -1109,7 +1109,9 @@ describe("model.config content", () => {
       expect(linkSchemas.modelConfig.safeParse(badProvisions).success).toBe(false);
     }
     writeProvisionsRoot(root, { schemaVersion: 1, revision: 2, channels: [], providers: [{ ...provider, baseUrl: "https://opencode.ai/zen/go/v1" }] });
-    expect(buildExecutorModelConfig(root).runtimeModels.providers["zen-alias"]).toMatchObject({ request_profile: "standard" });
+    const goConfig = buildExecutorModelConfig(root);
+    expect(goConfig.runtimeModels.providers["zen-alias"]).toMatchObject({ request_profile: "opencode-go" });
+    expect(linkSchemas.modelConfig.safeParse(goConfig).success).toBe(true);
   });
 
   test("private routes infer original upstream profile and respect explicit values", () => {
