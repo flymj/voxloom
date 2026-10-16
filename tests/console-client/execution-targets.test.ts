@@ -179,6 +179,40 @@ describe("machine table and login workflows", () => {
     expect(h.calls.map(call => call.path)).toEqual(["/ops/targets", "/ops/targets/test-logins", "/ops/targets/lab"]);
     expect(writes(h)).toHaveLength(0); h.dispose();
   });
+  test("HTTP without randomUUID can open and save a new machine", async () => {
+    const h = await setup(); await h.page.refresh();
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    const webCrypto = globalThis.crypto;
+    try {
+      Object.defineProperty(globalThis, "crypto", { configurable: true, value: { getRandomValues: webCrypto.getRandomValues.bind(webCrypto) } });
+      h.button("添加机器").click(); await flush();
+      expect(h.document.querySelectorAll("dialog")[0]?.open).toBe(true);
+      h.input("target-host", "http.invalid"); h.input("target-user", "reader"); await pasteKey(h); await save(h);
+      const id = writes(h)[0]?.options.body.targetId;
+      expect(id).toMatch(/^machine-[a-f0-9-]+$/);
+      expect(h.document.querySelectorAll("dialog")).toHaveLength(0);
+    } finally { if (descriptor) Object.defineProperty(globalThis, "crypto", descriptor); h.dispose(); }
+  });
+  test("failed modal opening shows a safe error and allows retry", async () => {
+    const h = await setup(); await h.page.refresh();
+    const create = h.document.createElement;
+    let fail = true;
+    h.document.createElement = (tag: string) => {
+      const node = create(tag);
+      if (tag === "dialog" && fail) node.showModal = () => { throw new Error(syntheticKey); };
+      return node;
+    };
+    try {
+      h.button("添加机器").click(); await flush();
+      expect(h.page.node.textContent).toContain("无法打开机器配置，请重试或刷新页面。");
+      expect(h.page.node.textContent).not.toContain(syntheticKey);
+      expect(h.document.querySelectorAll("dialog")).toHaveLength(0);
+      expect(h.button("添加机器").disabled).toBe(false);
+      fail = false; h.button("添加机器").click(); await flush();
+      expect(h.document.querySelectorAll("dialog")[0]?.open).toBe(true);
+      expect(h.page.node.textContent).not.toContain("无法打开机器配置");
+    } finally { h.dispose(); }
+  });
   test("minimal creation chooses defaults and clears the private key after a confirmed response", async () => {
     const h = await setup(); await h.page.refresh(); h.button("添加机器").click(); await flush();
     h.input("target-host", "lab.invalid"); h.input("target-user", "developer"); await pasteKey(h);
