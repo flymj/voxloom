@@ -36,7 +36,7 @@ async function fixture() {
   await put(client, "entry.ts", entry);
   await put(client, "message.ts", 'export const message = "控制台模块已就绪";');
   await put(client, "index.html", html);
-  for (const [index, name] of ["tokens", "layout", "components", "ui", "channels", "tasks", "account"].entries()) {
+  for (const [index, name] of ["tokens", "layout", "components", "ui", "channels", "tasks", "account", "knowledge", "resources"].entries()) {
     await put(client, `styles/${name}.css`, styles[index]!);
   }
   return { root, client };
