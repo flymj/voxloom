@@ -383,7 +383,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       content.append(tableScroll(modelTable)); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知")), button("清除 MCP 地址", () => { void clearSetting(); })); content.append(webAccessRow(), workspaceWriteRow()); renderStatus(); content.append(connection); if (!form) settingsForm();
+      content.append(note("配置版本：" + String(settings.schemaVersion ?? "未知")), button("清除 MCP 地址", () => { void clearSetting(); })); content.append(operator ? webAccessRow() : note("网页搜索和网页读取为基础能力；在会话绑定中启用或关闭该会话的网页访问。"), workspaceWriteRow()); renderStatus(); content.append(connection); if (!form) settingsForm();
     }
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }

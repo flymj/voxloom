@@ -162,3 +162,9 @@ test("trusted delivery hint explains host routing without exposing source identi
   expect(built.maxWallSeconds).toBe(17);
   expect(built.input.limits).toEqual({max_wall_seconds: 17});
  });
+
+test("personal web tools are basic capabilities even when legacy account setting is off", () => {
+  const f = fixture();
+  writeFileSync(join(f.root, "settings.json"), JSON.stringify({ schemaVersion: 1, webAccessEnabled: false }));
+  expect(f.build().input.webAccessEnabled).toBe(true);
+});

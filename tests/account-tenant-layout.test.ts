@@ -92,7 +92,7 @@ test("prepares private canonical account roots without inheriting machine state"
   }
   expect(readdirSync(first.root).sort()).toEqual(["home", "projects", "settings.json", "tmp"]);
   expect(readSettings(first.paths).knowloomMcpUrl).toBe("");
-  expect(JSON.parse(readFileSync(join(first.root, "settings.json"), "utf8"))).toEqual({ schemaVersion: 1, knowloomMcpUrl: "" });
+  expect(JSON.parse(readFileSync(join(first.root, "settings.json"), "utf8"))).toEqual({ schemaVersion: 1, knowloomMcpUrl: "", webAccessEnabled: true });
   expect(statSync(join(first.root, "settings.json")).mode & 0o777).toBe(0o600);
   expect(existsSync(first.paths.credentialsFile)).toBe(false);
   expect(existsSync(first.paths.registryDb)).toBe(false);
