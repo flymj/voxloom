@@ -181,3 +181,34 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
   .vl-md { grid-template-columns: minmax(0, 1fr) !important; }
   .vl-toasts { left: 16px; right: 16px; max-width: none; }
 }
+
+/* MCP page (U3) */
+.vm-detail { padding: 14px 16px; }
+.vm-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.vm-head h2 { margin: 0; overflow-wrap: anywhere; }
+.vm-head-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.vm-url { margin: 6px 0; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.vm-block { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vm-block h3 { margin: 0 0 6px; font-size: 12px; }
+.vm-name { display: grid; gap: 2px; min-width: 0; }
+.vm-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.vm-statuscell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vm-cred-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; font-size: 11px; }
+.vm-cred-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vm-lasterr { margin: 6px 0 0; font-size: 11px; color: var(--muted); }
+.vm-warn { color: var(--vl-warn-fg); }
+.vm-tools { width: 100%; }
+.vm-tools-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.vm-tool-name { display: grid; gap: 2px; min-width: 0; }
+.vm-desc { font-size: 10px; overflow-wrap: anywhere; }
+.vm-level-cell { white-space: normal; }
+.vm-source { font-size: 10px; }
+.vm-ack { margin-top: 6px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.vm-rows { display: grid; gap: 6px; margin-bottom: 6px; }
+.vm-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.vm-write-box { margin-top: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+.vm-summary { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; font-size: 12px; }
+.vm-summary dt { color: var(--muted); }
+.vm-summary dd { margin: 0; overflow-wrap: anywhere; }
+.vm-panel[hidden] { display: none; }
+.vm-placeholder { padding: 24px 16px; }
