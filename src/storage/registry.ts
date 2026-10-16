@@ -5608,6 +5608,12 @@ export class Registry {
     return row === null ? null : inboxFromRow(row);
   }
 
+  getInboxByTransportEvent(provider: string, connectionId: string, transportEventId: string): InboxRecord | null {
+    const row = this.db.query("SELECT * FROM inbox WHERE provider=? AND connection_id=? AND transport_event_id=?")
+      .get(provider, connectionId, transportEventId) as InboxRow | null;
+    return row === null ? null : inboxFromRow(row);
+  }
+
   latestConversationInbox(
     connectionId: string,
     conversationId: string,

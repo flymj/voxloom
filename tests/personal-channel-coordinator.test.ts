@@ -1347,8 +1347,9 @@ test("answering each streamed question starts a distinct durable card, including
     conversationId: prior.conversationId, conversationKind: prior.conversationKind, recipient: prior.recipient!, mode: prior.mode });
   expect(f.ledger.streamRecord(id)!.terminalVersion).toBeNull();
   c = fresh(f.ports({ streaming }));
-  f.submit("Project Atlas");
+  const firstAnswer = f.submit("Project Atlas");
   await f.pump(c, () => f.ledger.listStreamRecords(id).length === 2 && f.service.runEventLog.readPage(task, 0, 100).events.filter(e => e.event.kind === "question").length >= 2);
+  expect(f.ledger.getIntake(firstAnswer)!.reason).toBe(`reply_to_question_${question.readSeq}`);
   const first = f.ledger.streamRecord(id)!;
   expect(first.terminalVersion).not.toBeNull();
   c = fresh(f.ports({ streaming }));

@@ -8,7 +8,7 @@ import type { Registry } from "../storage/registry.ts";
 export interface ProcessingReactionChannelPort {
   capabilities(connectionId: string): ChannelCapabilities;
   react?(target: MessageTarget): Promise<unknown>;
-  removeReaction?(target: MessageTarget): Promise<unknown>;
+  removeReaction?(target: MessageTarget, reactionReceipt?: string): Promise<unknown>;
 }
 
 export async function applyProcessingReaction(input: {
@@ -65,7 +65,7 @@ export async function removeProcessingReaction(input: {
   ) return;
   input.registry.recordReactionState(input.inboxId, "removal_requested");
   try {
-    await input.channels.removeReaction(input.target);
+    await input.channels.removeReaction(input.target, effect.reactionReceipt || undefined);
     input.registry.recordReactionState(input.inboxId, "removed");
   } catch (error) {
     input.registry.recordReactionState(

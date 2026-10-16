@@ -1,3 +1,4 @@
+import { createPersonalReplyReactionHandler } from "./dispatch/personal-reply-reaction.ts";
 import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.ts";
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
@@ -1127,11 +1128,16 @@ export class AppHost {
       }, CHANNEL_RECONCILE_MS);
       reconcileTimer.unref?.();
       dispatcher.start();
+      const replyReactions = channelLedger === null ? null : createPersonalReplyReactionHandler({ registry, ledger: channelLedger, channels: adapter });
       if (channelLedger !== null && options.chatWorker !== true) {
+        const sendPersonal = createChannelDeliverySend(adapter, createRobotAnnouncementSend({ registry, knownSecrets }), undefined, id => registry.getConnection(id));
         deliveryPump = new PrivateTaskDeliveryPump({
           ledger: channelLedger,
           hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
-          send: createChannelDeliverySend(adapter, createRobotAnnouncementSend({ registry, knownSecrets }), undefined, id => registry.getConnection(id)),
+          send: async (delivery, intake) => {
+            await sendPersonal(delivery, intake);
+            try { await replyReactions?.delivery(delivery, intake); } catch { /* Emoji cleanup must not resend the answer. */ }
+          },
         });
         deliveryPump.start();
       }
@@ -1154,6 +1160,7 @@ export class AppHost {
             finalBody: (id) => log.finalBody(taskLogId(id)),
           },
           send,
+          replyStarted: (record, window) => replyReactions?.stream(record, window) ?? Promise.resolve(),
           // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.
           preview: (record) => ledger.getIntake(record.intakeId)?.provider === "workbench",
           visibility: (streamId) => {

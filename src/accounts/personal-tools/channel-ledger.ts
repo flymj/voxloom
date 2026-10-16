@@ -1293,6 +1293,14 @@ export class ChannelTaskLedger {
       return row ? intakeView(row) : null;
     });
   }
+  /** Accepted answers of this task, in receipt order; no unrelated conversation can be selected by recency. */
+  listTaskReplies(requestId: string): IntakeView[] {
+    const id = uuid(requestId);
+    return this.#read(() => this.#db.query<IntakeRow, [string]>(
+      `SELECT ${INTAKE_COLS} FROM intake WHERE request_id=? AND state='settled' AND outcome='reply' ORDER BY received_at, rowid`
+    ).all(id).map(intakeView));
+  }
+
   listIntake(options: { limit: number; state?: IntakeState }): IntakeView[] {
     const o = obj(options, ["limit", "state"]);
     const limit = int(o.limit, 1, 1000);
