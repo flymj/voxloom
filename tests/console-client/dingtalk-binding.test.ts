@@ -11,10 +11,11 @@ const issue = () => ({ challenge: challenge(), code, command });
 const writes = (h: any) => h.calls.filter((call: any) => call.options?.method && call.options.method !== "GET");
 const reads = (h: any) => h.calls.filter((call: any) => call.path === root && !call.options?.method);
 async function click(h: any, label: string) { h.button(label).click(); await flush(); }
+/** 重新读取 is the refresh icon beside the page title. */
+async function reload(h: any) { h.page.node.querySelector(".vl-refresh").click(); await flush(); }
 async function harness(extra?: (path: string, options: any) => unknown, operator = false) {
   return featureHarness("./features/personal-account/index.ts", "createPersonalAccountPage", async (path, options) => {
     const result = extra?.(path, options); if (result !== undefined) return result;
-    if (path === "/integrations") return { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true };
     if (path === root) return { challenge: null, bindings: [] };
     if (path === root + "/challenges") return issue();
     if (path.endsWith("/confirm")) return { binding: binding() };
@@ -38,12 +39,8 @@ describe("个人钉钉身份绑定", () => {
     let observed = false;
     const h = await open(path => path === root ? { challenge: observed ? challenge("observed") : null, bindings: [] } : undefined);
     expect(h.page.node.dataset.design).toBe("v2"); expect(h.page.node.textContent).toContain("尚未绑定");
-    expect(h.byId("dingtalk-binding").querySelector(".summary-row")).not.toBeNull();
+    expect(h.byId("dingtalk-binding").querySelector(".acct-dingtalk-row")).not.toBeNull();
     expect(h.byId("dingtalk-binding").querySelector(".panel-dialog")!.open).toBe(true);
-    expect(h.byId("integrations-qcaToken").value).toBe("");
-    const nodes = h.page.node.querySelectorAll("*");
-    expect(nodes.indexOf(h.byId("dingtalk-binding"))).toBeLessThan(nodes.indexOf(h.byId("integrations")));
-    h.input("integrations-qcaToken", "unsaved-api-key");
     await click(h, "生成绑定码");
     expect(writes(h)).toEqual([{ path: root + "/challenges", options: { method: "POST", body: {} } }]);
     expect(h.page.node.textContent.split(command)).toHaveLength(2); expect(h.page.node.textContent).toContain("私聊");
@@ -60,7 +57,6 @@ describe("个人钉钉身份绑定", () => {
     expect(writes(h)).toHaveLength(1); await click(h, "确认");
     expect(writes(h)[1]).toEqual({ path: root + "/challenges/challenge%3Aone/confirm", options: { method: "POST", body: {} } });
     expect(h.page.node.textContent).toContain("已绑定的钉钉身份");
-    expect(h.byId("integrations-qcaToken").value).toBe("unsaved-api-key"); expect(h.page.isDirty()).toBe(true);
     await click(h, "解绑"); const impact = h.document.body.querySelector(".confirm-dialog")!.textContent;
     expect(impact).toContain("删除身份映射"); expect(impact).toContain("不会登出 a1/DWS");
     expect(writes(h)).toHaveLength(2); await click(h, "确认");
@@ -149,7 +145,7 @@ describe("个人钉钉身份绑定", () => {
     if (next === "dispose") h.dispose();
     if (next === "account") h.context.session.user.userId = "other";
     if (next === "operator") h.context.session.operator = true;
-    if (next === "refresh") await click(h, "重新读取");
+    if (next === "refresh") await reload(h);
     const count = h.calls.length;
     for (const control of stale) control.dispatch("click"); await flush();
     expect(h.calls).toHaveLength(count); expect(displayed.textContent).toBe(""); expect(h.page.node.textContent).not.toContain(code);
@@ -175,7 +171,7 @@ describe("个人钉钉身份绑定", () => {
     await click(h, action === "issue" ? "生成绑定码" : action === "refresh" ? "重新读取绑定状态" : "确认绑定");
     if (action === "confirm") await click(h, "确认");
     expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
-    const count = h.calls.length; await click(h, "重新读取"); expect(h.calls).toHaveLength(count);
+    const count = h.calls.length; await reload(h); expect(h.calls).toHaveLength(count);
     if (invalidate === "account") h.context.session.user.userId = "other"; else h.dispose();
     gate.resolve(action === "issue" ? issue() : action === "refresh" ? { challenge: challenge("observed"), bindings: [] } : { binding: binding() }); await flush();
     expect(h.page.node.textContent).toBe(""); expect(h.calls).toHaveLength(count); expect(h.notices).toEqual([]); h.dispose();
@@ -217,56 +213,12 @@ describe("个人钉钉身份绑定", () => {
     fail = false; await click(h, "重新读取绑定状态"); expect(reads(h).length).toBeGreaterThan(1); h.dispose();
   });
 
-  test("read failure is distinct from an unbound account and recovery preserves API-key drafts", async () => {
+  test("read failure is distinct from an unbound account and recovery rereads", async () => {
     let fail = true;
     const h = await open(path => path === root && fail ? Promise.reject(new Error("private")) : undefined);
     expect(h.page.node.textContent).toContain("读取失败"); expect(h.page.node.textContent).not.toContain("尚未绑定");
-    h.input("integrations-qcaToken", "draft"); fail = false; await click(h, "重新读取绑定状态");
-    expect(h.page.node.textContent).toContain("尚未绑定"); expect(h.byId("integrations-qcaToken").value).toBe("draft");
-    const pending = h.page.beforeLeave(); await flush(); await click(h, "继续编辑"); expect(await pending).toBe(false);
-    expect(h.byId("integrations-qcaToken").value).toBe("draft"); h.dispose();
-  });
-
-  test("save-and-leave preserves the API-key form completion even with a pending binding reread", async () => {
-    const gate = deferred<unknown>(); let saved = false;
-    const h = await open((path, options) => {
-      if (path === "/integrations" && options?.method) { saved = true; return {}; }
-      if (path === root && saved) return gate.promise;
-      return undefined;
-    });
-    h.input("integrations-qcaToken", "new-key"); const leave = h.page.beforeLeave(); await flush();
-    await click(h, "保存并离开"); await click(h, "确认");
-    expect(writes(h)).toEqual([{ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "https://qca.test", qcaToken: "new-key" } } }]);
-    expect(await leave).toBe(true); h.dispose();
-    gate.resolve({ challenge: challenge("observed"), bindings: [] }); await flush();
-    expect(h.page.node.textContent).not.toContain("钉钉身份绑定"); expect(h.page.node.textContent).not.toContain(identity.displayName);
-  });
-
-  test("dirty beforeLeave blocks old binding controls while the leave decision is pending", async () => {
-    const h = await open(); h.input("integrations-qcaToken", "draft");
-    const generate = h.button("生成绑定码"), pending = h.page.beforeLeave(); await flush();
-    expect(h.page.isBusy()).toBe(true);
-    generate.dispatch("click"); await flush(); expect(writes(h)).toEqual([]);
-    await click(h, "继续编辑"); expect(await pending).toBe(false); expect(h.page.isBusy()).toBe(false);
-    h.dispose();
-  });
-
-  test("API-key save cannot overlap a binding write and retains its unsaved secret", async () => {
-    const gate = deferred<unknown>();
-    const h = await open(path => path.endsWith("/challenges") ? gate.promise : undefined);
-    h.input("integrations-qcaToken", "draft"); await click(h, "生成绑定码"); await click(h, "保存");
-    expect(writes(h)).toHaveLength(1); expect(h.byId("integrations-qcaToken").value).toBe("draft");
-    expect(h.document.body.querySelector(".confirm-dialog")).toBeNull(); gate.resolve(issue()); await flush(); h.dispose();
-  });
-
-  test("binding actions cannot overlap an integration save or its confirmation and old commands are scrubbed", async () => {
-    const gate = deferred<unknown>();
-    const h = await open((path, options) => path === "/integrations" && options?.method ? gate.promise : undefined);
-    await click(h, "生成绑定码"); const displayed = h.page.node.querySelector("pre")!, generate = h.button("生成绑定码");
-    h.input("integrations-qcaToken", "new-key"); await click(h, "保存");
-    expect(displayed.textContent).toBe(""); generate.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(1);
-    await click(h, "确认"); generate.dispatch("click"); await flush(); expect(writes(h)).toHaveLength(2);
-    expect(await h.page.beforeLeave()).toBe(false); gate.resolve({}); await flush(); expect(writes(h)).toHaveLength(2); h.dispose();
+    fail = false; await click(h, "重新读取绑定状态");
+    expect(h.page.node.textContent).toContain("尚未绑定"); expect(await h.page.beforeLeave()).toBe(true); h.dispose();
   });
 
   test("unknown payloads cannot imply successful binding or show arbitrary fields", async () => {
@@ -314,7 +266,7 @@ describe("钉钉身份：一行摘要 + 二级面板", () => {
     await h.page.refresh(); await flush();
     const section = h.byId("dingtalk-binding");
     expect(section.querySelector(".panel-dialog")).toBeNull();
-    const row = section.querySelector(".summary-row")!;
+    const row = section.querySelector(".acct-dingtalk-row")!;
     expect(row.textContent).toContain("钉钉身份"); expect(row.textContent).toContain("已绑定"); expect(row.textContent).toContain("测试本人");
     expect(row.textContent).toContain("不授权 a1/DWS"); expect(row.textContent).toContain("不开启 Agent 执行权限");
     // The one-time command warning and the steps are not on the page until the panel is opened.
@@ -326,7 +278,7 @@ describe("钉钉身份：一行摘要 + 二级面板", () => {
     expect(panel.querySelector(".binding-help")!.textContent).toContain("请勿发到群聊");
     await click(h, "生成绑定码");
     expect(panel.textContent).toContain(command);
-    expect(section.querySelector(".summary-row")!.textContent).toContain("等待私聊指令");
+    expect(section.querySelector(".acct-dingtalk-row")!.textContent).toContain("等待私聊指令");
     await click(h, "关闭");
     expect(section.querySelector(".panel-dialog")).toBeNull();
     expect(h.page.node.textContent).not.toContain(code);
@@ -337,7 +289,7 @@ describe("钉钉身份：一行摘要 + 二级面板", () => {
   });
   test("an unbound account offers 绑定 and the row says so without opening anything", async () => {
     const h = await harness(); await h.page.refresh(); await flush();
-    const row = h.byId("dingtalk-binding").querySelector(".summary-row")!;
+    const row = h.byId("dingtalk-binding").querySelector(".acct-dingtalk-row")!;
     expect(row.textContent).toContain("未绑定");
     expect(h.byId("dingtalk-binding").querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["绑定"]);
     h.dispose();

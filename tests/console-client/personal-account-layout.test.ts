@@ -19,54 +19,26 @@ const order = (h: any, selectors: string[]) => {
 };
 
 describe("我的账号 09 layout", () => {
-  test("sections follow identity, Key, DingTalk, work accounts, advanced secrets", async () => {
+  test("sections follow identity, Key, DingTalk and nothing else", async () => {
     const h = await account(); await h.page.refresh(); await flush();
-    const positions = order(h, [".account-identity", "#personal-access-keys", "#dingtalk-binding", ".account-advanced"]);
+    const positions = order(h, [".account-identity", "#personal-access-keys", "#dingtalk-binding"]);
     expect(positions.every(position => position >= 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
     expect(h.page.node.classList.contains("participant-account")).toBe(true);
-    expect(h.page.node.querySelector(".account-identity").textContent).toContain("user_test");
-    expect(h.page.node.textContent).toContain("绑定身份，按需授权。你的账号只用于你发起的任务。");
+    expect(h.page.node.querySelector(".account-identity").textContent).toContain("个人账号");
+    expect(h.page.node.querySelector(".vl-page-subtitle").textContent).toContain("用户组决定可用的 Agent");
     expect(h.page.node.querySelector("#personal-working-accounts")).toBeNull();
+    expect(h.page.node.querySelector(".account-advanced")).toBeNull(); expect(h.page.node.querySelector(".account-aside")).toBeNull();
+    expect(h.page.node.querySelector("#integrations")).toBeNull();
     h.dispose();
   });
 
-  test("the advanced details opens when the integration form is dirty or shows an error", async () => {
-    const dirty = await account(); await dirty.page.refresh(); await flush();
-    const details = dirty.page.node.querySelector(".account-advanced"); expect(details.open).toBe(false);
-    dirty.input("integrations-qcaEndpoint", "https://other.test"); expect(details.open).toBe(true); dirty.dispose();
-    const failing = await account(); await failing.page.refresh(); await flush();
-    const closed = failing.page.node.querySelector(".account-advanced"); expect(closed.open).toBe(false);
-    failing.input("integrations-qcaEndpoint", "http://insecure.test"); closed.open = false; failing.button("保存").click(); await flush();
-    expect(closed.open).toBe(true); expect(closed.textContent).toContain("QCA 地址必须使用 HTTPS"); failing.dispose();
-  });
-  test("integration secrets sit in a collapsed advanced details and still work", async () => {
+  test("the page head uses the shared shell: refresh icon, 回到任务, and a refresh rereads Keys and the binding", async () => {
     const h = await account(); await h.page.refresh(); await flush();
-    const details = h.page.node.querySelector(".account-advanced"); expect(details.tagName).toBe("DETAILS");
-    expect(details.open).toBe(false);
-    expect(details.querySelector("summary").textContent).toBe("高级：个人集成密钥");
-    expect(details.querySelector("#integrations")).toBeTruthy();
-    expect(details.querySelectorAll("button").some((b: any) => b.textContent === "清除 Exa API Key")).toBe(true);
-    expect(h.page.node.querySelector(".account-main").querySelector(".account-advanced")).toBe(details);
-    h.input("integrations-qcaToken", "new-token"); h.button("保存").click(); await flush(); h.button("确认").click(); await flush();
-    expect(h.calls.filter(call => call.options?.method)).toEqual([{ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "https://qca.test", qcaToken: "new-token" } } }]);
-    h.dispose();
-  });
-
-  test("回到任务 navigates to the task list", async () => {
-    const h = await account(); await h.page.refresh(); await flush();
+    expect(h.page.node.querySelector(".vl-page-head")).not.toBeNull();
+    const count = h.calls.length; h.page.node.querySelector(".vl-refresh").click(); await flush();
+    expect(h.calls.slice(count).map(call => call.path).sort()).toEqual(["/api/auth/v1/dingtalk", "/api/auth/v1/tokens"]);
     h.button("回到任务").click(); expect(h.navigations).toEqual(["#tasks"]); h.dispose();
-  });
-
-  test("aside explains the three things and follows the main column", async () => {
-    const h = await account(); await h.page.refresh(); await flush();
-    const aside = h.page.node.querySelector(".account-aside");
-    expect(aside.querySelector("h2").textContent).toBe("三件事，各司其职");
-    for (const text of ["登录 / Key / 钉钉绑定", "识别你是谁", "用户组", "a1 / DWS"]) expect(aside.textContent).toContain(text);
-    const [main, side] = order(h, [".account-main", ".account-aside"]);
-    expect(main).toBeGreaterThanOrEqual(0); expect(side).toBeGreaterThan(main);
-    expect(aside.parentNode).toBe(h.page.node.querySelector(".account-main").parentNode);
-    h.dispose();
   });
 });
 

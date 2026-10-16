@@ -1,161 +1,180 @@
 import { describe, expect, test } from "bun:test";
 import { deferred, featureHarness, flush } from "./support/feature-harness.ts";
 
-const snapshot = () => ({ qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: true, braveApiKeyConfigured: false });
-const root = "/api/auth/v1/dingtalk";
+const root = "/api/auth/v1/dingtalk", tokensPath = "/api/auth/v1/tokens", agentsPath = "/api/auth/v1/agents";
+const day = 86_400_000, created = Date.now(), tokenA = "42f6a8ce-b9d9-4dab-9fb7-72cfed097928", tokenB = "52f6a8ce-b9d9-4dab-9fb7-72cfed097928";
+const key = (tokenId: string, extra: Record<string, unknown> = {}) => ({ tokenId, accountId: "user_test", audience: "https://voxloom.test", scope: "chat", createdAt: created, expiresAt: created + 14 * day, revoked: false, ...extra });
+const identity = { clientId: "app:one", corpId: "corp:one", subjectKind: "staff", subjectId: "staff:one", displayName: "测试本人" };
+const binding = () => ({ bindingId: "binding:one", identity: { ...identity }, createdAt: new Date().toISOString() });
 async function harness(extra?: (path: string, options: any) => unknown, operator = false) {
   return featureHarness("./features/personal-account/index.ts", "createPersonalAccountPage", async (path, options) => {
     const result = extra?.(path, options); if (result !== undefined) return result;
-    if (path === "/integrations") return snapshot();
-    if (path === "/api/auth/v1/tokens") return { tokens: [] };
-    if (path === "/api/auth/v1/personal-accounts") return ["a1", "dws"].map(provider => ({ provider, generation: 0, state: "not_connected", identity: null, checkedAt: null, capabilities: (provider === "a1" ? ["a1", "acode"] : ["dws"]).map(id => ({ id, ready: false, reason: null })) }));
+    if (path === tokensPath) return { tokens: [] };
     if (path === root) return { challenge: null, bindings: [] };
+    if (path === agentsPath) return [];
     throw new Error("Unexpected request " + path);
   }, operator);
 }
 async function click(h: any, label: string) { h.button(label).click(); await flush(); }
-const confirm = (h: any) => click(h, "确认");
 const writes = (h: any) => h.calls.filter((call: any) => call.options?.method);
+const drawerOf = (h: any) => h.document.body.querySelector(".vl-drawer");
+const reload = async (h: any) => { h.page.node.querySelector(".vl-refresh").click(); await flush(); };
 
-// The integration safety cases formerly lived in settings.test.ts. Only their
-// home changes: field IDs, exact requests and write-only semantics stay pinned.
-describe("我的账号", () => {
-  test("personal home renders the session identity and existing safe DTO without automatic writes", async () => {
+describe("我的账号 (V4)", () => {
+  test("identity line is 名称 · 用户名 · 个人账号, the account id hides in a tooltip and nothing calls /integrations", async () => {
     const h = await harness();
-    h.context.session.user.displayName = "Current person";
+    h.context.session.user.displayName = "小王"; h.context.session.user.username = "xiaowang";
     expect(h.calls).toEqual([]); await h.page.refresh(); await flush();
+    const line = h.page.node.querySelector(".account-identity-line");
+    expect(line.textContent).toBe("小王 · xiaowang · 个人账号");
+    expect(line.title).toContain("user_test");
+    expect(h.page.node.querySelector("h1").textContent).toBe("我的账号");
+    for (const heading of h.page.node.querySelectorAll("h1,h2,h3")) expect(heading.textContent).not.toContain("user_test");
+    expect(h.calls.map(call => call.path).sort()).toEqual([root, tokensPath].sort()); expect(writes(h)).toEqual([]);
     expect(h.page.node.dataset.design).toBe("v2");
-    expect(h.page.node.textContent).toContain("我的账号"); expect(h.page.node.textContent).toContain("Current person");
-    expect(h.page.node.textContent).toContain("当前模式：个人账号"); expect(h.page.node.textContent).toContain("user_test");
-    expect(h.calls.map(call => call.path)).toEqual(["/integrations", "/api/auth/v1/tokens", root]); expect(writes(h)).toEqual([]);
-    expect(h.byId("integrations-qcaEndpoint").value).toBe("https://qca.test");
-    for (const key of ["qcaToken", "exaApiKey", "braveApiKey"]) { expect(h.byId("integrations-" + key).value).toBe(""); expect(h.byId("integrations-" + key).type).toBe("password"); }
-    expect(h.page.node.querySelectorAll("form")).toHaveLength(1);
-    expect(h.page.node.querySelectorAll("button").some((button: any) => /a1|DWS/.test(button.textContent))).toBe(false);
     h.dispose();
+  });
+
+  test("the 个人集成 block, the static 三件事 column, password fields and clear buttons are gone", async () => {
+    const h = await harness(path => path === tokensPath ? { tokens: [key(tokenA)] } : path === root ? { challenge: null, bindings: [binding()] } : undefined);
+    await h.page.refresh(); await flush();
+    const text = h.page.node.textContent;
+    for (const gone of ["个人集成", "三件事", "QCA", "Exa", "Brave", "高级"]) expect(text).not.toContain(gone);
+    expect(h.page.node.querySelector(".account-aside")).toBeNull(); expect(h.page.node.querySelector("details")).toBeNull();
+    expect(h.page.node.querySelectorAll("input").some((node: any) => node.type === "password")).toBe(false);
+    expect(h.page.node.querySelectorAll("button").some((node: any) => /^清除/.test(node.textContent))).toBe(false);
+    expect(h.page.node.querySelector("form")).toBeNull();
+    expect(h.calls.some(call => call.path === "/integrations")).toBe(false);
+    h.dispose();
+  });
+
+  test("访问 Key is a 类型 / 名称 / 到期 / 操作 table; the type select lives only in the create drawer", async () => {
+    const h = await harness(path => path === tokensPath ? { tokens: [key(tokenA), key(tokenB, { revoked: true })] } : undefined);
+    await h.page.refresh(); await flush();
+    const table = h.byId("personal-access-keys").querySelector("table")!;
+    expect(table.querySelectorAll("th").map((th: any) => th.textContent)).toEqual(["类型", "名称", "到期", "操作"]);
+    const rows = table.querySelectorAll("tr").filter((row: any) => row.querySelectorAll("td").length > 0); expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain("聊天"); expect(rows[0]!.textContent).toContain("有效"); expect(rows[1]!.textContent).toContain("已吊销");
+    const revokes = rows.map((row: any) => row.querySelectorAll("button")[0]!);
+    expect(revokes.map((button: any) => button.textContent)).toEqual(["吊销", "吊销"]);
+    expect(revokes[0]!.disabled).toBe(false); expect(revokes[1]!.disabled).toBe(true);
+    expect(h.page.node.querySelector("#personal-key-scope")).toBeNull();
+    expect(drawerOf(h)).toBeNull();
+    await click(h, "＋ 创建 Key");
+    expect(drawerOf(h)).not.toBeNull(); expect(drawerOf(h).querySelector("#personal-key-scope")).not.toBeNull();
+    expect(h.page.node.querySelector("#personal-key-scope")).toBeNull();
+    h.dispose();
+  });
+
+  test("创建 Key issues a chat key once inside the drawer; closing the drawer clears the value", async () => {
+    const token = "vlu_" + "x".repeat(43); let issued = false;
+    const h = await harness((path, options) => {
+      if (path === tokensPath && options?.method === "POST") { issued = true; return { token, tokenId: tokenA, expiresAt: created + 14 * day }; }
+      if (path === tokensPath) return { tokens: issued ? [key(tokenA)] : [] };
+      return undefined;
+    });
+    await h.page.refresh(); await flush();
+    expect(h.page.node.textContent).toContain("还没有访问 Key");
+    await click(h, "＋ 创建 Key"); await click(h, "创建");
+    expect(writes(h)).toEqual([{ path: tokensPath, options: { method: "POST", body: {} } }]);
+    const once = h.byId("personal-key-once"); expect(once.value).toBe(token); expect(once.hasAttribute("readonly")).toBe(true);
+    expect(drawerOf(h).textContent).toContain("仅显示这一次");
+    expect(h.page.node.textContent).not.toContain(token); expect(h.page.node.querySelectorAll("tr").filter((row: any) => row.querySelectorAll("td").length > 0)).toHaveLength(1);
+    await click(h, "关闭"); expect(drawerOf(h)).toBeNull(); expect(once.value).toBe("");
+    h.dispose();
+  });
+
+  test("an A2A key needs at least one published Agent and sends exactly the selection", async () => {
+    const agent = { kind: "local", a2aPublished: true, ownerAccountId: "52f6a8ce-b9d9-4dab-9fb7-72cfed097928", agentId: "helper", name: "小助手" };
+    const token = "vlu_" + "y".repeat(43);
+    const h = await harness((path, options) => {
+      if (path === agentsPath) return [agent, { ...agent, agentId: "hidden", a2aPublished: false }];
+      if (path === tokensPath && options?.method === "POST") return { token, tokenId: tokenA, expiresAt: created + 14 * day };
+      return undefined;
+    });
+    await h.page.refresh(); await flush();
+    await click(h, "＋ 创建 Key"); h.input("personal-key-scope", "a2a", "change"); await flush();
+    expect(drawerOf(h).textContent).toContain("小助手"); expect(drawerOf(h).textContent).not.toContain("hidden");
+    await click(h, "创建"); expect(writes(h)).toEqual([]); expect(drawerOf(h).textContent).toContain("请先选择 1-32 个已发布的本地 Agent");
+    const box = drawerOf(h).querySelectorAll("input").find((node: any) => node.type === "checkbox"); box.checked = true; box.dispatch("change");
+    await click(h, "创建");
+    expect(writes(h)).toEqual([{ path: tokensPath, options: { method: "POST", body: { scope: "a2a", agents: [{ ownerAccountId: agent.ownerAccountId, agentId: "helper" }] } } }]);
+    h.dispose();
+  });
+
+  test("吊销 sends DELETE for that key only and rereads; a failed revoke locks until an explicit reread", async () => {
+    let fail = false;
+    const h = await harness((path, options) => {
+      if (path === tokensPath && options?.method === "DELETE") return fail ? Promise.reject(new Error("PRIVATE_ERROR")) : {};
+      if (path === tokensPath) return { tokens: [key(tokenA)] };
+      return undefined;
+    });
+    await h.page.refresh(); await flush();
+    fail = true; await click(h, "吊销");
+    expect(writes(h)).toEqual([{ path: tokensPath + "/" + tokenA, options: { method: "DELETE" } }]);
+    expect(h.page.node.textContent).toContain("结果未确认"); expect(h.page.node.textContent).not.toContain("PRIVATE_ERROR");
+    expect(h.button("＋ 创建 Key").disabled).toBe(true);
+    fail = false; await reload(h); expect(h.button("＋ 创建 Key").disabled).toBe(false);
+    h.dispose();
+  });
+
+  test("钉钉身份 is one row: 未绑定 [绑定], or 已绑定 <subject> [解绑]", async () => {
+    const unbound = await harness(); await unbound.page.refresh(); await flush();
+    const row = unbound.byId("dingtalk-binding").querySelector(".acct-dingtalk-row")!;
+    expect(row.textContent).toContain("钉钉身份"); expect(row.textContent).toContain("未绑定");
+    expect(row.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["绑定"]);
+    unbound.dispose();
+    const bound = await harness(path => path === root ? { challenge: null, bindings: [binding()] } : undefined); await bound.page.refresh(); await flush();
+    const line = bound.byId("dingtalk-binding").querySelector(".acct-dingtalk-row")!;
+    expect(line.textContent).toContain("已绑定"); expect(line.textContent).toContain("测试本人");
+    expect(line.querySelectorAll("button").map((b: any) => b.textContent)).toContain("解绑");
+    expect(bound.byId("dingtalk-binding").querySelectorAll(".acct-dingtalk-row")).toHaveLength(1);
+    bound.dispose();
   });
 
   test("operator home shows the mode and safe logout guidance without any personal API or auth action", async () => {
     const h = await harness(undefined, true); await h.page.refresh(); await flush();
-    expect(h.page.node.textContent).toContain("当前模式：平台模式");
+    expect(h.page.node.textContent).toContain("平台模式");
     expect(h.page.node.textContent).toContain("平台模式不能管理个人授权，请退出平台模式后使用个人账号登录");
-    expect(h.page.node.querySelectorAll("form")).toHaveLength(0); expect(h.calls).toEqual([]);
-    expect(h.page.isBusy()).toBe(false); expect(await h.page.beforeLeave()).toBe(true);
+    expect(h.page.node.querySelector("#personal-access-keys")).toBeNull(); expect(h.page.node.querySelector("#dingtalk-binding")).toBeNull();
+    expect(h.calls).toEqual([]); expect(h.page.isBusy()).toBe(false); expect(await h.page.beforeLeave()).toBe(true);
     expect(h.navigations).toEqual([]); h.dispose();
   });
 
-  test("personal integrations never scroll past identity and binding panels, including reload", async () => {
+  test("回到任务 navigates to the task list", async () => {
     const h = await harness(); await h.page.refresh(); await flush();
-    expect(h.byId("dingtalk-binding").isConnected).toBe(true);
-    expect(h.byId("integrations").scrollIntoViewCalls).toEqual([]);
-    const nodes = h.page.node.querySelectorAll("*");
-    expect(nodes.indexOf(h.byId("dingtalk-binding"))).toBeLessThan(nodes.indexOf(h.byId("integrations")));
-    await click(h, "重新读取"); expect(h.byId("integrations").scrollIntoViewCalls).toEqual([]);
-    expect(h.calls.map(call => call.path)).toEqual(["/integrations", "/api/auth/v1/tokens", root, "/integrations", "/api/auth/v1/tokens", root]); expect(writes(h)).toEqual([]); h.dispose();
+    h.button("回到任务").click(); expect(h.navigations).toEqual(["#tasks"]); h.dispose();
   });
 
-  test("integrations preserve blank secrets, endpoint clearing, explicit secret clearing and HTTPS validation", async () => {
-    const h = await harness(); await h.page.refresh(); await flush(); expect(h.byId("integrations-qcaToken").value).toBe("");
-    for (const address of ["http://bad.test", "https://qca.test?token=no", "https://user:secret@qca.test", "https://qca.test/#private", "not-a-url"]) {
-      h.input("integrations-qcaEndpoint", address); const secret = h.input("integrations-qcaToken", "do-not-send");
-      await click(h, "保存"); expect(writes(h)).toHaveLength(0); expect(secret.value).toBe("");
-    }
-    h.input("integrations-qcaEndpoint", ""); await click(h, "保存"); expect(h.document.body.textContent).toContain("重新连接"); await confirm(h);
-    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "" } } });
-    for (const [key, label] of [["qcaToken", "QCA Token"], ["exaApiKey", "Exa API Key"], ["braveApiKey", "Brave API Key"]]) {
-      const count = writes(h).length; await click(h, "清除 " + label); expect(writes(h)).toHaveLength(count);
-      expect(h.document.body.querySelector("dialog")!.textContent).toContain("当前帐号的 " + label); await confirm(h);
-      expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { [key!]: "" } } });
-    }
-    h.dispose();
-  });
-
-  test("Escape on the integrations confirmation clears the typed secret and cannot submit", async () => {
-    const h = await harness(); await h.page.refresh(); await flush();
-    const secret = h.input("integrations-qcaToken", "private-token"); await click(h, "保存");
-    const dialog = h.document.body.querySelector("dialog"); expect(dialog).toBeTruthy(); expect(dialog!.textContent).toContain("后台会重新连接");
-    expect(dialog!.dispatch("cancel").defaultPrevented).toBe(true); await flush();
-    expect(h.document.body.querySelector("dialog")).toBeNull(); expect(writes(h)).toEqual([]); expect(secret.value).toBe("");
-    expect(h.page.node.textContent).toContain("已取消，输入的密钥已清空。"); expect(h.byId("integrations-qcaEndpoint").value).toBe("https://qca.test"); h.dispose();
-  });
-
-  test("account identity change during confirmation clears draft without sending", async () => {
-    const h = await harness(); await h.page.refresh(); await flush(); const secret = h.input("integrations-qcaToken", "old-account-token");
-    await click(h, "保存"); h.context.session.user.userId = "other-account"; await confirm(h);
-    expect(writes(h)).toHaveLength(0); expect(secret.value).toBe(""); expect(h.page.node.textContent).toBe(""); h.dispose();
-  });
-
-  test("returned secrets, unsafe endpoints and arbitrary fields are never retained or echoed", async () => {
-    const h = await harness(path => path === "/integrations" ? { ...snapshot(), qcaEndpoint: "https://user:private@qca.test/?token=private", qcaToken: "PRIVATE_QCA", exaApiKey: "PRIVATE_EXA", braveApiKey: "PRIVATE_BRAVE", secret: "PRIVATE_EXTRA" } : undefined);
-    await h.page.refresh(); await flush(); expect(h.byId("integrations-qcaEndpoint").value).toBe("");
-    expect(h.page.node.textContent).not.toContain("PRIVATE"); expect(h.page.node.textContent).not.toContain("user:private");
-    expect(h.page.node.querySelectorAll("input").every((input: any) => input.value === "")).toBe(true); h.dispose();
-  });
-
-  test("unknown PATCH outcomes clear secrets and lock all retries until an explicit successful GET", async () => {
+  test("a failed Key read is local, Chinese and recoverable; unsafe fields are never rendered", async () => {
     let fail = true;
-    const h = await harness((_path, options) => options?.method && fail ? Promise.reject(new Error("PRIVATE_ERROR")) : undefined);
-    await h.page.refresh(); await flush(); h.input("integrations-qcaEndpoint", "https://new.test"); const secret = h.input("integrations-qcaToken", "PRIVATE_TOKEN");
-    await click(h, "保存"); await confirm(h);
-    expect(secret.value).toBe(""); expect(h.page.node.textContent).not.toContain("PRIVATE"); expect(h.page.node.textContent).toContain("结果未确认");
-    await click(h, "保存"); expect(writes(h)).toHaveLength(1); expect(h.document.body.querySelector("dialog")).toBeNull();
-    const refresh = h.page.refresh(); await flush(); await click(h, "继续编辑"); await refresh;
-    expect(h.byId("integrations-qcaEndpoint").value).toBe("https://new.test"); expect(h.calls.filter(call => call.path === "/integrations" && !call.options?.method)).toHaveLength(1);
-    fail = false; const reload = h.page.refresh(); await flush(); await click(h, "放弃并离开"); await reload; await flush();
-    expect(writes(h)).toHaveLength(1); h.input("integrations-qcaToken", "new-key"); await click(h, "保存"); await confirm(h);
-    expect(writes(h)).toHaveLength(2); expect(h.page.isDirty()).toBe(false); h.dispose();
+    const h = await harness(path => path === tokensPath && fail ? Promise.reject(new Error("PRIVATE_ERROR")) : undefined);
+    await h.page.refresh(); await flush();
+    expect(h.page.node.textContent).toContain("Key 读取失败"); expect(h.page.node.textContent).not.toContain("PRIVATE_ERROR");
+    expect(h.button("＋ 创建 Key").disabled).toBe(true);
+    fail = false; await reload(h); expect(h.page.node.textContent).not.toContain("Key 读取失败"); h.dispose();
   });
 
-  test("a failed clear stays locked and a cancelled clear never writes", async () => {
-    const h = await harness((_path, options) => options?.method ? Promise.reject(new Error("PRIVATE_ERROR")) : undefined);
-    await h.page.refresh(); await flush(); await click(h, "清除 QCA Token"); await click(h, "取消"); expect(writes(h)).toEqual([]);
-    await click(h, "清除 QCA Token"); await confirm(h); expect(writes(h)).toHaveLength(1);
-    await click(h, "清除 Exa API Key"); expect(writes(h)).toHaveLength(1); expect(h.document.body.querySelector("dialog")).toBeNull();
-    expect(h.page.node.textContent).not.toContain("PRIVATE_ERROR"); h.dispose();
-  });
-
-  test("dirty leave retains on stay and scrubs all old DOM controls on discard", async () => {
-    const h = await harness(); await h.page.refresh(); await flush();
-    const endpoint = h.input("integrations-qcaEndpoint", "https://draft.test"), secret = h.input("integrations-qcaToken", "draft-key");
-    const stay = h.page.beforeLeave(); await flush(); expect(h.page.isBusy()).toBe(true); await click(h, "继续编辑"); expect(await stay).toBe(false);
-    expect(endpoint.value).toBe("https://draft.test"); expect(secret.value).toBe("draft-key");
-    const discard = h.page.beforeLeave(); await flush(); await click(h, "放弃并离开"); expect(await discard).toBe(true);
-    expect(endpoint.value).toBe(""); expect(secret.value).toBe(""); expect(writes(h)).toEqual([]); h.dispose();
-  });
-
-  test("save-and-leave waits for PATCH and reread and does not re-send", async () => {
-    const gate = deferred<unknown>(); let saved = false;
-    const h = await harness((path, options) => { if (options?.method) { saved = true; return {}; } if (path === "/integrations" && saved) return gate.promise; return undefined; });
-    await h.page.refresh(); await flush(); const secret = h.input("integrations-qcaToken", "new-key");
-    const leave = h.page.beforeLeave(); await flush(); await click(h, "保存并离开"); expect(writes(h)).toEqual([]); await confirm(h);
-    expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false); expect(secret.value).toBe("");
-    gate.resolve(snapshot()); expect(await leave).toBe(true); await flush(); expect(writes(h)).toHaveLength(1); expect(h.page.isBusy()).toBe(false); h.dispose();
-  });
-
-  for (const action of ["read", "write"] as const) for (const invalidate of ["account", "operator", "dispose"] as const) test(`late ${action} cannot restore personal state after ${invalidate}`, async () => {
-    const gate = deferred<unknown>(); let hold = action === "read";
-    const h = await harness((path, options) => path === "/integrations" && hold && (!!options?.method === (action === "write")) ? gate.promise : undefined);
-    const pending = h.page.refresh(); let secret: any;
-    if (action === "write") { await pending; await flush(); secret = h.input("integrations-qcaToken", "old-key"); hold = true; await click(h, "保存"); await confirm(h); }
-    expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false); const count = h.calls.length;
+  for (const invalidate of ["account", "operator", "dispose"] as const) test(`a late Key read cannot restore state after ${invalidate}`, async () => {
+    const gate = deferred<unknown>(); let hold = true;
+    const h = await harness(path => path === tokensPath && hold ? gate.promise : undefined);
+    const pending = h.page.refresh(); await flush();
+    expect(h.page.isBusy()).toBe(true); expect(await h.page.beforeLeave()).toBe(false);
+    const count = h.calls.length;
     if (invalidate === "account") h.context.session.user.userId = "other";
     else if (invalidate === "operator") h.context.session.operator = true;
     else h.dispose();
-    gate.resolve(snapshot()); await pending; await flush();
+    hold = false; gate.resolve({ tokens: [key(tokenA)] }); await pending; await flush();
     expect(h.page.node.textContent).toBe(""); expect(h.calls).toHaveLength(count); expect(h.page.isBusy()).toBe(false); expect(await h.page.beforeLeave()).toBe(true);
-    if (secret) expect(secret.value).toBe(""); expect(h.notices).toEqual([]); h.dispose();
+    expect(h.notices).toEqual([]); h.dispose();
   });
 
-  test("initial read failure is local and reload recovers without any write", async () => {
-    let fail = true; const h = await harness(path => path === "/integrations" && fail ? Promise.reject(new Error("PRIVATE_ERROR")) : undefined);
-    await h.page.refresh(); expect(h.page.node.textContent).toContain("读取失败"); expect(h.page.node.textContent).not.toContain("PRIVATE_ERROR");
-    expect(h.page.isBusy()).toBe(false); expect(h.page.node.querySelector("form")).toBeNull();
-    fail = false; await click(h, "重新读取"); expect(h.byId("integrations-qcaEndpoint").value).toBe("https://qca.test"); expect(writes(h)).toEqual([]); h.dispose();
-  });
-
-  test("stale clear and save controls cannot act after reload", async () => {
-    const h = await harness(); await h.page.refresh(); await flush(); const clear = h.button("清除 QCA Token"), save = h.button("保存"), form = h.byId("integrations");
-    await click(h, "重新读取"); clear.dispatch("click"); save.dispatch("click"); form.dispatch("submit"); await flush();
-    expect(writes(h)).toEqual([]); expect(h.document.body.querySelector("dialog")).toBeNull(); h.dispose();
+  test("leaving with a freshly issued Key open scrubs it; dispose scrubs retained text", async () => {
+    const token = "vlu_" + "z".repeat(43);
+    const h = await harness((path, options) => path === tokensPath && options?.method === "POST" ? { token, tokenId: tokenA, expiresAt: created + 14 * day } : undefined);
+    await h.page.refresh(); await flush(); await click(h, "＋ 创建 Key"); await click(h, "创建");
+    const once = h.byId("personal-key-once"); expect(once.value).toBe(token);
+    expect(await h.page.beforeLeave()).toBe(true); expect(once.value).toBe(""); expect(drawerOf(h)).toBeNull();
+    const retained = h.document.createTextNode("PRIVATE_RETAINED_IDENTITY"); h.page.node.append(retained); h.dispose(); expect(retained.textContent).toBe("");
   });
 });

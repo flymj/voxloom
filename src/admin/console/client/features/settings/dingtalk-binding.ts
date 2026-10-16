@@ -1,7 +1,7 @@
 import type { FeatureContext } from "../types.ts";
 import { responseError } from "../../core/errors.ts";
 import { button, el, note, sectionHeading, status } from "../../ui/dom.ts";
-import { createSecondaryPanel, summaryRow } from "../../ui/secondary-panel.ts";
+import { createSecondaryPanel } from "../../ui/secondary-panel.ts";
 
 type Identity = { clientId: string; corpId: string; subjectKind: "staff" | "open"; subjectId: string; displayName: string };
 type Binding = { bindingId: string; identity: Identity; createdAt: number };
@@ -157,12 +157,22 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
     parts.push(help);
     return parts;
   }
+  /** One compact row (spec §6.6): 未绑定 [绑定] / 已绑定 <subject> [解绑]; several bindings or a pending code go through the panel. */
   function render() {
     clearCommand(); viewEpoch++;
     const view = viewEpoch, { state, muted, details } = rowState();
-    const entry = button(snapshot?.bindings.length ? "管理" : "绑定", () => { if (current() && view === viewEpoch) openPanel(); });
+    const open = () => { if (current() && view === viewEpoch) openPanel(); };
+    const bindings = snapshot?.bindings ?? [], [first] = bindings;
+    const row = el("div", "acct-dingtalk-row"), label = el("strong", "acct-secret-label", "钉钉身份");
+    const text = el("span", "acct-secret-text"), actions = el("span", "acct-secret-actions");
+    text.textContent = [first ? state + " · " + (first.identity.displayName || first.identity.subjectId) + (bindings.length > 1 ? ` 等 ${bindings.length} 个身份` : "") : state, ...details.filter(d => d.warn).map(d => d.text)].join(" · ");
+    if (muted) text.className += " muted";
+    if (first && bindings.length === 1) actions.append(control("解绑", () => { void unbind(first); }));
+    actions.append(button(first ? "管理" : "绑定", open));
+    const hint = el("small", "acct-dingtalk-hint", scopeShort); text.append(hint);
+    row.append(label, text, actions);
     // Only the row slot is replaced: the open panel is a sibling and stays where it is.
-    rowSlot.replaceChildren(summaryRow({ icon: "chat", title: "钉钉身份", hint: scopeShort, state, stateMuted: muted, details, actions: [entry] }));
+    rowSlot.replaceChildren(row);
     if (panel.isOpen()) {
       panel.fill(panelBody(), [control("生成绑定码", () => { void generate(); }, snapshot !== null, true), control("重新读取绑定状态", () => { void refresh(); })]);
     }

@@ -27,44 +27,52 @@ async function open(state: Parameters<typeof server>[0], operator = false) {
   await h.page.refresh(); await flush(); return h;
 }
 const posts = (h: any) => h.calls.filter((c: any) => c.options?.method === "POST");
-const section = (h: any) => h.page.node.querySelector(".schedules-section");
+const table = (h: any) => h.page.node.querySelector(".vl-table");
+const rowsOf = (h: any) => h.page.node.querySelectorAll(".vl-row");
+/** The row's 「…」 menu has to be opened before its items exist. */
+const menu = (h: any, label: string, row = 0) => { rowsOf(h)[row].querySelectorAll("button").find((b: any) => b.getAttribute("aria-haspopup") === "menu").click(); return h.button(label); };
 const reads = (h: any) => h.calls.filter((c: any) => c.path === schedulesPath && !c.options?.method).length;
 
-test("the section lists schedules with summary, Agent, next run, state and the three actions", async () => {
+test("the table lists schedules with plan, Agent, next run, status and a row menu", async () => {
   const h = await open({ schedules: [schedule()] });
-  const text = section(h).textContent;
-  for (const part of ["定时任务", "每天 09:00", "Helper", "下次运行", "小时后", "运行中", "run the nightly check"]) expect(text).toContain(part);
-  expect(section(h).querySelectorAll("button").map((b: any) => b.textContent)).toEqual(expect.arrayContaining(["暂停", "删除"]));
+  expect(h.page.node.querySelectorAll("th").map((n: any) => n.textContent).filter(Boolean)).toEqual(["计划", "Agent", "下次运行", "状态"]);
+  const text = rowsOf(h)[0].textContent;
+  for (const part of ["每天 09:00", "Helper", "小时后", "运行中", "run the nightly check"]) expect(text).toContain(part);
+  expect(rowsOf(h)[0].querySelectorAll(".vl-badge-ok")).toHaveLength(1);
+  expect(h.page.node.querySelector(".schedules-section")).toBeNull();
+  const items = (menu(h, "暂停"), h.page.node.querySelectorAll(".vl-menu-item").map((b: any) => b.textContent));
+  expect(items).toEqual(["暂停", "删除"]);
   h.dispose();
 });
-test("a paused schedule shows its state and a resume action instead of pause", async () => {
+test("a paused schedule shows its state and a resume menu item instead of pause", async () => {
   const h = await open({ schedules: [schedule({ enabled: false, nextRunAt: null })] });
-  const labels = section(h).querySelectorAll("button").map((b: any) => b.textContent);
-  expect(labels).toContain("恢复"); expect(labels).not.toContain("暂停"); expect(section(h).textContent).toContain("已暂停");
+  menu(h, "恢复");
+  const labels = h.page.node.querySelectorAll(".vl-menu-item").map((b: any) => b.textContent);
+  expect(labels).toEqual(["恢复", "删除"]); expect(rowsOf(h)[0].textContent).toContain("已暂停"); expect(rowsOf(h)[0].querySelectorAll(".vl-badge-neutral")).toHaveLength(1);
   h.dispose();
 });
 test("an unknown Agent name falls back to a neutral label, never an id", async () => {
   const h = await open({ schedules: [schedule({ agent: { ownerAccountId: owner, agentId: "agent-secret-id", name: null } })] });
-  expect(section(h).textContent).not.toContain("agent-secret-id"); expect(section(h).textContent).toContain("助手"); h.dispose();
+  expect(table(h).textContent).not.toContain("agent-secret-id"); expect(table(h).textContent).toContain("助手"); h.dispose();
 });
 test("pause, resume and delete post the row's revision and reload the section", async () => {
   const state: any = { schedules: [schedule()], post: () => undefined };
   const h = await open(state);
   const before = reads(h);
-  h.button("暂停").click(); await flush();
+  menu(h, "暂停").click(); await flush();
   expect(posts(h)).toEqual([{ path: `${schedulesPath}/${scheduleId}/pause`, options: { method: "POST", body: { expectedRevision: 3 } } }]);
   expect(reads(h)).toBeGreaterThan(before);
   state.schedules = [schedule({ enabled: false, revision: 4, nextRunAt: null })];
   await h.page.refresh(); await flush();
-  h.button("恢复").click(); await flush();
+  menu(h, "恢复").click(); await flush();
   expect(posts(h)[1]).toEqual({ path: `${schedulesPath}/${scheduleId}/resume`, options: { method: "POST", body: { expectedRevision: 4 } } });
   h.dispose();
 });
 test("delete asks first; declining posts nothing, confirming posts delete", async () => {
   const h = await open({ schedules: [schedule()], post: () => undefined });
-  h.button("删除").click(); await flush(); h.button("返回").click(); await flush();
+  menu(h, "删除").click(); await flush(); h.button("返回").click(); await flush();
   expect(posts(h)).toEqual([]);
-  h.button("删除").click(); await flush(); h.button("确认删除").click(); await flush();
+  menu(h, "删除").click(); await flush(); h.button("确认删除").click(); await flush();
   expect(posts(h)).toEqual([{ path: `${schedulesPath}/${scheduleId}/delete`, options: { method: "POST", body: { expectedRevision: 3 } } }]);
   h.dispose();
 });
@@ -83,6 +91,7 @@ test("a 409 reloads the section and says the schedule changed", async () => {
   } });
   const reads = () => h.calls.filter((c: any) => c.path.includes("personal-schedules") && c.init.method === "GET").length;
   const before = reads();
+  (h.root.querySelectorAll("tr")[1].querySelectorAll("button") as any[]).find((b: any) => b.getAttribute("aria-haspopup") === "menu").click();
   h.button("暂停").click(); await tick(); await tick();
   expect(h.root.textContent).toContain("定时任务已变化，已刷新"); expect(h.root.textContent).not.toContain("PRIVATE");
   expect(reads()).toBeGreaterThan(before);
@@ -91,16 +100,18 @@ test("a 409 reloads the section and says the schedule changed", async () => {
 test("selecting a schedule shows its last five runs", async () => {
   const runs = [{ scheduledFor: "2026-10-07T09:00:00+08:00", outcome: "created", reason: null, requestId: other }, { scheduledFor: "2026-10-06T09:00:00+08:00", outcome: "skipped", reason: "agent_unavailable", requestId: null }, { scheduledFor: "2026-10-05T09:00:00+08:00", outcome: "pending", reason: null, requestId: null }];
   const h = await open({ schedules: [schedule()], runs });
-  h.button("查看记录").click(); await flush();
+  expect(h.page.node.querySelector(".vt-schedule-detail")).toBeNull();
+  rowsOf(h)[0].click(); await flush();
   expect(h.calls.some((c: any) => c.path === `${schedulesPath}/${scheduleId}/runs?limit=5`)).toBe(true);
-  const text = section(h).textContent;
-  for (const part of ["已创建任务", "已跳过", "助手不可用", "处理中"]) expect(text).toContain(part);
+  const text = h.page.node.querySelector(".vt-schedule-detail").textContent;
+  for (const part of ["最近运行", "已创建任务", "已跳过", "助手不可用", "处理中"]) expect(text).toContain(part);
+  expect(rowsOf(h)[0].classList.contains("selected")).toBe(true);
   h.dispose();
 });
 test("an empty list keeps scheduling discoverable and opens a conversation without creating a task", async () => {
   const h = await open({ schedules: [] });
-  expect(section(h)).not.toBeNull();
-  for (const part of ["定时任务", "暂无定时任务", "每天 9 点", "到首页对话"]) expect(section(h).textContent).toContain(part);
+  expect(h.page.node.querySelector(".vl-empty")).not.toBeNull(); expect(rowsOf(h)).toHaveLength(0);
+  for (const part of ["暂无定时任务", "每天 9 点", "到首页对话"]) expect(h.page.node.querySelector(".vl-empty").textContent).toContain(part);
   h.button("到首页对话").click();
   expect(h.navigations).toEqual(["#home"]);
   expect(posts(h)).toEqual([]);
@@ -108,7 +119,7 @@ test("an empty list keeps scheduling discoverable and opens a conversation witho
 });
 test("a failed read shows one short error line", async () => {
   const h = await open({ schedules: new Error("down") });
-  expect(h.page.node.textContent).toContain("定时任务暂时无法读取"); expect(section(h).querySelectorAll("button").map((b: any) => b.textContent)).not.toContain("暂停"); h.dispose();
+  expect(h.page.node.textContent).toContain("定时任务暂时无法读取"); expect(rowsOf(h)).toHaveLength(0); expect(h.page.node.querySelectorAll(".vl-bar-error")).toHaveLength(1); h.dispose();
 });
 test("a malformed schedule answer is the error line, not a guess", async () => {
   const h = await open({ schedules: [{ scheduleId, summary: 1 }] });

@@ -13,7 +13,7 @@ async function account(extra?: (path: string, options: any) => unknown) {
 }
 test("identity and Key page no longer loads personal work resources", async () => {
   const h = await account(); await h.page.refresh();
-  expect(h.page.node.textContent).toContain("个人访问 Key");
+  expect(h.page.node.textContent).toContain("访问 Key");
   expect(h.page.node.querySelector("#personal-working-accounts")).toBeNull();
   expect(h.calls.some(call => call.path === endpoint)).toBe(false);
   h.dispose();
@@ -24,14 +24,6 @@ test("work read cannot paint connected/disconnected after invalid partial metada
   await h.page.refresh(); expect(h.page.node.textContent).toContain("暂时无法读取插件"); expect(h.page.node.querySelectorAll(".plugin-row")).toHaveLength(0);
   hold = true; const pending = h.page.refresh(); h.context.session.user.userId = "next"; gate.resolve([plugin("dws")]); await pending; expect(h.page.node.textContent).toBe(""); expect(await h.page.beforeLeave()).toBe(true); h.dispose();
 });
-test("Key action preserves a dirty integrations form and disposal scrubs the Key and draft together", async () => {
-  const tokenId = "42f6a8ce-b9d9-4dab-9fb7-72cfed097928", key = "vlu_" + "x".repeat(43);
-  const h = await account((path, options) => path === "/api/auth/v1/tokens" && options?.method === "POST" ? { token: key, tokenId, expiresAt: 1800000000000 } : undefined);
-  await h.page.refresh(); await flush(); const draft = h.input("integrations-qcaEndpoint", "https://draft.test"), secret = h.input("integrations-qcaToken", "draft-secret");
-  h.button("创建 Key").click(); await flush(); const once = h.byId("personal-key-once"); expect(once.value).toBe(key); expect(secret.value).toBe("draft-secret"); expect(draft.value).toBe("https://draft.test"); expect(h.document.body.querySelector("dialog")).toBeNull();
-  h.dispose(); expect(once.value).toBe(""); expect(secret.value).toBe(""); expect(draft.value).toBe("");
-});
-
 test("dispose scrubs retained personal text nodes as well as controls", async () => {
   const h = await account(); await h.page.refresh(); const retained = h.document.createTextNode("PRIVATE_RETAINED_IDENTITY");
   h.page.node.append(retained); h.dispose(); expect(retained.textContent).toBe("");

@@ -1,0 +1,50 @@
+/* 首页 and 我的任务 (slice V3). Prefix vh- (home) and vt- (tasks). Colours come from the shared tokens. */
+.vh-page { height: auto; min-height: 0; }
+.vh-compose { margin-bottom: 18px; }
+.vh-composer { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.vh-composer[hidden], .vh-compose .first-use[hidden] { display: none; }
+.vh-agent { flex: 0 1 220px; min-width: 120px; max-width: 260px; min-height: 36px; }
+.vh-input { flex: 1 1 auto; min-width: 0; min-height: 36px; max-height: 160px; resize: vertical; line-height: 1.6; }
+.vh-composer .button { flex: 0 0 auto; min-height: 36px; padding: 0 22px; }
+.vh-compose .home-limit { margin: 6px 0 0; padding: 0; }
+.vh-compose .pick-prompt { margin: 6px 0 0 228px; max-width: calc(100% - 228px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vh-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; min-width: 0; }
+.vh-needs, .vh-recent { min-width: 0; }
+.vh-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.vh-head h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.vh-needs-list, .vh-recent-list { max-height: min(420px, calc(100dvh - 260px)); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.vh-need-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.vh-need-row:last-child { border-bottom: 0; }
+.vh-need-copy { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.vh-need-copy strong { font-size: 12px; font-weight: 550; overflow-wrap: anywhere; }
+.vh-need-text { flex-basis: 100%; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.vh-need-actions { display: flex; flex-wrap: nowrap; gap: 6px; flex-shrink: 0; }
+.vh-recent .recent-row { grid-template-columns: minmax(0, 1fr) minmax(0, 110px) auto 70px; }
+.vh-recent .vl-empty { margin: 24px auto; }
+@media (max-width: 960px) {
+  .vh-body { grid-template-columns: minmax(0, 1fr); }
+  .vh-composer { flex-wrap: wrap; }
+  .vh-agent { flex: 1 1 100%; max-width: none; }
+  .vh-compose .pick-prompt { margin-left: 0; max-width: 100%; }
+}
+
+/* 我的任务: the list is a table beside a scrolling detail pane. */
+.personal-tasks-page .vt-list { display: flex; flex-direction: column; min-height: 0; height: 100%; min-width: 0; }
+.personal-tasks-page .vt-list > .vl-table { flex: 1 1 auto; min-height: 0; }
+.personal-tasks-page .list-foot { flex: 0 0 auto; padding: 8px 12px; }
+.vt-errors:empty { display: none; }
+.vt-empty-page { display: grid; place-items: center; flex: 1 1 auto; padding: 32px 16px; }
+.vt-empty-page[hidden] { display: none; }
+.vt-task-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.vt-task-cell strong { font-size: 12px; font-weight: 550; overflow-wrap: anywhere; }
+.vt-plan { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.vt-plan .muted { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.personal-tasks-page .vl-md-detail { padding: 0; }
+.participant-tasks .detail.vt-detail { display: block; overflow: visible; padding: 14px 16px; }
+.vt-detail .detail-top { flex-wrap: wrap; justify-content: flex-start; }
+.vt-detail .detail-id { margin-left: auto; }
+.vt-detail .detail-meta { margin-bottom: 8px; }
+.vt-detail .task-body { overflow: visible; }
+.vt-schedule-head { display: flex; align-items: center; gap: 10px; }
+.vt-schedule-head h2 { margin: 0; font-size: 14px; }
+.vt-schedule-detail h3 { margin: 16px 0 6px; font-size: 12px; }

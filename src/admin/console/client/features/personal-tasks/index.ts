@@ -1,70 +1,140 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status } from "../../ui/dom.ts";
+import { dataTable, describeError, emptyState, errorBar, masterDetail, pageShell, relativeTime } from "../../ui/index.ts";
 import { newCommandId } from "../../core/command-id.ts";
 import { ApiError } from "../../core/errors.ts";
 import { scrub, uuid } from "../personal-account/metadata.ts";
 import { agentKey, homeAgents } from "../home/model.ts";
 import { TASK_LIST_MAX, taskCounts, taskList, taskRehearsalMode, taskView, type TaskCounts, type TaskView } from "./model.ts";
-import { rehearsalBanner } from "./rehearsal.ts";
+import { rehearsalBadge, rehearsalBanner } from "./rehearsal.ts";
 import { liveStates, taskDetail, type DetailTab, type TaskActions } from "./detail.ts";
 import type { PublishInput } from "./publish.ts";
 import { TRACE_PAGE_LIMIT, tracePage } from "./trace.ts";
 import { EVENT_PAGE_LIMIT, eventPage } from "./event-stream.ts";
-import { scheduleList, scheduleRuns, scheduleSection, type ScheduleItem, type ScheduleRun } from "./schedules.ts";
-import { attentionNotice, listEmpty, matchesQuery, taskRow, taskToolbar, type TaskFilter } from "./view.ts";
+import { nextRunCell, planCell, scheduleDetail, scheduleList, scheduleRuns, scheduleStatus, type ScheduleItem, type ScheduleRun } from "./schedules.ts";
+import { taskStatusBadge } from "./badge-view.ts";
+import { listEmpty, matchesQuery, requesterBadge, serverFilter, sources, statusOptions, taskLink, type TaskStatusFilter } from "./view.ts";
 
 const pageSize = 20;
 const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents", schedulesPath = "/api/auth/v1/personal-schedules";
-/** Filter and search survive the remount that every row selection causes; they are per signed-in user. */
-const memory: { owner: string | undefined; filter: TaskFilter; query: string; limit: number; source: string; agent: string; initiator: string; collab: string } = { owner: undefined, filter: "all", query: "", limit: pageSize, source: "", agent: "", initiator: "", collab: "" };
+/** Filters and search survive the remount that a row selection may cause; they are per signed-in user. */
+const memory: { owner: string | undefined; status: TaskStatusFilter; query: string; limit: number; source: string; agent: string } = { owner: undefined, status: "all", query: "", limit: pageSize, source: "", agent: "" };
 const settle = <T>(promise: Promise<T>) => promise.then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
+const generic = describeError(null).message;
+/** Known server codes read in Chinese; anything unrecognised keeps the caller's own wording. */
+const failText = (error: unknown, fallback: string) => { const described = describeError(error).message; return described === generic ? fallback : described; };
 
-/** `view` picks the 我的任务 tab: the task workspace, or the 定时任务 list (the personal-schedules API, same data as before). */
+/** `view` picks the 我的任务 tab: the task table with its detail pane, or the 定时任务 table (the personal-schedules API). */
 export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, initialTab?: "collab", view: "tasks" | "schedules" = "tasks"): FeaturePage {
-  const node = el("section", "page personal-tasks-page participant-tasks"), header = el("header", "page-head"), heading = el("div"), content = el("div", "personal-tasks-content"), message = status(), mode = el("div", "rehearsal-slot");
-  node.dataset.design = "v2";
+  const onlySchedules = view === "schedules";
+  const node = el("section", "feature-page vl-page personal-tasks-page participant-tasks"), message = status(), mode = el("div", "rehearsal-slot"), errorHost = el("div", "vt-errors");
+  node.dataset.feature = onlySchedules ? "personal-schedules" : "personal-tasks";
   const owner = ctx.session.user?.userId, operator = ctx.session.operator;
-  if (memory.owner !== owner) { memory.owner = owner; memory.filter = "all"; memory.query = ""; memory.limit = pageSize; memory.source = memory.agent = memory.initiator = memory.collab = ""; }
-  let disposed = false, loading = false, acting = false, selecting = false, epoch = 0, renderEpoch = 0;
+  if (memory.owner !== owner) { memory.owner = owner; memory.status = "all"; memory.query = ""; memory.limit = pageSize; memory.source = memory.agent = ""; }
+  let disposed = false, loading = false, acting = false, selecting = false, epoch = 0, renderEpoch = 0, updatedAt: number | null = null;
   let list: TaskView[] | null = null, listFailed = false, detail: TaskView | null = null, counts: TaskCounts | null = null, chosen: string | null = taskId ?? null, tab: DetailTab = initialTab ?? "result";
-  let names = new Map<string, string>(), namesLoaded = false;
+  let names = new Map<string, string>(), namesLoaded = false, shownAgents = 0;
   let schedules: ScheduleItem[] | null = null, schedulesFailed = false, openSchedule: { id: string | null; runs: ScheduleRun[] | null } = { id: null, runs: null };
-  let rowsBox: HTMLElement | null = null, foot: HTMLElement | null = null, detailBox: HTMLElement | null = null, shownDetail: string | null = null;
+  let shownDetail: string | null = null;
   // A task whose event log reached its terminal event is reloaded once per request revision: the key carries the revision, so a later round of the same task is a new key. The two deletes (non-live render, live re-entry) re-arm it; the set stops a refresh loop if the server still calls it live.
   const terminalTasks = new Set<string>(), lastLive = new Map<string, boolean>();
-  function dispose() { if (disposed) return; disposed = true; epoch++; renderEpoch++; loading = false; scrub(node); }
+  function dispose() { if (disposed) return; disposed = true; epoch++; renderEpoch++; loading = false; shell.dispose(); scrub(node); }
   function current() { if (disposed) return false; if (!ctx.isCurrent() || ctx.session.user?.userId !== owner || ctx.session.operator !== operator) { dispose(); return false; } return true; }
-  const onlySchedules = view === "schedules";
-  const retry = button(onlySchedules ? "重新读取定时任务" : "重新读取我的任务", () => { if (current()) void refresh(); }, "button small"); retry.hidden = true;
-  const start = button(onlySchedules ? "到首页对话" : "开始新任务", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary");
-  heading.append(el("h1", "", onlySchedules ? "定时任务" : "我的任务"), note(onlySchedules ? "按计划自动运行的助手任务；执行结果会保存在「我的任务」。" : "网页、Aerie 和钉钉发起的工作，统一归到本人。"));
-  const tools = el("div", "buttons"); tools.append(retry, ...(onlySchedules ? [] : [start])); header.append(heading, tools);
-  const scheduleSlot = el("div", "schedules-slot");
-  node.append(header, mode, scheduleSlot, message, content);
-  if (!onlySchedules) scheduleSlot.remove();
-  if (operator) { retry.remove(); start.remove(); message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
-  /** Keep the empty state visible so the first schedule can be discovered through ordinary conversation. */
-  function renderSchedules() {
-    scrub(scheduleSlot); scheduleSlot.replaceChildren();
-    if (operator) return;
-    if (schedulesFailed) { const line = el("section", "panel schedules-section"); line.append(note("定时任务暂时无法读取，请重新读取。")); scheduleSlot.append(line); return; }
-    if (schedules === null) return;
-    if (!schedules.length) {
-      const empty = el("section", "panel schedules-section"); empty.setAttribute("aria-label", "定时任务");
-      empty.append(el("h2", "section-title", "定时任务"), note("暂无定时任务。选择一个助手，告诉它「每天 9 点帮我……」，确认时间后即可设置。执行结果会保存在「我的任务」。"),
-        button("到首页对话", () => { if (current() && !acting && !loading) ctx.navigate("#home"); }, "button small"));
-      scheduleSlot.append(empty); return;
+
+  const shell = pageShell({
+    title: onlySchedules ? "定时任务" : "我的任务",
+    subtitle: onlySchedules ? "按计划自动运行的助手任务；执行结果会保存在「我的任务」。" : "网页、Aerie 和钉钉发起的工作，统一归到本人。",
+    primary: { label: onlySchedules ? "到首页对话" : "开始新任务", onClick: () => { if (current() && !loading) ctx.navigate("#home"); } },
+    refresh: { onClick: () => { if (current()) void refresh(); }, updatedAt: () => updatedAt },
+  });
+  const emptyBox = el("div"), emptyPage = el("div", "vt-empty-page"), listBox = el("div", "vt-list"), foot = el("div", "list-foot"), detailBox = el("article", "detail vt-detail");
+  detailBox.setAttribute("aria-label", onlySchedules ? "定时任务详情" : "任务详情");
+  emptyPage.hidden = true;
+  const caller = ctx.session.user?.displayName || ctx.session.user?.username || "本人";
+  const agentName = (task: TaskView) => names.get(agentKey(task.agent));
+  const matchesFilters = (task: TaskView) => matchesQuery(task, memory.query) && (!memory.source || task.source === memory.source) && (!memory.agent || agentKey(task.agent) === memory.agent) && (memory.status !== "failed" || task.state === "failed");
+
+  const taskTable = onlySchedules ? null : dataTable<TaskView>({
+    columns: [
+      { key: "title", label: "任务", render: task => {
+        const box = el("div", "vt-task-cell"), title = el("strong", "", task.title || "（未命名任务）");
+        // A real link, so the task can open in a new tab; a plain click is the row's own selection.
+        const link = taskLink("#tasks/" + task.id, () => {}); link.append(title);
+        link.addEventListener("click", (event: MouseEvent) => { if (event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) event.stopPropagation(); }); box.append(link);
+        if (task.rehearsal) box.append(rehearsalBadge());
+        if (task.collaborating) box.append(el("span", "badge collab-badge", "协作中"));
+        const who = requesterBadge(task); if (who) box.append(who);
+        return box;
+      } },
+      { key: "agent", label: "Agent", render: task => agentName(task) ?? "助手" },
+      { key: "state", label: "状态", render: task => taskStatusBadge(task) },
+      { key: "source", label: "来源", render: task => sources[task.source] },
+      { key: "time", label: "更新时间", render: task => relativeTime(task.createdAt) },
+    ],
+    rows: [], rowId: task => task.id, empty: emptyBox,
+    onSelect: (_id, task) => { void chooseTask(task); },
+    filterBar: {
+      search: { placeholder: "搜索任务标题或内容", onChange: query => { if (!current()) return; memory.query = query; paintList(); } },
+      filters: [
+        { key: "status", label: "状态", options: statusOptions.map(item => ({ value: item.value, label: item.label })), onChange: value => { if (current()) pickStatus(value as TaskStatusFilter); } },
+        { key: "source", label: "来源", options: [{ value: "", label: "全部来源" }, ...Object.entries(sources).map(([value, label]) => ({ value, label }))], onChange: value => { if (!current()) return; memory.source = value; paintList(); } },
+        { key: "agent", label: "Agent", options: [{ value: "", label: "全部 Agent" }], onChange: value => { if (!current()) return; memory.agent = value; paintList(); } },
+      ],
+      counts: "",
+    },
+  });
+  const scheduleTable = !onlySchedules ? null : dataTable<ScheduleItem>({
+    columns: [
+      { key: "plan", label: "计划", render: planCell },
+      { key: "agent", label: "Agent", render: item => item.agentName ?? "助手" },
+      { key: "next", label: "下次运行", render: item => nextRunCell(item) },
+      { key: "state", label: "状态", render: scheduleStatus },
+    ],
+    rows: [], rowId: item => item.id, empty: emptyBox,
+    onSelect: (_id, item) => { void scheduleHistory(item); },
+    rowMenu: item => [
+      item.enabled ? { label: "暂停", onClick: () => { void scheduleAct(item, "pause"); } } : { label: "恢复", onClick: () => { void scheduleAct(item, "resume"); } },
+      { label: "删除", onClick: () => { void scheduleRemove(item); }, danger: true },
+    ],
+    filterBar: { counts: "" },
+  });
+  const table = (taskTable ?? scheduleTable)!;
+  listBox.append(table.el, foot);
+  const md = masterDetail({ list: listBox, detail: detailBox, minListWidth: 480, drawerTitle: onlySchedules ? "定时任务详情" : "任务详情" });
+  md.onSelect(id => { if (id !== null) return; chosen = null; if (!onlySchedules) { taskId = undefined; detail = null; ctx.replaceSubviewHash?.("#tasks"); } else openSchedule = { id: null, runs: null }; table.select(null); });
+  node.append(shell.el, mode, errorHost, message, md.el, emptyPage);
+  if (operator) { md.el.hidden = true; message.textContent = "平台模式不能读取个人任务，请使用个人账号登录。"; }
+  // The initial values of the filter controls come from the remembered state.
+  function setControl(key: string, value: string) { const control = table.el.querySelector("select[data-filter=" + key + "]") as HTMLSelectElement | null; if (control) control.value = value; }
+  if (taskTable) {
+    setControl("status", memory.status); setControl("source", memory.source);
+    const search = table.el.querySelector("input") as HTMLInputElement | null; if (search) search.value = memory.query;
+  }
+  function showPage(content: HTMLElement | null) { emptyPage.replaceChildren(...(content ? [content] : [])); emptyPage.hidden = content === null; md.el.hidden = content !== null || !!operator; }
+  function showError(text: string) { errorHost.replaceChildren(errorBar({ message: text, retry: () => { if (current()) void refresh(); } })); }
+
+  // --- 定时任务 --------------------------------------------------------------------------------------------------
+  function paintSchedules() {
+    if (operator || !scheduleTable) return;
+    scrub(emptyPage);
+    const rows = schedules ?? [];
+    if (!rows.length && !schedulesFailed && schedules !== null) {
+      showPage(emptyState({ message: "暂无定时任务。选择一个助手，告诉它「每天 9 点帮我……」，确认时间后即可设置。执行结果会保存在「我的任务」。", action: { label: "到首页对话", onClick: () => { if (current() && !acting && !loading) ctx.navigate("#home"); } } }));
+      return;
     }
-    scheduleSlot.append(scheduleSection(schedules, openSchedule, {
-      pause: item => { void scheduleAct(item, "pause"); }, resume: item => { void scheduleAct(item, "resume"); },
-      remove: item => { void scheduleRemove(item); }, runs: item => { void scheduleHistory(item); },
-    }));
+    showPage(null);
+    emptyBox.replaceChildren(schedulesFailed ? listEmpty("定时任务暂时无法读取", "请点击右上角刷新图标重新读取。") : listEmpty("正在读取定时任务…", ""));
+    scheduleTable.setRows(rows); scheduleTable.select(openSchedule.id); scheduleTable.setCounts(rows.length + " 个" + (rows.some(item => !item.enabled) ? " · " + rows.filter(item => !item.enabled).length + " 已暂停" : ""));
+    scrub(detailBox);
+    const open = rows.find(item => item.id === openSchedule.id);
+    detailBox.replaceChildren(open ? scheduleDetail(open, openSchedule.runs) : listEmpty("选择一个定时任务", "在这里查看计划和最近的运行记录。"));
   }
   function applySchedules(read: { ok: true; value: unknown } | { ok: false; error: unknown }) {
     schedules = null; schedulesFailed = false;
     if (read.ok) { try { schedules = scheduleList(read.value); } catch { schedulesFailed = true; } } else schedulesFailed = true;
     if (openSchedule.id !== null && !(schedules ?? []).some(item => item.id === openSchedule.id)) openSchedule = { id: null, runs: null };
-    renderSchedules();
+    updatedAt = Date.now(); shell.tick();
+    paintSchedules();
   }
   async function loadSchedules(): Promise<void> {
     if (operator || !current()) return;
@@ -82,7 +152,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       acting = false;
       if (error instanceof ApiError && error.status === 409) { await loadSchedules(); message.textContent = "定时任务已变化，已刷新。"; }
       else if (error instanceof ApiError && error.status === 404) { await loadSchedules(); message.textContent = "未找到此定时任务或无法访问。"; }
-      else message.textContent = "操作未完成，请重新读取并核对状态。";
+      else message.textContent = failText(error, "操作未完成，请重新读取并核对状态。");
     } finally { acting = false; if (current()) lock(false); }
   }
   async function scheduleRemove(item: ScheduleItem) {
@@ -92,21 +162,23 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
   }
   async function scheduleHistory(item: ScheduleItem) {
     if (!current()) return;
-    if (openSchedule.id === item.id) { openSchedule = { id: null, runs: null }; renderSchedules(); return; }
-    openSchedule = { id: item.id, runs: null };
+    openSchedule = { id: item.id, runs: null }; md.select(item.id); paintSchedules();
     try {
       const runs = scheduleRuns(await ctx.request(schedulesPath + "/" + item.id + "/runs?limit=5"));
       if (!current() || openSchedule.id !== item.id) return;
       openSchedule = { id: item.id, runs };
-    } catch { if (!current()) return; openSchedule = { id: null, runs: null }; message.textContent = "运行记录读取失败，请重新读取。"; }
-    renderSchedules();
+    } catch (error) { if (!current()) return; openSchedule = { id: item.id, runs: [] }; message.textContent = failText(error, "运行记录读取失败，请重新读取。"); }
+    paintSchedules();
   }
-  function lock(value: boolean) { for (const control of content.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
-  /** The task the right-hand detail shows: the routed one, else the chosen / first visible row. */
+  function lock(value: boolean) { for (const control of md.el.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea")) control.disabled = value; }
+
+  // --- 任务 -----------------------------------------------------------------------------------------------------
+  const splitMode = () => md.el.dataset.mode !== "drawer";
+  /** The task the detail pane shows: the routed one, else the chosen row, else (wide screens only) the first visible row. */
   function selected(): TaskView | null {
     if (taskId !== undefined) return detail;
     const visible = (list ?? []).filter(matchesFilters);
-    const task = visible.find(item => item.id === chosen) ?? visible[0] ?? null; chosen = task?.id ?? null; return task;
+    const task = visible.find(item => item.id === chosen) ?? (splitMode() ? visible[0] : undefined) ?? null; chosen = task?.id ?? null; return task;
   }
   function target() { return selected()?.id ?? null; }
   /** One command at a time. A 409 means the view was stale: reload it and say so. */
@@ -124,7 +196,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
     } catch (error) {
       if (!current()) return;
       if (error instanceof ApiError && error.status === 409) { acting = false; await refresh("状态已变化，已刷新。"); }
-      else message.textContent = error instanceof ApiError && error.status === 404 ? "未找到此任务或无法访问。" : error instanceof ApiError && error.status === 400 ? "提交内容无效，请检查后重试。" : "操作未完成，请重新读取并核对状态。";
+      else message.textContent = error instanceof ApiError && error.status === 404 ? "未找到此任务或无法访问。" : error instanceof ApiError && error.status === 400 ? "提交内容无效，请检查后重试。" : failText(error, "操作未完成，请重新读取并核对状态。");
     } finally { acting = false; if (current()) lock(false); }
   }
   const revision = () => selected()?.revision ?? 0;
@@ -161,45 +233,52 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
     cancel: () => { void command("/cancel", {}, undefined, "取消后任务不再继续，已进行的操作不会自动撤回。确认取消？"); },
     go: hash => { if (current() && !loading) ctx.navigate(hash); },
   };
-  const caller = ctx.session.user?.displayName || ctx.session.user?.username || "本人";
-  const matchesFilters = (task: TaskView) => matchesQuery(task, memory.query) && (!memory.source || task.source === memory.source) && (!memory.agent || agentKey(task.agent) === memory.agent) && (!memory.initiator || task.owner === owner) && (!memory.collab || task.collaborating);
   async function chooseTask(item: TaskView) {
     if (!current() || loading || acting) return;
     if (!ctx.replaceSubviewHash) { ctx.navigate("#tasks/" + item.id); return; }
     taskId = chosen = item.id; detail = item; selecting = true; renderEpoch++; tab = "result";
-    ctx.replaceSubviewHash("#tasks/" + item.id); renderRegion(true);
+    ctx.replaceSubviewHash("#tasks/" + item.id); table.select(item.id); md.select(item.id); paintDetail(true);
     const selectionEpoch = renderEpoch;
     try {
       const full = taskView(await ctx.request(base + "/" + item.id), owner!, item.id);
       if (!current() || selectionEpoch !== renderEpoch || chosen !== item.id) return;
-      detail = full; selecting = false; renderEpoch++; renderRegion(true);
-    } catch { if (current() && selectionEpoch === renderEpoch) { selecting = false; renderEpoch++; renderRegion(true); message.textContent = "任务详情读取失败，请重新读取。"; } }
+      detail = full; selecting = false; renderEpoch++; paintDetail(true);
+    } catch (error) { if (current() && selectionEpoch === renderEpoch) { selecting = false; renderEpoch++; paintDetail(true); message.textContent = failText(error, "任务详情读取失败，请重新读取。"); } }
   }
-  const agentName = (task: TaskView) => names.get(agentKey(task.agent));
   /** Tells the truth about what is loaded: a recent window, searched locally, extendable up to the server's cap. */
   function renderFoot(shown: number) {
-    if (!foot) return;
     scrub(foot); foot.replaceChildren();
     if (listFailed || list === null) return;
-    const total = counts ? counts[memory.filter] : null, more = memory.limit < TASK_LIST_MAX && list.length >= memory.limit && (total === null || list.length < total);
-    const searching = memory.query.trim() !== "";
-    let text = searching ? "在已加载的任务中搜索：" + shown + " / " + list.length + " 件匹配" : shown + " 件任务";
-    if (total !== null && list.length < total) text = searching ? text + "；显示最近 " + list.length + " 件" : "显示最近 " + list.length + " 件，共 " + total + " 件";
-    else if (!searching && more) text = "显示最近 " + list.length + " 件";
+    const total = counts && memory.status !== "failed" ? counts[serverFilter(memory.status)] : null, more = memory.limit < TASK_LIST_MAX && list.length >= memory.limit && (total === null || list.length < total);
+    const narrowed = memory.query.trim() !== "" || memory.source !== "" || memory.agent !== "" || memory.status === "failed";
+    let text = narrowed ? "在已加载的任务中筛选：" + shown + " / " + list.length + " 件匹配" : shown + " 件任务";
+    if (total !== null && list.length < total) text = narrowed ? text + "；显示最近 " + list.length + " 件" : "显示最近 " + list.length + " 件，共 " + total + " 件";
+    else if (!narrowed && more) text = "显示最近 " + list.length + " 件";
     foot.append(text);
     if (more) foot.append(button("加载更多", () => { if (current() && !loading && !acting && memory.limit < TASK_LIST_MAX) { memory.limit = Math.min(TASK_LIST_MAX, memory.limit + pageSize); void refresh(); } }, "text-btn"));
   }
-  function renderRegion(forceDetail: boolean) {
-    if (!rowsBox || !foot || !detailBox) return;
-    const visible = (list ?? []).filter(matchesFilters), task = selected(), viewEpoch = renderEpoch;
-    const scrollTop = rowsBox.scrollTop;
+  /** The agent filter learns its options once the directory is read. */
+  function syncAgentOptions() {
+    const control = table.el.querySelector("select[data-filter=agent]") as HTMLSelectElement | null;
+    if (!control || shownAgents === names.size) { if (control) control.value = memory.agent; return; }
+    shownAgents = names.size;
+    for (const old of Array.from(control.options).slice(1)) old.remove();
+    for (const [key, label] of names) { const option = el("option", "", label); option.value = key; control.append(option); }
+    control.value = memory.agent;
+  }
+  function paintList() {
+    if (!taskTable) return;
+    const visible = (list ?? []).filter(matchesFilters), task = selected();
     if (task !== null && !liveStates.includes(task.state)) terminalTasks.delete(task.id + "@" + task.revision);
-    scrub(rowsBox); rowsBox.replaceChildren();
-    if (listFailed) rowsBox.append(listEmpty("任务列表暂时无法读取", "请点击右上角“重新读取我的任务”。"));
-    else if (!visible.length) rowsBox.append(listEmpty("没有匹配的任务", "换个关键词，或切换任务筛选。"));
-    for (const item of visible) rowsBox.append(taskRow(item, agentName(item), item.id === task?.id, () => { if (current() && !loading && viewEpoch === renderEpoch) void chooseTask(item); }, caller));
-    rowsBox.scrollTop = scrollTop;
+    emptyBox.replaceChildren(listFailed ? listEmpty("任务列表暂时无法读取", "请点击右上角刷新图标重新读取。") : list === null ? listEmpty("正在读取个人任务…", "") : listEmpty("没有匹配的任务", "换个关键词，或切换筛选条件。"));
+    taskTable.setRows(visible); taskTable.select(task?.id ?? null);
+    const waiting = counts?.attention ?? 0;
+    taskTable.setCounts(visible.length + " 个" + (waiting ? " · " + waiting + " 等待我" : ""));
     renderFoot(visible.length);
+  }
+  function paintDetail(forceDetail: boolean) {
+    if (!taskTable) return;
+    const task = selected(), viewEpoch = renderEpoch;
     if (!forceDetail && (task?.id ?? null) === shownDetail) return;
     scrub(detailBox); detailBox.replaceChildren(); shownDetail = task?.id ?? null;
     if (!task) { detailBox.append(listEmpty("选择一件任务", "在这里查看进度、处理授权和阅读结果。")); return; }
@@ -247,40 +326,40 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       attentionSource: task.attentionSource };
     detailBox.append(...taskDetail(task, { caller: ctx.session.user?.displayName || ctx.session.user?.username || "当前账号", agentName: agentName(task), tab, onTab: next => { tab = next; ctx.replaceSubviewHash?.("#tasks/" + traceId + (next === "collab" ? "/collab" : "")); }, actions, interactive: !selecting, trace, events, publish, collaboration }));
   }
-  function render() {
-    scrub(content); content.replaceChildren(); rowsBox = foot = detailBox = null; shownDetail = null;
-    if (!listFailed && list !== null && !list.length && memory.filter === "all" && taskId === undefined) {
-      const empty = el("div", "first-use");
-      empty.append(el("h3", "", "还没有任务"), note("选一个助手，写下要做的事。进度和结果都会保存在这里，需要你处理时也会提醒。"), button("去首页开始", () => { if (current() && !loading) ctx.navigate("#home"); }, "button primary"));
-      content.append(empty); return;
-    }
-    if (counts && counts.attention > 0) content.append(attentionNotice(counts.attention, () => pick("attention")));
-    const toolbar = taskToolbar({ facets: { source: memory.source, agent: memory.agent, initiator: memory.initiator, collab: memory.collab, caller, agents: [...names.entries()], change: (key, value) => { if (!current()) return; memory[key] = value; renderRegion(false); } }, filter: memory.filter, counts, query: memory.query, pick, search: query => { if (!current()) return; memory.query = query; renderRegion(false); } });
-    const workspace = el("section", "task-workspace"), left = el("div", "task-list"), head = el("div", "table-head");
-    head.setAttribute("aria-hidden", "true"); for (const label of ["任务", "来源", "发起者", "Agent", "状态", "更新"]) head.append(el("span", "", label));
-    rowsBox = el("div", "task-rows"); foot = el("div", "list-foot"); detailBox = el("article", "detail"); detailBox.setAttribute("aria-label", "任务详情");
-    left.append(toolbar, head, rowsBox, foot); workspace.append(left, detailBox); content.append(workspace);
-    renderRegion(true);
-
+  function pickStatus(value: TaskStatusFilter) {
+    if (!current() || memory.status === value) return;
+    if (loading || acting) { setControl("status", memory.status); return; }
+    const refetch = serverFilter(value) !== serverFilter(memory.status);
+    memory.status = value; memory.limit = pageSize;
+    if (refetch) void refresh(); else paintList();
   }
-  function pick(filter: TaskFilter) { if (!current() || loading || acting || memory.filter === filter) return; memory.filter = filter; memory.limit = pageSize; void refresh(); }
+  function render() {
+    const nothing = !listFailed && list !== null && !list.length && memory.status === "all" && taskId === undefined;
+    syncAgentOptions();
+    if (nothing) { showPage(emptyState({ message: "还没有任务。选一个助手，写下要做的事，进度和结果都会保存在这里，需要你处理时也会提醒。", action: { label: "去首页开始", onClick: () => { if (current() && !loading) ctx.navigate("#home"); } } })); return; }
+    showPage(null); paintList(); paintDetail(true);
+    // Narrow screens keep the detail in a drawer: a routed task opens it.
+    if (taskId !== undefined && !splitMode() && md.selected() !== taskId) md.select(taskId);
+  }
   /** The 定时任务 tab: only the schedules are read; the task list and summary belong to the 任务 tab. */
   async function refreshSchedules(notice = "") {
     if (!current() || operator || !owner || loading) return;
-    const ticket = ++epoch; loading = true; retry.disabled = true; retry.hidden = true; message.textContent = "正在读取定时任务…";
+    const ticket = ++epoch; loading = true; errorHost.replaceChildren(); message.textContent = "正在读取定时任务…";
     try {
       const read = await settle(ctx.request(schedulesPath));
       if (!current() || ticket !== epoch) return;
-      applySchedules(read); retry.hidden = !schedulesFailed; message.textContent = notice || (schedulesFailed ? "定时任务暂时无法读取，请重新读取。" : "");
-    } finally { if (current() && ticket === epoch) { loading = false; retry.disabled = false; } }
+      applySchedules(read);
+      if (schedulesFailed) showError("定时任务暂时无法读取，请重新读取。");
+      message.textContent = notice;
+    } finally { if (current() && ticket === epoch) loading = false; }
   }
   async function refresh(notice = ""): Promise<void> {
     if (onlySchedules) return refreshSchedules(notice);
     if (!current() || operator || !owner || loading) return;
-    const ticket = ++epoch; loading = true; retry.disabled = true; retry.hidden = true; renderEpoch++; scrub(content); message.textContent = "正在读取个人任务…";
+    const ticket = ++epoch; loading = true; renderEpoch++; errorHost.replaceChildren(); message.textContent = "正在读取个人任务…";
     try {
       uuid(owner); if (taskId !== undefined) uuid(taskId);
-      const query = memory.filter === "all" ? "" : "&filter=" + memory.filter;
+      const query = serverFilter(memory.status) === "all" ? "" : "&filter=" + serverFilter(memory.status);
       const [one, many, summary, directory] = await Promise.all([
         taskId === undefined ? Promise.resolve(null) : settle(ctx.request(base + "/" + taskId)),
         settle(ctx.request(base + "?limit=" + memory.limit + query)),
@@ -298,14 +377,17 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       counts = null; if (summary.ok) try { counts = taskCounts(summary.value); } catch { counts = null; }
       scrub(mode); mode.replaceChildren(); if (summary.ok) try { if (taskRehearsalMode(summary.value)) mode.append(rehearsalBanner()); } catch { /* The mode is decoration here; tasks carry their own mark. */ }
       if (directory?.ok) try { names = new Map(homeAgents(directory.value).map(item => [item.key, item.name])); namesLoaded = true; } catch { /* Names are decoration; ids stay hidden. */ }
-      render(); retry.hidden = !listFailed;
-      message.textContent = notice || (listFailed ? "任务列表暂时无法读取，请重新读取。" : "");
+      updatedAt = Date.now(); shell.tick();
+      render();
+      if (listFailed) showError("任务列表暂时无法读取，请重新读取。");
+      message.textContent = notice;
     } catch (error) {
       if (current() && ticket === epoch) {
-        scrub(content); retry.hidden = false;
-        message.textContent = error instanceof ApiError && (error.status === 404 || error.status === 403) ? "未找到此任务或无法访问。" : error instanceof ApiError && error.status === 503 ? "个人任务服务暂不可用，请稍后明确重新读取。" : "个人任务读取失败，请重新读取。";
+        scrub(detailBox); showPage(null); md.el.hidden = true;
+        showError(error instanceof ApiError && (error.status === 404 || error.status === 403) ? "未找到此任务或无法访问。" : error instanceof ApiError && error.status === 503 ? "个人任务服务暂不可用，请稍后明确重新读取。" : failText(error, "个人任务读取失败，请重新读取。"));
+        message.textContent = "";
       }
-    } finally { if (current() && ticket === epoch) { loading = false; retry.disabled = false; } }
+    } finally { if (current() && ticket === epoch) loading = false; }
   }
   return { node, refresh, dispose, isDirty: () => false, isBusy: () => current() && (loading || acting), beforeLeave: async () => !current() || !(loading || acting) };
 }

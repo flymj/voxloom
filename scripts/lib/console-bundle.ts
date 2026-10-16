@@ -183,7 +183,7 @@ export async function buildConsoleBundle(projectRoot: string): Promise<ConsoleBu
   }
 
   const html = await readClient(join(clientRoot, "index.html"));
-  const css = (await Promise.all(["tokens.css", "layout.css", "components.css", "ui.css", "channels.css"].map(
+  const css = (await Promise.all(["tokens.css", "layout.css", "components.css", "ui.css", "channels.css", "tasks.css", "account.css"].map(
     (name) => readClient(join(clientRoot, "styles", name)),
   ))).join("\n");
   rejectDemoMarkers(html);

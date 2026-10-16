@@ -298,7 +298,7 @@ describe("navigation convergence", () => {
     const h = await harness({ hash: "#tasks/" + uuid, stored: restored, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: uuid, username: "person", enabled: true } })) : path.endsWith("/personal-tasks/" + uuid) ? Promise.resolve(Response.json({ code: "not_found" }, { status: 404 })) : path.endsWith("/personal-tasks?limit=20") ? Promise.resolve(Response.json([])) : undefined });
     expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.root.textContent).toContain("未找到此任务或无法访问");
     expect(mounted(h)).toEqual(["personalTasks"]); expect(h.document.getElementById("agent-search")).toBeNull();
-    const before = h.calls.length; h.button("重新读取我的任务").click(); await tick();
+    const before = h.calls.length; (h.root.querySelectorAll("button") as any[]).find((b: any) => b.getAttribute("aria-label") === "刷新").click(); await tick();
     expect(h.location.hash).toBe("#tasks/" + uuid); expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/" + uuid, "/api/auth/v1/personal-tasks?limit=20", "/api/auth/v1/personal-tasks/summary", "/api/auth/v1/agents"]); // the page loads the list, counts and agent names beside the task; schedules live on the 定时任务 tab
     h.button("我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); expect(mounted(h)).toEqual(["personalTasks"]);
     expect(h.calls.some(call => /ops|boards/.test(call.path))).toBe(false);

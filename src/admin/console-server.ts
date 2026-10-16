@@ -2027,6 +2027,10 @@ async function routeRequest(
     if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts"))) {
       return jsonResponse(403, { code: "operator_required", message: "Skill directory configuration requires operator access." });
     }
+    // Coding-brief timing is operator-managed; participants have no UI for it (spec 2026-10-16 decision 3).
+    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "codingBriefTimeoutMs") || Object.hasOwn(body, "codingBriefSettlementMarginMs"))) {
+      return jsonResponse(403, { code: "operator_required", message: "Coding brief timing requires operator access." });
+    }
     const patch = settingsPatchSchema.parse(body);
     try {
       return jsonResponse(200, admin.updateSettings(patch as Parameters<AdminService["updateSettings"]>[0]));

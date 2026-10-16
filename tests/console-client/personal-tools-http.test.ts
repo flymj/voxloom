@@ -37,20 +37,20 @@ async function fixture(options: { executor?: ExecutorConsoleOptions } = {}) {
 async function until(check: () => boolean) { for (let i = 0; i < 200; i++) { if (check()) return; await Bun.sleep(5); } throw new Error("Client event did not settle"); }
 test("bundled Key buttons issue/read/verify/revoke through real parent HTTP and clear retained one-time control", async () => {
   const f = await fixture(); const h = await featureHarness("./features/personal-account/access-keys.ts", "createAccessKeys", f.request(f.alice), false, [], f.alice.user.userId);
-  await h.page.refresh(); expect(h.page.node.textContent).toContain("尚无个人访问 Key"); h.button("创建 Key").click(); await until(() => !!h.document.getElementById("personal-key-once") && !h.page.isBusy());
+  await h.page.refresh(); expect(h.page.node.textContent).toContain("还没有访问 Key"); h.button("＋ 创建 Key").click(); await Bun.sleep(0); h.button("创建").click(); await until(() => !!h.document.getElementById("personal-key-once") && !h.page.isBusy());
   const once = h.byId("personal-key-once"), key = once.value; expect(key).toMatch(/^vlu_[A-Za-z0-9_-]{43}$/);
-  const metadata = f.accounts.listAccessTokens(f.alice.user.userId); expect(metadata).toHaveLength(1); expect(metadata[0]?.expiresAt! - metadata[0]?.createdAt!).toBe(14 * 86400000); expect(metadata[0]?.scope).toBe("chat"); expect(h.page.node.textContent).toContain(metadata[0]!.tokenId);
+  const metadata = f.accounts.listAccessTokens(f.alice.user.userId); expect(metadata).toHaveLength(1); expect(metadata[0]?.expiresAt! - metadata[0]?.createdAt!).toBe(14 * 86400000); expect(metadata[0]?.scope).toBe("chat"); expect(h.page.node.textContent).toContain(metadata[0]!.tokenId.slice(0, 8));
   const me = await fetch(f.host.origin + "/api/auth/v1/me", { headers: { authorization: "Bearer " + key } }); expect(me.status).toBe(200); expect((await me.json() as any).user.userId).toBe(f.alice.user.userId);
   expect(await (await f.call(f.bob, "/api/auth/v1/tokens")).json()).toEqual({ tokens: [] });
-  h.button("关闭并清除 Key").click(); expect(once.value).toBe(""); expect(h.notices).toEqual([]);
-  h.button("撤销 Key").click(); await until(() => !h.page.isBusy()); expect(f.accounts.getAccessToken(key, f.host.origin)).toBeNull(); expect(h.page.node.textContent).toContain("已撤销");
+  h.button("关闭").click(); expect(once.value).toBe(""); expect(h.notices).toEqual([]);
+  h.button("吊销").click(); await until(() => !h.page.isBusy()); expect(f.accounts.getAccessToken(key, f.host.origin)).toBeNull(); expect(h.page.node.textContent).toContain("已吊销");
   expect(h.calls.filter(c => c.options?.method === "POST")).toEqual([{ path: "/api/auth/v1/tokens", options: { method: "POST", body: {} } }]); expect(h.calls.filter(c => c.options?.method === "DELETE")).toEqual([{ path: "/api/auth/v1/tokens/" + metadata[0]!.tokenId, options: { method: "DELETE" } }]); h.dispose();
 });
 test("bundled private list/detail reload real persisted owner request while foreign and missing HTTP are identical", async () => {
   const f = await fixture(), path = "/api/auth/v1/personal-tasks";
   const reply = await f.call(f.alice, path, { method: "POST", body: { agent: { ownerAccountId: f.alice.user.userId, agentId: f.agent.agentId, revision: f.agent.revision }, input: "Private original request", idempotencyKey: randomUUID() } }); expect(reply.status).toBe(201);
   const created = await reply.json() as any, id = created.request.requestId; expect(created.status).toBe("unavailable"); // no executor is configured: admitted, never run in this process
-  const list = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", f.request(f.alice), false, [], f.alice.user.userId); await list.page.refresh(); list.page.node.querySelectorAll(".task-row")[0].click(); expect(list.navigations).toEqual(["#tasks/" + id]); list.dispose();
+  const list = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", f.request(f.alice), false, [], f.alice.user.userId); await list.page.refresh(); list.page.node.querySelectorAll(".vl-row")[0].click(); expect(list.navigations).toEqual(["#tasks/" + id]); list.dispose();
   for (let reload = 0; reload < 2; reload++) {
     const detail = await featureHarness("./features/personal-tasks/index.ts", "createPersonalTasksPage", f.request(f.alice), false, [id], f.alice.user.userId); await detail.page.refresh(); expect(detail.page.node.textContent).toContain("Private original request"); detail.page.node.querySelectorAll(".detail-tabs")[0].querySelectorAll("button").find((b: any) => b.textContent === "执行过程").click(); expect(detail.page.node.textContent).toContain(f.alice.user.userId); expect(detail.page.node.textContent).toContain("执行尚不可用"); /* no executor configured: admitted, unavailable */ expect(detail.page.node.textContent).not.toContain("执行已完成"); detail.dispose();
   }

@@ -54,7 +54,7 @@ describe("participant shell", () => {
     expect(h.root.querySelectorAll("*").some(node => node.className === "workspace-label" && node.textContent === "参与者工作台")).toBe(true);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-help")).toBe(true);
     const slot = h.root.querySelectorAll("*").find(node => node.getAttribute("data-slot") === "home")!;
-    expect(slot.querySelectorAll("h1").map(node => node.textContent)).toEqual(["选一个助手，直接开始"]);
+    expect(slot.querySelectorAll("h1").map(node => node.textContent)).toEqual(["首页"]);
     expect(h.button("首页").getAttribute("aria-current")).toBe("page");
     expect(crumb(h)).toBe("个人工作空间/首页");
     // Identity and logout live in the avatar menu, not the topbar.
@@ -171,6 +171,11 @@ describe("deep links and the secondary area", () => {
     expect(h.location.hash).toBe("#personal/libraries"); expect(mounted(h)).toEqual(["library"]);
     expect(h.button("知识库").getAttribute("aria-current")).toBe("page");
     h.button("设置").click(); await tick(); expect(h.location.hash).toBe("#settings"); expect(mounted(h)).toEqual(["settings"]);
+    // 设置 keeps one route; its three tabs live inside the page (spec §6.13).
+    const tabs = h.root.querySelectorAll("button").filter(node => node.getAttribute("role") === "tab");
+    expect(tabs.map(node => node.textContent)).toEqual(["模型与供应商", "运行设置", "网页搜索"]);
+    h.button("网页搜索").click(); await tick(); expect(h.location.hash).toBe("#settings");
+    expect(h.root.querySelectorAll("button").find(node => node.getAttribute("role") === "tab" && node.textContent === "网页搜索")!.getAttribute("aria-selected")).toBe("true");
     expect(settings.isConnected ? h.button("设置").getAttribute("aria-current") : "page").toBe("page");
     expect(crumb(h)).toBe("个人工作空间/设置");
     h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");

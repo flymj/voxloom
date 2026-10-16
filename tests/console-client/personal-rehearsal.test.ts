@@ -39,7 +39,7 @@ describe("我的任务", () => {
   });
   test("a rehearsal task has a 演练 badge in the list; a real task does not", async () => {
     const h = await tasksPage({ rehearsal: false, tasks: [task(ids[0]!, "running", { rehearsal: true }), task(ids[1]!, "running")] });
-    const rows = cls(h, "task-row");
+    const rows = cls(h, "vl-row");
     expect(rows[0].textContent).toContain("演练");
     expect(rows[1].textContent).not.toContain("演练");
     expect(rows[0].querySelectorAll(".rehearsal-badge")).toHaveLength(1);
@@ -83,7 +83,8 @@ describe("首页", () => {
     const handler = async (path: string, options?: any) => {
       if (options?.method === "POST") return task(ids[0]!, "queued");
       if (path === "/api/auth/v1/agents") return agents;
-      if (path === "/api/auth/v1/personal-tasks?limit=5") return tasks;
+      if (path === "/api/auth/v1/personal-tasks?limit=30") return tasks;
+      if (path === "/api/auth/v1/personal-tasks?limit=20&filter=attention") return [];
       if (path === "/api/auth/v1/personal-tasks/summary") { if (rehearsal instanceof Error) throw rehearsal; return { all: 0, attention: 0, running: 0, done: 0, ...(rehearsal ? { rehearsal: true } : {}) }; }
       throw new Error("unexpected " + path);
     };

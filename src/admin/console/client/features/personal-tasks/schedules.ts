@@ -1,4 +1,5 @@
-import { button, el, note } from "../../ui/dom.ts";
+import { el, note } from "../../ui/dom.ts";
+import { statusBadge } from "../../ui/badges.ts";
 import { integer, oneOf, record, text } from "../personal-account/metadata.ts";
 
 export const SCHEDULES_MAX = 20;
@@ -48,26 +49,27 @@ export function runText(run: ScheduleRun): string {
   return wallText(run.scheduledFor) + " " + state;
 }
 
-export interface ScheduleActions { pause(item: ScheduleItem): void; resume(item: ScheduleItem): void; remove(item: ScheduleItem): void; runs(item: ScheduleItem): void }
-/** Compact section above the task workspace; one row per schedule, the last runs of the opened one underneath it. */
-export function scheduleSection(items: readonly ScheduleItem[], open: { id: string | null; runs: readonly ScheduleRun[] | null }, actions: ScheduleActions, now = Date.now()): HTMLElement {
-  const box = el("section", "panel schedules-section");
-  box.setAttribute("aria-label", "定时任务");
-  box.append(el("h2", "section-title", "定时任务"));
-  for (const item of items) {
-    const row = el("div", "schedule-row"), copy = el("div", "schedule-copy"), tools = el("div", "buttons");
-    copy.append(el("strong", "", item.summary), note((item.agentName ?? "助手") + "：" + item.message));
-    copy.append(note(item.enabled && item.nextRunAt ? "下次运行：" + untilText(item.nextRunAt, now) + "，" + wallText(item.nextRunAt) : "下次运行：—"));
-    const state = el("span", item.enabled ? "badge" : "badge wait", item.enabled ? "运行中" : "已暂停");
-    tools.append(item.enabled ? button("暂停", () => actions.pause(item), "button small") : button("恢复", () => actions.resume(item), "button small"),
-      button("删除", () => actions.remove(item), "button small"), button("查看记录", () => actions.runs(item), "text-btn"));
-    row.append(copy, state, tools); box.append(row);
-    if (open.id === item.id && open.runs !== null) {
-      const list = el("div", "schedule-runs");
-      if (!open.runs.length) list.append(note("还没有运行记录。"));
-      for (const run of open.runs.slice(0, 5)) list.append(note(runText(run)));
-      box.append(list);
-    }
-  }
+/** 状态 chip of a schedule row. */
+export const scheduleStatus = (item: ScheduleItem): HTMLSpanElement => statusBadge(item.enabled ? "ok" : "neutral", item.enabled ? "运行中" : "已暂停");
+/** 下次运行 cell: relative time first, the schedule's own wall clock in the tooltip. */
+export function nextRunCell(item: ScheduleItem, now = Date.now()): HTMLElement {
+  const cell = el("span", "", item.enabled && item.nextRunAt ? untilText(item.nextRunAt, now) : "—");
+  if (item.enabled && item.nextRunAt) cell.title = wallText(item.nextRunAt);
+  return cell;
+}
+/** 计划 cell: the schedule summary with the request it sends underneath. */
+export function planCell(item: ScheduleItem): HTMLElement {
+  const box = el("div", "vt-plan"); box.append(el("strong", "", item.summary), el("span", "muted", item.message)); return box;
+}
+/** Detail pane of one schedule: its plan, next run and the last runs. `runs` null = still loading. */
+export function scheduleDetail(item: ScheduleItem, runs: readonly ScheduleRun[] | null, now = Date.now()): HTMLElement {
+  const box = el("div", "vt-schedule-detail"), head = el("div", "vt-schedule-head");
+  head.append(el("h2", "", item.summary), scheduleStatus(item));
+  box.append(head, note((item.agentName ?? "助手") + "：" + item.message));
+  box.append(note(item.enabled && item.nextRunAt ? "下次运行：" + untilText(item.nextRunAt, now) + "，" + wallText(item.nextRunAt) : "下次运行：—"));
+  box.append(el("h3", "", "最近运行"));
+  if (runs === null) box.append(note("正在读取运行记录…"));
+  else if (!runs.length) box.append(note("还没有运行记录。"));
+  else for (const run of runs.slice(0, 5)) box.append(note(runText(run)));
   return box;
 }

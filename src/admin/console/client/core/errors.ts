@@ -69,6 +69,11 @@ const messages = Object.freeze({
   grant_principal_invalid: "来源必须是已启用的账号。",
   grant_family_not_enforced: "暂不支持这种共享类型。",
   grant_forbidden: "没有权限执行这个共享操作。",
+  // --- V4 我的账号 / 设置 ---
+  invalid_request: "填写的内容无效，请检查后重试。",
+  settings_unavailable: "设置暂时无法读取，请重新读取。",
+  integrations_unavailable: "个人集成暂时无法读取，请重新读取。",
+  // --- end V4 ---
 });
 
 const skillMessages = Object.freeze({

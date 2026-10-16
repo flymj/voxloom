@@ -46,15 +46,18 @@ describe("real Console app bundle", () => {
   test("direct account route reads independent personal metadata for the session identity", async () => {
     const h = await harness({ hash: "#account", stored: { "voxloom.console.auth-mode": "" }, agents: [fakeAgent({ ownerUserId: "not-the-session", displayName: "Not my identity" })], transport: path => {
       if (path.endsWith("/session")) return Promise.resolve(Response.json({ operator: false, user: { userId: "user_fake", username: "fake-user", displayName: "Current person", enabled: true } }));
-      if (path === "/api/admin/v1/integrations") return Promise.resolve(Response.json({ qcaEndpoint: "https://qca.test", qcaTokenConfigured: true }));
+      if (path === "/api/auth/v1/tokens") return Promise.resolve(Response.json({ tokens: [] }));
       if (path === "/api/auth/v1/dingtalk") return Promise.resolve(Response.json({ challenge: null, bindings: [] }));
       return undefined;
     } });
     expect(h.location.hash).toBe("#account");
     const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "account")!;
     expect(page?.textContent).toContain("Current person"); expect(page.textContent).not.toContain("Not my identity");
-    expect(h.byId("dingtalk-binding").isConnected).toBe(true); expect(h.byId("integrations-qcaEndpoint").value).toBe("https://qca.test");
-    expect(h.calls.filter(call => call.path === "/api/admin/v1/integrations" || call.path === "/api/auth/v1/dingtalk").map(call => [call.path, call.init.method])).toEqual([["/api/admin/v1/integrations", "GET"], ["/api/auth/v1/dingtalk", "GET"]]);
+    expect(page.textContent).toContain("Current person · fake-user · 个人账号");
+    expect(h.byId("dingtalk-binding").isConnected).toBe(true); expect(h.byId("personal-access-keys").isConnected).toBe(true);
+    // Personal integrations moved to 设置: the account page never reads them.
+    expect(h.calls.some(call => call.path === "/api/admin/v1/integrations")).toBe(false);
+    expect(h.calls.filter(call => call.path === "/api/auth/v1/tokens" || call.path === "/api/auth/v1/dingtalk").map(call => [call.path, call.init.method])).toEqual([["/api/auth/v1/tokens", "GET"], ["/api/auth/v1/dingtalk", "GET"]]);
     expect(h.calls.every(call => call.init.method === "GET")).toBe(true);
   });
 
@@ -80,42 +83,30 @@ describe("real Console app bundle", () => {
     expect(h.calls.some(call => call.init.method === "PUT")).toBe(false);
   });
 
-  test("account writes block navigation and logout, then a session reset scrubs the old form and late completion", async () => {
-    const gate = deferred<Response>(); let accountId = "user_first";
+  test("a Key write blocks navigation and logout, then a session reset scrubs the issued Key and ignores late completion", async () => {
+    const gate = deferred<Response>(); let accountId = "user_first"; const secret = "vlu_" + "k".repeat(43);
     const h = await harness({ transport: (path, init) => {
       if (path.endsWith("/session")) return Promise.resolve(Response.json({ operator: false, user: { userId: accountId, username: accountId, enabled: true } }));
       if (path.endsWith("/login")) return Promise.resolve(Response.json({ userId: accountId }));
-      if (path === "/api/admin/v1/integrations") return init.method === "PATCH" ? gate.promise : Promise.resolve(Response.json({ qcaEndpoint: "https://qca.test" }));
+      if (path === "/api/auth/v1/tokens") return init.method === "POST" ? gate.promise : Promise.resolve(Response.json({ tokens: [] }));
       if (path === "/api/auth/v1/dingtalk") return Promise.resolve(Response.json({ challenge: null, bindings: [] }));
       return undefined;
     } });
     await h.login(); h.menuButton("我的账号").click(); await tick();
-    const secret = h.input("integrations-qcaToken", "old-private-key"), endpoint = h.byId("integrations-qcaEndpoint");
-    h.button("保存").click(); await tick(); h.button("确认").click(); await tick();
+    h.button("＋ 创建 Key").click(); await tick(); h.button("创建").click(); await tick();
     expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
     h.button("首页").click(); await tick(); h.menuButton("退出登录").click(); await tick();
     expect(h.location.hash).toBe("#account"); expect(h.root.textContent).toContain("当前页面有进行中的操作");
     const count = h.calls.length; expect(h.calls.some(call => call.path.endsWith("/logout"))).toBe(false);
     h.store.set("voxloom.console.logout-epoch", "another-account"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
-    expect(secret.value).toBe(""); expect(endpoint.value).toBe(""); expect(h.document.getElementById("integrations")).toBeNull();
+    expect(h.document.getElementById("personal-key-scope")).toBeNull(); expect(h.document.body.querySelector(".vl-drawer")).toBeNull();
     accountId = "user_second"; await h.login(); h.menuButton("我的账号").click(); await tick();
-    h.input("integrations-qcaToken", "new-account-draft"); const before = h.calls.length;
-    gate.resolve(Response.json({ qcaEndpoint: "https://obsolete.test", qcaToken: "old-private-key" })); await tick();
+    const before = h.calls.length;
+    gate.resolve(Response.json({ token: secret, tokenId: "42f6a8ce-b9d9-4dab-9fb7-72cfed097928", expiresAt: Date.now() + 14 * 86400000 })); await tick();
     expect(h.calls.length).toBe(before); expect(before).toBeGreaterThan(count);
-    expect(h.byId("integrations-qcaToken").value).toBe("new-account-draft"); expect(h.root.textContent).not.toContain("old-private-key");
+    expect(h.document.getElementById("personal-key-once")).toBeNull(); expect(h.root.textContent).not.toContain(secret);
     expect(h.root.textContent).toContain("user_second");
-    expect(h.calls.filter(call => call.init.method === "PATCH")).toHaveLength(1);
-  });
-
-  test.each(["首页", "重新读取"])("reset during an account dirty-leave question for %s cannot reject into or navigate the new session", async action => {
-    const h = await harness({ transport: path => path === "/api/admin/v1/integrations" ? Promise.resolve(Response.json({ qcaEndpoint: "https://qca.test" })) : path === "/api/auth/v1/dingtalk" ? Promise.resolve(Response.json({ challenge: null, bindings: [] })) : undefined });
-    await h.login(); h.menuButton("我的账号").click(); await tick();
-    const secret = h.input("integrations-qcaToken", "old-draft"); h.button(action).click(); await tick();
-    const question = h.document.body.querySelector("dialog")!; expect(question).toBeTruthy();
-    h.store.set("voxloom.console.logout-epoch", "reset-question"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); await tick();
-    expect(secret.value).toBe(""); expect(h.document.body.querySelector("dialog")).toBeNull();
-    await h.login(); question.dispatch("close"); await tick();
-    expect(h.location.hash).toBe(agentHash); expect(h.calls.some(call => call.init.method === "PATCH")).toBe(false);
+    expect(h.calls.filter(call => call.init.method === "POST" && call.path === "/api/auth/v1/tokens")).toHaveLength(1);
   });
 
   test("all personal management routes mount their feature without operator reads", async () => {

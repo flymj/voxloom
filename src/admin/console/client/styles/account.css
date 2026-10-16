@@ -1,0 +1,31 @@
+/* V4 我的账号 / 设置. Scoped to .participant-account and .settings-page; shared files stay untouched. */
+.settings-page .vl-page-head { padding-bottom: 10px; }
+/* The model catalog takes the full content width (was squeezed to a narrow column). */
+.settings-page .model-catalog-wrap { width: 100%; }
+.settings-page .agents-table.model-table.model-catalog.fluid { width: 100%; max-width: none; min-width: 620px; }
+.settings-page .agents-table.model-table.model-catalog td { max-width: 360px; }
+.acct-heading { margin-top: 18px; }
+.acct-block { display: grid; gap: 4px; max-width: 760px; }
+.acct-inline-form { max-width: 760px; }
+.acct-inline-form .panel { border: 0; padding: 0; box-shadow: none; background: none; }
+.acct-secret-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.acct-secret-label { flex: 0 0 150px; font-weight: 550; }
+.acct-secret-text { flex: 1 1 200px; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.acct-secret-actions { display: inline-flex; gap: 8px; margin-left: auto; }
+.acct-status { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 0; font-size: 12px; }
+.acct-status-text { flex: 1 1 200px; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.acct-web-note { margin-top: 14px; }
+.acct-web-note .text-btn { padding: 0 0 0 4px; border: 0; background: none; color: var(--accent); cursor: pointer; font-size: inherit; }
+/* 我的账号 */
+.participant-account .acct-help { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
+.participant-account .acct-id { font-size: 10px; color: var(--muted); }
+.participant-account .acct-section { max-width: 860px; margin-top: 18px; }
+.participant-account .acct-section > .hint { margin: 0 0 8px; font-size: 11px; color: var(--muted); }
+.acct-keys-wrap { overflow-x: auto; }
+.acct-keys { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+.acct-keys th { padding: 8px 10px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px; font-weight: 500; }
+.acct-keys td { padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.acct-keys .acct-revoked { color: var(--muted); }
+.acct-dingtalk-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.acct-dingtalk-row .acct-secret-text { flex: 1 1 200px; }
+.acct-key-once { display: grid; gap: 6px; margin-top: 10px; }

@@ -12,128 +12,94 @@ const agents = [agent("a-one"), agent("a-two", { revision: 8, serviceProfile: pr
 const task = (id: string, status: string, extra: Record<string, unknown> = {}, agentId = "a-one"): any => ({
   request: { requestId: id, userId: owner, source: { provider: "web", connectionScope: "private", conversationId: "c", messageId: "m" }, agent: { ownerAccountId: otherOwner, agentId, revision: 3 }, policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }, inputDigest: "a".repeat(64), audience: "private", accountPins: [], createdAt: Date.now() - 5 * 60_000, revision: 2, revokedAt: null },
   input: "整理本周周报", status, approvals: [], title: "整理本周周报", attention: null, result: null, ...extra });
-interface Setup { agents?: unknown; tasks?: unknown; create?: (body: any) => unknown }
+interface Setup { agents?: unknown; tasks?: unknown; waiting?: unknown; create?: (body: any) => unknown; decide?: (path: string, body: any) => unknown }
+const recentPath = "/api/auth/v1/personal-tasks?limit=30", waitingPath = "/api/auth/v1/personal-tasks?limit=20&filter=attention";
 async function open(setup: Setup = {}, storage: Record<string, string> = {}) {
-  const posts: any[] = [];
+  const posts: any[] = [], decisions: Array<{ path: string; body: any }> = [];
   let agentList: unknown = setup.agents ?? agents;
+  let tasksValue: unknown = setup.tasks ?? [], waitingValue: unknown = setup.waiting ?? [];
   const handler = async (path: string, options?: any) => {
+    if (options?.method === "POST" && path.includes("/approvals/")) { decisions.push({ path, body: options.body }); const result = (setup.decide ?? (() => ({})))(path, options.body); if (result instanceof Error) throw result; return result; }
     if (options?.method === "POST") { posts.push(options.body); const result = (setup.create ?? (() => task(taskA, "queued")))(options.body); if (result instanceof Error) throw result; return result; }
     if (path === "/api/auth/v1/agents") { if (agentList instanceof Error) throw agentList; return agentList; }
-    if (path === "/api/auth/v1/personal-tasks?limit=5") { const value = setup.tasks ?? []; if (value instanceof Error) throw value; return value; }
+    if (path === recentPath) { if (tasksValue instanceof Error) throw tasksValue; return tasksValue; }
+    if (path === waitingPath) { if (waitingValue instanceof Error) throw waitingValue; return waitingValue; }
     throw new Error("unexpected " + path);
   };
   const h = await featureHarness("./features/home/index.ts", "createHomePage", handler, false, [], owner);
   const store = new Map(Object.entries(storage));
   h.window.localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); }, removeItem: (k: string) => { store.delete(k); } };
   await h.page.refresh(); await flush();
-  return { h, posts, store, setAgents: (value: unknown) => { agentList = value; } };
+  return { h, posts, decisions, store, setAgents: (value: unknown) => { agentList = value; }, setTasks: (value: unknown, waiting?: unknown) => { tasksValue = value; if (waiting !== undefined) waitingValue = waiting; } };
 }
-const radios = (h: any) => h.page.node.querySelectorAll("input").filter((n: any) => n.type === "radio");
-const checkedNames = (h: any) => radios(h).filter((n: any) => n.checked).map((n: any) => n.parentNode.querySelectorAll("strong")[0].textContent);
-const submit = (h: any) => h.button("开始任务");
+const picker = (h: any) => h.byId("home-agent");
+const optionNames = (h: any) => picker(h).options.map((n: any) => n.textContent);
+const chosen = (h: any) => picker(h).value;
+const pick = (h: any, key: string) => { picker(h).value = key; picker(h).dispatch("change"); };
+const keyOf = (id: string) => otherOwner + "\u0000" + id;
+const submit = (h: any) => h.button("开始");
 const type = (h: any, value: string) => h.input("home-input", value);
 const cls = (h: any, name: string) => h.page.node.querySelectorAll("." + name);
 
-describe("capability summary", () => {
-  test("the card summary is intro, else tagline, else specialty, like members and teams read it", async () => {
-    const { h } = await open({ agents: [
-      agent("i", { serviceProfile: profile({ intro: "介绍文字", tagline: "标语" }) }),
-      agent("t", { serviceProfile: profile({ intro: "", tagline: "只有标语" }) }),
-      agent("s", { serviceProfile: profile({ intro: "", tagline: "", specialty: "只有方向" }) }),
-    ] });
-    const intros = cls(h, "pick-intro").map((n: any) => n.textContent);
-    // The specialty already labels the card, so a specialty-only summary is not repeated under it.
-    expect(intros).toEqual(["介绍文字", "只有标语"]);
-    h.dispose();
-  });
-});
-
-describe("assistant picker", () => {
-  test("renders the agents as radio cards with portrait, specialty, intro and example", async () => {
+describe("composer row", () => {
+  test("one compact row: agent select, input and 开始, no radio list", async () => {
     const { h } = await open();
-    expect(radios(h).length).toBe(3);
-    expect(cls(h, "pick-service").length).toBe(3);
-    const first = cls(h, "pick-service")[0];
-    expect(first.querySelectorAll(".agent-portrait").length).toBe(1);
-    for (const text of ["助手 a-one", "工程协作", "帮你查需求、看流水线。"]) expect(first.textContent).toContain(text);
-    // The example sits beside the radio label, so it does not join the radio's accessible name.
-    expect(first.textContent).not.toContain("你可以问"); expect(cls(h, "pick-prompt")[0].textContent).toBe("你可以问：帮我看看这条流水线为什么失败"); expect(cls(h, "pick-prompt")[0].closest("label")).toBeNull();
-    expect(first.querySelectorAll("input")[0].name).toBe(radios(h)[1].name);
-    expect(cls(h, "agent-portrait").length).toBe(2);
-    expect(h.page.node.getAttribute("data-feature") ?? "home").toBe("home");
+    expect(h.page.node.querySelectorAll("input").filter((n: any) => n.type === "radio")).toEqual([]);
+    expect(cls(h, "pick-service").length).toBe(0);
+    const row = cls(h, "vh-composer")[0];
+    expect(row.children.map((n: any) => n.tagName)).toEqual(["SELECT", "TEXTAREA", "BUTTON"]);
+    expect(h.byId("home-input").getAttribute("placeholder")).toBe("这次要做什么……");
+    expect(submit(h).textContent).toBe("开始");
+    expect(optionNames(h)).toEqual(["助手 a-one · 工程协作", "助手 a-two · 资料研究", "助手 a-bare"]);
   });
-  test("an agent without a profile shows its name only", async () => {
-    const { h } = await open();
-    const bare = cls(h, "pick-service")[2];
-    expect(bare.textContent).toBe("助手 a-bare");
-    expect(bare.querySelectorAll(".agent-portrait").length).toBe(0);
-    const blank = await open({ agents: [agent("blank", { serviceProfile: { portrait: "", specialty: "", tagline: "", intro: "", example: "" } })] });
-    expect(cls(blank.h, "pick-service")[0].textContent).toBe("助手 blank");
-  });
-  test("selection is single, defaults to the first agent and follows keyboard (change) events", async () => {
-    const { h } = await open();
-    expect(checkedNames(h)).toEqual(["助手 a-one"]);
-    const second = radios(h)[1]; second.checked = true; second.dispatch("change");
-    expect(checkedNames(h)).toEqual(["助手 a-two"]);
-    expect(radios(h).every((r: any) => r.getAttribute("name") === radios(h)[0].getAttribute("name"))).toBe(true);
-    expect(cls(h, "pick-list")[0].getAttribute("role")).toBe("radiogroup");
-  });
-  test("the last selection is remembered per user and restored; storage failure is harmless", async () => {
+  test("defaults to the first agent, and the last choice is remembered per user and restored; storage failure is harmless", async () => {
     const first = await open();
-    const radio = radios(first.h)[1]; radio.checked = true; radio.dispatch("change");
+    expect(chosen(first.h)).toBe(keyOf("a-one"));
+    pick(first.h, keyOf("a-two"));
     const entries = [...first.store.entries()];
     expect(entries.length).toBe(1); expect(entries[0]![0]).toContain(owner);
     const again = await open({}, Object.fromEntries(entries));
-    expect(checkedNames(again.h)).toEqual(["助手 a-two"]);
+    expect(chosen(again.h)).toBe(keyOf("a-two"));
     const stale = await open({}, { [entries[0]![0]]: "gone\u0000nothing" });
-    expect(checkedNames(stale.h)).toEqual(["助手 a-one"]);
+    expect(chosen(stale.h)).toBe(keyOf("a-one"));
     const broken = await open();
     broken.h.window.localStorage = { getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); } };
-    const r = radios(broken.h)[2]; r.checked = true; r.dispatch("change");
-    expect(checkedNames(broken.h)).toEqual(["助手 a-bare"]);
+    pick(broken.h, keyOf("a-bare"));
+    expect(chosen(broken.h)).toBe(keyOf("a-bare"));
   });
-  test("no agents shows the first-use state with a quiet link to configuration", async () => {
+  test("no agents shows the first-use state with a quiet link to configuration and hides the row", async () => {
     const { h } = await open({ agents: [] });
     expect(cls(h, "first-use").length).toBe(1);
     expect(h.page.node.textContent).toContain("暂时没有可用的助手");
-    expect(radios(h).length).toBe(0);
-    expect(submit(h).disabled).toBe(true);
+    expect(cls(h, "vh-composer")[0].hidden).toBe(true);
+    expect(cls(h, "vh-composer")[0].querySelectorAll("button")[0].disabled).toBe(true);
     const link = cls(h, "first-use")[0].querySelectorAll("button")[0];
     expect(link.textContent).toBe("管理 Agents");
     link.click(); expect(h.navigations).toEqual(["#agents"]);
   });
   test("a failed agent read reports it instead of claiming there are none", async () => {
     const { h } = await open({ agents: new ApiError(500, "x", "boom") });
-    expect(cls(h, "first-use").length).toBe(0);
+    expect(h.page.node.textContent).not.toContain("暂时没有可用的助手");
     expect(h.page.node.textContent).toContain("助手列表暂时无法读取");
     const garbage = await open({ agents: [{ nope: 1 }] });
     expect(garbage.h.page.node.textContent).toContain("助手列表暂时无法读取");
   });
-});
-
-describe("composer", () => {
-  test("has the placeholder, the note line and the submit button", async () => {
-    const { h } = await open();
-    expect(h.byId("home-input").getAttribute("placeholder")).toBe("告诉它要做什么，或者补充这次工作的背景…");
-    expect(h.page.node.textContent).toContain("进度和结果会保存在「我的任务」");
-    expect(h.page.node.querySelectorAll("h1")[0].textContent).toBe("选一个助手，直接开始");
-  });
-  test("clicking an example inserts it, selects its agent and does not submit", async () => {
+  test("the selected agent's example is offered under the row; using it selects nothing new and never overwrites a draft", async () => {
     const { h, posts } = await open();
-    cls(h, "pick-prompt")[1].click();
+    const example = cls(h, "pick-prompt")[0];
+    expect(example.textContent).toBe("你可以问：帮我看看这条流水线为什么失败");
+    pick(h, keyOf("a-two"));
+    expect(cls(h, "pick-prompt")[0].textContent).toBe("你可以问：整理这周的行业动态");
+    cls(h, "pick-prompt")[0].click();
     expect(h.byId("home-input").value).toBe("整理这周的行业动态");
-    expect(checkedNames(h)).toEqual(["助手 a-two"]);
-    expect(submit(h).disabled).toBe(false); expect(posts).toEqual([]);
-  });
-  test("an example never overwrites a draft: it goes on a new line", async () => {
-    const { h } = await open();
-    type(h, "先看这个"); cls(h, "pick-prompt")[1].click();
+    type(h, "先看这个"); cls(h, "pick-prompt")[0].click();
     expect(h.byId("home-input").value).toBe("先看这个\n整理这周的行业动态");
-    expect(checkedNames(h)).toEqual(["助手 a-two"]);
+    expect(submit(h).disabled).toBe(false); expect(posts).toEqual([]);
+    pick(h, keyOf("a-bare")); expect(cls(h, "pick-prompt")[0].hidden).toBe(true);
   });
   test("submit sends the exact body with the selected revision and navigates to the task", async () => {
     const { h, posts } = await open();
-    const second = radios(h)[1]; second.checked = true; second.dispatch("change");
+    pick(h, keyOf("a-two"));
     type(h, "  整理本周周报  "); submit(h).click(); await flush();
     expect(posts.length).toBe(1);
     expect(Object.keys(posts[0]).sort()).toEqual(["agent", "idempotencyKey", "input"]);
@@ -142,11 +108,16 @@ describe("composer", () => {
     expect(typeof posts[0].idempotencyKey).toBe("string"); expect(posts[0].idempotencyKey.length).toBeGreaterThan(8);
     expect(h.navigations).toEqual(["#tasks/" + taskA]);
   });
+  test("Ctrl+Enter in the input submits", async () => {
+    const { h, posts } = await open();
+    type(h, "快速提交");
+    h.byId("home-input").dispatch("keydown", { key: "Enter", ctrlKey: true }); await flush();
+    expect(posts.length).toBe(1);
+  });
   test("a double submit is one request; an identical retry reuses the key, a changed draft gets a new one", async () => {
-    const gate = deferred<unknown>(); const posts: any[] = [];
+    const posts: any[] = [];
     let fail = true;
     const { h } = await open({ create: body => { posts.push(body); return fail ? new ApiError(500, "x", "boom") : task(taskA, "queued"); } });
-    void gate;
     type(h, "第一件事"); submit(h).click(); submit(h).click(); await flush();
     expect(posts.length).toBe(1);
     expect(h.page.node.textContent).toContain("任务未能提交");
@@ -164,14 +135,15 @@ describe("composer", () => {
       return path === "/api/auth/v1/agents" ? agents : [];
     }, false, [], owner);
     await pending.page.refresh(); await flush();
-    expect(pending.button("开始任务").disabled).toBe(true);
-    pending.input("home-input", "   "); expect(pending.button("开始任务").disabled).toBe(true);
-    pending.input("home-input", "x".repeat(65537)); expect(pending.button("开始任务").disabled).toBe(true);
+    expect(pending.button("开始").disabled).toBe(true);
+    pending.input("home-input", "   "); expect(pending.button("开始").disabled).toBe(true);
+    pending.input("home-input", "x".repeat(65537)); expect(pending.button("开始").disabled).toBe(true);
     expect(pending.page.node.textContent).toContain("65536");
-    pending.input("home-input", "x".repeat(65536)); expect(pending.button("开始任务").disabled).toBe(false);
-    pending.button("开始任务").click(); await flush();
-    expect(pending.button("开始任务").disabled).toBe(true);
+    pending.input("home-input", "x".repeat(65536)); expect(pending.button("开始").disabled).toBe(false);
+    pending.button("开始").click(); await flush();
+    expect(pending.button("开始").disabled).toBe(true);
     expect(pending.byId("home-input").disabled).toBe(true);
+    expect(pending.byId("home-agent").disabled).toBe(true);
     gate.resolve(task(taskB, "queued")); await flush();
     expect(pending.navigations).toEqual(["#tasks/" + taskB]);
   });
@@ -202,28 +174,107 @@ describe("composer", () => {
   });
 });
 
-describe("recent tasks", () => {
-  test("renders up to five rows with title, agent name, badge and time; rows and 查看全部 navigate", async () => {
-    const tasks = [task(taskA, "waiting_for_input", { attention: "reply" }), task(taskB, "completed", {}, "a-two")];
-    const { h } = await open({ tasks });
-    expect(h.calls.some((c: any) => c.path === "/api/auth/v1/personal-tasks?limit=5")).toBe(true);
-    const rows = cls(h, "recent-row");
-    expect(rows.length).toBe(2);
-    expect(rows[0].textContent).toContain("整理本周周报"); expect(rows[0].textContent).toContain("助手 a-one"); expect(rows[0].textContent).toContain("待回复"); expect(rows[0].textContent).toContain("5 分钟前");
-    expect(rows[0].querySelectorAll(".badge")[0].className).toBe("badge wait");
-    expect(rows[1].textContent).toContain("助手 a-two"); expect(rows[1].querySelectorAll(".badge")[0].className).toBe("badge");
-    expect(rows[1].tagName.toLowerCase()).toBe("a"); expect(rows[1].getAttribute("href")).toBe("#tasks/" + taskB);
-    rows[1].click(); expect(h.navigations).toEqual(["#tasks/" + taskB]);
-    const all = cls(h, "recent-all")[0]; expect(all.textContent).toBe("查看全部");
-    all.dispatch("click"); expect(h.navigations.at(-1)).toBe("#tasks");
+const approval = (extra: Record<string, unknown> = {}) => ({ approvalId: "11111111-2222-4333-8444-555555555555", requestId: taskA, operationId: "0f0f0f0f-2222-4333-8444-555555555555", actionId: "dws.doc.search", provider: "dws", targetSummary: "周报文档", effectSummary: "搜索你的钉钉文档", digest: "b".repeat(64), bindingGeneration: 1, approvalClass: "admission", operationRevision: 1, createdAt: Date.now(), revision: 2, state: "pending", expiresAt: Date.now() + 3600_000, ...extra });
+const need = (h: any) => cls(h, "vh-need-row");
+
+describe("需要你处理", () => {
+  test("lists approvals, questions, account and failures, each with 去处理 to the task, newest first", async () => {
+    const t = Date.now();
+    const waiting = [
+      task(taskA, "waiting_for_approval", { attention: "confirm", title: "审批任务", approvals: [approval()], request: { ...task(taskA, "x").request, createdAt: t - 1000 } }),
+      task("aaaaaaaa-2222-4333-8444-555555555555", "waiting_for_input", { attention: "reply", title: "追问任务", question: "要哪一周的？\n补充说明", request: { ...task(taskA, "x").request, requestId: "aaaaaaaa-2222-4333-8444-555555555555", createdAt: t - 2000 } }),
+      task("bbbbbbbb-2222-4333-8444-555555555555", "waiting_for_account", { attention: "account", title: "授权任务", request: { ...task(taskA, "x").request, requestId: "bbbbbbbb-2222-4333-8444-555555555555", createdAt: t - 3000 } }),
+    ];
+    const failedRecent = task(taskB, "failed", { title: "失败任务", request: { ...task(taskA, "x").request, requestId: taskB, createdAt: t - 4000 } });
+    const old = task("cccccccc-2222-4333-8444-555555555555", "failed", { title: "很久前失败", request: { ...task(taskA, "x").request, requestId: "cccccccc-2222-4333-8444-555555555555", createdAt: t - 30 * 86_400_000 } });
+    const { h } = await open({ waiting, tasks: [...waiting, failedRecent, old] });
+    expect(h.calls.map((c: any) => c.path)).toEqual(expect.arrayContaining([recentPath, waitingPath]));
+    expect(h.page.node.textContent).toContain("需要你处理（4）");
+    const rows = need(h);
+    expect(rows.map((r: any) => r.querySelectorAll("strong")[0].textContent)).toEqual(["审批任务", "追问任务", "授权任务", "失败任务"]);
+    expect(rows[0].textContent).toContain("审批"); expect(rows[0].textContent).toContain("搜索你的钉钉文档");
+    expect(rows[1].textContent).toContain("追问"); expect(rows[1].textContent).toContain("要哪一周的？"); expect(rows[1].textContent).not.toContain("补充说明");
+    expect(rows[2].textContent).toContain("需要先连接工作账号");
+    expect(rows[3].textContent).toContain("执行失败");
+    expect(rows[3].querySelectorAll(".vl-badge-error").length).toBe(1);
+    expect(rows[1].querySelectorAll(".vl-badge-warn").length).toBe(1);
+    expect(h.page.node.textContent).not.toContain("很久前失败".concat("，可以"));
+    const goto = (row: any) => row.querySelectorAll("button").find((b: any) => b.textContent === "去处理");
+    goto(rows[1]).click(); expect(h.navigations).toEqual(["#tasks/aaaaaaaa-2222-4333-8444-555555555555"]);
+    // Only a single plain approval offers inline decisions.
+    expect(rows[0].querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["批准", "拒绝", "去处理"]);
+    expect(rows[1].querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["去处理"]);
   });
-  test("unknown agents omit the name; no tasks shows a muted line; unreadable tasks do not break the page", async () => {
+  test("a waiting task seen by both reads is listed once; a failed attention read still shows what the recent window proves", async () => {
+    const waiting = task(taskA, "waiting_for_input", { attention: "reply", question: "问题？" });
+    const both = await open({ waiting: [waiting], tasks: [waiting] });
+    expect(need(both.h).length).toBe(1);
+    const only = await open({ waiting: new ApiError(500, "x", "boom"), tasks: [waiting] });
+    expect(need(only.h).length).toBe(1);
+    const none = await open({ waiting: new ApiError(500, "x", "boom"), tasks: new ApiError(500, "x", "boom") });
+    expect(none.h.page.node.textContent).toContain("需要你处理的事项暂时无法读取");
+    expect(none.h.page.node.textContent).toContain("最近任务暂时无法读取");
+    expect(cls(none.h, "vh-composer").length).toBe(1);
+  });
+  test("nothing waiting reads as a quiet sentence with a zero count", async () => {
+    const { h } = await open({ tasks: [task(taskA, "running")] });
+    expect(h.page.node.textContent).toContain("需要你处理（0）");
+    expect(h.page.node.textContent).toContain("现在没有需要你处理的事");
+    expect(need(h).length).toBe(0);
+  });
+  test("inline 批准 and 拒绝 post the approval's own revision and reload; a 409 says the state changed", async () => {
+    const waiting = task(taskA, "waiting_for_approval", { attention: "confirm", approvals: [approval()] });
+    const ctl = await open({ waiting: [waiting], tasks: [waiting] });
+    const yes = need(ctl.h)[0].querySelectorAll("button").find((b: any) => b.textContent === "批准");
+    yes.click(); await flush();
+    expect(ctl.decisions).toEqual([{ path: "/api/auth/v1/personal-tasks/" + taskA + "/approvals/11111111-2222-4333-8444-555555555555", body: { expectedRevision: 2, decision: "approve" } }]);
+    expect(ctl.h.page.node.textContent).toContain("已提交，已刷新。");
+    expect(ctl.h.calls.filter((c: any) => c.path === recentPath).length).toBe(2);
+    const stale = await open({ waiting: [waiting], tasks: [waiting], decide: () => new ApiError(409, "revision_conflict", "PRIVATE") });
+    need(stale.h)[0].querySelectorAll("button").find((b: any) => b.textContent === "拒绝").click(); await flush();
+    expect(stale.decisions[0]!.body).toEqual({ expectedRevision: 2, decision: "reject" });
+    expect(stale.h.page.node.textContent).toContain("状态已变化，已刷新。"); expect(stale.h.page.node.textContent).not.toContain("PRIVATE");
+    const broken = await open({ waiting: [waiting], tasks: [waiting], decide: () => new Error("secret network") });
+    need(broken.h)[0].querySelectorAll("button").find((b: any) => b.textContent === "批准").click(); await flush();
+    expect(broken.h.page.node.textContent).not.toContain("secret network"); expect(broken.h.page.node.textContent).toContain("操作未完成");
+  });
+  test("a group-shared task shows who asked", async () => {
+    const waiting = task(taskA, "waiting_for_input", { attention: "reply", question: "?", delegatedRequester: { displayName: "小李", subjectSuffix: "1234", installationId: "inst" } });
+    const { h } = await open({ waiting: [waiting], tasks: [waiting] });
+    expect(need(h)[0].textContent).toContain("发起人 小李");
+  });
+});
+
+describe("最近任务", () => {
+  test("renders up to ten rows, newest first as served, with title, agent name, status badge and time; rows and 查看全部 navigate", async () => {
+    const many = Array.from({ length: 14 }, (_, i) => task("00000000-0000-4000-8000-" + String(i).padStart(12, "0"), "completed", { title: "任务 " + i }));
+    const { h } = await open({ tasks: many });
+    const rows = cls(h, "recent-row");
+    expect(rows.length).toBe(10);
+    expect(rows.map((r: any) => r.querySelectorAll(".recent-title")[0].textContent)).toEqual(many.slice(0, 10).map(t => t.title));
+    const list = cls(h, "recent-list")[0]; expect(list.className).toContain("vh-recent-list");
+    const two = await open({ tasks: [task(taskA, "waiting_for_input", { attention: "reply" }), task(taskB, "completed", {}, "a-two")] });
+    const r = cls(two.h, "recent-row");
+    expect(r[0].textContent).toContain("整理本周周报"); expect(r[0].textContent).toContain("助手 a-one"); expect(r[0].textContent).toContain("待回复"); expect(r[0].textContent).toContain("5 分钟前");
+    expect(r[0].querySelectorAll(".vl-badge-warn").length).toBe(1);
+    expect(r[1].textContent).toContain("助手 a-two"); expect(r[1].querySelectorAll(".vl-badge-ok")[0].textContent).toBe("已完成");
+    expect(r[1].tagName.toLowerCase()).toBe("a"); expect(r[1].getAttribute("href")).toBe("#tasks/" + taskB);
+    r[1].click(); expect(two.h.navigations).toEqual(["#tasks/" + taskB]);
+    const all = cls(two.h, "recent-all")[0]; expect(all.textContent).toBe("查看全部");
+    all.dispatch("click"); expect(two.h.navigations.at(-1)).toBe("#tasks");
+  });
+  test("unknown agents omit the name; no tasks is a sentence and one button that focuses the input; unreadable tasks do not break the page", async () => {
     const unknown = await open({ tasks: [task(taskA, "running", {}, "ghost")] });
-    expect(cls(unknown.h, "recent-row")[0].textContent).not.toContain("ghost"); expect(cls(unknown.h, "recent-row")[0].textContent).toContain("进行中");
+    expect(cls(unknown.h, "recent-row")[0].textContent).not.toContain("ghost"); expect(cls(unknown.h, "recent-row")[0].textContent).toContain("运行中");
     const none = await open({ tasks: [] });
     expect(cls(none.h, "recent-row").length).toBe(0); expect(none.h.page.node.textContent).toContain("还没有任务");
+    none.h.button("开始第一个任务").click(); expect(none.h.document.activeElement).toBe(none.h.byId("home-input"));
     const failed = await open({ tasks: new ApiError(503, "unavailable", "x") });
-    expect(radios(failed.h).length).toBe(3); expect(failed.h.page.node.textContent).toContain("最近任务暂时无法读取");
+    expect(picker(failed.h).options.length).toBe(3); expect(failed.h.page.node.textContent).toContain("最近任务暂时无法读取");
+  });
+  test("a rehearsal task carries the badge", async () => {
+    const { h } = await open({ tasks: [task(taskA, "running", { rehearsal: true })] });
+    expect(cls(h, "recent-row")[0].textContent).toContain("演练");
   });
 });
 

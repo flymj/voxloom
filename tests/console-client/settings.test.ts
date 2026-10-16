@@ -18,7 +18,13 @@ function modelButton(h: any, text: string) {
   const action = row?.querySelectorAll("button").find((node: any) => node.textContent === match[1]);
   if (!action) throw Error("Missing model action " + text); return action;
 }
-async function click(h: any, text: string) { (/^(编辑|测试|删除)模型 /.test(text) ? modelButton(h, text) : h.button(text)).click(); await flush(); }
+/** 重新读取 is the refresh icon beside the title (spec §3), every other label is a real button. */
+async function click(h: any, text: string) { (text === "重新读取" ? h.page.node.querySelector(".vl-refresh") : /^(编辑|测试|删除)模型 /.test(text) ? modelButton(h, text) : h.button(text)).click(); await flush(); }
+/** Buttons inside one credential row (spec §5.3). */
+const secretRow = (h: any, key: string) => h.page.node.querySelector(`[data-secret-row=${key}]`);
+const secretButtons = (h: any, key: string) => secretRow(h, key).querySelectorAll("button").map((b: any) => b.textContent);
+async function secretClick(h: any, key: string, label: string) { secretRow(h, key).querySelectorAll("button").find((b: any) => b.textContent === label).click(); await flush(); }
+const drawerOf = (h: any) => h.document.body.querySelector(".vl-drawer");
 async function confirm(h: any) { await click(h, "确认"); }
 const writes = (h: any) => h.calls.filter((c: any) => c.options?.method);
 const syncRows = [
@@ -149,19 +155,45 @@ describe("正式设置页", () => {
     expect(h.byId("provider-label").value).toBe("私人"); expect(h.byId("provider-apiKey").value).toBe("");
   });
 
-  for (const operator of [false, true]) test(`settings has exactly two tabs and a header refresh; identity lives in the avatar menu (operator=${operator})`, async () => {
+  for (const operator of [false, true]) test(`settings has exactly three tabs and a header refresh; identity lives in the avatar menu (operator=${operator})`, async () => {
     const h = await harness(undefined, operator); await h.page.refresh();
     expect(h.page.node.textContent).not.toContain("个人集成");
-    expect(h.page.node.textContent).toContain("运行参数");
+    expect(h.page.node.textContent).toContain("模型目录、运行参数与网页搜索");
     expect(() => h.button("个人集成")).toThrow(); expect(h.page.node.querySelector("#integrations")).toBeNull();
     expect(() => h.button("我的账号")).toThrow();
-    const tabs = h.page.node.querySelectorAll("div").find((n: any) => n.className === "table-toolbar" && n.querySelectorAll("button").some((b: any) => b.textContent === "运行设置"))!;
-    expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["模型与供应商", "运行设置"]);
+    const tabs = h.page.node.querySelector(".vs-tabs");
+    expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["模型与供应商", "运行设置", "网页搜索"]);
+    expect(tabs.querySelectorAll("button").map((b: any) => b.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
     const head = h.page.node.querySelectorAll("header")[0]!;
-    expect(head.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["重新读取"]);
+    expect(head.querySelectorAll("button").map((b: any) => b.textContent)).not.toContain("重新读取");
+    expect(head.querySelector(".vl-refresh")).not.toBeNull();
     await click(h, "编辑供应商 private"); const draft = h.input("provider-label", "keep until host asks");
     await click(h, "重新读取"); await click(h, "继续编辑");
     expect(h.navigations).toEqual([]); expect(h.byId("provider-label")).toBe(draft); expect(h.page.isDirty()).toBe(true);
+    h.dispose();
+  });
+  test("the model catalog takes the full width and add / edit forms open in a drawer", async () => {
+    const h = await harness(); await h.page.refresh();
+    const table = h.page.node.querySelector(".model-catalog");
+    expect(table).not.toBeNull(); expect(table.className).toContain("model-table");
+    expect(table.parentNode.className).toContain("model-catalog-wrap");
+    expect(drawerOf(h)).toBeNull(); expect(h.document.getElementById("provider")).toBeNull();
+    await click(h, "添加供应商");
+    expect(drawerOf(h)).not.toBeNull(); expect(drawerOf(h).querySelector("#provider")).not.toBeNull();
+    expect(h.page.node.querySelector("#provider")).toBeNull();
+    h.dispose();
+  });
+  test("closing a clean drawer drops the form; a dirty drawer asks first", async () => {
+    const h = await harness(); await h.page.refresh();
+    await click(h, "添加供应商"); expect(h.page.isDirty()).toBe(false);
+    const close = drawerOf(h).querySelectorAll("button").find((b: any) => b.getAttribute("aria-label") === "关闭"); close.click(); await flush();
+    expect(drawerOf(h)).toBeNull(); expect(h.document.getElementById("provider")).toBeNull();
+    await click(h, "添加供应商"); h.input("provider-providerId", "draft");
+    drawerOf(h).querySelectorAll("button").find((b: any) => b.getAttribute("aria-label") === "关闭").click(); await flush();
+    expect(h.document.body.querySelector("dialog")!.textContent).toContain("未保存"); await click(h, "继续编辑");
+    expect(drawerOf(h)).not.toBeNull(); expect(h.byId("provider-providerId").value).toBe("draft");
+    drawerOf(h).querySelectorAll("button").find((b: any) => b.getAttribute("aria-label") === "关闭").click(); await flush(); await click(h, "放弃并离开");
+    expect(drawerOf(h)).toBeNull(); expect(h.page.isDirty()).toBe(false); expect(writes(h)).toEqual([]);
     h.dispose();
   });
   // Legacy admin-service:19 and account-ui:171: select the live form option
@@ -459,19 +491,128 @@ describe("正式设置页", () => {
     for (const next of ["partial", "failed", "ok"]) { status = next; await click(h, "测试模型 shared:m"); expect(h.document.body.textContent).toContain("调用模型"); await confirm(h); expect(writes(h).at(-1).options.body).toEqual({}); expect(h.page.node.textContent).toContain(next); expect(h.page.node.textContent).toContain("pong"); expect(h.page.node.textContent).not.toContain("DO_NOT_RENDER"); }
     h.dispose();
   });
-  test("runtime settings enforce schema bounds, do not expose authenticated URL and allow explicit clearing", async () => {
-    const h = await harness(); await h.page.refresh(); await click(h, "运行设置"); expect(h.page.node.textContent).not.toContain("secret"); expect(h.byId("settings-knowloomMcpUrl").value).toBe("");
-    for (const [key, value] of [["maxConcurrentInbox", "33"], ["codingBriefTimeoutMs", "300001"], ["codingBriefSettlementMarginMs", "60001"]]) { const old = h.byId("settings-" + key).value; h.input("settings-" + key, value!); await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.input("settings-" + key, old); }
+  test("runtime settings: 群聊并发数 bounds, no coding-brief fields for participants, no authenticated URL", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "运行设置");
+    expect(h.page.node.textContent).not.toContain("secret");
+    for (const gone of ["编程简报", "超时", "结算余量", "毫秒"]) expect(h.page.node.textContent).not.toContain(gone);
+    expect(h.document.getElementById("settings-codingBriefTimeoutMs")).toBeNull(); expect(h.document.getElementById("settings-codingBriefSettlementMarginMs")).toBeNull();
+    expect(h.document.getElementById("settings-knowloomMcpUrl")).toBeNull();
+    expect(h.byId("settings-maxConcurrentInbox").value).toBe("4");
+    h.input("settings-maxConcurrentInbox", "33"); await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.input("settings-maxConcurrentInbox", "4");
     h.input("settings-maxConcurrentInbox", "8"); await click(h, "保存");
-    // Legacy account-ui:1571 pinned dispatch-concurrency to PATCH /settings.
+    expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { maxConcurrentInbox: 8 } } });
+    h.dispose();
+  });
+  test("the platform operator still manages coding-brief timing on the runtime tab", async () => {
+    const h = await harness(undefined, true); await h.page.refresh(); await click(h, "运行设置");
+    expect(h.page.node.textContent).toContain("编程简报超时"); expect(h.page.node.textContent).toContain("编程简报结算余量");
+    h.input("settings-codingBriefTimeoutMs", "300001"); await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.input("settings-codingBriefTimeoutMs", "60000");
+    h.input("settings-maxConcurrentInbox", "8"); await click(h, "保存");
     expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { maxConcurrentInbox: 8, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 } } });
-    h.input("settings-knowloomMcpUrl", "https://new.test/mcp"); await click(h, "保存");
-    // Legacy account-ui:1571 pinned knowloom-endpoint to PATCH /settings. The
-    // concurrency value is the freshly re-read one (the fixture still serves 4).
-    expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, knowloomMcpUrl: "https://new.test/mcp" } } });
-    await click(h, "清除 MCP 地址"); await confirm(h);
-    expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { knowloomMcpUrl: "" } } });
-    const before = h.calls.length; await click(h, "测试连接"); expect(h.calls.slice(before).map(c => c.path)).toEqual(["/knowloom/status"]); expect(h.page.node.textContent).toContain("1.2"); expect(h.page.node.textContent).toContain("search"); h.dispose();
+    h.dispose();
+  });
+  test("个人知识服务地址: 清除地址 sits beside the field only when configured; the address is write-only", async () => {
+    const configured = await harness(); await configured.page.refresh(); await click(configured, "运行设置");
+    expect(secretButtons(configured, "knowloomMcpUrl")).toEqual(["轮换", "清除地址"]);
+    expect(secretRow(configured, "knowloomMcpUrl").textContent).toContain("已配置"); expect(configured.page.node.textContent).not.toContain("secret");
+    expect(configured.page.node.textContent).not.toContain("knowledge.test");
+    await secretClick(configured, "knowloomMcpUrl", "轮换");
+    expect(drawerOf(configured).querySelector("#knowloom-url-value").type).toBe("password"); expect(configured.byId("knowloom-url-value").value).toBe("");
+    configured.input("knowloom-url-value", "https://new.test/mcp"); await click(configured, "保存");
+    expect(writes(configured).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { knowloomMcpUrl: "https://new.test/mcp" } } });
+    expect(drawerOf(configured)).toBeNull();
+    await secretClick(configured, "knowloomMcpUrl", "清除地址"); expect(drawerOf(configured)).toBeNull();
+    expect(configured.document.body.querySelector("dialog")!.textContent).toContain("清除当前帐号的 MCP 地址"); await confirm(configured);
+    expect(writes(configured).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { knowloomMcpUrl: "" } } });
+    configured.dispose();
+    const empty = await harness(p => p === "/settings" ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4 } : undefined);
+    await empty.page.refresh(); await click(empty, "运行设置");
+    expect(secretButtons(empty, "knowloomMcpUrl")).toEqual(["配置"]); expect(secretRow(empty, "knowloomMcpUrl").textContent).toContain("未配置");
+    expect(() => empty.button("清除地址")).toThrow(); expect(() => empty.button("清除 MCP 地址")).toThrow();
+    empty.dispose();
+  });
+  test("KnowLoom connection is one status line plus 测试连接, never four empty lines", async () => {
+    const h = await harness(); await h.page.refresh(); await click(h, "运行设置");
+    const line = h.page.node.querySelector(".acct-status");
+    expect(line.textContent).toContain("可连接"); expect(line.textContent).toContain("KnowLoom 1.2"); expect(line.textContent).toContain("1 个工具");
+    for (const label of ["服务：", "工具：", "详情：", "地址："]) expect(h.page.node.textContent).not.toContain(label);
+    const before = h.calls.length; await click(h, "测试连接");
+    expect(h.calls.slice(before).map(c => c.path)).toEqual(["/knowloom/status"]); expect(h.page.node.querySelectorAll(".acct-status")).toHaveLength(1);
+    h.dispose();
+  });
+  test("a failed connection shows Chinese detail only; English or credential text never leaks", async () => {
+    for (const [detail, shown] of [["connect ECONNREFUSED https://user:credential@k.test/?token=secret", "请检查地址或稍后重试"], ["连接超时", "连接超时"]]) {
+      const h = await harness(p => p === "/knowloom/status" ? { endpoint: "https://user:credential@k.test/", reachable: false, detail } : undefined);
+      await h.page.refresh(); await click(h, "运行设置");
+      const line = h.page.node.querySelector(".acct-status").textContent;
+      expect(line).toContain("不可连接"); expect(line).toContain(shown); expect(line).not.toContain("credential"); expect(line).not.toContain("ECONNREFUSED"); h.dispose();
+    }
+  });
+  test("QCA 执行器 lives on the runtime tab: address and token, §5.3 display, write-only", async () => {
+    const h = await harness(p => p === "/integrations" ? { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: false, braveApiKeyConfigured: false, qcaToken: "PRIVATE_QCA" } : undefined);
+    await h.page.refresh(); await click(h, "运行设置");
+    expect(h.page.node.textContent).toContain("QCA 执行器"); expect(h.page.node.textContent).toContain("https://qca.test");
+    expect(h.page.node.textContent).not.toContain("PRIVATE_QCA");
+    expect(secretButtons(h, "qcaEndpoint")).toEqual(["修改", "清除地址"]); expect(secretButtons(h, "qcaToken")).toEqual(["轮换", "清除"]);
+    expect(secretRow(h, "qcaToken").textContent).toContain("已配置"); expect(secretRow(h, "qcaToken").textContent).not.toContain("PRIVATE");
+    // address: HTTPS validation, then a confirmed PATCH
+    await secretClick(h, "qcaEndpoint", "修改"); expect(h.byId("qca-endpoint-value").value).toBe("https://qca.test");
+    for (const bad of ["http://bad.test", "https://qca.test?token=no", "https://user:secret@qca.test", "https://qca.test/#private", "not-a-url"]) { h.input("qca-endpoint-value", bad); await click(h, "保存"); expect(writes(h)).toHaveLength(0); }
+    h.input("qca-endpoint-value", "https://qca2.test"); await click(h, "保存"); expect(h.document.body.querySelector("dialog")!.textContent).toContain("重新连接"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "https://qca2.test" } } });
+    // token: rotate sends only the token, clear sends the empty string after confirmation
+    await secretClick(h, "qcaToken", "轮换"); expect(h.byId("qca-token-value").type).toBe("password"); h.input("qca-token-value", "new-token"); await click(h, "保存"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaToken: "new-token" } } });
+    expect(h.document.getElementById("qca-token-value")).toBeNull();
+    await secretClick(h, "qcaToken", "清除"); expect(h.document.body.querySelector("dialog")!.textContent).toContain("当前帐号的 QCA Token"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaToken: "" } } });
+    await secretClick(h, "qcaEndpoint", "清除地址"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { qcaEndpoint: "" } } });
+    h.dispose();
+  });
+  test("nothing configured: knowledge address, QCA, Exa and Brave offer only 配置 and never a clear button", async () => {
+    const h = await harness(p => p === "/settings" ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4 } : undefined); await h.page.refresh(); await click(h, "运行设置");
+    expect(secretButtons(h, "qcaToken")).toEqual(["配置"]); expect(secretButtons(h, "qcaEndpoint")).toEqual(["配置"]);
+    expect(secretRow(h, "qcaToken").textContent).toContain("未配置");
+    expect(h.page.node.querySelectorAll("button").some((b: any) => /^清除/.test(b.textContent))).toBe(false);
+    await click(h, "网页搜索");
+    for (const key of ["exaApiKey", "braveApiKey"]) { expect(secretButtons(h, key)).toEqual(["配置"]); expect(secretRow(h, key).textContent).toContain("未配置"); }
+    expect(h.page.node.querySelectorAll("button").some((b: any) => /^清除/.test(b.textContent))).toBe(false);
+    h.dispose();
+  });
+  test("§5.3: last 4 and update time appear when the API exposes them, otherwise only 已配置", async () => {
+    const h = await harness(p => p === "/integrations" ? { qcaEndpoint: "", qcaTokenConfigured: true, qcaTokenLast4: "abcd", qcaTokenUpdatedAt: Date.now() - 5 * 60_000, exaApiKeyConfigured: true, braveApiKeyConfigured: false } : undefined);
+    await h.page.refresh(); await click(h, "运行设置");
+    expect(secretRow(h, "qcaToken").textContent).toContain("已配置 · 末 4 位 abcd · 更新于 5 分钟前");
+    await click(h, "网页搜索"); expect(secretRow(h, "exaApiKey").querySelector(".acct-secret-text").textContent).toBe("已配置");
+    expect(secretButtons(h, "exaApiKey")).toEqual(["轮换", "清除"]); h.dispose();
+  });
+  test("网页搜索 tab: Exa and Brave keys, write-only, plus a one-line pointer to the session switch", async () => {
+    const h = await harness(p => p === "/integrations" ? { qcaEndpoint: "", qcaTokenConfigured: false, exaApiKeyConfigured: true, braveApiKeyConfigured: false, exaApiKey: "PRIVATE_EXA" } : undefined);
+    await h.page.refresh(); await click(h, "网页搜索");
+    expect(h.page.node.textContent).toContain("Exa API Key"); expect(h.page.node.textContent).toContain("Brave API Key"); expect(h.page.node.textContent).not.toContain("PRIVATE_EXA");
+    expect(h.page.node.textContent).not.toContain("QCA"); expect(h.page.node.textContent).not.toContain("并发");
+    expect(secretButtons(h, "exaApiKey")).toEqual(["轮换", "清除"]); expect(secretButtons(h, "braveApiKey")).toEqual(["配置"]);
+    await secretClick(h, "braveApiKey", "配置"); h.input("web-braveApiKey-value", "brave-key"); await click(h, "保存"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { braveApiKey: "brave-key" } } });
+    await secretClick(h, "exaApiKey", "清除"); expect(h.document.body.querySelector("dialog")!.textContent).toContain("Exa API Key"); await confirm(h);
+    expect(writes(h).at(-1)).toEqual({ path: "/integrations", options: { method: "PATCH", body: { exaApiKey: "" } } });
+    await click(h, "前往会话"); expect(h.navigations).toEqual(["#channels/sessions"]);
+    expect(h.page.node.querySelectorAll("button").some((b: any) => b.textContent === "清除地址")).toBe(false);
+    h.dispose();
+  });
+  test("a rejected secret write shows Chinese text and never the secret or an English message", async () => {
+    const { responseError } = await import("../../src/admin/console/client/core/errors.ts");
+    const h = await harness((p, o) => { if (p === "/integrations" && o?.method === "PATCH") throw responseError(403, { code: "operator_required", message: "Platform administration is unavailable" }); });
+    await h.page.refresh(); await click(h, "网页搜索"); await secretClick(h, "exaApiKey", "配置"); const field = h.input("web-exaApiKey-value", "PRIVATE_KEY");
+    await click(h, "保存"); await confirm(h);
+    expect(field.value).toBe(""); expect(h.document.body.textContent).not.toContain("PRIVATE_KEY"); expect(h.document.body.textContent).not.toMatch(/Platform administration/);
+    expect(writes(h)).toHaveLength(1); h.dispose();
+  });
+  test("operator mode has no personal integrations: QCA and search keys are not requested or editable", async () => {
+    const h = await harness(undefined, true); await h.page.refresh(); await click(h, "运行设置"); await click(h, "网页搜索");
+    expect(h.calls.some(c => c.path === "/integrations")).toBe(false);
+    expect(h.page.node.querySelector("[data-secret-row=exaApiKey]")).toBeNull(); h.dispose();
   });
   test("dirty stay/discard/save, failed secret and unknown outcome never auto replay", async () => {
     const h = await harness((_p, o) => o?.method ? Promise.reject(new Error("secret-should-not-leak")) : undefined); await h.page.refresh(); await click(h, "编辑供应商 private"); const secret = h.input("provider-apiKey", "secret-should-not-leak"); h.input("provider-label", "保留的名称草稿");
@@ -504,7 +645,7 @@ describe("运行设置与 Skill 目录管理分离", () => {
     const h = await harness(withRoots, operator);
     await h.page.refresh(); await click(h, "运行设置");
     h.input("settings-maxConcurrentInbox", "8"); await click(h, "保存");
-    expect(patches(h)).toEqual([{ maxConcurrentInbox: 8, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 }]);
+    expect(patches(h)).toEqual([operator ? { maxConcurrentInbox: 8, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 } : { maxConcurrentInbox: 8 }]);
     expect(h.page.isDirty()).toBe(false); h.dispose();
   });
 });
@@ -545,7 +686,7 @@ test("operator web access can be enabled after confirmation and disabled from se
     if (o?.method === "PATCH") { enabled = o.body.webAccessEnabled; return {}; }
     return { schemaVersion: 1, webAccessEnabled: enabled, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 };
   }, true);
-  await h.page.refresh(); await click(h, "运行设置");
+  await h.page.refresh(); await click(h, "网页搜索");
   expect(h.page.node.textContent).toContain("重启");
   let box = h.byId("setting-web-access"); expect(box.checked).toBe(false);
   box.checked = true; box.dispatch("change"); await flush();
@@ -561,9 +702,8 @@ test("operator web access can be enabled after confirmation and disabled from se
 
 test("personal settings describe basic web tools without a second account switch", async () => {
   const h = await harness();
-  await h.page.refresh(); await click(h, "运行设置");
+  await h.page.refresh(); await click(h, "网页搜索");
   expect(h.document.getElementById("setting-web-access")).toBeNull();
-  expect(h.page.node.textContent).toContain("网页搜索和网页读取为基础能力");
-  expect(h.page.node.textContent).toContain("会话绑定");
+  expect(h.page.node.textContent).toContain("单个会话能否访问外网，在该会话上开关");
   expect(writes(h)).toHaveLength(0); h.dispose();
 });

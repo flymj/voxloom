@@ -37,21 +37,23 @@ test("autoScroll false leaves the viewport alone without changing form saves", a
   h.dispose();
 });
 
-test("manual settings editors still reveal themselves", async () => {
-  // The auto-mounted integrations form is now covered in personal-account.test.ts.
+test("manual settings editors open in a drawer and the runtime form is inline", async () => {
+  // The auto-mounted integrations form moved to 设置 (secret drawers); account has none.
   const h = await featureHarness("./features/settings/index.ts", "createSettingsPage", async path => {
     if (path === "/models") return { providers: {}, catalog: {} };
     return {};
   });
   const click = async (label: string) => { h.button(label).click(); await flush(); };
   await h.page.refresh(); await click("添加供应商");
-  expect(h.byId("provider").scrollIntoViewCalls).toEqual([{ connected: true, options: { block: "start", behavior: "smooth" } }]);
+  const drawerOf = () => h.document.body.querySelector(".vl-drawer");
+  expect(drawerOf()!.querySelector("#provider")).not.toBeNull(); expect(h.byId("provider").scrollIntoViewCalls).toEqual([]);
   await click("添加模型");
-  expect(h.byId("model").scrollIntoViewCalls).toHaveLength(1);
+  expect(drawerOf()!.querySelector("#model")).not.toBeNull(); expect(h.document.getElementById("provider")).toBeNull();
   await click("运行设置");
-  expect(h.byId("settings").scrollIntoViewCalls).toHaveLength(1);
+  expect(drawerOf()).toBeNull(); expect(h.page.node.querySelector("#settings")).not.toBeNull();
   h.dispose();
 });
+
 
 test("feature form keeps credentials write-only and submits one captured draft", async () => {
   const h = await form();
