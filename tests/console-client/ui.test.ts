@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { ApiError } from "../../src/admin/console/client/core/errors.ts";
-import { confirmCheckbox, dataTable, describeError, drawer, emptyState, errorBar, conflictBar, fieldError, foldSection, levelBadge, masterDetail, pageShell, relativeTime, statusBadge, stepper, toast } from "../../src/admin/console/client/ui/index.ts";
+// Loaded dynamically (non-literal specifier) so the DOM-typed client sources stay out of the root tsc program, like the
+// feature harness does for feature modules.
+const UI_MODULE = new URL("../../src/admin/console/client/ui/index.ts", import.meta.url).href;
+const { confirmCheckbox, dataTable, describeError, drawer, emptyState, errorBar, conflictBar, fieldError, foldSection, levelBadge, masterDetail, pageShell, relativeTime, statusBadge, stepper, toast }: any = await import(UI_MODULE);
 import { TestNode } from "./support/feature-harness.ts";
 
 const g = globalThis as any;
@@ -41,7 +44,7 @@ describe("dataTable", () => {
   const make = (extra: any = {}) => {
     const picked: string[] = [], opened: string[] = [];
     const t = dataTable({ columns: [{ key: "name", label: "名称" }, { key: "id", label: "ID" }], rows, rowId: (r: { id: string }) => r.id,
-      onSelect: id => picked.push(id), onOpen: id => opened.push(id), empty: emptyState({ message: "还没有条目" }), ...extra });
+      onSelect: (id: string) => picked.push(id), onOpen: (id: string) => opened.push(id), empty: emptyState({ message: "还没有条目" }), ...extra });
     doc.body.append(t.el);
     return { t, picked, opened };
   };
