@@ -32,7 +32,7 @@ const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 
 /** A world with account X (plugins `example` and `other` installed), an Agent owned by X with MCP and knowledge configured, and a recording executor. */
-async function world(options: { agentOwner?: string } = {}) {
+async function world(options: { agentOwner?: string; basicWeb?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "account-share-run-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -69,7 +69,7 @@ async function world(options: { agentOwner?: string } = {}) {
     awaitRun: () => state.await.promise,
     releaseRun: () => {},
   };
-  const calls = { knowledge: 0, mcp: 0, machines: 0 };
+  const calls = { knowledge: 0, mcp: 0, machines: 0, mcpIds: [] as string[][] };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ownerDisplayName: id => id === X ? "Xavier" : null,
@@ -80,7 +80,7 @@ async function world(options: { agentOwner?: string } = {}) {
       paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId),
       executor: { link: () => link, boundaryVerified: () => true },
       knowledge: async () => { calls.knowledge += 1; return { grant: { kbIds: ["kb-1"] }, close: async () => {} } as never; },
-      mcp: { prepare: async () => { calls.mcp += 1; return null; }, list: () => [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
+      mcp: { supportsWebAccess: options.basicWeb === true, prepare: async (input: {serverIds: readonly string[]}) => { calls.mcp += 1; calls.mcpIds.push([...input.serverIds]); return null; }, list: () => [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
     },
   });
   cleanups.push(() => service.close());
@@ -107,7 +107,7 @@ const waitDispatch = async (w: World, count: number) => { await until(() => w.di
 
 describe("a delegated run through the service", () => {
   for (const globalWeb of [false, true]) for (const groupWeb of [false, true]) {
-    test(`shared web requires deployment and group settings (${globalWeb}/${groupWeb})`, async () => {
+    test(`shared web depends only on the trusted binding (${globalWeb}/${groupWeb})`, async () => {
       const w = await world();
       writeSettings(resolvePaths(w.root), { webAccessEnabled: globalWeb });
       w.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
@@ -117,10 +117,26 @@ describe("a delegated run through the service", () => {
       binding = w.registry.setInstallationWebAccess(binding.installationId, groupWeb, binding.revision);
       await admit(w, { delegation: delegation({ installationId: binding.installationId, pluginIds: ["a1"] }), installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
       const run = await waitDispatch(w, 1);
-      expect(run.input.webAccessEnabled).toBe(globalWeb && groupWeb);
+      expect(run.input.webAccessEnabled).toBe(groupWeb);
       expect((run.personal!.policyInput as { allowedActionIds: string[] }).allowedActionIds).toContain("a1.ci.run.get");
     });
   }
+  for (const kind of ["direct", "group"] as const) for (const enabled of [false, true]) test(`ordinary personal channel web follows its binding (${kind}/${enabled})`, async () => {
+    const w = await world();
+    w.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+    w.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: kind, displayName: "G", seenAt: 1 });
+    let binding = w.registry.bindGroup("c1", "g1", w.agent.agentId, null);
+    binding = w.registry.setInstallationWebAccess(binding.installationId, enabled, binding.revision);
+    await admit(w, { installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+    expect((await waitDispatch(w, 1)).input.webAccessEnabled).toBe(enabled);
+  });
+  test("an Agent-selected reserved web ID cannot bypass a disabled binding", async () => {
+    const w = await world({ basicWeb: true });
+    w.agent = w.registry.updateAgent(w.agent.agentId, w.agent.revision, { mcpServers: ["notes", "voxloom-web"] });
+    await admit(w);
+    expect((await waitDispatch(w, 1)).input.webAccessEnabled).toBe(false);
+    expect(w.calls.mcpIds).toEqual([["notes"]]);
+  });
   test("shared web without a trusted installation remains off", async () => {
     const w = await world();
     writeSettings(resolvePaths(w.root), { webAccessEnabled: true });

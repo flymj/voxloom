@@ -533,6 +533,46 @@ describe("personal tasks over the executor link (real executor child)", () => {
     noInProcessRuntime();
   }, 180_000);
 
+  test("basic web search and fetch reach the real isolated executor without account opt-in", async () => {
+    const { createMcpMountHost } = await import("../src/mcp/mount-host.ts");
+    const { CredentialStore } = await import("../src/secrets/credential-store.ts");
+    const { writeAccountIntegrationSettings } = await import("../src/config/account-integrations.ts");
+    const { McpClient } = await import("../src/mcp/client.ts");
+    const { mcpRunGrantSchema } = await import("../src/executor/mcp-mount.ts");
+    let real: import("../src/mcp/mount-host.ts").McpMountHost;
+    const host = { supportsWebAccess: true, prepare: (args: Parameters<typeof real.prepare>[0]) => real.prepare(args),
+      list: (owner: string) => real.list(owner), tools: (owner: string, id: string, signal?: AbortSignal) => real.tools(owner, id, signal), close: async () => {} };
+    const f = await fixture({ mcpHost: host, scripts: { "MARK-BASIC-WEB": [
+      { tool: "named", match: /voxloom-web__web_search_/u, args: () => ({ query: "public research" }) },
+      { tool: "named", match: /voxloom-web__web_fetch_/u, args: () => ({ url: "https://example.com/" }) },
+    ] } });
+    const own = prepareAccountTenant(f.paths, A).paths;
+    writeAccountIntegrationSettings(own, { braveApiKey: "test-web-key" });
+    const fetched: string[] = [];
+    real = createMcpMountHost({ paths: f.paths, credentials: CredentialStore.open(f.paths.credentialsFile), audit: () => {},
+      webAccess: { fetchImpl: (async (url: string | URL | Request) => {
+        fetched.push(String(url));
+        if (String(url).includes("api.search.brave.com")) return Response.json({ web: { results: [{ title: "Executor web result", url: "https://example.com/", description: "public evidence" }] } });
+        return new Response("<html><body>Executor fetched content</body></html>", { headers: { "content-type": "text/html" } });
+      }) as typeof fetch } });
+    cleanups.push(() => real.close());
+    const task = await f.service.createTask(A, f.input("MARK-BASIC-WEB"));
+    const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
+    expect(done.status).toBe("completed");
+    expect([...f.upstream.log.toolNames].filter(n => n.startsWith("NO_MATCH:")), JSON.stringify([...f.upstream.log.toolNames])).toEqual([]);
+    expect(f.upstream.log.toolResults.join("\n")).toContain("Executor web result");
+    expect(f.upstream.log.toolResults.join("\n")).toContain("Executor fetched content");
+    expect(f.upstream.log.lastMessages).toContain("基础网页访问");
+    const grant = mcpRunGrantSchema.parse(f.calls.dispatchArgs[0]!.mcp);
+    expect(f.upstream.log.lastMessages).not.toContain(grant.token);
+    expect(JSON.stringify(f.calls.dispatchArgs)).not.toContain("test-web-key");
+    const before = fetched.length;
+    const revoked = new McpClient({ url: grant.url, tokenProvider: { header: async () => `Bearer ${grant.token}` } });
+    try { await expect(revoked.listTools()).rejects.toThrow(); } finally { await revoked.close(); }
+    expect(fetched).toHaveLength(before);
+    noInProcessRuntime();
+  }, 180_000);
+
   const named = (match: RegExp, args: Record<string, unknown>): Step => ({ tool: "named", match, args: () => args });
   const WRITE = (path: string, content: string) => named(/^write_file$/, { path, content });
   const BASH = (command: string) => named(/^bash$/, { command, purpose: "check workspace" });

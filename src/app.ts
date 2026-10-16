@@ -806,7 +806,7 @@ export class AppHost {
       const knownSecrets = () => credentials.redactionSecrets();
       const webAccessConfig = (): WebAccessConfig =>
         resolveWebAccessConfig({
-          enabled: readSettings(paths).webAccessEnabled,
+          enabled: options.accountWorker === true || readSettings(paths).webAccessEnabled,
           exaApiKey: readInjectedExaApiKey(),
           braveApiKey: readInjectedBraveApiKey(),
         });

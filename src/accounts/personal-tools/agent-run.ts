@@ -7,7 +7,6 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
-import { readSettings } from "../../config/settings.ts";
 import type { AgentDefinition } from "../../domain.ts";
 import { CAPABILITY_MISSING_TEXT } from "../agent-capability.ts";
 import type { TeamRole, TeamSnapshot, TeamSnapshotMember } from "./team-snapshot.ts";
@@ -229,7 +228,8 @@ export function buildPersonalAgentRun(options: {
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,
       mcpServers: definition.mcpServers,
-      webAccessEnabled: readSettings(options.paths).webAccessEnabled,
+      // Public web tools are basic account capabilities; channel bindings gate individual runs.
+      webAccessEnabled: true,
       message: options.message,
       limits: maxWallSeconds === null ? {} : { max_wall_seconds: maxWallSeconds },
       intentMode: "fast",

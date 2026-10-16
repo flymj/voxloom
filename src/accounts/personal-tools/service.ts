@@ -1,3 +1,4 @@
+import { WEB_ACCESS_SERVER_NAME } from "../../web/access-config.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import { Registry } from "../../storage/registry.ts";
 import { groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallContext, type GroupSkillInstallScope } from "../../skills/group-skill-install.ts";
@@ -1365,26 +1366,30 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(teamContext === null ? {} : { team: teamContext }) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds;
       if (tracked.authority.delegation !== null) {
-        // A group-shared account run gets neither the Agent's knowledge bases nor its MCP servers: those are the Agent owner's, not the shared account's.
+        // Shared runs never inherit the Agent owner's private knowledge or MCP selection.
         const { knowloomKbs: _kbs, mcpServers: _mcp, ...withoutShared } = input;
-        // The shared owner identity does not bypass the conversation's web switch.
-        // Resolve only the coordinator's trusted installation, never model input.
-        let groupWeb = false;
+        input = withoutShared;
+      }
+      if (request.source.provider === "dingtalk") {
+        // Only the coordinator's authenticated installation may enable public web access.
+        let channelWeb = false;
         let registry: Registry | null = null;
         try {
           const ref = options?.installation;
           const file = ref === undefined ? null : tenantRegistryFile(execution.paths, ref.hostAccountId);
-          if (ref?.installationId === tracked.authority.delegation.installationId && file !== null) {
+          if (ref !== undefined && file !== null) {
             registry = Registry.openReadOnly(file);
             const binding = registry?.getInstallation(ref.installationId);
-            groupWeb = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
-              && binding.groupShareMode === "account" && binding.shareSourceAccountId === principalAccountId(tracked.authority)
+            const delegation = tracked.authority.delegation;
+            channelWeb = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
               && binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId
+              && (delegation === null || (ref.installationId === delegation.installationId && binding.groupShareMode === "account"
+                && binding.shareSourceAccountId === principalAccountId(tracked.authority)))
               && binding.webAccessEnabled;
           }
-        } catch { /* An unavailable binding grants no network access. */ }
+        } catch { /* Missing trusted binding grants no network tools. */ }
         finally { registry?.close(); }
-        input = { ...withoutShared, webAccessEnabled: input.webAccessEnabled === true && groupWeb } as GenericRunInput;
+        input = { ...input, webAccessEnabled: channelWeb };
       }
       input = this.#withSharedSkills(input, request, options?.installation, tracked.authority);
       const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
@@ -1621,20 +1626,23 @@ export class PersonalToolsService implements PersonalHttpService {
         }
         this.#note(tracked, "knowledge.attached", "已接入本次任务获准的知识库", { count: wire.knowloomKbs.length });
       }
-      if (tracked.authority.delegation === null && (input.mcpServers?.length ?? 0) > 0 && !this.#rehearsal && request.agent.ownerAccountId === principalAccountId(tracked.authority)) {
-        // Only the Agent's owner mounts their own configured servers; a shared Agent never reaches the operator's MCP credentials.
-        const host = this.#execution?.mcp;
+      const selectedMcp = tracked.authority.delegation === null && request.agent.ownerAccountId === principalAccountId(tracked.authority)
+        ? (input.mcpServers ?? []).filter(id => id !== WEB_ACCESS_SERVER_NAME) : [];
+      const host = this.#execution?.mcp;
+      const basicWeb = input.webAccessEnabled === true && host?.supportsWebAccess === true;
+      if (!this.#rehearsal && (selectedMcp.length > 0 || basicWeb)) {
         if (!host) throw new Error("personal_mcp_unavailable");
         try {
-          if (request.source.provider === "dingtalk" || request.source.provider === "workbench") {
-            // Tool results are private by default: the task's reply is no longer published to a group as-is.
+          // Public web lookups do not mark the conversation as containing private MCP data.
+          if (selectedMcp.length > 0 && (request.source.provider === "dingtalk" || request.source.provider === "workbench")) {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
             this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId);
           }
-          const lease = await host.prepare({ runRef: tracked.requestId, serverIds: input.mcpServers!, confirmation: this.#mcpConfirmation, ownerAccountId: request.agent.ownerAccountId });
+          const lease = await host.prepare({ runRef: tracked.requestId,
+            serverIds: [...new Set([...selectedMcp, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
+            confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority) });
           if (lease !== null) tracked.mcp = lease;
         } catch { throw new Error("personal_mcp_unavailable"); }
-        // Cancellation can race listener startup. Never dispatch a grant after the task ended.
         if (tracked.retired || this.#revoked(tracked)) { await this.#closeScoped(tracked); return null; }
         if (tracked.mcp) this.#note(tracked, "mcp.attached", "已接入本次任务获准的 MCP 服务", { count: tracked.mcp.grant.servers.length, write_enabled: tracked.mcp.grant.servers.some(server => !server.readOnly) });
       }

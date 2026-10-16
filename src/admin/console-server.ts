@@ -767,7 +767,7 @@ export async function startAdminConsole(options: {
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
   // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
-  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials });
+  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true });
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     sources: { paths: options.paths, credentials },

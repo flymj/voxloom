@@ -28,7 +28,8 @@ export const mcpRunGrantSchema = z.object({
     tools: z.array(z.object({ name: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/), tier: z.enum(["read", "write"]) }).strict()).max(MCP_INSTRUCTION_TOOLS_PER_SERVER).optional(),
     /** Visible tools beyond `tools`. */
     more: z.number().int().min(0).max(100_000).optional(),
-  }).strict()).min(1).max(16)
+  }).strict()).min(1).max(17)
+    .refine(servers => servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).length <= 16)
     .refine(servers => new Set(servers.map(server => server.serverId)).size === servers.length),
 }).strict();
 
@@ -59,6 +60,8 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
     "MCP SERVERS",
     "本次运行挂载了下列外部 MCP 服务，工具名为 <serverId>__<工具名>：",
     ...lines,
+    ...(grant.servers.some(server => server.serverId === WEB_ACCESS_SERVER_NAME)
+      ? ["基础网页访问：请使用当前工具清单中包含 voxloom-web__web_search 和 voxloom-web__web_fetch 的完整工具名，不调用没有该服务标记的同名 Runtime 内置工具。"] : []),
     "写操作工具（下单、修改、撤销等）在执行前会暂停，等用户在钉钉回复「确认 <码>」；用户可能拒绝，也可能超时未确认，此时调用会失败，不要重试或换用其它途径绕过确认。",
     "被拒绝或被隐藏的工具无法调用；不要尝试调用未列出的工具。",
     "只使用这些工具访问对应服务，不要自行调用其网络接口或用凭据直连。",

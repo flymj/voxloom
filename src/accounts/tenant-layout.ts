@@ -76,7 +76,7 @@ export function prepareAccountTenant(platformPaths: VoxLoomPaths, accountId: str
     throw new Error("Account root escaped its canonical platform root");
   }
   try {
-    writeFileSync(settings, `${JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" })}\n`, {
+    writeFileSync(settings, `${JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "", webAccessEnabled: true })}\n`, {
       flag: "wx",
       mode: 0o600,
     });
