@@ -15,7 +15,7 @@ const html = `<!doctype html>
 const entry = `import { message } from "./message.ts";
 const root = document.getElementById("console-root");
 if (root) { root.textContent = message; root.setAttribute("aria-busy", "false"); }`;
-const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }", ".vl-fill { flex: 1; }"];
+const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }", ".vl-fill { flex: 1; }", ".vc-page { gap: 0; }"];
 
 async function bundler() {
   // Keep a missing implementation a contract assertion during the first RED run.
@@ -36,7 +36,7 @@ async function fixture() {
   await put(client, "entry.ts", entry);
   await put(client, "message.ts", 'export const message = "控制台模块已就绪";');
   await put(client, "index.html", html);
-  for (const [index, name] of ["tokens", "layout", "components", "ui"].entries()) {
+  for (const [index, name] of ["tokens", "layout", "components", "ui", "channels"].entries()) {
     await put(client, `styles/${name}.css`, styles[index]!);
   }
   return { root, client };

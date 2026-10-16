@@ -19,7 +19,6 @@ import { createConnectionsPage } from "./features/connections/index.ts";
 import { createInstallationsPage } from "./features/installations/index.ts";
 import { createRobotsPage } from "./features/robots/index.ts";
 import { createPlatformKnowledgePage } from "./features/knowledge/platform.ts";
-import { createKnowledgePage } from "./features/knowledge/index.ts";
 import { createManagedKnowledgePage } from "./features/managed-knowledge/index.ts";
 import { createWorkspacesPage } from "./features/workspaces/index.ts";
 import { createMcpPage } from "./features/mcp/index.ts";
@@ -40,7 +39,7 @@ import { createSkillsPage } from "./features/skills/index.ts";
 import { createCapabilitySharesPage } from "./features/capability-shares/index.ts";
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
-import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, agentAssistantHash as assistantHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
+import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, sessionsForAgentHash, agentAssistantHash as assistantHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
 import { agentTabs, createTabRow, createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
@@ -57,7 +56,6 @@ const features = {
   announcements: { label: "主动广播", create: createAnnouncementsPage, operatorOnly: false },
   library: { label: "知识库", create: createManagedKnowledgePage, operatorOnly: false },
   platformKnowledge: { label: "知识库", create: createPlatformKnowledgePage, operatorOnly: true },
-  knowledge: { label: "群知识", create: createKnowledgePage, operatorOnly: false },
   workspaces: { label: "代码仓库", create: createWorkspacesPage, operatorOnly: false },
   skillLibrary: { label: "Skill", create: createSkillsPage, operatorOnly: false },
   personalMcp: { label: "MCP", create: createMcpPage, operatorOnly: false },
@@ -1004,7 +1002,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       manageSkills: () => { if (valid()) void navigate("#personal/skills"); },
       ...(participant ? {
         manageMcp: () => { if (valid()) void navigate("#personal/mcp"); },
-        sessions: { count: () => (agentId && sessionCounts ? sessionCounts.get(agentId) ?? 0 : null), manage: () => { if (valid()) void navigate("#channels/sessions"); } },
+        sessions: { count: () => (agentId && sessionCounts ? sessionCounts.get(agentId) ?? 0 : null), manage: () => { if (valid() && agentId) void navigate(sessionsForAgentHash(agentId)); } },
         schedules: () => { if (valid()) void navigate("#tasks/schedules"); },
         tryIt: () => {
           if (!valid() || !agentId) return;

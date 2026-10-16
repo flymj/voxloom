@@ -68,20 +68,23 @@ test("shared definition checks live discovery and bindings, not only its initial
 });
 
 test("Resources invokes the shared definition while retaining knowledge PATCH and its own writer", async () => {
-  const source = await Bun.file(client + "/features/installations/index.ts").text();
+  const source = await Bun.file(client + "/features/installations/binding.ts").text();
   expect(source).toContain('from "./editor.ts"'); expect(source).toContain("installationEditorDefinition(");
   expect(source).not.toContain("bindingBody("); expect(source).not.toContain("pinVersions(");
-  expect(source).toContain("write(path, body, e, parse)"); expect(source).toContain("parseAgentKnowledgePatch");
+  expect(source).toContain("write(path, body, parse)"); expect(source).toContain("parseAgentKnowledgePatch");
+  // The page itself owns neither the definition nor a duplicate of the binding contract.
+  const page = await Bun.file(client + "/features/installations/index.ts").text();
+  expect(page).not.toContain("bindingBody("); expect(page).not.toContain("接受最新状态");
 });
 
-test("Resources retained clean editor still validates against newly loaded Agents", async () => {
+test("Resources detail form still validates against newly loaded Agents after a clean refresh", async () => {
   let enabled = true;
   const item = { ...installation, repositoryBindings: [], codingWorkspaceId: null };
   const h = await featureHarness("./features/installations/index.ts", "createInstallationsPage", async (path, input) => input?.method ? receipt(input.body, item)
-    : path === "/installations" ? [item] : path === "/agents" ? [{ ...agent, enabled, knowloomKbs: [] }] : []);
+    : path === "/installations" ? [item] : path === "/agents" ? [{ ...agent, enabled, knowloomKbs: [] }] : path === "/conversations/discovered" ? [conversation] : []);
   try {
-    await h.page.refresh(); h.button("更换绑定").click(); await flush(); const own = h.byId("installation");
-    expect(h.page.isDirty()).toBe(false); enabled = false; await h.page.refresh(); expect(h.byId("installation")).toBe(own);
+    await h.page.refresh(); (h.page.node.querySelectorAll("tr") as any[]).find(r => r.dataset.rowId === JSON.stringify(["c1", "g1"]))!.click(); await flush();
+    expect(h.page.isDirty()).toBe(false); enabled = false; await h.page.refresh(); await flush();
     h.button("保存绑定").click(); await flush(); expect(h.calls.filter(c => c.options?.method)).toEqual([]);
   } finally { h.dispose(); }
 });

@@ -1,152 +1,176 @@
 import { expect, test } from "bun:test";
+import { ApiError } from "../../src/admin/console/client/core/errors.ts";
 import { featureHarness, flush, deferred, TestNode } from "./support/feature-harness.ts";
 const modulePath = "./features/installations/index.ts";
 const installation = { installationId: "i1", workspaceId: "workspace-i1", knowloomKb: null, provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [{ bindingId: "repo-binding", ordinal: 0, revision: 1, codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], codingWorkspaceId: "w1", dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccessEnabled: false };
+const KEY = JSON.stringify(["c1", "g1"]), NEW_KEY = JSON.stringify(["c2", "g2"]);
 function installationResponse(path: string, options: any, current: any = installation) {
   const { expectedRevision, enabled: _enabled, ...patch } = options.body;
   const repositories = (patch.repositoryBindings ?? current.repositoryBindings ?? []).map((binding: any, ordinal: number) => ({ bindingId: "repo-" + ordinal, ordinal, revision: 1, ...binding }));
   const state = path.endsWith("/pause") ? "paused" : path.endsWith("/unbind") ? "unbound_retained" : path.endsWith("/resume") || path.endsWith("/rebind") || path.endsWith("/bind") ? "active" : current.state;
   return { ...current, ...patch, repositoryBindings: repositories, codingWorkspaceId: repositories.find((binding: any) => binding.isDefault)?.codingWorkspaceId ?? null, revision: (expectedRevision ?? 0) + 1, state, enabled: state === "active", webAccessEnabled: path.endsWith("/web-access") ? options.body.enabled : current.webAccessEnabled };
 }
-async function setup(write?: (path: string, options: any) => Promise<unknown>) {
-  expect(await Bun.file(new URL("../../src/admin/console/client/features/installations/index.ts", import.meta.url)).exists()).toBe(true);
+const channels = [{ connectionId: "c1", provider: "dingtalk", displayName: "钉钉主连接" }, { connectionId: "c2", provider: "feishu", displayName: "飞书测试" }];
+const agentsList = [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: ["kb1"] }, { agentId: "a2", displayName: "Other", enabled: true, kind: "local", revision: 3, knowloomKbs: [] }];
+async function setup(write?: (path: string, options: any) => Promise<unknown>, extra: Record<string, unknown> = {}) {
   return featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
     if (options?.method) return write ? write(path, options) : installationResponse(path, options);
+    if (extra[path] !== undefined) return typeof extra[path] === "function" ? (extra[path] as any)() : extra[path];
     if (path === "/installations") return [installation, { ...installation, installationId: "chat", provider: "chat" }];
     if (path === "/conversations/discovered") return [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing" }, { provider: "feishu", connectionId: "c2", conversationId: "g2", displayName: "New" }];
-    if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: ["kb1"] }, { agentId: "a2", displayName: "Other", enabled: true, kind: "local", revision: 3, knowloomKbs: [] }];
+    if (path === "/agents") return agentsList;
+    if (path === "/channels") return channels;
     if (path === "/coding-workspaces") return [1, 2].map(n => ({ codingWorkspaceId: "w" + n, displayName: "Workspace " + n, enabled: true }));
     if (path === "/knowloom/kbs") return { markdown: "", kbs: [{ kbId: "kb1", name: "One", queryable: true }, { kbId: "kb2", name: "Two", queryable: false }] };
-    return { installationId: "i1", dreamState: { lastDreamDay: "2026-09-28", cursorRecordedAt: 123, cursorMessageId: "cursor-message" }, journal: [{ dreamId: "d1", dreamDay: "2026-09-28", rangeStartAt: 1, rangeEndAt: 2, status: "completed", summary: "Summary", errorText: "", entryCount: 3, messageCount: 4, chunkCount: 2, runtimeRunIds: ["all-fields"], createdAt: 3 }] };
+    if (path.endsWith("/knowledge")) return { installationId: "i1", dynamicCandidates: [], staticBundles: [] };
+    if (path.endsWith("/dream-journal")) return { installationId: "i1", dreamState: { lastDreamDay: "2026-09-28", cursorRecordedAt: 123, cursorMessageId: "cursor-message" }, journal: [{ dreamId: "d1", dreamDay: "2026-09-28", rangeStartAt: 1, rangeEndAt: 2, status: "completed", summary: "Summary", errorText: "", entryCount: 3, messageCount: 4, chunkCount: 2, runtimeRunIds: ["all-fields"], createdAt: 3 }] };
+    throw new Error("Unexpected " + path);
   });
 }
-const writes = (h: Awaited<ReturnType<typeof setup>>) => h.calls.filter(c => c.options?.method);
-async function newBinding(h: Awaited<ReturnType<typeof setup>>) { h.button("绑定新会话").click(); await flush(); h.input("installation-connectionId", "c2", "change"); h.input("installation-conversationId", "g2", "change"); h.input("installation-agentId", "a1", "change"); }
+type H = Awaited<ReturnType<typeof setup>>;
+const writes = (h: { calls: Array<{ path: string; options?: any }> }) => h.calls.filter(c => c.options?.method);
+const rowOf = (h: H, key: string) => h.page.node.querySelectorAll("tr").find((r: TestNode) => r.dataset.rowId === key)!;
+async function pick(h: { page: any }, key = KEY) { (h.page.node.querySelectorAll("tr") as TestNode[]).find(r => r.dataset.rowId === key)!.click(); await flush(); }
+async function openFold(h: { page: any }, title: string) {
+  const head = (h.page.node.querySelectorAll(".vl-fold-head") as TestNode[]).find(n => n.textContent.includes(title));
+  if (head && !(head.parentNode as TestNode).className.includes("open")) { head.click(); await flush(); }
+}
+const menu = async (h: H, key: string, label: string) => { (rowOf(h, key).querySelectorAll(".vl-row-menu")[0] as TestNode).click(); (rowOf(h, key).querySelectorAll(".vl-menu-item") as TestNode[]).find(n => n.textContent === label)!.click(); await flush(); };
+const bindingDrawerOpen = async (h: H) => { h.button("绑定新会话").click(); await flush(); };
+async function newBinding(h: H) { await bindingDrawerOpen(h); h.input("installation-connectionId", "c2", "change"); h.input("installation-conversationId", "g2", "change"); h.input("installation-agentId", "a1", "change"); }
+const text = (h: H) => h.page.node.textContent as string;
+
+test("the list shows the five columns, Chinese status badges, sharing badges and counts; chat sessions stay out", async () => {
+  const paused = { ...installation, installationId: "i3", connectionId: "c1", conversationId: "g3", state: "paused", groupShareMode: "mcp", sharedMcp: [{ serverId: "s", tools: ["t"], status: "active" }] };
+  const retained = { ...installation, installationId: "i4", connectionId: "c1", conversationId: "g4", state: "unbound_retained" };
+  const h = await setup(undefined, {
+    "/installations": [{ ...installation, groupShareMode: "account" }, paused, retained, { ...installation, installationId: "chat", provider: "chat", conversationId: "cc" }],
+    "/conversations/discovered": [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing" }, { provider: "feishu", connectionId: "c2", conversationId: "g2", displayName: "New" }, { provider: "chat", connectionId: "chat", conversationId: "cc", displayName: "Excluded chat" }],
+  });
+  await h.page.refresh(); await flush();
+  const heads = h.page.node.querySelectorAll("th").map((n: TestNode) => n.textContent);
+  expect(heads).toEqual(["会话", "渠道 / 连接", "Agent", "状态", "共享", ""]);
+  expect(text(h)).toContain("4 个会话 · 1 已绑定 · 1 已暂停 · 1 待绑定");
+  expect(rowOf(h, KEY).textContent).toContain("已绑定"); expect(rowOf(h, KEY).textContent).toContain("钉钉主连接"); expect(rowOf(h, KEY).textContent).toContain("账号能力");
+  expect(rowOf(h, KEY).textContent).toContain("Agent");
+  // g1 is bound and discovered; g3 is bound but not discovered any more.
+  expect(rowOf(h, JSON.stringify(["c1", "g3"])).textContent).toContain("已暂停"); expect(rowOf(h, JSON.stringify(["c1", "g3"])).textContent).toContain("未发现"); expect(rowOf(h, JSON.stringify(["c1", "g3"])).textContent).toContain("MCP");
+  expect(rowOf(h, JSON.stringify(["c1", "g4"])).textContent).toContain("已解绑保留");
+  expect(rowOf(h, NEW_KEY).textContent).toContain("待绑定"); expect(rowOf(h, NEW_KEY).textContent).toContain("飞书测试");
+  expect(text(h)).not.toContain("Excluded chat"); expect(text(h)).not.toContain("实例"); expect(text(h)).not.toContain("接受最新状态");
+  expect(writes(h)).toHaveLength(0); h.dispose();
+});
+test("the list scrolls inside its pane and the page head keeps one primary action and a refresh", async () => {
+  const h = await setup(); await h.page.refresh(); await flush();
+  expect(h.page.node.className).toContain("vl-page");
+  expect(h.page.node.querySelectorAll(".vl-table-scroll")).toHaveLength(1); expect(h.page.node.querySelectorAll(".vl-md-detail")[0]!.className).toContain("vl-scroll");
+  const actions = h.page.node.querySelectorAll(".vl-page-actions")[0]!.querySelectorAll("button").map((b: TestNode) => b.textContent);
+  expect(actions).toEqual(["⟳", "绑定新会话"]); expect(h.page.node.querySelectorAll("h1")[0]!.textContent).toBe("会话");
+  h.dispose();
+});
+test("an empty account shows one sentence and one button, a failed read is not an empty list", async () => {
+  const e = await setup(undefined, { "/installations": [], "/conversations/discovered": [] }); await e.page.refresh(); await flush();
+  expect(text(e)).toContain("会话是渠道里的一个群或单聊"); expect(e.page.node.querySelectorAll(".vl-empty")[0]!.querySelectorAll("button").map((b: TestNode) => b.textContent)).toEqual(["绑定新会话"]);
+  expect(e.page.node.querySelectorAll("th").length).toBeGreaterThan(0); e.dispose();
+  const f = await setup(undefined, { "/installations": () => { throw { status: 503, code: "request_failed", message: "Service Unavailable" }; } }); await f.page.refresh(); await flush();
+  expect(text(f)).toContain("读取失败"); expect(text(f)).not.toContain("会话是渠道里的一个群"); expect(text(f)).not.toContain("request_failed"); expect(text(f)).not.toContain("Service Unavailable"); expect(text(f)).toContain("操作失败，请重试");
+  f.dispose();
+});
+test("?agent= in the hash narrows the list to that Agent's sessions until cleared", async () => {
+  const other = { ...installation, installationId: "i2", conversationId: "g2b", agentId: "a2" };
+  const h = await setup(undefined, { "/installations": [installation, other], "/conversations/discovered": [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing" }, { provider: "dingtalk", connectionId: "c1", conversationId: "g2b", displayName: "Second" }] });
+  h.window.location.hash = "#channels/sessions?agent=a2";
+  await h.page.refresh(); await flush();
+  expect(h.page.node.querySelectorAll("tr").filter((r: TestNode) => r.dataset.rowId)).toHaveLength(1);
+  expect(text(h)).toContain("Second"); expect(text(h)).not.toContain("Existing"); expect(text(h)).toContain("仅显示 Agent「Other」的会话");
+  h.button("显示全部").click(); await flush();
+  expect(h.page.node.querySelectorAll("tr").filter((r: TestNode) => r.dataset.rowId)).toHaveLength(2); expect(text(h)).not.toContain("仅显示 Agent");
+  h.dispose();
+});
+test("the detail pane holds the folds 绑定, 代码仓库, 群知识, 群共享 and shows the saved binding summary", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  const heads = h.page.node.querySelectorAll(".vl-fold-head").map((n: TestNode) => n.textContent);
+  for (const title of ["绑定", "代码仓库", "群知识", "群共享"]) expect(heads.some((t: string) => t.includes(title))).toBe(true);
+  expect(h.byId("installation-agentId").value).toBe("a1");
+  await openFold(h, "代码仓库"); expect(text(h)).toContain("Workspace 1"); expect(text(h)).toContain("只读");
+  expect(h.page.node.querySelectorAll(".vl-md-detail")[0]!.querySelectorAll("h2")[0]!.textContent).toBe("Existing");
+  expect(text(h)).toContain("钉钉 · 钉钉主连接"); h.dispose();
+});
+test("编辑 in the row menu selects the session and opens its binding fold", async () => {
+  const h = await setup(); await h.page.refresh(); await menu(h, KEY, "编辑");
+  expect(h.byId("installation-agentId").value).toBe("a1"); expect(h.page.node.querySelectorAll(".vl-md")[0]!.dataset.selected).toBe("1"); h.dispose();
+});
+test("row menu pause, resume and unbind use the action routes with the row revision; unbind asks first", async () => {
+  const h = await setup(); await h.page.refresh(); await flush();
+  await menu(h, KEY, "暂停"); expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/pause", options: { body: { expectedRevision: 7 } } });
+  await menu(h, KEY, "解绑"); expect(writes(h)).toHaveLength(1); expect(h.document.body.textContent).toContain("解绑「Existing」后保留历史");
+  h.button("确认解绑").click(); await flush(); expect(writes(h)[1]!.path).toBe("/installations/i1/unbind");
+  expect(h.document.body.textContent).toContain("已解绑，历史已保留"); h.dispose();
+});
+test("a bound row shows 恢复 for a paused session", async () => {
+  const h = await setup(undefined, { "/installations": [{ ...installation, state: "paused" }] }); await h.page.refresh(); await flush();
+  await menu(h, KEY, "恢复"); expect(writes(h)[0]!.path).toBe("/installations/i1/resume"); h.dispose();
+});
+
+// --- binding editor (drawer for a new binding, detail pane for an existing one) ---
 for (const mode of ["new", "rebind"] as const) test(`cutover installation ${mode} picker excludes QCA and rejects its forced selection`, async () => {
   const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
     if (options?.method) return installationResponse(path, options);
     if (path === "/installations") return [installation];
-    if (path === "/conversations/discovered") return [{ provider: "feishu", connectionId: "c2", conversationId: "g2", conversationKind: "group", displayName: "New group", lastSeenAt: 1 }];
+    if (path === "/conversations/discovered") return [{ provider: "feishu", connectionId: "c2", conversationId: "g2", conversationKind: "group", displayName: "New group", lastSeenAt: 1 }, { provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Bound" }];
     if (path === "/agents") return [{ agentId: "a1", kind: "local", enabled: true, displayName: "Saved local", revision: 9 }, { agentId: "qca", kind: "qca", enabled: true, displayName: "Remote", revision: 2 }, { agentId: "disabled", kind: "local", enabled: false, displayName: "Disabled", revision: 1 }];
     if (path === "/coding-workspaces") return [{ codingWorkspaceId: "w1", displayName: "Repo", enabled: true }];
     throw Error("Unexpected request " + path);
   });
   try {
-    await h.page.refresh(); h.button(mode === "new" ? "绑定新会话" : "更换绑定").click(); await flush();
-    expect(h.byId("installation-agentId").options.map(option => option.value)).toEqual(["", "a1"]);
+    await h.page.refresh(); if (mode === "new") await bindingDrawerOpen(h); else await pick(h);
+    expect(h.byId("installation-agentId").options.map((option: TestNode) => option.value)).toEqual(["", "a1"]);
     if (mode === "new") { h.input("installation-connectionId", "c2", "change"); h.input("installation-conversationId", "g2", "change"); }
     const before = h.calls.length; h.input("installation-agentId", "qca", "change"); h.button("保存绑定").click(); await flush(); expect(h.calls).toHaveLength(before); expect(writes(h)).toHaveLength(0);
     h.input("installation-agentId", "a1", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(1); expect(writes(h)[0]?.options.body.agentId).toBe("a1");
     expect(writes(h)[0]?.path).toBe(mode === "new" ? "/installations/bind" : "/installations/i1/rebind");
   } finally { h.dispose(); }
 });
-test("pinned existing revision is retained until explicit upgrade to current revision", async () => {
-  const pinned = { ...installation, agentRevisionPolicy: "pinned", pinnedAgentRevision: 2, repositoryBindings: [], codingWorkspaceId: null };
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? installationResponse(path, options, pinned) : path === "/installations" ? [pinned] : path === "/agents" ? [{ agentId: "a1", displayName: "Agent", kind: "local", enabled: true, revision: 9 }] : []);
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); const pin = h.byId("installation-pinnedAgentRevision"); expect(pin.value).toBe("2"); expect(pin.options.map(o => o.value)).toEqual(["2", "9"]);
-  h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body.pinnedAgentRevision).toBe(2);
-  h.button("更换绑定").click(); await flush(); h.input("installation-pinnedAgentRevision", "9", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)[1]?.options.body.pinnedAgentRevision).toBe(9);
-  h.button("更换绑定").click(); await flush(); h.input("installation-pinnedAgentRevision", "8", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(2); h.dispose();
-});
-for (const state of ["disabled", "missing"]) test(state + " existing grant must be explicitly removed, never preserved or silently stripped", async () => {
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? installationResponse(path, options) : path === "/installations" ? [installation] : path === "/agents" ? [{ agentId: "a1", displayName: "Agent", kind: "local", enabled: true, revision: 9 }] : path === "/coding-workspaces" && state === "disabled" ? [{ codingWorkspaceId: "w1", displayName: "Disabled repo", enabled: false }] : []);
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); expect(h.page.node.textContent).toContain("原授权不可用"); expect(h.page.node.textContent).not.toContain("只可保留");
-  h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(0); expect(h.page.isDirty()).toBe(true);
-  const options = h.byId("installation-repository-w1").options.map(o => o.value); expect(options).toEqual(["unavailable", "off"]);
-  h.input("installation-repository-w1", "off", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body.repositoryBindings).toEqual([]); h.dispose();
-});
-test("opening a binding form reveals it so a long discovery list cannot hide it", async () => {
-  const h = await setup(); await h.page.refresh();
-  h.button("绑定新会话").click(); await flush();
-  const dialog: any = h.byId("installation").closest("dialog");
-  // A modal dialog is the reveal: it cannot land below the fold the way an
-  // inline editor after a long list did.
-  expect(dialog).not.toBeNull();
-  expect(dialog.tagName).toBe("DIALOG");
-  expect(dialog.open).toBe(true);
+test("binding a new session opens a drawer, then closes it, selects the new row and confirms", async () => {
+  const h = await setup(); await h.page.refresh(); await newBinding(h);
+  expect(h.document.body.querySelectorAll(".vl-drawer")).toHaveLength(1);
+  h.button("保存绑定").click(); await flush();
+  expect(writes(h)[0]!.path).toBe("/installations/bind"); expect(h.document.body.querySelectorAll(".vl-drawer")).toHaveLength(0);
+  expect(h.document.body.textContent).toContain("已绑定"); expect(h.page.node.querySelectorAll(".vl-md")[0]!.dataset.selected).toBe("1");
   h.dispose();
 });
-
-test("escape on a dirty binding dialog asks before discarding and keeps the draft", async () => {
-  const h = await setup(); await h.page.refresh();
-  h.button("绑定新会话").click(); await flush();
-  h.input("installation-dreamTimeOverride", "09:00");
-  const dialog: any = h.byId("installation").closest("dialog");
-  dialog.dispatch("cancel");
-  await flush();
-  expect(dialog.open).toBe(true);
-  expect(h.document.body.textContent).toContain("有未保存的更改");
-  h.button("放弃并离开").click(); await flush();
-  expect(h.document.getElementById("installation")).toBeNull();
-  expect(dialog.open).toBe(false);
-  h.dispose();
+test("an unbound row offers 绑定 in its menu, preselected to that conversation", async () => {
+  const h = await setup(); await h.page.refresh(); await flush();
+  await menu(h, NEW_KEY, "绑定");
+  expect(h.byId("installation-connectionId").value).toBe("c2"); expect(h.byId("installation-conversationId").value).toBe("g2");
+  expect(h.byId("installation-conversationId").options.map((option: TestNode) => option.value)).toContain("g2"); h.dispose();
 });
-
-test("an unbound discovered conversation offers a direct bind action preselected to it", async () => {
-  const h = await setup(); await h.page.refresh();
-  // The pending row itself is the affordance; the head button is not the only
-  // way in, and the form must arrive already aimed at that conversation.
-  h.button("绑定").click(); await flush();
-  expect(h.byId("installation-connectionId").value).toBe("c2");
-  expect(h.byId("installation-conversationId").value).toBe("g2");
-  expect(h.byId("installation-conversationId").options.map(option => option.value)).toContain("g2");
-  h.dispose();
+test("the drawer without discovered sessions explains how sessions appear and links to 入站连接", async () => {
+  const h = await setup(undefined, { "/conversations/discovered": [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing" }] }); await h.page.refresh();
+  await bindingDrawerOpen(h); expect(h.document.body.textContent).toContain("还没有可绑定的会话");
+  h.button("前往入站连接").click(); await flush(); expect(h.navigations).toEqual(["#channels/connections"]); h.dispose();
 });
-
-test("binding dialog lists knowloom bases as checkboxes seeded from the chosen agent", async () => {
-  const h = await setup(); await h.page.refresh();
-  h.button("绑定新会话").click(); await flush();
-  expect(h.byId("installation-kb-kb1").tagName).toBe("INPUT");
-  expect((h.byId("installation-kb-kb1") as any).checked).toBe(false);
-  h.input("installation-agentId", "a1", "change");
-  expect((h.byId("installation-kb-kb1") as any).checked).toBe(true);
-  expect((h.byId("installation-kb-kb2") as any).checked).toBe(false);
-  h.input("installation-agentId", "a2", "change");
-  expect((h.byId("installation-kb-kb1") as any).checked).toBe(false);
-  h.dispose();
+test("the binding form lists knowloom bases as checkboxes seeded from the chosen agent", async () => {
+  const h = await setup(); await h.page.refresh(); await bindingDrawerOpen(h);
+  expect(h.byId("installation-kb-kb1").tagName).toBe("INPUT"); expect((h.byId("installation-kb-kb1") as any).checked).toBe(false);
+  h.input("installation-agentId", "a1", "change"); expect((h.byId("installation-kb-kb1") as any).checked).toBe(true); expect((h.byId("installation-kb-kb2") as any).checked).toBe(false);
+  h.input("installation-agentId", "a2", "change"); expect((h.byId("installation-kb-kb1") as any).checked).toBe(false); h.dispose();
 });
-
-test("the binding dialog shows knowledge bases as one dense grid with a single explanation", async () => {
-  const h = await setup(); await h.page.refresh();
-  h.button("绑定新会话").click(); await flush();
-  const section = (name: string): TestNode => h.page.node.querySelectorAll(".form-section").find((node: TestNode) => node.getAttribute("data-section") === name)!;
+test("knowledge bases render as one dense grid with a single explanation; repositories count grants", async () => {
+  const h = await setup(); await h.page.refresh(); await bindingDrawerOpen(h);
+  const section = (name: string): TestNode => h.document.body.querySelectorAll(".form-section").find((node: TestNode) => node.getAttribute("data-section") === name)!;
   const list = section("kbs").querySelectorAll(".check-cell") as TestNode[];
-  expect(list).toHaveLength(2);
-  // One line per base: checkbox, name, identifier and the queryability tag.
-  expect(list[0]!.textContent).toBe("Onekb1");
-  expect(list[1]!.textContent).toBe("Twokb2不可查询");
-  const hints = (h.page.node.querySelectorAll(".hint") as TestNode[]).map(node => node.textContent);
-  expect(hints.filter(text => text.includes("知识作用域"))).toHaveLength(1);
-  expect(hints).not.toContain("勾选即关联到所选 Agent 的知识作用域。");
+  expect(list.map(n => n.textContent)).toEqual(["Onekb1", "Twokb2不可查询"]);
+  const hints = (h.document.body.querySelectorAll(".hint") as TestNode[]).map(node => node.textContent);
+  expect(hints.filter(t => t.includes("知识作用域"))).toHaveLength(1);
   expect(section("kbs").querySelectorAll(".section-count")[0]!.textContent).toBe("已选 0 / 2");
-  h.input("installation-agentId", "a1", "change");
-  expect(section("kbs").querySelectorAll(".section-count")[0]!.textContent).toBe("已选 1 / 2");
-  h.button("全选").click();
-  expect((h.byId("installation-kb-kb2") as TestNode).checked).toBe(true);
-  expect(section("kbs").querySelectorAll(".section-count")[0]!.textContent).toBe("已选 2 / 2");
-  h.dispose();
-});
-
-test("repository grants share the dense section layout and count granted repositories", async () => {
-  const h = await setup(); await h.page.refresh();
-  h.button("绑定新会话").click(); await flush();
-  const repos = h.page.node.querySelectorAll(".form-section").find((node: TestNode) => node.getAttribute("data-section") === "repos")!;
-  const list = repos.querySelectorAll(".check-cell") as TestNode[];
-  // Each repository is one line with its own grant control, so several can be
-  // granted at once without the dialog growing a stacked field per repository.
-  expect(list).toHaveLength(2);
-  expect(list[0]!.querySelectorAll(".check-name")[0]!.textContent).toBe("Workspace 1");
-  // A fresh binding grants nothing; each repository is then granted on its own
-  // line, so several can be picked without the dialog growing per repository.
-  expect((list[0]!.querySelectorAll("select")[0] as TestNode).value).toBe("off");
-  expect((list[1]!.querySelectorAll("select")[0] as TestNode).value).toBe("off");
+  h.input("installation-agentId", "a1", "change"); expect(section("kbs").querySelectorAll(".section-count")[0]!.textContent).toBe("已选 1 / 2");
+  h.button("全选").click(); expect((h.byId("installation-kb-kb2") as TestNode).checked).toBe(true);
+  const repos = section("repos"); expect(repos.querySelectorAll(".check-cell")).toHaveLength(2);
   expect(repos.querySelectorAll(".section-count")[0]!.textContent).toBe("已授权 0 / 2");
-  h.input("installation-repository-w1", "read_only", "change");
-  h.input("installation-repository-w2", "controlled_write", "change");
-  expect(repos.querySelectorAll(".section-count")[0]!.textContent).toBe("已授权 2 / 2");
-  h.dispose();
+  h.input("installation-repository-w1", "read_only", "change"); h.input("installation-repository-w2", "controlled_write", "change");
+  expect(repos.querySelectorAll(".section-count")[0]!.textContent).toBe("已授权 2 / 2"); h.dispose();
 });
-
 test("saving a binding with changed knowledge bases patches the agent first with CAS", async () => {
   const h = await setup(async (path, options) => path === "/agents/a1" ? { agentId: "a1", revision: 10, knowloomKbs: options.body.knowloomKbs } : installationResponse(path, options));
   await h.page.refresh(); await newBinding(h);
@@ -154,46 +178,221 @@ test("saving a binding with changed knowledge bases patches the agent first with
   h.button("保存绑定").click(); await flush();
   expect(writes(h)).toHaveLength(2);
   expect(writes(h)[0]).toEqual({ path: "/agents/a1", options: { method: "PATCH", body: { expectedRevision: 9, knowloomKbs: ["kb1", "kb2"] } } });
-  expect(writes(h)[1]?.path).toBe("/installations/bind");
-  h.dispose();
+  expect(writes(h)[1]?.path).toBe("/installations/bind"); h.dispose();
 });
-
 test("an agent knowledge patch conflict aborts before the bind write and keeps the draft", async () => {
-  const h = await setup(async (path, options) => { if (path === "/agents/a1") throw { status: 409 }; return installationResponse(path, options); });
+  const h = await setup(async (path, options) => { if (path === "/agents/a1") throw new ApiError(409, "revision_conflict", "内容已变化，请核对最新版本。"); return installationResponse(path, options); });
   await h.page.refresh(); await newBinding(h);
   const kb2 = h.byId("installation-kb-kb2") as any; kb2.checked = true; kb2.dispatch("change");
   h.button("保存绑定").click(); await flush();
-  expect(writes(h)).toHaveLength(1);
-  expect(writes(h)[0]?.path).toBe("/agents/a1");
-  expect(h.page.isDirty()).toBe(true);
+  expect(writes(h)).toHaveLength(1); expect(writes(h)[0]?.path).toBe("/agents/a1");
+  expect(h.page.isDirty()).toBe(true); expect(h.document.body.textContent).toContain("保存未完成"); h.dispose();
+});
+test("binding editor uses the visible-KB picker and keeps the Agent PATCH payload an array of refs", async () => {
+  const visible = { kbs: [
+    { ref: "kb1", source: "self", sourceId: "self", label: "self", kbId: "kb1", name: "One", queryable: true, docs: 1 },
+    { ref: "p:k/kb9", source: "provisioned", sourceId: "p:k", label: "Platform", kbId: "kb9", name: "Nine", queryable: true, docs: 2 },
+  ], sources: [] };
+  const h = await setup(async (path, options) => path === "/agents/a1" ? { agentId: "a1", revision: 10, knowloomKbs: options.body.knowloomKbs } : installationResponse(path, options), { "/knowledge/visible": visible, "/knowloom/kbs": () => { throw new Error("legacy catalog must not be needed"); } });
+  try {
+    await h.page.refresh(); await newBinding(h);
+    const boxes = h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
+    expect(boxes.map((b: TestNode) => b.value)).toEqual(["kb1", "p:k/kb9"]); expect(boxes[0]!.checked).toBe(true); expect(h.document.body.textContent).toContain("平台共享"); expect((boxes[1]!.parentNode as TestNode & { title: string }).title).toContain("共享 · Platform");
+    boxes[1]!.checked = true; boxes[1]!.dispatch("change"); expect(h.page.isDirty()).toBe(true);
+    h.button("保存绑定").click(); await flush();
+    expect(writes(h)[0]).toEqual({ path: "/agents/a1", options: { method: "PATCH", body: { expectedRevision: 9, knowloomKbs: ["kb1", "p:k/kb9"] } } });
+    expect(writes(h)[1]?.path).toBe("/installations/bind");
+  } finally { h.dispose(); }
+});
+test("the visible-KB picker also serves the detail pane's binding form", async () => {
+  const visible = { kbs: [{ ref: "kb1", source: "self", sourceId: "self", label: "self", kbId: "kb1", name: "One", queryable: true, docs: 1 }], sources: [] };
+  const h = await setup(undefined, { "/knowledge/visible": visible }); await h.page.refresh(); await pick(h);
+  const boxes = h.page.node.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
+  expect(boxes.map((b: TestNode) => b.value)).toEqual(["kb1"]); expect(boxes[0]!.checked).toBe(true); h.dispose();
+});
+test("an empty repository catalog names the registration page inside the form", async () => {
+  const h = await setup(undefined, { "/coding-workspaces": [] }); await h.page.refresh(); await bindingDrawerOpen(h);
+  expect(h.document.body.textContent).toContain("尚未登记代码仓库"); h.button("前往代码仓库").click(); await flush();
+  expect(h.navigations).toEqual(["#workspaces"]); h.dispose();
+});
+test("pinned existing revision is retained until explicit upgrade to current revision", async () => {
+  const pinned = { ...installation, agentRevisionPolicy: "pinned", pinnedAgentRevision: 2, repositoryBindings: [], codingWorkspaceId: null };
+  const h = await setup(async (path, options) => installationResponse(path, options, pinned), { "/installations": [pinned], "/coding-workspaces": [] });
+  await h.page.refresh(); await pick(h); const pin = h.byId("installation-pinnedAgentRevision"); expect(pin.value).toBe("2"); expect(pin.options.map((o: TestNode) => o.value)).toEqual(["2", "9"]);
+  h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body.pinnedAgentRevision).toBe(2);
+  await pick(h); h.input("installation-pinnedAgentRevision", "9", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)[1]?.options.body.pinnedAgentRevision).toBe(9);
+  await pick(h); h.input("installation-pinnedAgentRevision", "8", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(2); h.dispose();
+});
+for (const state of ["disabled", "missing"]) test(state + " existing grant must be explicitly removed, never preserved or silently stripped", async () => {
+  const h = await setup(undefined, { "/coding-workspaces": state === "disabled" ? [{ codingWorkspaceId: "w1", displayName: "Disabled repo", enabled: false }] : [] });
+  await h.page.refresh(); await pick(h); expect(text(h)).toContain("原授权不可用");
+  h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(0); expect(h.page.isDirty()).toBe(true);
+  expect(h.byId("installation-repository-w1").options.map((o: TestNode) => o.value)).toEqual(["unavailable", "off"]);
+  h.input("installation-repository-w1", "off", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body.repositoryBindings).toEqual([]); h.dispose();
+});
+test("new binding defaults to no repositories, follows the real schema", async () => {
+  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); await newBinding(h);
+  h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body).toEqual({ connectionId: "c2", conversationId: "g2", agentId: "a1", agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], dreamTimeOverride: null, expectedRevision: null });
   h.dispose();
 });
+test("explicit workspace access needs exactly one default; pinned revision", async () => {
+  const h = await setup(); await h.page.refresh(); await newBinding(h);
+  h.input("installation-repository-w1", "read_only", "change"); h.input("installation-repository-w2", "controlled_write", "change"); h.input("installation-agentRevisionPolicy", "pinned", "change");
+  h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(0);
+  h.input("installation-defaultRepositoryId", "w1", "change"); h.button("保存绑定").click(); await flush();
+  expect(writes(h)[0]?.options.body.repositoryBindings).toEqual([{ codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }, { codingWorkspaceId: "w2", accessMode: "controlled_write", isDefault: false }]);
+  expect(writes(h)[0]?.options.body.pinnedAgentRevision).toBe(9); expect(writes(h)[0]?.options.body).not.toHaveProperty("codingWorkspaceId"); h.dispose();
+});
+test("rebind keeps read-only permissions and uses the installation revision", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush();
+  expect(writes(h)[0]?.path).toBe("/installations/i1/rebind"); expect(writes(h)[0]?.options.body).toMatchObject({ expectedRevision: 7, repositoryBindings: [{ codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], dreamTimeOverride: "none" });
+  expect(h.document.body.textContent).toContain("绑定已保存"); h.dispose();
+});
+test("changing Agent or connection clears incompatible choices", async () => {
+  const h = await setup(); await h.page.refresh(); await newBinding(h); h.input("installation-repository-w1", "controlled_write", "change");
+  h.input("installation-agentId", "a2", "change"); expect(h.byId("installation-repository-w1").value).toBe("off");
+  h.input("installation-connectionId", "c1", "change"); expect(h.byId("installation-conversationId").value).toBe(""); expect(h.byId("installation-agentId").value).toBe(""); h.dispose();
+});
+test("a legacy repository stays one default; reading it back rebinds with its access mode", async () => {
+  const legacy = { ...installation, state: "paused", repositoryBindings: undefined };
+  const h = await setup(undefined, { "/installations": [legacy] }); await h.page.refresh(); await pick(h);
+  h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body.repositoryBindings).toEqual([{ codingWorkspaceId: "w1", accessMode: "controlled_write", isDefault: true }]); h.dispose();
+});
+test("invalid installation responses keep the draft and make no second write", async () => {
+  for (const result of [{}, { ...installation, revision: 8, installationId: "wrong" }, { ...installation, revision: 7 }]) {
+    const h = await setup(async () => Object.keys(result).length ? { ...result, dreamTimeOverride: "10:00" } : result); await h.page.refresh(); await pick(h);
+    h.input("installation-dreamTimeOverride", "10:00"); h.button("保存绑定").click(); await flush();
+    expect(h.page.isDirty()).toBe(true); expect(h.byId("installation-dreamTimeOverride").value).toBe("10:00"); expect(writes(h)).toHaveLength(1); h.dispose();
+  }
+});
 
-test("an empty workspace catalog names the registration page inside the dialog", async () => {
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? installationResponse(path, options) : path === "/installations" ? [installation] : path === "/coding-workspaces" ? [] : path === "/knowloom/kbs" ? { markdown: "", kbs: [] } : path === "/agents" ? [{ agentId: "a1", kind: "local", enabled: true, displayName: "Agent", revision: 9, knowloomKbs: [] }] : []);
-  await h.page.refresh(); h.button("绑定新会话").click(); await flush();
-  expect(h.page.node.textContent).toContain("编程工作区");
-  h.button("前往编程工作区").click(); await flush();
-  expect(h.navigations).toEqual(["#workspaces"]);
+// --- behaviour controls (reply mode, web access, task mode) ---
+test("reply mode saves through its own route and echoes the requested value", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  h.button("保存回复方式").click(); await flush(); expect(writes(h)).toHaveLength(0);
+  h.input("installation-replyMode", "adaptive", "change"); h.button("保存回复方式").click(); await flush();
+  expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/reply-mode", options: { body: { expectedRevision: 7, replyMode: "adaptive" } } }); h.dispose();
+});
+test("web access expansion asks first; closing does not", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  h.input("installation-webAccess", "on", "change"); h.button("保存网页访问").click(); await flush(); expect(writes(h)).toHaveLength(0);
+  expect(h.document.body.textContent).toContain("搜索和访问外网"); h.button("确认开启").click(); await flush();
+  expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/web-access", options: { body: { expectedRevision: 7, enabled: true } } });
   h.dispose();
+  const on = await setup(async (path, options) => installationResponse(path, options, { ...installation, webAccessEnabled: true }), { "/installations": [{ ...installation, webAccessEnabled: true }] });
+  await on.page.refresh(); await pick(on); on.input("installation-webAccess", "off", "change"); on.button("保存网页访问").click(); await flush();
+  expect(writes(on)[0]?.options.body).toEqual({ expectedRevision: 7, enabled: false }); on.dispose();
+});
+test("task mode select shows the current value and sends only the changed value to the dedicated route", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  const select = h.byId("installation-taskMode");
+  expect(select.value).toBe("conversation"); expect(select.options.map((option: TestNode) => option.textContent)).toEqual(["普通对话", "私有任务（发起人身份）"]);
+  expect(text(h)).toContain("私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
+  h.button("保存任务模式").click(); await flush(); expect(writes(h)).toHaveLength(0);
+  h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();
+  expect(writes(h)).toHaveLength(1); expect(writes(h)[0]?.path).toBe("/installations/i1/task-mode");
+  expect(writes(h)[0]?.options.body).toEqual({ expectedRevision: 7, taskMode: "private_task" }); h.dispose();
+});
+test("a task mode receipt that does not echo the requested mode is reported in Chinese", async () => {
+  const h = await setup(async (path, options) => ({ ...installationResponse(path, options), taskMode: "conversation" }));
+  await h.page.refresh(); await pick(h); h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();
+  expect(writes(h)).toHaveLength(1); expect(h.document.body.textContent).toContain("未得到匹配的状态确认"); h.dispose();
+});
+test("an action receipt that does not confirm the requested state is rejected", async () => {
+  const h = await setup(async () => ({ ...installation, revision: 8 })); await h.page.refresh(); await menu(h, KEY, "暂停");
+  expect(writes(h)).toHaveLength(1); expect(h.document.body.textContent).toContain("未得到匹配的状态确认"); expect(rowOf(h, KEY).textContent).toContain("已绑定"); h.dispose();
 });
 
-test("installation discovery is readable without opening a binding form", async () => {
-  const h = await featureHarness(modulePath, "createInstallationsPage", async path => path === "/installations" ? [installation] : path === "/conversations/discovered" ? [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "Bound group", lastSeenAt: 123 }, { provider: "feishu", connectionId: "c2", conversationId: "u1", conversationKind: "direct", displayName: "Unbound direct", lastSeenAt: 456 }, { provider: "chat", connectionId: "chat", conversationId: "chat", displayName: "Excluded chat", lastSeenAt: 789 }] : []);
-  h.context.session = { status: "ready", operator: false, user: null }; await h.page.refresh(); const text = h.page.node.textContent; for (const value of ["Bound group", "Unbound direct", "已绑定", "未绑定"]) expect(text).toContain(value); expect(text).not.toContain("Excluded chat"); expect(writes(h)).toHaveLength(0); h.dispose();
+// --- conflicts, errors, drafts ---
+test("a 409 revision conflict shows the conflict bar instead of an accept button; 载入最新 reloads and drops the draft", async () => {
+  let fail = true;
+  const h = await setup(async (path, options) => { if (fail) throw new ApiError(409, "revision_conflict", "内容已变化，请核对最新版本。"); return installationResponse(path, options); });
+  await h.page.refresh(); await pick(h);
+  h.input("installation-dreamTimeOverride", "10:30"); h.button("保存绑定").click(); await flush();
+  expect(text(h)).toContain("内容已在别处更新"); expect(h.document.body.textContent).not.toContain("接受最新状态"); expect(h.page.node.querySelectorAll(".vl-bar-warn")).toHaveLength(1);
+  expect(h.byId("installation-dreamTimeOverride").value).toBe("10:30");
+  fail = false; h.button("载入最新").click(); await flush();
+  expect(text(h)).not.toContain("内容已在别处更新"); expect(h.byId("installation-dreamTimeOverride").value).toBe(""); expect(h.page.isDirty()).toBe(false);
+  expect(h.calls.filter(c => c.path === "/installations")).toHaveLength(2); h.dispose();
 });
-test("post-save delayed installation GET owns the original save-and-switch", async () => {
-  const wait = deferred<unknown>(); let reads = 0;
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? installationResponse(path, options) : path === "/installations" ? ++reads === 2 ? wait.promise : [installation] : path === "/agents" ? [{ agentId: "a1", kind: "local", enabled: true, revision: 9, displayName: "Agent" }] : path === "/coding-workspaces" ? [{ codingWorkspaceId: "w1", enabled: true, displayName: "Repo" }] : []);
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-dreamTimeOverride", "10:00"); h.button("绑定新会话").click(); await flush(); h.button("保存并离开").click(); await flush(); expect(h.page.isBusy()).toBe(true);
-  h.button("更换绑定").click(); await flush(); wait.resolve([{ ...installation, revision: 8 }]); await flush(); expect(h.byId("installation-connectionId").value).toBe(""); h.input("installation-dreamTimeOverride", "11:00"); expect(h.page.isDirty()).toBe(true); h.dispose();
+test("查看差异 lists what changed elsewhere without reloading", async () => {
+  const h = await setup(async () => { throw new ApiError(409, "revision_conflict", "x"); }, { "/installations": () => [installation] });
+  await h.page.refresh(); await pick(h); h.input("installation-dreamTimeOverride", "10:30"); h.button("保存绑定").click(); await flush();
+  const reads = h.calls.filter(c => c.path === "/installations").length;
+  h.button("查看差异").click(); await flush();
+  expect(h.document.body.textContent).toContain("可见设置没有差异"); expect(h.calls.filter(c => c.path === "/installations")).toHaveLength(reads + 1); h.button("知道了").click(); await flush(); h.dispose();
 });
-for (const result of [{}, { ...installation, revision: 8, installationId: "wrong" }, { ...installation, revision: 8, workspaceId: undefined }, { ...installation, revision: 7 }, { ...installation, revision: 8, repositoryBindings: [{ codingWorkspaceId: "w1" }] }]) test("invalid installation response preserves nonsecret draft " + JSON.stringify(result), async () => {
-  const h = await setup(async () => Object.keys(result).length ? { ...result, dreamTimeOverride: "10:00" } : result); await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-dreamTimeOverride", "10:00"); h.button("保存绑定").click(); await flush(); expect(h.page.isDirty()).toBe(true); expect(h.byId("installation-dreamTimeOverride").value).toBe("10:00"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(1); h.dispose();
+test("an action conflict on the row menu surfaces the conflict bar in the detail", async () => {
+  const h = await setup(async () => { throw new ApiError(409, "revision_conflict", "x"); }); await h.page.refresh(); await pick(h);
+  await menu(h, KEY, "暂停"); expect(text(h)).toContain("内容已在别处更新"); h.dispose();
 });
-test("installation action receipts must confirm requested state and target", async () => {
-  const h = await setup(async () => ({ ...installation, revision: 8 })); await h.page.refresh(); h.button("暂停").click(); await flush(); expect(h.page.isDirty()).toBe(true); h.button("暂停").click(); await flush(); expect(writes(h)).toHaveLength(1); h.dispose();
+test("failures are Chinese: no request_failed, no English exception text, no absolute path", async () => {
+  const h = await setup(async () => { throw Object.assign(new Error("ENOENT /srv/voxloom/data/registry.db"), { status: 500, code: "request_failed" }); });
+  await h.page.refresh(); await menu(h, KEY, "暂停");
+  const shown = h.document.body.textContent as string;
+  expect(shown).toContain("操作失败，请重试"); expect(shown).not.toContain("request_failed"); expect(shown).not.toContain("ENOENT"); expect(shown).not.toContain("/srv/"); h.dispose();
 });
+test("a dirty binding draft asks before another session is selected, and keeps the draft when staying", async () => {
+  const other = { ...installation, installationId: "i2", conversationId: "g2b", agentId: "a2" };
+  const h = await setup(undefined, { "/installations": [installation, other], "/conversations/discovered": [{ provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing" }, { provider: "dingtalk", connectionId: "c1", conversationId: "g2b", displayName: "Second" }] });
+  await h.page.refresh(); await pick(h); h.input("installation-dreamTimeOverride", "09:00");
+  await pick(h, JSON.stringify(["c1", "g2b"])); expect(h.document.body.textContent).toContain("有未保存的更改");
+  h.button("继续编辑").click(); await flush(); expect(h.byId("installation-dreamTimeOverride").value).toBe("09:00"); expect(h.page.isDirty()).toBe(true);
+  await pick(h, JSON.stringify(["c1", "g2b"])); h.button("放弃并离开").click(); await flush();
+  expect(h.byId("installation-agentId").value).toBe("a2"); expect(h.page.isDirty()).toBe(false); h.dispose();
+});
+test("the page leave guard follows the detail draft", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h); h.input("installation-dreamTimeOverride", "09:00");
+  const leaving = h.page.beforeLeave(); await flush(); h.button("放弃并离开").click(); await flush(); expect(await leaving).toBe(true); h.dispose();
+});
+test("read-only sessions cannot write: detail actions are disabled and the bind drawer refuses", async () => {
+  const ro = await setup(); ro.context.session = { status: "ready", operator: false, user: null }; await ro.page.refresh(); await pick(ro);
+  expect(ro.button("暂停").disabled).toBe(true); expect(ro.button("保存回复方式").disabled).toBe(true);
+  ro.button("绑定新会话").click(); await flush(); expect(ro.document.body.querySelectorAll(".vl-drawer")).toHaveLength(0); expect(writes(ro)).toHaveLength(0); ro.dispose();
+});
+test("401 keeps permission drafts; a late write after disposal cannot publish", async () => {
+  const h = await setup(async () => { throw new ApiError(401, "unauthorized", "登录已失效，请重新登录。"); }); await h.page.refresh(); await pick(h);
+  h.input("installation-dreamTimeOverride", "12:00"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(true); expect(h.byId("installation-dreamTimeOverride").value).toBe("12:00"); h.dispose();
+  const wait = deferred<unknown>(); const late = await setup(() => wait.promise); await late.page.refresh(); await newBinding(late); late.button("保存绑定").click(); await flush(); late.dispose(); wait.resolve(installation); await flush();
+  expect(late.notices).toHaveLength(0); expect(late.calls.filter(c => c.path === "/installations")).toHaveLength(1);
+});
+test("an older read cannot overwrite a newer one, and a disposed page ignores its late read", async () => {
+  const wait = deferred<unknown>(); const late = await featureHarness(modulePath, "createInstallationsPage", () => wait.promise);
+  const loading = late.page.refresh(); late.dispose(); wait.resolve([]); await loading; expect(late.page.node.textContent).not.toContain("Existing");
+});
+
+// --- group knowledge, journal ---
+test("the 群知识 fold mounts the conversation knowledge for THIS session only, on first open", async () => {
+  const h = await setup(undefined, { "/installations/i1/knowledge": { installationId: "i1", staticBundles: [], dynamicCandidates: [{ candidateId: "cand1", status: "pending", kind: "lesson", title: "记住周报", content: "每周五发周报", revision: 2, sourceMessageIds: ["m1"], sourceRuntimeRunId: "run1", createdAt: 1 }] } });
+  await h.page.refresh(); await pick(h);
+  expect(h.calls.some(c => c.path.endsWith("/knowledge"))).toBe(false);
+  await openFold(h, "群知识"); await flush();
+  expect(h.calls.filter(c => c.path === "/installations/i1/knowledge")).toHaveLength(1);
+  expect(text(h)).toContain("记住周报"); expect(text(h)).toContain("动态经验"); expect(text(h)).toContain("静态副本");
+  expect(h.page.node.querySelectorAll("select").some((s: TestNode) => s.id === "knowledge-installation")).toBe(false);
+  expect(text(h)).not.toContain("实例"); h.dispose();
+});
+test("group knowledge confirmation inside the detail posts to the selected session", async () => {
+  const cand = { candidateId: "cand1", status: "pending", kind: "lesson", title: "记住周报", content: "每周五发周报", revision: 2, sourceMessageIds: ["m1"], sourceRuntimeRunId: "run1", createdAt: 1 };
+  const h = await setup(async (path, options) => path.endsWith("/confirm") ? { ...cand, status: "active", revision: 3 } : installationResponse(path, options), { "/installations/i1/knowledge": { installationId: "i1", dynamicCandidates: [cand], staticBundles: [] } });
+  await h.page.refresh(); await pick(h); await openFold(h, "群知识"); await flush();
+  h.button("确认生效 记住周报").click(); await flush(); h.button("确认操作").click(); await flush();
+  expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/knowledge/candidates/cand1/confirm", options: { body: { expectedRevision: 2 } } }); h.dispose();
+});
+test("the 自省日志 fold reads the journal lazily and shows every field", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  expect(h.calls.some(c => c.path.endsWith("/dream-journal"))).toBe(false);
+  await openFold(h, "自省日志"); await flush();
+  for (const t of ["最近梦境日", "游标消息", "游标记录时间", "消息范围", "消息数", "分段数", "沉淀知识数", "运行记录", "记录时间", "cursor-message", "all-fields"]) expect(text(h)).toContain(t);
+  expect(text(h)).not.toContain("实例"); h.dispose();
+});
+test("a failed journal read is explained in Chinese inside the fold", async () => {
+  const h = await setup(undefined, { "/installations/i1/dream-journal": () => { throw new Error("boom"); } }); await h.page.refresh(); await pick(h); await openFold(h, "自省日志"); await flush();
+  expect(text(h)).toContain("自省日志读取失败"); expect(text(h)).not.toContain("boom"); h.dispose();
+});
+
+// --- service contract ---
 test("service-contract fixture requires explicit unavailable grant removal and pin upgrade", async () => {
   const { mkdtempSync, rmSync } = await import("node:fs"), { tmpdir } = await import("node:os"), { join } = await import("node:path");
   const { AdminService } = await import("../../src/admin/admin-service.ts"), { Registry } = await import("../../src/storage/registry.ts"), { CredentialStore } = await import("../../src/secrets/credential-store.ts"), { WorkspaceManager } = await import("../../src/workspaces/workspace-manager.ts"), { resolvePaths } = await import("../../src/config/paths.ts");
@@ -209,129 +408,11 @@ test("service-contract fixture requires explicit unavailable grant removal and p
     registry.setCodingWorkspaceEnabled(workspace.codingWorkspaceId, false, workspace.revision);
     expect(() => admin.rebindInstallation({ installationId: installation.installationId, expectedRevision: installation.revision, agentId: agent.agentId, repositoryBindings: installation.repositoryBindings })).toThrow();
     h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? admin.rebindInstallation({ ...options.body, installationId: installation.installationId }) : path === "/installations" ? admin.listInstallations() : path === "/agents" ? admin.listAgents() : path === "/coding-workspaces" ? admin.listCodingWorkspaces() : admin.listDiscoveredConversations());
-    await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(0);
+    await h.page.refresh(); const key = JSON.stringify([connection.connectionId, "fixture-group"]); await pick(h, key);
+    h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(0);
     h.input("installation-repository-" + workspace.codingWorkspaceId, "off", "change"); h.button("保存绑定").click(); await flush(); expect(admin.installation(installation.installationId)).toMatchObject({ pinnedAgentRevision: 2, repositoryBindings: [] });
-    h.button("更换绑定").click(); await flush(); h.input("installation-pinnedAgentRevision", "9", "change"); h.button("保存绑定").click(); await flush(); expect(admin.installation(installation.installationId).pinnedAgentRevision).toBe(9);
+    await pick(h, key); h.input("installation-pinnedAgentRevision", "9", "change"); h.button("保存绑定").click(); await flush(); expect(admin.installation(installation.installationId).pinnedAgentRevision).toBe(9);
   } finally { h?.dispose(); workspaces.close(); registry.close(); rmSync(root, { recursive: true, force: true }); }
-});
-test("new binding defaults to no repositories, follows real schema", async () => {
-  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); await newBinding(h);
-  h.button("保存绑定").click(); await flush(); expect(writes(h)[0]?.options.body).toEqual({ connectionId: "c2", conversationId: "g2", agentId: "a1", agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [], dreamTimeOverride: null, expectedRevision: null });
-  expect(h.page.node.textContent).not.toContain("chat"); h.dispose();
-});
-test("explicit workspace access and exactly one default; pinned revision", async () => {
-  const h = await setup(); await h.page.refresh(); await newBinding(h);
-  h.input("installation-repository-w1", "read_only", "change"); h.input("installation-repository-w2", "controlled_write", "change"); h.input("installation-agentRevisionPolicy", "pinned", "change");
-  h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(0);
-  h.input("installation-defaultRepositoryId", "w1", "change"); h.button("保存绑定").click(); await flush();
-  expect(writes(h)[0]?.options.body.repositoryBindings).toEqual([{ codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }, { codingWorkspaceId: "w2", accessMode: "controlled_write", isDefault: false }]);
-  expect(writes(h)[0]?.options.body.pinnedAgentRevision).toBe(9); expect(writes(h)[0]?.options.body).not.toHaveProperty("codingWorkspaceId"); h.dispose();
-});
-test("rebind preserves read-only permissions and uses installation revision", async () => {
-  const h = await setup(); await h.page.refresh(); h.button("更换绑定").click(); await flush();
-  h.input("installation-dreamTimeOverride", "none"); h.button("保存绑定").click(); await flush();
-  expect(writes(h)[0]?.path).toBe("/installations/i1/rebind"); expect(writes(h)[0]?.options.body).toMatchObject({ expectedRevision: 7, repositoryBindings: [{ codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], dreamTimeOverride: "none" }); h.dispose();
-});
-test("changing Agent or connection clears incompatible choices", async () => {
-  const h = await setup(); await h.page.refresh(); await newBinding(h); h.input("installation-repository-w1", "controlled_write", "change");
-  h.input("installation-agentId", "a2", "change"); expect(h.byId("installation-repository-w1").value).toBe("off");
-  h.input("installation-connectionId", "c1", "change"); expect(h.byId("installation-conversationId").value).toBe(""); expect(h.byId("installation-agentId").value).toBe(""); h.dispose();
-});
-test("409 keeps draft; refresh and reselect cannot bypass explicit acceptance", async () => {
-  const h = await setup(async () => { throw { status: 409 }; }); await h.page.refresh(); h.button("更换绑定").click(); await flush();
-  h.input("installation-dreamTimeOverride", "10:30"); h.button("保存绑定").click(); await flush(); expect(h.page.isDirty()).toBe(true);
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(1); expect(h.byId("installation-dreamTimeOverride").value).toBe("10:30");
-  h.button("接受最新状态").click(); await flush(); h.button("放弃草稿并接受").click(); await flush(); expect(h.page.isDirty()).toBe(false); h.dispose();
-});
-test("pause, reply, web expansion, journal and unbind are separate actions", async () => {
-  const h = await setup(); await h.page.refresh(); h.button("暂停").click(); await flush();
-  expect(writes(h)[0]?.options.body).toEqual({ expectedRevision: 7 });
-  h.button("启用自适应回复").click(); await flush(); expect(writes(h)[1]?.options.body).toEqual({ expectedRevision: 7, replyMode: "adaptive" });
-  h.button("启用网页访问").click(); await flush(); expect(writes(h)).toHaveLength(2); h.button("确认扩大外网访问").click(); await flush(); expect(writes(h)[2]?.options.body).toEqual({ expectedRevision: 7, enabled: true });
-  h.button("自省日志").click(); await flush(); expect(h.page.node.textContent).toContain("all-fields");
-  h.button("解绑并保留历史").click(); await flush(); h.button("确认解绑").click(); await flush(); expect(writes(h)[3]?.path).toBe("/installations/i1/unbind"); h.dispose();
-});
-test("dirty discard, readonly and stale deferred leave no writes", async () => {
-  const h = await setup(); await h.page.refresh(); await newBinding(h); const leave = h.page.beforeLeave(); await flush(); h.button("放弃并离开").click(); expect(await leave).toBe(true);
-  const old = h.button("保存绑定"); h.dispose(); old.click(); await flush(); expect(writes(h)).toHaveLength(0);
-  const wait = deferred<unknown>(); const late = await featureHarness(modulePath, "createInstallationsPage", () => wait.promise); const loading = late.page.refresh(); late.dispose(); wait.resolve([]); await loading; expect(late.page.node.textContent).not.toContain("Existing");
-  const ro = await setup(); ro.context.session = { status: "ready", operator: false, user: null }; await ro.page.refresh(); expect(ro.button("暂停").disabled).toBe(true); ro.dispose();
-});
-test("journal presents all real state and record fields as readable details", async () => {
-  const h = await setup(); await h.page.refresh(); h.button("自省日志").click(); await flush();
-  for (const text of ["最近梦境日", "游标消息", "游标记录时间", "消息范围", "消息数", "分段数", "沉淀知识数", "运行记录", "记录时间", "cursor-message", "all-fields"]) expect(h.page.node.textContent).toContain(text); h.dispose();
-});
-test("legacy repository retained, one read-only default, resume and revoke actions", async () => {
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? installationResponse(path, options, { ...installation, replyMode: "adaptive", webAccessEnabled: true }) : path === "/installations" ? [{ ...installation, state: "paused", replyMode: "adaptive", webAccessEnabled: true, repositoryBindings: undefined }] : path === "/agents" ? [{ agentId: "a1", enabled: true, kind: "local", revision: 9, displayName: "Agent" }] : path === "/coding-workspaces" ? [{ codingWorkspaceId: "w1", displayName: "Workspace", enabled: true }] : []);
-  await h.page.refresh(); h.button("恢复").click(); await flush(); expect(writes(h)[0]?.path).toBe("/installations/i1/resume"); h.button("仅提及时回复").click(); await flush(); expect(writes(h)[1]?.options.body.replyMode).toBe("mention_only"); h.button("关闭网页访问").click(); await flush(); expect(writes(h)[2]?.options.body.enabled).toBe(false);
-  h.button("更换绑定").click(); await flush(); h.button("保存绑定").click(); await flush(); expect(writes(h)[3]?.options.body.repositoryBindings).toEqual([{ codingWorkspaceId: "w1", accessMode: "controlled_write", isDefault: true }]);
-  h.button("更换绑定").click(); await flush(); h.input("installation-repository-w1", "read_only", "change"); h.input("installation-defaultRepositoryId", "", "change"); h.button("保存绑定").click(); await flush(); expect(writes(h)[4]?.options.body.repositoryBindings).toEqual([{ codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }]); h.dispose();
-});
-test("dirty save completes before selection and detached save cannot post", async () => {
-  const h = await setup(); await h.page.refresh(); h.button("更换绑定").click(); await flush(); const old = h.button("保存绑定"); h.input("installation-dreamTimeOverride", "11:00"); h.button("绑定新会话").click(); await flush(); h.button("保存并离开").click(); await flush(); expect(writes(h)).toHaveLength(1); expect(h.byId("installation-connectionId").value).toBe(""); old.click(); await flush(); expect(writes(h)).toHaveLength(1); h.dispose();
-});
-test("save before pause uses the refreshed installation CAS revision", async () => {
-  let revision = 7;
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => options?.method ? { ...installationResponse(path, options), revision: ++revision } : path === "/installations" ? [{ ...installation, revision }] : path === "/agents" ? [{ agentId: "a1", kind: "local", enabled: true, revision: 9, displayName: "Agent" }] : path === "/coding-workspaces" ? [{ codingWorkspaceId: "w1", displayName: "Repo", enabled: true }] : []);
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-dreamTimeOverride", "11:00"); h.button("暂停").click(); await flush(); h.button("保存并离开").click(); await flush(); expect(writes(h)[1]?.options.body.expectedRevision).toBe(8); h.dispose();
-});
-test("an older inflight read cannot satisfy the post-conflict acceptance requirement", async () => {
-  const wait = deferred<unknown>(); let read = 0;
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
-    if (options?.method) throw { status: 409 };
-    if (path === "/installations") return ++read === 2 ? wait.promise : [installation];
-    if (path === "/agents") return [{ agentId: "a1", enabled: true, kind: "local", displayName: "Agent", revision: 9 }];
-    if (path === "/coding-workspaces") return [{ codingWorkspaceId: "w1", displayName: "Repo", enabled: true }];
-    return [];
-  });
-  await h.page.refresh(); const refresh = h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-dreamTimeOverride", "10:00"); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(1); wait.resolve([installation]); await refresh;
-  h.button("接受最新状态").click(); await flush(); expect(h.document.body.textContent).not.toContain("放弃草稿并接受"); expect(h.page.isDirty()).toBe(true); h.dispose();
-});
-test("401 keeps permission drafts; stale write after account disposal cannot publish", async () => {
-  const h = await setup(async () => { throw { status: 401 }; }); await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-dreamTimeOverride", "12:00"); h.button("保存绑定").click(); await flush(); await h.page.refresh(); h.button("保存绑定").click(); await flush(); expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(true); h.dispose();
-  const wait = deferred<unknown>(); const late = await setup(() => wait.promise); await late.page.refresh(); await newBinding(late); late.button("保存绑定").click(); await flush(); late.dispose(); wait.resolve(installation); await flush(); expect(late.notices).toHaveLength(0); expect(late.calls.filter(c => c.path === "/installations")).toHaveLength(1);
-});
-
-test("binding editor uses the visible-KB picker and keeps the Agent PATCH payload an array of refs", async () => {
-  const visible = { kbs: [
-    { ref: "kb1", source: "self", sourceId: "self", label: "self", kbId: "kb1", name: "One", queryable: true, docs: 1 },
-    { ref: "p:k/kb9", source: "provisioned", sourceId: "p:k", label: "Platform", kbId: "kb9", name: "Nine", queryable: true, docs: 2 },
-  ], sources: [] };
-  const h = await featureHarness(modulePath, "createInstallationsPage", async (path, options) => {
-    if (path === "/knowledge/visible") return visible;
-    if (path === "/knowloom/kbs") throw new Error("legacy catalog must not be needed");
-    if (path === "/agents/a1") return { agentId: "a1", revision: 10, knowloomKbs: options.body.knowloomKbs };
-    if (options?.method) return installationResponse(path, options);
-    if (path === "/installations") return [installation];
-    if (path === "/conversations/discovered") return [{ provider: "feishu", connectionId: "c2", conversationId: "g2", displayName: "New" }];
-    if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: ["kb1"] }];
-    if (path === "/coding-workspaces") return [];
-    return [];
-  });
-  try {
-    await h.page.refresh(); await newBinding(h);
-    const boxes = h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
-    expect(boxes.map((b: TestNode) => b.value)).toEqual(["kb1", "p:k/kb9"]); expect(boxes[0]!.checked).toBe(true); expect(h.page.node.textContent).toContain("平台共享"); expect((boxes[1]!.parentNode as TestNode & { title: string }).title).toContain("共享 · Platform");
-    boxes[1]!.checked = true; boxes[1]!.dispatch("change"); expect(h.page.isDirty()).toBe(true);
-    h.button("保存绑定").click(); await flush();
-    expect(writes(h)[0]).toEqual({ path: "/agents/a1", options: { method: "PATCH", body: { expectedRevision: 9, knowloomKbs: ["kb1", "p:k/kb9"] } } });
-    expect(writes(h)[1]?.path).toBe("/installations/bind");
-  } finally { h.dispose(); }
-});
-test("task mode select shows the current value and sends only the changed value to the dedicated route", async () => {
-  const h = await setup(); await h.page.refresh(); h.button("更换绑定").click(); await flush();
-  const select = h.byId("installation-taskMode");
-  expect(select.value).toBe("conversation"); expect(select.options.map(option => option.textContent)).toEqual(["普通对话", "私有任务（发起人身份）"]);
-  expect(h.page.node.textContent).toContain("私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
-  h.button("保存任务模式").click(); await flush(); expect(writes(h)).toHaveLength(0);
-  h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();
-  expect(writes(h)).toHaveLength(1); expect(writes(h)[0]?.path).toBe("/installations/i1/task-mode");
-  expect(writes(h)[0]?.options.body).toEqual({ expectedRevision: 7, taskMode: "private_task" }); h.dispose();
-});
-test("task mode receipt must echo the requested mode", async () => {
-  const h = await setup(async (path, options) => ({ ...installationResponse(path, options), taskMode: "conversation" }));
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); h.input("installation-taskMode", "private_task", "change"); h.button("保存任务模式").click(); await flush();
-  expect(writes(h)).toHaveLength(1); expect(h.page.isDirty()).toBe(true); h.dispose();
 });
 
 // Group sharing section: modes, source account, MCP read/write tools, account plugins.
@@ -357,7 +438,7 @@ async function sharedSetup(opts: { kind?: string; shared?: any[]; mode?: string;
     return [];
   });
 }
-async function openEditor(h: Awaited<ReturnType<typeof sharedSetup>>) { await h.page.refresh(); h.button("更换绑定").click(); await flush(); }
+async function openEditor(h: Awaited<ReturnType<typeof sharedSetup>>) { await h.page.refresh(); await pick(h); await openFold(h, "群共享"); }
 const put = (h: Awaited<ReturnType<typeof sharedSetup>>) => h.calls.filter(c => c.options?.method === "PUT");
 async function addQuotes(h: Awaited<ReturnType<typeof sharedSetup>>, ...names: string[]) {
   h.button("添加服务").click(); await flush();

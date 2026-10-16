@@ -1,0 +1,165 @@
+import type { FeatureContext } from "../types.ts";
+import { createConversationKnowledge } from "../knowledge/index.ts";
+import { button, el, field, note, select } from "../../ui/dom.ts";
+import { foldSection, statusBadge } from "../../ui/index.ts";
+import { createBindingForm, type BindingData } from "./binding.ts";
+import { explain } from "./messages.ts";
+import { parseSharedMcp, repositories, type Conversation, type Installation } from "./model.ts";
+import { createSharedMcpSection, sharedMcpApplies } from "./shared-mcp.ts";
+import { createSharedSkillsSection } from "./shared-skills.ts";
+import { dreamJournal, type DreamJournal } from "./view.ts";
+
+export type SessionAction = "pause" | "resume" | "unbind" | "reply-mode" | "web-access" | "task-mode";
+export type FoldName = "binding" | "repos" | "knowledge" | "sharing" | "journal";
+
+export const STATE_TEXT: Record<Installation["state"], string> = { active: "已绑定", paused: "已暂停", unbound_retained: "已解绑保留" };
+export const stateKind = (state: Installation["state"]) => state === "active" ? "ok" as const : state === "paused" ? "warn" as const : "neutral" as const;
+
+export interface SessionRow { key: string; connectionId: string; conversationId: string; provider: string; name: string; item?: Installation | undefined; conversation?: Conversation | undefined }
+
+export interface DetailOptions {
+  ctx: FeatureContext; row: SessionRow; data: () => BindingData; alive: () => boolean; writable: () => boolean; operator: boolean;
+  agentName: (agentId: string) => string; channelLabel: (row: SessionRow) => string;
+  /** The conflict bar (or nothing) the page keeps at the top of the pane. */
+  conflict: HTMLElement | null;
+  openFolds: ReadonlyMap<FoldName, boolean>; onFold: (name: FoldName, open: boolean) => void;
+  act: (kind: SessionAction, value?: string) => void;
+  bind: () => void;
+  onBindingConflict: () => void;
+  /** The binding or a sharing setting was saved; the page reloads and repaints. */
+  onChanged: (message: string) => void | Promise<void>;
+  onPartial: (text: string) => void;
+}
+
+const MODE_TEXT = { mention_only: "仅提及时回复", adaptive: "自适应回复" } as const;
+const TASK_TEXT = { conversation: "普通对话", private_task: "私有任务（发起人身份）" } as const;
+
+/** The detail pane of one session (spec 6.8): foldSections for 绑定, 代码仓库, 群知识, 群共享 and 自省日志. */
+export function buildSessionDetail(o: DetailOptions) {
+  const { row, ctx } = o, item = row.item;
+  const root = el("div", "vc-detail");
+  let form: ReturnType<typeof createBindingForm> | null = null;
+  let knowledge: ReturnType<typeof createConversationKnowledge> | null = null;
+  let disposed = false;
+  const alive = () => !disposed && o.alive();
+
+  const head = el("div", "vc-detail-head"), titles = el("div", "vc-detail-titles");
+  titles.append(el("h2", "", row.name), el("p", "vl-page-subtitle", o.channelLabel(row)));
+  const badges = el("div", "vc-detail-badges");
+  badges.append(item ? statusBadge(stateKind(item.state), STATE_TEXT[item.state]) : statusBadge("warn", "待绑定"));
+  if (item && item.state !== "unbound_retained" && !row.conversation) badges.append(statusBadge("neutral", "未发现"));
+  const actions = el("div", "vc-detail-actions");
+  const mutate = (label: string, run: () => void, className = "button small", off = false) => { const b = button(label, run, className); b.disabled = off || !o.writable(); return b; };
+  if (item && item.state === "active") actions.append(mutate("暂停", () => o.act("pause")));
+  if (item && item.state === "paused") actions.append(mutate("恢复", () => o.act("resume")));
+  if (item && item.state !== "unbound_retained") actions.append(mutate("解绑", () => o.act("unbind"), "button small danger"));
+  if (!item) actions.append(mutate("绑定", o.bind, "button small primary"));
+  head.append(titles, badges, actions);
+  root.append(head);
+  // The slot lets a conflict surface without rebuilding the pane, so an unsaved draft survives it.
+  const conflictSlot = el("div", "vc-conflict-slot");
+  if (o.conflict) conflictSlot.append(o.conflict);
+  root.append(conflictSlot);
+  const setConflict = (bar: HTMLElement | null) => { conflictSlot.replaceChildren(...(bar ? [bar] : [])); };
+
+  if (!item) {
+    root.append(note("这个会话已被发现，但还没有绑定 Agent。绑定后，会话里的消息由所选 Agent 回复。"));
+    return { el: root, setConflict, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
+  }
+  if (item.state === "unbound_retained") root.append(note("该会话已解绑：历史与知识保留，但不再接收新消息。可在下方重新绑定 Agent。"));
+
+  const folds = new Map<FoldName, ReturnType<typeof foldSection>>();
+  const lazy = new Map<FoldName, () => void>(), mounted = new Set<FoldName>();
+  function fold(name: FoldName, title: string, summary: () => string, open: boolean, mount?: () => void) {
+    const f = foldSection({ title, summary, open: o.openFolds.get(name) ?? open });
+    folds.set(name, f);
+    if (mount) lazy.set(name, mount);
+    f.el.querySelector(".vl-fold-head")?.addEventListener("click", () => { o.onFold(name, f.isOpen()); if (f.isOpen()) ensure(name); });
+    root.append(f.el);
+    return f;
+  }
+  function ensure(name: FoldName) { if (!mounted.has(name) && alive()) { mounted.add(name); lazy.get(name)?.(); } }
+
+  // --- 绑定 -----------------------------------------------------------------------------------------------------
+  const agentSummary = () => `${o.agentName(item.agentId)} · ${item.agentRevisionPolicy === "pinned" ? "固定修订 " + item.pinnedAgentRevision : "跟随最新"}`;
+  const binding = fold("binding", "绑定", agentSummary, true, () => {
+    form = createBindingForm({ ctx, data: o.data, alive, writable: o.writable, item, onConflict: o.onBindingConflict, onPartial: o.onPartial, onSaved: () => o.onChanged("绑定已保存。") });
+    formSlot.append(form.node);
+  });
+  const formSlot = el("div", "vc-form-slot");
+  binding.body.append(formSlot, behaviorBlock());
+  function behaviorBlock(): HTMLElement {
+    const box = el("div", "vc-behavior");
+    if (item!.state === "unbound_retained") return box;
+    const line = (label: string, control: HTMLSelectElement, save: string, run: () => void, hint = "") => {
+      const r = el("div", "vc-behavior-row"); r.append(field(label, control, hint));
+      const b = button(save, run, "button small"); b.disabled = !o.writable(); r.append(b); box.append(r);
+    };
+    const reply = select("installation-replyMode", Object.entries(MODE_TEXT), item!.replyMode);
+    line("回复方式", reply, "保存回复方式", () => { if (reply.value !== item!.replyMode) o.act("reply-mode", reply.value); });
+    const web = select("installation-webAccess", [["off", "关闭"], ["on", "开启"]], item!.webAccessEnabled ? "on" : "off");
+    line("网页访问", web, "保存网页访问", () => { if ((web.value === "on") !== item!.webAccessEnabled) o.act("web-access", web.value); }, "开启后，该会话的 Agent 可以搜索和访问外网，查询内容可能发送至外部服务。");
+    const task = select("installation-taskMode", Object.entries(TASK_TEXT), item!.taskMode);
+    line("任务模式", task, "保存任务模式", () => { if (task.value !== item!.taskMode) o.act("task-mode", task.value); }, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
+    return box;
+  }
+
+  // --- 代码仓库 -------------------------------------------------------------------------------------------------
+  const repos = repositories(item);
+  const spaceName = (id: string) => o.data().workspaces.find(w => w.codingWorkspaceId === id)?.displayName ?? "原仓库（不可用）";
+  const reposFold = fold("repos", "代码仓库", () => repos.length ? `${repos.length} 个仓库` : "未授权", false);
+  if (!repos.length) reposFold.body.append(note("没有授权任何代码仓库；仓库权限默认不授权，仅显式选择后生效。"));
+  for (const r of repos) {
+    const line = el("div", "vc-repo-line");
+    line.append(el("strong", "", spaceName(r.codingWorkspaceId)), el("span", "muted", r.accessMode === "read_only" ? "只读" : "受控写入"));
+    if (r.isDefault && repos.length > 1) line.append(statusBadge("neutral", "默认"));
+    reposFold.body.append(line);
+  }
+  reposFold.body.append(button("修改仓库授权", () => { binding.toggle(true); o.onFold("binding", true); ensure("binding"); binding.el.scrollIntoView?.({ block: "start" }); }, "button small"));
+
+  // --- 群知识 ---------------------------------------------------------------------------------------------------
+  const knowledgeFold = fold("knowledge", "群知识", () => "动态经验 · 静态知识", false, () => {
+    knowledge = createConversationKnowledge(ctx, { installationId: item.installationId, conversationId: row.name, state: item.state });
+    knowledgeFold.body.append(knowledge.node);
+    void knowledge.refresh();
+  });
+
+  // --- 群共享 ---------------------------------------------------------------------------------------------------
+  const sharedMode = item.groupShareMode ?? (parseSharedMcp(item.sharedMcp).length ? "mcp" : "none");
+  if (sharedMcpApplies(item, row.conversation)) {
+    const sharing = fold("sharing", "群共享", () => ({ none: "未共享", mcp: "选定 MCP 能力", account: "账号能力" })[sharedMode] ?? "未共享", sharedMode !== "none", () => {
+      const options = { item, conversation: row.conversation, request: (path: string, init?: { method: string; body?: unknown }) => ctx.request(path, init as never), writable: o.writable, isCurrent: alive };
+      const mcp = createSharedMcpSection({ ...options, onSaved: async (_s, kind) => { await o.onChanged(kind === "mode" ? "群共享方式已保存。" : "群共享设置已保存。"); } });
+      if (mcp) sharing.body.append(mcp);
+      const skills = createSharedSkillsSection({ ...options, operator: o.operator });
+      if (skills) sharing.body.append(skills);
+    });
+  }
+
+  // --- 自省日志 -------------------------------------------------------------------------------------------------
+  const journalFold = fold("journal", "自省日志", () => "", false, () => {
+    journalFold.body.append(note("正在读取…"));
+    void (async () => {
+      try {
+        const data = await ctx.request("/installations/" + encodeURIComponent(item.installationId) + "/dream-journal") as DreamJournal;
+        if (alive()) journalFold.body.replaceChildren(dreamJournal(data));
+      } catch (error) { if (alive()) journalFold.body.replaceChildren(note("自省日志读取失败：" + explain(error))); }
+    })();
+  });
+
+  for (const [name, f] of folds) if (f.isOpen()) ensure(name);
+
+  return {
+    el: root, setConflict,
+    isDirty: () => !!form?.form.isDirty() || !!knowledge?.isDirty(),
+    isBusy: () => !!form?.form.isBusy() || !!knowledge?.isBusy(),
+    async confirmLeave(): Promise<boolean> {
+      if (form && !(await form.form.beforeLeave())) return false;
+      if (knowledge && !(await knowledge.beforeLeave())) return false;
+      return true;
+    },
+    /** Expand a fold from outside (the 编辑 row action). */
+    reveal(name: FoldName) { const f = folds.get(name); if (f) { f.toggle(true); o.onFold(name, true); ensure(name); } },
+    dispose() { disposed = true; form?.dispose(); knowledge?.dispose(); form = null; knowledge = null; root.replaceChildren(); },
+  };
+}

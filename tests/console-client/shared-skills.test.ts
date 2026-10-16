@@ -18,7 +18,12 @@ async function open(opts: Opts = {}) {
     if (path === "/agents") return [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: [] }];
     return [];
   }, opts.operator ?? true);
-  await h.page.refresh(); h.button("更换绑定").click(); await flush(); await flush(); return h;
+  await h.page.refresh();
+  (h.page.node.querySelectorAll("tr") as any[]).find(r => r.dataset.rowId === JSON.stringify(["c1", "g1"]))!.click(); await flush();
+  // The sharing section lives in the 群共享 fold of the session detail.
+  const head = (h.page.node.querySelectorAll(".vl-fold-head") as any[]).find(n => n.textContent.includes("群共享"));
+  if (head && !head.parentNode.className.includes("open")) { head.click(); await flush(); await flush(); }
+  return h;
 }
 const apiError = (code: string, extra: Record<string, unknown> = {}, status = 409) => Object.assign(new Error(code), { status, code, extra });
 const tick = (h: Awaited<ReturnType<typeof open>>, id: string, on = true) => { const box = h.byId(id); box.checked = on; box.dispatch("change"); };

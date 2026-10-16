@@ -10,7 +10,7 @@ const mappings = [
   ["routines", "tasks/routines", "会话推送计划"], ["announcements", "tasks/announcements", "主动广播"],
   ["workAccounts", "personal/accounts", "工作帐号"], ["personalMcp", "personal/mcp", "MCP"], ["skillLibrary", "personal/skills", "Skill"],
   ["library", "personal/libraries", "知识库"], ["workspaces", "personal/repositories", "代码仓库"], ["targets", "personal/machines", "执行机器"],
-  ["installations", "channels/sessions", "会话"], ["connections", "channels/connections", "入站连接"], ["robots", "channels/robots", "推送机器人"], ["knowledge", "channels/knowledge", "群知识"],
+  ["installations", "channels/sessions", "会话"], ["connections", "channels/connections", "入站连接"], ["robots", "channels/robots", "推送机器人"],
   ["capabilityShares", "shares/groups", "共享给群"], ["settings", "settings/models", "设置"],
   ["accounts", "platform/accounts", "帐号管理"], ["groups", "platform/user-groups", "用户组"], ["provisions", "platform/shared-resources", "共享资源"],
 ] as const;
@@ -28,7 +28,7 @@ const aliasMatrix = [
   ["#resources/connections", "#channels/connections", "connections", "会话与渠道 / 入站连接"], ["#connections", "#channels/connections", "connections", "会话与渠道 / 入站连接"],
   ["#resources/destinations", "#channels/sessions", "installations", "会话与渠道 / 会话"], ["#installations", "#channels/sessions", "installations", "会话与渠道 / 会话"],
   ["#personal/delivery-robots", "#channels/robots", "robots", "会话与渠道 / 推送机器人"], ["#resources/delivery-robots", "#channels/robots", "robots", "会话与渠道 / 推送机器人"], ["#robots", "#channels/robots", "robots", "会话与渠道 / 推送机器人"],
-  ["#resources/conversation-knowledge", "#channels/knowledge", "knowledge", "会话与渠道 / 群知识"], ["#channels/sessions?knowledge=1", "#channels/knowledge", "knowledge", "会话与渠道 / 群知识"], ["#knowledge", "#channels/knowledge", "knowledge", "会话与渠道 / 群知识"],
+  ["#resources/conversation-knowledge", "#channels/sessions", "installations", "会话与渠道 / 会话"], ["#channels/sessions?knowledge=1", "#channels/sessions", "installations", "会话与渠道 / 会话"], ["#channels/knowledge", "#channels/sessions", "installations", "会话与渠道 / 会话"], ["#knowledge", "#channels/sessions", "installations", "会话与渠道 / 会话"],
   ["#personal/capability-shares", "#shares", "capabilityShares", "共享给群"], ["#capabilityShares", "#shares", "capabilityShares", "共享给群"],
   ["#resources/models", "#settings", "settings", "设置"], ["#settings", "#settings", "settings", "设置"],
   ["#routines", "#tasks/schedules", "personalSchedules", "我的任务 / 定时任务"], ["#tasks/schedules", "#tasks/schedules", "personalSchedules", "我的任务 / 定时任务"],
@@ -61,7 +61,7 @@ describe("pure route contract", () => {
     // At most six tabs per row, exact labels for the visible ones.
     for (const group of Object.values(workspaceRoutes)) expect(group.views.filter(child => !("hidden" in child)).length).toBeLessThanOrEqual(6);
     expect(workspaceRoutes.personal.views.map(child => child.label)).toEqual(["工作帐号", "MCP", "Skill", "知识库", "代码仓库", "执行机器"]);
-    expect(workspaceRoutes.channels.views.map(child => child.label)).toEqual(["会话", "入站连接", "推送机器人", "群知识"]);
+    expect(workspaceRoutes.channels.views.map(child => child.label)).toEqual(["会话", "入站连接", "推送机器人"]);
     expect(workspaceRoutes.tasks.views.filter(child => !("hidden" in child)).map(child => child.label)).toEqual(["任务", "定时任务"]);
     for (const [key, target] of mappings) {
       const [root, view] = target.split("/");
@@ -90,6 +90,30 @@ describe("pure route contract", () => {
     // Retired task views keep working as deep links without a tab.
     for (const [old, target] of [["#overview", "#tasks/overview"], ["#ops", "#tasks/boards"], ["#runs", "#tasks/history"], ["#telemetry", "#tasks/diagnostics"], ["#announcements", "#tasks/announcements"]] as const) expect(canonicalHash(old, "participant")).toBe(target);
     for (const [old, target] of [["#accounts", "#platform/accounts"], ["#groups", "#platform/user-groups"], ["#provisions", "#platform/shared-resources"]] as const) expect(canonicalHash(old, "participant")).toBe(target);
+  });
+  test("#channels/sessions?agent= survives routing and the old spellings map onto it; knowledge folds into sessions", () => {
+    const route = { page: "feature", root: "channels", view: "sessions", key: "installations", agent: "a b" } as const;
+    const hash = "#channels/sessions?agent=a%20b";
+    expect(parseRoute(hash, "participant")).toEqual(route);
+    expect(routeHash(route, "participant")).toBe(hash);
+    expect(canonicalHash(hash, "participant")).toBe(hash); expect(canonicalHash(canonicalHash(hash, "participant"), "participant")).toBe(hash);
+    for (const old of ["#installations?agent=x", "#resources/destinations?agent=x", "#channels/sessions?agent=x"]) {
+      expect(parseRoute(old, "participant")).toEqual({ page: "feature", root: "channels", view: "sessions", key: "installations", agent: "x" });
+      expect(canonicalHash(old, "participant")).toBe("#channels/sessions?agent=x");
+    }
+    expect(parseRoute("#channels/sessions", "participant")).not.toHaveProperty("agent");
+    expect(parseRoute("#channels/sessions?agent=", "participant")).not.toHaveProperty("agent");
+    expect(parseRoute("#channels/sessions?agent=%2F", "participant")).toEqual({ page: "not-found" });
+    expect(canonicalHash("#channels/sessions?agent=", "participant")).toBe("#channels/sessions");
+    expect(parseRoute("#channels/sessions?agent=%FF", "participant")).toEqual({ page: "not-found" });
+    for (const old of ["#channels/knowledge", "#resources/conversation-knowledge", "#knowledge", "#channels/sessions?knowledge=1"]) expect(canonicalHash(old, "participant")).toBe("#channels/sessions");
+    expect(workspaceRoutes.channels.views.map(child => child.view as string).includes("knowledge")).toBe(false);
+  });
+  test("operator: ?agent= is stripped and lands on 会话管理 (#rooms)", () => {
+    for (const old of ["#installations?agent=x", "#resources/destinations?agent=x", "#channels/sessions?agent=x"]) {
+      expect(parseRoute(old, "operator")).toMatchObject({ page: "feature", root: "rooms", view: "manage" });
+      expect(canonicalHash(old, "operator")).toBe("#rooms");
+    }
   });
   test("Agent roots, new and encoded deep links remain identifiers, not permissions", () => {
     for (const hash of ["", "#", "#agents"]) expect(parseRoute(hash)).toEqual({ page: "list", selected: null });

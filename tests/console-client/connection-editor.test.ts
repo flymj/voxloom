@@ -74,16 +74,17 @@ test("Resources clean workbench create survives refresh but checks newly loaded 
   expect(h.calls.filter(call => call.path === "/channels" && !call.options?.method)).toHaveLength(2);
   h.input("connection-displayName", "Duplicate"); h.button("保存连接").click(); await flush();
   expect(writes(h)).toHaveLength(0);
-  expect(h.page.node.textContent).toContain("工作台为单例，已有连接请使用设置。");
+  expect(h.document.body.textContent).toContain("工作台为单例，已有连接请使用设置。");
   expect(name.value).toBe("Duplicate"); expect(h.page.isDirty()).toBe(true);
   h.dispose();
 });
 
 test("Resources configure delegates to the extracted definition and retains its own epoch-fenced writer", async () => {
   const source = await Bun.file(client + "/features/connections/index.ts").text();
-  expect(source).toContain("mount(connectionEditorDefinition(");
+  expect(source).toContain("connectionEditorDefinition(");
   expect(source).not.toContain("fields: connectionFields(provider");
-  expect(source).toContain("write(path, body, method, e, parse)");
+  expect(source).toContain("write(path, method, body, parse, c)");
+  expect(source).not.toContain("接受最新状态");
 });
 
 type Harness = Awaited<ReturnType<typeof featureHarness>>;
@@ -112,7 +113,9 @@ for (const provider of ["dingtalk", "feishu", "workbench", "pzone"]) for (const 
   const request = async (path: string, options?: any) => options?.method ? receipt(provider, options.body) : path === "/channels" && editing ? [channel(provider)] : [];
   const page = await featureHarness(pagePath, "createConnectionsPage", request);
   const contextual = await setupContext({ provider, ...(editing ? { connectionId: "c1" } : {}) }, request);
-  await page.page.refresh(); page.button(editing ? "设置" : "接入连接").click(); await flush();
+  await page.page.refresh();
+  if (editing) (page.page.node.querySelectorAll("tr") as any[]).find(r => r.dataset.rowId === "c1")!.click(); else page.button("接入连接").click();
+  await flush();
   if (!editing) page.input("connection-provider", provider, "change");
   await contextual.page.refresh();
   expect(fields(contextual)).toEqual(fields(page));

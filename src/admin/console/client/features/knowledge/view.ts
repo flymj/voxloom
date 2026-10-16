@@ -6,22 +6,29 @@ import { isConflict, parseBundle, parseCandidate, parseInstallations, parseKbs, 
 
 type Form = ReturnType<typeof createFeatureForm>;
 type Conflict = { scope: string; kind: "candidate" | "bundle"; id: string; latest: Candidate | Bundle | null };
-export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
-  const node = el("section", "feature-page"), header = el("header", "page-head"), catalog = el("section", "panel"), privateSection = el("section", "panel");
+/** One conversation, already chosen: the 群知识 section inside the session detail (spec 6.9). */
+export interface ConversationScope { installationId: string; conversationId: string; state: Installation["state"] }
+export function createKnowledgePage(ctx: FeatureContext): FeaturePage { return buildKnowledge(ctx); }
+/** Dynamic memory and static knowledge of ONE conversation: the same records, actions and conflict handling as the
+ * standalone page, with the target fixed. `conversationId` is shown as the target name, so callers pass the display name. */
+export function createConversationKnowledge(ctx: FeatureContext, scope: ConversationScope): FeaturePage { return buildKnowledge(ctx, scope); }
+function buildKnowledge(ctx: FeatureContext, scope?: ConversationScope): FeaturePage {
+  const node = el("section", scope ? "vc-knowledge" : "feature-page"), header = el("header", "page-head"), catalog = el("section", "panel"), privateSection = el("section", "panel");
   node.dataset.design = "v2";
   const catalogMessage = status(), directory = el("div", "object-list"), releases = el("div");
   const selectorHost = el("div"), privateMessage = status(), records = el("div", "object-list"), editorHost = el("div"), conflictsHost = el("div");
   const catalogTitle = el("div", "panel-title"); catalogTitle.append(el("h2", "", "账号可见 KnowLoom 知识资源"));
   catalog.append(catalogTitle, note("目录与发布版本。此处不会自动为 Agent 绑定知识库。"), catalogMessage, directory, releases);
-  const privateTitle = el("div", "panel-title"); privateTitle.append(el("h2", "", "会话实例知识：动态经验与静态副本"));
-  privateSection.append(privateTitle, note("请显式选择目标实例；知识不会在实例间共享。"), selectorHost, privateMessage, records, conflictsHost, editorHost);
+  const privateTitle = el("div", "panel-title"); privateTitle.append(el("h2", "", "会话知识：动态经验与静态副本"));
+  if (scope) privateSection.append(privateMessage, records, conflictsHost, editorHost);
+  else privateSection.append(privateTitle, note("请显式选择目标会话；知识不会在会话间共享。"), selectorHost, privateMessage, records, conflictsHost, editorHost);
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "知识"));
-  titleWrap.append(titleLine, note("账号可见的 KnowLoom 资源目录；发布导入与实例知识均需显式选择目标。"));
+  titleWrap.append(titleLine, note("账号可见的 KnowLoom 资源目录；发布导入与会话知识均需显式选择目标。"));
   header.append(titleWrap);
-  node.append(header, catalog, privateSection);
+  if (scope) { privateSection.className = "vc-knowledge-body"; node.append(privateSection); } else node.append(header, catalog, privateSection);
   let disposed = false, catalogEpoch = 0, scopeEpoch = 0, releaseEpoch = 0, renderEpoch = 0, selecting = 0, busy = false;
-  let kbs: Kb[] = [], installations: Installation[] = [], selected = "", data: Knowledge | null = null, releaseDir = "", releaseLabel = "";
+  let kbs: Kb[] = [], installations: Installation[] = scope ? [{ installationId: scope.installationId, conversationId: scope.conversationId, state: scope.state }] : [], selected = scope?.installationId ?? "", data: Knowledge | null = null, releaseDir = "", releaseLabel = "";
   let editor: Form | null = null, editing: Candidate | null = null;
   const conflicts = new Map<string, Conflict>();
   const current = () => !disposed && ctx.isCurrent() && node.isConnected;
@@ -61,13 +68,13 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
       if (!items.length) { releases.append(note("此知识库尚无可导入发布。")); return; }
       const control = select("knowledge-release", [["", "请选择发布版本"], ...items.map(item => [item.releaseDir, item.buildId + " · " + item.createdAt] as [string, string])], "");
       control.addEventListener("change", () => { if (!current() || token !== releaseEpoch) return; releaseDir = items.find(item => item.releaseDir === control.value)?.releaseDir ?? ""; releaseLabel = kb.name; });
-      releases.append(field("已构建的不可变发布", control, "选择发布后，还需选择目标会话实例并确认导入。不是 ZIP 上传。"));
+      releases.append(field("已构建的不可变发布", control, "选择发布后，还需选择目标会话并确认导入。不是 ZIP 上传。"));
     } catch { if (current() && token === releaseEpoch) releases.append(note("发布版本读取失败，状态未知。")); }
   }
   function renderSelector() {
     clear(selectorHost); const token = catalogEpoch;
-    const selector = select("knowledge-installation", [["", "请选择会话实例"], ...installations.map(item => [item.installationId, item.conversationId + " · " + item.state] as [string, string])], selected);
-    selector.addEventListener("change", () => { if (current() && token === catalogEpoch) void selectScope(selector.value, selector); }); selectorHost.append(field("目标会话实例", selector));
+    const selector = select("knowledge-installation", [["", "请选择会话"], ...installations.map(item => [item.installationId, item.conversationId + " · " + item.state] as [string, string])], selected);
+    selector.addEventListener("change", () => { if (current() && token === catalogEpoch) void selectScope(selector.value, selector); }); selectorHost.append(field("目标会话", selector));
   }
   async function selectScope(id: string, selector: HTMLSelectElement) {
     if (!current() || busy || editor?.isBusy()) { selector.value = selected; return; }
@@ -76,13 +83,13 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
     if (!current() || change !== selecting) return;
     clearEditor(); scopeEpoch++; renderEpoch++; selected = installations.some(item => item.installationId === id) ? id : ""; data = null; clear(records); clear(conflictsHost);
     for (const conflict of conflicts.values()) conflict.latest = null;
-    privateMessage.textContent = selected ? "正在读取实例知识…" : "请选择会话实例。"; await loadScope();
+    privateMessage.textContent = selected ? "正在读取会话知识…" : "请选择会话。"; await loadScope();
   }
   async function loadScope() {
     if (!current() || !selected) return;
     const token = ++scopeEpoch, id = selected; data = null; clear(records); renderEpoch++;
-    try { ctx.guard(); const loaded = parseKnowledge(await ctx.request(path(id)), id); if (!scopeCurrent(token, id)) return; data = loaded; privateMessage.textContent = active() ? "仅 pending 候选可修改；确认后立即对本实例生效。" : "实例未启用：只读，不允许导入、停用或修改。"; renderRecords(); showConflicts(); }
-    catch { if (scopeCurrent(token, id)) privateMessage.textContent = "实例知识读取失败，当前状态未知。"; }
+    try { ctx.guard(); const loaded = parseKnowledge(await ctx.request(path(id)), id); if (!scopeCurrent(token, id)) return; data = loaded; privateMessage.textContent = active() ? "仅待确认的候选可修改；确认后立即对本会话生效。" : "会话未启用：只读，不允许导入、停用或修改。"; renderRecords(); showConflicts(); }
+    catch { if (scopeCurrent(token, id)) privateMessage.textContent = "会话知识读取失败，当前状态未知。"; }
   }
   function renderRecords() {
     const stamp = ++renderEpoch; clear(records); if (!data) return;
@@ -113,7 +120,7 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
   async function openCandidate(item: Candidate) {
     const token = scopeEpoch; if (!await canOpen() || !scopeCurrent(token)) return; clearEditor(); editing = item;
     editor = createFeatureForm(scoped(() => scopeCurrent(token)), { id: "knowledge-candidate", title: "编辑候选 · " + target(), saveLabel: "保存候选", fields: [ { key: "title", label: "标题", required: true }, { key: "content", label: "完整内容", kind: "textarea", required: true } ], initial: { title: item.title, content: item.content },
-    validate(values) { if (conflicts.has(conflictKey("candidate", item.candidateId))) return "请先读取并明确接受最新版本；草稿已保留。"; if (!active() || editing?.status !== "pending") return "仅启用实例的 pending 候选可编辑。"; return String(values.title).trim().length > 120 || String(values.content).trim().length > 64000 ? "标题最多 120 字符，内容最多 64000 字符。" : null; },
+    validate(values) { if (conflicts.has(conflictKey("candidate", item.candidateId))) return "请先读取并明确接受最新版本；草稿已保留。"; if (!active() || editing?.status !== "pending") return "仅已启用会话中待确认的候选可编辑。"; return String(values.title).trim().length > 120 || String(values.content).trim().length > 64000 ? "标题最多 120 字符，内容最多 64000 字符。" : null; },
     async submit(values, context) {
       try { const result = parseCandidate(await context.request(path() + "/candidates/" + encodeURIComponent(item.candidateId), { method: "PATCH", body: { expectedRevision: editing!.revision, title: String(values.title).trim(), content: String(values.content).trim() } })); if (result.candidateId !== item.candidateId) throw error(); }
       catch (cause) { if (scopeCurrent(token) && isConflict(cause)) markConflict("candidate", item.candidateId); throw error(isConflict(cause) ? "版本冲突；草稿已保留，请读取并接受最新版本。" : undefined); }
@@ -143,7 +150,7 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
   }
   async function readLatest(conflict: Conflict, token: number) {
     if (!scopeCurrent(token) || busy) return; busy = true;
-    try { ctx.guard(); const [raw, scopes] = await Promise.all([ctx.request(path()), ctx.request("/installations")]); if (!scopeCurrent(token)) return; const latest = parseKnowledge(raw, selected); installations = parseInstallations(scopes); const item = conflict.kind === "candidate" ? latest.dynamicCandidates.find(item => item.candidateId === conflict.id) : latest.staticBundles.find(item => item.bundleId === conflict.id); if (!item) throw error(); conflict.latest = item; showConflicts(); }
+    try { ctx.guard(); const [raw, scopes] = await Promise.all([ctx.request(path()), scope ? Promise.resolve(null) : ctx.request("/installations")]); if (!scopeCurrent(token)) return; const latest = parseKnowledge(raw, selected); if (!scope) installations = parseInstallations(scopes); const item = conflict.kind === "candidate" ? latest.dynamicCandidates.find(item => item.candidateId === conflict.id) : latest.staticBundles.find(item => item.bundleId === conflict.id); if (!item) throw error(); conflict.latest = item; showConflicts(); }
     catch { if (scopeCurrent(token)) privateMessage.textContent = "最新版本读取失败，继续保留草稿并阻止写入。"; } finally { busy = false; }
   }
   async function command(kind: Conflict["kind"], item: Candidate | Bundle, verb: "confirm" | "reject" | "disable", stamp: number) {
@@ -151,7 +158,7 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
     if (!current() || !active() || busy || conflicts.has(conflictKey(kind, id)) || editor?.isDirty()) return;
     const token = scopeEpoch, owner = editor, fields = owner?.node.querySelector("fieldset"), wasDisabled = fields?.disabled ?? false; busy = true;
     try {
-      const description = verb === "confirm" ? "确认后立即对该实例生效" : verb === "disable" ? "停用后不再用于新问题，不删除历史" : "拒绝这条 pending 候选";
+      const description = verb === "confirm" ? "确认后立即对该会话生效" : verb === "disable" ? "停用后不再用于新问题，不删除历史" : "拒绝这条待确认候选";
       const yes = await ctx.dialogs.ask("知识变更确认", "目标：" + target() + " · " + ("title" in item ? safeText(item.title) : safeText(item.label)) + "。" + description, [["cancel", "取消"], ["yes", "确认操作"]] as const, "cancel");
       if (yes !== "yes" || !scopeCurrent(token) || stamp !== renderEpoch || !active()) return;
       if (editor !== owner || owner?.isDirty() || owner?.isBusy()) { privateMessage.textContent = "编辑内容已变化，未执行操作；请先处理草稿。"; return; }
@@ -177,6 +184,7 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
   async function refresh() {
     if (!current() || busy || editor?.isBusy()) return;
     if (editor?.isDirty() || conflicts.size) { privateMessage.textContent = "保留草稿和待接受状态，请先处理后刷新。"; return; }
+    if (scope) { clearEditor(); privateMessage.textContent = "正在读取会话知识…"; await loadScope(); return; }
     const token = ++catalogEpoch; releaseEpoch++; clearEditor(); clear(directory); clear(releases); releaseDir = ""; releaseLabel = ""; scopeEpoch++; clear(records); clear(selectorHost); data = null;
     catalogMessage.textContent = "正在读取账号目录…";
     const results = await Promise.allSettled([ctx.request("/knowloom/status"), ctx.request("/knowloom/kbs"), ctx.request("/installations")]);
@@ -186,8 +194,8 @@ export function createKnowledgePage(ctx: FeatureContext): FeaturePage {
     try { if (health.status === "fulfilled") healthMessage = parseReachable(health.value) ? "知识服务可连接。" : "知识服务不可连接；目录不代表服务可用。"; } catch { /* Keep the catalog independent of health reads. */ }
     try { if (directoryResult.status !== "fulfilled") throw error(); kbs = parseKbs(directoryResult.value); renderCatalog(); catalogMessage.textContent = healthMessage; }
     catch { kbs = []; catalogMessage.textContent = "知识目录读取失败，当前状态未知。" + healthMessage; }
-    try { if (scopes.status !== "fulfilled") throw error(); installations = parseInstallations(scopes.value); if (!installations.some(item => item.installationId === selected)) selected = ""; renderSelector(); privateMessage.textContent = installations.length ? "请选择会话实例。" : "尚无会话实例。"; await loadScope(); }
-    catch { installations = []; selected = ""; privateMessage.textContent = "会话实例读取失败，当前状态未知。"; }
+    try { if (scopes.status !== "fulfilled") throw error(); installations = parseInstallations(scopes.value); if (!installations.some(item => item.installationId === selected)) selected = ""; renderSelector(); privateMessage.textContent = installations.length ? "请选择会话。" : "尚无会话。"; await loadScope(); }
+    catch { installations = []; selected = ""; privateMessage.textContent = "会话读取失败，当前状态未知。"; }
   }
   return { node, refresh, isDirty: () => !!(editor?.isDirty()), isBusy: () => busy || !!(editor?.isBusy()),
     async beforeLeave() { if (!current()) return true; if (busy) return false; if (editor && !await editor.beforeLeave()) return false; return true; },

@@ -28,7 +28,7 @@ export class NodeStub {
   removeAttribute(key: string) { this.attributes.delete(key); }
   addEventListener(type: string, callback: (event: any) => void) { const callbacks = this.listeners.get(type) ?? []; callbacks.push(callback); this.listeners.set(type, callbacks); }
   removeEventListener(type: string, callback: (event: any) => void) { this.listeners.set(type, (this.listeners.get(type) ?? []).filter(fn => fn !== callback)); }
-  dispatch(type: string, extra: Record<string, unknown> = {}) { const event = { target: this, currentTarget: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...extra }; for (const callback of [...(this.listeners.get(type) ?? [])]) callback(event); return event; }
+  dispatch(type: string, extra: Record<string, unknown> = {}) { const event = { target: this, currentTarget: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra }; for (const callback of [...(this.listeners.get(type) ?? [])]) callback(event); return event; }
   click() { if (!this.disabled && !this.ancestors().some(node => node.tagName === "FIELDSET" && node.disabled)) this.dispatch("click"); }
   ancestors(): NodeStub[] { return this.parentNode ? [this.parentNode, ...this.parentNode.ancestors()] : []; }
   focus() { this.ownerDocument.activeElement = this; }

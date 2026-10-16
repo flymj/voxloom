@@ -31,8 +31,6 @@ export const workspaceRoutes = {
       { view: "sessions", key: "installations", label: "会话" },
       { view: "connections", key: "connections", label: "入站连接" },
       { view: "robots", key: "robots", label: "推送机器人" },
-      // V2 merges 群知识 into the conversation detail; until then it is a temporary fourth tab.
-      { view: "knowledge", key: "knowledge", label: "群知识" },
     ],
   },
   shares: { label: "共享给群", defaultView: "groups", views: [{ view: "groups", key: "capabilityShares", label: "共享给群" }] },
@@ -63,8 +61,8 @@ export const participantAliases: Readonly<Record<string, string>> = {
   "#resources/connections": "#channels/connections", "#connections": "#channels/connections",
   "#resources/destinations": "#channels/sessions", "#installations": "#channels/sessions",
   "#resources/delivery-robots": "#channels/robots", "#personal/delivery-robots": "#channels/robots", "#robots": "#channels/robots",
-  // The group-knowledge content merges into the conversation detail in V2; the hint form is accepted already.
-  "#resources/conversation-knowledge": "#channels/knowledge", "#channels/sessions?knowledge=1": "#channels/knowledge", "#resources/conversation-knowledge?knowledge=1": "#channels/knowledge", "#knowledge": "#channels/knowledge",
+  // Group knowledge lives in the session detail's 群知识 fold; every old spelling lands on the sessions page.
+  "#channels/knowledge": "#channels/sessions", "#resources/conversation-knowledge": "#channels/sessions", "#channels/sessions?knowledge=1": "#channels/sessions", "#resources/conversation-knowledge?knowledge=1": "#channels/sessions", "#knowledge": "#channels/sessions",
   "#personal/capability-shares": "#shares", "#capabilityShares": "#shares",
   "#resources/models": "#settings",
   "#routines": "#tasks/schedules", "#overview": "#tasks/overview", "#ops": "#tasks/boards", "#runs": "#tasks/history", "#telemetry": "#tasks/diagnostics", "#announcements": "#tasks/announcements",
@@ -103,7 +101,7 @@ export type OperatorRoute = {
 export type WorkspaceRoot = keyof typeof workspaceRoutes;
 export type WorkspaceRoute = {
   [Root in WorkspaceRoot]: { page: "feature"; root: Root } & Pick<(typeof workspaceRoutes)[Root]["views"][number], "view" | "key">;
-}[WorkspaceRoot];
+}[WorkspaceRoot] & { agent?: string };
 export type FeatureRoute = { page: "feature"; root: "personal"; view: "accounts"; key: "workAccounts"; pluginView: "marketplace" | "manage"; pluginId?: string } | WorkspaceRoute | OperatorRoute | { page: "feature"; root: "account"; key: "account" } | { page: "feature"; root: "teams"; key: "teams"; id?: string }
   | { page: "feature"; root: "agents"; key: "agentAssistant"; id: string };
 export type Route = { page: "list"; selected: string | null } | { page: "new" } | { page: "edit"; id: string }
@@ -158,6 +156,8 @@ function parseOperatorRoute(hash: string): Route {
     const id = identifier(agent[1]!);
     return id === null || id === "new" ? notFound() : { page: "edit", id };
   }
+  // The participant-only ?agent= hint has no operator meaning: the operator lands on 会话管理 without it.
+  if (/^(?:#installations|#resources\/destinations|#channels\/sessions)\?agent=[^&#]*$/.test(hash)) return operatorTarget("rooms", "manage");
   const exact: Record<string, [OperatorRoot, string]> = {
     "#platform": ["access", "accounts"], "#platform/accounts": ["access", "accounts"], "#accounts": ["access", "accounts"],
     "#platform/user-groups": ["access", "groups"], "#groups": ["access", "groups"],
@@ -179,6 +179,13 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
   if (audience === "participant") {
     if (hash === "" || hash === "#") return { page: "home" };
     if (hash === "#tasks" || hash === "#tasks/mine" || hash === "#personalTasks") return personalTasksRoute();
+  }
+  // The sessions page keeps an optional ?agent=<id> filter (like #agents?selected=); the old spellings carry it too.
+  const sessions = /^(?:#channels\/sessions|#installations|#resources\/destinations)\?agent=([^&#]*)$/.exec(hash);
+  if (sessions) {
+    if (sessions[1] === "") return parseRoute("#channels/sessions", audience);
+    const id = identifier(sessions[1]!, true);
+    return id === null ? notFound() : { page: "feature", root: "channels", view: "sessions", key: "installations", agent: id };
   }
   const alias = Object.hasOwn(participantAliases, hash) ? participantAliases[hash] : undefined;
   if (alias !== undefined) return parseRoute(alias, audience);
@@ -231,6 +238,7 @@ export function parseRoute(hash: string, audience: Audience | "legacy" = "legacy
   return notFound();
 }
 export const agentListHash = (id: string | null): string => "#agents" + (id ? "?selected=" + encodeURIComponent(id) : "");
+export const sessionsForAgentHash = (id: string): string => "#channels/sessions?agent=" + encodeURIComponent(id);
 export const agentEditHash = (id: string): string => "#agents/" + encodeURIComponent(id) + "/edit";
 export const agentAssistantHash = (id: string): string => {
   const encoded = encodeURIComponent(id);
@@ -245,6 +253,7 @@ export function routeHash(route: Route, audience: Audience | "legacy" = "legacy"
     case "edit": return agentEditHash(route.id);
     case "feature": if ("pluginView" in route) return route.pluginView === "marketplace" ? "#personal/accounts/marketplace" : route.pluginId && /^[a-z][a-z0-9-]{0,63}$/.test(route.pluginId) ? "#personal/accounts/plugins/" + route.pluginId : "#not-found";
       if (route.root in operatorRoutes && "view" in route) { const root = route.root as OperatorRoot; return root === "health" && route.view === "exceptions" ? "#health" : (root === "supply" && route.view === "offer") || (root === "rooms" && route.view === "manage") ? "#" + root : `#${root}/${route.view}`; }
+      if (route.root === "channels" && "view" in route && route.view === "sessions" && "agent" in route && route.agent) return "#channels/sessions?agent=" + encodeURIComponent(route.agent);
       return audience === "participant" && route.key === "personalTasks" ? "#tasks" : route.root === "account" ? "#account" : route.root === "teams" ? (route.id ? "#teams/" + encodeURIComponent(route.id) : "#teams") : route.root === "agents" ? agentAssistantHash(route.id) : bareRoots.has(route.root) ? "#" + route.root : `#${route.root}/${"view" in route ? route.view : ""}`;
     case "task": return "#tasks/" + route.id + (route.tab === "collab" ? "/collab" : "");
     case "not-found": return "#not-found";

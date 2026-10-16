@@ -27,7 +27,7 @@ interface DreamRecord {
 }
 export interface DreamJournal { installationId: string; dreamState: DreamState | null; journal: DreamRecord[] }
 export function dreamJournal(detail: DreamJournal): HTMLElement {
-  const node = el("section", "panel"); node.append(el("h2", "", "自省日志"), note("实例 " + detail.installationId));
+  const node = el("section", "panel"); node.append(el("h2", "", "自省日志"), note("每个会话独立记录自省，仅用于该会话的知识沉淀。"));
   const datum = (label: string, value: unknown) => { const row = el("div", "field"); row.append(el("strong", "field-label", label), el("span", "", String(value ?? "无"))); return row; };
   if (detail.dreamState) node.append(datum("最近梦境日", detail.dreamState.lastDreamDay), datum("游标记录时间", detail.dreamState.cursorRecordedAt), datum("游标消息", detail.dreamState.cursorMessageId));
   for (const item of detail.journal) {

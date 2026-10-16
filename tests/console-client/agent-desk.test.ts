@@ -70,13 +70,13 @@ test("an enable/disable request holds the whole form until it settles", async ()
   done(h);
 });
 
-test("header links: 管理会话 → #channels/sessions, 定时任务 → #tasks/schedules; the session count comes from /installations", async () => {
+test("header links: 管理会话 → #channels/sessions?agent=<id>, 定时任务 → #tasks/schedules; the session count comes from /installations", async () => {
   const inst = (agentId: string) => ({ installationId: "i" + Math.random(), provider: "dingtalk", connectionId: "c", conversationId: "g", agentId, state: "active", enabled: true, revision: 1, agentRevisionPolicy: "latest", pinnedAgentRevision: null });
   const h = await editor({ transport: path => path.endsWith("/installations") ? Promise.resolve(Response.json([inst("agent_fake_one"), inst("agent_fake_one")])) : undefined });
   await tick(); expect(h.root.textContent).toContain("已用于 2 个会话");
   h.button("定时任务").click(); await tick(); expect(h.location.hash).toBe("#tasks/schedules");
   h.location.hash = "#agents/agent_fake_one/edit"; await tick(); await tick();
-  h.button("管理会话").click(); await tick(); expect(h.location.hash).toBe("#channels/sessions");
+  h.button("管理会话").click(); await tick(); expect(h.location.hash).toBe("#channels/sessions?agent=agent_fake_one");
   done(h);
 });
 

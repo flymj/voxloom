@@ -1,1 +1,1 @@
-export { createKnowledgePage } from "./view.ts";
+export { createKnowledgePage, createConversationKnowledge, type ConversationScope } from "./view.ts";

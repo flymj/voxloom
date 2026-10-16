@@ -1,0 +1,39 @@
+/* 会话与渠道 pages (slice V2): 会话, 入站连接, 推送机器人. Prefix vc-. Built on the vl-* components in ui.css. */
+.vc-page { gap: 0; }
+.vc-errors:empty, .vc-chips:empty { display: none; }
+.vc-chip { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); font-size: 12px; }
+.vc-name { display: grid; gap: 2px; min-width: 0; }
+.vc-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.vc-name .muted, .vc-muted { color: var(--muted); }
+.vc-badges { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.vc-placeholder { padding: 24px 16px; }
+
+/* Detail pane: it scrolls inside the master-detail, so folds stack at their natural height. */
+.vc-detail { display: grid; gap: 10px; align-content: start; min-width: 0; }
+.vc-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.vc-detail-titles { min-width: 0; flex: 1 1 200px; }
+.vc-detail-titles h2 { margin: 0; overflow-wrap: anywhere; }
+.vc-detail-badges, .vc-detail-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vc-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 12px; }
+.vc-facts dt { color: var(--muted); }
+.vc-facts dd { margin: 0; overflow-wrap: anywhere; }
+.vc-behavior { display: grid; gap: 4px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vc-behavior-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: end; gap: 8px; }
+.vc-behavior-row .field { margin-bottom: 8px; }
+.vc-repo-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; font-size: 12px; }
+.vc-inline-hint { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vc-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.vc-section h3 { margin: 0 0 6px; font-size: 12px; }
+.vc-list { display: grid; gap: 6px; }
+.vc-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
+.vc-item:last-child { border-bottom: 0; }
+.vc-item-main { display: grid; gap: 2px; min-width: 0; flex: 1 1 200px; }
+.vc-item-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.vc-switch { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+
+/* The binding / connection / robot forms sit inside folds and drawers that already draw the frame. */
+.vc-bind-form .panel, .vc-form .panel, .vc-knowledge .panel { border: 0; border-radius: 0; box-shadow: none; padding: 0; background: none; }
+.vc-bind-form .form-panel > fieldset > h2, .vc-form .form-panel > fieldset > h2 { display: none; }
+.vc-knowledge-body { display: grid; gap: 8px; }
+.vc-knowledge .object-list { margin-top: 8px; }
+.vc-knowledge article.panel { padding: 8px 0; border-top: 1px solid var(--line); }

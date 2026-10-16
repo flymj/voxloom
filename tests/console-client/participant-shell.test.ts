@@ -184,7 +184,7 @@ describe("deep links and the secondary area", () => {
       ["我的任务", "我的任务视图", ["任务", "定时任务"]],
       ["Agents", "Agents视图", ["助手", "协作团队"]],
       ["个人资源", "个人资源视图", ["工作帐号", "MCP", "Skill", "知识库", "代码仓库", "执行机器"]],
-      ["会话与渠道", "会话与渠道视图", ["会话", "入站连接", "推送机器人", "群知识"]],
+      ["会话与渠道", "会话与渠道视图", ["会话", "入站连接", "推送机器人"]],
     ];
     for (const [entry, label, tabs] of expected) {
       h.button(entry).click(); await tick();

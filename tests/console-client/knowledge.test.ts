@@ -120,7 +120,7 @@ test("candidate programmatic edits during a command response are retained read-o
 });
 test("knowledge lazy load separates account catalog from explicitly selected session", async () => {
   const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh();
-  expect(h.page.node.textContent).toContain("账号可见"); expect(h.page.node.textContent).toContain("会话实例"); expect(h.page.node.textContent).toContain("12"); expect(h.page.node.textContent).not.toContain("SECRET");
+  expect(h.page.node.textContent).toContain("账号可见"); expect(h.page.node.textContent).toContain("目标会话"); expect(h.page.node.textContent).toContain("12"); expect(h.page.node.textContent).not.toContain("SECRET");
   expect(h.page.node.querySelector("#knowledge-query-kb")).toBeNull(); expect(h.byId("knowledge-installation").value).toBe(""); expect(h.calls.some(c => c.path.endsWith("/knowledge"))).toBe(false);
   await choose(h); expect(h.page.node.textContent).toContain(candidate.content); expect(h.page.node.textContent).toContain("build1");
 });
@@ -199,4 +199,31 @@ test("resource catalog has no explicit query flow and remains read-only until an
   expect(h.page.node.querySelector(".resource-scroll")).not.toBeNull();
   expect(h.calls.some(call => call.path === "/knowloom/query" || call.options?.method)).toBe(false);
   h.dispose();
+});
+
+// --- the conversation-scoped mount used by the session detail (spec 6.9) ---
+async function scoped(handler = base, state: "active" | "paused" | "unbound_retained" = "active") {
+  return featureHarness("./features/knowledge/index.ts", "createConversationKnowledge", handler, false, [{ installationId: inst.installationId, conversationId: "团队 A 群", state }]);
+}
+test("the scoped knowledge mount targets one session: no selector, no catalog, one read of its own records", async () => {
+  const h = await scoped(); expect(h.calls).toHaveLength(0); await h.page.refresh(); await flush();
+  expect(h.calls.map(c => c.path)).toEqual(["/installations/i%2Fa/knowledge"]);
+  const t = h.page.node.textContent as string;
+  expect(t).toContain("动态经验"); expect(t).toContain("静态副本"); expect(t).toContain(candidate.content); expect(t).toContain("build1");
+  expect(t).not.toContain("账号可见"); expect(t).not.toContain("目标会话"); expect(h.document.getElementById("knowledge-installation")).toBeNull();
+  expect(t).not.toContain("实例"); expect(t).toContain("仅待确认的候选可修改"); h.dispose();
+});
+test("scoped knowledge confirms a candidate for the fixed session with the displayed revision", async () => {
+  const h = await scoped(); await h.page.refresh(); await flush();
+  h.button("确认生效 Decision").click(); await flush();
+  expect(h.document.body.textContent).toContain("团队 A 群"); expect(h.document.body.textContent).toContain("确认后立即对该会话生效");
+  h.button("确认操作").click(); await flush();
+  const post = h.calls.find(c => c.options?.method === "POST")!; expect(post.path).toBe("/installations/i%2Fa/knowledge/candidates/c%2Fa/confirm"); expect(post.options.body).toEqual({ expectedRevision: 2 }); h.dispose();
+});
+test("scoped knowledge of a paused session is read only; a conflict stays inside the mount", async () => {
+  const p = await scoped(base, "paused"); await p.page.refresh(); await flush();
+  expect(p.page.node.textContent).toContain("会话未启用：只读"); expect(p.document.body.querySelectorAll("button").some((b: TestNode) => b.textContent.startsWith("确认生效"))).toBe(false); p.dispose();
+  const c = await scoped(async (path, options) => { if (options?.method) throw Object.assign(new Error("conflict"), { status: 409 }); return base(path, options); });
+  await c.page.refresh(); await flush(); c.button("确认生效 Decision").click(); await flush(); c.button("确认操作").click(); await flush();
+  expect(c.page.node.textContent).toContain("版本冲突"); expect(c.page.node.textContent).toContain("读取最新版本"); c.dispose();
 });

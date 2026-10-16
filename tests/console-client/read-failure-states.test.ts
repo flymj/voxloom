@@ -73,31 +73,27 @@ describe("failed reads never render as empty lists", () => {
   });
 });
 
-describe("a fenced write never strands navigation", () => {
-  test("robots blocked with the server down can still leave through an explicit choice", async () => {
+describe("a failed write never strands navigation", () => {
+  test("robots with the server down can still be left, and the failure is explained in Chinese", async () => {
     let writes = 0;
     const gate = deferred<unknown>();
     gate.promise.catch(() => {}); // the feature awaits it, but keep the test's reject from escaping
+    const row = { robotId: "r1", displayName: "群", provider: "dingtalk_robot", securityMode: "sign", credentialGeneration: 1, credentialStatus: "ok", ratePerMinute: 5, sendsLastMinute: 0, blockedUntil: 0, health: "unknown", lastError: "", enabled: true, revision: 5, aliases: [], createdAt: 1, updatedAt: 1, bindingCount: 0 };
     const h = await featureHarness(robotsModule, "createRobotsPage", async (path, options) => {
       if (options?.method) { writes++; return gate.promise; }
-      if (path.startsWith("/robot-bindings/impact")) return { agentId: "a1", conversationCount: 1, autoBindingChannels: [], message: "都可以请求" };
-      if (path === "/robots/r1") return { robot: { robotId: "r1", displayName: "群", provider: "dingtalk_robot", securityMode: "sign", credentialGeneration: 1, credentialStatus: "ok", ratePerMinute: 5, sendsLastMinute: 0, blockedUntil: 0, health: "unknown", lastError: "", enabled: true, revision: 5, aliases: [], createdAt: 1, updatedAt: 1 }, bindings: [] };
-      if (path === "/robots") return [{ robotId: "r1", displayName: "群", provider: "dingtalk_robot", securityMode: "sign", credentialGeneration: 1, credentialStatus: "ok", ratePerMinute: 5, sendsLastMinute: 0, blockedUntil: 0, health: "unknown", lastError: "", enabled: true, revision: 5, aliases: [], createdAt: 1, updatedAt: 1 }];
+      if (path === "/robots/r1") return { robot: row, bindings: [] };
+      if (path === "/robots") return [row];
       if (path === "/robot-bindings") return [];
       if (path === "/agents") return [];
       throw new Error("boom");
     });
     await h.page.refresh(); await flush();
-    // A failed mutation fences the page (blocked) while the server stays down.
-    h.button("移除机器人").click(); await flush();
-    h.button("确认移除").click();
+    (h.page.node.querySelectorAll("tr") as any[]).find(r => r.dataset.rowId === "r1")!.click(); await flush();
+    h.button("删除").click(); await flush();
+    h.button("确认删除").click();
     gate.reject(new Error("server down")); await flush();
-    // Leaving is possible, but only as an explicit choice that neither retries
-    // nor accepts; staying keeps the fence.
-    const leaving = h.page.beforeLeave();
-    await flush();
-    h.button("离开此页").click(); await flush();
-    expect(await leaving).toBe(true);
+    expect(h.document.body.textContent).toContain("操作失败，请重试"); expect(h.document.body.textContent).not.toContain("server down");
+    expect(await h.page.beforeLeave()).toBe(true);
     expect(writes).toBe(1);
     h.dispose();
   });

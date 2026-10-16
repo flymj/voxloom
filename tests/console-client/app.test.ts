@@ -122,7 +122,7 @@ describe("real Console app bundle", () => {
     // [feature key, sidebar group, tab (none when the group has a single page), API path, canonical hash]
     const pages = [
       ["connections", "会话与渠道", "入站连接", "/channels", "#channels/connections"], ["installations", "会话与渠道", "会话", "/conversations/discovered", "#channels/sessions"],
-      ["robots", "会话与渠道", "推送机器人", "/robots", "#channels/robots"], ["knowledge", "会话与渠道", "群知识", "/knowloom/kbs", "#channels/knowledge"],
+      ["robots", "会话与渠道", "推送机器人", "/robots", "#channels/robots"],
       ["workspaces", "个人资源", "代码仓库", "/workspace-root", "#personal/repositories"], ["skillLibrary", "个人资源", "Skill", "/skill-library/overview", "#personal/skills"],
       ["settings", "设置", "", "/models", "#settings"],
     ] as const;
@@ -925,34 +925,34 @@ test("a traversal refused by an in-flight platform action restores the cursor an
 });
 
 test("a fenced page refuses a traversal out loud and keeps URL and view on the same page", async () => {
-  const robot = { robotId: "r1", displayName: "群", provider: "dingtalk_robot", securityMode: "sign", credentialGeneration: 1, credentialStatus: "ok", ratePerMinute: 5, sendsLastMinute: 0, blockedUntil: 0, health: "unknown", lastError: "", enabled: true, revision: 5, aliases: [], bindingCount: 0, createdAt: 1, updatedAt: 1 };
+  // V2 robots delete (row 「…」 menu → 删除 → confirm) reports a toast and no longer fences the page, so the traversal guard is
+  // exercised through the 入站连接 add drawer: a write that fails with 500 leaves the draft in place, and that draft guards Back.
   const h = await harness({ transport: (path, init) => {
-    // Only the robot write fails; login and every read stay on the fake server.
-    if (init.method && init.method !== "GET" && path.includes("/robots")) return Promise.resolve(Response.json({ error: "server down" }, { status: 500 }));
-    if (path.endsWith("/robots")) return Promise.resolve(Response.json([robot]));
-    if (path.endsWith("/robots/r1")) return Promise.resolve(Response.json({ robot, bindings: [] }));
-    if (path.endsWith("/robot-bindings")) return Promise.resolve(Response.json([]));
+    // Only the connection write fails; login and every read stay on the fake server.
+    if (init.method && init.method !== "GET" && path.includes("/channels")) return Promise.resolve(Response.json({ error: "server down" }, { status: 500 }));
+    if (/\/(channels|conversations\/discovered|installations)$/.test(path)) return Promise.resolve(Response.json([]));
     return undefined;
   } });
+  const body = () => h.document.body.textContent;
   await h.login(); await tick();
-  h.location.hash = "#robots"; await tick();
-  expect(h.location.hash).toBe("#channels/robots");
-  // A failed removal fences the page. The fence counts as dirty, so the
-  // traversal restores the source cursor before asking and must also say why it
+  h.location.hash = "#connections"; await tick();
+  expect(h.location.hash).toBe("#channels/connections");
+  h.button("接入连接").click(); await tick();
+  h.input("connection-displayName", "New"); h.input("connection-clientId", "appid"); h.input("connection-clientSecret", "s"); h.input("connection-robotCode", "bot");
+  h.button("保存连接").click(); await tick(); await tick();
+  expect(body()).toContain("操作未完成，请稍后重试。");
+  // The failed write keeps the draft, so the traversal restores the source cursor before asking and must also say why it
   // declined: a silent refusal reads as a dead Back button.
-  h.button("移除机器人").click(); await tick();
-  h.button("确认移除").click(); await tick();
-  expect(h.root.textContent).toContain("操作未完成；未自动重发。");
   h.history.back(); await tick();
-  expect(h.root.textContent).toContain("离开此页");
-  h.button("留在此页核对").click(); await tick();
-  expect(h.root.textContent).toContain("当前页面有未处理的操作或草稿，请先处理后再返回。");
-  expect(h.location.hash).toBe("#channels/robots");
-  expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === "robots")).toBe(true);
+  expect(body()).toContain("有未保存的更改");
+  h.button("继续编辑").click(); await tick();
+  expect(body()).toContain("当前页面有未处理的操作或草稿，请先处理后再返回。");
+  expect(h.location.hash).toBe("#channels/connections");
+  expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === "connections")).toBe(true);
   // Refusal copy belongs to the declined navigation. Once a route renders, the
   // old complaint must not sit on top of the new page.
   h.history.back(); await tick();
-  h.button("离开此页").click(); await tick();
+  h.button("放弃并离开").click(); await tick();
   expect(h.location.hash).toBe(agentHash);
-  expect(h.root.textContent).not.toContain("请先处理后再返回");
+  expect(body()).not.toContain("请先处理后再返回");
 });
