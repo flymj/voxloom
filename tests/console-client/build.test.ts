@@ -15,7 +15,7 @@ const html = `<!doctype html>
 const entry = `import { message } from "./message.ts";
 const root = document.getElementById("console-root");
 if (root) { root.textContent = message; root.setAttribute("aria-busy", "false"); }`;
-const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }", ".vl-fill { flex: 1; }", ".vc-page { gap: 0; }", ".vt-list { gap: 0; }", ".va-page { gap: 0; }"];
+const styles = [":root { --ink: #223140; }", "body { margin: 0; }", "main { color: var(--ink); }", ".vl-fill { flex: 1; }", ".vc-page { gap: 0; }", ".vt-list { gap: 0; }", ".va-page { gap: 0; }", ".vk-page { gap: 0; }", ".vr-page { gap: 0; }"];
 
 async function bundler() {
   // Keep a missing implementation a contract assertion during the first RED run.
