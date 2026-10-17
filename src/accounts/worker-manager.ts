@@ -19,6 +19,7 @@ import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts"
 import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
 import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
+import { WEB_ACCESS_DEFAULT_ENV, platformWebAccessSnapshot } from "../web/platform-web-access.ts";
 import { platformSharedSkillRoots, platformSkillSourceHosts, sharedSkillConfigSnapshot, sharedSkillRootsSnapshot } from "./shared-skill-roots.ts";
 import {
   accountSandboxEnabled,
@@ -387,8 +388,8 @@ export class AccountWorkerManager implements AccountWorkerPool {
         });
       }
       const sharedSkillRoots = platformSharedSkillRoots(this.#paths.root);
-      const environment = accountWorkerEnvironment(layout, { sharedSkillRoots, skillSourceHosts: platformSkillSourceHosts(this.#paths.root) });
-      worker.sharedSkillRoots = sharedSkillConfigSnapshot(environment[SHARED_SKILL_ROOTS_ENV]!, environment[SKILL_SOURCE_HOSTS_ENV]!);
+      const environment = accountWorkerEnvironment(layout, { sharedSkillRoots, skillSourceHosts: platformSkillSourceHosts(this.#paths.root), webAccessDefault: platformWebAccessSnapshot(this.#paths.root) });
+      worker.sharedSkillRoots = sharedSkillConfigSnapshot(environment[SHARED_SKILL_ROOTS_ENV]!, environment[SKILL_SOURCE_HOSTS_ENV]!, environment[WEB_ACCESS_DEFAULT_ENV]!);
       if (worker.sharedSkillRoots !== sharedSkillRootsSnapshot(this.#paths.root)) {
         void this.#reconfigure(worker);
         return;

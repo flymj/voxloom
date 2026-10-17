@@ -101,14 +101,14 @@ test("web access instruction is appended only when enabled", () => {
   ]);
 });
 
-test("settings carry a webAccessEnabled flag that defaults to off", () => {
+test("settings carry a webAccessEnabled flag that defaults to on", () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-web-settings-"));
   try {
     const paths = resolvePaths(root);
-    expect(readSettings(paths).webAccessEnabled).toBe(false);
-    const updated = writeSettings(paths, { webAccessEnabled: true });
-    expect(updated.webAccessEnabled).toBe(true);
     expect(readSettings(paths).webAccessEnabled).toBe(true);
+    const updated = writeSettings(paths, { webAccessEnabled: false });
+    expect(updated.webAccessEnabled).toBe(false);
+    expect(readSettings(paths).webAccessEnabled).toBe(false);
     expect(() =>
       writeSettings(paths, { webAccessEnabled: "yes" as unknown as boolean }),
     ).toThrow();

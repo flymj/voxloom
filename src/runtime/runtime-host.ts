@@ -64,6 +64,7 @@ import { resolveKnowLoomScopeConnection, type KnowLoomResolvedEndpoint } from ".
 import { isScopeServerId } from "../knowledge/scope-grants.ts";
 import { prepareExecutorKnowledge, type PersonalKnowledgeGrant } from "../executor/knowledge.ts";
 import { prepareExecutorMcp, type McpRunGrant } from "../executor/mcp-mount.ts";
+import { resolveWebAccess } from "../web/resolve-web-access.ts";
 import {
   appendWebAccessInstruction,
   warnWebAccessMcp,
@@ -2182,7 +2183,7 @@ export class RuntimeHost implements CodingRuntimePort {
           ],
           knowledge.kbIds,
         ),
-        input.webAccessEnabled === true ? this.#webAccessConfig() : null,
+        this.#runWebAccess(input) ? this.#webAccessConfig() : null,
       ),
       negotiated_protocol_capabilities: [
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
@@ -2659,7 +2660,8 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     // Public web tools remain installed; denial is per Run, never a repository-wide
     // disable that would invalidate another Agent's frozen selection.
-    if (input.webAccessEnabled === true) await this.#ensureWebAccessMcp(repositoryId, true);
+    const webOn = this.#runWebAccess(input);
+    if (webOn) await this.#ensureWebAccessMcp(repositoryId, true);
     const adapter = {
       upsert: (name: string, config: Record<string, unknown>) => this.#dispatchResult("runtime.coding.upsert_mcp", {
         repository_id: repositoryId, name, config,
@@ -2685,11 +2687,11 @@ export class RuntimeHost implements CodingRuntimePort {
       const base = await coordinator.prepare({
         ...identity,
         ...(input.knowloomKbs === undefined ? {} : { requestedKbIds: input.knowloomKbs }),
-        webAccessEnabled: input.webAccessEnabled === true,
+        webAccessEnabled: webOn,
       }, adapter);
       if (input.externalMcp === undefined) return base;
       // The run-scoped mount joins the coordinator's selection; the merged scope is what the Run is later checked against.
-      const merged = await prepareExecutorMcp(identity, input.externalMcp, tracked, base, input.webAccessEnabled === true);
+      const merged = await prepareExecutorMcp(identity, input.externalMcp, tracked, base, webOn);
       this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared: merged });
       return merged;
     }
@@ -2698,9 +2700,9 @@ export class RuntimeHost implements CodingRuntimePort {
     if (input.externalKnowledge !== undefined || input.externalMcp !== undefined) {
       await this.#retireLegacyKnowloom(repositoryId, adapter);
       let prepared = input.externalKnowledge === undefined ? null
-        : await prepareExecutorKnowledge(identity, input.externalKnowledge, tracked, input.webAccessEnabled === true);
+        : await prepareExecutorKnowledge(identity, input.externalKnowledge, tracked, webOn);
       // The MCP mount joins the knowledge scope of the same run instead of replacing it.
-      if (input.externalMcp !== undefined) prepared = await prepareExecutorMcp(identity, input.externalMcp, tracked, prepared, input.webAccessEnabled === true);
+      if (input.externalMcp !== undefined) prepared = await prepareExecutorMcp(identity, input.externalMcp, tracked, prepared, webOn);
       if (prepared === null) throw runtimeContractError("Executor scope is unavailable");
       this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared });
       return prepared;
@@ -2732,7 +2734,7 @@ export class RuntimeHost implements CodingRuntimePort {
         continue;
       }
       if (row.available && !row.run_scoped && row.id !== KNOWLOOM_SERVER_NAME &&
-        (input.webAccessEnabled === true || row.id !== WEB_ACCESS_SERVER_NAME)) selected.push(row.id);
+        (webOn || row.id !== WEB_ACCESS_SERVER_NAME)) selected.push(row.id);
     }
     const mcp_scope = normalizeReturnedRunScope({ mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: selected } })!;
     const prepared: PreparedRunKnowledgeScope = { scopeId: digest(JSON.stringify(identity)), kbIds: [], mcp_scope };
@@ -2777,6 +2779,17 @@ export class RuntimeHost implements CodingRuntimePort {
     };
     check(run);
     return check;
+  }
+
+  /**
+   * The caller (dispatcher, personal service, scheduler) already resolved operator setting and conversation override;
+   * this is the host-side half: no web MCP binding means no web tools, whatever was requested.
+   */
+  #runWebAccess(input: { webAccessEnabled?: boolean | undefined }): boolean {
+    return resolveWebAccess({
+      settingsEnabled: input.webAccessEnabled === true, installation: null,
+      hostSupports: this.#webAccessConfig() !== null, bindingActive: true,
+    }).effective;
   }
 
   #webAccessConfig(): WebAccessConfig | null {

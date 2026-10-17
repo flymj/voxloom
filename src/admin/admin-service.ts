@@ -1,3 +1,4 @@
+import type { InstallationWebAccess } from "../web/resolve-web-access.ts";
 import { mcpCredentialComplete } from "../mcp/credential-view.ts";
 import { z } from "zod";
 import {
@@ -1726,7 +1727,7 @@ export class AdminService {
 
   setInstallationWebAccess(
     installationId: string,
-    webAccessEnabled: boolean,
+    webAccess: InstallationWebAccess,
     expectedRevision: number,
   ): ConversationInstallation {
     this.installation(installationId);
@@ -1734,7 +1735,7 @@ export class AdminService {
       () =>
         this.#registry.setInstallationWebAccess(
           installationId,
-          webAccessEnabled,
+          webAccess,
           expectedRevision,
         ),
       () => this.installation(installationId).revision,

@@ -435,7 +435,7 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
       expect(run, label).not.toHaveProperty("pluginResources");
       expect(run.sessionScopeId, label).toStartWith(`${h.installation.installationId}:foreground`);
       // No share closes web access; the host's configured value is kept.
-      expect(run.webAccessEnabled, label).toBe(h.installation.webAccessEnabled);
+      expect(run.webAccessEnabled, label).toBe(h.installation.webAccess === "on");
     }
   });
 

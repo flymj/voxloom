@@ -35,7 +35,7 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   writeSettings(paths, { mcpServers: [server()] });
   const kind = options.kind ?? "group";
   const initial = f.bind("conv", "Assistant", "Answer", { conversationKind: kind });
-  const bound = f.registry.setInstallationWebAccess(initial.installationId, options.web ?? false, initial.revision);
+  const bound = f.registry.setInstallationWebAccess(initial.installationId, options.web ? "on" : "off", initial.revision);
   const config = options.sourceConfig ?? server();
   if (options.source && options.localAccountId === undefined) writeSettings(prepareAccountTenant(paths, options.source).paths, { mcpServers: [config] });
   const entry: InstallationSharedMcpServer = { serverId: "crm", tools: [{ name: "lookup", access: "read" }], fingerprint: options.staleFingerprint ? "stale" : sharedMcpFingerprint({ ...config, auth: config.auth }), confirmedAt: 1 };
@@ -99,7 +99,7 @@ test("web access stays as configured when no shared grant is mounted", async () 
   await h.dispatcher.tick();
   expect(h.prepares).toEqual([]);
   expect(h.f.runtime.calls[0]).not.toHaveProperty("externalMcp");
-  expect(h.f.runtime.calls[0]!.webAccessEnabled).toBe(h.installation.webAccessEnabled);
+  expect(h.f.runtime.calls[0]!.webAccessEnabled).toBe(h.installation.webAccess === "on");
 });
 
 test("the lease is closed when the run fails", async () => {
@@ -231,7 +231,7 @@ test("a failing prepare runs normally without shared tools or forced web-off", a
   expect(h.prepares).toHaveLength(1);
   expect(h.f.runtime.calls).toHaveLength(1);
   expect(h.f.runtime.calls[0]).not.toHaveProperty("externalMcp");
-  expect(h.f.runtime.calls[0]!.webAccessEnabled).toBe(h.installation.webAccessEnabled);
+  expect(h.f.runtime.calls[0]!.webAccessEnabled).toBe(h.installation.webAccess === "on");
   expect(h.closes()).toBe(0);
 });
 

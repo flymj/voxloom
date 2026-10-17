@@ -7,6 +7,7 @@ import { accountIntegrationEnvironment } from "../config/account-integrations.ts
 import { resolvePaths, type VoxLoomPaths } from "../config/paths.ts";
 import { SHARED_SKILL_ROOTS_ENV, SKILL_SOURCE_HOSTS_ENV, type SkillRootEntry } from "../config/skill-roots.ts";
 import { platformSharedSkillRoots, platformSkillSourceHosts } from "./shared-skill-roots.ts";
+import { WEB_ACCESS_DEFAULT_ENV, platformWebAccessSnapshot } from "../web/platform-web-access.ts";
 
 export type AccountWorkerKind = "console" | "serve";
 
@@ -87,7 +88,7 @@ export function prepareAccountTenant(platformPaths: VoxLoomPaths, accountId: str
   return { accountId, platformRoot, root, home, temporary, paths: resolvePaths(root, {}) };
 }
 
-export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[] }): Record<string, string> {
+export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; webAccessDefault?: "1" | "0" }): Record<string, string> {
   const environment: Record<string, string> = {};
   for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "VOXLOOM_A1_HTTP_PROXY", "VOXLOOM_DWS_HTTP_PROXY"]) {
     const value = process.env[key];
@@ -108,6 +109,7 @@ export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: 
     VOXLOOM_PLATFORM_ROOT: layout.platformRoot,
     [SHARED_SKILL_ROOTS_ENV]: JSON.stringify(options?.sharedSkillRoots ?? platformSharedSkillRoots(layout.platformRoot)),
     [SKILL_SOURCE_HOSTS_ENV]: JSON.stringify(options?.skillSourceHosts ?? platformSkillSourceHosts(layout.platformRoot)),
+    [WEB_ACCESS_DEFAULT_ENV]: options?.webAccessDefault ?? platformWebAccessSnapshot(layout.platformRoot),
   };
 }
 

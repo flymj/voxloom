@@ -339,7 +339,7 @@ const settingsSchema = z
       .min(1)
       .max(MAX_CONCURRENT_INBOX)
       .default(DEFAULT_MAX_CONCURRENT_INBOX),
-    webAccessEnabled: z.boolean().default(false),
+    webAccessEnabled: z.boolean().default(true),
     workspaceWriteWithoutSandbox: z.boolean().default(false),
     /**
      * Legacy key. Read forever, but migrated into `mcpServers` (profile `knowloom`) as soon as it is read, and never

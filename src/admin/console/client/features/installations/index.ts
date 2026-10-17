@@ -22,7 +22,7 @@ export function agentHint(hash: string): string | null {
 /** 会话 (spec 6.8): sessions list with a detail pane holding binding, repositories, group knowledge and group sharing. */
 export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "feature-page vl-page vc-page"); node.dataset.feature = "installations";
-  let data: BindingData | null = null, skillCounts = new Map<string, number>();
+  let data: BindingData | null = null, skillCounts = new Map<string, number>(), platformWeb: boolean | null = null;
   let loading = false, loadFailed = false, disposed = false, busy = false, epoch = 0, updatedAt: number | null = null;
   let search = "", statusFilter = "", agentFilter: string | null = null, appliedHint: string | null = null;
   let selectedKey: string | null = null, conflictKey: string | null = null;
@@ -146,7 +146,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!row || !data) { detailHost.replaceChildren(el("p", "vl-empty-text vc-placeholder", "选择左侧的会话查看绑定、代码仓库、群知识和群共享。")); return; }
     const conflict = conflictKey === row.key ? conflictFor(row) : null;
     detail = buildSessionDetail({
-      ctx, row, data: () => data!, alive: current, writable, operator: ctx.session.operator === true, agentName, channelLabel, conflict, openFolds,
+      ctx, row, data: () => data!, platformWebAccess: () => platformWeb, alive: current, writable, operator: ctx.session.operator === true, agentName, channelLabel, conflict, openFolds,
       onFold: (name, open) => { openFolds.set(name, open); },
       act: (kind, value) => { if (row.item) void act(row.item, kind, value); },
       bind: () => openBind(row.conversation),
@@ -171,13 +171,19 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     }
     return counts;
   }
+  /** The operator's platform default, only shown to operators (a participant console reads its own tenant settings, which is not the platform). */
+  async function loadPlatformWeb(): Promise<boolean | null> {
+    if (ctx.session.operator !== true) return null;
+    try { const value = await ctx.request("/settings") as { webAccessEnabled?: unknown }; return typeof value?.webAccessEnabled === "boolean" ? value.webAccessEnabled : null; }
+    catch { return null; }
+  }
   async function load(): Promise<boolean> {
     if (!current()) return false;
     const scope = ++epoch; loading = true; loadFailed = false; errorHost.replaceChildren(); if (data === null) paintEmpty();
     try {
-      const [next, counts] = await Promise.all([loadBindingData(ctx), loadSkillCounts()]);
+      const [next, counts, web] = await Promise.all([loadBindingData(ctx), loadSkillCounts(), loadPlatformWeb()]);
       if (!current() || scope !== epoch) return false;
-      data = next; skillCounts = counts; updatedAt = Date.now();
+      data = next; skillCounts = counts; platformWeb = web; updatedAt = Date.now();
       applyHint();
       if (selectedKey !== null && !allRows().some(r => r.key === selectedKey)) { selectedKey = null; md.select(null); }
     } catch (error) {
@@ -211,8 +217,8 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     }
     busy = true;
     try {
-      const body = { expectedRevision: item.revision, ...(kind === "reply-mode" ? { replyMode: value } : {}), ...(kind === "task-mode" ? { taskMode: value } : {}), ...(kind === "web-access" ? { enabled: value === "on" } : {}) };
-      const fields = kind === "reply-mode" ? { replyMode: value } : kind === "task-mode" ? { taskMode: value } : kind === "web-access" ? { webAccessEnabled: value === "on" } : { state: kind === "pause" ? "paused" : kind === "resume" ? "active" : "unbound_retained" };
+      const body = { expectedRevision: item.revision, ...(kind === "reply-mode" ? { replyMode: value } : {}), ...(kind === "task-mode" ? { taskMode: value } : {}), ...(kind === "web-access" ? { webAccess: value } : {}) };
+      const fields = kind === "reply-mode" ? { replyMode: value } : kind === "task-mode" ? { taskMode: value } : kind === "web-access" ? { webAccess: value } : { state: kind === "pause" ? "paused" : kind === "resume" ? "active" : "unbound_retained" };
       const result = await ctx.request("/installations/" + encodeURIComponent(item.installationId) + "/" + kind, { method: "POST", body });
       if (!current()) return;
       parseInstallationMutation(result, { installationId: item.installationId, revision: item.revision, connectionId: item.connectionId, conversationId: item.conversationId, fields: { agentId: item.agentId, ...fields } });
@@ -240,7 +246,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       if (!mine || !latest) { await ctx.dialogs.ask("查看差异", "这个会话的绑定已在别处被移除。载入最新后列表会更新。", [["ok", "知道了"]] as const, "ok"); return; }
       const label = (i: Installation) => ({
         Agent: agentName(i.agentId), 状态: STATE_TEXT[i.state], 修订策略: i.agentRevisionPolicy === "pinned" ? `固定修订 ${i.pinnedAgentRevision}` : "跟随最新",
-        回复方式: i.replyMode === "adaptive" ? "自适应回复" : "仅提及时回复", 任务模式: i.taskMode === "private_task" ? "私有任务" : "普通对话", 网页访问: i.webAccessEnabled ? "开启" : "关闭",
+        回复方式: i.replyMode === "adaptive" ? "自适应回复" : "仅提及时回复", 任务模式: i.taskMode === "private_task" ? "私有任务" : "普通对话", 网页访问: ({ inherit: "跟随平台设置", on: "开启", off: "关闭" } as const)[i.webAccess],
         代码仓库: `${(i.repositoryBindings ?? []).length} 个`, 梦境时刻: i.dreamTimeOverride ?? "继承",
       } as Record<string, string>);
       const before = label(mine), after = label(latest);

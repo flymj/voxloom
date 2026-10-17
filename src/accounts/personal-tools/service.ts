@@ -23,6 +23,8 @@ import {
   type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalExecutionPort,
 } from "@aerie/agent-core/general-personal-tools";
 import type { VoxLoomPaths } from "../../config/paths.ts";
+import { platformWebAccessEnabled } from "../../web/platform-web-access.ts";
+import { resolveWebAccess, type InstallationWebAccess, type WebAccessResolution } from "../../web/resolve-web-access.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor } from "../../executor/link-server.ts";
@@ -1370,27 +1372,36 @@ export class PersonalToolsService implements PersonalHttpService {
         const { knowloomKbs: _kbs, mcpServers: _mcp, ...withoutShared } = input;
         input = withoutShared;
       }
-      if (request.source.provider === "dingtalk") {
-        // Only the coordinator's authenticated installation may enable public web access.
-        let channelWeb = false;
-        let registry: Registry | null = null;
-        try {
-          const ref = options?.installation;
-          const file = ref === undefined ? null : tenantRegistryFile(execution.paths, ref.hostAccountId);
-          if (ref !== undefined && file !== null) {
-            registry = Registry.openReadOnly(file);
-            const binding = registry?.getInstallation(ref.installationId);
-            const delegation = tracked.authority.delegation;
-            channelWeb = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
-              && binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId
-              && (delegation === null || (ref.installationId === delegation.installationId && binding.groupShareMode === "account"
-                && binding.shareSourceAccountId === principalAccountId(tracked.authority)))
-              && binding.webAccessEnabled;
-          }
-        } catch { /* Missing trusted binding grants no network tools. */ }
-        finally { registry?.close(); }
-        input = { ...input, webAccessEnabled: channelWeb };
+      // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
+      let webAccess: WebAccessResolution;
+      try {
+        const settingsEnabled = platformWebAccessEnabled(execution.paths);
+        if (request.source.provider === "dingtalk") {
+          let installation: InstallationWebAccess | null = null;
+          let bindingActive = false;
+          let registry: Registry | null = null;
+          try {
+            const ref = options?.installation;
+            const file = ref === undefined ? null : tenantRegistryFile(execution.paths, ref.hostAccountId);
+            if (ref !== undefined && file !== null) {
+              registry = Registry.openReadOnly(file);
+              const binding = registry?.getInstallation(ref.installationId);
+              const delegation = tracked.authority.delegation;
+              bindingActive = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
+                && binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId
+                && (delegation === null || (ref.installationId === delegation.installationId && binding.groupShareMode === "account"
+                  && binding.shareSourceAccountId === principalAccountId(tracked.authority)));
+              installation = bindingActive ? binding!.webAccess : null;
+            }
+          } finally { registry?.close(); }
+          webAccess = resolveWebAccess({ settingsEnabled, installation, hostSupports: true, bindingActive });
+        } else webAccess = resolveWebAccess({ settingsEnabled, installation: null, hostSupports: true, bindingActive: true });
+      } catch (error) {
+        // Never silent: the failure is traced, and a run that cannot prove its binding gets no network tools.
+        this.#noteFailure(ids, "web_access.error", "网页访问判定失败，本次运行不开放联网", error, "warn");
+        webAccess = { effective: false, source: "binding_inactive" };
       }
+      input = { ...input, webAccessEnabled: webAccess.effective };
       input = this.#withSharedSkills(input, request, options?.installation, tracked.authority, tracked);
       const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
       if (group !== null && options?.installation?.installationId === group.installationId && options.installation.hostAccountId === group.hostAccountId) {
@@ -1406,7 +1417,7 @@ export class PersonalToolsService implements PersonalHttpService {
       } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self === undefined ? null : tracked.authority.delegation === null ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
       this.#note(ids, "run.prepared", "运行输入已准备", {
         model: input.modelId, capabilities: input.requestedCapabilities, max_wall_seconds: built.maxWallSeconds,
-        images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: input.webAccessEnabled === true,
+        images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: { effective: webAccess.effective, source: webAccess.source },
       });
     } catch (error) {
       const code = this.#noteFailure(ids, "run.prepare_failed", "无法准备运行", error);

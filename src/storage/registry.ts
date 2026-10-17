@@ -73,13 +73,14 @@ import {
   type WorkspacePoolCreate,
 } from "../automation/model.ts";
 
+import { isInstallationWebAccess, type InstallationWebAccess } from "../web/resolve-web-access.ts";
 import { nextRoutineOccurrence, normalizeRoutineSchedule, type RoutineSchedule } from "../automation/schedule.ts";
 
 function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 67;
+export const REGISTRY_SCHEMA_VERSION = 68;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -486,6 +487,7 @@ CREATE TABLE IF NOT EXISTS installations(
   reply_mode TEXT NOT NULL DEFAULT 'mention_only',
   task_mode TEXT NOT NULL DEFAULT 'conversation',
   web_access_enabled INTEGER NOT NULL DEFAULT 0,
+  web_access TEXT NOT NULL DEFAULT 'inherit',
   shared_mcp_json TEXT NOT NULL DEFAULT '[]',
   group_share_mode TEXT NOT NULL DEFAULT 'none',
   share_source_account_id TEXT,
@@ -1219,6 +1221,7 @@ interface InstallationRow {
   reply_mode: string;
   task_mode: string;
   web_access_enabled: number;
+  web_access: string | null;
   shared_mcp_json: string;
   group_share_mode: string;
   share_source_account_id: string | null;
@@ -1635,7 +1638,7 @@ function installationFromRow(
     repositoryBindings,
     replyMode: row.reply_mode === "adaptive" ? "adaptive" : "mention_only",
     taskMode: row.task_mode === "private_task" ? "private_task" : "conversation",
-    webAccessEnabled: row.web_access_enabled === 1,
+    webAccess: isInstallationWebAccess(row.web_access) ? row.web_access : "inherit",
     sharedMcp: parseSharedMcp(row.shared_mcp_json),
     groupShareMode: row.group_share_mode === "mcp" || row.group_share_mode === "account" ? row.group_share_mode : "none",
     shareSourceAccountId: row.share_source_account_id ?? null,
@@ -3165,6 +3168,12 @@ export class Registry {
           addColumnIfMissing(db, "installations", "shared_plugin_ids_json", "TEXT NOT NULL DEFAULT '[]'");
           db.exec("UPDATE installations SET group_share_mode='mcp' WHERE shared_mcp_json != '[]' AND group_share_mode='none'");
           current = 67;
+        }
+        if (current === 67) {
+          // Three-state web access. The old boolean only worked together with the global flag, so every existing row,
+          // true or false, becomes 'inherit' (follows the operator setting); web_access_enabled stays for downgrades.
+          addColumnIfMissing(db, "installations", "web_access", "TEXT NOT NULL DEFAULT 'inherit'");
+          current = 68;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -5306,7 +5315,7 @@ export class Registry {
 
   setInstallationWebAccess(
     installationId: string,
-    webAccessEnabled: boolean,
+    webAccess: InstallationWebAccess,
     expectedRevision: number,
   ): ConversationInstallation {
     return this.db.transaction(() => {
@@ -5317,16 +5326,17 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE installations
-           SET web_access_enabled=?,revision=revision+1,updated_at=?
+           SET web_access=?,revision=revision+1,updated_at=?
            WHERE installation_id=? AND revision=?`,
         )
-        .run(webAccessEnabled ? 1 : 0, Date.now(), installationId, expectedRevision);
+        .run(webAccess, Date.now(), installationId, expectedRevision);
       if (Number(changed.changes) !== 1) {
         throw new RevisionConflictError("binding revision conflict");
       }
       const installation = this.getInstallation(installationId)!;
       this.audit("installation.web_access", "installation", installationId, {
-        webAccessEnabled,
+        webAccess,
+        previous: current.webAccess,
         revision: installation.revision,
       });
       return installation;

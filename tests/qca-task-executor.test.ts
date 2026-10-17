@@ -43,7 +43,7 @@ function installation(): ConversationInstallation {
     repositoryBindings: [],
     replyMode: "mention_only",
     taskMode: "conversation",
-    webAccessEnabled: false,
+    webAccess: "inherit",
     sharedMcp: [],
     groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [],
     dreamTimeOverride: null,

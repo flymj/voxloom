@@ -1,7 +1,8 @@
 import { mkdirSync } from "node:fs";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { readSettings } from "../config/settings.ts";
+import { platformWebAccessEnabled } from "../web/platform-web-access.ts";
+import { resolveWebAccess } from "../web/resolve-web-access.ts";
 import { AUTHORIZED_CODING_AUTONOMY } from "../coding/autonomy-policy.ts";
 import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, type AgentWorkspaceRunScope } from "../workspaces/agent-workspaces.ts";
 import { workspaceWriteDecision } from "../workspaces/write-isolation.ts";
@@ -263,7 +264,12 @@ export class AutomationScheduler {
         modelId: agent.modelId,
         thinkingEffort: agent.thinkingEffort,
         knowloomKbs: agent.knowloomKbs,
-        webAccessEnabled: source === null ? readSettings(this.#paths).webAccessEnabled : source.webAccessEnabled,
+        webAccessEnabled: resolveWebAccess({
+          settingsEnabled: platformWebAccessEnabled(this.#paths),
+          installation: source === null ? null : source.webAccess,
+          hostSupports: true,
+          bindingActive: source === null || (source.enabled && source.state === "active"),
+        }).effective,
         message: job.message,
         limits: agent.limits.maxTaskRuntimeSeconds === null ? {} : { max_wall_seconds: agent.limits.maxTaskRuntimeSeconds },
         intentMode: "fast",

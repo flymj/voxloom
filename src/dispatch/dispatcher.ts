@@ -1,3 +1,4 @@
+import { resolveWebAccess } from "../web/resolve-web-access.ts";
 import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
 import { classifyChannelIntent, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
@@ -201,6 +202,8 @@ export interface DispatcherDependencies {
   localExecutionDisabled?: boolean;
   /** Data-root paths; enables the default Agent working directories for unbound conversations. */
   paths?: VoxLoomPaths;
+  /** The operator's web access default, read fresh for every run. Without it `inherit` conversations get no web tools. */
+  webAccessDefault?: () => boolean;
   /** Group-shared read-only MCP tools: the process-scope mount host and the account whose settings it reads. */
   sharedMcp?: SharedMcpDependency;
   /**
@@ -341,6 +344,7 @@ export class Dispatcher {
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
   readonly #localExecutionDisabled: boolean;
   readonly #paths: VoxLoomPaths | undefined;
+  readonly #webAccessDefault: (() => boolean) | undefined;
   readonly #sharedMcp: SharedMcpDependency | undefined;
   readonly #sharedSkills: DispatcherDependencies["sharedSkills"];
   readonly #workspaceWarned = new Set<string>();
@@ -378,6 +382,7 @@ export class Dispatcher {
     this.#privateTaskIntake = dependencies.privateTaskIntake;
     this.#localExecutionDisabled = dependencies.localExecutionDisabled === true;
     this.#paths = dependencies.paths;
+    this.#webAccessDefault = dependencies.webAccessDefault;
     this.#sharedMcp = dependencies.sharedMcp;
     this.#sharedSkills = dependencies.sharedSkills;
     const maxConcurrentInbox = dependencies.maxConcurrentInbox;
@@ -485,6 +490,19 @@ export class Dispatcher {
    * A group member's 「确认/取消 CODE」 for a held shared-MCP write. It must not queue behind the sender's own lane: the run that
    * asked is occupying that lane while it waits for exactly this reply.
    */
+  /** One decision per run, from the operator setting read now and the conversation override. */
+  #resolveRunWebAccess(installation: ConversationInstallation): boolean {
+    const resolution = resolveWebAccess({
+      settingsEnabled: this.#webAccessDefault?.() ?? false,
+      installation: installation.webAccess,
+      hostSupports: true,
+      bindingActive: installation.enabled && installation.state === "active",
+    });
+    // Stopgap run record: group runs have no step trace yet (the R0 observability foundation adds one).
+    console.log(JSON.stringify({ kind: "web_access.resolved", installationId: installation.installationId, effective: resolution.effective, source: resolution.source }));
+    return resolution.effective;
+  }
+
   #interceptSharedMcpReply(inbox: InboxRecord, now: number): boolean {
     const confirmations = this.#sharedMcp?.confirmations;
     const event = inbox.event;
@@ -1535,7 +1553,7 @@ export class Dispatcher {
                     : { attachments: foregroundAttachments }),
                   ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
                   knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
-                  webAccessEnabled: chatPushIntent === null ? installation.webAccessEnabled : false,
+                  webAccessEnabled: chatPushIntent === null ? this.#resolveRunWebAccess(installation) : false,
                   ...(sharedRun === null ? {} : { externalMcp: sharedRun.grant }),
                   ...(foreground.memory === null ? {} : { memory: foreground.memory }),
                   ...(foreground.epoch === null || workspace === undefined ? {} : {

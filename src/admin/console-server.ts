@@ -2581,12 +2581,15 @@ async function routeRequest(
   );
   if (installationWebAccess !== null && request.method === "POST") {
     const body = z.object({
-      enabled: z.boolean(),
+      webAccess: z.enum(["inherit", "on", "off"]).optional(),
+      /** Legacy boolean body: true is `on`, false is `off`. */
+      enabled: z.boolean().optional(),
       expectedRevision: z.number(),
-    }).parse(await requestBody(request));
+    }).refine(value => (value.webAccess === undefined) !== (value.enabled === undefined), "webAccess is required")
+      .parse(await requestBody(request));
     return jsonResponse(200, admin.setInstallationWebAccess(
       decodeURIComponent(installationWebAccess[1]!),
-      body.enabled,
+      body.webAccess ?? (body.enabled ? "on" : "off"),
       body.expectedRevision,
     ));
   }

@@ -45,7 +45,7 @@ interface InstallationContinuityRow {
   coding_workspace_id: string | null;
   reply_mode: string;
   task_mode: string;
-  web_access_enabled: number;
+  web_access: string;
   enabled: number;
   revision: number;
 }
@@ -117,7 +117,7 @@ export interface RegistryContinuitySnapshot {
     repositoryBindings: RepositoryBindingContinuity[];
     replyMode: string;
     taskMode: string;
-    webAccessEnabled: boolean;
+    webAccess: string;
     enabled: boolean;
     revision: number;
   }>;
@@ -144,9 +144,9 @@ export function registryContinuitySnapshot(
       SELECT coding_workspace_id,display_name,root_path,enabled,revision
       FROM coding_workspaces ORDER BY coding_workspace_id
     `).all() as CodingWorkspaceContinuityRow[];
-    const webAccessProjection = tableHasColumn(db, "installations", "web_access_enabled")
-      ? "web_access_enabled"
-      : "0 AS web_access_enabled";
+    const webAccessProjection = tableHasColumn(db, "installations", "web_access")
+      ? "web_access"
+      : "'inherit' AS web_access";
     const taskModeProjection = tableHasColumn(db, "installations", "task_mode")
       ? "task_mode"
       : "'conversation' AS task_mode";
@@ -212,7 +212,7 @@ export function registryContinuitySnapshot(
         repositoryBindings: repositoryBindings.get(row.installation_id) ?? [],
         replyMode: row.reply_mode,
         taskMode: row.task_mode,
-        webAccessEnabled: row.web_access_enabled === 1,
+        webAccess: row.web_access,
         enabled: row.enabled === 1,
         revision: row.revision,
       })),

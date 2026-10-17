@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { ApiError } from "../../src/admin/console/client/core/errors.ts";
 import { featureHarness, flush, deferred, TestNode } from "./support/feature-harness.ts";
 const modulePath = "./features/installations/index.ts";
-const installation = { installationId: "i1", workspaceId: "workspace-i1", provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [{ bindingId: "repo-binding", ordinal: 0, revision: 1, codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], codingWorkspaceId: "w1", dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccessEnabled: false };
+const installation = { installationId: "i1", workspaceId: "workspace-i1", provider: "dingtalk", connectionId: "c1", conversationId: "g1", agentId: "a1", state: "active", enabled: true, revision: 7, agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, repositoryBindings: [{ bindingId: "repo-binding", ordinal: 0, revision: 1, codingWorkspaceId: "w1", accessMode: "read_only", isDefault: true }], codingWorkspaceId: "w1", dreamTimeOverride: null, replyMode: "mention_only", taskMode: "conversation", webAccess: "inherit" };
 const KEY = JSON.stringify(["c1", "g1"]), NEW_KEY = JSON.stringify(["c2", "g2"]);
 function installationResponse(path: string, options: any, current: any = installation) {
   const { expectedRevision, enabled: _enabled, ...patch } = options.body;
   const repositories = (patch.repositoryBindings ?? current.repositoryBindings ?? []).map((binding: any, ordinal: number) => ({ bindingId: "repo-" + ordinal, ordinal, revision: 1, ...binding }));
   const state = path.endsWith("/pause") ? "paused" : path.endsWith("/unbind") ? "unbound_retained" : path.endsWith("/resume") || path.endsWith("/rebind") || path.endsWith("/bind") ? "active" : current.state;
-  return { ...current, ...patch, repositoryBindings: repositories, codingWorkspaceId: repositories.find((binding: any) => binding.isDefault)?.codingWorkspaceId ?? null, revision: (expectedRevision ?? 0) + 1, state, enabled: state === "active", webAccessEnabled: path.endsWith("/web-access") ? options.body.enabled : current.webAccessEnabled };
+  return { ...current, ...patch, repositoryBindings: repositories, codingWorkspaceId: repositories.find((binding: any) => binding.isDefault)?.codingWorkspaceId ?? null, revision: (expectedRevision ?? 0) + 1, state, enabled: state === "active", webAccess: path.endsWith("/web-access") ? options.body.webAccess : current.webAccess };
 }
 const channels = [{ connectionId: "c1", provider: "dingtalk", displayName: "钉钉主连接" }, { connectionId: "c2", provider: "feishu", displayName: "飞书测试" }];
 const agentsList = [{ agentId: "a1", displayName: "Agent", enabled: true, kind: "local", revision: 9, knowloomKbs: ["kb1"] }, { agentId: "a2", displayName: "Other", enabled: true, kind: "local", revision: 3, knowloomKbs: [] }];
@@ -278,11 +278,22 @@ test("web access expansion asks first; closing does not", async () => {
   const h = await setup(); await h.page.refresh(); await pick(h);
   h.input("installation-webAccess", "on", "change"); h.button("保存网页访问").click(); await flush(); expect(writes(h)).toHaveLength(0);
   expect(h.document.body.textContent).toContain("搜索和访问外网"); h.button("确认开启").click(); await flush();
-  expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/web-access", options: { body: { expectedRevision: 7, enabled: true } } });
+  expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/web-access", options: { body: { expectedRevision: 7, webAccess: "on" } } });
   h.dispose();
-  const on = await setup(async (path, options) => installationResponse(path, options, { ...installation, webAccessEnabled: true }), { "/installations": [{ ...installation, webAccessEnabled: true }] });
+  const on = await setup(async (path, options) => installationResponse(path, options, { ...installation, webAccess: "on" }), { "/installations": [{ ...installation, webAccess: "on" }] });
   await on.page.refresh(); await pick(on); on.input("installation-webAccess", "off", "change"); on.button("保存网页访问").click(); await flush();
-  expect(writes(on)[0]?.options.body).toEqual({ expectedRevision: 7, enabled: false }); on.dispose();
+  expect(writes(on)[0]?.options.body).toEqual({ expectedRevision: 7, webAccess: "off" }); on.dispose();
+});
+test("web access is three-state and shows where the effective value comes from", async () => {
+  const h = await setup(); await h.page.refresh(); await pick(h);
+  const select = h.byId("installation-webAccess");
+  expect(select.value).toBe("inherit"); expect(select.options.map((option: TestNode) => option.textContent)).toEqual(["跟随平台设置", "开启", "关闭"]);
+  h.input("installation-webAccess", "off", "change"); h.button("保存网页访问").click(); await flush();
+  expect(writes(h)[0]).toMatchObject({ path: "/installations/i1/web-access", options: { body: { expectedRevision: 7, webAccess: "off" } } }); h.dispose();
+  const off = await setup(async (path, options) => installationResponse(path, options, { ...installation, webAccess: "off" }), { "/installations": [{ ...installation, webAccess: "off" }] });
+  await off.page.refresh(); await pick(off); expect(off.document.body.textContent).toContain("当前生效：关闭（来自本会话）");
+  off.input("installation-webAccess", "inherit", "change"); off.button("保存网页访问").click(); await flush();
+  expect(writes(off)[0]?.options.body).toEqual({ expectedRevision: 7, webAccess: "inherit" }); off.dispose();
 });
 test("task mode select shows the current value and sends only the changed value to the dedicated route", async () => {
   const h = await setup(); await h.page.refresh(); await pick(h);

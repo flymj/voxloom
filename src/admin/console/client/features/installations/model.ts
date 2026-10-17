@@ -24,7 +24,7 @@ export interface Installation {
   state: "active" | "paused" | "unbound_retained"; enabled: boolean; revision: number;
   agentRevisionPolicy: "follow_latest" | "pinned"; pinnedAgentRevision: number | null;
   repositoryBindings?: RepositoryBinding[]; codingWorkspaceId: string | null; dreamTimeOverride: string | null;
-  replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccessEnabled: boolean; sharedMcp?: SharedMcpEntry[];
+  replyMode: "mention_only" | "adaptive"; taskMode: "conversation" | "private_task"; webAccess: "inherit" | "on" | "off"; sharedMcp?: SharedMcpEntry[];
   groupShareMode?: GroupShareMode; shareSourceAccountId?: string | null; shareSourceDisplayName?: string | null; sharedPluginIds?: string[]; sharingStatus?: SharingStatus;
 }
 export interface Agent { agentId: string; kind: string; enabled: boolean; displayName: string; revision: number; knowloomKbs: string[] }
@@ -59,7 +59,7 @@ export function parseInstallationMutation(value: unknown, expected: Installation
   if (!v || typeof v !== "object" || Array.isArray(v) || !["installationId", "workspaceId", "connectionId", "conversationId", "agentId"].every(key => text(v[key])) ||
     !["dingtalk", "feishu", "workbench", "pzone"].includes(String(v.provider)) || (expected.installationId !== undefined && v.installationId !== expected.installationId) ||
     v.connectionId !== expected.connectionId || v.conversationId !== expected.conversationId || !integer(v.revision, 1) || (expected.revision !== undefined && Number(v.revision) <= expected.revision) ||
-    !["active", "paused", "unbound_retained"].includes(String(v.state)) || typeof v.enabled !== "boolean" || typeof v.webAccessEnabled !== "boolean" ||
+    !["active", "paused", "unbound_retained"].includes(String(v.state)) || typeof v.enabled !== "boolean" || !["inherit", "on", "off"].includes(String(v.webAccess)) ||
     !["mention_only", "adaptive"].includes(String(v.replyMode)) || !["conversation", "private_task"].includes(String(v.taskMode)) || !["follow_latest", "pinned"].includes(String(v.agentRevisionPolicy)) ||
     (v.agentRevisionPolicy === "pinned" ? !integer(v.pinnedAgentRevision, 1) : v.pinnedAgentRevision !== null) ||
     !nullable(v.codingWorkspaceId) || !(v.dreamTimeOverride === null || (typeof v.dreamTimeOverride === "string" && /^(none|([01]\d|2[0-3]):[0-5]\d)$/.test(v.dreamTimeOverride))) ||

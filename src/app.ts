@@ -19,6 +19,7 @@ import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
 import { readSettings } from "./config/settings.ts";
+import { platformWebAccessEnabled } from "./web/platform-web-access.ts";
 import { Dispatcher } from "./dispatch/dispatcher.ts";
 import { createSharedMcpConfirmationRouter, type SharedMcpConfirmationRouter } from "./dispatch/shared-mcp-confirm.ts";
 import { createMcpMountHost, type McpMountHost } from "./mcp/mount-host.ts";
@@ -805,9 +806,11 @@ export class AppHost {
         },
       };
       const knownSecrets = () => credentials.redactionSecrets();
+      // Provider keys only. Whether a run gets web tools is decided per run by resolveWebAccess (operator setting read
+      // at run time, then the conversation override), so the server itself is always available to approved runs.
       const webAccessConfig = (): WebAccessConfig =>
         resolveWebAccessConfig({
-          enabled: options.accountWorker === true || readSettings(paths).webAccessEnabled,
+          enabled: true,
           exaApiKey: readInjectedExaApiKey(),
           braveApiKey: readInjectedBraveApiKey(),
         });
@@ -997,6 +1000,7 @@ export class AppHost {
       dispatcher = new Dispatcher({
         localExecutionDisabled,
         paths,
+        webAccessDefault: () => platformWebAccessEnabled(paths),
         sharedSkills: {
           grants: grantStore === null ? null : new GrantResolver(grantStore, { accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
           hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,

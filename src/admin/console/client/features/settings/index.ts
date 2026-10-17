@@ -390,7 +390,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   function webAccessRow() {
     const box = el("div", "settings-web-access");
-    box.append(check("setting-web-access", "允许网页搜索和访问外网", settings.webAccessEnabled === true, value => { void setWebAccess(value); }), note("保存后需重启服务（个人账号需重启账号工作进程）生效；钉钉会话还需在「会话 → 管理」中启用网页访问。"));
+    box.append(check("setting-web-access", "允许网页搜索和访问外网", settings.webAccessEnabled === true, value => { void setWebAccess(value); }), note("这是平台默认值，对下一次运行立即生效，无需重启；单个会话可在「会话 → 管理」中改为开启或关闭。"));
     return box;
   }
   const sandboxLabels: Record<string, string> = { active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" };

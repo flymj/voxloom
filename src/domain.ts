@@ -4,6 +4,7 @@ import { parseKbRef } from "./knowledge/kb-ref.ts";
 import { AGENT_CALL_LIMITS } from "./accounts/personal-tools/agent-call-limits.ts";
 import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories } from "./workspaces/agent-workspace-directories.ts";
 import { MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
+import type { InstallationWebAccess } from "./web/resolve-web-access.ts";
 
 export const idSchema = z.string().uuid();
 export const providerSchema = z.enum(["dingtalk", "feishu", "workbench", "pzone", "chat", "board"]);
@@ -562,7 +563,8 @@ export interface ConversationInstallation {
   repositoryBindings: InstallationRepositoryBinding[];
   replyMode: "mention_only" | "adaptive";
   taskMode: "conversation" | "private_task";
-  webAccessEnabled: boolean;
+  /** `inherit` follows the operator setting; `on`/`off` override it for this conversation. */
+  webAccess: InstallationWebAccess;
   sharedMcp: InstallationSharedMcpServer[];
   groupShareMode: GroupShareMode;
   /** Account whose MCP scope / plugins the group shares; null = the host's own scope. */

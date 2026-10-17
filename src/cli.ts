@@ -145,7 +145,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
   voxloom [--data-dir PATH] integrations show|set [--brave-api-key-stdin | --exa-api-key-stdin | --qca-token-stdin] [--qca-endpoint URL] [--json]  # per-account search/QCA keys (secret read from stdin, never shown); the account worker restarts on change
   voxloom [--data-dir PATH] config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]  # allow Agent working-directory writes without the OS sandbox (commands then run with this system account's permissions); enabling needs --ack workspace-write-without-sandbox (risk printed, exit 3 otherwise), disabling is direct; config show reports the setting and workspaceSandbox
-  voxloom [--data-dir PATH] config set --web-access true|false  # account-wide VoxLoom Web (web_search/web_fetch) switch; each conversation also needs "installation web-access"; restart the service (or account worker) to apply
+  voxloom [--data-dir PATH] config set --web-access true|false  # platform default for VoxLoom Web (web_search/web_fetch); conversations follow it unless "installation web-access" overrides; applies to the next run, no restart
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
   voxloom [--data-dir PATH] model list|upsert|delete|test [options] [--json]
@@ -172,7 +172,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] conversation memory-steward add|remove|list --installation ID [--actor ID] [--json]
   voxloom [--data-dir PATH] conversation memory-prompts --installation ID [--mode immediate|digest|off] [--json]
   voxloom [--data-dir PATH] installation pause|resume|rebind|unbind [options] [--repositories JSON] [--json]
-  voxloom [--data-dir PATH] installation web-access --installation ID --enabled true|false --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; restart not needed
+  voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
@@ -2293,17 +2293,19 @@ async function installationCommand(
   if (action === "web-access") {
     const options = parseOptions(args.slice(1), [
       "--installation",
+      "--mode",
       "--enabled",
       "--expected-revision",
     ]);
-    const enabled = required(options, "--enabled");
-    if (enabled !== "true" && enabled !== "false") {
-      throw new Error("--enabled must be true or false");
-    }
+    const mode = options.values.get("--mode");
+    const legacy = options.values.get("--enabled");
+    if ((mode === undefined) === (legacy === undefined)) throw new Error("installation web-access requires exactly one of --mode inherit|on|off or --enabled true|false");
+    if (mode !== undefined && mode !== "inherit" && mode !== "on" && mode !== "off") throw new Error("--mode must be inherit, on or off");
+    if (legacy !== undefined && legacy !== "true" && legacy !== "false") throw new Error("--enabled must be true or false");
     return success(
       admin.setInstallationWebAccess(
         required(options, "--installation"),
-        enabled === "true",
+        mode ?? (legacy === "true" ? "on" : "off"),
         integer(options, "--expected-revision")!,
       ),
       json,

@@ -114,7 +114,7 @@ describe("a delegated run through the service", () => {
       w.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
       let binding = w.registry.bindGroup("c1", "g1", w.agent.agentId, null);
       binding = w.registry.setInstallationGroupSharing(binding.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, binding.revision, "operator");
-      binding = w.registry.setInstallationWebAccess(binding.installationId, groupWeb, binding.revision);
+      binding = w.registry.setInstallationWebAccess(binding.installationId, groupWeb ? "on" : "off", binding.revision);
       await admit(w, { delegation: delegation({ installationId: binding.installationId, pluginIds: ["a1"] }), installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
       const run = await waitDispatch(w, 1);
       expect(run.input.webAccessEnabled).toBe(groupWeb);
@@ -126,9 +126,22 @@ describe("a delegated run through the service", () => {
     w.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
     w.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: kind, displayName: "G", seenAt: 1 });
     let binding = w.registry.bindGroup("c1", "g1", w.agent.agentId, null);
-    binding = w.registry.setInstallationWebAccess(binding.installationId, enabled, binding.revision);
+    binding = w.registry.setInstallationWebAccess(binding.installationId, enabled ? "on" : "off", binding.revision);
     await admit(w, { installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
     expect((await waitDispatch(w, 1)).input.webAccessEnabled).toBe(enabled);
+  });
+  for (const globalWeb of [false, true]) test(`an inheriting binding follows the operator setting at run time (${globalWeb})`, async () => {
+    const w = await world();
+    writeSettings(resolvePaths(w.root), { webAccessEnabled: globalWeb });
+    w.registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
+    w.registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "G", seenAt: 1 });
+    const binding = w.registry.bindGroup("c1", "g1", w.agent.agentId, null);
+    expect(binding.webAccess).toBe("inherit");
+    await admit(w, { installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+    expect((await waitDispatch(w, 1)).input.webAccessEnabled).toBe(globalWeb);
+    writeSettings(resolvePaths(w.root), { webAccessEnabled: !globalWeb });
+    await admit(w, { installation: { installationId: binding.installationId, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+    expect((await waitDispatch(w, 2)).input.webAccessEnabled).toBe(!globalWeb);
   });
   test("an Agent-selected reserved web ID cannot bypass a disabled binding", async () => {
     const w = await world({ basicWeb: true });

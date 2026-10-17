@@ -18,7 +18,7 @@ export const stateKind = (state: Installation["state"]) => state === "active" ? 
 export interface SessionRow { key: string; connectionId: string; conversationId: string; provider: string; name: string; item?: Installation | undefined; conversation?: Conversation | undefined }
 
 export interface DetailOptions {
-  ctx: FeatureContext; row: SessionRow; data: () => BindingData; alive: () => boolean; writable: () => boolean; operator: boolean;
+  ctx: FeatureContext; row: SessionRow; data: () => BindingData; platformWebAccess: () => boolean | null; alive: () => boolean; writable: () => boolean; operator: boolean;
   agentName: (agentId: string) => string; channelLabel: (row: SessionRow) => string;
   /** The conflict bar (or nothing) the page keeps at the top of the pane. */
   conflict: HTMLElement | null;
@@ -97,8 +97,13 @@ export function buildSessionDetail(o: DetailOptions) {
     };
     const reply = select("installation-replyMode", Object.entries(MODE_TEXT), item!.replyMode);
     line("回复方式", reply, "保存回复方式", () => { if (reply.value !== item!.replyMode) o.act("reply-mode", reply.value); });
-    const web = select("installation-webAccess", [["off", "关闭"], ["on", "开启"]], item!.webAccessEnabled ? "on" : "off");
-    line("网页访问", web, "保存网页访问", () => { if ((web.value === "on") !== item!.webAccessEnabled) o.act("web-access", web.value); }, "开启后，该会话的 Agent 可以搜索和访问外网，查询内容可能发送至外部服务。");
+    const web = select("installation-webAccess", [["inherit", "跟随平台设置"], ["on", "开启"], ["off", "关闭"]], item!.webAccess);
+    const webHint = () => {
+      const platform = o.platformWebAccess();
+      const effective = item!.webAccess === "inherit" ? (platform === null ? "跟随平台设置" : `${platform ? "开启" : "关闭"}（来自平台设置）`) : `${item!.webAccess === "on" ? "开启" : "关闭"}（来自本会话）`;
+      return `当前生效：${effective}。开启后，该会话的 Agent 可以搜索和访问外网，查询内容可能发送至外部服务。`;
+    };
+    line("网页访问", web, "保存网页访问", () => { if (web.value !== item!.webAccess) o.act("web-access", web.value); }, webHint());
     const task = select("installation-taskMode", Object.entries(TASK_TEXT), item!.taskMode);
     line("任务模式", task, "保存任务模式", () => { if (task.value !== item!.taskMode) o.act("task-mode", task.value); }, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
     return box;
