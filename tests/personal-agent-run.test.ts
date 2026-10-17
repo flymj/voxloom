@@ -74,6 +74,16 @@ test("builds a read-only, grant-free general run from the owner's pinned definit
   expect(input.workspaceRoot!.startsWith(f.paths.resourceWorkspacesDir)).toBe(true);
 });
 
+test("exec-only definitions start personal tasks without enabling assistant capability", () => {
+  const f = fixture();
+  const tenant = Registry.open(join(f.root, "users", OWNER, "registry.sqlite"));
+  const agent = tenant.updateAgent(f.agent.agentId, f.agent.revision, { capabilityPacks: ["exec"] });
+  tenant.close();
+  const run = f.build(agent.revision);
+  expect(run.input.agentId).toBe(agent.agentId);
+  expect(run.input.requestedCapabilities).toEqual(["read"]);
+});
+
 test("only an explicitly configured task duration adds a Runtime wall-clock limit", () => {
   const f = fixture();
   const tenant = Registry.open(join(f.root, "users", OWNER, "registry.sqlite"));

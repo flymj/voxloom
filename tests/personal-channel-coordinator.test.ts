@@ -149,6 +149,31 @@ test("direct: bound and allowed sender gets a task, a result delivery, a cleared
   expect(JSON.stringify(ingress)).not.toMatch(/id1|corpA|"app"/);
 }, 60_000);
 
+test.each(["direct", "group"] as const)("exec-only Agents accept DingTalk %s execution tasks without assistant capability", async (conversationKind) => {
+  const f = await fixture({}, { "EXEC-ONLY": "EXEC-DONE" });
+  const agent = f.registry.updateAgent(f.agent.agentId, f.agent.revision, { capabilityPacks: ["exec"] });
+  const id = f.submit("please EXEC-ONLY", { agentRevision: agent.revision, conversationKind });
+  const c = fresh(f.ports());
+  await c.tick();
+  const intake = f.ledger.getIntake(id)!;
+  expect(intake.outcome).toBe("task");
+  expect(intake.requestId).not.toBeNull();
+  await f.pump(c, () => f.deliveries(id).some(d => d.kind === "result"));
+  expect((await f.service.task(U1, intake.requestId!)).status).toBe("completed");
+}, 60_000);
+
+test("exec-only Agents do not gain guest question answering when task admission is refused", async () => {
+  const f = await fixture();
+  const agent = f.registry.updateAgent(f.agent.agentId, f.agent.revision, { capabilityPacks: ["exec"] });
+  f.allowed.delete(U1);
+  let guestCalls = 0;
+  const c = fresh(f.ports({ guestAnswer: async () => { guestCalls++; return { answer: "guest", authenticationRequired: false }; } }));
+  const id = f.submit("hello", { agentRevision: agent.revision });
+  await c.tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "agent_unavailable" });
+  expect(guestCalls).toBe(0);
+});
+
 test("a duplicate intake for the same message and a reprocessed intake yield one task", async () => {
   const f = await fixture();
   const id = f.submit("hello", { messageId: "same" });

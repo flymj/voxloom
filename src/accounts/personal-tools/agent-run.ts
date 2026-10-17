@@ -181,7 +181,7 @@ export function buildPersonalAgentRun(options: {
 }): PersonalAgentRun {
   const definition = (options.load ?? loadTenantAgentDefinition)(options.paths, options.agent);
   if (definition === null || !definition.enabled || definition.kind !== "local"
-    || !definition.capabilityPacks.includes("assistant") || definition.revision !== options.agent.revision) {
+    || !definition.capabilityPacks.some(pack => pack === "assistant" || pack === "exec") || definition.revision !== options.agent.revision) {
     throw new Error("personal_agent_unavailable");
   }
   const workspaceId = `personal-${options.requestId}`;
