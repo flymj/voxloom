@@ -664,7 +664,8 @@ export class ChannelTaskCoordinator {
       return this.#reject(intake, gate.reason);
     }
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
-    if (agent === null || !agent.enabled || agent.kind !== "local" || !agent.capabilityPacks.includes("assistant")) return this.#reject(intake, "agent_unavailable");
+    if (agent === null || !agent.enabled || agent.kind !== "local"
+      || !agent.capabilityPacks.some(pack => pack === "assistant" || pack === "exec")) return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
     if (await this.#followUp(intake, authority, text, images)) return;
     let requestId: string;

@@ -1,7 +1,7 @@
 /* Shared Console components (ui/*.ts, slice U3a). Prefix vl-. Status tokens
    (spec section 3): ok green, warn orange, error red, neutral grey; permission
-   levels (section 5.1): read grey, write orange, high red. Dark values apply
-   under prefers-color-scheme and an explicit data-theme="dark". */
+   levels (section 5.1): read grey, write orange, high red. Keep these tokens
+   in the Console's light palette, matching tokens.css regardless of OS theme. */
 :root {
   --vl-ok-fg: #1f6b45; --vl-ok-bg: #e6f3ec; --vl-ok-line: #bfdccb;
   --vl-warn-fg: #8a5412; --vl-warn-bg: #fbf0dc; --vl-warn-line: #ecd3a2;
@@ -14,25 +14,6 @@
   --vl-backdrop: rgba(20, 30, 40, .38); --vl-shadow: 0 8px 28px rgba(20, 30, 40, .18);
   --vl-gutter: 24px;
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --vl-ok-fg: #7fd1a1; --vl-ok-bg: #16301f; --vl-ok-line: #25503a;
-    --vl-warn-fg: #e8b565; --vl-warn-bg: #36280f; --vl-warn-line: #5b4318;
-    --vl-error-fg: #f19aa0; --vl-error-bg: #3a1a1d; --vl-error-line: #632a30;
-    --vl-neutral-fg: #a9b7c4; --vl-neutral-bg: #25303a; --vl-neutral-line: #36434f;
-    --vl-head-bg: #1d262e; --vl-hover: #212c35; --vl-selected: #183235;
-    --vl-backdrop: rgba(0, 0, 0, .55); --vl-shadow: 0 8px 28px rgba(0, 0, 0, .5);
-  }
-}
-:root[data-theme="dark"] {
-  --vl-ok-fg: #7fd1a1; --vl-ok-bg: #16301f; --vl-ok-line: #25503a;
-  --vl-warn-fg: #e8b565; --vl-warn-bg: #36280f; --vl-warn-line: #5b4318;
-  --vl-error-fg: #f19aa0; --vl-error-bg: #3a1a1d; --vl-error-line: #632a30;
-  --vl-neutral-fg: #a9b7c4; --vl-neutral-bg: #25303a; --vl-neutral-line: #36434f;
-  --vl-head-bg: #1d262e; --vl-hover: #212c35; --vl-selected: #183235;
-  --vl-backdrop: rgba(0, 0, 0, .55); --vl-shadow: 0 8px 28px rgba(0, 0, 0, .5);
-}
-
 /* Page fill: the page content area is a flex column so the master-detail
    fills what is left under the head and only inner panes scroll. */
 .vl-page { display: flex; flex-direction: column; min-width: 0; max-width: 100%; height: calc(100vh - 54px); height: calc(100dvh - 54px); min-height: 0; overflow-x: hidden; }
