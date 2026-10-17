@@ -54,7 +54,7 @@ describe("real Console app bundle", () => {
     const page = h.root.querySelectorAll("*").find(node => node.getAttribute("data-feature") === "account")!;
     expect(page?.textContent).toContain("Current person"); expect(page.textContent).not.toContain("Not my identity");
     expect(page.textContent).toContain("Current person · fake-user · 个人账号");
-    expect(h.byId("dingtalk-binding").isConnected).toBe(true); expect(h.byId("personal-access-keys").isConnected).toBe(true);
+    expect(h.byId("dingtalk-identities").isConnected).toBe(true); expect(h.byId("personal-access-keys").isConnected).toBe(true);
     // Personal integrations moved to 设置: the account page never reads them.
     expect(h.calls.some(call => call.path === "/api/admin/v1/integrations")).toBe(false);
     expect(h.calls.filter(call => call.path === "/api/auth/v1/tokens" || call.path === "/api/auth/v1/dingtalk").map(call => [call.path, call.init.method])).toEqual([["/api/auth/v1/tokens", "GET"], ["/api/auth/v1/dingtalk", "GET"]]);

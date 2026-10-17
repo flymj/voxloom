@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 
 import { BUILD_INFO } from "../build-info.ts";
@@ -86,6 +86,28 @@ export function prepareAccountTenant(platformPaths: VoxLoomPaths, accountId: str
     validatePath(settings, true);
   }
   return { accountId, platformRoot, root, home, temporary, paths: resolvePaths(root, {}) };
+}
+
+/**
+ * Removes `users/<accountId>` only while it is exactly the seeded skeleton (`home/`, `tmp/`, `projects/` empty, and
+ * `settings.json`). Anything else, or any unexpected file type, keeps the directory: "kept". "absent": nothing to remove.
+ */
+export function removeSeededTenant(platformPaths: VoxLoomPaths, accountId: string): "removed" | "kept" | "absent" {
+  validateAccountId(accountId);
+  const root = join(platformPaths.root, "users", accountId);
+  let info;
+  try { info = lstatSync(root); } catch (error) { if (isMissing(error)) return "absent"; return "kept"; }
+  if (!info.isDirectory() || info.isSymbolicLink()) return "kept";
+  try {
+    for (const name of readdirSync(root)) {
+      const entry = lstatSync(join(root, name));
+      if (name === "settings.json") { if (!entry.isFile()) return "kept"; continue; }
+      if (!["home", "tmp", "projects"].includes(name) || !entry.isDirectory() || entry.isSymbolicLink()
+        || readdirSync(join(root, name)).length > 0) return "kept";
+    }
+    rmSync(root, { recursive: true, force: true });
+    return "removed";
+  } catch { return "kept"; }
 }
 
 export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; webAccessDefault?: "1" | "0" }): Record<string, string> {

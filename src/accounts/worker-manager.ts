@@ -15,7 +15,6 @@ import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import { readSettings } from "../config/settings.ts";
 import { inspectChannelSender } from "./channel-sender-context.ts";
 import type { AccountStore } from "./store.ts";
-import { handleDingTalkBindingObservation } from "./dingtalk-binding-channel.ts";
 import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort } from "./private-task-channel.ts";
 import { parentLinkRunEventsSinkBound } from "../app.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
@@ -364,13 +363,6 @@ export class AccountWorkerManager implements AccountWorkerPool {
     let layout: AccountTenantLayout | null = null;
     relay.message = (message) => {
       if (worker.stopped) return;
-      if (layout !== null && handleDingTalkBindingObservation(message, {
-        userId: worker.userId, layout, accounts: this.#accounts,
-        allowed: () => !this.#closed && !worker.stopped && this.#kind === "serve" && !this.#chatOnly
-          && this.#workers.get(worker.userId) === worker && this.#enabled(worker.userId)
-          && typeof worker.child?.send === "function",
-        send: response => { if (!worker.stopped) worker.child?.send?.(response); },
-      })) return;
       if (layout !== null && worker.privateTask?.handle(message) === true) return;
       if (worker.handle !== null) return;
       try {

@@ -30,10 +30,16 @@ operator account page.
 
 New accounts registered in Console or Workbench are enabled and automatically
 receive DingTalk task permission. Operators can still revoke that permission.
-To bind an identity manually (existing password accounts), generate a short-lived command on the account page and send
-it to the connected robot in a private chat. A valid command completes binding
-immediately: the robot replies **绑定成功**, with no further web confirmation.
-Expired or rejected commands reply **绑定未完成** and explain how to retry.
+To attach an existing password account to a DingTalk identity, the person
+messages the robot privately and sends **关联已有帐号**. The robot replies with a
+one-time link (10 minutes); they sign in once with that account's password, and
+the identity moves to it. An auto-created account that has no data yet is merged
+away (its empty tenant directory is removed); otherwise it stays and the person is
+told to ask the operator. The robot confirms with a private notice naming the
+account. On the account page, 钉钉身份 lists the bound identities (自动 or
+已关联); linked ones can be released with 解除, but the last identity of a
+DingTalk-created account cannot be (it would be unreachable). The old
+generate-a-code binding flow is gone.
 
 Build VoxLoom, then start the console against the same data directory used by
 the message service:

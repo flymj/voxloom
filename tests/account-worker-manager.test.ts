@@ -277,6 +277,18 @@ describe("account worker manager", () => {
     await expect(manager.ensure(ids[0]!)).rejects.toThrow();
   });
 
+  test("the removed DingTalk binding observation IPC is ignored: no reply, no state change", async () => {
+    const { manager, children, ids } = await fixture("serve");
+    await manager.ensure(ids[0]!);
+    const sent: unknown[] = [];
+    (children[0] as unknown as { send: (message: unknown) => void }).send = message => { sent.push(message); };
+    children[0]!.message({ type: "dingtalk_binding_observe", requestId: "r1", connectionId: "c", code: "x", identity: {}, eventId: "e" });
+    await Bun.sleep(10);
+    expect(sent).toEqual([]);
+    expect(await manager.ensure(ids[0]!)).toBeDefined();
+    expect(children).toHaveLength(1);
+  });
+
   test("close cancels pending readiness, ignores late messages, and prevents new startup", async () => {
     const { manager, children, ids } = await fixture("console", false);
     const pending = manager.ensure(ids[0]!);

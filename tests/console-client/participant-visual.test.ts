@@ -147,10 +147,10 @@ describe("tasks structure", () => {
 });
 
 describe("account structure", () => {
-  test("page > shell head + identity line + Key table section + one DingTalk row (no layout columns, no advanced block)", async () => {
+  test("page > shell head + identity line + Key table section + DingTalk identities section (no layout columns, no advanced block)", async () => {
     const h = await featureHarness("./features/personal-account/index.ts", "createPersonalAccountPage", async (path: string) => {
       if (path === "/api/auth/v1/tokens") return { tokens: [] };
-      if (path === "/api/auth/v1/dingtalk") return { challenge: null, bindings: [] };
+      if (path === "/api/auth/v1/dingtalk") return { bindings: [], robots: [] };
       throw new Error("unexpected " + path);
     });
     await h.page.refresh(); await flush();
@@ -159,9 +159,9 @@ describe("account structure", () => {
     expect(childOf(first(page, "vl-page-head"), "page")).toBe(true);
     const identity = first(page, "account-identity");
     expect(childOf(identity, "page")).toBe(true); expect(within(first(identity, "avatar"), "account-identity")).toBe(true);
-    const keys = h.byId("personal-access-keys"), binding = h.byId("dingtalk-binding");
+    const keys = h.byId("personal-access-keys"), binding = h.byId("dingtalk-identities");
     expect(page.children.indexOf(identity)).toBeLessThan(page.children.indexOf(keys));
-    expect(byClass(binding, "acct-dingtalk-row")).toHaveLength(1);
+    expect(binding.textContent).toContain("关联已有帐号");
     // the old owner-account layout is gone
     for (const dead of ["account-layout", "account-main", "account-aside", "account-advanced", "personal-account-layout"]) expect(byClass(page, dead).length).toBe(0);
   });

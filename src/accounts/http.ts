@@ -2,6 +2,9 @@ import { z } from "zod";
 import { AccountError, type AccountSession, type AccountStore, type AccountUser, type AgentGrantRef } from "./store.ts";
 import type { PersonalAgentView } from "./personal-tools/http-contract.ts";
 import { DingTalkBindingError } from "./dingtalk-bindings.ts";
+import { join } from "node:path";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import { removeSeededTenant } from "./tenant-layout.ts";
 
 const COOKIE_NAME = "voxloom_session";
 const loginSchema = z.object({
@@ -96,12 +99,25 @@ export class AccountHttp {
        * work accounts, MCP servers, skills, agents). Absent: assume it does, so nothing is ever merged away by accident.
        */
       accountHasData?: (userId: string) => Promise<boolean> | boolean;
+      /** Platform paths: the merged auto account's seeded tenant directory is removed from here. */
+      platformPaths?: VoxLoomPaths;
+      /** Display names of the enabled DingTalk robots, for the "no identity yet" instruction of 我的账号. */
+      robotNames?: () => string[];
+      /** DMs a staff identity (the coordinator's `notifyIdentity`). */
+      notifyIdentity?: (identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string) => boolean;
     } = {},
   ) {
     this.#afterRegister = options.afterRegister;
     this.#resolveAgent = options.resolveAgent;
     this.#accountHasData = options.accountHasData;
+    this.#platformPaths = options.platformPaths;
+    this.#robotNames = options.robotNames;
+    this.#notifyIdentity = options.notifyIdentity;
   }
+
+  readonly #platformPaths: VoxLoomPaths | undefined;
+  readonly #robotNames: (() => string[]) | undefined;
+  readonly #notifyIdentity: ((identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string) => boolean) | undefined;
 
   readonly #accountHasData: ((userId: string) => Promise<boolean> | boolean) | undefined;
 
@@ -238,37 +254,15 @@ export class AccountHttp {
 
   async #dingtalkBinding(request: Request, path: string): Promise<Response> {
     if (path === "/link-existing" && request.method === "POST") return await this.#linkExisting(request);
-    const challenge = /^\/challenges\/([^/]+)\/(confirm|cancel)$/u.exec(path);
     const binding = /^\/bindings\/([^/]+)$/u.exec(path);
     const status = path === "" && request.method === "GET";
-    const issue = path === "/challenges" && request.method === "POST";
-    const change = challenge !== null && request.method === "POST";
     const remove = binding !== null && request.method === "DELETE";
-    if (!status && !issue && !change && !remove) {
-      return accountJson(404, { code: "not_found", message: "Not found." });
-    }
-    if (request.method === "POST") {
-      z.object({}).strict().parse(await readAccountJson(request, 8 * 1024));
-    }
-    // Body streaming may outlive logout, account switching or a password reset.
+    if (!status && !remove) return accountJson(404, { code: "not_found", message: "Not found." });
     // Resolve the cookie again immediately before the synchronous transaction.
     const user = this.#bindingManager(request);
     const store = this.store.dingtalkBindings();
-    if (status) return accountJson(200, { ...store.status(user.userId), accountOrigin: this.store.origin(user.userId) ?? "console", hasPassword: this.store.hasPassword(user.userId) });
-    if (issue) {
-      const issued = store.issue(user.userId);
-      return accountJson(201, { ...issued, command: `绑定 ${issued.code}` });
-    }
-    if (change) {
-      const id = z.string().uuid().parse(decodeURIComponent(challenge![1]!));
-      if (challenge![2] === "confirm") {
-        return accountJson(200, { binding: store.confirm(user.userId, id) });
-      }
-      store.cancel(user.userId, id);
-    } else {
-      const id = z.string().uuid().parse(decodeURIComponent(binding![1]!));
-      store.unbind(user.userId, id);
-    }
+    if (status) return accountJson(200, { ...store.status(user.userId), robots: this.#robots(), accountOrigin: this.store.origin(user.userId) ?? "console", hasPassword: this.store.hasPassword(user.userId) });
+    store.unbind(user.userId, z.string().uuid().parse(decodeURIComponent(binding![1]!)));
     return new Response(null, { status: 204, headers: { "cache-control": "no-store", "referrer-policy": "no-referrer" } });
   }
 
@@ -287,7 +281,24 @@ export class AccountHttp {
     // The caller may have changed during the data check; resolve the cookie again before the transaction.
     const again = this.#bindingManager(request);
     const moved = this.store.linkExistingAccount({ linkId: body.linkId, targetUserId: again.userId, hasData });
+    // The merge is committed; neither the notice nor the directory cleanup may fail the request.
+    this.#afterLinked(moved);
     return accountJson(200, { linked: true, userId: moved.toUserId });
+  }
+
+  #robots(): string[] {
+    try { return (this.#robotNames?.() ?? []).slice(0, 10); } catch { return []; }
+  }
+
+  #afterLinked(moved: { fromUserId: string; username: string; identities: Array<{ clientId: string; corpId: string; subjectId: string }> }): void {
+    for (const identity of moved.identities) {
+      try { this.#notifyIdentity?.(identity, `identity_linked:${moved.fromUserId}`, `你的钉钉身份已关联到帐号「${moved.username}」。如果不是你本人操作，请联系管理员。`); } catch { /* best effort */ }
+    }
+    if (this.#platformPaths === undefined) return;
+    try {
+      const outcome = removeSeededTenant(this.#platformPaths, moved.fromUserId);
+      if (outcome === "kept") console.warn(`link_existing_tenant_kept path=${join(this.#platformPaths.root, "users", moved.fromUserId)}`);
+    } catch { console.warn(`link_existing_tenant_cleanup_failed path=${join(this.#platformPaths.root, "users", moved.fromUserId)}`); }
   }
 
   #bindingManager(request: Request): AccountUser {

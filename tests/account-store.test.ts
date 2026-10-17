@@ -435,7 +435,7 @@ describe("R2 DingTalk identity as account", () => {
     if (created.outcome !== "created") throw new Error("unreachable");
     const linked = store.registerFromDingTalk(id({ clientId: "ding-b" }), NOW + 1);
     expect(linked).toMatchObject({ outcome: "linked", user: { userId: created.user.userId } });
-    expect(store.dingtalkBindings().status(created.user.userId, NOW).bindings).toHaveLength(2);
+    expect(store.dingtalkBindings().status(created.user.userId).bindings).toHaveLength(2);
     expect(store.listUsers()).toHaveLength(1);
     expect(store.auditEvents({ userId: created.user.userId }).map(e => e.event)).toEqual(["binding.linked_connection", "account.auto_provisioned"]);
     // a different corp is a different person

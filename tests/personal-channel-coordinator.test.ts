@@ -821,8 +821,10 @@ test("unbound sender: parked with one notice, the text kept, no task", async () 
   expect(out).toHaveLength(1);
   expect(out[0]).toMatchObject({ kind: "notice", dedupeKey: "onboarding:private", targetKind: "direct", audience: "initiator", recipient: { subjectKind: "staff", subjectId: STRANGER.subjectId } });
   const guide = f.bodyOf(id, "onboarding:private");
-  expect(guide).toContain("我的账号 → 钉钉身份 → 绑定 → 生成绑定码");
-  expect(guide).toContain("30 分钟");
+  expect(guide).toContain("本企业成员：私聊机器人即可自动创建帐号，无需注册。");
+  expect(guide).toContain("关联已有帐号");
+  expect(guide).toContain("请联系管理员在 Console 创建帐号");
+  expect(guide).not.toMatch(/vl[b]_|绑定码/u);
   expect((await f.service.tasks(U1, 50)).length).toBe(0);
   // a second message of the same unbound sender is parked on its own
   clock.t += 1000;

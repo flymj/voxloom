@@ -84,7 +84,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 72;
+export const REGISTRY_SCHEMA_VERSION = 73;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1993,7 +1993,8 @@ function addColumnIfMissing(
     | "coding_delivery_schedule"
     | "outbound"
     | "robot_push_grants"
-    | "account_access_tokens",
+    | "account_access_tokens"
+    | "account_dingtalk_bindings",
   column: string,
   definition: string,
 ): void {
@@ -3278,6 +3279,13 @@ export class Registry {
           // R6-3: persisted audit of delegated shared-plugin calls (principal = the sharer, requester = the member).
           db.exec(PLUGIN_AUDIT_DDL);
           current = 72;
+        }
+        if (current === 72) {
+          // R5: how a DingTalk identity came to be bound. Rows of DingTalk-origin accounts are 'auto'; every row that existed before
+          // (a console account's old binding or an R4 link) stays 'legacy' and may be unbound. The challenge table is dropped by SCHEMA.
+          addColumnIfMissing(db, "account_dingtalk_bindings", "kind", "TEXT NOT NULL DEFAULT 'legacy' CHECK (kind IN ('auto','linked','legacy'))");
+          db.exec("UPDATE account_dingtalk_bindings SET kind='auto' WHERE user_id IN (SELECT user_id FROM app_users WHERE origin='dingtalk')");
+          current = 73;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);

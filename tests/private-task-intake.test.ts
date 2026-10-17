@@ -377,7 +377,7 @@ test("in a direct chat a sender who cannot run as themselves gets the same read-
   expect(f.claim()).toHaveLength(0);
   expect(f.fixture.runtime.calls).toHaveLength(1);
   const text = f.fixture.runtime.calls[0]!.instructions.join("\n");
-  expect(text).toContain("需要先在管理台注册并绑定本人帐号");
+  expect(text).toContain("本企业成员私聊机器人即可自动创建帐号");
   expect(text).not.toContain("请私聊我（点我的头像）");
 });
 

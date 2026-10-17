@@ -973,7 +973,9 @@ export class AccountStore {
    * (AUTO_ACCOUNT_HAS_DATA, 409). The link must have been used already (that is what created the browser session), still be
    * inside its 10 minutes, and its account must be a password-less DingTalk-origin account.
    */
-  linkExistingAccount(input: { linkId: string; targetUserId: string; hasData: boolean; now?: number }): { fromUserId: string; toUserId: string } {
+  linkExistingAccount(input: { linkId: string; targetUserId: string; hasData: boolean; now?: number }): {
+    fromUserId: string; toUserId: string; username: string; identities: Array<{ clientId: string; corpId: string; subjectId: string }>;
+  } {
     return guarded(() => {
       const now = timestamp(input.now ?? Date.now());
       identifier(input.linkId); identifier(input.targetUserId);
@@ -986,10 +988,16 @@ export class AccountStore {
         const target = this.db.query("SELECT password_hash FROM app_users WHERE user_id=? AND enabled=1").get(input.targetUserId) as { password_hash: string | null } | null;
         if (auto === null || auto.origin !== "dingtalk" || auto.password_hash !== null || target === null || target.password_hash === null) throw new AccountError("LINK_INVALID");
         if (input.hasData) throw new AccountError("AUTO_ACCOUNT_HAS_DATA");
-        this.db.query("UPDATE account_dingtalk_bindings SET user_id=? WHERE user_id=?").run(input.targetUserId, fromUserId);
+        const moved = this.db.query("SELECT client_id,corp_id,subject_id FROM account_dingtalk_bindings WHERE user_id=? AND subject_kind='staff' ORDER BY created_at,binding_id")
+          .all(fromUserId) as Array<{ client_id: string; corp_id: string; subject_id: string }>;
+        const username = (this.db.query("SELECT username FROM app_users WHERE user_id=?").get(input.targetUserId) as { username: string }).username;
+        this.db.query("UPDATE account_dingtalk_bindings SET user_id=?,kind='linked' WHERE user_id=?").run(input.targetUserId, fromUserId);
         this.db.query("DELETE FROM app_users WHERE user_id=?").run(fromUserId);
         this.#audit("binding.linked_existing", input.targetUserId, { from_user_id: fromUserId, to_user_id: input.targetUserId }, now);
-        return { fromUserId, toUserId: input.targetUserId };
+        return {
+          fromUserId, toUserId: input.targetUserId, username,
+          identities: moved.map(row => ({ clientId: row.client_id, corpId: row.corp_id, subjectId: row.subject_id })),
+        };
       }).immediate();
     });
   }

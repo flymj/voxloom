@@ -137,7 +137,7 @@ type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" 
 /** Scene G (spec 5.4): the one sentence the read-only shared route adds to its instruction. */
 export const SHARED_READ_GROUP_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：请私聊我（点我的头像），我会在私聊里引导你注册并继续。";
 /** The same sentence for a direct chat, where "DM me" would point at the chat the user is already in. */
-export const SHARED_READ_DIRECT_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：需要先在管理台注册并绑定本人帐号，之后在这个私聊里就可以直接让我办。";
+export const SHARED_READ_DIRECT_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：本企业成员私聊机器人即可自动创建帐号，已有密码帐号可发送「关联已有帐号」；之后在这个私聊里就可以直接让我办。";
 /** The shared MCP of this group is configured but not mounted for this run. */
 export const SHARED_MCP_UNAVAILABLE_SENTENCE = "本群配置的共享工具这次暂不可用（来源帐号的凭据或服务异常），本轮没有挂载它们：不要假装使用过，如实告诉用户并请联系群管理员检查共享配置。";
 const SETUP_HINT =

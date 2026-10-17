@@ -116,7 +116,7 @@ test("disabling an installation's static bundle during completion discards its a
   expect(await f.run({ text: "gueststatic 是什么？" })).toEqual({ answer: CHANNEL_GUEST_UNAVAILABLE_TEXT, authenticationRequired: false, failureReason: "authority_unavailable" });
 });
 
-test("explicit onboarding questions receive embedded documentation and a trusted Console origin", async () => {
+test("explicit onboarding questions receive embedded documentation and the current account guide", async () => {
   const f = fixture([]);
   let prompt = "";
   const answer = createChannelGuestAnswer({ paths: f.paths, consoleOrigin: "https://voxloom.example.com", complete: async (_owner, input) => {
@@ -124,8 +124,9 @@ test("explicit onboarding questions receive embedded documentation and a trusted
     return JSON.stringify({ answer: "在 Console 注册并绑定即可，支持 Aone / Code、钉钉 DWS 和 GitHub。", authenticationRequired: false });
   } });
   expect((await answer({ intake: f.intake, agent: f.agent, text: "如何注册？支持哪些插件？" })).authenticationRequired).toBe(false);
-  expect(prompt).toContain("https://voxloom.example.com");
-  expect(prompt).toContain("无需邀请码");
+  expect(prompt).toContain("关联已有帐号");
+  expect(prompt).toContain("私聊机器人即可自动创建帐号");
+  expect(prompt).not.toMatch(/生成绑定码|vl[b]_|注册并登录/u);
   for (const name of ["Aone / Code", "钉钉 DWS", "GitHub"]) expect(prompt).toContain(name);
   expect(prompt).toContain("authenticationRequired 为 false");
 });

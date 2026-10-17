@@ -21,7 +21,7 @@ const order = (h: any, selectors: string[]) => {
 describe("我的账号 09 layout", () => {
   test("sections follow identity, Key, DingTalk and nothing else", async () => {
     const h = await account(); await h.page.refresh(); await flush();
-    const positions = order(h, [".account-identity", "#personal-access-keys", "#dingtalk-binding"]);
+    const positions = order(h, [".account-identity", "#personal-access-keys", "#dingtalk-identities"]);
     expect(positions.every(position => position >= 0)).toBe(true);
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
     expect(h.page.node.classList.contains("participant-account")).toBe(true);

@@ -1817,6 +1817,26 @@ test("accepted media callbacks log one safe inbox-correlated diagnostic and text
   }
 });
 
+test("text that looks like an old binding command is ordinary intake: persisted, ACKed once, no reply", async () => {
+  const client = new FakeStreamClient();
+  const accepted: string[] = [];
+  const adapter = new DingTalkAdapter({
+    credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+    acceptInbound: async event => { accepted.push(event.text); return { inboxId: `inbox-${accepted.length}`, duplicate: false }; },
+    openApi: fakeOpenApi({ sendFinalizedCard: async () => { throw new Error("no binding reply may be sent"); }, sendDirect: async () => { throw new Error("no binding reply may be sent"); } }),
+    clientFactory: () => client,
+  });
+  const code = "vl" + "b_" + "a".repeat(22);
+  try {
+    await adapter.connect(connection);
+    for (const [index, content] of [`绑定 ${code}`, code, "请解释 " + "vl" + "b_utils.ts", "绑定"].entries()) {
+      await client.callback?.({ headers: { messageId: `frame-${index}` }, data: JSON.stringify({ ...mentioned, msgId: `msg-${index}`, text: { content } }) });
+    }
+    expect(accepted.map(text => text.replace(/^@\S+\s*/u, "").trim())).toEqual([`绑定 ${code}`, code, "请解释 " + "vl" + "b_utils.ts", "绑定"]);
+    expect(client.callbackResponses.map(r => r.body)).toEqual(Array(4).fill({ accepted: true, duplicate: false }));
+  } finally { await adapter.disconnect("c1"); }
+});
+
 test("a failed media diagnostic log never prevents the accepted callback ACK", async () => {
   const client = new FakeStreamClient();
   const info = spyOn(console, "info").mockImplementation(() => { throw new Error("diagnostic sink unavailable"); });

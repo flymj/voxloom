@@ -1183,6 +1183,9 @@ export async function startAdminConsole(options: {
           prepareAccountTenant(options.paths, userId);
           return knowledge?.reconcile();
         },
+        platformPaths: options.paths,
+        robotNames: () => registry.listConnections().filter(item => item.provider === "dingtalk" && item.enabled).map(item => item.displayName),
+        notifyIdentity: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
         // R4 / spec 5.6: an auto-created account is merged away only while it owns nothing at all; any doubt answers "has data".
         accountHasData: async (userId) => {
           if (personalService !== null) {

@@ -23,7 +23,7 @@
 | 会话与渠道 | 会话 \| 入站连接 \| 推送机器人 | 消息的进与出；群知识、群共享、会话级代码仓库在会话详情里。 |
 | 共享给群 | — | 你的 MCP、插件、Skill 被共享到哪些群，可撤回。 |
 | 设置（侧栏底部） | 模型与供应商 \| 运行设置 \| 网页搜索 | 低频、全局。 |
-| 我的账号（头像菜单） | — | 身份、访问 Key、钉钉绑定。 |
+| 我的账号（头像菜单） | — | 身份、访问 Key、钉钉身份。 |
 
 要点：
 
@@ -47,9 +47,8 @@
 | `codingBriefTimeoutMs` | 仅 operator 可改（账号 worker 修改返回 403 `operator_required`），已不在参与者界面出现。编码任务摘要超时，默认 `30000`，允许 `1000–300000` 毫秒。 |
 | `codingBriefSettlementMarginMs` | 仅 operator 可改，同上。编码摘要收尾余量，默认 `5000`，允许 `0–60000` 毫秒。 |
 | `personalRunEventStreaming` | 个人运行事件流开关，默认 `true`。 |
-| `channelTaskAccess` | 渠道私有任务准入策略：默认 `allowlist`，另有 `bound_users`；账号绑定、启用状态及其它准入条件仍须满足。 |
-| `channelTaskUsers` | `allowlist` 策略允许发起任务的账号名单，默认空，最多 100 项；空名单关闭该策略下的准入。 |
-| `localExecution` | 管理员系统账号下的本地执行策略：`allowed` 或 `disabled`，默认 `allowed`。禁用时不能以模型控制的写入或命令绕过限制。 |
+| `isolation` | 运行隔离：`mode` 为 `shared_host`（默认，任务权限仅看帐号开关）或 `dedicated_executors`（要求本地执行禁用、Console 与入站隔离、专用执行器在线且边界已验证）；`localExecution` 为 `allowed`（默认）或 `disabled`。 |
+| （任务权限） | 不在 settings 中：每个帐号一条「钉钉任务权限」开关（注册或自动建号时默认开启），管理员在 Console 帐号页或 `voxloom channel users enable|disable` 调整。 |
 | `agentCallLimits` | Agent 调用的全局限制：`maxChildrenPerTask` 默认 `6`、范围 `1–12`；`maxDepth` 默认 `2`、范围 `1–4`。团队策略只能收紧限制。 |
 
 技能来源目录还受作用域约束：平台来源必须在平台数据根之外；账号来源仅允许在本账号 `projects/` 下，路径需通过验证。不要通过符号链接或手改设置绕过校验。
@@ -196,7 +195,7 @@ CLI（命令未变，来源链接现在接受上面的全部形式）：operator
 - 当前运行的配置和技能快照保持冻结。后续新运行解析最新 Agent 版本时使用新选择；指定旧版本的运行仍保持旧内容。
 - 内置产品技能随二进制更新；宿主物化时检查嵌入内容摘要并修复磁盘副本。用户编辑副本不是发布或持久更新方式。
 - 设置读取本身会读当前文件，但使用者有启动快照和逐次读取两种方式，不能笼统承诺所有配置都立即热加载。
-- `localExecution` 在启动时读取；修改后应按管理入口提示重新启动受影响的 serve、Console 和账号 worker。启动参数、环境变量、编码摘要超时与收尾余量也应在重新启动相关进程后验证。
+- `isolation.localExecution` 在启动时读取；修改后应按管理入口提示重新启动受影响的 serve、Console 和账号 worker。启动参数、环境变量、编码摘要超时与收尾余量也应在重新启动相关进程后验证。
 - `maxConcurrentInbox`、技能来源目录及部分准入判断按使用时读取；新个人任务构建时读取网页访问设置。它们不会改写已经运行中的任务授权和快照。
 - `personalRunEventStreaming` 在不同入口有不同生命周期；serve 是否创建事件流泵在启动时确定。渠道准入策略变更也应遵循管理入口给出的重启提示，不能保证整个部署无须重启。
 - KnowLoom 搜索入口会重新解析 endpoint；这只涉及连接配置生效，不会启动 KnowLoom，也不保证已有请求或旧授权租约继续有效。

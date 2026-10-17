@@ -2,6 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { ACCOUNT_SCHEMA, AccountStore } from "../src/accounts/store.ts";
 import { AccountHttp } from "../src/accounts/http.ts";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolvePaths } from "../src/config/paths.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 
 const databases: Database[] = [];
 const origin = "http://127.0.0.1:48791";
@@ -247,16 +252,25 @@ test("R2 password-less DingTalk account: the binding status reports origin, /pas
 });
 
 // ---- R4 / spec 5.6: 关联已有帐号 ----
+const tempRoots: string[] = [];
+afterEach(() => { for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 async function linkExistingFixture(options: { hasData?: boolean | undefined; noHook?: boolean } = {}) {
   const db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA); databases.push(db);
   const store = new AccountStore(db);
   const checked: string[] = [];
-  const http = new AccountHttp(store, origin, options.noHook === true ? {} : { accountHasData: userId => { checked.push(userId); return options.hasData === true; } });
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-link-existing-"))); tempRoots.push(root);
+  const paths = resolvePaths(root, {});
+  const dms: Array<{ identity: unknown; dedupeKey: string; text: string }> = [];
+  const http = new AccountHttp(store, origin, options.noHook === true ? {} : {
+    accountHasData: userId => { checked.push(userId); return options.hasData === true; },
+    platformPaths: paths, notifyIdentity: (identity, dedupeKey, text) => { dms.push({ identity, dedupeKey, text }); return true; },
+  });
   const identity = { clientId: "app-a", corpId: "corp-a", subjectId: "staff-a" };
   const auto = store.registerFromDingTalk({ ...identity, subjectKind: "staff", displayName: "Ada" });
   if (auto.outcome !== "created") throw new Error("fixture");
   const existing = await store.register({ username: "alice", password: "Alice-password-123" });
+  const tenant = prepareAccountTenant(paths, auto.user.userId);
   const issued = store.issueLoginLink({ userId: auto.user.userId, purpose: "link_existing", identity });
   const used = store.consumeLoginLink(issued.token);
   // the browser then logs in with the password: that ends the auto account's session and starts alice's
@@ -264,7 +278,7 @@ async function linkExistingFixture(options: { hasData?: boolean | undefined; noH
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   const link = (body: unknown, as = existing.user.userId) => new Request(`${origin}/api/auth/v1/dingtalk/link-existing`, {
     method: "POST", headers: { origin, "content-type": "application/json", cookie, "x-voxloom-account-id": as }, body: JSON.stringify(body) });
-  return { db, store, http, auto: auto.user, existing: existing.user, linkId: used.linkId, cookie, checked, link, identity };
+  return { db, store, http, auto: auto.user, existing: existing.user, linkId: used.linkId, cookie, checked, link, identity, tenant, dms };
 }
 
 test("link-existing moves the DingTalk binding to the logged-in password account and removes the empty auto account", async () => {
@@ -277,6 +291,43 @@ test("link-existing moves the DingTalk binding to the logged-in password account
   expect(f.store.getUser(f.auto.userId)).toBeNull();
   expect(f.store.dingtalkBindings().resolve({ ...f.identity, subjectKind: "staff" })?.userId).toBe(f.existing.userId);
   expect(f.store.auditEvents().find(e => e.event === "binding.linked_existing")?.detail).toEqual({ from_user_id: f.auto.userId, to_user_id: f.existing.userId });
+  expect(f.store.dingtalkBindings().status(f.existing.userId).bindings.map(b => b.kind)).toEqual(["linked"]);
+});
+
+test("a successful link DMs the identity and removes the untouched seeded tenant directory", async () => {
+  const f = await linkExistingFixture();
+  expect(existsSync(f.tenant.root)).toBe(true);
+  expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status).toBe(200);
+  expect(f.dms).toEqual([{ identity: f.identity, dedupeKey: `identity_linked:${f.auto.userId}`, text: "你的钉钉身份已关联到帐号「alice」。如果不是你本人操作，请联系管理员。" }]);
+  expect(existsSync(f.tenant.root)).toBe(false);
+});
+
+test("a tenant directory with anything beyond the seeded skeleton is kept and a warning names its path", async () => {
+  for (const [name, touch] of [
+    ["extra file", (root: string) => writeFileSync(join(root, "registry.sqlite"), "x")],
+    ["file in home", (root: string) => writeFileSync(join(root, "home", "notes.txt"), "x")],
+    ["extra directory", (root: string) => mkdirSync(join(root, "skills"))],
+  ] as const) {
+    const f = await linkExistingFixture();
+    touch(f.tenant.root);
+    const warnings: string[] = [];
+    const original = console.warn; console.warn = (message: unknown) => { warnings.push(String(message)); };
+    try { expect((await f.http.handle(f.link({ linkId: f.linkId })))!.status, name).toBe(200); } finally { console.warn = original; }
+    expect(existsSync(f.tenant.root), name).toBe(true);
+    expect(warnings, name).toEqual([`link_existing_tenant_kept path=${f.tenant.root}`]);
+    expect(f.store.getUser(f.auto.userId)).toBeNull();
+    expect(f.dms).toHaveLength(1);
+  }
+});
+
+test("neither a refused merge nor a failing DM disturbs the tenant directory or the result", async () => {
+  const refused = await linkExistingFixture({ hasData: true });
+  expect((await refused.http.handle(refused.link({ linkId: refused.linkId })))!.status).toBe(409);
+  expect(existsSync(refused.tenant.root)).toBe(true);
+  expect(refused.dms).toEqual([]);
+  const f = await linkExistingFixture();
+  const throwing = new AccountHttp(f.store, origin, { accountHasData: () => false, notifyIdentity: () => { throw new Error("ledger down"); } });
+  expect((await throwing.handle(f.link({ linkId: f.linkId })))!.status).toBe(200);
 });
 
 test("link-existing needs the session of the account that receives the identity, a same-origin request and a known link", async () => {

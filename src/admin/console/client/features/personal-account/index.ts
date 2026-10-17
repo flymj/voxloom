@@ -3,7 +3,7 @@ import { button, el, note } from "../../ui/dom.ts";
 import { pageShell, toast } from "../../ui/index.ts";
 import { createAccessKeys } from "./access-keys.ts";
 import { scrub } from "./metadata.ts";
-import { createDingtalkBinding, type AccountInfo } from "../settings/dingtalk-binding.ts";
+import { createDingtalkIdentities, type AccountInfo } from "./dingtalk-identities.ts";
 import { createAccountOrigin } from "./account-origin.ts";
 
 /** 我的账号 (spec §6.6): identity line, 访问 Key and one 钉钉身份 row. Personal integrations (QCA / Exa / Brave) live in 设置. */
@@ -14,7 +14,7 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   let disposed = false, updatedAt: number | null = null, refreshing = false;
   const shell = pageShell({
-    title: "我的账号", subtitle: operator ? "平台模式只显示当前身份。" : "登录、访问 Key 与钉钉绑定用来识别你是谁；用户组决定可用的 Agent，a1 / DWS 授权在「个人资源」。",
+    title: "我的账号", subtitle: operator ? "平台模式只显示当前身份。" : "登录、访问 Key 与钉钉身份用来识别你是谁；用户组决定可用的 Agent，a1 / DWS 授权在「个人资源」。",
     ...(operator ? {} : { secondary: { label: "回到任务", onClick: () => { if (current()) ctx.navigate("#tasks"); } }, refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } }),
   });
   function current() {
@@ -22,15 +22,15 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator || (!operator && !identity)) { dispose(); return false; }
     return true;
   }
-  let dingtalk: ReturnType<typeof createDingtalkBinding> | undefined;
+  let dingtalk: ReturnType<typeof createDingtalkIdentities> | undefined;
   const origin = createAccountOrigin({ ...ctx, isCurrent: current });
   const panelAvailable = () => current() && !refreshing && !dingtalk?.isBusy();
   const keys = createAccessKeys({ ...ctx, isCurrent: current }, panelAvailable);
   const bindingBox = el("section", "account-dingtalk acct-section");
-  /** The binding is rebuilt after a leave so a one-time command or old control can never come back. */
+  /** The identities section is rebuilt after a leave so an old control can never come back. */
   function mountBinding() {
     if (operator || dingtalk) return;
-    dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => current() && !refreshing && !keys.isBusy(), (info: AccountInfo | null) => { if (current()) origin.show(info); });
+    dingtalk = createDingtalkIdentities({ ...ctx, isCurrent: current }, () => current() && !refreshing && !keys.isBusy(), (info: AccountInfo | null) => { if (current()) origin.show(info); });
     bindingBox.replaceChildren(dingtalk.node);
   }
   mountBinding();

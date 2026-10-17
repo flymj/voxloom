@@ -10,7 +10,7 @@ import { Registry } from "../src/storage/registry.ts";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const stop of cleanups.splice(0).reverse()) await stop(); });
 
-test("the real console keeps the full binding lifecycle in the platform account store", async () => {
+test("the real console keeps the identity list and unbinding in the platform account store", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-binding-console-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root, {});
@@ -31,27 +31,16 @@ test("the real console keeps the full binding lifecycle in the platform account 
       origin: server.origin, "content-type": "application/json",
     }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  const created = await call(alice, "/challenges", "POST", {});
-  expect(created.status).toBe(201);
-  const issued = await created.json() as any;
-  expect(issued.command).toBe(`绑定 ${issued.code}`);
-  expect(created.headers.get("cache-control")).toBe("no-store");
-  const identity = { clientId: "configured-robot", corpId: "", subjectKind: "staff" as const, subjectId: "staff-123", displayName: "测试本人" };
-  // Only the trusted ingress writes this observation. No public route accepts an identity.
-  expect(accounts.dingtalkBindings().observe(issued.code, identity, "synthetic-private-message")).toBe("observed");
-  const observed = await (await call(alice)).json() as any;
-  expect(observed.challenge.identity).toEqual(identity);
-  expect(observed.bindings).toEqual([]);
-  expect(JSON.stringify(observed)).not.toContain(issued.code);
-  const other = await (await call(bob)).json() as any;
-  expect(other).toEqual({ challenge: null, bindings: [], accountOrigin: "console", hasPassword: true });
-  expect((await call(bob, `/challenges/${issued.challenge.challengeId}/confirm`, "POST", {})).status).toBe(404);
-  const response = await call(alice, `/challenges/${issued.challenge.challengeId}/confirm`, "POST", {});
-  expect(response.status).toBe(200);
-  const { binding } = await response.json() as any;
+  const identity = { clientId: "configured-robot", corpId: "corp-1", subjectKind: "staff" as const, subjectId: "staff-123", displayName: "测试本人" };
+  // Challenge routes are gone; the status has no challenge and lists the enabled robots by name.
+  expect((await call(alice, "/challenges", "POST", {})).status).toBe(404);
+  expect(await (await call(bob)).json()).toEqual({ bindings: [], robots: [], accountOrigin: "console", hasPassword: true });
+  const bound = accounts.dingtalkBindings().bindAutoProvisioned(alice.user.userId, identity);
+  const status = await (await call(alice)).json() as any;
+  expect(status.bindings).toMatchObject([{ bindingId: bound.bindingId, identity, kind: "auto" }]);
   expect(accounts.dingtalkBindings().resolve(identity)?.userId).toBe(alice.user.userId);
-  expect((await call(bob, `/bindings/${binding.bindingId}`, "DELETE")).status).toBe(404);
-  expect((await call(alice, `/bindings/${binding.bindingId}`, "DELETE")).status).toBe(204);
+  expect((await call(bob, `/bindings/${bound.bindingId}`, "DELETE")).status).toBe(404);
+  expect((await call(alice, `/bindings/${bound.bindingId}`, "DELETE")).status).toBe(204);
   expect(accounts.dingtalkBindings().resolve(identity)).toBeNull();
   expect(workerCalls).toBe(0);
 });

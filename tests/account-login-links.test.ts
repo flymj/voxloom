@@ -141,7 +141,8 @@ describe("link_existing merge (spec 5.6)", () => {
   test("moves the binding to the password account, deletes the empty auto account and audits", async () => {
     const f = await withPasswordAccount();
     const moved = f.store.linkExistingAccount({ linkId: f.linkId, targetUserId: f.existing.userId, hasData: false, now: NOW + 2 });
-    expect(moved).toEqual({ fromUserId: f.user.userId, toUserId: f.existing.userId });
+    expect(moved).toMatchObject({ fromUserId: f.user.userId, toUserId: f.existing.userId, username: f.existing.username });
+    expect(f.store.dingtalkBindings().status(f.existing.userId).bindings.map(b => b.kind)).toEqual(["linked"]);
     expect(f.store.getUser(f.user.userId)).toBeNull();
     expect(f.store.dingtalkBindings().resolve({ ...IDENTITY, subjectKind: "staff" })?.userId).toBe(f.existing.userId);
     expect(f.store.auditEvents().find(e => e.event === "binding.linked_existing")?.detail).toEqual({ from_user_id: f.user.userId, to_user_id: f.existing.userId });

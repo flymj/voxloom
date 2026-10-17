@@ -41,7 +41,6 @@ import {
   type IntakeView,
   type SubmitIntakeInput,
 } from "./personal-tools/channel-ledger.ts";
-import type { DingTalkBindingIpcPort } from "./dingtalk-binding-channel.ts";
 import { parseRunUserEventsEnvelope, personalRunUserEventsSchema, RUN_USER_EVENTS_ENVELOPE_TYPE } from "./personal-tools/parent-port.ts";
 import type { AccountTenantLayout } from "./tenant-layout.ts";
 import { isOnboardingPrivateKey } from "./personal-tools/registration-help.ts";
@@ -201,7 +200,12 @@ function requestIdOf(message: unknown): string | null {
 
 // ---------------------------------------------------------------- worker side
 
-export interface PrivateTaskIpcPort extends DingTalkBindingIpcPort {}
+export interface PrivateTaskIpcPort {
+  readonly connected: boolean;
+  send(message: unknown, callback?: (error: Error | null) => void): unknown;
+  on(event: "message" | "disconnect", listener: (message: unknown) => void): unknown;
+  removeListener(event: "message" | "disconnect", listener: (message: unknown) => void): unknown;
+}
 
 function processPort(): PrivateTaskIpcPort {
   return {

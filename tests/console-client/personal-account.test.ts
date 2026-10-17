@@ -36,7 +36,7 @@ describe("我的账号 (V4)", () => {
   });
 
   test("the 个人集成 block, the static 三件事 column, password fields and clear buttons are gone", async () => {
-    const h = await harness(path => path === tokensPath ? { tokens: [key(tokenA)] } : path === root ? { challenge: null, bindings: [binding()] } : undefined);
+    const h = await harness(path => path === tokensPath ? { tokens: [key(tokenA)] } : path === root ? { bindings: [binding()], robots: [] } : undefined);
     await h.page.refresh(); await flush();
     const text = h.page.node.textContent;
     for (const gone of ["个人集成", "三件事", "QCA", "Exa", "Brave", "高级"]) expect(text).not.toContain(gone);
@@ -118,17 +118,16 @@ describe("我的账号 (V4)", () => {
     h.dispose();
   });
 
-  test("钉钉身份 is one row: 未绑定 [绑定], or 已绑定 <subject> [解绑]", async () => {
+  test("钉钉身份 lists identities (no row/buttons when none): the link instruction, or rows with 解除 for non-auto ones", async () => {
     const unbound = await harness(); await unbound.page.refresh(); await flush();
-    const row = unbound.byId("dingtalk-binding").querySelector(".acct-dingtalk-row")!;
-    expect(row.textContent).toContain("钉钉身份"); expect(row.textContent).toContain("未绑定");
-    expect(row.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["绑定"]);
+    const none = unbound.byId("dingtalk-identities");
+    expect(none.textContent).toContain("钉钉身份"); expect(none.textContent).toContain("关联已有帐号");
+    expect(none.querySelectorAll("button")).toHaveLength(0);
     unbound.dispose();
-    const bound = await harness(path => path === root ? { challenge: null, bindings: [binding()] } : undefined); await bound.page.refresh(); await flush();
-    const line = bound.byId("dingtalk-binding").querySelector(".acct-dingtalk-row")!;
-    expect(line.textContent).toContain("已绑定"); expect(line.textContent).toContain("测试本人");
-    expect(line.querySelectorAll("button").map((b: any) => b.textContent)).toContain("解绑");
-    expect(bound.byId("dingtalk-binding").querySelectorAll(".acct-dingtalk-row")).toHaveLength(1);
+    const bound = await harness(path => path === root ? { bindings: [{ ...binding(), kind: "linked" }] } : undefined); await bound.page.refresh(); await flush();
+    const line = bound.byId("dingtalk-identities");
+    expect(line.textContent).toContain("已关联"); expect(line.textContent).toContain("测试本人");
+    expect(line.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["解除"]);
     bound.dispose();
   });
 
@@ -136,7 +135,7 @@ describe("我的账号 (V4)", () => {
     const h = await harness(undefined, true); await h.page.refresh(); await flush();
     expect(h.page.node.textContent).toContain("平台模式");
     expect(h.page.node.textContent).toContain("平台模式不能管理个人授权，请退出平台模式后使用个人账号登录");
-    expect(h.page.node.querySelector("#personal-access-keys")).toBeNull(); expect(h.page.node.querySelector("#dingtalk-binding")).toBeNull();
+    expect(h.page.node.querySelector("#personal-access-keys")).toBeNull(); expect(h.page.node.querySelector("#dingtalk-identities")).toBeNull();
     expect(h.calls).toEqual([]); expect(h.page.isBusy()).toBe(false); expect(await h.page.beforeLeave()).toBe(true);
     expect(h.navigations).toEqual([]); h.dispose();
   });
@@ -180,12 +179,12 @@ describe("我的账号 (V4)", () => {
 });
 
 describe("R2 帐号来源 and 设置密码", () => {
-  const auto = (extra: Record<string, unknown> = {}) => (path: string) => path === root ? { challenge: null, bindings: [binding()], accountOrigin: "dingtalk", hasPassword: false, ...extra } : undefined;
-  test("a DingTalk-provisioned account shows its origin, 已绑定（自动） and sets a first password once", async () => {
+  const auto = (extra: Record<string, unknown> = {}) => (path: string) => path === root ? { bindings: [{ ...binding(), kind: "auto" }], accountOrigin: "dingtalk", hasPassword: false, ...extra } : undefined;
+  test("a DingTalk-provisioned account shows its origin, 自动 identity and sets a first password once", async () => {
     const h = await harness((path, options) => path === "/api/auth/v1/password" ? (options?.method === "POST" ? { hasPassword: true } : undefined) : auto()(path));
     await h.page.refresh(); await flush();
     const text = h.page.node.textContent;
-    expect(text).toContain("帐号来源：钉钉自动创建"); expect(text).toContain("已绑定（自动）"); expect(text).toContain("设置密码（可选）");
+    expect(text).toContain("帐号来源：钉钉自动创建"); expect(text).toContain("测试本人 · 自动"); expect(text).toContain("设置密码（可选）");
     h.input("account-set-password", "short"); await click(h, "设置密码"); expect(writes(h)).toHaveLength(0);
     h.input("account-set-password", "a-long-enough-password"); await click(h, "设置密码");
     expect(writes(h).at(-1)).toEqual({ path: "/api/auth/v1/password", options: { method: "POST", body: { password: "a-long-enough-password" } } });
@@ -196,9 +195,9 @@ describe("R2 帐号来源 and 设置密码", () => {
   test("a console account shows 控制台注册 and no password form; an older server shows neither", async () => {
     const consoleAccount = await harness(auto({ accountOrigin: "console", hasPassword: true }));
     await consoleAccount.page.refresh(); await flush();
-    expect(consoleAccount.page.node.textContent).toContain("帐号来源：控制台注册"); expect(consoleAccount.page.node.textContent).not.toContain("设置密码"); expect(consoleAccount.page.node.textContent).not.toContain("已绑定（自动）");
+    expect(consoleAccount.page.node.textContent).toContain("帐号来源：控制台注册"); expect(consoleAccount.page.node.textContent).not.toContain("设置密码");
     consoleAccount.dispose();
-    const old = await harness(path => path === root ? { challenge: null, bindings: [binding()] } : undefined);
+    const old = await harness(path => path === root ? { bindings: [binding()], robots: [] } : undefined);
     await old.page.refresh(); await flush();
     expect(old.page.node.textContent).not.toContain("帐号来源"); old.dispose();
   });

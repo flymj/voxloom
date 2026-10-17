@@ -1,7 +1,7 @@
 import type { FeatureContext } from "../types.ts";
 import { button, el, field, input, note, status } from "../../ui/dom.ts";
 import { toast } from "../../ui/index.ts";
-import type { AccountInfo } from "../settings/dingtalk-binding.ts";
+import type { AccountInfo } from "./dingtalk-identities.ts";
 
 const ORIGIN_TEXT = { dingtalk: "钉钉自动创建", console: "控制台注册" } as const;
 const endpoint = "/api/auth/v1/password";
