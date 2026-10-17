@@ -49,7 +49,7 @@ import { TaskGrantStore, type TaskGrantAuthority } from "../ops/task-grant.ts";
 import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
 import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
 import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
-import { ACCOUNT_SCHEMA, AccountStore } from "../accounts/store.ts";
+import { ACCOUNT_SCHEMA, AccountStore, upgradeAppUsersTable } from "../accounts/store.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
   executionNodeCreateSchema,
@@ -80,7 +80,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 69;
+export const REGISTRY_SCHEMA_VERSION = 70;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -2068,6 +2068,8 @@ export class Registry {
     db.exec("PRAGMA foreign_keys=ON");
     // G3 C9: rewrites zero the freed bytes instead of leaving them in free pages.
     db.exec("PRAGMA secure_delete=ON");
+    // v69 -> v70 rebuilds app_users (nullable password_hash, origin); it needs foreign keys OFF, so it runs before the migration transaction.
+    upgradeAppUsersTable(db);
     db.transaction(() => {
       db.exec(SCHEMA);
       const version = db
@@ -3226,6 +3228,10 @@ export class Registry {
           addColumnIfMissing(db, "audit", "actor_id", "TEXT");
           db.exec(MCP_AUDIT_DDL);
           current = 69;
+        }
+        if (current === 69) {
+          // app_users (nullable password_hash, origin) was rebuilt by upgradeAppUsersTable before this transaction; account_audit comes from SCHEMA.
+          current = 70;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);

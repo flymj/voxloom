@@ -971,4 +971,23 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     expect(detail.principal).toEqual({ kind: "account", account_id: view.request.userId });
     expect(detail.requester).toEqual({ kind: "channel_member", subject_kind: "staff", subject_id: ADA.subjectId, account_id: X });
   });
+
+  test("R2 an auto-provisioned requester runs as its new account: principal and requester.account_id are that account, nothing is shared", async () => {
+    const BEA = member(2, "Bea");
+    const f = await coordinatorWorld("own", { bound: {} });
+    const bound: Record<string, string> = {};
+    const base = f.basePorts();
+    // The store is replaced by a map here: the first contact creates the binding of BEA to U1 (an enabled account).
+    const c = new ChannelTaskCoordinator({ ...base,
+      resolveSender: (s: ChannelSender) => bound[s.subjectId] === undefined ? null : { userId: bound[s.subjectId]! },
+      provisionDingTalkAccount: (identity) => { bound[identity.subjectId] = U1; return { userId: U1, outcome: "created" }; } });
+    const row = await f.settled(f.submit(BEA, "hello"), c);
+    expect(row).toMatchObject({ outcome: "task", userId: U1 });
+    const detail = resolvedOf(await stepsOf(f, U1, row.requestId!));
+    expect(detail.principal).toEqual({ kind: "account", account_id: U1 });
+    expect(detail.requester).toEqual({ kind: "channel_member", subject_kind: "staff", subject_id: BEA.subjectId, account_id: U1 });
+    expect(detail.delegation).toBeNull();
+    // the account is the requester's alone: another account cannot read the task
+    await expect(f.service.task(X, row.requestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
 });

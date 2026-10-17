@@ -707,3 +707,29 @@ test("personal settings describe basic web tools without a second account switch
   expect(h.page.node.textContent).toContain("单个会话能否访问外网，在该会话上开关");
   expect(writes(h)).toHaveLength(0); h.dispose();
 });
+
+describe("R2 钉钉帐号 settings row", () => {
+  test("the operator toggles auto-provisioning and saves the cap; participants do not see the row", async () => {
+    let auto = { enabled: true, maxAccountsPerCorp: null as number | null };
+    const h = await harness((p, o) => {
+      if (p !== "/settings") return;
+      if (o?.method === "PATCH") { auto = { ...auto, ...o.body.dingtalkAutoProvision }; return {}; }
+      return { schemaVersion: 1, webAccessEnabled: true, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, dingtalkAutoProvision: auto };
+    }, true);
+    await h.page.refresh(); await click(h, "运行设置");
+    expect(h.page.node.textContent).toContain("钉钉企业成员首次联系机器人时自动创建帐号");
+    expect(h.byId("setting-dingtalk-auto-provision").checked).toBe(true);
+    h.input("setting-auto-provision-cap", "x"); await click(h, "保存上限"); expect(writes(h)).toHaveLength(0);
+    h.input("setting-auto-provision-cap", "25"); await click(h, "保存上限");
+    expect(writes(h).at(-1).options.body).toEqual({ dingtalkAutoProvision: { maxAccountsPerCorp: 25 } });
+    expect(h.byId("setting-auto-provision-cap").value).toBe("25");
+    const box = h.byId("setting-dingtalk-auto-provision"); box.checked = false; box.dispatch("change"); await flush();
+    expect(writes(h).at(-1).options.body).toEqual({ dingtalkAutoProvision: { maxAccountsPerCorp: 25 } });
+    await click(h, "确认");
+    expect(writes(h).at(-1).options.body).toEqual({ dingtalkAutoProvision: { enabled: false } });
+    expect(auto.enabled).toBe(false);
+    h.dispose();
+    const participant = await harness(); await participant.page.refresh(); await click(participant, "运行设置");
+    expect(participant.page.node.textContent).not.toContain("自动创建帐号"); participant.dispose();
+  });
+});

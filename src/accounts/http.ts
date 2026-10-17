@@ -12,6 +12,8 @@ const registerSchema = loginSchema.extend({
   displayName: z.string().trim().min(1).max(120).optional(),
 }).strict();
 
+const passwordSchema = z.object({ password: z.string().min(1).max(256) }).strict();
+
 export class AccountHttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
     super(message);
@@ -152,6 +154,17 @@ export class AccountHttp {
         const { token, tokenId, expiresAt } = this.store.issueAccessToken(user.userId, this.origin, Date.now());
         return accountJson(201, { token, tokenId, expiresAt });
       }
+      if (request.method === "POST" && path === "/api/auth/v1/password") {
+        // R2: a password-less (DingTalk-provisioned) account may set its first password; accounts with one use the operator reset.
+        const body = passwordSchema.parse(await readAccountJson(request, 8 * 1024));
+        const user = this.#bindingManager(request);
+        const key = `password:${user.userId}`;
+        if (!this.#admit(key)) return accountJson(429, { code: "rate_limited", message: "Too many attempts. Try again later." }, { "retry-after": "900" });
+        if (this.store.hasPassword(user.userId)) throw new AccountHttpError(409, "password_exists", "This account already has a password.");
+        this.#active += 1;
+        try { await this.store.setPassword(user.userId, body.password); } finally { this.#active -= 1; }
+        return accountJson(200, { hasPassword: true });
+      }
       const tokenPath = /^\/api\/auth\/v1\/tokens\/([^/]+)$/u.exec(path);
       if (tokenPath !== null && request.method === "DELETE") {
         const user = this.#tokenManager(request);
@@ -224,7 +237,7 @@ export class AccountHttp {
     // Resolve the cookie again immediately before the synchronous transaction.
     const user = this.#bindingManager(request);
     const store = this.store.dingtalkBindings();
-    if (status) return accountJson(200, store.status(user.userId));
+    if (status) return accountJson(200, { ...store.status(user.userId), accountOrigin: this.store.origin(user.userId) ?? "console", hasPassword: this.store.hasPassword(user.userId) });
     if (issue) {
       const issued = store.issue(user.userId);
       return accountJson(201, { ...issued, command: `绑定 ${issued.code}` });

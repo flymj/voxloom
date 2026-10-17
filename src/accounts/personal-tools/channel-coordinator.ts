@@ -109,6 +109,13 @@ export interface ChannelTaskCoordinatorPorts {
   /** `intake` is the row being resolved; a workbench sender is an account that must equal the row's host account and Agent owner. */
   resolveSender(sender: ChannelSender, intake: IntakeView): { userId: string } | null;
   /**
+   * R2: a DingTalk staff identity on a trusted connection IS an account. Called only when `resolveSender` found nobody, the sender is
+   * `staff` with a corp id, on DingTalk. The host reads the auto-provision settings (enabled, per-corp cap) and the store creates (or
+   * links, across connections) the account. `refused` is a stable reason; null/throw leaves today's guest/park path untouched.
+   */
+  provisionDingTalkAccount?(identity: { clientId: string; corpId: string; subjectKind: "staff"; subjectId: string; displayName: string }, intake: IntakeView):
+    { userId: string; outcome: "created" | "linked" | "existing" } | { refused: "disabled" | "cap" | "account_disabled" } | null;
+  /**
    * Account sharing: re-verifies the intake's capability source against the host's own record and names the account the task
    * runs as. The platform host re-reads the registry installation; an account host only accepts its own account. A refusal is a
    * stable reason code. Absent port: every account-share intake is refused.
@@ -168,6 +175,9 @@ const CLAIM_LIMIT = 20;
 /** An intake of a sender with no bound user waits this long for the binding (6A.4). */
 export const BINDING_TTL_MS = 15 * 60_000;
 const PARKED_LIMIT = 50;
+/** Scene C (spec 5.4): the first private message to an account that was just created from the sender's DingTalk identity. */
+export const onboardingWelcomeText = (agentName: string): string =>
+  `你好，我是 ${agentName.trim() === "" ? "VoxLoom" : agentName.trim()}。我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号，现在可以直接给我派任务。需要我用你的工作帐号（a1 / GitHub / DWS）做事时，我会在这里发连接链接；你也可以随时说「连接 a1」。说「打开管理台」可以进 Console。`;
 const WATCH_LIMIT = 200;
 const REBUILD_SCAN = 500;
 const RECEIPT_LIMIT = 500;
@@ -351,7 +361,12 @@ export class ChannelTaskCoordinator {
 
   async #handle(intake: IntakeView, text: string, images?: readonly RuntimeImageAttachment[]): Promise<void> {
     if (intake.capabilitySource !== null) return this.#handleShared(intake, text, images);
-    const who = this.#p.resolveSender(intake.sender, intake);
+    let who = this.#p.resolveSender(intake.sender, intake);
+    let provisioned: "created" | "linked" | "existing" | null = null;
+    if (who === null) {
+      const result = this.#provision(intake);
+      if (result !== null) { who = { userId: result.userId }; provisioned = result.outcome; }
+    }
     // A workbench sender is never "not bound yet": the account is the identity, so a mismatch is a refusal, not a parked wait.
     if (who === null) {
       if (intake.provider === "workbench") return this.#reject(intake, "workbench_identity_unavailable");
@@ -364,7 +379,60 @@ export class ChannelTaskCoordinator {
       if (answer.authenticationRequired) return this.#park(intake, answer.answer);
       return this.#guestReply(intake, answer);
     }
+    if (provisioned === "created") this.#welcome(intake);
     return this.#proceed(intake, ownAuthority(intake.sender, who.userId), text, intake.expiresAt !== null, images);
+  }
+
+  /**
+   * R2 auto-provisioning (spec D1). Only a trusted DingTalk `staff` identity with a corp id qualifies; `open` subjects and staff
+   * without a corp keep today's guest/park behaviour. Any refusal or failure returns null, so the old path runs unchanged.
+   */
+  #provision(intake: IntakeView): { userId: string; outcome: "created" | "linked" | "existing" } | null {
+    const s = intake.sender;
+    if (this.#p.provisionDingTalkAccount === undefined || intake.provider !== "dingtalk" || s.subjectKind !== "staff"
+      || s.corpId.trim() === "" || s.subjectId.trim() === "" || s.clientId.trim() === "") return null;
+    const detail = { corp_id: s.corpId, subject_id: s.subjectId, connection_id: intake.connectionId };
+    let result: ReturnType<NonNullable<ChannelTaskCoordinatorPorts["provisionDingTalkAccount"]>>;
+    try {
+      result = this.#p.provisionDingTalkAccount({ clientId: s.clientId, corpId: s.corpId, subjectKind: "staff", subjectId: s.subjectId, displayName: s.displayName }, intake);
+    } catch (error) {
+      const code = error instanceof Error ? error.name : "unknown";
+      this.#onboardingEvent(intake, "onboarding.provision_failed", "自动建号失败，按未注册处理", { ...detail, error: code }, "warn");
+      log("warn", "channel-coordinator", "onboarding.provision_failed", { correlation_id: intake.correlationId, ...detail, error: code });
+      return null;
+    }
+    if (result === null) return null;
+    if ("refused" in result) {
+      const reason = result.refused === "account_disabled" ? "disabled" : result.refused;
+      this.#onboardingEvent(intake, "onboarding.provision_refused", "未自动建号", { reason, ...detail });
+      log("info", "channel-coordinator", "onboarding.provision_refused", { correlation_id: intake.correlationId, reason, ...detail });
+      return null;
+    }
+    const event = { user_id: result.userId, ...detail };
+    if (result.outcome === "created") {
+      this.#onboardingEvent(intake, "onboarding.auto_provisioned", "已根据钉钉企业身份自动创建帐号", event);
+      log("info", "channel-coordinator", "onboarding.auto_provisioned", { correlation_id: intake.correlationId, ...event });
+    } else if (result.outcome === "linked") {
+      this.#onboardingEvent(intake, "onboarding.connection_linked", "已把此连接关联到同一企业身份的已有帐号", event);
+      log("info", "channel-coordinator", "onboarding.connection_linked", { correlation_id: intake.correlationId, ...event });
+    }
+    return result;
+  }
+
+  /** Scene C: the first contact of a freshly provisioned account in a DM gets one private welcome before the normal reply. */
+  #welcome(intake: IntakeView): void {
+    if (intake.conversationKind !== "direct") return;
+    let name = "";
+    try { name = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId })?.displayName ?? ""; } catch { /* the default name below */ }
+    try {
+      this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "onboarding:welcome", kind: "notice", audience: "initiator", targetKind: "direct", text: onboardingWelcomeText(name) });
+    } catch { /* the welcome is best effort; the task itself must still run */ }
+  }
+
+  /** Task-less onboarding event: the installation trace of the message's correlation id (what `channel inspect` reads). */
+  #onboardingEvent(intake: IntakeView, kind: string, title: string, detail: Record<string, unknown>, level: "info" | "warn" | "error" = "info"): void {
+    this.#installationStep(intake.installationId, intake.connectionId, intake.correlationId,
+      { at: (this.#p.now ?? Date.now)(), origin: "host", kind, level, title, detail: detail as TraceJson } as TraceStepInput);
   }
 
   /**

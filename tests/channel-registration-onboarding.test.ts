@@ -122,3 +122,31 @@ for (const bound of [false, true]) {
     expect(f.sessionCount()).toBe(0);
   });
 }
+// R2: a trusted DingTalk staff identity is an account, so the guest/park/guide path is not reached for it.
+test("R2 unregistered staff in a group is provisioned: no guest answer, no park, no guide, the task is admitted", async () => {
+  const f = fixture(true); let provisioned = 0;
+  f.ports.provisionDingTalkAccount = () => { provisioned++; return { userId: PLATFORM_OWNER_ACCOUNT_ID, outcome: "created" as const }; };
+  const id = f.submit(); await f.coordinator().tick();
+  expect(provisioned).toBe(1);
+  expect(f.counts()).toEqual({ guestCalls: 0, admitted: 1 });
+  expect(f.ledger.getIntake(id)).toMatchObject({ expiresAt: null });
+  expect(f.ledger.getIntake(id)?.outcome).not.toBe("pending_binding");
+  const keys = f.claim().map(d => d.dedupeKey);
+  expect(keys).not.toContain("registration_help:private"); expect(keys).not.toContain("registration_help:receipt"); expect(keys).not.toContain("onboarding:welcome");
+});
+test("R2 open subjects keep the guest answer and the registration guide", async () => {
+  const f = fixture(true); let provisioned = 0;
+  f.ports.provisionDingTalkAccount = () => { provisioned++; return { userId: PLATFORM_OWNER_ACCOUNT_ID, outcome: "created" as const }; };
+  const id = f.submit({ sender: { ...f.input.sender, subjectKind: "open", subjectId: "open-a" } }); await f.coordinator().tick();
+  expect(provisioned).toBe(0);
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
+  expect(f.counts()).toEqual({ guestCalls: 1, admitted: 0 });
+  expect(f.ledger.listDeliveries({ intakeId: id }).map(d => d.dedupeKey).sort()).toEqual(["guest_answer", "registration_help:receipt"]);
+});
+test("R2 disabled provisioning leaves today's guide path untouched", async () => {
+  const f = fixture(true);
+  f.ports.provisionDingTalkAccount = () => ({ refused: "disabled" as const });
+  const id = f.submit(); await f.coordinator().tick();
+  expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
+  expect(f.ledger.listDeliveries({ intakeId: id }).map(d => d.dedupeKey).sort()).toEqual(["guest_answer", "registration_help:private"]);
+});

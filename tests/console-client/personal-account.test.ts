@@ -178,3 +178,28 @@ describe("我的账号 (V4)", () => {
     const retained = h.document.createTextNode("PRIVATE_RETAINED_IDENTITY"); h.page.node.append(retained); h.dispose(); expect(retained.textContent).toBe("");
   });
 });
+
+describe("R2 帐号来源 and 设置密码", () => {
+  const auto = (extra: Record<string, unknown> = {}) => (path: string) => path === root ? { challenge: null, bindings: [binding()], accountOrigin: "dingtalk", hasPassword: false, ...extra } : undefined;
+  test("a DingTalk-provisioned account shows its origin, 已绑定（自动） and sets a first password once", async () => {
+    const h = await harness((path, options) => path === "/api/auth/v1/password" ? (options?.method === "POST" ? { hasPassword: true } : undefined) : auto()(path));
+    await h.page.refresh(); await flush();
+    const text = h.page.node.textContent;
+    expect(text).toContain("帐号来源：钉钉自动创建"); expect(text).toContain("已绑定（自动）"); expect(text).toContain("设置密码（可选）");
+    h.input("account-set-password", "short"); await click(h, "设置密码"); expect(writes(h)).toHaveLength(0);
+    h.input("account-set-password", "a-long-enough-password"); await click(h, "设置密码");
+    expect(writes(h).at(-1)).toEqual({ path: "/api/auth/v1/password", options: { method: "POST", body: { password: "a-long-enough-password" } } });
+    expect(h.page.node.textContent).not.toContain("设置密码（可选）"); expect(h.page.node.textContent).toContain("帐号来源：钉钉自动创建");
+    expect(h.page.node.textContent).not.toContain("a-long-enough-password");
+    h.dispose();
+  });
+  test("a console account shows 控制台注册 and no password form; an older server shows neither", async () => {
+    const consoleAccount = await harness(auto({ accountOrigin: "console", hasPassword: true }));
+    await consoleAccount.page.refresh(); await flush();
+    expect(consoleAccount.page.node.textContent).toContain("帐号来源：控制台注册"); expect(consoleAccount.page.node.textContent).not.toContain("设置密码"); expect(consoleAccount.page.node.textContent).not.toContain("已绑定（自动）");
+    consoleAccount.dispose();
+    const old = await harness(path => path === root ? { challenge: null, bindings: [binding()] } : undefined);
+    await old.page.refresh(); await flush();
+    expect(old.page.node.textContent).not.toContain("帐号来源"); old.dispose();
+  });
+});

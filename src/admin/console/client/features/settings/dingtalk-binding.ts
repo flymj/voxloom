@@ -66,14 +66,15 @@ const active = (challenge: Challenge) => (challenge.status === "waiting" || chal
  * An independent, account-scoped binding entry: one summary row on the page, everything else in a secondary panel
  * that opens on demand. Never owns the API-key form's drafts.
  */
-export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean) {
+export type AccountInfo = { origin: "console" | "dingtalk"; hasPassword: boolean };
+export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean, onAccount: (info: AccountInfo | null) => void = () => {}) {
   const node = el("section", "account-binding"), rowSlot = el("div"), message = status(), commandSlot = el("div", "binding-command");
   node.id = "dingtalk-binding"; node.append(rowSlot);
   // Closing the panel is "leaving": the one-time command must not survive it.
   const panel = createSecondaryPanel({ title: "钉钉身份绑定", className: "binding-panel", onClose: () => clearCommand() });
   const account = ctx.session.user?.userId;
   let disposed = false, working = false, epoch = 0, viewEpoch = 0;
-  let snapshot: Snapshot | null = null, feedback = "尚未读取绑定状态。";
+  let snapshot: Snapshot | null = null, auto = false, feedback = "尚未读取绑定状态。";
   let commandNode: HTMLElement | undefined;
 
   function clearCommand() {
@@ -117,7 +118,7 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
     const challenge = snapshot.challenge;
     if (challenge && active(challenge)) details.push({ text: challenge.status === "observed" ? "已观察到身份，待你确认" : "绑定码已生成，等待私聊指令", warn: true });
     else if (!first) details.push({ text: "需要时再绑定" });
-    return { state: first ? "已绑定" : "未绑定", muted: !first, details };
+    return { state: first ? (auto ? "已绑定（自动）" : "已绑定") : "未绑定", muted: !first, details };
   }
   function panelBody(): HTMLElement[] {
     const parts: HTMLElement[] = [note(scope, "hint binding-scope")];
@@ -211,6 +212,11 @@ export function createDingtalkBinding(ctx: FeatureContext, canAct: () => boolean
     await run("read", async ticket => {
       guard(ticket); const result = await ctx.request(root); guard(ticket);
       snapshot = parseSnapshot(result); feedback = "";
+      // R2: the status also says how the account was created and whether it has a Console password (absent from an older server).
+      const data = object(result);
+      auto = data.accountOrigin === "dingtalk";
+      onAccount(data.accountOrigin === "dingtalk" || data.accountOrigin === "console"
+        ? { origin: data.accountOrigin, hasPassword: data.hasPassword !== false } : null);
     });
   }
   async function generate() {

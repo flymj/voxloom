@@ -3,7 +3,7 @@ import { button, el, note, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 
-type User = { userId: string; username: string; displayName?: string; enabled: boolean; channelTaskPermission?: { mode: "allowlist" | "bound_users"; enabled: boolean } };
+type User = { userId: string; username: string; displayName?: string; enabled: boolean; origin?: "console" | "dingtalk"; channelTaskPermission?: { mode: "allowlist" | "bound_users"; enabled: boolean } };
 
 export function createAccountsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), list = el("div"), editor = el("div"), message = status();
@@ -35,7 +35,7 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
       const u = await ctx.request("/users");
       if (!current() || ticket !== loadEpoch) return;
       if (!Array.isArray(u)) throw new Error("Invalid response");
-      users = u.map((v: User) => ({ userId: v.userId, username: v.username, displayName: v.displayName ?? "", enabled: v.enabled, ...(v.channelTaskPermission === undefined ? {} : { channelTaskPermission: v.channelTaskPermission }) }));
+      users = u.map((v: User) => ({ userId: v.userId, username: v.username, displayName: v.displayName ?? "", enabled: v.enabled, origin: v.origin === "dingtalk" ? "dingtalk" : "console", ...(v.channelTaskPermission === undefined ? {} : { channelTaskPermission: v.channelTaskPermission }) }));
       locked = false; message.textContent = ""; render();
     } catch { if (current() && ticket === loadEpoch) { locked = true; message.textContent = "帐号读取失败，请重新读取。"; } throw new Error("读取失败"); }
     finally { if (ticket === loadEpoch) loading = false; }
@@ -97,7 +97,7 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
     const accountsPanel = el("section", "panel"), accountsTitle = el("div", "panel-title");
     accountsTitle.append(el("h2", "", "帐号")); accountsPanel.append(accountsTitle);
     const table = el("table", "agents-table fluid"), head = el("tr");
-    for (const title of ["帐号", "标识", "状态", "钉钉任务", "操作"]) head.append(el("th", "", title)); table.append(head);
+    for (const title of ["帐号", "标识", "来源", "状态", "钉钉任务", "操作"]) head.append(el("th", "", title)); table.append(head);
     for (const user of users) {
       const row = el("tr"), actions = el("td"), permission = el("td");
       const access = user.channelTaskPermission;
@@ -113,7 +113,7 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
         permission.append(toggle);
       }
       actions.append(button("有效 Agent " + user.username, () => { void transition(() => effectiveAgents(user)); }), button("重置密码 " + user.username, () => { void transition(() => resetForm(user)); }), button((user.enabled ? "停用 " : "启用 ") + user.username, () => { void action("/users/" + encodeURIComponent(user.userId) + (user.enabled ? "/disable" : "/enable"), (user.enabled ? "停用帐号并使其会话失效：" : "启用帐号：") + user.username + "？"); }));
-      row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.enabled ? "已启用" : "已停用"), permission, actions); table.append(row);
+      row.append(el("td", "", (user.displayName || user.username) + " · " + user.username), el("td", "mono", user.userId), el("td", "", user.origin === "dingtalk" ? "钉钉自动创建" : "控制台注册"), el("td", "", user.enabled ? "已启用" : "已停用"), permission, actions); table.append(row);
     }
     accountsPanel.append(note("钉钉任务权限控制需要执行的操作；知识问答和读取会话已绑定的共享代码无需注册或开通。修改后立即生效。"), tableScroll(table)); if (!users.length) accountsPanel.append(note("尚无帐号，用户可在控制台或工作台直接注册。"));
     list.append(accountsPanel);

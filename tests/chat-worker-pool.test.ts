@@ -21,7 +21,7 @@ function fixture(notifyReady = true) {
   const paths = resolvePaths(root, {});
   const db = new Database(":memory:"); db.exec(ACCOUNT_SCHEMA); cleanups.push(() => db.close());
   const accounts = new AccountStore(db), userId = crypto.randomUUID();
-  db.query("INSERT INTO app_users VALUES(?,?,?,'unused',1,0)").run(userId, "owner", "Owner");
+  db.query("INSERT INTO app_users VALUES(?,?,?,'unused',1,0,'console')").run(userId, "owner", "Owner");
   const layout = tenant.prepareAccountTenant(paths, userId);
   const owner = Registry.open(layout.paths.registryDb); cleanups.push(() => owner.close());
   const agent = owner.createAgent({

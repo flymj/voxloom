@@ -42,6 +42,13 @@ test("account sessions do not authorize administration, while admin reset and di
   expect(unauthorized.status).toBe(403);
   const users = await (await call("/users")).json() as Array<{ userId: string }>;
   expect(users.map((item) => item.userId)).toEqual([session.user.userId]);
+  // R2: the listing says how each account was created; a password-less DingTalk account is listed and can get a password from the operator.
+  const auto = accounts.registerFromDingTalk({ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "s1", displayName: "小王" });
+  if (auto.outcome !== "created") throw new Error("unreachable");
+  const listed = await (await call("/users")).json() as Array<{ userId: string; origin: string }>;
+  expect(Object.fromEntries(listed.map((item) => [item.userId, item.origin]))).toEqual({ [session.user.userId]: "console", [auto.user.userId]: "dingtalk" });
+  expect((await call(`/users/${auto.user.userId}/reset-password`, { password: "Operator-set-789" })).status).toBe(200);
+  expect(accounts.hasPassword(auto.user.userId)).toBe(true);
   expect((await call(`/users/${session.user.userId}/reset-password`, { password: "New-alice-password-456" })).status).toBe(200);
   expect(accounts.getSession(session.sessionToken)).toBeNull();
   const next = await accounts.login({ username: "alice", password: "New-alice-password-456" });

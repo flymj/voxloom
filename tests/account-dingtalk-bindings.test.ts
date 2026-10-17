@@ -509,3 +509,34 @@ describe("account DingTalk bindings", () => {
     }
   });
 });
+
+describe("R2 bindAutoProvisioned / ownerOfStaff", () => {
+  test("writes a confirmed binding for a staff identity, resolvable and unique", () => {
+    const { store } = fixture();
+    const binding = store.bindAutoProvisioned(ALICE, IDENTITY, NOW);
+    expect(binding).toMatchObject({ identity: IDENTITY, createdAt: NOW });
+    expect(store.resolve(IDENTITY)?.userId).toBe(ALICE);
+    expect(store.status(ALICE, NOW).bindings).toHaveLength(1);
+    // the identity key stays unique: a second account cannot take it
+    expect(() => store.bindAutoProvisioned(BOB, IDENTITY, NOW)).toThrow();
+    expect(store.resolve(IDENTITY)?.userId).toBe(ALICE);
+  });
+
+  test("refuses open subjects, staff without corp and disabled accounts", () => {
+    const { store, accounts } = fixture();
+    expect(() => store.bindAutoProvisioned(ALICE, { ...IDENTITY, subjectKind: "open" }, NOW)).toThrow();
+    expect(() => store.bindAutoProvisioned(ALICE, { ...IDENTITY, corpId: "" }, NOW)).toThrow();
+    accounts.setUserEnabled(BOB, false);
+    expect(() => store.bindAutoProvisioned(BOB, IDENTITY, NOW)).toThrow();
+  });
+
+  test("ownerOfStaff matches corp + staff across connections and reports whether the exact connection is bound", () => {
+    const { store } = fixture();
+    expect(store.ownerOfStaff(IDENTITY)).toBeNull();
+    store.bindAutoProvisioned(ALICE, IDENTITY, NOW);
+    expect(store.ownerOfStaff(IDENTITY)).toMatchObject({ sameClient: true, user: { userId: ALICE } });
+    expect(store.ownerOfStaff({ ...IDENTITY, clientId: "app-two" })).toMatchObject({ sameClient: false, user: { userId: ALICE } });
+    expect(store.ownerOfStaff({ ...IDENTITY, corpId: "corp-two" })).toBeNull();
+    expect(store.ownerOfStaff({ ...IDENTITY, subjectKind: "open" })).toBeNull();
+  });
+});

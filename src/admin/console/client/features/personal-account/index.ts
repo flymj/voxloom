@@ -3,7 +3,8 @@ import { button, el, note } from "../../ui/dom.ts";
 import { pageShell, toast } from "../../ui/index.ts";
 import { createAccessKeys } from "./access-keys.ts";
 import { scrub } from "./metadata.ts";
-import { createDingtalkBinding } from "../settings/dingtalk-binding.ts";
+import { createDingtalkBinding, type AccountInfo } from "../settings/dingtalk-binding.ts";
+import { createAccountOrigin } from "./account-origin.ts";
 
 /** 我的账号 (spec §6.6): identity line, 访问 Key and one 钉钉身份 row. Personal integrations (QCA / Exa / Brave) live in 设置. */
 export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
@@ -22,23 +23,24 @@ export function createPersonalAccountPage(ctx: FeatureContext): FeaturePage {
     return true;
   }
   let dingtalk: ReturnType<typeof createDingtalkBinding> | undefined;
+  const origin = createAccountOrigin({ ...ctx, isCurrent: current });
   const panelAvailable = () => current() && !refreshing && !dingtalk?.isBusy();
   const keys = createAccessKeys({ ...ctx, isCurrent: current }, panelAvailable);
   const bindingBox = el("section", "account-dingtalk acct-section");
   /** The binding is rebuilt after a leave so a one-time command or old control can never come back. */
   function mountBinding() {
     if (operator || dingtalk) return;
-    dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => current() && !refreshing && !keys.isBusy());
+    dingtalk = createDingtalkBinding({ ...ctx, isCurrent: current }, () => current() && !refreshing && !keys.isBusy(), (info: AccountInfo | null) => { if (current()) origin.show(info); });
     bindingBox.replaceChildren(dingtalk.node);
   }
   mountBinding();
   node.append(shell.el, message, identityPanel);
-  if (!operator) node.append(keys.node, bindingBox);
+  if (!operator) node.append(origin.node, keys.node, bindingBox);
 
   function dispose() {
     if (disposed) return;
     disposed = true; refreshing = false;
-    dingtalk?.dispose(); dingtalk = undefined; keys.dispose(); shell.dispose(); scrub(node);
+    dingtalk?.dispose(); dingtalk = undefined; origin.dispose(); keys.dispose(); shell.dispose(); scrub(node);
   }
   function renderIdentity() {
     const user = ctx.session.user, name = operator ? "平台操作者" : user?.displayName || user?.username || "当前账号";

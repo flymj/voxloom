@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, check, el, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
+import { button, check, el, field, input, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { createSecondaryPanel } from "../../ui/secondary-panel.ts";
 import { ApiError } from "../../core/errors.ts";
@@ -118,7 +118,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
           const data = record(await ctx.request("/settings"));
           if (!current() || ticket !== loadEpoch || target !== category) return;
           // Authenticated URLs are write-only drafts, never retained in page state.
-          settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox) };
+          settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox), autoProvisionEnabled: record(data.dingtalkAutoProvision).enabled !== false, autoProvisionCap: typeof record(data.dingtalkAutoProvision).maxAccountsPerCorp === "number" ? record(data.dingtalkAutoProvision).maxAccountsPerCorp : null };
         }
         if (!operator) { await readIntegrations(ticket); if (!current() || ticket !== loadEpoch || target !== category) return; }
         if (target === "settings") await readKnowloom(ticket);
@@ -393,6 +393,32 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     box.append(check("setting-web-access", "允许网页搜索和访问外网", settings.webAccessEnabled === true, value => { void setWebAccess(value); }), note("这是平台默认值，对下一次运行立即生效，无需重启；单个会话可在「会话 → 管理」中改为开启或关闭。"));
     return box;
   }
+  async function patchAutoProvision(patch: { enabled?: boolean; maxAccountsPerCorp?: number | null }, impact?: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", { dingtalkAutoProvision: patch }, "PATCH", epoch, impact);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
+      finally { acting = false; }
+    });
+  }
+  /** R2: operator row — DingTalk staff identities become accounts on first contact; the cap limits auto-created accounts per corporation. */
+  function autoProvisionRow() {
+    const box = el("div", "settings-auto-provision");
+    box.append(check("setting-dingtalk-auto-provision", "钉钉企业成员首次联系机器人时自动创建帐号", settings.autoProvisionEnabled !== false,
+      value => { void patchAutoProvision({ enabled: value }, value ? undefined : "关闭后，尚无帐号的钉钉成员将回到引导注册；已有帐号不受影响。确认关闭？"); }));
+    const cap = input("setting-auto-provision-cap", typeof settings.autoProvisionCap === "number" ? String(settings.autoProvisionCap) : "");
+    cap.inputMode = "numeric"; cap.placeholder = "不限制";
+    box.append(field("每个企业最多自动创建的帐号数", cap, "留空表示不限制；只统计自动创建的帐号，已有帐号和跨连接关联不受影响。"),
+      button("保存上限", () => {
+        const text = cap.value.trim();
+        if (text !== "" && !/^[1-9][0-9]{0,6}$/u.test(text)) { message.textContent = "上限须为正整数，或留空表示不限制。"; return; }
+        void patchAutoProvision({ maxAccountsPerCorp: text === "" ? null : Number(text) });
+      }),
+      note("仅企业成员（staff）会自动建号；非企业身份和缺少企业信息的发送者仍按原流程处理。修改后立即生效。"));
+    return box;
+  }
   const sandboxLabels: Record<string, string> = { active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" };
   function workspaceWriteRow() {
     const box = el("div", "settings-workspace-write");
@@ -473,7 +499,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       const catalogWrap = tableScroll(modelTable); catalogWrap.className = "table-scroll model-catalog-wrap"; content.append(catalogWrap); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(heading("群聊"), formHost, heading("沙箱"), workspaceWriteRow(), heading("个人知识服务"), knowloomBlock(), heading("QCA 执行器"), qcaBlock());
+      content.append(heading("群聊"), formHost, heading("沙箱"), workspaceWriteRow(), ...(operator ? [heading("钉钉帐号"), autoProvisionRow()] : []), heading("个人知识服务"), knowloomBlock(), heading("QCA 执行器"), qcaBlock());
       if (!form) settingsForm();
     } else {
       const link = el("p", "hint acct-web-note");

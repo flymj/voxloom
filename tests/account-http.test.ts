@@ -217,3 +217,31 @@ test("registration survives a synchronously failing knowledge hook", async () =>
   expect(response?.status).toBe(201);
   expect(await response!.text()).not.toContain("supervisor unavailable");
 });
+
+test("R2 password-less DingTalk account: the binding status reports origin, /password sets the first password once", async () => {
+  const { db, store, http } = fixture();
+  const created = store.registerFromDingTalk({ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "s1", displayName: "小王" }, Date.now());
+  if (created.outcome !== "created") throw new Error("unreachable");
+  const raw = "A".repeat(43);
+  const { createHash } = await import("node:crypto");
+  db.query("INSERT INTO account_sessions(token_digest,user_id,expires_at) VALUES(?,?,?)").run(createHash("sha256").update(raw).digest("hex"), created.user.userId, Date.now() + 60_000);
+  const cookie = `voxloom_session=${raw}`;
+  const post = (path: string, body: unknown, headers: Record<string, string> = {}) => new Request(`${origin}/api/auth/v1/${path}`, {
+    method: "POST", headers: { origin, "content-type": "application/json", cookie, "x-voxloom-account-id": created.user.userId, ...headers }, body: JSON.stringify(body),
+  });
+  const info = await http.handle(request("dingtalk", undefined, cookie));
+  expect(await info!.json()).toMatchObject({ accountOrigin: "dingtalk", hasPassword: false, bindings: [{ identity: { subjectId: "s1" } }] });
+  // the login refuses it until a password exists
+  expect((await http.handle(request("login", { username: created.user.username, password: "Correct-horse-1234" })))!.status).toBe(401);
+  expect((await http.handle(post("password", { password: "short" })))!.status).toBe(400);
+  expect((await http.handle(post("password", { password: "Correct-horse-1234" }, { "x-voxloom-account-id": "someone-else" })))!.status).toBe(409);
+  expect((await http.handle(post("password", { password: "Correct-horse-1234", extra: 1 })))!.status).toBe(400);
+  const set = await http.handle(post("password", { password: "Correct-horse-1234" }));
+  expect(set!.status).toBe(200);
+  expect(JSON.stringify(await set!.json())).not.toContain("Correct");
+  expect((await http.handle(post("password", { password: "Another-horse-1234" })))!.status).toBe(409);
+  expect((await http.handle(request("login", { username: created.user.username, password: "Correct-horse-1234" })))!.status).toBe(200);
+  expect(await (await http.handle(request("dingtalk", undefined, cookie)))!.json()).toMatchObject({ accountOrigin: "dingtalk", hasPassword: true });
+  // without a session nothing is exposed
+  expect((await http.handle(request("dingtalk")))!.status).toBe(401);
+});

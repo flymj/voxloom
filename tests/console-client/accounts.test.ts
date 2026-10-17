@@ -47,3 +47,13 @@ test("DingTalk permission displays status and confirms granting and revoking", a
   expect(h.page.node.textContent).toContain("未开通");
   h.dispose();
 });
+
+describe("R2 帐号来源", () => {
+  test("the operator list shows how each account was created", async () => {
+    const h = await harness(p => p === "/users" ? [{ ...users[0], origin: "dingtalk" }, { ...users[1], origin: "console" }, { userId: "u3", username: "old", enabled: true }] : undefined);
+    await h.page.refresh();
+    const text = h.page.node.textContent;
+    expect(text).toContain("来源"); expect(text.match(/钉钉自动创建/gu)).toHaveLength(1); expect(text.match(/控制台注册/gu)).toHaveLength(2);
+    h.dispose();
+  });
+});

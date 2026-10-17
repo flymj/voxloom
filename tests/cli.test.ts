@@ -265,6 +265,23 @@ test("config set carries the global agent call limits", async () => {
   expect(JSON.parse((await runCli(["--data-dir", dataDir, "config", "show", "--json"])).stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 10, maxDepth: 1 });
 });
 
+test("config set controls DingTalk auto-provisioning and its per-corp cap", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-auto-prov-"));
+  roots.push(dataDir);
+  expect((await runCli(["--data-dir", dataDir, "init", "--json"])).code).toBe(0);
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "config", "show", "--json"])).stdout).dingtalkAutoProvision).toEqual({ enabled: true, maxAccountsPerCorp: null });
+  const capped = await runCli(["--data-dir", dataDir, "config", "set", "--dingtalk-auto-provision", "on", "--max-auto-accounts-per-corp", "20", "--json"]);
+  expect(capped.code).toBe(0);
+  expect(JSON.parse(capped.stdout).dingtalkAutoProvision).toEqual({ enabled: true, maxAccountsPerCorp: 20 });
+  const off = await runCli(["--data-dir", dataDir, "config", "set", "--dingtalk-auto-provision", "off", "--json"]);
+  expect(JSON.parse(off.stdout).dingtalkAutoProvision).toEqual({ enabled: false, maxAccountsPerCorp: 20 });
+  const none = await runCli(["--data-dir", dataDir, "config", "set", "--max-auto-accounts-per-corp", "none", "--json"]);
+  expect(JSON.parse(none.stdout).dingtalkAutoProvision).toEqual({ enabled: false, maxAccountsPerCorp: null });
+  for (const bad of [["--dingtalk-auto-provision", "maybe"], ["--max-auto-accounts-per-corp", "0"], ["--max-auto-accounts-per-corp", "x"], ["--max-auto-accounts-per-corp", "1.5"]]) {
+    expect((await runCli(["--data-dir", dataDir, "config", "set", ...bad, "--json"])).code).not.toBe(0);
+  }
+});
+
 test("initializes and creates two distinct Agents", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-"));
   roots.push(dataDir);

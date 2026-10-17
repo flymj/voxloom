@@ -44,7 +44,7 @@ test("the real console keeps the full binding lifecycle in the platform account 
   expect(observed.bindings).toEqual([]);
   expect(JSON.stringify(observed)).not.toContain(issued.code);
   const other = await (await call(bob)).json() as any;
-  expect(other).toEqual({ challenge: null, bindings: [] });
+  expect(other).toEqual({ challenge: null, bindings: [], accountOrigin: "console", hasPassword: true });
   expect((await call(bob, `/challenges/${issued.challenge.challengeId}/confirm`, "POST", {})).status).toBe(404);
   const response = await call(alice, `/challenges/${issued.challenge.challengeId}/confirm`, "POST", {});
   expect(response.status).toBe(200);

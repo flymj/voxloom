@@ -2898,6 +2898,7 @@ export class AdminService {
     skillRoots?: SkillRootSetting[] | undefined;
     skillSourceHosts?: string[] | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
+    dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
   }): VoxLoomSettings {
     const next = writeSettings(this.#requirePaths(), patch, { accountWorker: this.#skillCatalogAccountWorker });
     this.#knowloomBridge = null;

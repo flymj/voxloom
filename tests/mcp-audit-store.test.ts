@@ -38,10 +38,10 @@ async function setup(answer: "approved" | "rejected" = "approved") {
   return { registry, mount, call, dir };
 }
 
-test("the registry is schema 69 with actor columns on audit and the mcp_audit table", async () => {
+test("the registry is schema 70 with actor columns on audit and the mcp_audit table", async () => {
   const { registry, dir } = await setup();
-  expect(REGISTRY_SCHEMA_VERSION).toBe(69);
-  expect(registry.schemaVersion()).toBe(69);
+  expect(REGISTRY_SCHEMA_VERSION).toBe(70);
+  expect(registry.schemaVersion()).toBe(70);
   const db = new Database(join(dir, "registry.sqlite"), { readonly: true });
   const columns = (table: string) => (db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name);
   expect(columns("audit")).toEqual(expect.arrayContaining(["actor_kind", "actor_id"]));

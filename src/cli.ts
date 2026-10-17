@@ -147,6 +147,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] config show|set [--knowloom-mcp-url URL] [--max-concurrent-inbox N]
   voxloom [--data-dir PATH] integrations show|set [--brave-api-key-stdin | --exa-api-key-stdin | --qca-token-stdin] [--qca-endpoint URL] [--json]  # per-account search/QCA keys (secret read from stdin, never shown); the account worker restarts on change
   voxloom [--data-dir PATH] config set --workspace-write-without-sandbox true|false [--ack workspace-write-without-sandbox]  # allow Agent working-directory writes without the OS sandbox (commands then run with this system account's permissions); enabling needs --ack workspace-write-without-sandbox (risk printed, exit 3 otherwise), disabling is direct; config show reports the setting and workspaceSandbox
+  voxloom [--data-dir PATH] config set --dingtalk-auto-provision on|off [--max-auto-accounts-per-corp N|none]  # a DingTalk staff identity on a trusted connection becomes a VoxLoom account on first contact (default on); the cap limits auto-created accounts per corporation
   voxloom [--data-dir PATH] config set --web-access true|false  # platform default for VoxLoom Web (web_search/web_fetch); conversations follow it unless "installation web-access" overrides; applies to the next run, no restart
     [--agent-call-max-children N] [--agent-call-max-depth N] [--json]
   voxloom [--data-dir PATH] provider list|upsert|delete|discover|import [options] [--json]
@@ -1688,6 +1689,8 @@ async function configCommand(
       "--agent-call-max-children",
       "--agent-call-max-depth",
       "--web-access",
+      "--dingtalk-auto-provision",
+      "--max-auto-accounts-per-corp",
     ]);
     const knowloomMcpUrl = options.values.get("--knowloom-mcp-url");
     const maxConcurrentInboxText = options.values.get("--max-concurrent-inbox");
@@ -1697,6 +1700,7 @@ async function configCommand(
       webAccessEnabled?: boolean;
       workspaceWriteWithoutSandbox?: boolean;
       agentCallLimits?: { maxChildrenPerTask?: number; maxDepth?: number };
+      dingtalkAutoProvision?: { enabled?: boolean; maxAccountsPerCorp?: number | null };
     } = {};
     const limitOption = (flag: string, label: string): number | undefined => {
       const text = options.values.get(flag);
@@ -1714,6 +1718,23 @@ async function configCommand(
       };
     }
     if (knowloomMcpUrl !== undefined) patch.knowloomMcpUrl = knowloomMcpUrl;
+    const autoProvision = options.values.get("--dingtalk-auto-provision");
+    const autoCap = options.values.get("--max-auto-accounts-per-corp");
+    if (autoProvision !== undefined || autoCap !== undefined) {
+      if (autoProvision !== undefined && autoProvision !== "on" && autoProvision !== "off") throw new Error("--dingtalk-auto-provision must be on or off");
+      let cap: number | null | undefined;
+      if (autoCap !== undefined) {
+        if (autoCap === "none") cap = null;
+        else {
+          cap = Number(autoCap);
+          if (!/^[0-9]+$/u.test(autoCap) || !Number.isSafeInteger(cap) || cap < 1) throw new Error("--max-auto-accounts-per-corp must be a positive integer or none");
+        }
+      }
+      patch.dingtalkAutoProvision = {
+        ...(autoProvision === undefined ? {} : { enabled: autoProvision === "on" }),
+        ...(cap === undefined ? {} : { maxAccountsPerCorp: cap }),
+      };
+    }
     const webAccess = options.values.get("--web-access");
     if (webAccess !== undefined) {
       if (webAccess !== "true" && webAccess !== "false") throw new Error("--web-access must be true or false");
@@ -1742,7 +1763,7 @@ async function configCommand(
       );
     }
     if (Object.keys(patch).length === 0) {
-      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --workspace-write-without-sandbox, --agent-call-max-children or --agent-call-max-depth");
+      throw new Error("config set requires --knowloom-mcp-url, --max-concurrent-inbox, --web-access, --workspace-write-without-sandbox, --agent-call-max-children, --agent-call-max-depth, --dingtalk-auto-provision or --max-auto-accounts-per-corp");
     }
     return success(admin.updateSettings(patch), json);
   }

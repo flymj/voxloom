@@ -78,7 +78,8 @@ export async function handleAccountAdminRequest(
     }
     if (request.method === "GET" && path === "/api/admin/v1/users") {
       const settings = options.paths === undefined ? null : readSettings(options.paths);
-      return accountJson(200, accounts.listUsers().map(user => ({ ...user,
+      const origins = accounts.userOrigins();
+      return accountJson(200, accounts.listUsers().map(user => ({ ...user, origin: origins.get(user.userId) ?? "console",
         ...(settings === null ? {} : { channelTaskPermission: { mode: settings.channelTaskAccess, enabled: accounts.channelTaskPermission(user.userId) ?? settings.channelTaskUsers.includes(user.userId) } }),
       })));
     }

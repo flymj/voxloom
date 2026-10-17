@@ -92,6 +92,7 @@ import type { AgentRef } from "../chat/model.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
+import { provisionDingTalkAccount } from "../accounts/dingtalk-provisioning.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
@@ -307,6 +308,11 @@ const settingsPatchSchema = z.object({
   codingBriefSettlementMarginMs: z.number().int().min(0).max(60_000).optional(),
   maxConcurrentInbox: z.number().int().min(1).max(32).optional(),
   workspaceWriteWithoutSandbox: z.boolean().optional(),
+  // Partial: only the named field changes; null removes the per-corporation cap.
+  dingtalkAutoProvision: z.object({
+    enabled: z.boolean().optional(),
+    maxAccountsPerCorp: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  }).strict().optional(),
   // Partial: only the named limit changes; the ceilings are AGENT_CALL_LIMITS.
   agentCallLimits: z.object({
     maxChildrenPerTask: z.number().int().min(1).max(12).optional(),
@@ -1025,6 +1031,11 @@ export async function startAdminConsole(options: {
             const user = registry.accounts().dingtalkBindings().resolve({ clientId: sender.clientId, corpId: sender.corpId, subjectKind: sender.subjectKind, subjectId: sender.subjectId });
             return user === null ? null : { userId: user.userId };
           },
+          // R2: a trusted DingTalk staff identity IS an account. Settings are read on every call (no restart); the store is one transaction.
+          provisionDingTalkAccount: (identity) => provisionDingTalkAccount({
+            paths: options.paths, accounts: registry.accounts(), identity,
+            afterCreate: userId => { if (!closed) { prepareAccountTenant(options.paths, userId); knowledge?.reconcile(); } },
+          }),
           // Account sharing: the intake's source is re-verified here, never believed. The platform host re-reads the registry's
           // current installation; an account host may only name its own account (the root also checked the tenant row at intake).
           resolveCapabilitySource: (intake) => resolveShareSource({

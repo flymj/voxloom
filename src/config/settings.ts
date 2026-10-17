@@ -311,6 +311,16 @@ const agentCallLimitsSchema = z
   })
   .strict();
 
+/** R2: a DingTalk staff identity on a trusted connection becomes an account on first contact; the cap counts auto-created accounts per corporation. */
+const dingtalkAutoProvisionSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    maxAccountsPerCorp: z.number().int().min(1).max(1_000_000).nullable().default(null),
+  })
+  .strict();
+
+export type DingTalkAutoProvisionSetting = z.output<typeof dingtalkAutoProvisionSchema>;
+
 export type AgentCallLimitsSetting = z.output<typeof agentCallLimitsSchema>;
 
 const settingsSchema = z
@@ -388,6 +398,7 @@ const settingsSchema = z
     channelTaskAccess: z.enum(["allowlist", "bound_users"]).default("allowlist"),
     /** Global agent_call limits (per task); a team policy can only tighten them. Hard ceilings live in agent-call-limits.ts. */
     agentCallLimits: agentCallLimitsSchema.default({ maxChildrenPerTask: 6, maxDepth: 2 }),
+    dingtalkAutoProvision: dingtalkAutoProvisionSchema.default({ enabled: true, maxAccountsPerCorp: null }),
   })
   .strict();
 
@@ -461,6 +472,8 @@ export function writeSettings(
     skillSourceHosts?: string[] | undefined;
     /** Partial: only the named limit changes. */
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
+    /** Partial: only the named field changes; `maxAccountsPerCorp: null` removes the cap. */
+    dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
   },
   options: SkillRootValidationOptions = {},
 ): VoxLoomSettings {
@@ -521,6 +534,12 @@ export function writeSettings(
       ...current.agentCallLimits,
       ...Object.fromEntries(Object.entries(patch.agentCallLimits).filter(([, value]) => value !== undefined)),
     };
+  }
+  if (patch.dingtalkAutoProvision !== undefined) {
+    next.dingtalkAutoProvision = dingtalkAutoProvisionSchema.parse({
+      ...current.dingtalkAutoProvision,
+      ...Object.fromEntries(Object.entries(patch.dingtalkAutoProvision).filter(([, value]) => value !== undefined)),
+    });
   }
   if (patch.skillRoots !== undefined) {
     // Replaces the whole list. Throws SkillRootError (code + row index) before anything is written.

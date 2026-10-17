@@ -1425,3 +1425,86 @@ test("answering each streamed question starts a distinct durable card, including
   expect(f.ledger.listStreamRecords(id).map(r => [r.streamId, r.targetVersion])).toEqual(versions);
   expect(f.deliveries(id)).toHaveLength(0);
 }, 90_000);
+
+describe("R2 DingTalk identity as account (provisioning port)", () => {
+  const U3 = "33333333-3333-4333-8333-333333333333";
+  const provisioning = (f: Awaited<ReturnType<typeof fixture>>, calls: unknown[] = []) => ({
+    provisionDingTalkAccount: (identity: Parameters<NonNullable<ChannelTaskCoordinatorPorts["provisionDingTalkAccount"]>>[0]) => {
+      calls.push(identity);
+      f.known.set(f.key(identity), U3); f.allowed.add(U3);
+      return { userId: U3, outcome: "created" as const };
+    },
+  });
+  const events = (root: string, correlation: string, installation = "inst") => {
+    try { return readFileSync(join(root, "traces", "installations", installation, `${correlation}.jsonl`), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { kind: string; detail: Record<string, unknown> }); }
+    catch { return []; }
+  };
+  const WELCOME = "你好，我是 Assistant。我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号，现在可以直接给我派任务。需要我用你的工作帐号（a1 / GitHub / DWS）做事时，我会在这里发连接链接；你也可以随时说「连接 a1」。说「打开管理台」可以进 Console。";
+
+  test("DM first contact: account provisioned, one private welcome queued, the task runs under the new account", async () => {
+    const f = await fixture({}, { "MARK-R2": "RESULT-R2" });
+    const calls: unknown[] = [];
+    const id = f.submit("please MARK-R2", { sender: STRANGER, correlationId: "corr-r2" });
+    const c = fresh(f.ports(provisioning(f, calls)));
+    await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+    expect(calls).toEqual([{ clientId: "app", corpId: "corpA", subjectKind: "staff", subjectId: "newbie", displayName: "New" }]);
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "task", userId: U3 });
+    const welcome = f.deliveries(id).filter((d) => d.dedupeKey === "onboarding:welcome");
+    expect(welcome).toHaveLength(1);
+    expect(welcome[0]).toMatchObject({ kind: "notice", audience: "initiator", targetKind: "direct" });
+    expect(f.deliveries(id).some((d) => d.dedupeKey === "registration_help:private")).toBe(false);
+    expect(f.bodyOf(id, "onboarding:welcome")).toBe(WELCOME);
+    expect(events(f.root, "corr-r2").find((e) => e.kind === "onboarding.auto_provisioned")?.detail).toEqual({ user_id: U3, corp_id: "corpA", subject_id: "newbie", connection_id: "conn" });
+    // the next message is a bound sender: no second provisioning, no second welcome
+    const second = f.submit("again MARK-R2", { sender: STRANGER });
+    await f.pump(c, () => f.deliveries(second).some((d) => d.kind === "result"));
+    expect(calls).toHaveLength(1);
+    expect(f.deliveries(second).some((d) => d.dedupeKey === "onboarding:welcome")).toBe(false);
+  });
+
+  test("group message by an unregistered staff: provisioned and proceeds, no welcome, no park, no guide", async () => {
+    const f = await fixture({}, { "MARK-G": "RESULT-G" });
+    const id = f.submit("please MARK-G", { sender: STRANGER, conversationKind: "group", conversationId: "grp" });
+    const c = fresh(f.ports(provisioning(f)));
+    await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "task", userId: U3 });
+    const keys = f.deliveries(id).map((d) => d.dedupeKey);
+    expect(keys).not.toContain("onboarding:welcome");
+    expect(keys).not.toContain("registration_help:private");
+    expect(keys).not.toContain("registration_help:receipt");
+  });
+
+  test("open subjects and staff without a corp never reach the port and keep the park path", async () => {
+    const f = await fixture();
+    const calls: unknown[] = [];
+    const open = f.submit("a", { sender: { ...STRANGER, subjectKind: "open", subjectId: "open-1" } });
+    const noCorp = f.submit("b", { sender: { ...STRANGER, corpId: "", subjectId: "nocorp" } });
+    const c = fresh(f.ports(provisioning(f, calls)));
+    await c.tick(); await c.tick();
+    expect(calls).toEqual([]);
+    expect(f.ledger.getIntake(open)).toMatchObject({ outcome: "pending_binding" });
+    expect(f.ledger.getIntake(noCorp)).toMatchObject({ outcome: "pending_binding" });
+  });
+
+  test("a refusal (disabled or cap) keeps today's behaviour and records onboarding.provision_refused", async () => {
+    const f = await fixture();
+    for (const reason of ["disabled", "cap"] as const) {
+      const id = f.submit(`x-${reason}`, { sender: { ...STRANGER, subjectId: `r-${reason}` }, correlationId: `corr-${reason}` });
+      const c = fresh(f.ports({ provisionDingTalkAccount: () => ({ refused: reason }) }));
+      await c.tick(); await c.tick();
+      expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding", userId: null });
+      expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["registration_help:private"]);
+      expect(events(f.root, `corr-${reason}`).find((e) => e.kind === "onboarding.provision_refused")?.detail).toMatchObject({ reason, corp_id: "corpA", subject_id: `r-${reason}` });
+    }
+  });
+
+  test("a provisioning failure falls back to the unbound path and is traced", async () => {
+    const f = await fixture();
+    const id = f.submit("x", { sender: STRANGER, correlationId: "corr-fail" });
+    const c = fresh(f.ports({ provisionDingTalkAccount: () => { throw new Error("store down"); } }));
+    await c.tick(); await c.tick();
+    expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "pending_binding" });
+    expect(f.deliveries(id).map((d) => d.dedupeKey)).toEqual(["registration_help:private"]);
+    expect(events(f.root, "corr-fail").map((e) => e.kind)).toContain("onboarding.provision_failed");
+  });
+});

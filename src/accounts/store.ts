@@ -1,18 +1,63 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { DINGTALK_BINDING_SCHEMA, DingTalkBindingStore } from "./dingtalk-bindings.ts";
+import { DINGTALK_BINDING_SCHEMA, DingTalkBindingStore, type DingTalkIdentity } from "./dingtalk-bindings.ts";
 
-export const ACCOUNT_SCHEMA = `
-CREATE TABLE IF NOT EXISTS app_users (
+
+/** `app_users` since registry v70: `password_hash` is nullable (DingTalk-provisioned accounts) and `origin` says how the account was created. */
+function appUsersDdl(name: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${name} (
   user_id TEXT PRIMARY KEY NOT NULL,
   username TEXT NOT NULL UNIQUE COLLATE NOCASE
     CHECK (username = lower(username) COLLATE BINARY AND length(username) BETWEEN 3 AND 64
       AND username NOT GLOB '*[^a-z0-9_.-]*' AND substr(username,1,1) GLOB '[a-z0-9]'),
   display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 120),
-  password_hash TEXT NOT NULL,
+  password_hash TEXT,
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
-  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991)
+  created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
+  origin TEXT NOT NULL DEFAULT 'console' CHECK (origin IN ('console','dingtalk'))
+);`;
+}
+
+/**
+ * Registry v69 -> v70. SQLite cannot drop NOT NULL in place, so `app_users` is rebuilt (create new, copy, drop, rename). It runs
+ * with foreign keys OFF, in its own transaction, BEFORE the registry migration transaction: with them ON the DROP would cascade
+ * into sessions, tokens, bindings and every other child, and RENAME would rewrite their references. Idempotent: a table that
+ * already has `origin` (or does not exist yet) is left alone. Triggers on the old table go with it; ACCOUNT_SCHEMA recreates them.
+ */
+export function upgradeAppUsersTable(db: Database): boolean {
+  const columns = db.query("PRAGMA table_info(app_users)").all() as Array<{ name: string }>;
+  if (columns.length === 0 || columns.some(column => column.name === "origin")) return false;
+  const foreignKeys = (db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys;
+  db.exec("PRAGMA foreign_keys=OFF");
+  try {
+    db.transaction(() => {
+      db.exec(appUsersDdl("app_users_v70"));
+      db.exec(`INSERT INTO app_users_v70(user_id,username,display_name,password_hash,enabled,created_at,origin)
+        SELECT user_id,username,display_name,password_hash,enabled,created_at,'console' FROM app_users`);
+      db.exec("DROP TABLE app_users");
+      db.exec("ALTER TABLE app_users_v70 RENAME TO app_users");
+      const broken = db.query("PRAGMA foreign_key_check").all();
+      if (broken.length > 0) throw new Error("app_users upgrade left dangling references");
+    }).immediate();
+  } finally {
+    db.exec(`PRAGMA foreign_keys=${foreignKeys === 1 ? "ON" : "OFF"}`);
+  }
+  return true;
+}
+
+const AUDIT_SCHEMA = `
+CREATE TABLE IF NOT EXISTS account_audit (
+  audit_id TEXT PRIMARY KEY NOT NULL,
+  at INTEGER NOT NULL CHECK (typeof(at) = 'integer' AND at BETWEEN 0 AND 9007199254740991),
+  event TEXT NOT NULL CHECK (length(event) BETWEEN 1 AND 80),
+  user_id TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(detail_json))
 );
+CREATE INDEX IF NOT EXISTS account_audit_user ON account_audit(user_id, at);
+`;
+
+export const ACCOUNT_SCHEMA = `
+${appUsersDdl("app_users")}
 DROP TABLE IF EXISTS account_invitations;
 CREATE TABLE IF NOT EXISTS account_sessions (
   token_digest TEXT PRIMARY KEY NOT NULL CHECK (length(token_digest) = 64 AND token_digest NOT GLOB '*[^0-9a-f]*'),
@@ -81,6 +126,7 @@ BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singlet
 CREATE TRIGGER IF NOT EXISTS account_authorization_agent_update AFTER UPDATE ON account_group_agents
 BEGIN UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1; END;
 ${DINGTALK_BINDING_SCHEMA}
+${AUDIT_SCHEMA}
 CREATE TABLE IF NOT EXISTS account_channel_task_permissions (
   user_id TEXT PRIMARY KEY NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
   enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
@@ -157,8 +203,14 @@ interface UserRow {
 }
 
 interface LoginRow extends UserRow {
-  password_hash: string;
+  password_hash: string | null;
 }
+
+export type AccountOrigin = "console" | "dingtalk";
+
+export type DingTalkProvisionResult =
+  | { outcome: "created" | "linked" | "existing"; user: AccountUser }
+  | { outcome: "refused"; reason: "cap" | "account_disabled" };
 
 interface AccessTokenRow {
   token_id: string;
@@ -256,6 +308,13 @@ function identifier(value: string): string {
 
 function digest(raw: string): string {
   return createHash("sha256").update(raw).digest("hex");
+}
+
+/** `dt-<8 hex of sha256(corpId)>-<staffId>`: lower case, characters outside [a-z0-9_.-] become '-', at most 64 characters. */
+export function dingTalkUsername(identity: Pick<DingTalkIdentity, "corpId" | "subjectId">): string {
+  const corp = createHash("sha256").update(identity.corpId).digest("hex").slice(0, 8);
+  const staff = identity.subjectId.toLowerCase().replace(/[^a-z0-9_.-]/gu, "-");
+  return `dt-${corp}-${staff}`.slice(0, 64);
 }
 
 function userFromRow(row: UserRow): AccountUser {
@@ -505,7 +564,8 @@ export class AccountStore {
         valid ? input.password : "invalid-password",
         row?.password_hash ?? DUMMY_PASSWORD_HASH,
       ).catch(() => false);
-      if (!valid || !verified || row === null || row.enabled !== 1) {
+      // A password-less (DingTalk-provisioned) account verified against the dummy hash above, so it costs the same and never reveals itself.
+      if (!valid || !verified || row === null || row.enabled !== 1 || row.password_hash === null) {
         throw new AccountError("INVALID_CREDENTIALS");
       }
       return this.db.transaction(() => {
@@ -679,6 +739,114 @@ export class AccountStore {
         }
       }).immediate();
     });
+  }
+
+  /** How the account came to be. Null for an unknown account. */
+  origin(userId: string): AccountOrigin | null {
+    return guarded(() => {
+      const row = this.db.query("SELECT origin FROM app_users WHERE user_id=?").get(identifier(userId)) as { origin: AccountOrigin } | null;
+      return row === null ? null : row.origin;
+    });
+  }
+
+  userOrigins(): Map<string, AccountOrigin> {
+    return guarded(() => new Map((this.db.query("SELECT user_id,origin FROM app_users").all() as Array<{ user_id: string; origin: AccountOrigin }>)
+      .map(row => [row.user_id, row.origin])));
+  }
+
+  hasPassword(userId: string): boolean {
+    return guarded(() => {
+      const row = this.db.query("SELECT password_hash FROM app_users WHERE user_id=?").get(identifier(userId)) as { password_hash: string | null } | null;
+      if (row === null) throw new AccountError("USER_NOT_FOUND");
+      return row.password_hash !== null;
+    });
+  }
+
+  /** Sets the first password of a password-less account. An account that already has one must use resetPassword (operator) instead. Other sessions stay valid. */
+  async setPassword(userId: string, password: string): Promise<void> {
+    try {
+      identifier(userId);
+      if (!validPassword(password)) throw new AccountError("INVALID_INPUT");
+      if (this.getUser(userId) === null) throw new AccountError("USER_NOT_FOUND");
+      const passwordHash = await Bun.password.hash(password, PASSWORD_OPTIONS);
+      this.db.transaction(() => {
+        const result = this.db.query("UPDATE app_users SET password_hash=? WHERE user_id=? AND password_hash IS NULL RETURNING user_id").get(passwordHash, userId);
+        if (result === null) throw new AccountError("INVALID_INPUT");
+        this.#audit("account.password_set", userId, {}, Date.now());
+      }).immediate();
+    } catch (error) {
+      throw safeError(error);
+    }
+  }
+
+  /** Accounts created from a DingTalk identity of this corporation (cap accounting). */
+  countDingTalkAccounts(corpId: string): number {
+    return guarded(() => (this.db.query(`SELECT count(DISTINCT u.user_id) AS n FROM app_users u JOIN account_dingtalk_bindings b ON b.user_id=u.user_id
+      WHERE u.origin='dingtalk' AND b.corp_id=?`).get(corpId) as { n: number }).n);
+  }
+
+  /** Newest-first audit rows (optionally one user's), for operators and tests. */
+  auditEvents(filter: { userId?: string; limit?: number } = {}): Array<{ auditId: string; at: number; event: string; userId: string | null; detail: Record<string, unknown> }> {
+    return guarded(() => {
+      const limit = Math.min(Math.max(filter.limit ?? 100, 1), 1000);
+      const rows = (filter.userId === undefined
+        ? this.db.query("SELECT * FROM account_audit ORDER BY at DESC, rowid DESC LIMIT ?").all(limit)
+        : this.db.query("SELECT * FROM account_audit WHERE user_id=? ORDER BY at DESC, rowid DESC LIMIT ?").all(filter.userId, limit)) as Array<{ audit_id: string; at: number; event: string; user_id: string | null; detail_json: string }>;
+      return rows.map(row => ({ auditId: row.audit_id, at: row.at, event: row.event, userId: row.user_id, detail: JSON.parse(row.detail_json) as Record<string, unknown> }));
+    });
+  }
+
+  /**
+   * A DingTalk staff identity on a trusted connection IS an account (spec D1): one transaction creates the password-less user,
+   * its enabled task permission, the auto-provisioned binding and the audit row. When the same corp + staff already has an
+   * account through another connection, only a binding for this connection is added to it. `maxPerCorp` caps created accounts.
+   */
+  registerFromDingTalk(identity: DingTalkIdentity, now = Date.now(), options: { maxPerCorp?: number | null } = {}): DingTalkProvisionResult {
+    return guarded(() => {
+      timestamp(now);
+      if (identity === null || typeof identity !== "object" || identity.subjectKind !== "staff"
+        || typeof identity.corpId !== "string" || identity.corpId === "" || typeof identity.subjectId !== "string" || identity.subjectId === "") {
+        throw new AccountError("INVALID_INPUT");
+      }
+      // eslint-disable-next-line no-control-regex
+      const nick = (typeof identity.displayName === "string" ? identity.displayName : "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, "").trim().slice(0, 120).trim();
+      const displayName = nick === "" ? "钉钉用户" : nick;
+      const clean: DingTalkIdentity = { clientId: identity.clientId, corpId: identity.corpId, subjectKind: "staff", subjectId: identity.subjectId, displayName };
+      const bindings = this.dingtalkBindings();
+      return this.db.transaction((): DingTalkProvisionResult => {
+        const owner = bindings.ownerOfStaff(clean);
+        if (owner !== null) {
+          if (!owner.user.enabled) return { outcome: "refused", reason: "account_disabled" };
+          if (owner.sameClient) return { outcome: "existing", user: owner.user };
+          bindings.bindAutoProvisioned(owner.user.userId, clean, now);
+          this.#audit("binding.linked_connection", owner.user.userId, { corp_id: clean.corpId, subject_id: clean.subjectId, client_id: clean.clientId }, now);
+          return { outcome: "linked", user: owner.user };
+        }
+        const cap = options.maxPerCorp;
+        if (cap !== undefined && cap !== null && this.countDingTalkAccounts(clean.corpId) >= cap) return { outcome: "refused", reason: "cap" };
+        const user: AccountUser = { userId: randomUUID(), username: this.#freeUsername(dingTalkUsername(clean)), displayName, enabled: true };
+        this.db.query("INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at,origin) VALUES(?,?,?,NULL,1,?,'dingtalk')")
+          .run(user.userId, user.username, user.displayName, now);
+        this.db.query("INSERT INTO account_channel_task_permissions(user_id,enabled) VALUES(?,1)").run(user.userId);
+        bindings.bindAutoProvisioned(user.userId, clean, now);
+        this.#audit("account.auto_provisioned", user.userId, { corp_id: clean.corpId, subject_id: clean.subjectId, client_id: clean.clientId }, now);
+        return { outcome: "created", user };
+      }).immediate();
+    });
+  }
+
+  #freeUsername(base: string): string {
+    for (let n = 1; n < 10_000; n++) {
+      const suffix = n === 1 ? "" : `-${n}`;
+      const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`;
+      if (this.db.query("SELECT 1 FROM app_users WHERE username=?").get(candidate) === null) return candidate;
+    }
+    throw new AccountError("ACCOUNT_OPERATION_FAILED");
+  }
+
+  #audit(event: string, userId: string | null, detail: Record<string, unknown>, at: number): void {
+    this.db.query("INSERT INTO account_audit(audit_id,at,event,user_id,detail_json) VALUES(?,?,?,?,?)")
+      .run(randomUUID(), at, event, userId, JSON.stringify(detail));
   }
 
   #createSession(user: AccountUser, now: number): AccountSession {

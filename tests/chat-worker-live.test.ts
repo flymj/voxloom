@@ -20,7 +20,7 @@ async function runWorkerScenario(sandboxed: boolean): Promise<void> {
   const paths = resolvePaths(root, {}), db = new Database(":memory:");
   db.exec(ACCOUNT_SCHEMA);
   const accounts = new AccountStore(db), ownerAccountId = crypto.randomUUID();
-  db.query("INSERT INTO app_users VALUES(?,?,?,'unused',1,0)").run(ownerAccountId, "fixture-owner", "Fixture Owner");
+  db.query("INSERT INTO app_users VALUES(?,?,?,'unused',1,0,'console')").run(ownerAccountId, "fixture-owner", "Fixture Owner");
   const layout = prepareAccountTenant(paths, ownerAccountId), source = Registry.open(layout.paths.registryDb);
   const agent = source.createAgent({ displayName: "Fixture", modelId: "fixture:chat", pzoneAccess: "public",
     instructions: "Answer from this room only." });

@@ -137,9 +137,16 @@ async function harness(scripts: Record<string, Step[]>) {
     return mode === "private_task" ? registry.setInstallationTaskMode(bound.installationId, "private_task", bound.revision) : bound;
   };
   const identKey = (s: ChannelSender) => [s.clientId, s.corpId, s.subjectKind, s.subjectId].join("|");
+  // R2: "on" provisions a fresh account for any unknown staff; "disabled" refuses like the operator switch.
+  const provision = { mode: "on" as "on" | "disabled", created: [] as string[] };
   const coordinator = new ChannelTaskCoordinator({
     ledger, tasks: service, owner: "e2e",
     resolveSender: (s) => { const u = known.get(identKey(s)); return u === undefined ? null : { userId: u }; },
+    provisionDingTalkAccount: (identity) => {
+      if (provision.mode === "disabled") return { refused: "disabled" };
+      const userId = randomUUID(); known.set(identKey(identity), userId); allowed.add(userId); provision.created.push(userId);
+      return { userId, outcome: "created" };
+    },
     admission: ({ userId }) => allowed.has(userId) ? { allowed: true } : { allowed: false, reason: "sender_not_allowed" },
     loadAgent: (ref) => registry.getAgent(ref.agentId),
     policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
@@ -179,7 +186,7 @@ async function harness(scripts: Record<string, Step[]>) {
       await service.drain();
     } finally { db.close(); }
   });
-  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, allowed, dispatcher };
+  return { dispatch, registry, service, ledger, coordinator, upstream, bind, say, sends, settle, quiet, tick, intakes, taskIds, trace, user, connectFor, allowed, dispatcher, provision };
 }
 
 const textsTo = (h: Awaited<ReturnType<typeof harness>>, needle: string) => h.sends().filter((s) => s.target.includes(needle)).map((s) => s.text);
@@ -208,7 +215,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     });
     h.connectFor(U1, "dws");
     h.user("alice", U1); h.user("bob", U2); h.user("carol", U3, false);
-    h.bind("d-alice", "direct", "private_task"); h.bind("d-carol", "direct", "private_task"); h.bind("d-dave", "direct", "private_task");
+    h.bind("d-alice", "direct", "private_task"); h.bind("d-carol", "direct", "private_task"); h.bind("d-dave", "direct", "private_task"); h.bind("d-erin", "direct", "private_task");
     h.bind("g1", "group", "private_task"); h.bind("g-conv", "group", "conversation");
     const results = (conversation: string) => textsTo(h, conversation);
 
@@ -246,23 +253,39 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     await h.settle(() => results("d-alice").some((t) => t.includes("Done M-RECOVER")));
     expect(h.taskIds().length).toBeGreaterThan(before);
 
-    // unbound sender, bound but not allowed: no task exists
+    // R2: an unregistered staff (dave) is provisioned on first contact and his request simply runs; the welcome comes first.
     const tasksBefore = h.taskIds().length;
     h.say("d-dave", "direct", "dave", "M-HELLO");
+    await h.settle(() => results("d-dave").some((t) => t.includes("Done M-HELLO")));
+    expect(results("d-dave")[0]).toContain("我已经认出你的钉钉企业身份并为你创建了 VoxLoom 帐号");
+    expect(results("d-dave").join("\n")).not.toContain("15 分钟");
+    expect(h.provision.created).toHaveLength(1);
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ outcome: "task", userId: h.provision.created[0] });
+    expect(h.taskIds().length).toBe(tasksBefore + 1);
+    // the second message of dave is plain: no second welcome, no second account
+    h.say("d-dave", "direct", "dave", "M-MEM again");
+    await h.settle(() => results("d-dave").some((t) => t.includes("Done M-MEM")));
+    expect(results("d-dave").filter((t) => t.includes("为你创建了 VoxLoom 帐号"))).toHaveLength(1);
+    expect(h.provision.created).toHaveLength(1);
+
+    // provisioning off (operator switch): the old guide path, then the binding continues the parked request. Bound but not allowed: no task.
+    h.provision.mode = "disabled";
+    const tasksBeforeGuide = h.taskIds().length;
+    h.say("d-erin", "direct", "erin", "M-HELLO");
     h.say("d-carol", "direct", "carol", "M-HELLO");
-    await h.settle(() => results("d-dave").some(t => t.includes("15 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
-    expect(results("d-dave").join("\n")).toContain("15 分钟");
-    expect(results("d-dave").join("\n")).toContain("自动继续");
+    await h.settle(() => results("d-erin").some(t => t.includes("15 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
+    expect(results("d-erin").join("\n")).toContain("15 分钟");
+    expect(results("d-erin").join("\n")).toContain("自动继续");
     expect(results("d-carol").join("\n")).toContain("尚未获得钉钉任务权限");
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-carol")).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed", requestId: null });
-    expect(h.taskIds().length).toBe(tasksBefore);
-    expect(results("d-dave").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
-    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ state: "settled", outcome: "pending_binding" });
-    // dave binds (same exact identity) and the parked request continues by itself, for the bound user
-    h.user("dave", U2);
-    await h.settle(() => results("d-dave").some((t) => t.includes("Done M-HELLO")));
-    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-dave")).toMatchObject({ outcome: "task", userId: U2 });
-    expect(h.taskIds().length).toBe(tasksBefore + 1);
+    expect(h.taskIds().length).toBe(tasksBeforeGuide);
+    expect(results("d-erin").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-erin")).toMatchObject({ state: "settled", outcome: "pending_binding" });
+    // erin binds (same exact identity) and the parked request continues by itself, for the bound user
+    h.user("erin", U2);
+    await h.settle(() => results("d-erin").some((t) => t.includes("Done M-HELLO")));
+    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-erin")).toMatchObject({ outcome: "task", userId: U2 });
+    expect(h.taskIds().length).toBe(tasksBeforeGuide + 1);
 
     // two users in the same group each get their own task and delivery
     h.say("g1", "group", "alice", "M-TWO-A", true);

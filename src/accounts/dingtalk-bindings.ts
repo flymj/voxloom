@@ -370,6 +370,42 @@ export class DingTalkBindingStore {
     });
   }
 
+  /**
+   * The account that already owns this corp + staff on ANY connection (cross-connection match, spec 5.2). `sameClient` says
+   * the exact identity key is bound already. Disabled owners are reported too so the caller never creates a second account.
+   */
+  ownerOfStaff(identity: Omit<DingTalkIdentity, "displayName"> & { displayName?: string }): { user: AccountUser; sameClient: boolean } | null {
+    return guarded(() => {
+      const candidate = checkedIdentity(identity, false);
+      if (candidate.subjectKind !== "staff" || candidate.corpId === "") return null;
+      const rows = this.db.query(`SELECT u.user_id,u.username,u.display_name,u.enabled,b.client_id
+        FROM account_dingtalk_bindings b JOIN app_users u ON u.user_id=b.user_id
+        WHERE b.corp_id=? AND b.subject_kind='staff' AND b.subject_id=? ORDER BY (b.client_id=?) DESC, b.created_at,b.binding_id`)
+        .all(candidate.corpId, candidate.subjectId, candidate.clientId) as Array<{ user_id: string; username: string; display_name: string; enabled: number; client_id: string }>;
+      const row = rows[0];
+      return row === undefined ? null : {
+        user: { userId: row.user_id, username: row.username, displayName: row.display_name, enabled: row.enabled === 1 },
+        sameClient: row.client_id === candidate.clientId,
+      };
+    });
+  }
+
+  /** Writes a binding created by trusted-ingress auto-provisioning. Runs inside the caller's transaction; the identity key stays unique. */
+  bindAutoProvisioned(userId: string, identity: DingTalkIdentity, now = Date.now()): DingTalkBinding {
+    return guarded(() => {
+      text(userId, 128);
+      timestamp(now);
+      const candidate = checkedIdentity(identity, true);
+      if (candidate.subjectKind !== "staff" || candidate.corpId === "") throw new DingTalkBindingError("INVALID_INPUT");
+      this.#requireEnabled(userId);
+      const bindingId = randomUUID();
+      this.db.query(`INSERT INTO account_dingtalk_bindings
+        (binding_id,user_id,client_id,corp_id,subject_kind,subject_id,display_name,created_at) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(bindingId, userId, ...identityKey(candidate), candidate.displayName, now);
+      return { bindingId, identity: candidate, createdAt: now };
+    });
+  }
+
   #requireEnabled(userId: string): void {
     if (this.db.query("SELECT user_id FROM app_users WHERE user_id=? AND enabled=1").get(userId) === null) {
       throw new DingTalkBindingError("ACCOUNT_UNAVAILABLE");

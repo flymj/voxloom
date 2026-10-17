@@ -17,9 +17,20 @@ ancestor is group/world writable. The data root itself must remain owned by
 the service user and not group/world writable; control and auth directories
 and credential files retain their private permissions.
 
+A DingTalk staff member (an enterprise identity on a trusted connection) who
+messages the robot gets an account automatically: no username or password step.
+The robot sends one welcome in the private chat and the request runs. Console
+registration stays available, and the account page offers an optional password
+for such accounts. `voxloom config set --dingtalk-auto-provision on|off
+[--max-auto-accounts-per-corp N|none]` (or Settings, run settings) turns this
+off or caps auto-created accounts per corporation; non-enterprise (`open`)
+senders are never given an account. The same corporation and staff id on a
+second connection joins the existing account. Accounts show their origin on the
+operator account page.
+
 New accounts registered in Console or Workbench are enabled and automatically
 receive DingTalk task permission. Operators can still revoke that permission.
-To bind an identity, generate a short-lived command on the account page and send
+To bind an identity manually (existing password accounts), generate a short-lived command on the account page and send
 it to the connected robot in a private chat. A valid command completes binding
 immediately: the robot replies **绑定成功**, with no further web confirmation.
 Expired or rejected commands reply **绑定未完成** and explain how to retry.
