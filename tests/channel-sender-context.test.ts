@@ -10,12 +10,12 @@ import type { SubmitIntakeInput } from "../src/accounts/personal-tools/channel-l
 const USER = "11111111-1111-4111-8111-111111111111";
 const sender = { clientId: "app", corpId: "corp", subjectKind: "staff" as const, subjectId: "person", displayName: "Person" };
 const input: SubmitIntakeInput = { provider: "dingtalk", hostAccountId: "host", connectionId: "conn", installationId: "installation", conversationId: "conversation", conversationKind: "direct", messageId: "message", sender, agentOwnerId: "host", agentId: "agent", agentRevision: 1, text: "review" };
-const settings = { channelTaskAccess: "allowlist" as const, channelTaskUsers: [USER] };
+const settings = {};
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-function accounts(bound = true) {
+function accounts(bound = true, permission: boolean | null = null) {
   const seen: unknown[] = [];
-  const store = { getUser: () => ({ userId: USER, enabled: bound }), dingtalkBindings: () => ({ resolve: (identity: unknown) => { seen.push(identity); return bound ? { userId: USER, enabled: true } : null; } }) } as unknown as Pick<AccountStore, "getUser" | "dingtalkBindings">;
+  const store = { channelTaskPermission: () => permission, getUser: () => ({ userId: USER, enabled: bound }), dingtalkBindings: () => ({ resolve: (identity: unknown) => { seen.push(identity); return bound ? { userId: USER, enabled: true } : null; } }) } as unknown as Pick<AccountStore, "getUser" | "dingtalkBindings" | "channelTaskPermission">;
   return { store, seen };
 }
 test("identity lookup uses the complete receiving application and sender scope", () => {
@@ -23,9 +23,11 @@ test("identity lookup uses the complete receiving application and sender scope",
   expect(inspectChannelSender(input, f.store, settings)).toEqual({ bound: true, personalExecution: true, selfRoute: "sender_registered" });
   expect(f.seen).toEqual([{ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "person" }]);
 });
-test("unbound and bound-without-task-permission remain distinct", () => {
+test("unbound and bound-without-task-permission remain distinct; no row means enabled, a disabled row means no personal execution", () => {
   expect(inspectChannelSender(input, accounts(false).store, settings)).toEqual({ bound: false, personalExecution: false, selfRoute: "provision_disabled" });
-  expect(inspectChannelSender(input, accounts().store, { ...settings, channelTaskUsers: [] })).toEqual({ bound: true, personalExecution: false, selfRoute: "sender_registered" });
+  expect(inspectChannelSender(input, accounts(true, null).store, settings)).toEqual({ bound: true, personalExecution: true, selfRoute: "sender_registered" });
+  expect(inspectChannelSender(input, accounts(true, true).store, settings)).toEqual({ bound: true, personalExecution: true, selfRoute: "sender_registered" });
+  expect(inspectChannelSender(input, accounts(true, false).store, settings)).toEqual({ bound: true, personalExecution: false, selfRoute: "sender_registered" });
 });
 test("only the initiator's installed provider readiness is discovered, never credentials or another account", () => {
   const root = mkdtempSync(join(tmpdir(), "vox-sender-context-")); roots.push(root); mkdirSync(join(root, "control"));

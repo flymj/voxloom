@@ -1,12 +1,10 @@
 /**
- * `voxloom personal intake` and `voxloom personal channel-users`: the operator's view of DingTalk private tasks.
+ * `voxloom personal intake` and `voxloom channel users`: the operator's view of DingTalk private tasks.
  *
  * `intake` is read-only (it opens the ledger read-only, creates nothing) and never prints message text, subject ids, corp
- * ids, client ids or conversation ids: only the sender's subject KIND. `channel-users` edits the single-user-phase gate
- * (`channelTaskUsers` in settings.json).
+ * ids, client ids or conversation ids: only the sender's subject KIND. `channel users` edits the account task permission.
  */
 import { ChannelLedgerError, ChannelTaskLedger } from "./channel-ledger.ts";
-import { readSettings, writeSettings } from "../../config/settings.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { Registry } from '../../storage/registry.ts';
 import { Database } from "bun:sqlite";
@@ -71,37 +69,39 @@ export function renderPersonalIntake(report: IntakeReport): string {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
-export function runChannelUsers(input: { paths: VoxLoomPaths; action: "list" | "add" | "remove"; user?: string | undefined }): { users: string[] } {
-  const current = readSettings(input.paths).channelTaskUsers;
-  const snapshot = Registry.openReadOnly(input.paths.registryDb);
-  let registered = false;
-  let effective = [...current];
-  try {
-    if (snapshot !== null) {
-      const accounts = snapshot.accounts();
-      registered = input.user !== undefined && accounts.getUser(input.user.toLowerCase()) !== null;
-      effective = [...new Set([...current.filter(id => accounts.channelTaskPermission(id) !== false),
-        ...accounts.listUsers().filter(user => accounts.channelTaskPermission(user.userId) === true).map(user => user.userId)])];
-    }
-  } finally { snapshot?.close(); }
-  if (input.action === "list") return { users: effective };
-  if (input.user === undefined) throw new Error(`--user is required for ${input.action}`);
-  const user = input.user.toLowerCase();
-  if (!UUID.test(user)) throw new Error("--user must be a UUID (the VoxLoom account id)");
-  if (registered) {
-    const registry = Registry.open(input.paths.registryDb);
-    try { registry.accounts().setChannelTaskPermission(user, input.action === 'add'); }
-    finally { registry.close(); }
-    return { users: input.action === 'add' ? [...new Set([...effective, user])] : effective.filter(id => id !== user) };
+export interface ChannelUserRow { userId: string; username: string; accountEnabled: boolean; taskPermission: "enabled" | "disabled"; source: "row" | "default" }
+
+/**
+ * `voxloom channel users list|enable <id>|disable <id>` (R7): the DingTalk task permission of each account. The account's
+ * database row is the only source; an account without a row is enabled by default. `list` opens the registry read-only.
+ */
+export function runChannelUsers(input: { paths: VoxLoomPaths; action: "list" | "enable" | "disable"; user?: string | undefined }): { users: ChannelUserRow[] } {
+  const rowsOf = (registry: Registry): ChannelUserRow[] => {
+    const accounts = registry.accounts();
+    return accounts.listUsers().map((user) => {
+      const row = accounts.channelTaskPermission(user.userId);
+      return { userId: user.userId, username: user.username, accountEnabled: user.enabled, taskPermission: (row ?? true) ? "enabled" : "disabled", source: row === null ? "default" : "row" };
+    });
+  };
+  if (input.action === "list") {
+    const snapshot = Registry.openReadOnly(input.paths.registryDb);
+    try { return { users: snapshot === null ? [] : rowsOf(snapshot) }; } finally { snapshot?.close(); }
   }
-  const next = input.action === "add" ? (current.includes(user) ? [...current] : [...current, user]) : current.filter((id) => id !== user);
-  if (next.length === current.length && next.every((id, i) => id === current[i])) return { users: next };
-  return { users: [...writeSettings(input.paths, { channelTaskUsers: next }).channelTaskUsers] };
+  if (input.user === undefined) throw new Error(`user id is required for ${input.action}`);
+  const user = input.user.toLowerCase();
+  if (!UUID.test(user)) throw new Error("the user must be a UUID (the VoxLoom account id)");
+  const registry = Registry.open(input.paths.registryDb);
+  try {
+    if (registry.accounts().getUser(user) === null) throw new Error("account not found");
+    registry.accounts().setChannelTaskPermission(user, input.action === "enable");
+    return { users: rowsOf(registry).filter((row) => row.userId === user) };
+  } finally { registry.close(); }
 }
 
-export function renderChannelUsers(report: { users: string[] }): string {
-  if (report.users.length === 0) return "钉钉私有任务名单为空：私有任务入口关闭（单用户阶段的准入名单）。用 voxloom personal channel-users add --user UUID 添加。";
-  return ["钉钉私有任务准入名单（单用户阶段的闸门）：", ...report.users.map((id) => `  ${id}`)].join("\n");
+export function renderChannelUsers(report: { users: ChannelUserRow[] }): string {
+  if (report.users.length === 0) return "还没有任何帐号。";
+  return ["钉钉任务权限（帐号上的开关；没有记录的帐号默认开启）：",
+    ...report.users.map((u) => `  ${u.userId}  ${u.username}  ${u.taskPermission === "enabled" ? "已开通" : "已关闭"}（${u.source === "row" ? "管理员设置" : "默认"}）${u.accountEnabled ? "" : "  帐号已停用"}`)].join("\n");
 }
 
 // ---- channel inspect: one timeline for one message ----

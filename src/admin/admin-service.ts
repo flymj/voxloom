@@ -3026,6 +3026,7 @@ export class AdminService {
     skillRoots?: SkillRootSetting[] | undefined;
     skillSourceHosts?: string[] | undefined;
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
+    isolation?: { mode?: "shared_host" | "dedicated_executors" | undefined; localExecution?: "allowed" | "disabled" | undefined } | undefined;
     dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
   }): VoxLoomSettings {
     const next = writeSettings(this.#requirePaths(), patch, { accountWorker: this.#skillCatalogAccountWorker });

@@ -5,7 +5,7 @@
 export type ChannelRejectionCode =
   | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
-  | "dedicated_executor_unavailable" | "dedicated_executor_unverified" | "task_mode_not_approved"
+  | "dedicated_executor_unavailable" | "dedicated_executor_unverified"
   | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported"
   | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled";
 
@@ -19,14 +19,13 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   workbench_agent_not_own: "私有任务只能使用你自己的 Agent，这条消息没有执行。",
   workbench_user_disabled: "你的账号当前已停用，这条私有任务没有执行。",
   question_images_unsupported: "当前任务正在等待文字回答，这次图片没有送入模型。请先回答问题，任务结束后再发图片。",
-  sender_not_allowed: "你的身份已绑定，但尚未获得钉钉任务权限。请联系管理员开通；知识库问答可以继续。",
+  sender_not_allowed: "管理员已关闭你的钉钉任务权限，请联系管理员；知识库问答可以继续。",
   local_execution_enabled: "多人使用所需的隔离条件尚未满足：管理员账号下仍允许本机执行（local_execution_enabled）。请联系管理员。",
   console_not_isolated: "多人使用所需的隔离条件尚未满足：Console 启动时没有处于隔离状态（console_not_isolated）。请联系管理员。",
   ingress_not_isolated: "多人使用所需的隔离条件尚未满足：这条消息的接收进程没有处于隔离状态（ingress_not_isolated）。请联系管理员。",
   dedicated_executor_required: "你还没有专属的执行服务，暂时无法发起任务（dedicated_executor_required）。请联系管理员。",
   dedicated_executor_unavailable: "你的专属执行服务当前不在线，暂时无法发起任务（dedicated_executor_unavailable）。请联系管理员。",
   dedicated_executor_unverified: "你的专属执行服务的隔离边界尚未通过验证，暂时无法发起任务（dedicated_executor_unverified）。请联系管理员。",
-  task_mode_not_approved: "这个 Agent 还没有被管理员批准给其他人使用私有任务（task_mode_not_approved）。请联系管理员。",
   agent_unavailable: "这个 Agent 当前不可用，请稍后再试或联系管理员。",
   agent_changed: "Agent 配置刚更新，请重发。",
   input_invalid: "这条消息无法作为任务提交（内容为空或过长）。",

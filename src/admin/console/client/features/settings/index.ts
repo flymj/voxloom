@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, check, el, field, input, note, sectionHeading, status, tableScroll } from "../../ui/dom.ts";
+import { button, check, el, field, input, note, sectionHeading, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { createSecondaryPanel } from "../../ui/secondary-panel.ts";
 import { ApiError } from "../../core/errors.ts";
@@ -118,7 +118,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
           const data = record(await ctx.request("/settings"));
           if (!current() || ticket !== loadEpoch || target !== category) return;
           // Authenticated URLs are write-only drafts, never retained in page state.
-          settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox), autoProvisionEnabled: record(data.dingtalkAutoProvision).enabled !== false, autoProvisionCap: typeof record(data.dingtalkAutoProvision).maxAccountsPerCorp === "number" ? record(data.dingtalkAutoProvision).maxAccountsPerCorp : null };
+          settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox), autoProvisionEnabled: record(data.dingtalkAutoProvision).enabled !== false, autoProvisionCap: typeof record(data.dingtalkAutoProvision).maxAccountsPerCorp === "number" ? record(data.dingtalkAutoProvision).maxAccountsPerCorp : null, isolationMode: record(data.isolation).mode === "dedicated_executors" ? "dedicated_executors" : "shared_host", isolationLocalExecution: record(data.isolation).localExecution === "disabled" ? "disabled" : "allowed" };
         }
         if (!operator) { await readIntegrations(ticket); if (!current() || ticket !== loadEpoch || target !== category) return; }
         if (target === "settings") await readKnowloom(ticket);
@@ -419,6 +419,30 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       note("仅企业成员（staff）会自动建号；非企业身份和缺少企业信息的发送者仍按原流程处理。修改后立即生效。"));
     return box;
   }
+  /** R7: operator row — the isolation mode and local execution. Both are read at process start by the running services, so a restart is required. */
+  function isolationRow() {
+    const box = el("div", "settings-isolation");
+    const mode = select("setting-isolation-mode", [["shared_host", "shared_host（共享主机）"], ["dedicated_executors", "dedicated_executors（专属执行服务）"]], string(settings.isolationMode) || "shared_host");
+    const local = check("setting-isolation-local-execution", "禁止管理员账号下的本机执行（localExecution=disabled）", settings.isolationLocalExecution === "disabled", () => {});
+    box.append(field("隔离模式", mode, "shared_host：所有已开通钉钉任务权限的成员在本机运行。dedicated_executors：多人部署，每次钉钉任务都要满足本机执行已禁用、Console 与接收进程已隔离、发送者有在线且通过边界验证的专属执行服务。"), local,
+      button("保存隔离设置", () => {
+        const dedicated = mode.value === "dedicated_executors", disabled = local.querySelector("input")?.checked === true;
+        const impact = "隔离设置在 serve 和 Console 重启后生效。" + (dedicated ? "dedicated_executors 下，不满足条件的钉钉任务会被拒绝。" : "") + (disabled ? " localExecution=disabled 会关闭管理员账号下的编码任务和带写权限的对话。" : "") + "确认保存？";
+        void patchIsolation({ mode: mode.value as "shared_host" | "dedicated_executors", localExecution: disabled ? "disabled" : "allowed" }, impact);
+      }),
+      note("修改后需要重启 serve 和 Console 才生效。"));
+    return box;
+  }
+  async function patchIsolation(patch: { mode: "shared_host" | "dedicated_executors"; localExecution: "allowed" | "disabled" }, impact: string) {
+    await transition(async () => {
+      const epoch = editorEpoch; acting = true;
+      try {
+        await write("/settings", { isolation: patch }, "PATCH", epoch, impact);
+        guard(epoch); await load(false); guard(epoch); render();
+      } catch (error) { if (current()) { message.textContent = reason(error, "操作结果未确认，请重新读取。"); render(); } }
+      finally { acting = false; }
+    });
+  }
   const sandboxLabels: Record<string, string> = { active: "已启用", available: "可用未启用", unavailable: "不可用", off: "未启用" };
   function workspaceWriteRow() {
     const box = el("div", "settings-workspace-write");
@@ -499,7 +523,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       const catalogWrap = tableScroll(modelTable); catalogWrap.className = "table-scroll model-catalog-wrap"; content.append(catalogWrap); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(heading("群聊"), formHost, heading("沙箱"), workspaceWriteRow(), ...(operator ? [heading("钉钉帐号"), autoProvisionRow()] : []), heading("个人知识服务"), knowloomBlock(), heading("QCA 执行器"), qcaBlock());
+      content.append(heading("群聊"), formHost, heading("沙箱"), workspaceWriteRow(), ...(operator ? [heading("钉钉帐号"), autoProvisionRow(), heading("隔离"), isolationRow()] : []), heading("个人知识服务"), knowloomBlock(), heading("QCA 执行器"), qcaBlock());
       if (!form) settingsForm();
     } else {
       const link = el("p", "hint acct-web-note");

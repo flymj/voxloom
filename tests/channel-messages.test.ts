@@ -10,7 +10,7 @@ const GENERIC = failureText("zzz_unknown", "abcd1234").replace("zzz_unknown", ""
 
 test("multi-user gate reasons have fixed honest texts ending with the code and the contact line", () => {
   for (const code of ["local_execution_enabled", "console_not_isolated", "ingress_not_isolated", "dedicated_executor_required",
-    "dedicated_executor_unavailable", "dedicated_executor_unverified", "task_mode_not_approved"]) {
+    "dedicated_executor_unavailable", "dedicated_executor_unverified"]) {
     const text = rejectionText(code);
     expect(text).toContain(`（${code}）`);
     expect(text.endsWith("请联系管理员。")).toBe(true);
@@ -37,7 +37,7 @@ test("rejections are fixed texts and an unknown code still shows the code", () =
     expect(rejectionText(code)).not.toContain("undefined");
     expect(rejectionText(code)).not.toContain(code);
   }
-  expect(rejectionText("sender_not_allowed")).toContain("你的身份已绑定");
+  expect(rejectionText("sender_not_allowed")).toContain("管理员已关闭你的钉钉任务权限");
   expect(rejectionText("sender_not_allowed")).toContain("任务权限");
   expect(rejectionText("agent_changed")).toContain("Agent 配置刚更新，请重发");
   expect(rejectionText("weird_code")).toContain("weird_code");

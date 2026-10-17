@@ -733,3 +733,30 @@ describe("R2 钉钉帐号 settings row", () => {
     expect(participant.page.node.textContent).not.toContain("自动创建帐号"); participant.dispose();
   });
 });
+
+describe("R7 隔离 settings row", () => {
+  test("the operator sets the isolation mode and local execution after confirming; participants do not see the row", async () => {
+    let isolation = { mode: "shared_host", localExecution: "allowed" };
+    const h = await harness((p, o) => {
+      if (p !== "/settings") return;
+      if (o?.method === "PATCH") { isolation = { ...isolation, ...o.body.isolation }; return {}; }
+      return { schemaVersion: 1, webAccessEnabled: true, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000, isolation };
+    }, true);
+    await h.page.refresh(); await click(h, "运行设置");
+    expect(h.page.node.textContent).toContain("shared_host：所有已开通钉钉任务权限的成员在本机运行");
+    expect(h.page.node.textContent).toContain("dedicated_executors：多人部署");
+    expect(h.byId("setting-isolation-mode").value).toBe("shared_host");
+    expect(h.byId("setting-isolation-local-execution").checked).toBe(false);
+    h.byId("setting-isolation-mode").value = "dedicated_executors";
+    const box = h.byId("setting-isolation-local-execution"); box.checked = true;
+    await click(h, "保存隔离设置");
+    expect(writes(h)).toHaveLength(0);
+    await click(h, "确认");
+    expect(writes(h).at(-1).options.body).toEqual({ isolation: { mode: "dedicated_executors", localExecution: "disabled" } });
+    expect(isolation).toEqual({ mode: "dedicated_executors", localExecution: "disabled" });
+    expect(h.byId("setting-isolation-mode").value).toBe("dedicated_executors");
+    h.dispose();
+    const participant = await harness(); await participant.page.refresh(); await click(participant, "运行设置");
+    expect(participant.page.node.textContent).not.toContain("隔离模式"); participant.dispose();
+  });
+});

@@ -131,6 +131,15 @@ a DingTalk direct chat; a group room is answered when the bot is `@`-mentioned
 and otherwise retained as observation memory. Replies are posted inside the
 room and never reach the plaza.
 
+## Task permission and isolation
+
+On the **帐号** page, 钉钉任务 shows whether each account may start DingTalk
+tasks (default on) and toggles it. Operators set **隔离** under 设置 → 运行设置:
+`shared_host` (default) or `dedicated_executors`, plus whether local execution
+is disabled. Both settings are read at process start, so restart serve and the
+Console after saving. See `docs/operators/dingtalk.md` for what each mode
+requires.
+
 ## Proactive announcements
 
 Open **主动广播** when an Agent should publish one message to selected active

@@ -1,28 +1,25 @@
 /**
- * The multi-user admission decision for DingTalk private tasks (design §6A.1–6A.5). Pure: every fact is an input, so the
- * decision cannot be skipped by configuration; the only way back to the old behaviour is `channelTaskAccess: "allowlist"`.
+ * Admission for DingTalk private tasks (R7). Pure: every fact is an input. One rule applies in both isolation modes: the
+ * account's task-permission row (`accountTaskPermission`, default enabled when the account has none). In
+ * `dedicated_executors` mode (the operator's multi-user deployment) four technical gates also apply.
  */
 import type { ChannelSender, IntakeView } from "./channel-ledger.ts";
-import { PLATFORM_OWNER_ACCOUNT_ID } from "./channel-ledger.ts";
 
-export type ChannelTaskAccess = "allowlist" | "bound_users";
+export type IsolationMode = "shared_host" | "dedicated_executors";
 
 export type ChannelAdmissionReason =
   | "sender_not_allowed" | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated"
-  | "dedicated_executor_required" | "dedicated_executor_unavailable" | "dedicated_executor_unverified" | "task_mode_not_approved";
+  | "dedicated_executor_required" | "dedicated_executor_unavailable" | "dedicated_executor_unverified";
 
 export interface ChannelAdmissionInput {
   userId: string;
-  /** Transactional per-account grant; null/absent falls back to the legacy list. */
+  /** The account's task-permission row; null/absent means no row, which is enabled by default. */
   accountTaskPermission?: boolean | null;
-  intake: Pick<IntakeView, "hostAccountId" | "ingressIsolated">;
-  settings: { channelTaskAccess: ChannelTaskAccess; channelTaskUsers: readonly string[]; localExecution: "allowed" | "disabled" };
+  intake: Pick<IntakeView, "ingressIsolated">;
+  settings: { isolation: { mode: IsolationMode; localExecution: "allowed" | "disabled" } };
   /** The Console process itself resolved local execution as disabled at its own start. */
   consoleIsolated: boolean;
   isolation: { dedicated: boolean; live: boolean; boundaryVerified: boolean };
-  /** An administrator approval pins this installation's current Agent revision (only consulted for another account's Agent). */
-  approved: boolean;
-  platformOwnerId?: string;
 }
 
 export type WorkbenchAdmissionReason = "workbench_agent_not_own" | "workbench_user_disabled";
@@ -31,19 +28,21 @@ export type ChannelAdmissionDecision = { allowed: true } | { allowed: false; rea
 
 const deny = (reason: ChannelAdmissionReason): ChannelAdmissionDecision => ({ allowed: false, reason });
 
+/** `row`: the account has an explicit task-permission row. `default`: it has none and the default (enabled) applies. */
+export function taskPermissionSource(accountTaskPermission: boolean | null | undefined): "row" | "default" {
+  return accountTaskPermission === null || accountTaskPermission === undefined ? "default" : "row";
+}
+
 export function decideChannelAdmission(input: ChannelAdmissionInput): ChannelAdmissionDecision {
   const { settings, intake, isolation } = input;
-  if (settings.channelTaskAccess !== "bound_users") {
-    return (input.accountTaskPermission ?? settings.channelTaskUsers.includes(input.userId)) ? { allowed: true } : deny("sender_not_allowed");
-  }
-  if (settings.localExecution !== "disabled") return deny("local_execution_enabled");
+  if (!(input.accountTaskPermission ?? true)) return deny("sender_not_allowed");
+  if (settings.isolation.mode !== "dedicated_executors") return { allowed: true };
+  if (settings.isolation.localExecution !== "disabled") return deny("local_execution_enabled");
   if (!input.consoleIsolated) return deny("console_not_isolated");
   if (!intake.ingressIsolated) return deny("ingress_not_isolated");
   if (!isolation.dedicated) return deny("dedicated_executor_required");
   if (!isolation.live) return deny("dedicated_executor_unavailable");
   if (!isolation.boundaryVerified) return deny("dedicated_executor_unverified");
-  const own = intake.hostAccountId === (input.platformOwnerId ?? PLATFORM_OWNER_ACCOUNT_ID) || intake.hostAccountId === input.userId;
-  if (!own && !input.approved) return deny("task_mode_not_approved");
   return { allowed: true };
 }
 
@@ -64,8 +63,8 @@ export function resolveWorkbenchSender(
 
 /**
  * Workbench private tasks (design 2026-10-09): the person is already signed in and the Agent is their own, which is the same
- * as creating a task in Console「我的任务」. So only ownership and the account state matter; the DingTalk allow list and
- * the task-mode approval guard bound identities and other accounts' Agents, neither of which exists here.
+ * as creating a task in Console「我的任务」. So only ownership and the account state matter; the DingTalk task permission and
+ * the isolation gates guard bound identities, which do not exist here.
  */
 export function decideWorkbenchAdmission(input: {
   userId: string;
@@ -79,9 +78,9 @@ export function decideWorkbenchAdmission(input: {
 }
 
 /**
- * Whether the personal service must refuse the shared executor. Bound-users mode always requires a dedicated one; a pool
- * file that exists but is invalid fails closed; a valid pool in `allowlist` mode must not push everyone onto dedicated ones.
+ * Whether the personal service must refuse the shared executor. Dedicated-executors mode always requires a dedicated one; a pool
+ * file that exists but is invalid fails closed; a valid pool in `shared_host` mode must not push everyone onto dedicated ones.
  */
-export function computeRequireDedicated(input: { channelTaskAccess: ChannelTaskAccess; poolReason: string | null }): boolean {
-  return input.channelTaskAccess === "bound_users" || input.poolReason !== null;
+export function computeRequireDedicated(input: { isolationMode: IsolationMode; poolReason: string | null }): boolean {
+  return input.isolationMode === "dedicated_executors" || input.poolReason !== null;
 }

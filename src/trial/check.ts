@@ -14,7 +14,7 @@
  * endpoint (none is added), so the command cannot prove the session; it reports a warning together with the probes it could
  * do (service state, a connect-only socket probe that writes nothing).
  */
-import { runChannelAccess } from "../accounts/personal-tools/channel-access-cli.ts";
+import { runIsolation } from "../accounts/personal-tools/isolation-cli.ts";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -146,14 +146,14 @@ export function readConnectedAccounts(root: string): ConnectedAccounts {
 
 /** null = could not be read. `oldest*` are timestamps (ms) of the oldest offending row, null when none. */
 export interface ChannelTaskSnapshot {
+  /** Accounts that may start DingTalk private tasks (task-permission row, default enabled); null = could not be read. */
   users: number | null;
   /** Enabled installations in `private_task` mode. */
   installations: number | null;
-  /** Multi-user gates; absent or null in `allowlist` mode (the items are then skipped). `null` fields mean "could not be read". */
+  /** Isolation gates; absent or null in `shared_host` mode (the items are then skipped). `null` fields mean "could not be read". */
   multiUser?: null | {
     localExecution: "allowed" | "disabled" | null;
     pool: { reason: string | null; entries: Array<{ report: string }>; isolation: string } | null;
-    approvals: { count: number; reason: string | null } | null;
   };
   ledger: { kind: "absent" } | { kind: "unavailable" } | { kind: "ok"; oldestQueuedIntakeAt: number | null; oldestStuckDeliveryAt: number | null };
 }
@@ -162,14 +162,13 @@ const DELIVERY_STUCK_MS = 5 * 60_000;
 
 /** Strictly read-only: settings file read, registry and ledger opened read-only (nothing is created or migrated). */
 export function readChannelTaskSnapshot(root: string, now: number): ChannelTaskSnapshot {
-  let users: number | null;
-  try { users = readSettings(resolvePaths(root, {})).channelTaskUsers.length; } catch { users = null; }
+  let users: number | null = null;
   let multiUser: ChannelTaskSnapshot["multiUser"] = null;
   try {
-    const report = runChannelAccess({ paths: resolvePaths(root, {}), action: "show" });
-    if (report.gates !== null) multiUser = { localExecution: report.gates.localExecution, pool: report.gates.pool, approvals: report.gates.approvals };
+    const report = runIsolation({ paths: resolvePaths(root, {}), action: "show" });
+    if (report.gates !== null) multiUser = { localExecution: report.localExecution, pool: report.gates.pool };
   } catch {
-    try { multiUser = readSettings(resolvePaths(root, {})).channelTaskAccess === "bound_users" ? { localExecution: null, pool: null, approvals: null } : null; } catch { multiUser = null; }
+    try { multiUser = readSettings(resolvePaths(root, {})).isolation.mode === "dedicated_executors" ? { localExecution: null, pool: null } : null; } catch { multiUser = null; }
   }
   let installations: number | null = null;
   let registry: Registry | null = null;
@@ -177,6 +176,11 @@ export function readChannelTaskSnapshot(root: string, now: number): ChannelTaskS
     registry = Registry.openReadOnly(join(root, "registry.sqlite"));
     if (registry !== null) installations = registry.listInstallations().filter((i) => i.state === "active" && i.taskMode === "private_task").length;
   } catch { installations = null; }
+  finally { try { registry?.close(); } catch { /* read-only handle */ } }
+  try {
+    registry = Registry.openReadOnly(join(root, "registry.sqlite"));
+    users = registry === null ? 0 : registry.accounts().listUsers().filter((u) => u.enabled && (registry!.accounts().channelTaskPermission(u.userId) ?? true)).length;
+  } catch { users = null; }
   finally { try { registry?.close(); } catch { /* read-only handle */ } }
   let ledger: ChannelTaskSnapshot["ledger"];
   let handle: ChannelTaskLedger | null = null;
@@ -632,8 +636,8 @@ function checkAccount(root: string, deps: TrialDeps): TrialItem {
 }
 
 /**
- * DingTalk private tasks. "Not set up" (empty allow list, no private-task installation, no ledger trouble) reports every item
- * as skip, which never affects the verdict. "Set up but broken" fails: a private-task installation without an allow list
+ * DingTalk private tasks. "Not set up" (no private-task installation, no ledger trouble) reports every item
+ * as skip, which never affects the verdict. "Set up but broken" fails: a private-task installation while no account may start tasks
  * (every message would be refused) or a backlog the Console is not consuming. Unreadable inputs only warn.
  */
 function checkChannelTasks(root: string, deps: TrialDeps): TrialItem[] {
@@ -643,19 +647,19 @@ function checkChannelTasks(root: string, deps: TrialDeps): TrialItem[] {
   const ledger = snap.ledger;
   const stale = ledger.kind === "ok" && ledger.oldestQueuedIntakeAt !== null && now - ledger.oldestQueuedIntakeAt > INTAKE_STALE_MS;
   const stuck = ledger.kind === "ok" && ledger.oldestStuckDeliveryAt !== null && now - ledger.oldestStuckDeliveryAt > DELIVERY_STUCK_MS;
-  const setUp = snap.users === null || snap.users > 0 || (snap.installations ?? 0) > 0 || stale || stuck;
+  const setUp = snap.users === null || (snap.installations ?? 0) > 0 || stale || stuck;
   const off = "未启用钉钉私有任务（未设置，不影响试用）。";
-  const titles = ["钉钉私有任务名单", "钉钉私有任务安装", "钉钉私有任务账本"] as const;
+  const titles = ["钉钉任务权限", "钉钉私有任务安装", "钉钉私有任务账本"] as const;
   const unread = "无法只读读取，稍后重试；持续失败时查看 Console 日志。";
   const users = !setUp ? item("channel_users", titles[0], "skip", off)
-    : snap.users === null ? item("channel_users", titles[0], "warn", "无法读取 settings.json 里的 channelTaskUsers。", "确认 settings.json 是合法 JSON。")
-    : snap.users > 0 ? item("channel_users", titles[0], "ok", `准入名单有 ${snap.users} 位用户（单用户阶段的闸门）。`)
-    : item("channel_users", titles[0], "fail", "有安装处于私有任务模式，但准入名单（channelTaskUsers）为空，钉钉消息都会被拒绝。",
-      "voxloom personal channel-users add --user <你的账号 UUID>；或在 Console 把安装切回会话模式。");
+    : snap.users === null ? item("channel_users", titles[0], "warn", "无法只读读取帐号的钉钉任务权限。", "确认平台注册表可读。")
+    : snap.users > 0 ? item("channel_users", titles[0], "ok", `${snap.users} 个启用的帐号可以发起钉钉任务（默认开启，可在 Console「帐号」页关闭）。`)
+    : item("channel_users", titles[0], "fail", "有安装处于私有任务模式，但所有帐号的钉钉任务权限都已关闭（或还没有帐号），钉钉消息都会被拒绝。",
+      "voxloom channel users enable <帐号 UUID>；或在 Console「帐号」页开通。");
   const installs = !setUp ? item("channel_installation", titles[1], "skip", off)
     : snap.installations === null ? item("channel_installation", titles[1], "warn", "无法只读读取平台注册表，不能统计私有任务安装。", unread)
     : snap.installations > 0 ? item("channel_installation", titles[1], "ok", `${snap.installations} 个启用的安装处于私有任务模式。`)
-    : item("channel_installation", titles[1], "warn", "准入名单已设置，但没有启用的安装处于私有任务模式（信息）。", "在 Console 的安装页面把要用的安装切到「私有任务」。");
+    : item("channel_installation", titles[1], "warn", "没有启用的安装处于私有任务模式（信息）。", "在 Console 的安装页面把要用的安装切到「私有任务」。");
   const ledgerItem = !setUp && ledger.kind !== "unavailable" ? item("channel_ledger", titles[2], "skip", off)
     : ledger.kind === "unavailable" ? item("channel_ledger", titles[2], "warn", "暂时无法只读打开入口账本（正忙或版本不受支持）。", unread)
     : ledger.kind === "absent" ? item("channel_ledger", titles[2], "ok", "入口账本尚未创建（首次使用前正常）。")
@@ -667,23 +671,19 @@ function checkChannelTasks(root: string, deps: TrialDeps): TrialItem[] {
 }
 
 function checkMultiUserGates(multi: NonNullable<ChannelTaskSnapshot["multiUser"]> | null): TrialItem[] {
-  const titles = ["多人模式：本机执行", "多人模式：专属执行服务", "多人模式：任务模式批准"] as const;
-  // Allowlist mode: the gates do not apply, so nothing is shown and the section stays exactly as before.
+  const titles = ["隔离：本机执行", "隔离：专属执行服务"] as const;
+  // shared_host mode: the gates do not apply, so nothing is shown and the section stays exactly as before.
   if (multi === null) return [];
   const local = multi.localExecution === null ? item("channel_access_local", titles[0], "warn", "无法读取 settings.json。", "确认 settings.json 是合法 JSON。")
     : multi.localExecution === "disabled" ? item("channel_access_local", titles[0], "ok", "localExecution 已是 disabled（serve 与 Console 仍须在此设置下重启过）。")
-    : item("channel_access_local", titles[0], "fail", "bound_users 模式要求 localExecution 为 disabled（local_execution_enabled），现在是 allowed，所有请求都会被拒绝。",
-      "voxloom personal local-execution set --mode disabled，然后重启 serve 和 Console。");
+    : item("channel_access_local", titles[0], "fail", "dedicated_executors 模式要求 localExecution 为 disabled（local_execution_enabled），现在是 allowed，所有请求都会被拒绝。",
+      "voxloom isolation set --local-execution disabled，然后重启 serve 和 Console。");
   const p = multi.pool;
   const bad = p === null ? null : p.reason ?? (p.isolation === "ok" && p.entries.every((e) => e.report === "ok") ? null : p.isolation !== "ok" ? p.isolation : (p.entries.find((e) => e.report !== "ok")?.report ?? "unknown"));
   const pool = p === null ? item("channel_access_pool", titles[1], "warn", "无法只读读取专属执行服务池。", "确认 control/executor-pool.json 存在且权限为 0600。")
     : bad === null ? item("channel_access_pool", titles[1], "ok", `${p.entries.length} 个专属执行服务，边界报告全部有效且 OS 账号两两不同。`)
     : item("channel_access_pool", titles[1], "fail", `专属执行服务池未通过检查（${bad}）。`, "按 deploy/agent-executor/README.md 为每位用户配置独立执行服务并生成边界报告。");
-  const a = multi.approvals;
-  const approvals = a === null ? item("channel_access_approvals", titles[2], "warn", "无法只读读取任务模式批准。", "确认 control/task-mode-approvals.json 权限为 0600。")
-    : a.reason !== null ? item("channel_access_approvals", titles[2], "fail", `任务模式批准文件不可用（${a.reason}），他人的 Agent 都不会被批准。`, "修复或删除该文件后用 voxloom personal task-mode approve 重新批准。")
-    : item("channel_access_approvals", titles[2], "ok", `${a.count} 条任务模式批准（只有使用他人 Agent 时才需要）。`);
-  return [local, pool, approvals];
+  return [local, pool];
 }
 
 /** What blocks a personal task, read from the (real, un-relaxed) item statuses. */

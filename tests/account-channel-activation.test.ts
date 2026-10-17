@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Registry } from '../src/storage/registry.ts';
 import { resolvePaths } from '../src/config/paths.ts';
-import { readSettings, writeSettings } from '../src/config/settings.ts';
+import { readSettings } from '../src/config/settings.ts';
 import { runChannelUsers } from '../src/accounts/personal-tools/channel-cli.ts';
 import { decideChannelAdmission } from '../src/accounts/personal-tools/channel-admission.ts';
 
@@ -15,25 +15,22 @@ function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'voxloom-auto-activation-'))); roots.push(root);
   return resolvePaths(root);
 }
-test('registration grants tasks even with a full legacy list; revocation overrides that list and survives reopen', async () => {
+test('registration grants tasks; revocation overrides the default and survives reopen', async () => {
   const paths = fixture();
-  const legacy = Array.from({ length: 100 }, () => crypto.randomUUID());
-  writeSettings(paths, { channelTaskUsers: legacy });
   let registry = Registry.open(paths.registryDb);
   const session = await registry.accounts().register({ username: 'automatic', password: 'Account-password-123' });
   const id = session.user.userId;
   expect(registry.accounts().channelTaskPermission(id)).toBe(true);
-  expect(readSettings(paths).channelTaskUsers).toEqual(legacy);
-  expect(decideChannelAdmission({ userId: id, intake: { hostAccountId: id, ingressIsolated: false },
+  expect(decideChannelAdmission({ userId: id, intake: { ingressIsolated: false },
     settings: readSettings(paths), accountTaskPermission: registry.accounts().channelTaskPermission(id), consoleIsolated: false,
-    isolation: { dedicated: false, live: false, boundaryVerified: false }, approved: false })).toEqual({ allowed: true });
+    isolation: { dedicated: false, live: false, boundaryVerified: false } })).toEqual({ allowed: true });
   registry.close();
-  expect(runChannelUsers({ paths, action: 'list' }).users).toContain(id);
-  expect(runChannelUsers({ paths, action: 'remove', user: id }).users).not.toContain(id);
+  expect(runChannelUsers({ paths, action: 'list' }).users).toMatchObject([{ userId: id, taskPermission: 'enabled', source: 'row' }]);
+  expect(runChannelUsers({ paths, action: 'disable', user: id }).users).toMatchObject([{ userId: id, taskPermission: 'disabled' }]);
   registry = Registry.open(paths.registryDb);
   expect(registry.accounts().channelTaskPermission(id)).toBe(false);
   registry.close();
-  expect(runChannelUsers({ paths, action: 'add', user: id }).users).toContain(id);
+  expect(runChannelUsers({ paths, action: 'enable', user: id }).users).toMatchObject([{ userId: id, taskPermission: 'enabled' }]);
 });
 
 test('registration rolls back the account and session when its automatic grant cannot commit', async () => {
@@ -46,19 +43,19 @@ test('registration rolls back the account and session when its automatic grant c
   } finally { registry.close(); }
 });
 
-test('CLI can read the legacy policy before an old registry has been migrated, then upgrade on write', async () => {
+test('CLI lists an old registry (no permission table yet) as default-enabled, then upgrades on write', async () => {
   const paths = fixture(); const registry = Registry.open(paths.registryDb);
   const session = await registry.accounts().register({ username: 'old-registry', password: 'Account-password-123' });
   registry.close();
-  const id = session.user.userId; writeSettings(paths, { channelTaskUsers: [id] });
+  const id = session.user.userId;
   const db = new Database(paths.registryDb); db.exec('DROP TABLE account_channel_task_permissions'); db.close();
-  expect(runChannelUsers({ paths, action: 'list' }).users).toEqual([id]);
-  expect(runChannelUsers({ paths, action: 'remove', user: id }).users).toEqual([]);
-  expect(runChannelUsers({ paths, action: 'list' }).users).toEqual([]);
-  expect(runChannelUsers({ paths, action: 'add', user: id }).users).toEqual([id]);
+  expect(runChannelUsers({ paths, action: 'list' }).users).toMatchObject([{ userId: id, taskPermission: 'enabled', source: 'default' }]);
+  expect(runChannelUsers({ paths, action: 'disable', user: id }).users).toMatchObject([{ userId: id, taskPermission: 'disabled', source: 'row' }]);
+  expect(runChannelUsers({ paths, action: 'list' }).users).toMatchObject([{ userId: id, taskPermission: 'disabled' }]);
+  expect(runChannelUsers({ paths, action: 'enable', user: id }).users).toMatchObject([{ userId: id, taskPermission: 'enabled' }]);
 });
 
-test('existing accounts retain legacy policy and disabled accounts are never reactivated by migration', () => {
+test('existing accounts without a row stay row-less (default enabled) and disabled accounts are never reactivated by migration', () => {
   const paths = fixture(); Registry.open(paths.registryDb).close();
   const db = new Database(paths.registryDb);
   db.query("INSERT INTO app_users(user_id,username,display_name,password_hash,enabled,created_at) VALUES(?,?,?,?,?,?)").run('old-enabled', 'old-enabled', 'Old', 'unused', 1, 0);

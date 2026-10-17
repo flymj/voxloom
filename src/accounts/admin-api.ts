@@ -1,5 +1,4 @@
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { readSettings } from "../config/settings.ts";
 import { z } from "zod";
 import type { Registry } from "../storage/registry.ts";
 import { accountFailure, accountJson, readAccountJson } from "./http.ts";
@@ -77,10 +76,9 @@ export async function handleAccountAdminRequest(
       return accountJson(200, { ...user, effectiveAgents });
     }
     if (request.method === "GET" && path === "/api/admin/v1/users") {
-      const settings = options.paths === undefined ? null : readSettings(options.paths);
       const origins = accounts.userOrigins();
       return accountJson(200, accounts.listUsers().map(user => ({ ...user, origin: origins.get(user.userId) ?? "console",
-        ...(settings === null ? {} : { channelTaskPermission: { mode: settings.channelTaskAccess, enabled: accounts.channelTaskPermission(user.userId) ?? settings.channelTaskUsers.includes(user.userId) } }),
+        channelTaskPermission: { enabled: accounts.channelTaskPermission(user.userId) ?? true },
       })));
     }
     if (path === "/api/admin/v1/groups") {
@@ -138,8 +136,6 @@ export async function handleAccountAdminRequest(
       const userId = decodeURIComponent(permission[1]!);
       if (accounts.getUser(userId) === null) return accountJson(404, { code: "not_found", message: "Account not found." });
       const body = z.object({ enabled: z.boolean() }).strict().parse(await readAccountJson(request, 8 * 1024));
-      if (options.paths === undefined) return accountJson(503, { code: "unavailable", message: "Channel task settings unavailable." });
-      if (readSettings(options.paths).channelTaskAccess !== "allowlist") return accountJson(409, { code: "channel_access_managed", message: "Task admission is managed by bound-user rules, not an allowlist." });
       accounts.setChannelTaskPermission(userId, body.enabled);
       return accountJson(200, { userId, enabled: body.enabled });
     }

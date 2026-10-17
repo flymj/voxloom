@@ -265,6 +265,27 @@ test("config set carries the global agent call limits", async () => {
   expect(JSON.parse((await runCli(["--data-dir", dataDir, "config", "show", "--json"])).stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 10, maxDepth: 1 });
 });
 
+test("R7: `isolation` and `channel users` replace the personal channel-access, local-execution, channel-users and task-mode commands", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-isolation-"));
+  roots.push(dataDir);
+  expect((await runCli(["--data-dir", dataDir, "init", "--json"])).code).toBe(0);
+  const show = await runCli(["--data-dir", dataDir, "isolation", "show", "--json"]);
+  expect(JSON.parse(show.stdout)).toMatchObject({ mode: "shared_host", localExecution: "allowed", gates: null, restartRequired: false });
+  const set = await runCli(["--data-dir", dataDir, "isolation", "set", "--mode", "dedicated_executors", "--local-execution", "disabled", "--json"]);
+  expect(JSON.parse(set.stdout)).toMatchObject({ mode: "dedicated_executors", localExecution: "disabled", restartRequired: true });
+  expect((await runCli(["--data-dir", dataDir, "isolation", "set", "--mode", "everyone", "--json"])).code).not.toBe(0);
+  const registry = Registry.open(resolvePaths(dataDir).registryDb);
+  const id = (await registry.accounts().register({ username: "cli-user", password: "Account-password-123" })).user.userId;
+  registry.close();
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "channel", "users", "list", "--json"])).stdout).users).toMatchObject([{ userId: id, taskPermission: "enabled" }]);
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "channel", "users", "disable", id, "--json"])).stdout).users).toMatchObject([{ userId: id, taskPermission: "disabled" }]);
+  expect(JSON.parse((await runCli(["--data-dir", dataDir, "channel", "users", "enable", id, "--json"])).stdout).users).toMatchObject([{ userId: id, taskPermission: "enabled" }]);
+  expect((await runCli(["--data-dir", dataDir, "channel", "users", "enable", "--json"])).code).not.toBe(0);
+  for (const old of ["channel-access", "channel-users", "local-execution", "task-mode"]) {
+    expect((await runCli(["--data-dir", dataDir, "personal", old, "show"])).code).not.toBe(0);
+  }
+});
+
 test("config set controls DingTalk auto-provisioning and its per-corp cap", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "voxloom-cli-auto-prov-"));
   roots.push(dataDir);

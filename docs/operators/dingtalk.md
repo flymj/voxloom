@@ -216,6 +216,32 @@ operator sets the level per plugin in 「共享来源」 or with
 `installation share-source set --plugin a1,dws:write`; raising a plugin to
 write or high-risk waits for the sharer's confirmation like an MCP tool.
 
+### Who may start tasks, and isolation
+
+A bound or provisioned member may start DingTalk tasks unless an administrator
+turned the permission off for that account. The permission is one switch per
+account: the toggle on the 帐号 page, or
+`voxloom channel users list|enable ID|disable ID`. An account without a record
+is enabled. A disabled account gets "管理员已关闭你的钉钉任务权限" (reason code
+`sender_not_allowed`) and can still ask knowledge questions. The old
+`channelTaskAccess` and `channelTaskUsers` settings are ignored and removed;
+at the next Console start every id from `channelTaskUsers` becomes an enabled
+record for an account that had none.
+
+The operator's 隔离 setting (运行设置 tab, or
+`voxloom isolation show|set --mode shared_host|dedicated_executors --local-execution allowed|disabled`)
+decides how the host is shared. `shared_host` (default) runs every admitted
+sender on this host. `dedicated_executors` is the multi-user shape: a task is
+also refused unless local execution is disabled, the Console and the receiving
+process were started isolated, and the sender has a live dedicated executor
+whose boundary report is verified (reason codes `local_execution_enabled`,
+`console_not_isolated`, `ingress_not_isolated`, `dedicated_executor_required`,
+`dedicated_executor_unavailable`, `dedicated_executor_unverified`). Restart
+serve and the Console after changing it. There is no per-installation approval
+of another account's Agent: a group Agent installed by the operator runs as the
+sender. Each `task.admitted` trace step records `isolation_mode` and
+`task_permission` (`row` or `default`).
+
 ## 5. Passive conversation accumulation
 
 For a bound installation, VoxLoom retains every message the provider actually

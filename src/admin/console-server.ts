@@ -51,8 +51,7 @@ import { ensureLlmProxy, revokeLlmProxyToken, type LlmProxyHandle } from "./llm-
 import { createDedicatedBoundaryVerifier, createReportBoundaryVerifier } from "../executor/boundary-check.ts";
 import { readExecutorPool } from "../executor/executor-pool.ts";
 import { resolveLocalExecution } from "../config/local-execution.ts";
-import { computeRequireDedicated, decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
-import { TaskModeApprovals } from "../accounts/personal-tools/task-mode-approvals.ts";
+import { computeRequireDedicated, decideChannelAdmission, taskPermissionSource, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
@@ -78,7 +77,7 @@ import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.t
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
 import { loadTenantAgentDefinition, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
-import { readSettings } from "../config/settings.ts";
+import { migrateLegacyChannelTaskUsers, readSettings } from "../config/settings.ts";
 import { mcpToolRefLevel } from "../mcp/servers.ts";
 import { mcpCredentialView } from "../mcp/credential-view.ts";
 import { readSharedSkillSourceHosts } from "../config/skill-source-hosts.ts";
@@ -324,6 +323,11 @@ const settingsPatchSchema = z.object({
   agentCallLimits: z.object({
     maxChildrenPerTask: z.number().int().min(1).max(12).optional(),
     maxDepth: z.number().int().min(1).max(4).optional(),
+  }).strict().optional(),
+  // R7 (operator only): partial; read at process start, so a restart applies it.
+  isolation: z.object({
+    mode: z.enum(["shared_host", "dedicated_executors"]).optional(),
+    localExecution: z.enum(["allowed", "disabled"]).optional(),
   }).strict().optional(),
   // Replaces the whole list; path rules are enforced by writeSettings (fixed error codes + row index).
   skillRoots: z.array(z.object({
@@ -604,6 +608,8 @@ export async function startAdminConsole(options: {
     : persistentConsoleToken(options.paths.root));
   if (token.length < 16) throw new Error("administration console token is invalid");
   const registry = Registry.open(options.paths.registryDb);
+  // R7: legacy `channelTaskUsers` become task-permission rows once, then the key is dropped (idempotent).
+  try { migrateLegacyChannelTaskUsers(options.paths, registry.accounts()); } catch (error) { console.warn("VoxLoom channel_task_users_migration_failed", error instanceof Error ? error.message : error); }
   const workspaces = new WorkspaceManager(options.paths.workspacesDir);
   const credentials = CredentialStore.open(options.paths.credentialsFile);
   // Board task archives live under the account data root and are written only by
@@ -796,7 +802,6 @@ export async function startAdminConsole(options: {
   // shared executor (fail closed): nothing half-loaded, and no silent fall back to the one shared account.
   const executorPool = readExecutorPool(options.paths.root);
   const consoleLocalExecutionDisabled = resolveLocalExecution(options.paths, process.env).disabled;
-  const taskModeApprovals = new TaskModeApprovals(options.paths.root);
   if (executorPool.reason !== null) console.warn(`VoxLoom executor pool disabled: ${executorPool.reason}`);
   const dedicatedLinks = new Map<string, ExecutorLinkServer>();
   const poolUserIds = executorPool.executors.map((entry) => entry.userId);
@@ -914,6 +919,8 @@ export async function startAdminConsole(options: {
       };
       personalService = new PersonalToolsService({
         rehearsal: rehearsal.enabled,
+        // R7: recorded on every task.admitted step.
+        admissionFacts: userId => ({ isolationMode: readSettings(options.paths).isolation.mode, taskPermission: taskPermissionSource(registry.accounts().channelTaskPermission(userId)) }),
         // Resolve only the trusted root already opened by this host; private service/store inputs stay strict.
         platformRoot: personalRoot,
         // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
@@ -986,7 +993,7 @@ export async function startAdminConsole(options: {
             const verifier = dedicatedVerifiers.get(userId);
             return verifier === undefined ? null : { link: () => personalDispatchLink(dedicatedLinks.get(userId) ?? null), boundaryVerified: verifier };
           },
-          requireDedicated: () => computeRequireDedicated({ channelTaskAccess: readSettings(options.paths).channelTaskAccess, poolReason: executorPool.reason }),
+          requireDedicated: () => computeRequireDedicated({ isolationMode: readSettings(options.paths).isolation.mode, poolReason: executorPool.reason }),
         } },
         isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
         // agent_call may only reach the Agents the initiator can already use.
@@ -1092,18 +1099,17 @@ export async function startAdminConsole(options: {
             paths: options.paths, accounts: registry.accounts(), identity,
             afterCreate: userId => { if (!closed) { prepareAccountTenant(options.paths, userId); knowledge?.reconcile(); } },
           }),
-          // `allowlist` (default): the allow list is the whole policy. `bound_users`: every hard gate of design §6A. Settings,
-          // isolation and approvals are read on every decision; only the Console's own isolation flag is fixed at its start.
+          // R7: the account's task-permission row (default enabled) applies in every mode; `dedicated_executors` adds the four
+          // technical gates. Settings and isolation are read on every decision; only the Console's own isolation flag is fixed at its start.
           admission: async ({ userId, intake }) => {
             if (intake.provider === "workbench") {
               return decideWorkbenchAdmission({ userId, intake, userEnabled: registry.accounts().getUser(userId)?.enabled === true });
             }
             const settings = readSettings(options.paths);
-            const bound = settings.channelTaskAccess === "bound_users";
+            const dedicated = settings.isolation.mode === "dedicated_executors";
             return decideChannelAdmission({
               userId, intake, settings, accountTaskPermission: registry.accounts().channelTaskPermission(userId), consoleIsolated: consoleLocalExecutionDisabled,
-              isolation: bound && personalService !== null ? await personalService.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
-              approved: bound && taskModeApprovals.isApproved({ hostAccountId: intake.hostAccountId, installationId: intake.installationId, agentId: intake.agentId, agentRevision: intake.agentRevision }),
+              isolation: dedicated && personalService !== null ? await personalService.executorIsolation(userId) : { dedicated: false, live: false, boundaryVerified: false },
             });
           },
           // The loader ignores the revision; the coordinator compares the loaded revision itself.
@@ -2112,8 +2118,8 @@ async function routeRequest(
   }
   if (request.method === "PATCH" && path === "/api/admin/v1/settings") {
     const body = await requestBody(request);
-    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts"))) {
-      return jsonResponse(403, { code: "operator_required", message: "Skill directory configuration requires operator access." });
+    if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "skillRoots") || Object.hasOwn(body, "skillSourceHosts") || Object.hasOwn(body, "isolation"))) {
+      return jsonResponse(403, { code: "operator_required", message: "Skill directory and isolation configuration require operator access." });
     }
     // Coding-brief timing is operator-managed; participants have no UI for it (spec 2026-10-16 decision 3).
     if (accountWorker && body !== null && typeof body === "object" && (Object.hasOwn(body, "codingBriefTimeoutMs") || Object.hasOwn(body, "codingBriefSettlementMarginMs"))) {

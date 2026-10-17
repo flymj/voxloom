@@ -321,11 +321,11 @@ VOXLOOM_BIN="$PWD/dist/voxloom" VOXLOOM_CODING_EXECUTOR=runtime VOXLOOM_PERSONAL
 
 1. 执行服务已安装并通过验证（第 2～5 节，`voxloom trial check` 无失败项）。
 2. 你的钉钉身份已在 Console「设置」页的「钉钉绑定」绑定到你的 VoxLoom 账号。身份只认这份已验证的绑定，不认消息里的名字。
-3. 你的账号 id 已加入准入名单（这是单用户阶段的闸门，名单为空则入口关闭）：
+3. 你的账号的钉钉任务权限没有被关闭（默认开启；Console「帐号」页可开关）：
 
 ```bash
-voxloom personal channel-users add --user <你的账号 UUID>
-voxloom personal channel-users list
+voxloom channel users list
+voxloom channel users enable <你的账号 UUID>
 ```
 
 **切换安装**：管理员在 Console「安装」页面打开要用的安装，把「任务模式」从「普通对话」改为「私有任务」并保存。切回「普通对话」即恢复原行为。
@@ -349,33 +349,34 @@ voxloom personal channel-users list
 ```bash
 voxloom personal intake --limit 20     # 只读：最近的入口记录、原因码、每条投递的状态（不含消息正文和身份编号）
 voxloom personal trace --task <任务 id> # 任务的执行轨迹；也可在 Console「我的任务」查看
-voxloom trial check                     # 其中「钉钉私有任务」一节：名单、安装、账本积压
+voxloom trial check                     # 其中「钉钉私有任务」一节：任务权限、安装、账本积压
 ```
 
-`trial check` 里这一节在你没设置钉钉私有任务时显示为 ➖（跳过），不影响结论；一旦设置了却不通（例如有私有任务安装但名单为空，或入口消息排队超过 60 秒、投递停滞超过 5 分钟），会报失败。
+`trial check` 里这一节在你没设置钉钉私有任务时显示为 ➖（跳过），不影响结论；一旦设置了却不通（例如有私有任务安装但所有帐号的任务权限都已关闭，或入口消息排队超过 60 秒、投递停滞超过 5 分钟），会报失败。
 
 **当前限制**：
 
-- 仅单用户：靠准入名单放行，不开放多人。
+- 默认的 `shared_host` 隔离下所有成员共用本机；多人部署见 10.2。
 - 只处理文本消息；图片、文件、卡片回复都会被拒绝并提示。
 - Agent 配置的知识库在执行服务里不可用。
 - 重启 Console 或执行服务时正在运行的任务会如实失败；给同一聊天再发一条消息即可继续。
 
 ### 10.2 多人模式（尚需在真实主机上验证）
 
-多人模式（`channelTaskAccess` 设为 `bound_users`）让任何已绑定且启用的用户都能用钉钉发起私有任务，但每条请求都要同时满足全部硬条件，缺一就按固定原因码拒绝并如实回复到对话里。它没有任何绕过开关，唯一的退路是切回默认的 `allowlist`。
+多人模式（隔离模式设为 `dedicated_executors`）在帐号任务权限之外，对每条钉钉请求再加四个硬条件，缺一就按固定原因码拒绝并如实回复到对话里：本机执行已禁用、Console 与接收进程以隔离方式启动、发送者有在线的专属执行服务、且该服务的边界报告通过验证。没有任何绕过开关，退路是把模式改回默认的 `shared_host`。
 
 **开启步骤（按顺序）**
 
-1. `voxloom personal local-execution set --mode disabled`：关闭管理员账号下的本机执行。
+1. `voxloom isolation set --local-execution disabled`：关闭管理员账号下的本机执行。
 2. 为每位要用的用户配置一个专属执行服务（独立 OS 账号、独立边界报告），写入 `control/executor-pool.json`，步骤见 `deploy/agent-executor/README.md`。
-3. 如果有人要用别人账号下的 Agent：`voxloom personal task-mode approve --account UUID --installation ID`。命令会打印 Agent 名称、版本和指令摘要，请确认后再批准；指令一改，版本变化，批准自动失效。自己账号的 Agent 和平台自有的安装不需要批准。
-4. `voxloom personal channel-access set --mode bound_users`，再用 `voxloom personal channel-access show` 和 `trial check` 核对每一项。
-5. 重启 serve 和 Console。运行中改设置不会让已启动的进程生效，未重启的进程会以 `ingress_not_isolated` 或 `console_not_isolated` 拒绝请求。
+3. `voxloom isolation set --mode dedicated_executors`，再用 `voxloom isolation show` 和 `trial check` 核对每一项（也可在 Console「设置」页「运行设置」里的「隔离」操作）。
+4. 重启 serve 和 Console。运行中改设置不会让已启动的进程生效，未重启的进程会以 `ingress_not_isolated` 或 `console_not_isolated` 拒绝请求。
 
-**代价**：`localExecution` 为 `disabled` 时，管理员账号下的编码任务和带写权限的对话都不可用，`voxloom doctor --deep` 也会拒绝运行。
+别人账号下的 Agent 不需要逐个批准：由管理员安装到群里的 Agent 以发送者本人的身份运行。
 
-**未绑定的同事**：请求会保留 15 分钟，并提示对方去绑定；绑定完成后请求自动继续，超时则作废，需要绑定后重发。
+**代价**：本机执行为 `disabled` 时，管理员账号下的编码任务和带写权限的对话都不可用，`voxloom doctor --deep` 也会拒绝运行。
+
+**未绑定的同事**：请求会保留 30 分钟，并提示对方去绑定；绑定完成后请求自动继续，超时则作废，需要绑定后重发。
 
 **验证状态**：这个模式目前只通过本仓库的测试验证，没有在真实的多用户主机上跑过。上线前请先用两位真实用户按上面的步骤走一遍。
 

@@ -34,7 +34,7 @@ export function senderCanRunAsSelf(
 
 /** Host-only identity lookup. No credentials, account IDs or execution grants enter the model. */
 export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<AccountStore, "getUser" | "dingtalkBindings"> & Partial<Pick<AccountStore, 'channelTaskPermission' | 'countDingTalkAccounts'>>,
-  settings: { channelTaskAccess: "allowlist" | "bound_users"; channelTaskUsers: readonly string[]; dingtalkAutoProvision?: { enabled: boolean; maxAccountsPerCorp: number | null } | undefined }, platformRoot?: string): ChannelSenderContext {
+  settings: { dingtalkAutoProvision?: { enabled: boolean; maxAccountsPerCorp: number | null } | undefined }, platformRoot?: string): ChannelSenderContext {
   const { sender } = input;
   if (input.provider === "workbench") {
     const bound = sender.subjectKind === "account" && sender.subjectId === input.hostAccountId
@@ -46,7 +46,7 @@ export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<Ac
   const user = bindings.resolve({ clientId: sender.clientId, corpId: sender.corpId,
     subjectKind: sender.subjectKind, subjectId: sender.subjectId });
   if (user === null) return { bound: false, personalExecution: false, selfRoute: unboundRoute(input, bindings, accounts, settings) };
-  return { bound: true, personalExecution: settings.channelTaskAccess === "bound_users" || (accounts.channelTaskPermission?.(user.userId) ?? settings.channelTaskUsers.includes(user.userId)),
+  return { bound: true, personalExecution: (accounts.channelTaskPermission?.(user.userId) ?? true),
     selfRoute: "sender_registered", ...(platformRoot === undefined ? {} : { services: channelServices(platformRoot, user.userId) }) };
 }
 

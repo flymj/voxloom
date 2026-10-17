@@ -79,7 +79,7 @@ async function fixture(kind: "console" | "serve" = "console", automatic: boolean
   const { accounts, ids, paths } = accountFixture();
   if (localExecution !== undefined) {
     const { writeSettings } = await import("../src/config/settings.ts");
-    writeSettings(paths, { localExecution });
+    writeSettings(paths, { isolation: { localExecution } });
   }
   // Fake children exercise lifecycle behavior without launching a platform sandbox.
   const command = spyOn(tenantLayout, "accountWorkerCommand").mockImplementation((layout, workerKind) => [

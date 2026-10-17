@@ -19,7 +19,6 @@ export const DEFAULT_CODING_BRIEF_TIMEOUT_MS = 30_000;
 export const DEFAULT_CODING_BRIEF_SETTLEMENT_MARGIN_MS = 5_000;
 export const DEFAULT_MAX_CONCURRENT_INBOX = 4;
 export const MAX_CONCURRENT_INBOX = 32;
-export const MAX_CHANNEL_TASK_USERS = 100;
 
 export const KNOWLEDGE_SOURCE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 export const MAX_KNOWLEDGE_SOURCES = 32;
@@ -312,6 +311,13 @@ const agentCallLimitsSchema = z
   .strict();
 
 /** R2: a DingTalk staff identity on a trusted connection becomes an account on first contact; the cap counts auto-created accounts per corporation. */
+const isolationSchema = z
+  .object({
+    mode: z.enum(["shared_host", "dedicated_executors"]).default("shared_host"),
+    localExecution: z.enum(["allowed", "disabled"]).default("allowed"),
+  })
+  .strict();
+
 const dingtalkAutoProvisionSchema = z
   .object({
     enabled: z.boolean().default(true),
@@ -378,24 +384,12 @@ const settingsSchema = z
     /** Platform whitelist of hosts Skill links may use (git, archive, raw SKILL.md, redirects). Workers receive the platform value. */
     skillSourceHosts: skillSourceHostsSchema.default([...DEFAULT_SKILL_SOURCE_HOSTS]),
     /**
-     * Admission policy of channel (DingTalk) private tasks: the account user ids allowed to start tasks from a chat.
-     * Legacy accounts without a database permission use this list. New accounts have transactional default grants. Lowercase UUIDs.
+     * Operator isolation (R7, D5). `shared_host`: every admitted sender runs on this host. `dedicated_executors`: the multi-user
+     * deployment shape; DingTalk private tasks are admitted only while every technical gate holds (see channel-admission.ts).
+     * `localExecution: disabled` forbids every model-controlled write or command in processes under the administrator's OS
+     * account. Mode is read on every decision; localExecution is read once at process start.
      */
-    channelTaskUsers: z
-      .array(z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u))
-      .max(MAX_CHANNEL_TASK_USERS)
-      .default([])
-      .refine((items) => new Set(items).size === items.length, "channel task users must be unique"),
-    /**
-     * Multi-user mode: `disabled` forbids every model-controlled write or command in processes running under
-     * the administrator's OS account (read-only conversation runs and no coding executors). Read once at start.
-     */
-    localExecution: z.enum(["allowed", "disabled"]).default("allowed"),
-    /**
-     * Who may start channel private tasks: `allowlist` (default) uses `channelTaskUsers`; `bound_users` admits any bound,
-     * enabled user but only while every multi-user gate holds (see channel-admission.ts). Read on every decision.
-     */
-    channelTaskAccess: z.enum(["allowlist", "bound_users"]).default("allowlist"),
+    isolation: isolationSchema.default({ mode: "shared_host", localExecution: "allowed" }),
     /** Global agent_call limits (per task); a team policy can only tighten them. Hard ceilings live in agent-call-limits.ts. */
     agentCallLimits: agentCallLimitsSchema.default({ maxChildrenPerTask: 6, maxDepth: 2 }),
     dingtalkAutoProvision: dingtalkAutoProvisionSchema.default({ enabled: true, maxAccountsPerCorp: null }),
@@ -437,6 +431,59 @@ function migrateKnowledgeSources(settings: VoxLoomSettings, createdAt: () => str
   return { ...settings, mcpServers, knowledgeSources: knowledgeSourcesOf(mcpServers) };
 }
 
+/**
+ * Keys removed by earlier slices, tolerated in existing files and dropped on the next write. R1: `personalRunEventStreaming`
+ * (always on). R7: `channelTaskAccess` / `channelTaskUsers` (the account's task-permission row is the only source; the user list is
+ * migrated into rows by {@link migrateLegacyChannelTaskUsers}) and the top-level `localExecution`, which moves under `isolation`.
+ * A legacy `bound_users` becomes `isolation.mode = dedicated_executors`, so its technical gates are not silently lost.
+ */
+function foldLegacyKeys(payload: Record<string, unknown>): void {
+  delete payload.personalRunEventStreaming;
+  const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+  const isolation = isObject(payload.isolation) ? { ...payload.isolation } : {};
+  if (payload.localExecution !== undefined && isolation.localExecution === undefined) isolation.localExecution = payload.localExecution;
+  if (payload.channelTaskAccess === "bound_users" && isolation.mode === undefined) isolation.mode = "dedicated_executors";
+  if (Object.keys(isolation).length > 0) payload.isolation = isolation;
+  delete payload.localExecution;
+  delete payload.channelTaskAccess;
+  delete payload.channelTaskUsers;
+}
+
+/** The pre-R7 `channelTaskUsers` ids still present in settings.json (empty once a write has dropped the key). */
+export function readLegacyChannelTaskUsers(paths: VoxLoomPaths): string[] {
+  const path = settingsPath(paths);
+  if (!existsSync(path)) return [];
+  try {
+    const payload = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const users = payload !== null && typeof payload === "object" ? (payload as Record<string, unknown>).channelTaskUsers : undefined;
+    return Array.isArray(users) ? [...new Set(users.filter((id): id is string => typeof id === "string").map((id) => id.toLowerCase()))] : [];
+  } catch { return []; }
+}
+
+/**
+ * R7: fold the legacy `channelTaskUsers` list into the account store. Every listed account that has no task-permission row gets an
+ * enabled one; an existing row (either value) is never touched. Then the key is dropped by rewriting settings.json. Idempotent:
+ * with the key gone it reads nothing. Returns the number of rows created.
+ */
+export function migrateLegacyChannelTaskUsers(paths: VoxLoomPaths, accounts: {
+  getUser(userId: string): unknown | null;
+  channelTaskPermission(userId: string): boolean | null;
+  setChannelTaskPermission(userId: string, enabled: boolean): void;
+}): number {
+  const legacy = readLegacyChannelTaskUsers(paths);
+  if (legacy.length === 0) return 0;
+  let created = 0;
+  for (const userId of legacy) {
+    try {
+      if (accounts.getUser(userId) === null || accounts.channelTaskPermission(userId) !== null) continue;
+      accounts.setChannelTaskPermission(userId, true);
+      created += 1;
+    } catch { /* an unknown or malformed id cannot hold a row */ }
+  }
+  writeSettings(paths, {});
+  return created;
+}
+
 export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
   const path = settingsPath(paths);
   if (!existsSync(path)) return settingsSchema.parse({});
@@ -446,8 +493,7 @@ export function readSettings(paths: VoxLoomPaths): VoxLoomSettings {
   } catch {
     throw new Error("VoxLoom settings file is invalid JSON");
   }
-  // Removed flag (run-event streaming is always on): tolerated in existing files, dropped on the next write.
-  if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) delete (payload as Record<string, unknown>).personalRunEventStreaming;
+  if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) foldLegacyKeys(payload as Record<string, unknown>);
   const parsed = settingsSchema.safeParse(payload);
   if (!parsed.success) throw new Error("VoxLoom settings file is invalid");
   // Legacy entries have no creation time; the settings file's own is the best stand-in and is stable across reads.
@@ -465,9 +511,8 @@ export function writeSettings(
     workspaceWriteWithoutSandbox?: boolean | undefined;
     knowledgeSources?: KnowledgeSourceSetting[] | undefined;
     mcpServers?: McpServerInput[] | undefined;
-    channelTaskUsers?: string[] | undefined;
-    localExecution?: "allowed" | "disabled" | undefined;
-    channelTaskAccess?: "allowlist" | "bound_users" | undefined;
+    /** Partial: only the named field changes. */
+    isolation?: { mode?: "shared_host" | "dedicated_executors" | undefined; localExecution?: "allowed" | "disabled" | undefined } | undefined;
     skillRoots?: SkillRootSetting[] | undefined;
     skillSourceHosts?: string[] | undefined;
     /** Partial: only the named limit changes. */
@@ -520,14 +565,11 @@ export function writeSettings(
     // Parsed here so defaults and URL normalization apply before the whole document is validated.
     next.mcpServers = mcpServerListSchema.parse(patch.mcpServers);
   }
-  if (patch.channelTaskUsers !== undefined) {
-    next.channelTaskUsers = patch.channelTaskUsers;
-  }
-  if (patch.localExecution !== undefined) {
-    next.localExecution = patch.localExecution;
-  }
-  if (patch.channelTaskAccess !== undefined) {
-    next.channelTaskAccess = patch.channelTaskAccess;
+  if (patch.isolation !== undefined) {
+    next.isolation = isolationSchema.parse({
+      ...current.isolation,
+      ...Object.fromEntries(Object.entries(patch.isolation).filter(([, value]) => value !== undefined)),
+    });
   }
   if (patch.agentCallLimits !== undefined) {
     next.agentCallLimits = {

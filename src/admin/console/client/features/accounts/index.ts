@@ -3,7 +3,7 @@ import { button, el, note, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 
-type User = { userId: string; username: string; displayName?: string; enabled: boolean; origin?: "console" | "dingtalk"; channelTaskPermission?: { mode: "allowlist" | "bound_users"; enabled: boolean } };
+type User = { userId: string; username: string; displayName?: string; enabled: boolean; origin?: "console" | "dingtalk"; channelTaskPermission?: { enabled: boolean } };
 
 export function createAccountsPage(ctx: FeatureContext): FeaturePage {
   const node = el("section", "page"), header = el("header", "page-head"), list = el("div"), editor = el("div"), message = status();
@@ -101,8 +101,8 @@ export function createAccountsPage(ctx: FeatureContext): FeaturePage {
     for (const user of users) {
       const row = el("tr"), actions = el("td"), permission = el("td");
       const access = user.channelTaskPermission;
-      permission.append(el("span", "", access?.mode === "bound_users" ? "按绑定规则" : access ? (access.enabled ? "已开通" : "未开通") : "不可用"));
-      if (access?.mode === "allowlist") {
+      permission.append(el("span", "", access ? (access.enabled ? "已开通" : "未开通") : "不可用"));
+      if (access !== undefined) {
         const toggle = button((access.enabled ? "撤销任务 " : "开通任务 ") + user.username, () => {
           void action("/users/" + encodeURIComponent(user.userId) + "/channel-task-permission",
             access.enabled ? "撤销 " + user.username + " 发起新钉钉任务的权限？知识问答和共享代码读取仍可继续；已开始的任务不会因此取消。"

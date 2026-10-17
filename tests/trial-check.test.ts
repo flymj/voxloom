@@ -755,16 +755,20 @@ describe("DingTalk private tasks section", () => {
     expect(ids.map((i) => i.status)).toEqual(["ok", "ok", "ok"]);
     expect(report.ready).toBe(true);
   });
-  test("private-task installation without an allow list fails, with the CLI command as the fix", async () => {
+  test("private-task installation while no account may start tasks fails, with the CLI command as the fix", async () => {
     const { report, ids } = await run(snap({ users: 0, installations: 1 }));
     expect(ids[0]!.status).toBe("fail");
-    expect(ids[0]!.fix).toContain("personal channel-users add");
+    expect(ids[0]!.fix).toContain("channel users enable");
     expect(report.ready).toBe(false);
   });
-  test("allow list without a private-task installation warns only", async () => {
+  test("accounts that may start tasks but no private-task installation: nothing is set up (skip)", async () => {
     const { report, ids } = await run(snap({ users: 1, installations: 0 }));
-    expect(ids[1]!.status).toBe("warn");
+    expect(ids.map((i) => i.status)).toEqual(["skip", "skip", "skip"]);
     expect(report.ready).toBe(true);
+  });
+  test("a stuck ledger without any private-task installation still warns about the installation", async () => {
+    const { ids } = await run(snap({ users: 1, installations: 0, ledger: { kind: "ok", oldestQueuedIntakeAt: NOW - 120_000, oldestStuckDeliveryAt: null } }));
+    expect(ids[1]!.status).toBe("warn");
   });
   test("intake queued for more than 60 s, or a delivery stuck for more than 5 min, fails; fresher is fine", async () => {
     const stale = await run(snap({ users: 1, installations: 1, ledger: { kind: "ok", oldestQueuedIntakeAt: NOW - 61_000, oldestStuckDeliveryAt: null } }));
@@ -790,7 +794,6 @@ describe("DingTalk private tasks section", () => {
     expect(before).toEqual({ users: 0, installations: null, ledger: { kind: "absent" } });
     expect(() => statSync(root)).toThrow();
     mkdirSync(root, { recursive: true });
-    writeFileSync(join(root, "settings.json"), JSON.stringify({ channelTaskUsers: [A] }));
     const ledger = ChannelTaskLedger.open(root, { now: () => NOW - 120_000 });
     ledger.submitIntake({
       provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "c", installationId: "i", conversationId: "x",
@@ -799,31 +802,31 @@ describe("DingTalk private tasks section", () => {
     });
     ledger.close();
     const after = await readChannelTaskSnapshot(root, NOW);
-    expect(after.users).toBe(1);
+    expect(after.users).toBe(0);
     expect(after.ledger).toEqual({ kind: "ok", oldestQueuedIntakeAt: NOW - 120_000, oldestStuckDeliveryAt: null });
   });
 });
 
 describe("multi-user gates in the DingTalk private tasks section", () => {
   const NOW = Date.now();
-  const GATES = ["channel_access_local", "channel_access_pool", "channel_access_approvals"];
+  const GATES = ["channel_access_local", "channel_access_pool"];
   const base: ChannelTaskSnapshot = { users: 0, installations: 0, ledger: { kind: "absent" } };
-  const good = { localExecution: "disabled" as const, pool: { reason: null, entries: [{ report: "ok" }], isolation: "ok" }, approvals: { count: 1, reason: null } };
+  const good = { localExecution: "disabled" as const, pool: { reason: null, entries: [{ report: "ok" }], isolation: "ok" } };
   const run = async (snapshot: ChannelTaskSnapshot) => {
     const r = rig();
     const report = await runTrialCheck(r.root, { ...r.deps, now: () => NOW, channelTasks: () => snapshot });
     return { report, gates: snapshot.multiUser ? GATES.map((id) => item(report, id)) : [] };
   };
-  test("allowlist mode: the gate items are skipped (absent) and never affect ready", async () => {
+  test("shared_host mode: the gate items are skipped (absent) and never affect ready", async () => {
     const plain = await run(base);
     expect(plain.report.items.some((i) => i.id.startsWith("channel_access_"))).toBe(false);
     expect((await run({ ...base, multiUser: null })).report.ready).toBe(plain.report.ready);
   });
-  test("bound_users mode: all gates ok", async () => {
+  test("dedicated_executors mode: all gates ok", async () => {
     const { gates } = await run({ ...base, multiUser: good });
-    expect(gates.map((i) => i.status)).toEqual(["ok", "ok", "ok"]);
+    expect(gates.map((i) => i.status)).toEqual(["ok", "ok"]);
   });
-  test("bound_users mode: each failure names its code and turns the verdict red", async () => {
+  test("dedicated_executors mode: each failure names its code and turns the verdict red", async () => {
     const local = await run({ ...base, multiUser: { ...good, localExecution: "allowed" } });
     expect(local.gates[0]!.status).toBe("fail");
     expect(local.gates[0]!.detail).toContain("local_execution_enabled");
@@ -832,8 +835,6 @@ describe("multi-user gates in the DingTalk private tasks section", () => {
     expect(pool.gates[1]!.detail).toContain("report_stale");
     const overall = await run({ ...base, multiUser: { ...good, pool: { reason: null, entries: [{ report: "ok" }], isolation: "uid_duplicate" } } });
     expect(overall.gates[1]!.detail).toContain("uid_duplicate");
-    const approvals = await run({ ...base, multiUser: { ...good, approvals: { count: 0, reason: "approvals_unsafe" } } });
-    expect(approvals.gates[2]!.detail).toContain("approvals_unsafe");
-    expect([local, pool, overall, approvals].every((x) => x.report.ready === false)).toBe(true);
+    expect([local, pool, overall].every((x) => x.report.ready === false)).toBe(true);
   });
 });

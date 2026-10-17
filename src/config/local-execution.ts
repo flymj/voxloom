@@ -17,5 +17,5 @@ export function resolveLocalExecution(
   env: Readonly<Record<string, string | undefined>>,
 ): { disabled: boolean } {
   if (env.VOXLOOM_ACCOUNT_WORKER === "1") return { disabled: env[LOCAL_EXECUTION_ENV] === "disabled" };
-  return { disabled: readSettings(paths).localExecution === "disabled" };
+  return { disabled: readSettings(paths).isolation.localExecution === "disabled" };
 }

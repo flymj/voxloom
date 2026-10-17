@@ -105,7 +105,7 @@ test("the QCA token never reaches the serialized doctor report", async () => {
 test("doctor --deep is refused when localExecution is disabled; plain doctor is unaffected", async () => {
   const value = fixture();
   const { writeSettings } = await import("../src/config/settings.ts");
-  writeSettings(value.paths, { localExecution: "disabled" });
+  writeSettings(value.paths, { isolation: { localExecution: "disabled" } });
   await expect(runDoctor(value.paths, value.registry, value.credentials, true)).rejects.toThrow(/doctor --deep is refused: localExecution is disabled/);
   const report = await runDoctor(value.paths, value.registry, value.credentials, false);
   expect(report).toBeDefined();

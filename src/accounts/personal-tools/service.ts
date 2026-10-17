@@ -347,6 +347,8 @@ export interface ChannelPublisherPort {
 }
 
 export interface PersonalToolsServiceOptions {
+  /** R7: the operator isolation mode and where the user's task permission came from; recorded on `task.admitted`. Default shared_host / default. */
+  admissionFacts?: (userId: string) => { isolationMode: "shared_host" | "dedicated_executors"; taskPermission: "row" | "default" };
   /** Confirmation window of a held write-tier MCP call; default {@link MCP_CONFIRMATION_TTL_MS}. Tests shorten it. */
   mcpConfirmationTtlMs?: number;
   platformRoot: string;
@@ -569,6 +571,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #plugins: PersonalPluginService;
   readonly #resolveAgent: PersonalToolsServiceOptions["resolveAgent"];
   readonly #execution: PersonalExecutionWiring | null;
+  readonly #admissionFactsOf: PersonalToolsServiceOptions["admissionFacts"];
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
@@ -655,6 +658,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }, 3_600_000);
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
+    this.#admissionFactsOf = options.admissionFacts;
     this.#skillSharing = options.skillSharing;
     this.#sharedMcp = options.sharedMcp;
     this.#sharedPlugins = options.sharedPlugins;
@@ -1007,6 +1011,11 @@ export class PersonalToolsService implements PersonalHttpService {
     if (target === null || target === "required") return false;
     if (!target.dedicated && this.#executor?.mode === "local") return true;
     try { return (await target.boundaryVerified()) === true; } catch { return false; }
+  }
+  #admissionFacts(userId: string): { isolation_mode: string; task_permission: string } {
+    let facts: { isolationMode: string; taskPermission: string } = { isolationMode: "shared_host", taskPermission: "default" };
+    try { facts = this.#admissionFactsOf?.(userId) ?? facts; } catch { /* the trace never blocks a start */ }
+    return { isolation_mode: facts.isolationMode, task_permission: facts.taskPermission };
   }
   /** Selection rule: the user's dedicated executor if configured; else the shared one unless dedicated executors are required. */
   #target(userId: string): ExecTarget | "required" | null {
@@ -1384,6 +1393,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#rememberCorrelation(request.requestId, correlationId);
     this.#note(ids, "task.admitted", this.#rehearsal ? "任务已接收（演练模式）" : "任务已接收，准备执行", {
       agent: request.agent.agentId, agent_revision: request.agent.revision, source: request.source.provider,
+      ...this.#admissionFacts(userId),
       actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified && (target !== null && target !== "required" && target.dedicated || this.#executor?.mode !== "local"), execution_mode: target !== null && target !== "required" && target.dedicated ? "isolated" : this.#executor?.mode ?? "isolated",
       ...(this.#rehearsal ? { rehearsal: true } : {}),
       // The owner's own words: kept so the record shows what was actually asked.

@@ -96,6 +96,7 @@ async function world(options: { agentOwner?: string } = {}) {
   const callable = { list: [{ ownerAccountId: X, agentId: agentB.agentId, revision: agentB.revision, name: "Helper", summary: "helps", maxTaskRuntimeSeconds: 300 }] as Array<never> };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: id => enabled.has(id),
+    admissionFacts: id => ({ isolationMode: "dedicated_executors", taskPermission: id === X ? "row" : "default" }),
     ownerDisplayName: id => id === X ? "Xavier" : null,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
     machines: () => { calls.machines += 1; return { invoke: async () => ({}) } as never; },
@@ -837,6 +838,13 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     expect(detail.requester).toEqual({ kind: "account", account_id: X });
     expect("delegation" in detail).toBe(false);
     expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
+  });
+
+  test("R7: task.admitted records the operator isolation mode and where the task permission came from", async () => {
+    const w = await world();
+    const view = await w.service.createTask(X, { agent: agentRef(w), input: "console", idempotencyKey: randomUUID() } as never);
+    const steps = await stepsOf(w, X, view.request.requestId);
+    expect(steps.find(step => step.kind === "task.admitted")?.detail).toMatchObject({ isolation_mode: "dedicated_executors", task_permission: "row" });
   });
 
   test("A2A key: requester is the key id, never an account", async () => {

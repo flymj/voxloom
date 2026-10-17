@@ -35,12 +35,12 @@ function fixture(auth = false) {
     const db = new Database(join(root, "control", "channel-tasks.sqlite"), { readonly: true });
     try { return (db.query("SELECT COUNT(*) AS count FROM sessions").get() as { count: number }).count; } finally { db.close(); }
   };
-  const defaultAllowlist = () => {
-    ports.admission = ({ userId, intake }) => decideChannelAdmission({ userId, intake,
-      settings: { channelTaskAccess: "allowlist", channelTaskUsers: [], localExecution: "allowed" },
-      consoleIsolated: false, isolation: { dedicated: false, live: false, boundaryVerified: false }, approved: false });
+  const taskPermissionOff = () => {
+    ports.admission = ({ userId, intake }) => decideChannelAdmission({ userId, intake, accountTaskPermission: false,
+      settings: { isolation: { mode: "shared_host", localExecution: "allowed" } },
+      consoleIsolated: false, isolation: { dedicated: false, live: false, boundaryVerified: false } });
   };
-  return { clock, ledger, ports, input, coordinator, submit, claim, sessionCount, defaultAllowlist, counts: () => ({ guestCalls, admitted }), bind: () => { bound = true; } };
+  return { clock, ledger, ports, input, coordinator, submit, claim, sessionCount, taskPermissionOff, counts: () => ({ guestCalls, admitted }), bind: () => { bound = true; } };
 }
 test("unbound knowledge Q&A completes without parking, personal task admission or registration notices", async () => {
   const f = fixture(); const id = f.submit(); await f.coordinator().tick();
@@ -48,15 +48,15 @@ test("unbound knowledge Q&A completes without parking, personal task admission o
   expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "reply", userId: null, requestId: null, expiresAt: null });
   expect(f.claim().map(d => ({ text: d.text, key: d.dedupeKey, target: d.targetKind }))).toEqual([{ text: "知识库答案", key: "guest_answer", target: "conversation" }]);
 });
-test("bound sender denied by default task allowlist can still receive bounded knowledge Q&A without a task or session", async () => {
-  const f = fixture(); f.bind(); f.defaultAllowlist(); const id = f.submit(); await f.coordinator().tick();
+test("bound sender whose task permission row is disabled can still receive bounded knowledge Q&A without a task or session", async () => {
+  const f = fixture(); f.bind(); f.taskPermissionOff(); const id = f.submit(); await f.coordinator().tick();
   expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "reply", reason: "guest_answer", userId: null, requestId: null, expiresAt: null });
   expect(f.claim().map(d => ({ text: d.text, key: d.dedupeKey, target: d.targetKind }))).toEqual([{ text: "知识库答案", key: "guest_answer", target: "conversation" }]);
   expect(f.sessionCount()).toBe(0);
   expect(f.counts()).toEqual({ guestCalls: 1, admitted: 0 });
 });
-test("bound sender denied by default task allowlist still cannot execute or receive registration help", async () => {
-  const f = fixture(true); f.bind(); f.defaultAllowlist(); const id = f.submit(); await f.coordinator().tick();
+test("bound sender whose task permission row is disabled still cannot execute or receive registration help", async () => {
+  const f = fixture(true); f.bind(); f.taskPermissionOff(); const id = f.submit(); await f.coordinator().tick();
   expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "sender_not_allowed", userId: null, requestId: null, expiresAt: null });
   expect(f.claim().map(d => ({ key: d.dedupeKey, target: d.targetKind }))).toEqual([{ key: "rejected", target: "conversation" }]);
   expect(f.sessionCount()).toBe(0);
@@ -118,7 +118,7 @@ test("guest outcome and its deliveries commit atomically, so a failed write leav
 for (const bound of [false, true]) {
   test(`guest failure remains a failure for ${bound ? "bound" : "unbound"} senders`, async () => {
     const f = fixture();
-    if (bound) { f.bind(); f.defaultAllowlist(); }
+    if (bound) { f.bind(); f.taskPermissionOff(); }
     f.ports.guestAnswer = async () => ({ answer: "模型服务暂时不可用，请稍后重试。", authenticationRequired: false, failureReason: "completion_unavailable" });
     const id = f.submit(); await f.coordinator().tick();
     expect(f.ledger.getIntake(id)).toMatchObject({ outcome: "rejected", reason: "completion_unavailable" });

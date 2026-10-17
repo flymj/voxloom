@@ -8,6 +8,7 @@ import { Database } from "bun:sqlite";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { renderChannelInspect, renderChannelUsers, renderPersonalIntake, runChannelInspect, runChannelUsers, runPersonalIntake } from "../src/accounts/personal-tools/channel-cli.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { Registry } from "../src/storage/registry.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }); });
@@ -99,30 +100,40 @@ describe("personal intake", () => {
   });
 });
 
-describe("personal channel-users", () => {
-  const A = "11111111-1111-4111-8111-111111111111";
-  const B = "22222222-2222-4222-8222-222222222222";
+describe("channel users", () => {
+  const seedAccounts = async (paths: ReturnType<typeof resolvePaths>) => {
+    const registry = Registry.open(paths.registryDb);
+    try {
+      const a = await registry.accounts().register({ username: "cu-a", password: "Account-password-123" });
+      const b = await registry.accounts().register({ username: "cu-b", password: "Account-password-123" });
+      return { A: a.user.userId, B: b.user.userId };
+    } finally { registry.close(); }
+  };
   test("list on a missing data dir is empty and creates nothing", () => {
     const paths = resolvePaths(join(tmp(), "nope"), {});
     expect(runChannelUsers({ paths, action: "list" }).users).toEqual([]);
     expect(existsSync(paths.root)).toBe(false);
   });
-  test("add is idempotent, remove removes, result lists the gate", () => {
+  test("disable and enable are idempotent and touch only that account; list shows the source", async () => {
     const paths = resolvePaths(tmp(), {});
-    expect(runChannelUsers({ paths, action: "add", user: A }).users).toEqual([A]);
-    expect(runChannelUsers({ paths, action: "add", user: A }).users).toEqual([A]);
-    expect(runChannelUsers({ paths, action: "add", user: B }).users).toEqual([A, B]);
-    expect(runChannelUsers({ paths, action: "remove", user: A }).users).toEqual([B]);
-    expect(runChannelUsers({ paths, action: "remove", user: A }).users).toEqual([B]);
-    expect(runChannelUsers({ paths, action: "list" }).users).toEqual([B]);
-    expect(renderChannelUsers({ users: [B] })).toContain(B);
-    expect(renderChannelUsers({ users: [] })).toContain("关闭");
+    const { A, B } = await seedAccounts(paths);
+    expect(runChannelUsers({ paths, action: "disable", user: A }).users).toMatchObject([{ userId: A, taskPermission: "disabled", source: "row" }]);
+    expect(runChannelUsers({ paths, action: "disable", user: A }).users).toMatchObject([{ userId: A, taskPermission: "disabled" }]);
+    const listed = runChannelUsers({ paths, action: "list" }).users;
+    expect(listed.find((u) => u.userId === A)).toMatchObject({ taskPermission: "disabled" });
+    expect(listed.find((u) => u.userId === B)).toMatchObject({ taskPermission: "enabled" });
+    expect(runChannelUsers({ paths, action: "enable", user: A }).users).toMatchObject([{ userId: A, taskPermission: "enabled" }]);
+    const text = renderChannelUsers({ users: listed });
+    expect(text).toContain(A);
+    expect(text).toContain("已关闭");
+    expect(renderChannelUsers({ users: [] })).toContain("还没有");
   });
-  test("rejects a malformed or missing UUID without writing", () => {
+  test("rejects a malformed, missing or unknown account without writing", async () => {
     const paths = resolvePaths(tmp(), {});
-    expect(() => runChannelUsers({ paths, action: "add", user: "not-a-uuid" })).toThrow("UUID");
-    expect(() => runChannelUsers({ paths, action: "add" })).toThrow("--user");
-    expect(runChannelUsers({ paths, action: "list" }).users).toEqual([]);
+    await seedAccounts(paths);
+    expect(() => runChannelUsers({ paths, action: "enable", user: "not-a-uuid" })).toThrow("UUID");
+    expect(() => runChannelUsers({ paths, action: "enable" })).toThrow("required");
+    expect(() => runChannelUsers({ paths, action: "disable", user: "33333333-3333-4333-8333-333333333333" })).toThrow("not found");
   });
 });
 

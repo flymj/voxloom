@@ -31,7 +31,7 @@ describe("正式帐号管理", () => {
 test("DingTalk permission displays status and confirms granting and revoking", async () => {
   let allowed = false;
   const h = await harness((path, options) => {
-    if (path === "/users") return [{ ...users[0], channelTaskPermission: { mode: "allowlist", enabled: allowed } }];
+    if (path === "/users") return [{ ...users[0], channelTaskPermission: { enabled: allowed } }];
     if (path.endsWith("/channel-task-permission") && options?.method) { allowed = options.body.enabled; return { enabled: allowed }; }
   });
   await h.page.refresh();
