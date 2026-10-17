@@ -9,7 +9,7 @@
 - `schedule_create` 使用 `message`、`schedule`、`destination`；当前 `destination` 只有 `task_page`，不能自动发回原会话。结果保存在「我的任务」。
 - 管理使用 `schedule_list/update/pause/resume/delete/history`；更新、暂停、恢复、删除需要 `schedule_id` 和 `expected_revision`，先从 list 取得当前版本。创建前确认任务、时间及时区，删除前确认。
 - 到点按创建者当时有效的账号和权限发起普通个人任务；定时触发的运行本身不能再管理计划或修改自己。`created` 回执表示创建了执行任务，不代表执行已经成功完成。
-- Agent 配置页可查看此 Agent 的个人计划、暂停恢复、删除和历史；创建通过真实 Agent 对话提出。停用、远程类型或不具备 `assistant` 能力的 Agent 不能据此被承诺可创建并执行个人计划。
+- Console「我的任务 → 定时任务」可查看个人计划、暂停恢复、删除和最近运行；创建通过真实 Agent 对话提出。停用、远程类型或不具备 `assistant` 能力的 Agent 不能据此被承诺可创建并执行个人计划。
 
 完整参数、拒绝原因和回执规范见内置技能 `voxloom-self-management`。
 
