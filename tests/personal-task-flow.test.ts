@@ -430,7 +430,7 @@ test("12 a rejected approval stays visible as rejected", async () => {
 test("13 result: a completed run exposes its sanitized final text; every other state has none", async () => {
   const dirty = "Final\u0007 answer " + "a".repeat(40) + " end\u0085";
   const f = await fixture({ scripts: { "MARK-13": [], "MARK-Q13": [ASK], "MARK-L13": [], "MARK-E13": [] },
-    finals: { "MARK-13": dirty, "MARK-L13": "lorem ipsum ".repeat(3000), "MARK-E13": "   \u0007  " } });
+    finals: { "MARK-13": dirty, "MARK-L13": "```text\n" + "lorem ipsum ".repeat(3000) + "\n```", "MARK-E13": "   \u0007  " } });
   const before = Date.now();
   const created = await f.service.createTask(A, f.input("MARK-13"));
   const done = await f.until(created.request.requestId, (v) => v.status === "completed");
