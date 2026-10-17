@@ -72,7 +72,6 @@ import { createChannelGuestAnswer } from "../accounts/personal-tools/channel-gue
 import { createChannelGuestCompletion } from "../accounts/personal-tools/channel-guest-completion.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
-import { resolveShareSource } from "../accounts/personal-tools/channel-share-source.ts";
 import { collectPlatformRooms } from "./platform-rooms.ts";
 import { collectPlatformHealth, type PersonalHealthPort } from "./platform-health.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
@@ -96,6 +95,7 @@ import { readManagedProviderProvisions } from "../accounts/provision-connection.
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { provisionDingTalkAccount } from "../accounts/dingtalk-provisioning.ts";
 import { createPersonalSharedMcp } from "../accounts/personal-tools/shared-mcp-layer.ts";
+import { createPersonalSharedPlugins } from "../accounts/personal-tools/shared-plugin-layer.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
@@ -948,6 +948,18 @@ export async function startAdminConsole(options: {
           },
           accountLabel: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         }),
+        // R6-3: the group's shared plugins inside a member's own run (reads through the sharer's connection; decisions land in plugin_audit).
+        sharedPlugins: createPersonalSharedPlugins({
+          installation: (hostAccountId, installationId) => {
+            if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId);
+            const file = tenantRegistryFile(options.paths, hostAccountId);
+            const tenant = file === null ? null : Registry.openReadOnly(file);
+            try { return tenant?.getInstallation(installationId) ?? null; } finally { tenant?.close(); }
+          },
+          accountEnabled: accountId => registry.accounts().getUser(accountId)?.enabled === true,
+          accountLabel: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
+          record: row => { registry.recordPluginAudit(row); },
+        }),
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
@@ -1080,12 +1092,6 @@ export async function startAdminConsole(options: {
             paths: options.paths, accounts: registry.accounts(), identity,
             afterCreate: userId => { if (!closed) { prepareAccountTenant(options.paths, userId); knowledge?.reconcile(); } },
           }),
-          // Account sharing: the intake's source is re-verified here, never believed. The platform host re-reads the registry's
-          // current installation; an account host may only name its own account (the root also checked the tenant row at intake).
-          resolveCapabilitySource: (intake) => resolveShareSource({
-            intake, accountEnabled: accountId => registry.accounts().getUser(accountId)?.enabled === true,
-            installation: installationId => registry.getInstallation(installationId),
-          }),
           // `allowlist` (default): the allow list is the whole policy. `bound_users`: every hard gate of design §6A. Settings,
           // isolation and approvals are read on every decision; only the Console's own isolation flag is fixed at its start.
           admission: async ({ userId, intake }) => {
@@ -1194,6 +1200,7 @@ export async function startAdminConsole(options: {
       accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,
+        pluginName: pluginId => personalService?.pluginDisplayName(pluginId) ?? null,
         sharedServer: (accountId, serverId) => {
           const tenant = prepareAccountTenant(options.paths, accountId);
           const config = readSettings(tenant.paths).mcpServers.find((item) => item.serverId === serverId);
@@ -1208,7 +1215,7 @@ export async function startAdminConsole(options: {
             },
           };
         },
-        ...(personalService === null ? {} : { delegatedTasks: (accountId, installationId, limit) => personalService!.delegatedTasks(accountId, installationId, limit) }) });
+        });
       accountContext.personal = new PersonalHttp({ origin, auth: accountContext.auth, service: personalService!, plugins: personalService!.plugins(),
         agents: userId => agentResolver!.list(userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),

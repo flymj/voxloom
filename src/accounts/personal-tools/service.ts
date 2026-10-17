@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
   preparePersonalActionPolicy,
-  type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalExecutionPort,
+  type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalAuthorityDecision, type PersonalExecutionPort,
 } from "@aerie/agent-core/general-personal-tools";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { platformWebAccessEnabled } from "../../web/platform-web-access.ts";
@@ -37,7 +37,8 @@ import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
 import { buildPersonalAgentRun, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore, type PersonalRunScope } from "./control-store.ts";
-import { catalogAction, fail, guarded } from "./control-validation.ts";
+import { catalogAction, fail, guarded, shareLevelOfAction } from "./control-validation.ts";
+import { preparePersonalAction } from "./actions.ts";
 import { DwsAccountLifecycle } from "./dws-auth.ts";
 import { createDwsActionDriver } from "./dws-driver.ts";
 import { DwsInflightRegistry } from "./dws-inflight.ts";
@@ -92,7 +93,7 @@ import { builtinSkillIndex } from "../../skills/host-skills.ts";
 import { libraryEntriesAt, materializeExtraSkillScope, resolveRunSkillScope, type SkillOwner } from "../../skills/run-skill-scope.ts";
 import { prepareAccountTenant } from "../tenant-layout.ts";
 import { authorityDetail, authorityForAccount, describeAuthority, principalAccountId, requesterAccountId, requesterDetail, type RunAuthority, type RunRequester } from "../run-authority.ts";
-import { memberOf, parseTeamContext, roleOf, serializeTeamContext, taskDelegationSchema, teamSummary, type TaskDelegation, type TeamContextEnvelope, type TeamRole, type TeamSnapshot } from "./team-snapshot.ts";
+import { memberOf, parseTeamContext, roleOf, serializeTeamContext, teamSummary, type TeamContextEnvelope, type TeamRole, type TeamSnapshot } from "./team-snapshot.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
 import { AgentArtifactError } from "./agent-artifact-protocol.ts";
@@ -104,6 +105,8 @@ import type { inProcess } from "@aerie/agent-core";
 import type { PersonalKnowledgeLease } from "../../knowledge/personal-knowledge.ts";
 import type { McpMountHost, McpMountLease } from "../../mcp/mount-host.ts";
 import type { PersonalSharedMcpLayer, PersonalSharedMcpPort } from "./shared-mcp-layer.ts";
+import type { PersonalSharedPluginLayer, PersonalSharedPluginPort } from "./shared-plugin-layer.ts";
+import { DelegatedActionBroker, delegatedProof } from "./delegated-actions.ts";
 import { toolRouteStep } from "../../mcp/mount-server.ts";
 import type { McpConfirmationPort } from "../../mcp/mount-server.ts";
 import { McpApprovalError, McpApprovals, type McpApprovalView } from "./mcp-approvals.ts";
@@ -212,6 +215,30 @@ const newCorrelationId = (): string => randomUUID().replaceAll("-", "");
 type TraceIds = { userId: string; requestId: string } | Tracked;
 const approvalClassOf = (actionId: string): { approval_class?: string } => { try { return { approval_class: catalogAction(actionId).approvalClass }; } catch { return {}; } };
 const traceUserId = (ids: TraceIds): string => "authority" in ids ? principalAccountId(ids.authority) : ids.userId;
+/** The group installation a DingTalk task came from, as admission recorded it in `source_json` (R6-3); null for any other task. */
+function installationOfSource(source: PersonalRequestSource): { installationId: string; hostAccountId: string } | null {
+  const ref = source.installation;
+  return source.provider === "dingtalk" && ref !== undefined && typeof ref.installationId === "string" && typeof ref.hostAccountId === "string" && ref.installationId !== "" && ref.hostAccountId !== ""
+    ? { installationId: ref.installationId, hostAccountId: ref.hostAccountId } : null;
+}
+/** The requester recorded at admission, for a run that is (re)started without the coordinator's options; undefined means the account itself. */
+function requesterFromStored(store: PersonalControlStore, userId: string, requestId: string): RunRequester | undefined {
+  let detail: Record<string, unknown> | null = null;
+  try { detail = store.readRequester(userId, requestId); } catch { return undefined; }
+  if (detail === null) return undefined;
+  const text = (key: string): string => typeof detail![key] === "string" ? detail![key] as string : "";
+  switch (detail.kind) {
+    case "channel_member": {
+      const kind = text("subject_kind");
+      if ((kind !== "staff" && kind !== "open" && kind !== "account") || text("subject_id") === "") return undefined;
+      return { kind: "channel_member", sender: { clientId: "", corpId: "", subjectKind: kind, subjectId: text("subject_id"), displayName: "" }, accountId: text("account_id") === "" ? null : text("account_id") };
+    }
+    case "a2a_key": return text("subject_id") === "" ? undefined : { kind: "a2a_key", tokenId: text("subject_id") };
+    case "schedule": return text("subject_id") === "" ? undefined : { kind: "schedule", scheduleId: text("subject_id") };
+    case "parent_task": return text("subject_id") === "" ? undefined : { kind: "parent_task", requestId: text("subject_id") };
+    default: return undefined;
+  }
+}
 /** The principal account of a tracked run; undefined for an unknown task. */
 const principalOf = (tracked: Tracked | undefined): string | undefined => tracked === undefined ? undefined : principalAccountId(tracked.authority);
 /**
@@ -221,6 +248,12 @@ const principalOf = (tracked: Tracked | undefined): string | undefined => tracke
 const a2aTokenId = (connectionScope: string): string => connectionScope.startsWith("a2a:") && connectionScope.length > 4 ? connectionScope.slice(4) : connectionScope;
 /** The executor a task runs in, fixed when it starts. */
 interface ExecTarget { link: () => PersonalExecutorLink | null; boundaryVerified: PersonalBoundaryVerifier; dedicated: boolean }
+/** The identity a plugin action call of a group member's run was routed to. */
+type ActionRoute = { route: "self" } | { route: "shared"; provider: string; level: "read" | "write" | "high"; confirmed: boolean; executed: boolean } | { route: "refused"; deny: string | null };
+/** Caps of delegated plugin calls per run, the same shape as the shared MCP layer (calls / writes / high). */
+const DELEGATED_CALL_LIMIT = 16;
+const DELEGATED_WRITE_LIMIT = 4;
+const DELEGATED_HIGH_LIMIT = 2;
 interface Tracked {
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
@@ -232,7 +265,12 @@ interface Tracked {
   installationRef: { installationId: string; hostAccountId: string } | null;
   /** Who the run acts as (principal) and who asked for it (requester); fixed at admission. */
   authority: RunAuthority;
-  // `authority.delegation` (group-shared account run, from the stored envelope) gates MCP, knowledge, machines, self writes, schedules and agent_call off.
+  /** R6-3: the group's shared plugins as captured when the run was prepared; null when the group shares none (or the run is not a group member's). */
+  sharedPlugins: PersonalSharedPluginLayer | null;
+  /** R6-3: how each plugin action call of the run was routed, by call id (decided at its `pre` authorization). */
+  routes: Map<string, ActionRoute>;
+  /** R6-3: delegated calls admitted so far (caps per run: 16 / 4 write / 2 high). */
+  delegatedCalls: { total: number; write: number; high: number };
   requestId: string; clientRequestId: string;
   /** The one id joining intake, task, trace, outbox and telemetry; also the base of `clientRequestId`. */
   correlationId: string;
@@ -336,6 +374,12 @@ export interface PersonalToolsServiceOptions {
    * privately). Absent: a self run mounts only the member's own servers.
    */
   sharedMcp?: PersonalSharedMcpPort;
+  /**
+   * R6-3: the group's shared plugins for a member's own run in that group. A plugin action the member has no connection for runs under the
+   * share source's connection when the share's confirmed level allows it (writes ask the member privately first). Absent: only the member's
+   * own connections.
+   */
+  sharedPlugins?: PersonalSharedPluginPort;
   skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null;
     /** Host-only ledger + live installation validation. Never derived from model input. */
     groupInstallation?: (request: PersonalTaskRequest) => GroupSkillInstallContext | null;
@@ -492,24 +536,6 @@ function recordingDriver(inner: PersonalActionDriver, records: OperationRecords,
 const ownerRevoked = "personal_request_revoked";
 
 /** Only fixed control errors reach callers; anything else is a generic UNAVAILABLE. */
-/**
- * The policy of a delegated (group-shared account) run: only the selected plugins' actions, and none that needs the caller's own
- * exact approval (writes), because the requester cannot approve inside the shared account's Console.
- */
-function delegatedPolicy(policy: PersonalTaskPolicy, pluginIds: readonly string[]): PersonalTaskPolicy {
-  const actionIds = policy.actionIds.filter((id: PersonalActionId) => {
-    const action = catalogAction(id);
-    return pluginIds.includes(action.provider) && action.approvalClass !== "caller_exact";
-  });
-  return { ...policy, actionIds };
-}
-/** The owner-facing "who asked" of a delegated task, from the stored envelope; absent for every ordinary task. */
-function delegatedRequesterOf(teamContext: string | null): Pick<PersonalTaskView, "delegatedRequester"> | null {
-  let delegation: TaskDelegation | undefined;
-  try { delegation = parseTeamContext(teamContext)?.delegation; } catch { return null; }
-  if (delegation === undefined) return null;
-  return { delegatedRequester: { displayName: delegation.requester.displayName, subjectSuffix: delegation.requester.subjectId.slice(-4), installationId: delegation.installationId } };
-}
 function wrapUnexpected(error: unknown): never {
   throw error instanceof PersonalControlError ? error : new PersonalControlError("UNAVAILABLE");
 }
@@ -545,6 +571,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #execution: PersonalExecutionWiring | null;
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
+  readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
+  #delegated: DelegatedActionBroker | null = null;
   readonly #runEventLog: RunEventLog;
   readonly #tracked = new Map<string, Tracked>();
   readonly #byClient = new Map<string, Tracked>();
@@ -629,6 +657,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#execution = options.execution ?? null;
     this.#skillSharing = options.skillSharing;
     this.#sharedMcp = options.sharedMcp;
+    this.#sharedPlugins = options.sharedPlugins;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
     this.#nativeCliMultiUser = options.nativeCliMultiUser === true;
     let dwsDriver: PersonalActionDriver | null = null;
@@ -670,7 +699,8 @@ export class PersonalToolsService implements PersonalHttpService {
           try { this.#agentCalls?.onChildHold(requestId, kind); } catch { /* observation only */ }
         },
         onHoldEnd: ({ requestId }) => { try { this.#agentCalls?.onChildResumed(requestId); } catch { /* observation only */ } } });
-      const port = this.#tracedPort(parent.port);
+      this.#delegated = new DelegatedActionBroker({ store: this.#store, port: parent.port, runs: parent.runs });
+      const port = this.#tracedPort(this.#delegatingPort(parent.port));
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = port;
       if (this.#inProcess !== null) this.#hostOptions = { personalExecution: port, generalPersonalTools: (run) => this.#hook(run) };
     }
@@ -756,12 +786,6 @@ export class PersonalToolsService implements PersonalHttpService {
    * every other path has requester == principal, so the principal is the exact fallback and values stay unchanged.
    */
   #requesterUserId(tracked: Tracked): string { return requesterAccountId(tracked.authority) ?? principalAccountId(tracked.authority); }
-  /** The single sentence that replaces the shared-Agent note in a delegated run's instructions. */
-  #delegationSentence(userId: string, delegation: TaskDelegation): string {
-    const account = this.#ownerDisplayName?.(userId) ?? userId;
-    const requester = delegation.requester.displayName.trim() === "" ? `成员 ${delegation.requester.subjectId.slice(-4)}` : delegation.requester.displayName;
-    return `本轮以共享账号 ${account} 的身份运行，发起人是 ${requester}；只可使用共享插件 ${delegation.pluginIds.join("、")}；结果公开在本群。网页访问按本轮实际提供的联网工具执行，不因群成员未绑定账号而禁用。需要查阅 CI 日志时，先检查并使用已共享的 a1 能力和实际工具回执；不能仅凭链接格式断言无法读取。不要要求群成员注册、绑定个人账号或安装个人插件来使用本群已共享的能力。若共享能力不可用，明确说明共享账号未连接、未共享、权限不足或实际访问失败；无法确认时先检查，不猜测。`;
-  }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
   #implementedSelfOperations(): ReadonlySet<string> {
     const ops = new Set<string>(["describe", ...SCHEDULE_OPERATIONS]);
@@ -892,6 +916,8 @@ export class PersonalToolsService implements PersonalHttpService {
     // Rehearsal: no account is needed, and the model is told so (every tracked task here is a rehearsal task).
     if (this.#rehearsal) { catalogAction(actionId); return { state: "connected", capabilityReady: true, reason: null }; }
     const action = catalogAction(actionId);
+    // R6-3: a plugin the group shares is usable through the sharer when the member has no connection of their own.
+    if (tracked.sharedPlugins !== null && !this.#selfCanRun(tracked, actionId) && this.#sharedAllows(tracked, actionId)) return { state: "connected", capabilityReady: true, reason: null };
     try{this.#store.assertRunActionGrant(principalAccountId(tracked.authority),tracked.requestId,action.actionId);}catch{return {state:"unknown",capabilityReady:false,reason:"personal_authority_changed"};}
     const account = this.#store.accounts(principalAccountId(tracked.authority)).find((a) => a.provider === action.provider);
     if (!account) return { state: "unknown", capabilityReady: false, reason: null };
@@ -1112,9 +1138,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * installed Agent and chosen the policy; this does not consult the browser-oriented Agent directory. Web tasks only in rehearsal.
    */
   async admitChannelTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; policy: PersonalTaskPolicy; idempotencyKey: string; images?: readonly RuntimeImageAttachment[]; resultDelivery?: ResultDeliveryHint; session?: { key: string };
-    /** A group member's task run on a shared account: the trusted coordinator sets it, never a model or a client. */
-    delegation?: TaskDelegation;
-    /** Who asked, for a task the account runs itself. Delegated tasks derive it from the delegation; omitted means the account itself. */
+    /** Who asked (the group member behind the run); omitted means the account itself. */
     requester?: RunRequester;
     /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
     installation?: { installationId: string; hostAccountId: string };
@@ -1122,13 +1146,6 @@ export class PersonalToolsService implements PersonalHttpService {
     correlationId?: string }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench") fail("INVALID_INPUT");
     if (input.correlationId !== undefined && !CORRELATION_ID.test(input.correlationId)) fail("INVALID_INPUT");
-    let delegation: TaskDelegation | undefined;
-    if (input.delegation !== undefined) {
-      if (input.source.provider !== "dingtalk") fail("INVALID_INPUT");
-      const parsed = taskDelegationSchema.safeParse(input.delegation);
-      if (!parsed.success) fail("INVALID_INPUT");
-      delegation = parsed.data;
-    }
     if (this.#rehearsal) fail("UNAVAILABLE");
     let session: { key: string } | undefined;
     if (input.session !== undefined) {
@@ -1136,13 +1153,9 @@ export class PersonalToolsService implements PersonalHttpService {
       if (typeof key !== "string" || !SESSION_KEY.test(key)) fail("INVALID_INPUT");
       session = { key };
     }
-    // A delegated run keeps only the selected plugins' read actions: writes need the caller's own approval, which the requester cannot give.
-    const policy = delegation === undefined ? input.policy : delegatedPolicy(input.policy, delegation.pluginIds);
-    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
-      // The delegation carries only the sender's subject; client/corp ids arrive with the coordinator's sender in G1-2.
+    return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: input.policy, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
       {
-        ...(delegation === undefined ? (input.requester === undefined ? {} : { requester: input.requester })
-          : { delegation, requester: { kind: "channel_member" as const, sender: { clientId: "", corpId: "", ...delegation.requester }, accountId: null } }),
+        ...(input.requester === undefined ? {} : { requester: input.requester }),
         ...(input.installation === undefined || input.source.provider !== "dingtalk" ? {} : { installation: input.installation }),
         ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
       });
@@ -1299,7 +1312,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; delegation?: TaskDelegation; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string }; correlationId?: string }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requestId?: string; teamContext?: string; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string }; correlationId?: string }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -1315,12 +1328,11 @@ export class PersonalToolsService implements PersonalHttpService {
       const { policy, source } = choose(data);
       const admission = { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source, ...(data.team === undefined ? {} : { team: data.team }) };
       // Match first, resolve second: a replay returns the original task with its original team even if the team changed since.
-      const delegation = options?.delegation;
-      const request = this.#store.findAdmitted(userId, admission, delegation === undefined ? undefined : { pluginIds: delegation.pluginIds }) ?? this.#store.admitRequest(userId, admission,
+      const request = this.#store.findAdmitted(userId, admission) ?? this.#store.admitRequest(userId, admission,
         undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
-          // A delegated run is an ordinary task: no team (so no team choice, no coordination) and the delegation rides in the envelope.
-          teamContext: options?.teamContext ?? (delegation === undefined ? this.#teamContextFor(userId, data) : serializeTeamContext(null, delegation)),
-          ...(delegation === undefined ? {} : { pluginIds: delegation.pluginIds }),
+          teamContext: options?.teamContext ?? this.#teamContextFor(userId, data),
+          // R6-3: the group installation rides in source_json, so a task resumed after a restart rebuilds its shared layers from the row.
+          ...(options?.installation === undefined || admission.source.provider !== "dingtalk" ? {} : { installation: options.installation }),
           // Recorded on the new row only; a replay keeps the original correlation and requester.
           correlationId: options?.correlationId ?? newCorrelationId(), requester: requesterDetail(options?.requester ?? { kind: "account", accountId: userId }) as unknown as Record<string, unknown> });
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
@@ -1351,7 +1363,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; delegation?: TaskDelegation; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string } }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string } }): void {
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
     // Executor mode without a live session or without a passed boundary verification: the request stays admitted
@@ -1377,14 +1389,14 @@ export class PersonalToolsService implements PersonalHttpService {
       // The owner's own words: kept so the record shows what was actually asked.
       input: message,
     });
-    // The stored envelope is the source of truth for the delegation (a replay returns the original admission); a malformed one fails below.
-    let delegation: TaskDelegation | null = options?.delegation ?? null;
-    try { delegation = parseTeamContext(request.teamContext)?.delegation ?? null; } catch { /* the run fails at preparation */ }
-    const authority: RunAuthority = { ...authorityForAccount(userId), ...(options?.requester === undefined ? {} : { requester: options.requester }), delegation };
+    // A replayed admission (the process restarted) carries no options: the requester and the group installation come from the stored row.
+    const requester = options?.requester ?? requesterFromStored(this.#store, userId, request.requestId);
+    const installationRef = options?.installation ?? installationOfSource(request.source);
+    const authority: RunAuthority = { ...authorityForAccount(userId), ...(requester === undefined ? {} : { requester }) };
     this.#note(ids, "authority.resolved", `运行身份已确定 ${describeAuthority(authority)}`, authorityDetail(authority) as unknown as Record<string, unknown>);
     const tracked: Tracked = {
       target: target === "required" ? null : target,
-      authority, installationRef: options?.installation ?? null, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
+      authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
@@ -1399,8 +1411,6 @@ export class PersonalToolsService implements PersonalHttpService {
       // The team comes only from the envelope stored at admission. A malformed one fails the run (UNAVAILABLE); a pre-v17 NULL runs
       // as before but gets no team section and no agent_call (it is not proof of an ordinary task).
       tracked.teamEnvelope = parseTeamContext(request.teamContext);
-      // The stored envelope is the source of truth for the delegation (a replay returns the original admission).
-      tracked.authority = { ...tracked.authority, delegation: tracked.teamEnvelope?.delegation ?? null };
       let teamContext: PersonalTeamContext | null = null;
       const snapshot = tracked.teamEnvelope?.team ?? null;
       if (snapshot !== null) {
@@ -1415,15 +1425,10 @@ export class PersonalToolsService implements PersonalHttpService {
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
         // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
         executorVerified: this.#inProcess === null && gateOpen && verified,
-        self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && tracked.authority.delegation === null, implementedOperations: tracked.authority.delegation === null ? this.#implementedSelfOperations() : new Set(['describe']) },
+        self: { userId, ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal, implementedOperations: this.#implementedSelfOperations() },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}) }; tracked.maxWallSeconds = built.maxWallSeconds;
-      if (tracked.authority.delegation !== null) {
-        // Shared runs never inherit the Agent owner's private knowledge or MCP selection.
-        const { knowloomKbs: _kbs, mcpServers: _mcp, ...withoutShared } = input;
-        input = withoutShared;
-      }
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       let webAccess: WebAccessResolution;
       try {
@@ -1433,16 +1438,13 @@ export class PersonalToolsService implements PersonalHttpService {
           let bindingActive = false;
           let registry: Registry | null = null;
           try {
-            const ref = options?.installation;
-            const file = ref === undefined ? null : tenantRegistryFile(execution.paths, ref.hostAccountId);
-            if (ref !== undefined && file !== null) {
+            const ref = installationRef;
+            const file = ref === null ? null : tenantRegistryFile(execution.paths, ref.hostAccountId);
+            if (ref !== null && file !== null) {
               registry = Registry.openReadOnly(file);
               const binding = registry?.getInstallation(ref.installationId);
-              const delegation = tracked.authority.delegation;
               bindingActive = binding?.enabled === true && binding.state === "active" && binding.provider === "dingtalk"
-                && binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId
-                && (delegation === null || (ref.installationId === delegation.installationId && binding.groupShareMode === "account"
-                  && binding.shareSourceAccountId === principalAccountId(tracked.authority)));
+                && binding.agentId === request.agent.agentId && binding.conversationId === request.source.conversationId;
               installation = bindingActive ? binding!.webAccess : null;
             }
           } finally { registry?.close(); }
@@ -1454,9 +1456,9 @@ export class PersonalToolsService implements PersonalHttpService {
         webAccess = { effective: false, source: "binding_inactive" };
       }
       input = { ...input, webAccessEnabled: webAccess.effective };
-      input = this.#withSharedSkills(input, request, options?.installation, tracked.authority, tracked);
+      input = this.#withSharedSkills(input, request, installationRef ?? undefined, tracked.authority, tracked);
       const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
-      if (group !== null && options?.installation?.installationId === group.installationId && options.installation.hostAccountId === group.hostAccountId) {
+      if (group !== null && installationRef?.installationId === group.installationId && installationRef.hostAccountId === group.hostAccountId) {
         const grants = this.#skillSharing?.grants?.forRun(tracked.authority, group, "skill") ?? [];
         if (grants.length > 0) tracked.groupSkillInstall = { ...group, accountId: groupSkillInstallAccount(grants) };
       }
@@ -1466,7 +1468,12 @@ export class PersonalToolsService implements PersonalHttpService {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
-      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self === undefined ? null : tracked.authority.delegation === null ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
+      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self === undefined ? null : built.self;
+      tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
+      if (tracked.sharedPlugins !== null) {
+        this.#note(tracked, "plugins.shared", "本群共享的插件已挂载（本人没有连接时读经共享人）", { installation_id: tracked.sharedPlugins.installationId,
+          source_account_id: tracked.sharedPlugins.sourceAccountId, plugins: [...tracked.sharedPlugins.plugins].map(([id, level]) => `${id}:${level}`), fingerprint: tracked.sharedPlugins.fingerprint.slice(0, 16) });
+      }
       this.#note(ids, "run.prepared", "运行输入已准备", {
         model: input.modelId, capabilities: input.requestedCapabilities, max_wall_seconds: built.maxWallSeconds,
         images: input.attachments?.length ?? 0, private_model: tracked.privateRoute !== null, skills: input.skills?.length ?? 0, web_access: { effective: webAccess.effective, source: webAccess.source },
@@ -1603,7 +1610,7 @@ export class PersonalToolsService implements PersonalHttpService {
       accounts: this.#store.accounts(principalAccountId(tracked.authority)).map(account => this.#withRuntime(account)),
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
     })),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
-    if (this.#agentCalls !== null && tracked.authority.delegation === null) input = this.#withAgentCalls(tracked, input);
+    if (this.#agentCalls !== null) input = this.#withAgentCalls(tracked, input);
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
@@ -1672,7 +1679,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.runRef === null) {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
-      if (tracked.authority.delegation === null && (input.knowloomKbs?.length ?? 0) > 0) {
+      if ((input.knowloomKbs?.length ?? 0) > 0) {
         const prepare = this.#execution?.knowledge;
         if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
         tracked.knowledge = await prepare({
@@ -1696,7 +1703,7 @@ export class PersonalToolsService implements PersonalHttpService {
         }
         this.#note(tracked, "knowledge.attached", "已接入本次任务获准的知识库", { count: wire.knowloomKbs.length });
       }
-      const selectedMcp = tracked.authority.delegation === null && request.agent.ownerAccountId === principalAccountId(tracked.authority)
+      const selectedMcp = request.agent.ownerAccountId === principalAccountId(tracked.authority)
         ? (input.mcpServers ?? []).filter(id => id !== WEB_ACCESS_SERVER_NAME) : [];
       // R6-2: a group message that runs as the member also carries the group's shared MCP servers, under the share source's identity.
       const shared = this.#sharedMcpLayer(tracked, request);
@@ -1738,7 +1745,6 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
       const actionIds = applyLegacyWrapperPolicy(request.policy.actionIds, nativeBridge);
-      const delegation = tracked.authority.delegation;
       // Use the captured initiator and policy, never the shared Agent owner or model-supplied input.
       // A refresh may remove routes but cannot acquire a bridge/legacy action missing at dispatch.
       const accountAwareness = () => connectedAccountAwareness({
@@ -1747,7 +1753,7 @@ export class PersonalToolsService implements PersonalHttpService {
         nativeBridge: nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null,
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
-      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation))];
+      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), this.#sharedPluginSentence(tracked))];
       let plugins: PluginDispatch | undefined;
       const captured=this.#store.snapshots().get(tracked.requestId);
       if(captured!==null) {
@@ -1787,7 +1793,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         ...(tracked.mcp ? { mcp: tracked.mcp.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
-        ...(this.#machines === undefined || this.#rehearsal || delegation !== null ? {} : { machines: { invoke: async (operation, args, context) => {
+        ...(this.#machines === undefined || this.#rehearsal ? {} : { machines: { invoke: async (operation, args, context) => {
           if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(principalAccountId(tracked.authority))) throw new MachineExecutionError("machine_unavailable");
           return await this.#machines!(principalAccountId(tracked.authority)).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
@@ -1796,8 +1802,6 @@ export class PersonalToolsService implements PersonalHttpService {
           const live = () => this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
           const usable = () => this.#selfUsable(tracked);
           const execution = this.#execution;
-          // A group-shared account run may only describe itself: nothing it does there may change the account's Agent, schedules or MCP servers.
-          if (delegation !== null && operation !== "describe") throw new SelfExecutionError("self_unavailable");
           if (operation === 'send_dingtalk_message' || operation === 'dingtalk_message_status') {
             if (!(await usable()) || this.#rehearsal || live().source.provider !== 'dingtalk') throw new SelfExecutionError('self_channel_unavailable');
             if (context.signal.aborted) throw new SelfExecutionError('self_cancelled');
@@ -1878,7 +1882,7 @@ export class PersonalToolsService implements PersonalHttpService {
           });
         } } satisfies SelfExecutionPort,
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
-        ...(this.#agentCalls === null || delegation !== null ? {} : { agents: this.#agentCallPort(tracked, request) }),
+        ...(this.#agentCalls === null ? {} : { agents: this.#agentCallPort(tracked, request) }),
         ...(this.#artifactService === null ? {} : { artifacts: this.#artifactPort(tracked) }),
         // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
         skills: { invoke: async (operation, args, context) => {
@@ -1906,7 +1910,6 @@ export class PersonalToolsService implements PersonalHttpService {
               this.#note(tracked, "task.self_management", String(response.message), { operation: "host_skills.install", outcome: response.status }, response.status === "applied" ? "info" : "warn");
               return response;
             }
-            if (delegation !== null && receipt) throw new SelfExecutionError("self_unavailable");
             if (this.#execution === null || !(await this.#selfUsable(tracked)) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
             const body = await invokeAgentSkills({
               request: this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), userId: principalAccountId(tracked.authority), requestId: tracked.requestId,
@@ -2231,6 +2234,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   #retire(tracked: Tracked, final: Final): void {
     const userId = principalAccountId(tracked.authority), { requestId } = tracked;
+    this.#delegated?.end(requestId);
     try { this.#store.clearOpenApprovals(userId, requestId); } catch { }
     this.#retryCleanup(tracked);
     this.#byClient.delete(tracked.clientRequestId);
@@ -2378,7 +2382,6 @@ export class PersonalToolsService implements PersonalHttpService {
       ...(selfApprovals.length === 0 ? {} : { selfApprovals }),
       ...(mcpApprovals.length === 0 ? {} : { mcpApprovals }),
       ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}),
-      ...(delegatedRequesterOf(teamContext) ?? {}),
       ...(this.#agentCalls === null ? {} : { collaboration: this.#collaborationView(userId, taskId) }) };
   }
   /**
@@ -2419,13 +2422,14 @@ export class PersonalToolsService implements PersonalHttpService {
       })),
     };
   }
-  /** The latest tasks this account ran for one group that shares it, for the source account's own awareness page. */
-  delegatedTasks(userId: string, installationId: string, limit: number): Array<{ taskId: string; requesterName: string; subjectSuffix: string; status: PersonalTaskView["status"]; createdAt: number }> {
-    return guarded(() => this.#store.listDelegatedRequests(userId, installationId, limit).flatMap(request => {
-      const view = this.#view(userId, request.requestId, false, false);
-      return view.delegatedRequester === undefined ? [] : [{ taskId: request.requestId, requesterName: view.delegatedRequester.displayName,
-        subjectSuffix: view.delegatedRequester.subjectSuffix, status: view.status, createdAt: request.createdAt }];
-    }));
+  /** The manifest display name of a plugin (any visible version); null when the plugin is unknown. */
+  pluginDisplayName(pluginId: string): string | null {
+    try {
+      const versions = this.#store.plugins().versions().filter(value => value.pkg.ref.pluginId === pluginId);
+      const active = this.#store.plugins().active(pluginId);
+      const found = versions.find(value => value.pkg.ref.version === active?.version && value.pkg.ref.digest === active?.digest) ?? versions[0];
+      return found?.pkg.definition.display.name ?? null;
+    } catch { return null; }
   }
   async tasks(userId: string, limit: number, filter: PersonalTaskFilter = "all", teamId?: string): Promise<PersonalTaskView[]> {
     // A filter applies to the newest SUMMARY_SCAN_LIMIT tasks first, then the limit: the same window the summary counts.
@@ -2766,7 +2770,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #sharedMcpLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedMcpLayer | null {
     const port = this.#sharedMcp;
     const ref = tracked.installationRef;
-    if (port === undefined || ref === null || tracked.authority.delegation !== null || request.source.provider !== "dingtalk") return null;
+    if (port === undefined || ref === null || request.source.provider !== "dingtalk") return null;
     const requester = tracked.authority.requester;
     if (requester.kind !== "channel_member") return null;
     try {
@@ -2792,6 +2796,168 @@ export class PersonalToolsService implements PersonalHttpService {
       layer.audit({ ...base, outcome });
       return outcome;
     } };
+  }
+
+  /** The group's shared plugin layer for a member's own DingTalk run; null for any other task (direct, no installation, nothing shared). */
+  #sharedPluginLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedPluginLayer | null {
+    const port = this.#sharedPlugins;
+    const ref = tracked.installationRef;
+    if (port === undefined || ref === null || this.#rehearsal || request.source.provider !== "dingtalk" || tracked.authority.requester.kind !== "channel_member") return null;
+    try { return port.forRun({ installation: ref, senderAccountId: principalAccountId(tracked.authority) }); } catch { return null; }
+  }
+
+  /** The sentence that tells the model how the group's shared plugins work in this run (null: none shared). */
+  #sharedPluginSentence(tracked: Tracked): string | undefined {
+    const layer = tracked.sharedPlugins;
+    if (layer === null) return undefined;
+    const plugins = [...layer.plugins].map(([id, level]) => `${id}（${level === "read" ? "只读" : level === "write" ? "含写，共享人已确认" : "含高危写，共享人已确认"}）`).join("、");
+    return `本群共享了插件 ${plugins}，来自「${layer.sourceLabel}」。你本人没有连接这些插件时，其读操作会经共享人的连接执行，结果公开在本群，无需让成员注册或连接；写操作默认只用成员本人的身份（共享人已确认的写会先私下请成员确认「确认 CODE」）。若共享的能力不可用或超出共享范围，如实说明，并请成员连接自己的工作帐号。`;
+  }
+
+  /** Whether the run's own principal can run this catalog action with its own connection right now (grant, pin and a connected account). */
+  #selfCanRun(tracked: Tracked, actionId: string): boolean {
+    try {
+      const userId = principalAccountId(tracked.authority);
+      this.#store.assertRunActionGrant(userId, tracked.requestId, actionId as PersonalActionId);
+      const provider = catalogAction(actionId).provider;
+      const pin = this.#store.readRequest(userId, tracked.requestId).accountPins.find(item => item.provider === provider);
+      if (pin === undefined || pin.generation === null) return false;
+      const account = this.#store.accounts(userId).find(item => item.provider === provider);
+      return account !== undefined && account.state === "connected" && account.generation === pin.generation;
+    } catch { return false; }
+  }
+
+  /** Whether the group's share currently lets the member's run use `actionId` through the sharer (read model for inspection; caps not counted). */
+  #sharedAllows(tracked: Tracked, actionId: string): boolean {
+    const layer = tracked.sharedPlugins;
+    if (layer === null) return false;
+    try {
+      const provider = catalogAction(actionId).provider;
+      if (!layer.plugins.has(provider) || !layer.check(provider, shareLevelOfAction(actionId)).ok) return false;
+      const account = this.#store.accounts(layer.sourceAccountId).find(item => item.provider === provider);
+      const capability = catalogAction(actionId).requiredCapability;
+      return account !== undefined && account.state === "connected" && account.capabilities.some(item => item.id === capability && item.ready);
+    } catch { return false; }
+  }
+
+  /**
+   * R6-3 routing at call time, wrapped around the parent port. For a plugin the group shares: the member's own connection wins; else, when
+   * the share's confirmed level covers the action, the call runs under the share source (a write only after the member's private
+   * confirmation); else the ordinary path runs, which asks the member to connect their own account (scene D). Everything else is untouched.
+   */
+  #delegatingPort(inner: PersonalExecutionPort): PersonalExecutionPort {
+    const ownerOf = (binding: unknown): Tracked | undefined => {
+      const ref = (binding as { admissionRef?: unknown } | null)?.admissionRef;
+      if (typeof ref !== "string") return undefined;
+      for (const tracked of this.#tracked.values()) if (tracked.ref === ref) return tracked;
+      return undefined;
+    };
+    const providerOf = (actionId: string): string | null => { try { return catalogAction(actionId).provider; } catch { return null; } };
+    const traceRoute = (tracked: Tracked, layer: PersonalSharedPluginLayer, actionId: string, provider: string, level: "read" | "write" | "high", identity: "shared" | "self",
+      reason: "shared_plugin_read" | "shared_confirmed" | "self_connected" | "refused_shared_plugin" | "budget", outcome: "ok" | "refused_level" | "rejected" | "expired" | "budget_exceeded" | "revoked" | "upstream_error"): void => {
+      const step = toolRouteStep({ tool: actionId, server: provider, level, identity, reason, outcome,
+        principalAccountId: identity === "shared" ? layer.sourceAccountId : principalAccountId(tracked.authority), requesterSubjectId: requesterDetail(tracked.authority.requester).subject_id });
+      this.#note(tracked, "tool.route", step.title, step.detail, step.level);
+    };
+    const audit = (tracked: Tracked, layer: PersonalSharedPluginLayer, actionId: string, provider: string, level: string, outcome: string, detail?: Record<string, unknown>): void => {
+      layer.audit({ correlationId: tracked.correlationId, runRef: tracked.requestId, installationId: layer.installationId, pluginId: provider, actionId, level, outcome,
+        principalAccountId: layer.sourceAccountId, requesterSubjectId: requesterDetail(tracked.authority.requester).subject_id, ...(detail === undefined ? {} : { detail }) });
+    };
+    const self = this;
+    const deny = (code: string): PersonalAuthorityDecision => ({ status: "deny", code } as PersonalAuthorityDecision);
+    return {
+      bindRun: (...args) => inner.bindRun(...args),
+      authorize: async (binding, ctx, action, phase) => {
+        const tracked = ownerOf(binding);
+        const layer = tracked?.sharedPlugins ?? null;
+        const provider = providerOf(action.actionId);
+        if (tracked === undefined || layer === null || provider === null || !layer.plugins.has(provider)) return inner.authorize(binding, ctx, action, phase);
+        let route = tracked.routes.get(ctx.callId);
+        if (route === undefined) {
+          const level = shareLevelOfAction(action.actionId);
+          if (phase !== "pre") return inner.authorize(binding, ctx, action, phase);
+          if (this.#selfCanRun(tracked, action.actionId)) {
+            route = { route: "self" };
+            traceRoute(tracked, layer, action.actionId, provider, level, "self", "self_connected", "ok");
+          } else {
+            const check = layer.check(provider, level);
+            const counts = tracked.delegatedCalls;
+            if (!check.ok) {
+              // Not shared at this level (or the share changed): the ordinary path runs and asks the member to connect their own account.
+              route = { route: "refused", deny: null };
+              traceRoute(tracked, layer, action.actionId, provider, level, "shared", "refused_shared_plugin", "refused_level");
+              audit(tracked, layer, action.actionId, provider, level, `refused_${check.reason}`);
+            } else if (counts.total >= DELEGATED_CALL_LIMIT || (level !== "read" && counts.write >= DELEGATED_WRITE_LIMIT) || (level === "high" && counts.high >= DELEGATED_HIGH_LIMIT)) {
+              route = { route: "refused", deny: "personal_delegated_limit" };
+              traceRoute(tracked, layer, action.actionId, provider, level, "shared", "budget", "budget_exceeded");
+              audit(tracked, layer, action.actionId, provider, level, "budget_exceeded");
+            } else {
+              counts.total += 1;
+              if (level !== "read") counts.write += 1;
+              if (level === "high") counts.high += 1;
+              route = { route: "shared", provider, level, confirmed: false, executed: false };
+            }
+          }
+          tracked.routes.set(ctx.callId, route);
+          if (route.route === "shared" && level !== "read") {
+            // The sharer confirmed this level when sharing; the MEMBER still confirms each write privately before it runs under the sharer.
+            let summary = action.actionId;
+            try { const prepared = preparePersonalAction(action.actionId, action.arguments); summary = `${prepared.targetSummary}；${prepared.effectSummary}`; } catch { /* the id is enough */ }
+            audit(tracked, layer, action.actionId, provider, level, "requested");
+            const answer = await this.#confirmMcpTool({ runRef: tracked.requestId, serverId: provider, tool: action.actionId, argsSummary: summary.slice(0, 500), level: level as "write" | "high", signal: ctx.signal }, layer.sourceLabel);
+            if (answer !== "approved") {
+              route = { route: "refused", deny: answer === "rejected" ? "personal_approval_rejected" : "personal_approval_expired" };
+              tracked.routes.set(ctx.callId, route);
+              traceRoute(tracked, layer, action.actionId, provider, level, "shared", "refused_shared_plugin", answer);
+              audit(tracked, layer, action.actionId, provider, level, answer);
+            } else {
+              route.confirmed = true;
+              audit(tracked, layer, action.actionId, provider, level, "approved");
+            }
+          }
+          if (route.route === "shared") {
+            traceRoute(tracked, layer, action.actionId, provider, level, "shared", level === "read" ? "shared_plugin_read" : "shared_confirmed", "ok");
+          }
+        }
+        if (route.route === "self") return inner.authorize(binding, ctx, action, phase);
+        if (route.route === "refused") return route.deny === null ? inner.authorize(binding, ctx, action, phase) : deny(route.deny);
+        // shared: every phase re-reads the share, so withdrawing or changing it revokes a call in flight.
+        if (!layer.check(route.provider, route.level).ok) return deny("personal_authority_changed");
+        if (phase === "pre" || phase === "post" || phase === "replay") return { status: "allow", proofDigest: delegatedProof(ctx.callId, phase) } as PersonalAuthorityDecision;
+        return deny("personal_authority_changed");
+      },
+      execute: async function* (binding, ctx, action) {
+        const tracked = ownerOf(binding);
+        const route = tracked?.routes.get(ctx.callId);
+        const layer = tracked?.sharedPlugins ?? null;
+        if (tracked === undefined || layer === null || route === undefined || route.route !== "shared") { yield* inner.execute(binding, ctx, action); return; }
+        const fail = (code: string): PersonalExecutionEvent => ({ kind: "failed", payload: { error_code: code } } as PersonalExecutionEvent);
+        if (route.executed) { yield fail("personal_operation_already_executed"); return; }
+        route.executed = true;
+        if (!layer.check(route.provider, route.level).ok || tracked.final !== null || tracked.retired) { yield fail("personal_authority_changed"); audit(tracked, layer, action.actionId, route.provider, route.level, "revoked"); return; }
+        const delegated = self.#delegated;
+        const request = self.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+        let outcome = "unknown";
+        if (delegated === null) { yield fail("personal_delegated_unavailable"); audit(tracked, layer, action.actionId, route.provider, route.level, "failed", { code: "personal_delegated_unavailable" }); return; }
+        let terminal: PersonalExecutionEvent | null = null;
+        try {
+          for await (const event of delegated.execute({
+            sender: { requestId: tracked.requestId, agent: request.agent, source: request.source, correlationId: tracked.correlationId,
+              requester: requesterDetail(tracked.authority.requester) as unknown as Record<string, unknown> },
+            layer: { installationId: layer.installationId, hostAccountId: layer.hostAccountId, sourceAccountId: layer.sourceAccountId, plugins: new Set(layer.plugins.keys()) },
+            ctx, action, confirmedWrite: route.confirmed,
+          })) {
+            if ((event as { kind?: string }).kind !== "progress") terminal = event;
+            yield event;
+          }
+        } catch { /* the effect may have started: fall through to the uncertain terminal */ }
+        const kind = terminal === null ? "unknown_outcome" : String((terminal as { kind?: unknown }).kind);
+        if (terminal === null) yield { kind: "unknown_outcome", payload: { error_code: "personal_driver_failed" } } as PersonalExecutionEvent;
+        const code = (terminal as { payload?: { error_code?: unknown } } | null)?.payload?.error_code;
+        outcome = kind === "completed" ? "ok" : kind === "failed" ? "failed" : kind;
+        audit(tracked, layer, action.actionId, route.provider, route.level, outcome, typeof code === "string" ? { code } : undefined);
+      },
+    };
   }
 
   /** A held write-tier MCP call: ask the requester, wait for the answer, and never default to yes. */

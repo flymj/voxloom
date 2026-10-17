@@ -552,7 +552,7 @@ test("a read-only server locks its write tools with a hint", async () => {
   expect(h.page.node.textContent).toContain("该服务为只读，需先在「MCP 服务」中开启写入");
   expect(h.byId("share-source-tool-get_quote").disabled).toBe(false); h.dispose();
 });
-test("plugins: multi-select the source's plugins; the account_share 409 shows its preview; plugins and MCP tools cannot be saved together", async () => {
+test("plugins: multi-select the source's plugins; the account_share 409 shows its preview; plugins and MCP tools can be saved together", async () => {
   const { ApiError } = await import("../../src/admin/console/client/core/errors.ts");
   let first = true;
   const h = await sharedSetup({ kind: "group", put: async (_p, options) => {
@@ -573,8 +573,37 @@ test("plugins: multi-select the source's plugins; the account_share 409 shows it
   const g = await sharedSetup({ kind: "group", readOnly: false }); await openEditor(g); tick(g, "share-source-enabled");
   g.input("share-source-account", "acc1", "change"); tick(g, "share-source-plugin-mail");
   g.button("添加服务").click(); await flush(); g.input("share-source-server", "alice-crm", "change"); g.button("读取工具").click(); await flush();
-  tick(g, "share-source-tool-get_quote"); tick(g, "share-source-ack");
-  expect(g.page.node.textContent).toContain("暂不支持同时共享插件和 MCP 工具"); expect(g.button("保存共享来源").disabled).toBe(true); g.dispose();
+  tick(g, "share-source-tool-get_quote");
+  expect(g.page.node.textContent).not.toContain("暂不支持同时共享插件和 MCP 工具");
+  tick(g, "share-source-ack"); expect(g.button("保存共享来源").disabled).toBe(false);
+  g.button("保存共享来源").click(); await flush();
+  expect(put(g)[0]!.options.body.shareSource).toEqual({ accountId: "acc1", plugins: [{ pluginId: "mail", requestedLevel: "read" }], mcp: [{ serverId: "alice-crm", tools: [{ name: "get_quote", requestedLevel: "read" }] }] });
+  g.dispose();
+});
+test("plugin levels (R6-3): a level select per shared plugin, the same acknowledgements as MCP tools, and a per-plugin status", async () => {
+  const saved = sourceOf({ accountId: "acc1", plugins: [{ pluginId: "calendar", confirmedLevel: "read", requestedLevel: "write" }, { pluginId: "mail", confirmedLevel: "write" }],
+    confirmations: [{ item: "plugin:mail", level: "write", confirmedBy: { kind: "account", id: "acc1" }, confirmedAt: 1700000000000, fingerprint: "" }] });
+  const h = await sharedSetup({ kind: "group", shareSource: saved, extra: { sharingStatus: "active", shareSourceDisplayName: "Alice" } });
+  await openEditor(h);
+  // saved levels show; the plugin the sharer has not yet confirmed says so, the confirmed one says by whom
+  expect(h.byId("share-level-plugin-calendar").value).toBe("write"); expect(h.byId("share-level-plugin-mail").value).toBe("write");
+  expect(h.page.node.textContent).toContain("待来源确认（当前仍为只读）"); expect(h.page.node.textContent).toContain("已确认 · 来源帐号本人");
+  expect(h.button("保存共享来源").disabled).toBe(true); // nothing changed yet
+  // raising a read plugin to high needs the write AND high acknowledgements; lowering to read needs none
+  h.byId("share-level-plugin-calendar").value = "high"; h.byId("share-level-plugin-calendar").dispatch("change");
+  expect(h.page.node.textContent).toContain("群里任何成员都能以该帐号身份执行这些写操作");
+  expect(h.button("保存共享来源").disabled).toBe(true); tick(h, "share-source-ack"); expect(h.button("保存共享来源").disabled).toBe(false);
+  h.button("保存共享来源").click(); await flush();
+  expect(put(h)[0]!.options.body).toEqual({ shareSource: { accountId: "acc1", plugins: [{ pluginId: "calendar", requestedLevel: "high" }, { pluginId: "mail", requestedLevel: "write" }], mcp: [] }, expectedRevision: 7,
+    acknowledged: ["account_share", "group_share", "group_share_write", "group_share_high"] });
+  h.dispose();
+  const narrower = await sharedSetup({ kind: "group", shareSource: saved, extra: { sharingStatus: "active", shareSourceDisplayName: "Alice" } });
+  await openEditor(narrower);
+  narrower.byId("share-level-plugin-mail").value = "read"; narrower.byId("share-level-plugin-mail").dispatch("change");
+  expect(narrower.document.getElementById("share-source-ack")).toBeNull(); expect(narrower.button("保存共享来源").disabled).toBe(false);
+  narrower.button("保存共享来源").click(); await flush();
+  expect(put(narrower)[0]!.options.body).toEqual({ shareSource: { accountId: "acc1", plugins: [{ pluginId: "calendar", requestedLevel: "write" }, { pluginId: "mail", requestedLevel: "read" }], mcp: [] }, expectedRevision: 7 });
+  narrower.dispose();
 });
 test("sharing status labels, including the withdrawn state", async () => {
   for (const [status, label] of [["active", "生效"], ["inactive_source_disabled", "来源账号已停用"], ["inactive_no_plugins", "未选择插件"], ["withdrawn", "已被来源账号撤回"], ["none", "未共享"]] as const) {

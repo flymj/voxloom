@@ -103,25 +103,26 @@ test("authentication, account marker and origin are enforced", async () => {
   expect(await f.shares.handle(new Request(`${ORIGIN}/api/auth/v1/me`))).toBeNull();
 });
 
-test("account mode shows the source account's latest delegated tasks for that installation only", async () => {
+test("plugin shares list their display name and levels, and the recent use is the installation's delegated plugin calls only (R6-3)", async () => {
   const f = setup();
   const a = f.install("g-a", "Group A");
   const b = f.install("g-b", "Group B");
   f.registry.setInstallationGroupSharing(a.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, a.revision, "operator");
   f.registry.setInstallationGroupSharing(b.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, b.revision, "operator");
-  const asked: Array<[string, string, number]> = [];
-  const shares = new CapabilityShares({
-    registry: f.registry, origin: ORIGIN, auth: { user: () => user(X) },
-    delegatedTasks: (accountId, installationId, limit) => {
-      asked.push([accountId, installationId, limit]);
-      if (installationId === b.installationId) throw new Error("store unavailable");
-      return [{ taskId: "t-1", requesterName: "Ada", subjectSuffix: "9f3a", status: "completed", createdAt: 42 }];
-    },
-  });
+  const row = (installationId: string, outcome: string, at?: number) => f.registry.recordPluginAudit({ runRef: "run-1", installationId, pluginId: "a1", actionId: "a1.workitem.get", level: "read", outcome,
+    principalAccountId: X, requesterSubjectId: "staff-9f3a", ...(at === undefined ? {} : {}) });
+  row(a.installationId, "requested"); row(a.installationId, "ok"); row(b.installationId, "refused_level_above_confirmed");
+  const shares = new CapabilityShares({ registry: f.registry, origin: ORIGIN, auth: { user: () => user(X) }, pluginName: id => id === "a1" ? "Aone" : null });
   const byId = new Map(shares.list(X).map((s) => [s.installationId, s]));
-  expect(asked.map(([account, , limit]) => [account, limit])).toEqual([[X, 10], [X, 10]]);
-  expect(byId.get(a.installationId)!.recentUse).toEqual([{ auditId: "t-1", taskId: "t-1", createdAt: 42, requesterName: "Ada", senderId: "Ada（9f3a）", status: "completed", outcome: "completed" }]);
-  expect(byId.get(b.installationId)!.recentUse).toEqual([]);
+  expect(byId.get(a.installationId)!.plugins).toEqual([{ pluginId: "a1", name: "Aone", level: "read", requestedLevel: "read" }]);
+  // `requested` is not a use; the finished call and the other group's refusal stay with their own installation.
+  expect(byId.get(a.installationId)!.recentUse).toMatchObject([{ kind: "plugin", serverId: "a1", tool: "a1.workitem.get", outcome: "ok", level: "read", senderId: "staff-9f3a" }]);
+  expect(byId.get(b.installationId)!.recentUse).toMatchObject([{ kind: "plugin", outcome: "refused_level_above_confirmed" }]);
+  // A share that names a plugin with a pending raise lists the plugin item as pending for the source account.
+  const raised = f.registry.setInstallationShareSource(a.installationId, { accountId: X, plugins: [{ pluginId: "a1", confirmedLevel: "read", requestedLevel: "write" }], mcp: [], confirmations: [] }, f.registry.getInstallation(a.installationId)!.revision, { actor: { kind: "operator" } } as never);
+  void raised;
+  expect(new CapabilityShares({ registry: f.registry, origin: ORIGIN, auth: { user: () => user(X) }, pluginName: () => "Aone" }).list(X).find((s) => s.installationId === a.installationId)!.pending)
+    .toEqual([{ item: "plugin:a1", level: "write", confirmedLevel: "read" }]);
 });
 
 test("MCP-mode rows say which server and which stored credential (last4 / update time) the group uses, never a value", async () => {

@@ -101,5 +101,4 @@ test("a delegated admission captures only the selected installed plugins and may
  const none=store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:[]},"none"),undefined,{pluginIds:["notinstalled"]});
  expect(store.snapshots().get(none.requestId)!.entries).toEqual([]);
  expect(()=>store.admitRequest(A,admission({revision:1,catalogRevision:1,actionIds:[]},"empty-without-delegation"))).toThrow();
- expect(store.listDelegatedRequests(A,"inst",5)).toEqual([]);
 });

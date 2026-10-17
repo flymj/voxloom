@@ -1,7 +1,7 @@
 import { accountFailure, accountJson, AccountHttpError } from "./http.ts";
 import type { AccountUser } from "./store.ts";
 import type { ConversationInstallation, GroupShareMode } from "../domain.ts";
-import { RevisionConflictError, ShareItemError, type Registry, type SharedMcpWriteRecord } from "../storage/registry.ts";
+import { RevisionConflictError, ShareItemError, type PluginAuditRecord, type Registry, type SharedMcpWriteRecord } from "../storage/registry.ts";
 import { pendingShareItems } from "../share-source.ts";
 import type { ShareConfirmation, ShareLevel } from "../domain.ts";
 
@@ -14,6 +14,8 @@ export interface CapabilityShareView {
   agentName: string;
   mode: Exclude<GroupShareMode, "none">;
   pluginIds: string[];
+  /** R6-3: shared plugins with their display name and levels (`level` = confirmed, `requestedLevel` = what the operator asked for). */
+  plugins: Array<{ pluginId: string; name: string; level: ShareLevel; requestedLevel: ShareLevel }>;
   sharedMcp: Array<{
     serverId: string;
     /** The source account's label for the server (the id when it is gone). */
@@ -28,28 +30,26 @@ export interface CapabilityShareView {
   /** Write/high items already confirmed (who and when). */
   confirmations: ShareConfirmation[];
   lastChange: { by: string; at: number } | null;
-  /**
-   * MCP mode: the latest shared write audit rows. Account mode: the latest delegated tasks this account ran for the group
-   * (`auditId` is the task id; `senderId` and `outcome` mirror the requester and status so one list renderer serves both).
-   */
-  recentUse: Array<SharedMcpWriteRecord | AccountShareUse>;
+  /** The latest shared MCP write audit rows and delegated plugin calls (`serverId` = plugin id, `tool` = action id), newest first. */
+  recentUse: Array<SharedMcpWriteRecord | PluginShareUse>;
 }
 export interface SharedCredentialInfo {
   state: "not_needed" | "configured" | "missing" | "partial";
   bearer: { last4: string | null; updatedAt: number | null } | null;
   headers: Array<{ name: string; last4: string | null; updatedAt: number | null }>;
 }
-export interface AccountShareUse { auditId: string; taskId: string; createdAt: number; requesterName: string; senderId: string; status: string; outcome: string }
+/** One delegated plugin call (`plugin_audit`), shaped like a shared MCP row so one list renderer serves both. */
+export interface PluginShareUse { auditId: string; createdAt: number; senderId: string; serverId: string; tool: string; outcome: string; level: string; kind: "plugin" }
 
 export interface CapabilitySharesOptions {
   auth: { user(request: Request): AccountUser | null };
   /** Platform registry: the only place a source account is named. */
-  registry: Pick<Registry, "listInstallationsSharedFrom" | "getInstallation" | "getDiscovered" | "getAgent" | "latestGroupSharingChange" | "listSharedMcpWrites" | "setInstallationGroupSharing" | "confirmShareItems" | "declineShareItems">;
+  registry: Pick<Registry, "listPluginAudit" | "listInstallationsSharedFrom" | "getInstallation" | "getDiscovered" | "getAgent" | "latestGroupSharingChange" | "listSharedMcpWrites" | "setInstallationGroupSharing" | "confirmShareItems" | "declineShareItems">;
   origin: string;
   /** The source account's label and credential summary of one of its MCP servers (no values); absent: not shown. */
   sharedServer?: (accountId: string, serverId: string) => { label: string; credential: SharedCredentialInfo } | null;
-  /** The latest delegated tasks of the source account for one installation (personal task service); absent: no usage shown. */
-  delegatedTasks?: (accountId: string, installationId: string, limit: number) => Array<{ taskId: string; requesterName: string; subjectSuffix: string; status: string; createdAt: number }>;
+  /** Display name of a plugin (its manifest); absent or null: the id is shown. */
+  pluginName?: (pluginId: string) => string | null | undefined;
 }
 
 /** What a source account sees of the groups that borrow its capabilities, and the withdraw action. Root only. */
@@ -70,8 +70,11 @@ export class CapabilityShares {
       conversationName: registry.getDiscovered(installation.connectionId, installation.conversationId)?.displayName ?? installation.conversationId,
       agentName: agent?.displayName ?? agent?.name ?? installation.agentId,
       mode: installation.groupShareMode as Exclude<GroupShareMode, "none">,
-      pluginIds: installation.groupShareMode === "account" ? [...installation.sharedPluginIds] : [],
-      sharedMcp: installation.groupShareMode === "mcp"
+      pluginIds: [...installation.sharedPluginIds],
+      plugins: (installation.shareSource?.plugins ?? []).map((plugin) => ({
+        pluginId: plugin.pluginId, name: this.options.pluginName?.(plugin.pluginId) ?? plugin.pluginId, level: plugin.confirmedLevel, requestedLevel: plugin.requestedLevel ?? plugin.confirmedLevel,
+      })),
+      sharedMcp: installation.sharedMcp.length > 0
         ? installation.sharedMcp.map((entry) => {
           const info = this.#server(installation.shareSourceAccountId, entry.serverId);
           return {
@@ -85,8 +88,7 @@ export class CapabilityShares {
       pending: pendingShareItems(installation.shareSource).map(({ item, level, confirmedLevel }) => ({ item, level, confirmedLevel })),
       confirmations: [...(installation.shareSource?.confirmations ?? [])],
       lastChange: change === null ? null : { by: change.by, at: change.at },
-      recentUse: installation.groupShareMode === "mcp" ? registry.listSharedMcpWrites(installation.installationId, USE_LIMIT)
-        : installation.groupShareMode === "account" ? this.#accountUse(installation) : [],
+      recentUse: this.#recentUse(installation),
     };
   }
 
@@ -95,15 +97,18 @@ export class CapabilityShares {
     try { return this.options.sharedServer(accountId, serverId); } catch { return null; }
   }
 
-  #accountUse(installation: ConversationInstallation): AccountShareUse[] {
-    const read = this.options.delegatedTasks;
-    if (read === undefined || installation.shareSourceAccountId === null) return [];
-    try {
-      return read(installation.shareSourceAccountId, installation.installationId, USE_LIMIT).map(task => ({
-        auditId: task.taskId, taskId: task.taskId, createdAt: task.createdAt, requesterName: task.requesterName,
-        senderId: task.subjectSuffix === "" ? task.requesterName : `${task.requesterName}（${task.subjectSuffix}）`, status: task.status, outcome: task.status,
-      }));
-    } catch { return []; }
+  #recentUse(installation: ConversationInstallation): Array<SharedMcpWriteRecord | PluginShareUse> {
+    const { registry } = this.options;
+    const rows: Array<SharedMcpWriteRecord | PluginShareUse> = [];
+    if (installation.sharedMcp.length > 0) rows.push(...registry.listSharedMcpWrites(installation.installationId, USE_LIMIT));
+    if (installation.sharedPluginIds.length > 0) {
+      let audit: PluginAuditRecord[] = [];
+      try { audit = registry.listPluginAudit({ installationId: installation.installationId, limit: 200 }); } catch { audit = []; }
+      rows.push(...audit.filter((row) => row.outcome !== "requested" && row.outcome !== "approved").slice(-USE_LIMIT).map((row): PluginShareUse => ({
+        kind: "plugin", auditId: row.auditId, createdAt: row.at, senderId: row.requesterSubjectId ?? "", serverId: row.pluginId, tool: row.actionId, outcome: row.outcome, level: row.level,
+      })));
+    }
+    return rows.sort((a, b) => ("createdAt" in b ? b.createdAt : 0) - ("createdAt" in a ? a.createdAt : 0)).slice(0, USE_LIMIT);
   }
 
   /** Sets the installation's sharing to none on behalf of its source account; false when the installation is not shared from `accountId`. */

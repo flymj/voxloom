@@ -64,3 +64,13 @@ test("senderCanRunAsSelf: bound, provisionable staff, and everyone else", () => 
   expect(inspectChannelSender(input, unbound(on, { count: 3, owner: { enabled: true } }), { ...settings, dingtalkAutoProvision: { enabled: true, maxAccountsPerCorp: 3 } }).selfRoute).toBe("sender_provisionable");
   expect(inspectChannelSender(input, unbound(on, { owner: { enabled: false } }), { ...settings, dingtalkAutoProvision: on }).selfRoute).toBe("provision_disabled");
 });
+
+test("R6-3: a group installation that shares an account's plugins does not change who a sender is; the sender is always probed as themselves", () => {
+  const group = { ...input, conversationKind: "group" as const };
+  const f = accounts();
+  // The retired capability-source field is not read any more: a stray one cannot turn the probe into the sharer's identity.
+  const stray = { ...group, capabilitySource: { accountId: "99999999-9999-4999-8999-999999999999", pluginIds: ["a1"], bindingEpoch: 1 } } as unknown as SubmitIntakeInput;
+  expect(inspectChannelSender(stray, f.store, settings)).toEqual(inspectChannelSender(group, accounts().store, settings));
+  expect(f.seen).toEqual([{ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "person" }]);
+  expect(inspectChannelSender(stray, accounts(false).store, settings)).toEqual({ bound: false, personalExecution: false, selfRoute: "provision_disabled" });
+});

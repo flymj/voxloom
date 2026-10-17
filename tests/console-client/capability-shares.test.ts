@@ -24,6 +24,21 @@ test("one table: 类型 | 群 | 内容 | 最近使用, MCP tools and plugins lis
   expect(node.querySelectorAll(".vl-level").map((n: any) => n.textContent)).toEqual(["读", "写"]);
   expect(text).not.toContain("Agent"); h.dispose();
 });
+test("plugin shares (R6-3) show the plugin's display name with its level; a pending plugin raise and the delegated calls use the name too", async () => {
+  const rows = shares();
+  rows[1] = { ...rows[1], plugins: [{ pluginId: "calendar", name: "日历", level: "read", requestedLevel: "write" }, { pluginId: "mail", name: "邮箱", level: "write", requestedLevel: "write" }], pluginIds: ["calendar", "mail"],
+    pending: [{ item: "plugin:calendar", level: "write", confirmedLevel: "read" }],
+    confirmations: [{ item: "plugin:mail", level: "write", confirmedBy: { kind: "account", id: "a" }, confirmedAt: 1_700_000_000_000 }],
+    recentUse: [{ auditId: "p1", createdAt: 1_700_000_300_000, senderId: "staff-9", serverId: "mail", tool: "mail.send", outcome: "approved", kind: "plugin", level: "write" }] };
+  const h = await open({ list: () => rows });
+  const row = h.page.node.querySelectorAll("tr").find((tr: any) => tr.textContent.includes("运营群"));
+  for (const part of ["插件", "插件 日历", "插件 邮箱", "待你确认"]) expect(row.textContent).toContain(part);
+  expect(row.querySelectorAll(".vl-level").map((n: any) => n.textContent)).toEqual(["读", "写"]);
+  row.click(); await flush();
+  const text = h.page.node.textContent;
+  for (const part of ["插件 日历 · 写", "插件 邮箱 · 写", "插件 邮箱/mail.send", "已确认", "staff-9"]) expect(text).toContain(part);
+  expect(text).not.toContain("plugin:calendar"); h.dispose();
+});
 test("high-risk recent use is highlighted with a 高 badge in the table and in the detail list", async () => {
   const rows = shares(); rows[0].sharedMcp[0].tools.push({ name: "delete_deal", access: "high" }); rows[0].recentUse.push({ auditId: "a2", createdAt: 1_700_000_200_000, senderId: "u-1", serverId: "crm", tool: "delete_deal", outcome: "approved" });
   const h = await open({ list: () => rows }); const use = h.page.node.querySelectorAll(".vs-use")[0];

@@ -6,8 +6,6 @@ export interface VisibilityFacts {
   epoch: number;
   approvalActive: boolean;
   recipientAddressable: boolean;
-  /** Only a host-authorized shared group task may expose its final result on the group card. */
-  publicGroupResult?: boolean;
 }
 
 export type Audience = "initiator" | "conversation" | null;

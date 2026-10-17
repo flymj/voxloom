@@ -280,11 +280,3 @@ test("R3 an old-key receipt already in the ledger suppresses a second receipt", 
   const c = f.coordinator(); await c.tick(); await c.tick();
   expect(f.ledger.listDeliveries({ intakeId: id }).filter(d => d.dedupeKey.endsWith(":receipt"))).toHaveLength(1);
 });
-test("R3 a shared (account-share) group intake is never parked, whoever the sender is", async () => {
-  const f = fixture(true);
-  const id = f.submit({ messageId: "shared-1", capabilitySource: { accountId: PLATFORM_OWNER_ACCOUNT_ID, pluginIds: ["p1"], bindingEpoch: 1 } });
-  await f.coordinator().tick();
-  const view = f.ledger.getIntake(id)!;
-  expect(view.outcome).not.toBe("pending_binding");
-  expect(view).toMatchObject({ parkedAt: null, parkReason: null, expiresAt: null });
-});

@@ -10,7 +10,7 @@ import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { AdminService, type GroupSharingPort, type SharedMcpToolsSource } from "../src/admin/admin-service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { startAdminConsole } from "../src/admin/console-server.ts";
-import { runCli } from "../src/cli.ts";
+import { parsePluginSpecs, runCli } from "../src/cli.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { createMcpMountHost } from "../src/mcp/mount-host.ts";
 import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
@@ -343,7 +343,7 @@ test("share-source: a write under another account is pending and that account is
   expect(sent).toHaveLength(1);
 });
 
-test("share-source: plugins request a level too, plugins and MCP together are refused, null clears", async () => {
+test("share-source: plugins request a level too, plugins and MCP tools can be shared together (R6-3), null clears", async () => {
   const sent: string[][] = [];
   const f = setup({ notice: { pending: (_i, _a, items) => { sent.push(items.map((item) => item.item)); }, invalidated: () => {} } });
   const ack = ["account_share", "group_share", "group_share_write"];
@@ -351,7 +351,11 @@ test("share-source: plugins request a level too, plugins and MCP together are re
   expect(set).toMatchObject({ groupShareMode: "account", sharedPluginIds: ["a1", "dws"] });
   expect(set.shareSource!.plugins).toEqual([{ pluginId: "a1", confirmedLevel: "read", requestedLevel: "write" }, { pluginId: "dws", confirmedLevel: "read", requestedLevel: "read" }]);
   expect(sent).toEqual([["plugin:a1"]]);
-  await expect(f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: X, plugins: ["a1"], mcp: [quotesBody([{ name: "get_quote", requestedLevel: "read" }])] }, expectedRevision: rev(f), acknowledged: ack })).rejects.toMatchObject({ code: "group_share_invalid" });
+  const both = await f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: X, plugins: ["a1"], mcp: [quotesBody([{ name: "get_quote", requestedLevel: "read" }])] }, expectedRevision: rev(f), acknowledged: ack });
+  expect(both.shareSource!.plugins).toEqual([{ pluginId: "a1", confirmedLevel: "read", requestedLevel: "read" }]);
+  expect(both.shareSource!.mcp.map((entry) => entry.serverId)).toEqual(["quotes"]);
+  expect(both).toMatchObject({ groupShareMode: "account", sharedPluginIds: ["a1"] });
+  expect(both.sharedMcp.map((entry) => entry.serverId)).toEqual(["quotes"]);
   await expect(f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: X, plugins: [{ pluginId: "a1", requestedLevel: "root" }] }, expectedRevision: rev(f), acknowledged: ack })).rejects.toMatchObject({ code: "group_share_invalid" });
   const cleared = await f.admin.setInstallationShareSource(f.id, { shareSource: null, expectedRevision: rev(f) });
   expect(cleared.shareSource).toBeNull(); expect(cleared.groupShareMode).toBe("none");
@@ -376,6 +380,22 @@ test("share-source CLI: set needs the acknowledgement flags, show prints judged 
   const cleared = await runCli([...base, "installation", "share-source", "clear", "--installation", id, "--expected-revision", revision(), "--json"]);
   expect(JSON.parse(cleared.stdout)).toMatchObject({ shareSource: null, groupShareMode: "none" });
   expect((await runCli([...base, "installation", "share-source", "show", "--installation", id])).stdout).toContain("nothing shared");
+});
+
+test("share-source CLI --plugin ID[:write|:high]: the spec parser, and bad or missing specs are refused before anything is written (R6-3)", async () => {
+  expect(parsePluginSpecs("a1, dws:write ,github:high")).toEqual([
+    { pluginId: "a1", requestedLevel: "read" }, { pluginId: "dws", requestedLevel: "write" }, { pluginId: "github", requestedLevel: "high" },
+  ]);
+  for (const bad of ["a1:root", "a1:write:high", ":write", "a1,a1", ",", ""]) expect(() => parsePluginSpecs(bad), bad).toThrow();
+  const f = setup();
+  const base = ["--data-dir", f.paths.root], id = f.id;
+  const revision = () => String(f.registry.getInstallation(id)!.revision);
+  const run = (...extra: string[]) => runCli([...base, "installation", "share-source", "set", "--installation", id, "--expected-revision", revision(), ...extra]);
+  const before = f.registry.getInstallation(id)!.revision;
+  for (const bad of [["--plugin", "a1:root"], ["--plugin", "a1,a1"], []]) expect((await run(...bad)).code, bad.join(" ")).not.toBe(0);
+  // a plugin share needs an account source: the host scope has no plugins to lend
+  expect((await run("--plugin", "a1")).stderr).toContain("source");
+  expect(f.registry.getInstallation(id)!.revision).toBe(before);
 });
 
 test("share-source HTTP: PUT /installations/:id/share-source and GET with the pending items", async () => {

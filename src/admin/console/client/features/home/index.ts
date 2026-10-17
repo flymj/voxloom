@@ -6,7 +6,7 @@ import { scrub, uuid } from "../personal-account/metadata.ts";
 import { taskList, taskRehearsalMode, type TaskView } from "../personal-tasks/model.ts";
 import { rehearsalBadge, rehearsalBanner } from "../personal-tasks/rehearsal.ts";
 import { taskStatusBadge } from "../personal-tasks/badge-view.ts";
-import { requesterBadge, taskLink } from "../personal-tasks/view.ts";
+import { taskLink } from "../personal-tasks/view.ts";
 import { agentKey, homeAgents, type HomeAgent } from "./model.ts";
 
 const maximumInput = 65536, recentLimit = 10, failureDays = 7;
@@ -134,7 +134,6 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
     for (const need of needs) {
       const item = el("div", "vh-need-row"), copy = el("div", "vh-need-copy"), title = el("strong", "", need.task.title || "（未命名任务）");
       copy.append(statusBadge(need.kind === "失败" ? "error" : "warn", need.kind), title);
-      const who = requesterBadge(need.task); if (who) copy.append(who);
       copy.append(el("span", "vh-need-text", need.text));
       const actions = el("div", "vh-need-actions");
       if (need.approval) {
@@ -164,7 +163,6 @@ export function createHomePage(ctx: FeatureContext): FeaturePage {
     for (const item of recent.slice(0, recentLimit)) {
       const link = taskLink("#tasks/" + item.id, () => { if (current()) ctx.navigate("#tasks/" + item.id); }); link.className = "recent-row";
       const title = el("span", "recent-title", item.title || "（未命名任务）"); if (item.rehearsal) title.append(rehearsalBadge());
-      const who = requesterBadge(item); if (who) title.append(who);
       link.append(title, el("span", "recent-agent", names.get(agentKey(item.agent)) ?? ""), taskStatusBadge(item), el("span", "recent-time", relativeTime(item.createdAt)));
       list.append(link);
     }

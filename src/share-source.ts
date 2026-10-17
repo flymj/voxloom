@@ -29,7 +29,7 @@ export interface LegacyShareView {
 
 export function legacyViewOf(source: InstallationShareSource | null): LegacyShareView {
   if (source === null) return { groupShareMode: "none", shareSourceAccountId: null, sharedPluginIds: [], sharedMcp: [] };
-  const mode: GroupShareMode = source.plugins.length > 0 || source.legacyAccountMode === true ? "account" : "mcp";
+  const mode: GroupShareMode = source.plugins.length > 0 ? "account" : "mcp";
   return {
     groupShareMode: mode,
     shareSourceAccountId: source.accountId,
@@ -82,7 +82,6 @@ export function shareSourceFromLegacy(input: {
     plugins,
     mcp,
     confirmations,
-    ...(input.mode === "account" && plugins.length === 0 ? { legacyAccountMode: true as const } : {}),
   };
 }
 
@@ -119,7 +118,7 @@ export function parseShareSource(raw: string | null | undefined): InstallationSh
       if (kind !== "account" && kind !== "operator") continue;
       confirmations.push({ item: c.item, level: c.level, confirmedBy: { kind, ...(typeof c.confirmedBy?.id === "string" ? { id: c.confirmedBy.id } : {}) }, confirmedAt: c.confirmedAt, fingerprint: c.fingerprint });
     }
-    return { accountId, plugins, mcp, confirmations, ...(value.legacyAccountMode === true ? { legacyAccountMode: true as const } : {}) };
+    return { accountId, plugins, mcp, confirmations };
   } catch {
     return null;
   }

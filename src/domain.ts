@@ -579,8 +579,6 @@ export interface InstallationShareSource {
     tools: Array<{ name: string; level: ShareLevel; requestedLevel: ShareLevel; confirmedLevel: ShareLevel }>;
   }>;
   confirmations: ShareConfirmation[];
-  /** Legacy fidelity (removed with R6-2): a share written as mode `account` with no plugin keeps reading as mode `account`, which fails closed in the dispatcher. */
-  legacyAccountMode?: true;
 }
 
 export interface ConversationInstallation {

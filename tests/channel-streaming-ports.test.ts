@@ -144,11 +144,12 @@ test("a workbench intake stays legacy when the installation cannot produce run e
   } finally { rmSync(pending.root, { recursive: true, force: true }); }
 });
 
- test("a shared group task uses the verified card path rather than a second result card", () => {
+ test("a group task keeps the ordinary delivery path: the shared-task card path is gone with the shared run (R6-3)", () => {
   const f = fixture({ verdict: true, connection: DINGTALK, produces: true, drained: true });
   try {
-    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group",
-      capabilitySource: { accountId: "u1", pluginIds: ["a1"], bindingEpoch: 1 } } as never });
-    expect(chooseDeliveryMode(input)).toBe("streaming");
+    const input = f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group" } as never });
+    expect(chooseDeliveryMode(input)).toBe("legacy");
+    // even a stray capability source on an old row changes nothing
+    expect(chooseDeliveryMode(f.ports.modeInput({ userId: "u1", intake: { connectionId: "conn-1", conversationKind: "group", capabilitySource: { accountId: "u1", pluginIds: ["a1"], bindingEpoch: 1 } } as never }))).toBe("legacy");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

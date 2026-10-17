@@ -1987,7 +1987,7 @@ export class AdminService {
     if (expansion && !(input.acknowledged ?? []).includes("account_share")) {
       const name = sourceName ?? requestedSource ?? "";
       const preview = mode === "account"
-        ? `本群任何成员（含未绑定成员）@机器人提出需要个人能力的请求时，都会以账号「${name}」运行，并可使用 ${name} 的插件「${pluginIds.map((id) => pluginLabels.get(id) ?? id).join("、")}」执行它支持的任何操作（包括写入），与 ${name} 本人在私人任务中能做的相同。结果公开在本群。${name} 会在其 Console 看到这项共享和每一次使用，并可随时撤回。`
+        ? `本群成员 @机器人 时，如果成员本人没有连接插件「${pluginIds.map((id) => pluginLabels.get(id) ?? id).join("、")}」，其只读调用会通过账号「${name}」的连接执行，结果公开在本群；写操作仍然只用成员本人的身份，除非 ${name} 在「共享给群」里对某个插件确认了写级别（确认后成员仍会先被私下询问一次）。${name} 会在其 Console 看到这项共享和每一次使用，并可随时撤回。`
         : `将可选用账号「${name}」范围内的 MCP 服务与工具共享到本群（具体工具与读写另行选择并确认）。${name} 会在其 Console 看到这项共享，并可随时撤回。`;
       throw new AdminSharedMcpConfirmationError({ preview, changes: ["account_share"] });
     }
@@ -2045,9 +2045,6 @@ export class AdminService {
     });
     const mcpRaw = body.mcp === undefined ? [] : body.mcp;
     if (!Array.isArray(mcpRaw)) throw new SharedMcpError("group_share_invalid", "mcp must be an array.");
-    if (plugins.length > 0 && mcpRaw.length > 0) {
-      throw new SharedMcpError("group_share_invalid", "Plugins and MCP tools cannot be shared in the same conversation yet.");
-    }
     const mode = plugins.length > 0 ? "account" : "mcp";
     const plan = await this.#planGroupSharing(installation, mode, { sourceAccountId: accountId, pluginIds: plugins.map((plugin) => plugin.pluginId), acknowledged });
     const servers = (mcpRaw as unknown[]).map((item) => {

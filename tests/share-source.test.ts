@@ -46,10 +46,10 @@ const source = (accountId: string | null, tools: ReturnType<typeof tool>[], fing
   ({ accountId, plugins: [], mcp: [{ serverId: "crm", fingerprint, confirmedAt: 5, tools }], confirmations: [] });
 const derived = (i: ConversationInstallation) => ({ mode: i.groupShareMode, source: i.shareSourceAccountId, plugins: i.sharedPluginIds, mcp: i.sharedMcp });
 
-test("v71: the registry is at schema 71 and a fresh installation shares nothing", () => {
+test("v72: the registry is at schema 72 and a fresh installation shares nothing", () => {
   const f = setup();
-  expect(REGISTRY_SCHEMA_VERSION).toBe(71);
-  expect(f.registry.schemaVersion()).toBe(71);
+  expect(REGISTRY_SCHEMA_VERSION).toBe(72);
+  expect(f.registry.schemaVersion()).toBe(72);
   expect(f.first.shareSource).toBeNull();
   expect(derived(f.first)).toEqual({ mode: "none", source: null, plugins: [], mcp: [] });
 });
@@ -75,7 +75,7 @@ test("v70 -> v71 maps every legacy mode 1:1 and the derived views equal the pre-
   const before = { hostMcp: derivedFromLegacyRow(file, hostMcp.installationId), sourceMcp: derivedFromLegacyRow(file, sourceMcp.installationId), account: derivedFromLegacyRow(file, account.installationId) };
   const upgraded = Registry.open(file);
   registries.push(upgraded);
-  expect(upgraded.schemaVersion()).toBe(71);
+  expect(upgraded.schemaVersion()).toBe(72);
   const get = (i: ConversationInstallation) => upgraded.getInstallation(i.installationId)!;
   expect(get(none).shareSource).toBeNull();
   expect(derived(get(none))).toEqual({ mode: "none", source: null, plugins: [], mcp: [] });
@@ -98,10 +98,11 @@ test("v70 -> v71 maps every legacy mode 1:1 and the derived views equal the pre-
   expect(derived(get(account))).toEqual(before.account);
   expect(get(emptyMcp).shareSource).toEqual({ accountId: X, plugins: [], mcp: [], confirmations: [] });
   expect(derived(get(emptyMcp))).toEqual({ mode: "mcp", source: X, plugins: [], mcp: [] });
-  // mode account without plugins (the dispatcher fails closed on it) keeps reading as account
+  // R6-3: "account" without plugins is just a source with nothing shared yet (the fail-closed legacy flag is gone); it reads as mcp
   const emptyAccount = upgraded.setInstallationGroupSharing(emptyMcp.installationId, { mode: "account", sourceAccountId: X, pluginIds: [] }, get(emptyMcp).revision, "operator");
-  expect(emptyAccount.shareSource).toMatchObject({ accountId: X, plugins: [], legacyAccountMode: true });
-  expect(derived(emptyAccount)).toEqual({ mode: "account", source: X, plugins: [], mcp: [] });
+  expect(emptyAccount.shareSource).toEqual({ accountId: X, plugins: [], mcp: [], confirmations: [] });
+  expect("legacyAccountMode" in emptyAccount.shareSource!).toBe(false);
+  expect(derived(emptyAccount)).toEqual({ mode: "mcp", source: X, plugins: [], mcp: [] });
   // the legacy columns are kept for a downgrade
   const raw = new Database(file, { readonly: true }).query("SELECT group_share_mode,share_source_account_id FROM installations WHERE installation_id=?").get(account.installationId);
   expect(raw).toEqual({ group_share_mode: "account", share_source_account_id: X });

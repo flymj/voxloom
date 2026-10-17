@@ -180,7 +180,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] installation web-access --installation ID --mode inherit|on|off --expected-revision N [--json]  # web_search/web_fetch (VoxLoom Web) for this conversation and the routines it owns; inherit follows the platform setting (--enabled true|false is accepted as on|off)
   voxloom [--data-dir PATH] installation shared-mcp-audit --installation ID [--json]  # latest 20 group-shared write calls: confirmation requests, decisions, upstream results
   voxloom [--data-dir PATH] installation group-sharing --installation ID --mode none|mcp|account [--source ACCOUNT_ID] [--plugins a1,dws] --expected-revision N [--ack] [--json]  # how a DingTalk group shares capabilities: none, selected MCP tools (source = an account's MCP scope; omit for the platform's), or an account's installed plugins; the source account sees it and can withdraw; adding a source or plugin needs --ack (preview printed, nothing written, exit 2 otherwise); narrowing and none are direct
-  voxloom [--data-dir PATH] installation share-source set --installation ID --share-source JSON --expected-revision N [--ack] [--ack-write] [--ack-high] [--json]  # the single sharing configuration: JSON {"accountId":null|"ACCOUNT_ID","plugins":[{"pluginId":"a1","requestedLevel":"read"}],"mcp":[{"serverId":"…","tools":[{"name":"…","requestedLevel":"read"|"write"|"high"}]}]} (plugins and mcp not together yet); a write/high request runs under the source account's identity only after that account confirms (immediately for the host scope or the platform owner); preview printed, nothing written, exit 2 without the matching --ack*
+  voxloom [--data-dir PATH] installation share-source set --installation ID [--share-source JSON] [--source ACCOUNT_ID] [--plugin ID[:write|:high],…] --expected-revision N [--ack] [--ack-write] [--ack-high] [--json]  # the single sharing configuration: JSON {"accountId":null|"ACCOUNT_ID","plugins":[{"pluginId":"a1","requestedLevel":"read"}],"mcp":[{"serverId":"…","tools":[{"name":"…","requestedLevel":"read"|"write"|"high"}]}]}; --plugin (alone, it keeps the current source and MCP tools) sets the shared plugins and the level each may run at: a member without their own connection gets reads through the source account, writes only with the source's confirmed level and the member's own confirmation; a write/high request runs under the source account's identity only after that account confirms (immediately for the host scope or the platform owner); preview printed, nothing written, exit 2 without the matching --ack*
   voxloom [--data-dir PATH] installation share-source clear --installation ID --expected-revision N [--json]  # stop sharing (withdraws every confirmation)
   voxloom [--data-dir PATH] installation share-source show --installation ID [--json]  # the shareSource, each item's judged / requested / confirmed level and what waits for the source account
   voxloom [--data-dir PATH] installation shared-mcp --installation ID (--servers JSON | --clear) --expected-revision N [--ack] [--ack-write] [--json]  # share MCP tools with every member of a DingTalk group (JSON: [{"serverId":"…","tools":[{"name":"…","access":"read"|"write"}]}]; a plain string tool name means read); write tools need a writable server and run only after the initiator confirms in the group; adding servers or read tools needs --ack, adding or upgrading write tools needs --ack-write (preview printed, nothing written, exit 2 otherwise); shrinking and --clear are direct
@@ -289,6 +289,21 @@ function parseInvocation(argv: readonly string[]): ParsedInvocation {
   const paths = resolvePaths(dataDir);
   if (dataDir !== undefined) setActiveDataDir(paths.root);
   return { paths, command, json, dataDirExplicit: dataDir !== undefined };
+}
+
+/** `--plugin a1,dws:write,github:high`: plugin ids with the level each is asked to be shared at (default read). */
+export function parsePluginSpecs(raw: string): Array<{ pluginId: string; requestedLevel: "read" | "write" | "high" }> {
+  const seen = new Set<string>();
+  const plugins: Array<{ pluginId: string; requestedLevel: "read" | "write" | "high" }> = [];
+  for (const part of raw.split(",").map((item) => item.trim()).filter((item) => item !== "")) {
+    const [pluginId = "", level = "read", ...rest] = part.split(":");
+    if (rest.length > 0 || pluginId === "" || (level !== "read" && level !== "write" && level !== "high")) throw new Error(`--plugin entries are ID[:write|:high], got ${part}`);
+    if (seen.has(pluginId)) throw new Error(`--plugin names ${pluginId} twice`);
+    seen.add(pluginId);
+    plugins.push({ pluginId, requestedLevel: level });
+  }
+  if (plugins.length === 0) throw new Error("--plugin requires at least one plugin id");
+  return plugins;
 }
 
 function integer(options: ParsedOptions, name: string, requiredValue = true): number | null {
@@ -2295,10 +2310,26 @@ async function installationCommand(
       return success(lines.join("\n"), false);
     }
     if (sub !== "set" && sub !== "clear") throw new Error("installation share-source requires set, clear or show");
-    const options = parseOptions(args.slice(2), sub === "set" ? ["--installation", "--share-source", "--expected-revision"] : ["--installation", "--expected-revision"], ["--ack", "--ack-write", "--ack-high"]);
+    const options = parseOptions(args.slice(2), sub === "set" ? ["--installation", "--share-source", "--source", "--plugin", "--expected-revision"] : ["--installation", "--expected-revision"], ["--ack", "--ack-write", "--ack-high"]);
     let shareSource: unknown = null;
     if (sub === "set") {
-      try { shareSource = JSON.parse(required(options, "--share-source")); } catch { throw new Error("--share-source must be valid JSON"); }
+      const rawJson = options.values.get("--share-source");
+      const rawPlugins = options.values.get("--plugin");
+      if (rawJson === undefined && rawPlugins === undefined) throw new Error("pass --share-source JSON and/or --plugin");
+      let base: Record<string, unknown>;
+      if (rawJson !== undefined) {
+        try { base = JSON.parse(rawJson) as Record<string, unknown>; } catch { throw new Error("--share-source must be valid JSON"); }
+        if (typeof base !== "object" || base === null || Array.isArray(base)) throw new Error("--share-source must be a JSON object");
+      } else {
+        // Plugins alone: keep the current source and MCP tools, replace the plugin list.
+        const current = admin.installation(required(options, "--installation")).shareSource;
+        base = { accountId: current?.accountId ?? null,
+          mcp: (current?.mcp ?? []).map((entry) => ({ serverId: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, requestedLevel: tool.requestedLevel })) })) };
+      }
+      const source = options.values.get("--source");
+      if (source !== undefined) base.accountId = source === "" ? null : source;
+      if (rawPlugins !== undefined) base.plugins = parsePluginSpecs(rawPlugins);
+      shareSource = base;
     }
     try {
       const updated = await admin.setInstallationShareSource(required(options, "--installation"), {

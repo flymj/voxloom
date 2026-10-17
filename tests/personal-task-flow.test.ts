@@ -536,7 +536,7 @@ test("17 trace: a completed task records host, Runtime and operation steps in or
     "authorize.allow", "operation.started", "operation.completed", "run.completed", "run.settled", "task.finished"]);
   expect(steps.map((step) => step.seq)).toEqual(steps.map((_, index) => index + 1));
   expect(steps[0]).toMatchObject({ origin: "host", kind: "task.admitted", detail: { input: "Task MARK-17", mode: "in_process" } });
-  expect(steps[1]).toMatchObject({ origin: "host", kind: "authority.resolved", detail: { principal: { kind: "account", account_id: A }, requester: { kind: "account", account_id: A }, delegation: null } });
+  expect(steps[1]).toMatchObject({ origin: "host", kind: "authority.resolved", detail: { principal: { kind: "account", account_id: A }, requester: { kind: "account", account_id: A } } });
   expect(steps.find((step) => step.kind === "authorize.allow")!.detail).toMatchObject({ action: "dws.doc.search", approval_class: expect.any(String) });
   const call = steps.find((step) => step.kind === "model.tool.request.completed")!;
   expect(call).toMatchObject({ origin: "runtime", detail: { name: "read_file", arguments: { path: "seed.txt" } } });

@@ -61,7 +61,9 @@ export interface McpAuditLine {
 }
 
 /** R6-2 / O4: which identity served a call on a layered grant and why. Emitted next to the audit line; never persisted twice. */
-export type McpRouteReason = "read_default" | "shared_confirmed" | "self_own_server" | "refused_shared_readonly" | "budget";
+export type McpRouteReason = "read_default" | "shared_confirmed" | "self_own_server" | "refused_shared_readonly" | "budget"
+  // R6-3, plugin actions: read through the sharer; the member's own connection; the share does not allow it (the member must connect).
+  | "shared_plugin_read" | "self_connected" | "refused_shared_plugin";
 export interface McpRouteLine {
   tool: string;
   server: string;
@@ -75,7 +77,7 @@ export interface McpRouteLine {
 
 /** The `tool.route` trace step (O4) for one routed call; shared by the group-run trace and the personal-task trace. */
 export function toolRouteStep(line: McpRouteLine): { title: string; detail: Record<string, string | null>; level: "info" | "warn" } {
-  const refused = line.reason === "refused_shared_readonly" || line.reason === "budget";
+  const refused = line.reason === "refused_shared_readonly" || line.reason === "budget" || line.reason === "refused_shared_plugin";
   return {
     title: line.identity === "self" ? `工具 ${line.server}/${line.tool} 用本人身份` : `工具 ${line.server}/${line.tool} 用共享人身份`,
     level: refused ? "warn" : "info",

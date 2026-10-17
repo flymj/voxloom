@@ -3,7 +3,6 @@ import { dateText } from "../personal-account/metadata.ts";
 import { relativeTime } from "./badge.ts";
 import { taskBadgeNode } from "./badge-view.ts";
 import { statusBadge } from "../../ui/badges.ts";
-import { requesterBadge } from "./view.ts";
 import type { SelfApproval, TaskOperation, TaskView } from "./model.ts";
 import { rehearsalBadge, REHEARSAL_DATA_NOTICE, REHEARSAL_WRITE_NOTICE } from "./rehearsal.ts";
 import { sources } from "./view.ts";
@@ -323,7 +322,6 @@ export function taskDetail(task: TaskView, options: DetailOptions): HTMLElement[
   const top = el("div", "detail-top"), needsYou = live && (task.attention !== null || task.state === "waiting_for_input" || task.state === "waiting_for_approval" || task.state === "waiting_for_account");
   top.append(taskBadgeNode(task));
   if (needsYou) top.append(statusBadge("warn", "需要你处理"));
-  const requester = requesterBadge(task); if (requester) top.append(requester);
   if (task.rehearsal) top.append(rehearsalBadge());
   top.append(el("span", "detail-id", "TASK " + task.id.slice(0, 8)));
   const meta = rows("detail-meta", [["来源", sources[task.source]], ["发起者", options.caller], ["Agent", options.agentName ?? "助手"], ["范围", "仅本人可见"]]);

@@ -22,9 +22,10 @@ export function parseSkillShares(value: unknown): SkillShare[] {
 interface Tool { name: string; access: "read" | "write" | "high"; requestedLevel?: "read" | "write" | "high" }
 export interface PendingItem { item: string; level: "write" | "high" }
 export interface Confirmed { item: string; level: "read" | "write" | "high"; by: string; at: number }
-interface Use { createdAt: number; senderId?: string; serverId: string; tool: string; outcome: string }
+interface Use { createdAt: number; senderId?: string; serverId: string; tool: string; outcome: string; kind?: "plugin"; level?: PermissionLevel }
+export interface SharedPlugin { pluginId: string; name: string; level: PermissionLevel; requestedLevel: PermissionLevel }
 export interface CapabilityShare {
-  installationId: string; conversationName: string; agentName: string; mode: "mcp" | "account"; pluginIds: string[];
+  installationId: string; conversationName: string; agentName: string; mode: "mcp" | "account"; pluginIds: string[]; plugins: SharedPlugin[];
   sharedMcp: Array<{ serverId: string; tools: Tool[] }>; pending: PendingItem[]; confirmations: Confirmed[]; lastChange: { by: string; at: number } | null; recentUse: Use[];
 }
 const text = (v: unknown) => typeof v === "string" ? v : "";
@@ -39,6 +40,10 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
     return [{
       installationId: r.installationId, conversationName: text(r.conversationName) || r.installationId, agentName: text(r.agentName), mode: r.mode,
       pluginIds: Array.isArray(r.pluginIds) ? r.pluginIds.filter((p): p is string => typeof p === "string") : [],
+      plugins: (Array.isArray(r.plugins) ? r.plugins : []).flatMap((p: Record<string, unknown>): SharedPlugin[] => {
+        const lv = (v: unknown): PermissionLevel => v === "write" || v === "high" ? v : "read";
+        return p && typeof p.pluginId === "string" ? [{ pluginId: p.pluginId, name: text(p.name) || p.pluginId, level: lv(p.level), requestedLevel: lv(p.requestedLevel) }] : [];
+      }),
       sharedMcp: (Array.isArray(r.sharedMcp) ? r.sharedMcp : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" && Array.isArray(s.tools)
         ? [{ serverId: s.serverId, tools: s.tools.flatMap((t: Record<string, unknown>): Tool[] => t && typeof t.name === "string" ? [{ name: t.name, access: t.access === "write" || t.access === "high" ? t.access : "read", ...(t.requestedLevel === "write" || t.requestedLevel === "high" ? { requestedLevel: t.requestedLevel } : {}) }] : []) }] : []),
       pending: (Array.isArray(r.pending) ? r.pending : []).flatMap((p: Record<string, unknown>): PendingItem[] => p && typeof p.item === "string" && (p.level === "write" || p.level === "high") ? [{ item: p.item, level: p.level }] : []),
@@ -47,24 +52,27 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
         return c && typeof c.item === "string" && (c.level === "write" || c.level === "high") && typeof c.confirmedAt === "number" ? [{ item: c.item, level: c.level, by: by?.kind === "account" ? "你本人" : "管理员", at: c.confirmedAt }] : [];
       }),
       lastChange: change && typeof change === "object" && typeof change.at === "number" ? { by: text(change.by), at: change.at } : null,
-      recentUse: (Array.isArray(r.recentUse) ? r.recentUse : []).flatMap((u: Record<string, unknown>): Use[] => u && typeof u.createdAt === "number" ? [{ createdAt: u.createdAt, ...(typeof u.senderId === "string" ? { senderId: u.senderId } : {}), serverId: text(u.serverId), tool: text(u.tool), outcome: text(u.outcome) }] : []),
+      recentUse: (Array.isArray(r.recentUse) ? r.recentUse : []).flatMap((u: Record<string, unknown>): Use[] => u && typeof u.createdAt === "number" ? [{ createdAt: u.createdAt, ...(typeof u.senderId === "string" ? { senderId: u.senderId } : {}), serverId: text(u.serverId), tool: text(u.tool), outcome: text(u.outcome),
+        ...(u.kind === "plugin" ? { kind: "plugin" as const, level: (u.level === "write" || u.level === "high" ? u.level : "read") as PermissionLevel } : {}) }] : []),
     }];
   });
 }
-const OUTCOMES: Record<string, string> = { requested: "待确认", approved: "已确认", rejected: "被拒绝", expired: "已过期", ok: "成功", upstream_error: "上游失败", hourly_limit: "超每小时限额", budget_exceeded: "超额度" };
+const OUTCOMES: Record<string, string> = { requested: "待确认", approved: "已确认", rejected: "被拒绝", expired: "已过期", ok: "成功", failed: "失败", unknown_outcome: "结果未知", upstream_error: "上游失败", hourly_limit: "超每小时限额", budget_exceeded: "超额度", refused_level_above_confirmed: "超出共享级别", refused_plugin_not_shared: "未共享", refused_share_changed: "共享已变更", refused_share_withdrawn: "共享已撤回", refused_source_disabled: "来源已停用", refused_installation_inactive: "群绑定已失效" };
 const BY: Record<string, string> = { operator: "管理员", source_withdrawn: "来源账号撤回" };
 const CONFIRM_WORDING = "同意后群里任何成员都能以你的身份执行这些写操作，不会再逐次询问你。";
 const levelText = (level: string) => level === "high" ? "高危" : level === "write" ? "写" : "只读";
 /** `mcp:server/tool` -> `server/tool`; `plugin:id` -> `插件 id`. */
-export const itemLabel = (item: string) => item.startsWith("mcp:") ? item.slice(4) : item.startsWith("plugin:") ? `插件 ${item.slice(7)}` : item;
+export const itemLabel = (item: string, plugins: readonly SharedPlugin[] = []) => item.startsWith("mcp:") ? item.slice(4)
+  : item.startsWith("plugin:") ? `插件 ${plugins.find(p => p.pluginId === item.slice(7))?.name ?? item.slice(7)}` : item;
 export const outcomeLabel = (o: string) => OUTCOMES[o] ?? o;
 export const changerLabel = (by: string) => BY[by] ?? (by === "" ? "未知" : by);
 export const timeLabel = (at: number) => new Date(at).toLocaleString("zh-CN", { hour12: false });
 
 type Row =
-  | { id: string; type: "MCP" | "插件"; group: string; share: CapabilityShare }
+  | { id: string; type: "MCP" | "插件" | "MCP+插件"; group: string; share: CapabilityShare }
   | { id: string; type: "Skill"; group: string; skill: SkillShare };
-const usedTool = (s: CapabilityShare, u: Use): PermissionLevel | null => s.sharedMcp.find(m => m.serverId === u.serverId)?.tools.find(t => t.name === u.tool)?.access ?? null;
+const usedTool = (s: CapabilityShare, u: Use): PermissionLevel | null => u.kind === "plugin" ? u.level ?? null : s.sharedMcp.find(m => m.serverId === u.serverId)?.tools.find(t => t.name === u.tool)?.access ?? null;
+const useLabel = (s: CapabilityShare, u: Use): string => u.kind === "plugin" ? `插件 ${s.plugins.find(p => p.pluginId === u.serverId)?.name ?? u.serverId}/${u.tool}` : `${u.serverId}/${u.tool}`;
 
 /** 共享给群 (spec 6.12): MCP, plugin and Skill shares in one table with levels, recent use and 撤回. */
 export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
@@ -75,7 +83,7 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
   const shell = pageShell({ title: "共享给群", subtitle: "", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
   const errorHost = el("div", "vc-errors"), emptyBox = el("div"), detailHost = el("div", "vc-detail-host");
   const rowsOf = (): Row[] => [
-    ...shares.map((s): Row => ({ id: (s.mode === "mcp" ? "mcp:" : "plugin:") + s.installationId, type: s.mode === "mcp" ? "MCP" : "插件", group: s.conversationName, share: s })),
+    ...shares.map((s): Row => ({ id: (s.mode === "mcp" ? "mcp:" : "plugin:") + s.installationId, type: (s.plugins.length > 0 || s.pluginIds.length > 0) && s.sharedMcp.length > 0 ? "MCP+插件" : s.plugins.length > 0 || s.pluginIds.length > 0 ? "插件" : "MCP", group: s.conversationName, share: s })),
     ...skills.map((s): Row => ({ id: "skill:" + s.grantId, type: "Skill", group: s.audience, skill: s })),
   ];
   const lastUse = (s: CapabilityShare) => s.recentUse.reduce<Use | null>((a, u) => !a || u.createdAt > a.createdAt ? u : a, null);
@@ -106,8 +114,15 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
       if (row.skill.status === "suspended") box.append(" ", el("span", "vr-muted", "已暂停"));
       return box;
     }
-    if (row.type === "插件") { box.append(el("span", "", row.share.pluginIds.join("、") || "（未选择）")); return box; }
-    if (row.type === "MCP") {
+    for (const plugin of row.share.plugins) {
+      const chip = el("span", "vs-chip"), waiting = row.share.pending.some(p => p.item === `plugin:${plugin.pluginId}`);
+      chip.append(levelBadge(plugin.level), " ", `插件 ${plugin.name}`);
+      if (waiting) chip.append(" ", el("span", "vr-muted", "待你确认"));
+      box.append(chip);
+    }
+    if (!row.share.plugins.length && row.share.pluginIds.length > 0) box.append(el("span", "", row.share.pluginIds.join("、")));
+    else if (!row.share.plugins.length && row.type === "插件") box.append(el("span", "", "（未选择）"));
+    if (row.type === "MCP" || row.type === "MCP+插件") {
       for (const server of row.share.sharedMcp) for (const t of server.tools) {
         const chip = el("span", "vs-chip"), waiting = row.share.pending.some(p => p.item === `mcp:${server.serverId}/${t.name}`);
         chip.append(levelBadge(t.access), " ", `${server.serverId}/${t.name}`);
@@ -115,7 +130,6 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
         box.append(chip);
       }
       if (!box.children.length) box.append(el("span", "vr-muted", "选定 MCP 能力"));
-      return box;
     }
     return box;
   }
@@ -133,7 +147,7 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     const done = row.share.confirmations;
     if (done.length) {
       const confirmed = el("div", "vc-section"); confirmed.append(el("h3", "", "已确认的写操作"));
-      for (const c of done) confirmed.append(el("p", "hint", `${itemLabel(c.item)} · ${levelText(c.level)} · ${c.by} · ${timeLabel(c.at)}`));
+      for (const c of done) confirmed.append(el("p", "hint", `${itemLabel(c.item, row.share.plugins)} · ${levelText(c.level)} · ${c.by} · ${timeLabel(c.at)}`));
       root.append(confirmed);
     }
     const section = el("div", "vc-section"); section.append(el("h3", "", "最近使用"));
@@ -141,7 +155,7 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     const list = el("div", "vc-list");
     for (const u of row.share.recentUse) {
       const line = el("div", "vc-item" + (usedTool(row.share, u) === "high" ? " vs-high" : "")), main = el("div", "vc-item-main"), level = usedTool(row.share, u);
-      main.append(el("span", "", `${timeLabel(u.createdAt)} · ${u.serverId}/${u.tool} · ${outcomeLabel(u.outcome)}${u.senderId ? " · " + u.senderId : ""}`));
+      main.append(el("span", "", `${timeLabel(u.createdAt)} · ${useLabel(row.share, u)} · ${outcomeLabel(u.outcome)}${u.senderId ? " · " + u.senderId : ""}`));
       line.append(main); if (level) line.append(levelBadge(level)); list.append(line);
     }
     section.append(list); root.append(section); detailHost.replaceChildren(root);
@@ -152,7 +166,7 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     box.append(el("h3", "", "待确认"), el("p", "hint", CONFIRM_WORDING));
     for (const p of share.pending) {
       const line = el("div", "vc-item"), main = el("div", "vc-item-main");
-      main.append(el("span", "", `${itemLabel(p.item)} · ${levelText(p.level)}`));
+      main.append(el("span", "", `${itemLabel(p.item, share.plugins)} · ${levelText(p.level)}`));
       line.append(main, button("同意", () => { void decide(share, p, "confirm"); }, "button small primary"), button("拒绝", () => { void decide(share, p, "decline"); }, "button small"));
       line.querySelectorAll("button").forEach(b => { b.disabled = busy; });
       box.append(line);
@@ -162,8 +176,8 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
   async function decide(share: CapabilityShare, p: PendingItem, kind: "confirm" | "decline") {
     if (busy || !current()) return;
     const answer = kind === "confirm"
-      ? await ctx.dialogs.ask(`同意以你的身份执行${levelText(p.level)}操作`, `${itemLabel(p.item)}（${levelText(p.level)}）。${CONFIRM_WORDING}`, [["no", "取消"], ["yes", "同意"]] as const, "no")
-      : await ctx.dialogs.ask("拒绝这项共享", `${itemLabel(p.item)} 将保持只读，群里不能以你的身份执行它。`, [["no", "取消"], ["yes", "拒绝"]] as const, "no");
+      ? await ctx.dialogs.ask(`同意以你的身份执行${levelText(p.level)}操作`, `${itemLabel(p.item, share.plugins)}（${levelText(p.level)}）。${CONFIRM_WORDING}`, [["no", "取消"], ["yes", "同意"]] as const, "no")
+      : await ctx.dialogs.ask("拒绝这项共享", `${itemLabel(p.item, share.plugins)} 将保持只读，群里不能以你的身份执行它。`, [["no", "取消"], ["yes", "拒绝"]] as const, "no");
     if (!current() || answer !== "yes") return;
     busy = true;
     try {

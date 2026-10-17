@@ -102,13 +102,10 @@ describe("table and list", () => {
     expect(rows(h)[0].querySelectorAll(".vl-badge-error")[0].textContent).toBe("失败");
     expect(rows(h)[1].querySelectorAll(".vl-badge-neutral")[0].textContent).toBe("已取消");
   });
-  test("a group-shared or delegated task shows a 发起人 badge from delegatedRequester; own tasks do not", async () => {
-    const shared = task(ids[0]!, "running", { delegatedRequester: { displayName: "小李", subjectSuffix: "1234", installationId: "inst-1" } });
-    const { h } = await open({ tasks: [shared, task(ids[1]!, "running")] });
-    expect(rows(h)[0].querySelectorAll(".vt-requester")[0].textContent).toBe("发起人 小李");
-    expect(rows(h)[0].querySelectorAll(".vt-requester")[0].title).toContain("1234");
-    expect(rows(h)[1].querySelectorAll(".vt-requester")).toHaveLength(0);
-    expect(cls(h, "detail")[0].textContent).toContain("发起人 小李");
+  test("no task shows a 发起人 badge any more: a group member's task is the member's own (R6-3)", async () => {
+    const { h } = await open({ tasks: [task(ids[0]!, "running", { delegatedRequester: { displayName: "小李", subjectSuffix: "1234" } }), task(ids[1]!, "running")] });
+    expect(rows(h)[0].querySelectorAll(".vt-requester")).toHaveLength(0);
+    expect(cls(h, "detail")[0].textContent).not.toContain("发起人");
   });
   test("an unresolved agent reads 助手, never an id", async () => {
     const { h } = await open({ agents: new Error("down") }); expect(cells(rows(h)[0])[1]).toBe("助手");

@@ -13,7 +13,7 @@ import { TRACE_PAGE_LIMIT, tracePage } from "./trace.ts";
 import { EVENT_PAGE_LIMIT, eventPage } from "./event-stream.ts";
 import { nextRunCell, planCell, scheduleDetail, scheduleList, scheduleRuns, scheduleStatus, type ScheduleItem, type ScheduleRun } from "./schedules.ts";
 import { taskStatusBadge } from "./badge-view.ts";
-import { listEmpty, matchesQuery, requesterBadge, serverFilter, sources, statusOptions, taskLink, type TaskStatusFilter } from "./view.ts";
+import { listEmpty, matchesQuery, serverFilter, sources, statusOptions, taskLink, type TaskStatusFilter } from "./view.ts";
 
 const pageSize = 20;
 const base = "/api/auth/v1/personal-tasks", agentsPath = "/api/auth/v1/agents", schedulesPath = "/api/auth/v1/personal-schedules";
@@ -63,7 +63,6 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
         link.addEventListener("click", (event: MouseEvent) => { if (event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) event.stopPropagation(); }); box.append(link);
         if (task.rehearsal) box.append(rehearsalBadge());
         if (task.collaborating) box.append(el("span", "badge collab-badge", "协作中"));
-        const who = requesterBadge(task); if (who) box.append(who);
         return box;
       } },
       { key: "agent", label: "Agent", render: task => agentName(task) ?? "助手" },

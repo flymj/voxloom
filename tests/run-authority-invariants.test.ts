@@ -18,7 +18,6 @@ import { PersonalControlStore } from "../src/accounts/personal-tools/control-sto
 import { McpApprovals } from "../src/accounts/personal-tools/mcp-approvals.ts";
 import { PersonalScheduleHost, type ScheduleHostOptions } from "../src/accounts/personal-tools/schedule-host.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
-import type { TaskDelegation } from "../src/accounts/personal-tools/team-snapshot.ts";
 import { normalizeDingTalkCallback } from "../src/channels/dingtalk/payload.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
@@ -36,6 +35,7 @@ import { Registry } from "../src/storage/registry.ts";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { MEMBER as SHARED_MEMBER, READ_ACTION, SOURCE as SHARED_SOURCE, WRITE_ACTION, sharedPluginWorld } from "./helpers/shared-plugin-world.ts";
 import { groupSelfRunWorld, MEMBER_ACCOUNT, OPEN_STAFF, REGISTERED_STAFF, SHARE_SOURCE, type GroupSelfRunWorld } from "./helpers/group-self-run.ts";
 import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
@@ -116,18 +116,14 @@ async function world(options: { agentOwner?: string } = {}) {
 type World = Awaited<ReturnType<typeof world>>;
 const agentRef = (w: World) => ({ ownerAccountId: w.owner, agentId: w.agent.agentId, revision: w.agent.revision });
 const waitDispatch = async (w: World, count: number) => { await until(() => w.dispatches.length >= count); return w.dispatches[count - 1]!; };
-const delegation = (over: Partial<TaskDelegation> = {}): TaskDelegation => ({
-  kind: "account_share", installationId: "inst-1", pluginIds: ["example"],
-  requester: { subjectKind: "staff", subjectId: "staff-id1-9f3a", displayName: "Ada" }, ...over,
-});
 const member = (n: number, name = `Member${n}`): ChannelSender => ({ clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: `staff-id${n}-${1000 + n}`, displayName: name });
 
 // ------------------------------------------------------------------------------------------------------------------ coordinator over the stub world
 // Copied from tests/account-share-run.test.ts (shared()) and tests/personal-channel-coordinator.test.ts (own tasks, MCP confirmation).
 
-type CoordinatorKind = "own" | "shared" | "workbench";
+type CoordinatorKind = "own" | "workbench";
 async function coordinatorWorld(kind: CoordinatorKind, options: { bound?: Record<string, string>; agentOwner?: string } = {}) {
-  const w = await world({ agentOwner: options.agentOwner ?? (kind === "shared" ? PLATFORM_OWNER_ACCOUNT_ID : X) });
+  const w = await world({ agentOwner: options.agentOwner ?? X });
   const ledger = ChannelTaskLedger.open(w.root); cleanups.push(() => ledger.close());
   const bound = options.bound ?? {};
   let guestAsked = 0;
@@ -136,7 +132,6 @@ async function coordinatorWorld(kind: CoordinatorKind, options: { bound?: Record
       ledger, tasks, owner: "t",
       loadAgent: (ref: { agentId: string }) => w.registry.getAgent(ref.agentId),
       policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }),
-      ...(kind === "shared" ? { guestAnswer: async () => { guestAsked += 1; return { answer: "guest", authenticationRequired: false }; } } : {}),
     };
     if (kind === "workbench") {
       return { ...common,
@@ -145,7 +140,6 @@ async function coordinatorWorld(kind: CoordinatorKind, options: { bound?: Record
     }
     return { ...common,
       resolveSender: (s: ChannelSender) => bound[s.subjectId] === undefined ? null : { userId: bound[s.subjectId]! },
-      ...(kind === "shared" ? { resolveCapabilitySource: () => ({ accountId: X, pluginIds: ["example"] }) } : {}),
       admission: ({ userId }: { userId: string }) => w.enabled.has(userId) ? { allowed: true } : { allowed: false, reason: "sender_not_allowed" },
     } as never;
   };
@@ -156,7 +150,7 @@ async function coordinatorWorld(kind: CoordinatorKind, options: { bound?: Record
     hostAccountId: kind === "workbench" ? X : PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst-1",
     conversationId: "g1", conversationKind: kind === "workbench" ? "direct" : "group", messageId: `m-${++n}`, sender,
     agentOwnerId: w.owner, agentId: w.agent.agentId, agentRevision: w.agent.revision, ingressRobotCode: "robot", text,
-    ...(kind === "shared" ? { capabilitySource: { accountId: X, pluginIds: ["example"], bindingEpoch: 1 } } : {}), ...over,
+    ...over,
   }).intakeId;
   const pump = async (done: () => boolean, c: ChannelTaskCoordinator = coordinator) => {
     for (let i = 0; i < 300; i += 1) { await c.tick(); if (done()) return; await Bun.sleep(20); }
@@ -189,7 +183,6 @@ describe("row 1 Console private task (createTask)", () => {
     const run = await waitDispatch(w, 1);
     expect(view.request.userId).toBe(X);
     expect(view.request.source).toMatchObject({ provider: "web", conversationId: X });
-    expect(view.delegatedRequester).toBeUndefined();
     // principal X: X's installed plugins are the run's snapshot, and the ordinary gates stay open.
     expect(pluginIdsOf(run)).toEqual(["example", "other"]);
     expect(run.machines).toBeDefined();
@@ -253,7 +246,6 @@ describe("row 2 DingTalk own private task", () => {
     const view = await f.service.task(X, row.requestId!);
     expect(view.request.userId).toBe(X);
     expect(view.request.source).toMatchObject({ provider: "dingtalk", conversationId: "g1" });
-    expect(view.delegatedRequester).toBeUndefined();
     await expect(f.service.task(U1, row.requestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(f.guestAsked()).toBe(0);
   });
@@ -411,7 +403,7 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
     writeSettings(prepareAccountTenant(h.paths, X).paths, { mcpServers: [sourceConfig] });
     expect(guard("crm", "lookup")).toBe(true);
     const current = h.f.registry.getInstallation(h.installation.installationId)!;
-    h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "account", sourceAccountId: X, pluginIds: ["a1"] }, current.revision, "operator");
+    h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "none", sourceAccountId: null, pluginIds: [] }, current.revision, "operator");
     expect(guard("crm", "lookup")).toBe(false);
     expect(h.f.runtime.calls[0]!).not.toHaveProperty("pluginResources");
   });
@@ -443,16 +435,6 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
     await h.dispatcher.tick();
     const later = h.prepares.at(-1)!.restrict!;
     expect([...later.tools.get("crm")!]).toEqual([["lookup", "read"], ["submit", "write"]]);
-  });
-
-  test("account sharing without an owner refuses rather than falling back to a foreground answer", async () => {
-    const h = setup({ mode: "account" });
-    const { inboxId } = h.f.registry.acceptEvent(h.event);
-    await h.dispatcher.tick();
-    expect(h.submissions()).toBe(0);
-    expect(h.f.registry.getRun(inboxId)).toMatchObject({ resultText: expect.stringContaining("本群共享工具暂不可用"), status: "failed" });
-    expect(h.prepares).toHaveLength(0);
-    expect(h.f.runtime.calls).toHaveLength(0);
   });
 
   test("row 9 foreground shared read-only (public_read, no group share): no personal plugin resources and no external MCP", async () => {
@@ -516,155 +498,66 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
 });
 
 // ================================================================================================================== row 4
-describe("row 4 account share (delegation)", () => {
-  // Existing coverage: account-share-run.test.ts. Matrix: principal X, requester kept, public delivery, every gate closed.
-  const admit = (w: World, over: { delegation?: TaskDelegation; messageId?: string } = {}) => w.service.admitChannelTask(X, {
-    source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: over.messageId ?? randomUUID() },
-    agent: agentRef(w), input: "do the thing", policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(),
-    ...(over.delegation === undefined ? {} : { delegation: over.delegation }),
+describe("row 4 group with shared plugins (R6-3: reads with the sharer, writes with yourself)", () => {
+  // Existing coverage: account-share-run.test.ts (delegation mechanics), tests/e2e-shared-plugin-read.test.ts (the whole path). Matrix: who is
+  // the principal, who is the requester, what reaches the sharer, what an open sender can do.
+  const confirmation = async (w: Awaited<ReturnType<typeof sharedPluginWorld>>, requestId: string) => {
+    await until(async () => (await w.service.channelTaskOutcome(SHARED_MEMBER, requestId)).mcpConfirmation != null);
+    return (await w.service.channelTaskOutcome(SHARED_MEMBER, requestId)).mcpConfirmation!;
+  };
+
+  test("a member's task in a group that shares plugins has principal = the member; the sharer owns no task of it", async () => {
+    const w = await sharedPluginWorld(cleanups);
+    const requestId = await w.admit();
+    const view = await w.service.task(SHARED_MEMBER, requestId);
+    expect(view.request.userId).toBe(SHARED_MEMBER);
+    const resolved = (await w.steps(requestId)).find(step => step.kind === "authority.resolved")!.detail as Record<string, unknown>;
+    expect(resolved.principal).toEqual({ kind: "account", account_id: SHARED_MEMBER });
+    expect(resolved.requester).toEqual({ kind: "channel_member", subject_kind: "staff", subject_id: "staff-ada-1001", account_id: SHARED_MEMBER });
+    expect("delegation" in resolved).toBe(false);
+    await expect(w.service.task(SHARED_SOURCE, requestId)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(await w.service.tasks(SHARED_SOURCE, 20)).toEqual([]);
+    expect(await w.service.decideMcpConfirmation(SHARED_SOURCE, requestId, "ABCDEF", "approve")).toBe(false);
   });
 
-  test("principal is the source account X; the requester is kept on the task, only X can see it", async () => {
-    const w = await world();
-    const view = await admit(w, { delegation: delegation() });
-    const run = await waitDispatch(w, 1);
-    expect(view.request.userId).toBe(X);
-    expect(view.delegatedRequester).toEqual({ displayName: "Ada", subjectSuffix: "9f3a", installationId: "inst-1" });
-    expect(pluginIdsOf(run)).toEqual(["example"]); // only the shared plugin, not X's whole installation
-    expect((await w.service.task(X, view.request.requestId)).delegatedRequester).toEqual(view.delegatedRequester!);
-    await expect(w.service.task(U1, view.request.requestId)).rejects.toMatchObject({ code: "NOT_FOUND" });
-    expect(await w.service.tasks(U1, 20)).toEqual([]);
-    // The requester has no account-side power: confirming an MCP code or cancelling as another account does nothing.
-    expect(await w.service.decideMcpConfirmation(U1, view.request.requestId, "ABCDEF", "approve")).toBe(false);
-    await expect(w.service.cancelTask(U1, view.request.requestId)).rejects.toBeDefined();
-    expect(w.state.cancelled).toBe(0);
+  test("delegated plugin audit rows have principal = the sharer and requester = the member; the member's own gates stay open", async () => {
+    const w = await sharedPluginWorld(cleanups);
+    const requestId = await w.admit();
+    const run = await w.bind();
+    // Not a delegated run: the member keeps machines-free but ordinary gates (agent_call, self) of their own task.
+    expect(run.run.agents).toBeUndefined();
+    expect(run.run.self).toBeDefined();
+    await w.act(run, "c1", READ_ACTION);
+    expect(w.audit()).toMatchObject([{ runRef: requestId, principalAccountId: SHARED_SOURCE, requesterSubjectId: "staff-ada-1001", outcome: "ok" }]);
   });
 
-  test("every gate is closed: MCP, knowledge, machines, agent_call, self writes, schedules and skill writes", async () => {
-    const w = await world();
-    await admit(w); // control task proves the gates are otherwise open
-    const control = await waitDispatch(w, 1);
-    await until(() => w.calls.knowledge === 1 && w.calls.mcp === 1);
-    expect(control.machines).toBeDefined();
-    expect(control.agents).toBeDefined();
-    const before = { ...w.calls };
-    await admit(w, { delegation: delegation() });
-    const run = await waitDispatch(w, 2);
-    expect(run.mcp).toBeUndefined();
-    expect(run.knowledge).toBeUndefined();
-    expect(run.machines).toBeUndefined();
-    expect(run.agents).toBeUndefined();
-    expect(w.calls).toEqual(before);
-    const ctx = { runId: "rt-2", callId: "c1", signal: new AbortController().signal } as never;
-    for (const operation of ["update_config", "schedule_create", "schedule_list", "mcp_list", "mcp_tools"]) {
-      await expect(run.self!.invoke(operation as never, {}, ctx)).rejects.toMatchObject({ code: "self_unavailable" });
-    }
-    for (const operation of ["install", "enable"]) await expect(run.skills!.invoke(operation as never, {}, ctx)).rejects.toMatchObject({ code: "self_unavailable" });
-    // NOTE: the executor input of a delegated run names no Agent MCP servers or knowledge bases either.
-    expect((run.input as { mcpServers?: unknown }).mcpServers).toBeUndefined();
-    expect((run.input as { knowloomKbs?: unknown }).knowloomKbs).toBeUndefined();
+  test("a shared plugin write above the confirmed level never reaches the sharer, at any level of asking", async () => {
+    const w = await sharedPluginWorld(cleanups, { level: "read" });
+    await w.admit();
+    const run = await w.bind();
+    for (const n of [1, 2, 3]) expect((await w.act(run, `w${n}`, WRITE_ACTION)).pre.status).toBe("deny");
+    expect(w.driverCalls).toEqual([]);
+    expect(w.audit().map(row => row.outcome)).toEqual(Array(3).fill("refused_level_above_confirmed"));
   });
 
-  test("write actions are dropped from the policy (the requester cannot approve them)", async () => {
-    const w = await world();
-    const view = await admit(w, { delegation: delegation({ pluginIds: ["a1"] }) });
-    expect(view.request.policy.actionIds).toEqual(["a1.ci.run.get", "a1.workitem.get", "acode.project.get"]);
-    expect(view.request.policy.actionIds).not.toContain("dws.todo.self.create");
+  test("the confirmation of a delegated write is the member's alone", async () => {
+    const w = await sharedPluginWorld(cleanups, { level: "write" });
+    const requestId = await w.admit();
+    const run = await w.bind();
+    const pending = w.act(run, "w1", WRITE_ACTION);
+    const held = await confirmation(w, requestId);
+    expect(await w.service.decideMcpConfirmation(SHARED_SOURCE, requestId, held.code, "approve")).toBe(false);
+    expect(w.driverCalls).toEqual([]);
+    expect(await w.service.decideMcpConfirmation(SHARED_MEMBER, requestId, held.code, "approve")).toBe(true);
+    expect(w.terminal((await pending).events)?.kind).toBe("completed");
+    expect(w.driverCalls).toMatchObject([{ userId: SHARED_SOURCE }]);
   });
 
-  describe("through the coordinator", () => {
-    test("results are public in the group, questions are addressed to the requester, nothing is sent privately", async () => {
-      const f = await coordinatorWorld("shared");
-      const ada = member(1, "Ada");
-      const asked = f.submit(ada, "need input");
-      const row = await f.settled(asked);
-      expect(row).toMatchObject({ outcome: "task", userId: X });
-      await until(() => f.dispatches.length === 1);
-      f.state.await.resolve({ status: "running", waitingStatus: "waiting_user", resultText: "Which project?" });
-      f.state.await = Promise.withResolvers();
-      await f.pump(() => f.deliveries(asked).some(d => d.kind === "question"));
-      const question = f.deliveries(asked).find(d => d.kind === "question")!;
-      expect(question).toMatchObject({ targetKind: "conversation", audience: "public" });
-      expect(f.bodyOf(asked, "question:1").startsWith("@Ada ")).toBe(true);
-      // Ada answers; the task finishes with the full text, public.
-      const reply = await f.settled(f.submit(ada, "the roadmap"));
-      expect(reply).toMatchObject({ outcome: "reply", requestId: row.requestId });
-      f.finishAll("completed", "SHARED-FULL");
-      await f.pump(() => f.deliveries(asked).some(d => d.dedupeKey === "result"));
-      expect(f.deliveries(asked).filter(d => d.kind === "result")).toMatchObject([{ targetKind: "conversation", audience: "public" }]);
-      expect(f.deliveries(asked).some(d => d.targetKind === "direct" || d.dedupeKey.endsWith(":private"))).toBe(false);
-      expect(f.bodyOf(asked, "result")).toContain("SHARED-FULL");
-    });
-
-    test("a bound member is still admitted as the source account X, never as their own account", async () => {
-      const f = await coordinatorWorld("shared", { bound: { [member(2).subjectId]: U1 } });
-      const row = await f.settled(f.submit(member(2, "Bea"), "hi"));
-      expect(row).toMatchObject({ outcome: "task", userId: X });
-      expect(await f.service.tasks(U1, 20)).toEqual([]);
-      expect((await f.service.task(X, row.requestId!)).delegatedRequester).toMatchObject({ displayName: "Bea" });
-    });
-  });
-});
-
-// ================================================================================================================== gap 2
-describe("gap: delegated #liveTask matches the sender and is checked against the principal", () => {
-  const ada = member(1, "Ada"), bea = member(2, "Bea");
-
-  test("another member can neither cancel nor continue a member's live task; each gets their own", async () => {
-    const f = await coordinatorWorld("shared");
-    const a = await f.settled(f.submit(ada, "ada task"));
-    expect(f.dispatches).toHaveLength(1);
-    // Bea cancels: she has no live task of her own.
-    const cancel = await f.settled(f.submit(bea, "取消"));
-    expect(cancel).toMatchObject({ outcome: "command", reason: "nothing_to_cancel" });
-    expect(cancel.requestId).toBeNull();
-    expect(f.state.cancelled).toBe(0);
-    expect(["queued", "running"]).toContain((await f.service.task(X, a.requestId!)).status);
-    // Bea writes: a new task, not a reply to Ada's.
-    const talk = await f.settled(f.submit(bea, "continue please"));
-    expect(talk.outcome).toBe("task");
-    expect(talk.requestId).not.toBe(a.requestId);
-    expect(f.dispatches).toHaveLength(2);
-    // Both tasks are the principal's (X); the requester differs.
-    const viewA = await f.service.task(X, a.requestId!), viewB = await f.service.task(X, talk.requestId!);
-    expect(viewA.delegatedRequester).toMatchObject({ displayName: "Ada", subjectSuffix: "1001" });
-    expect(viewB.delegatedRequester).toMatchObject({ displayName: "Bea", subjectSuffix: "1002" });
-    // Ada, on the other hand, is told her task is in progress rather than getting a second one.
-    expect(await f.settled(f.submit(ada, "more"))).toMatchObject({ outcome: "rejected", reason: "task_in_progress" });
-    // Ada's own cancel ends exactly her task.
-    expect(await f.settled(f.submit(ada, "取消"))).toMatchObject({ outcome: "command", reason: "cancelled", requestId: a.requestId });
-    expect((await f.service.task(X, a.requestId!)).status).toBe("cancelled");
-    expect(["queued", "running"]).toContain((await f.service.task(X, talk.requestId!)).status);
-  });
-
-  test("a question is answered only by its asker, even when the other member is bound to an account", async () => {
-    const f = await coordinatorWorld("shared", { bound: { [bea.subjectId]: U1 } });
-    const asked = f.submit(ada, "need input");
-    const row = await f.settled(asked);
-    await until(() => f.dispatches.length === 1);
-    f.state.await.resolve({ status: "running", waitingStatus: "waiting_user", resultText: "Which?" });
-    f.state.await = Promise.withResolvers();
-    await f.pump(() => f.deliveries(asked).some(d => d.kind === "question"));
-    const intruder = await f.settled(f.submit(bea, "my answer"));
-    expect(intruder.outcome).toBe("task"); // a task of her own, not a reply
-    expect(intruder.userId).toBe(X); // principal X even though Bea is bound to U1
-    expect(intruder.requestId).not.toBe(row.requestId);
-    expect((await f.service.task(X, row.requestId!)).status).toBe("waiting_for_input");
-    const real = await f.settled(f.submit(ada, "the roadmap"));
-    expect(real).toMatchObject({ outcome: "reply", requestId: row.requestId });
-  });
-
-  test("the live task is checked against the resolved principal: a source that now resolves to another account hides it", async () => {
-    // NOTE: #liveTask requires the row's userId to equal the freshly resolved user. If the share source changes mid-task, the
-    // sender no longer sees the old task (取消 says nothing_to_cancel) even though it is still running for X.
-    const f = await coordinatorWorld("shared");
-    const a = await f.settled(f.submit(ada, "ada task"));
-    expect(a.userId).toBe(X);
-    const moved = new ChannelTaskCoordinator({ ...f.basePorts(), resolveCapabilitySource: () => ({ accountId: Y, pluginIds: ["example"] }) } as never);
-    const cancel = await f.settled(f.submit(ada, "取消"), moved);
-    expect(cancel).toMatchObject({ outcome: "command", reason: "nothing_to_cancel" });
-    expect(f.state.cancelled).toBe(0);
-    expect(["queued", "running"]).toContain((await f.service.task(X, a.requestId!)).status);
+  test("results of delegated reads are public: no personal-data mark on the member's task or session", async () => {
+    const w = await sharedPluginWorld(cleanups);
+    const requestId = await w.admit();
+    await w.act(await w.bind(), "c1", READ_ACTION);
+    expect((await w.service.channelTaskOutcome(SHARED_MEMBER, requestId)).usedPersonalData).toBe(false);
   });
 });
 
@@ -701,7 +594,6 @@ describe("row 5 Workbench", () => {
     const view = await f.service.task(X, mine.requestId!);
     expect(view.request.userId).toBe(X);
     expect(view.request.source).toMatchObject({ provider: "workbench" });
-    expect(view.delegatedRequester).toBeUndefined();
     expect(f.dispatches).toHaveLength(1);
     expect(pluginIdsOf(f.dispatches[0]!)).toEqual(["example", "other"]);
     // Decisions for another account are refused at the service.
@@ -745,7 +637,6 @@ describe("row 6 A2A", () => {
     const run = await waitDispatch(w, 1);
     expect(view.request.userId).toBe(X);
     expect(view.request.source).toMatchObject({ provider: "a2a", connectionScope: "a2a:tok-a" });
-    expect(view.delegatedRequester).toBeUndefined();
     expect(pluginIdsOf(run)).toEqual(["example", "other"]);
     // NOTE: gates are those of the key account's own task (agent_call and machines stay open); the key only narrows which Agents may be called.
     expect(run.agents).toBeDefined();
@@ -824,7 +715,6 @@ describe("row 7 Scheduled", () => {
     const run = await waitDispatch(w, 1);
     expect(view.request.userId).toBe(X);
     expect(view.request.source).toMatchObject({ provider: "routine", connectionScope: `routine:${scheduleId}`, conversationId: X });
-    expect(view.delegatedRequester).toBeUndefined();
     expect(pluginIdsOf(run)).toEqual(["example", "other"]);
     await expect(w.service.task(U1, view.request.requestId)).rejects.toMatchObject({ code: "NOT_FOUND" });
     // The same occurrence replays to the same task.
@@ -853,7 +743,6 @@ describe("row 8 agent_call child", () => {
     const child = await w.service.task(X, childId);
     expect(child.request.userId).toBe(X);
     expect(child.request.source).toMatchObject({ provider: "agent", conversationId: parent.request.requestId });
-    expect(child.delegatedRequester).toBeUndefined();
     expect(child.collaboration?.parent).toMatchObject({ parentRequestId: parent.request.requestId });
     expect(pluginIdsOf(childRun)).toEqual(pluginIdsOf(parentRun));
     await expect(w.service.task(U1, childId)).rejects.toMatchObject({ code: "NOT_FOUND" });
@@ -874,15 +763,6 @@ describe("row 8 agent_call child", () => {
     expect((await w.service.task(X, parent.request.requestId)).collaboration!.children).toEqual([]);
   });
 
-  test("a delegated (account share) parent has no agent_call port at all, so a child can never widen a shared run", async () => {
-    const w = await world();
-    await w.service.admitChannelTask(X, {
-      source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() }, agent: agentRef(w), input: "x",
-      policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(), delegation: delegation(),
-    });
-    const run = await waitDispatch(w, 1);
-    expect(run.agents).toBeUndefined();
-  });
 });
 
 // ================================================================================================================== gap 3
@@ -946,7 +826,7 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     const found = steps.filter(step => step.kind === "authority.resolved");
     expect(found).toHaveLength(1);
     expect(steps.findIndex(step => step.kind === "task.admitted")).toBeLessThan(steps.findIndex(step => step.kind === "authority.resolved"));
-    return found[0]!.detail as { principal: Record<string, unknown>; requester: Record<string, unknown>; delegation: Record<string, unknown> | null };
+    return found[0]!.detail as { principal: Record<string, unknown>; requester: Record<string, unknown> };
   };
 
   test("Console task: principal and requester are the session user; requester is persisted", async () => {
@@ -955,7 +835,7 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     const detail = resolvedOf(await stepsOf(w, X, view.request.requestId));
     expect(detail.principal).toEqual({ kind: "account", account_id: view.request.userId });
     expect(detail.requester).toEqual({ kind: "account", account_id: X });
-    expect(detail.delegation).toBeNull();
+    expect("delegation" in detail).toBe(false);
     expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
   });
 
@@ -975,21 +855,6 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     const detail = resolvedOf(await stepsOf(w, X, view.request.requestId));
     expect(detail.requester).toEqual({ kind: "schedule", subject_kind: "schedule", subject_id: scheduleId });
     expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
-  });
-
-  test("delegated account-share task: principal is the source account, delegation and requester carry ids only", async () => {
-    const w = await world();
-    const view = await w.service.admitChannelTask(X, {
-      source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() },
-      agent: agentRef(w), input: "shared", policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(), delegation: delegation(),
-    });
-    const steps = await stepsOf(w, X, view.request.requestId);
-    const detail = resolvedOf(steps);
-    expect(detail.principal).toEqual({ kind: "account", account_id: X });
-    expect(detail.requester).toEqual({ kind: "channel_member", subject_kind: "staff", subject_id: "staff-id1-9f3a" });
-    expect(detail.delegation).toEqual({ kind: "account_share", installation_id: "inst-1", source_account_id: X });
-    expect(requesterRow(w, view.request.requestId)).toEqual(detail.requester);
-    expect(JSON.stringify(steps)).not.toContain("Ada");
   });
 
   test("own DingTalk task through the coordinator: principal matches personal_requests.user_id", async () => {
@@ -1016,7 +881,7 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     const detail = resolvedOf(await stepsOf(f, U1, row.requestId!));
     expect(detail.principal).toEqual({ kind: "account", account_id: U1 });
     expect(detail.requester).toEqual({ kind: "channel_member", subject_kind: "staff", subject_id: BEA.subjectId, account_id: U1 });
-    expect(detail.delegation).toBeNull();
+    expect("delegation" in detail).toBe(false);
     // the account is the requester's alone: another account cannot read the task
     await expect(f.service.task(X, row.requestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
@@ -1043,10 +908,10 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     const view = await w.service.task(MEMBER_ACCOUNT, rows[0]!.requestId!);
     expect(view.request.userId).toBe(MEMBER_ACCOUNT);
     const steps = await personalSteps(w, rows[0]!.requestId!);
-    const resolved = steps.find(step => step.kind === "authority.resolved")!.detail as { principal: Record<string, unknown>; requester: Record<string, unknown>; delegation: unknown };
+    const resolved = steps.find(step => step.kind === "authority.resolved")!.detail as { principal: Record<string, unknown>; requester: Record<string, unknown> };
     expect(resolved.principal).toEqual({ kind: "account", account_id: MEMBER_ACCOUNT });
     expect(resolved.requester).toMatchObject({ kind: "channel_member", subject_id: REGISTERED_STAFF, account_id: MEMBER_ACCOUNT });
-    expect(resolved.delegation).toBeNull();
+    expect("delegation" in resolved).toBe(false);
     // the dispatcher's trace names the route
     const routed = w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided");
     expect(routed?.detail).toEqual({ route: "self_task", reason: "sender_registered" });
@@ -1115,17 +980,25 @@ describe("R6-2 group routing: reads with the sharer, writes with yourself", () =
     expect(w.ledger.listIntake({ limit: 5 })).toEqual([]);
   });
 
-  test("(e) a legacy account-mode group still short-circuits every request to the shared run", async () => {
+  test("(e) a group that also shares plugins routes by the sender like any other: a registered member gets a task of their own, an open sender gets the read-only shared route with NO plugin access", async () => {
     const w = await groupSelfRunWorld(cleanups);
     const current = w.f.registry.getInstallation(w.installation.installationId)!;
-    const shared = w.f.registry.setInstallationGroupSharing(current.installationId, { mode: "account", sourceAccountId: SHARE_SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
-    for (const [msg, staff] of [["m1", REGISTERED_STAFF], ["m2", OPEN_STAFF]] as const) {
-      const sent = await w.send(msg, "查 CI", staff);
-      expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "legacy_account_mode" });
-    }
-    const intakes = w.ledger.listIntake({ limit: 20 });
-    expect(intakes).toHaveLength(2);
-    for (const row of intakes) expect(row.capabilitySource).toEqual({ accountId: SHARE_SOURCE, pluginIds: ["a1"], bindingEpoch: shared.bindingEpoch });
-    expect(w.f.runtime.calls).toHaveLength(0);
+    w.f.registry.setInstallationGroupSharing(current.installationId, { mode: "account", sourceAccountId: SHARE_SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
+    const registered = await w.send("m1", "查 CI", REGISTERED_STAFF);
+    const open = await w.send("m2", "查 CI", OPEN_STAFF);
+    await eventually(w, () => w.dispatches.length === 1, "registered member dispatch");
+    expect(w.groupTrace(registered.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "self_task", reason: "sender_registered" });
+    expect(w.groupTrace(open.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "sender_open" });
+    // One task, the registered member's own; the open sender produced none and the shared run has no personal tool surface at all.
+    const rows = taskRows(w);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ outcome: "task", userId: MEMBER_ACCOUNT });
+    expect(w.f.runtime.calls).toHaveLength(1);
+    const shared = w.f.runtime.calls[0]!;
+    expect(shared.requestedCapabilities).toEqual(["read"]);
+    expect(shared).not.toHaveProperty("pluginResources");
+    expect(shared.hostGrant).toBeUndefined();
+    // No intake of either sender carries a capability source any more.
+    for (const row of w.ledger.listIntake({ limit: 20 })) expect("capabilitySource" in row).toBe(false);
   });
 });

@@ -58,7 +58,7 @@ export function createPersonalSharedMcp(deps: {
     forRun({ installation: ref, senderAccountId, senderSubjectId }) {
       try {
         const installation = deps.installation(ref.hostAccountId, ref.installationId);
-        if (installation === null || !installation.enabled || installation.state !== "active" || installation.groupShareMode !== "mcp" || installation.sharedMcp.length === 0) return null;
+        if (installation === null || !installation.enabled || installation.state !== "active" || installation.sharedMcp.length === 0) return null;
         const platform = ref.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID;
         // An account worker's own tenant is its process scope: a share source equal to it resolves to that scope, whose settings are the tenant's.
         const dependency = { host: deps.host, ownerAccountId: ref.hostAccountId, ...(platform ? {} : { localAccountId: ref.hostAccountId }) };

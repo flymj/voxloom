@@ -33,8 +33,6 @@ export const CHANNEL_LEDGER_SCHEMA_VERSION = 15;
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
 export const PARKED_PER_IDENTITY = 5;
-/** A delegated task untouched for this long no longer holds a concurrency slot. */
-export const OPEN_DELEGATED_WINDOW_MS = 24 * 3_600_000;
 export const CHANNEL_INTAKE_BODY_MAX_BYTES = 64 * 1024;
 export const CHANNEL_OUTBOX_BODY_MAX_CHARS = 400_000;
 
@@ -77,9 +75,7 @@ export interface SubmitIntakeInput {
    * Host-trusted account-share source (from the installation, never model output). First write wins on redelivery: it is NOT part
    * of the idempotency identity, so a redelivered message with a different value keeps the stored original.
    */
-  capabilitySource?: CapabilitySource | null;
 }
-export interface CapabilitySource { accountId: string; pluginIds: string[]; bindingEpoch: number }
 export const RESULT_ROBOT_NOTES = ["robot_ambiguous", "robot_unknown"] as const;
 export type ResultRobotNote = typeof RESULT_ROBOT_NOTES[number];
 /** Everything except the message text. */
@@ -115,7 +111,6 @@ export interface IntakeView {
   /** Legacy rows have no trusted bot snapshot and cannot receive proactive registration DMs. */
   ingressRobotCode?: string | null;
   /** Account-share delegation source captured at ingress; null for ordinary intakes. */
-  capabilitySource: CapabilitySource | null;
   inboxId: string | null;
   /** One per inbound message; legacy rows (before v13) fall back to the intake id. */
   correlationId: string;
@@ -323,7 +318,7 @@ CREATE TABLE intake (
   ingress_isolated INTEGER NOT NULL DEFAULT 0,
   ingress_robot_code TEXT,
   knowledge_tainted_at INTEGER,
-  capability_source_json TEXT,
+  capability_source_json TEXT, -- R6-3: no longer written (legacy account-mode shared runs are gone); kept for old databases
   inbox_id TEXT,
   correlation_id TEXT,
   scope_key TEXT,
@@ -557,7 +552,6 @@ interface IntakeRow {
   result_robot_id: string | null; result_robot_binding_id: string | null; result_robot_note: ResultRobotNote | null;
   ingress_isolated: number;
   ingress_robot_code: string | null;
-  capability_source_json: string | null;
   inbox_id: string | null; correlation_id: string | null; scope_key: string | null;
   parked_at: number | null; park_reason: string | null; resume_count: number;
 }
@@ -599,20 +593,9 @@ function intakeView(r: IntakeRow): IntakeView {
     resultRobotNote: r.result_robot_note,
     ingressIsolated: r.ingress_isolated === 1,
     ingressRobotCode: r.ingress_robot_code,
-    capabilitySource: parseCapabilitySource(r.capability_source_json),
     inboxId: r.inbox_id, correlationId: r.correlation_id ?? r.intake_id, scopeKey: r.scope_key,
     parkedAt: r.parked_at ?? null, parkReason: r.park_reason ?? null, resumeCount: r.resume_count ?? 0,
   };
-}
-function parseCapabilitySource(json: string | null | undefined): CapabilitySource | null {
-  if (json === null || json === undefined) return null;
-  try { return capabilitySourceOf(JSON.parse(json)); } catch { return null; }
-}
-function capabilitySourceOf(value: unknown): CapabilitySource {
-  const c = obj(value, ["accountId", "pluginIds", "bindingEpoch"]);
-  if (!Array.isArray(c.pluginIds) || c.pluginIds.length === 0 || c.pluginIds.length > 64) fail("INVALID_INPUT");
-  const pluginIds = [...new Set(c.pluginIds.map(id => ident(id)))];
-  return { accountId: uuid(c.accountId), pluginIds, bindingEpoch: int(c.bindingEpoch) };
 }
 function deliveryView(r: OutboxRow): DeliveryView {
   return {
@@ -638,7 +621,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
   };
 }
 // Column lists without `body`, so a view can never leak it.
-const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count";
+const INTAKE_COLS = "intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count";
 const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id";
 
 function guarded<T>(fn: () => T): T {
@@ -754,7 +737,7 @@ export class ChannelTaskLedger {
   // ---- intake ----
   submitIntake(input: SubmitIntakeInput): { intakeId: string; created: boolean } {
     const i = obj(input, ["provider", "hostAccountId", "connectionId", "installationId", "conversationId", "conversationKind",
-      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "capabilitySource", "inboxId", "correlationId"]);
+      "messageId", "sender", "agentOwnerId", "agentId", "agentRevision", "text", "images", "resultRobot", "resultRobotNote", "ingressIsolated", "ingressRobotCode", "inboxId", "correlationId"]);
     const provider = oneOf(i.provider, PROVIDERS);
     const who = sender(i.sender);
     const row = {
@@ -773,7 +756,6 @@ export class ChannelTaskLedger {
     if (i.ingressIsolated !== undefined && typeof i.ingressIsolated !== "boolean") fail("INVALID_INPUT");
     const ingressIsolated = i.ingressIsolated === true ? 1 : 0;
     const ingressRobotCode = i.ingressRobotCode === undefined ? null : ident(i.ingressRobotCode);
-    const capabilityJson = i.capabilitySource === undefined || i.capabilitySource === null ? null : JSON.stringify(capabilitySourceOf(i.capabilitySource));
     const inboxId = i.inboxId === undefined ? null : ident(i.inboxId);
     const correlationId = i.correlationId === undefined ? inboxId ?? randomUUID().replaceAll("-", "") : ident(i.correlationId);
     const scope = connectionScope(provider, who);
@@ -794,11 +776,11 @@ export class ChannelTaskLedger {
       const intakeId = randomUUID();
       this.#db.query(`INSERT INTO intake (intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,
         conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,
-        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,capability_source_json,inbox_id,correlation_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)`).run(
+        agent_revision,body,body_digest,images_json,state,received_at,updated_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)`).run(
         intakeId, sourceKey, provider, scope, row.host, row.connection, row.installation, row.conversation, row.kind, row.message,
         who.clientId, who.corpId, who.subjectKind, who.subjectId, who.displayName, row.owner, row.agent, row.revision,
-        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, capabilityJson, inboxId, correlationId);
+        body, bodyDigest, imagesJson, now, now, resultRobot?.robotId ?? null, resultRobot?.bindingId ?? null, robotNote, ingressIsolated, ingressRobotCode, inboxId, correlationId);
       return { intakeId, created: true };
     });
   }
@@ -1530,21 +1512,6 @@ export class ChannelTaskLedger {
       ).get(...args);
       return row === null || row === undefined ? null : intakeView(row);
     });
-  }
-
-  /**
-   * Delegated (account-share) tasks of one installation that have no terminal delivery or terminal streaming card yet, other than `exceptIntakeId`.
-   * Counts the `task` intakes only (a refused or reply intake never held a slot); rows untouched for a day are not live.
-   */
-  countOpenDelegated(installationId: string, exceptIntakeId: string): number {
-    const installation = ident(installationId);
-    const except = uuid(exceptIntakeId);
-    return this.#read(() => this.#db.query<{ n: number }, [string, string, number]>(`
-      SELECT COUNT(*) AS n FROM intake i WHERE i.installation_id=? AND i.capability_source_json IS NOT NULL AND i.outcome='task'
-        AND i.intake_id<>? AND i.updated_at>?
-        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.intake_id=i.intake_id AND o.dedupe_key IN ('result','failure'))
-        AND NOT EXISTS (SELECT 1 FROM stream_record s WHERE s.intake_id=i.intake_id AND s.mode='streaming' AND s.terminal_version IS NOT NULL)`)
-      .get(installation, except, this.#now() - OPEN_DELEGATED_WINDOW_MS)?.n ?? 0);
   }
 
   /** Deletes settled intake rows last updated more than `olderThanMs` ago, with their (all terminal) deliveries. */

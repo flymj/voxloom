@@ -17,16 +17,6 @@ export function matchesQuery(task: TaskView, query: string): boolean {
   return !needle || task.title.toLowerCase().includes(needle) || task.input.toLowerCase().includes(needle);
 }
 
-/** 发起人 chip for a group-shared or delegated task: who asked, as the owner sees it. */
-export function requesterBadge(task: Pick<TaskView, "delegatedRequester">): HTMLSpanElement | null {
-  const who = task.delegatedRequester;
-  if (!who) return null;
-  const badge = statusBadge("neutral", "发起人 " + who.displayName);
-  badge.classList.add("vt-requester");
-  if (who.subjectSuffix) badge.title = "代 " + who.displayName + "（尾号 " + who.subjectSuffix + "）发起";
-  return badge;
-}
-
 export function listEmpty(title: string, hint: string): HTMLElement {
   const box = el("div", "list-empty"); box.append(el("strong", "", title), hint); return box;
 }

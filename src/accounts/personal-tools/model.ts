@@ -105,6 +105,8 @@ export interface PersonalRequestSource {
   messageId: string;
   /** One id per inbound message or task (set at first admission, not part of the dedupe identity); absent on older rows. */
   correlationId?: string | undefined;
+  /** R6-3: the group installation a DingTalk task came from (set at first admission, not part of the dedupe identity); absent on older rows. */
+  installation?: { installationId: string; hostAccountId: string } | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider. The source

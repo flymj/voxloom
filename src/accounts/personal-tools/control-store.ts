@@ -1667,9 +1667,9 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown> }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string } }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
-      // `pluginIds` marks a delegated (group-shared account) task: its policy may legitimately be empty and its plugin snapshot is filtered.
+      // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined });
       const existing = this.#matchAdmitted(userId, value);
       if (existing !== null) return existing;
@@ -1688,7 +1688,7 @@ export class PersonalControlStore {
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
         source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible,requester_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`)
-        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify(options?.correlationId === undefined ? value.source : { ...value.source, correlationId: options.correlationId }),
+        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
       for (const account of accounts) {
         const connected = account.state === "connected" && !this.#rehearsal; // a rehearsal request never pins a real account
@@ -1737,19 +1737,11 @@ export class PersonalControlStore {
         const teamId = text(filter.teamId, 128);
         return this.#db.query<RequestRow, [string, string, number]>(`SELECT * FROM personal_requests WHERE user_id=?
           AND json_extract(team_context_json,'$.team.teamId')=? AND COALESCE(json_extract(source_json,'$.provider'),'')<>'agent'
+          AND json_extract(requester_json,'$.delegated_for') IS NULL
           ORDER BY created_at DESC,request_id ASC LIMIT ?`).all(userId, teamId, limit).map((row) => this.#requestView(row));
       }
-      return this.#db.query<RequestRow, [string, number]>("SELECT * FROM personal_requests WHERE user_id=? ORDER BY created_at DESC,request_id ASC LIMIT ?")
+      return this.#db.query<RequestRow, [string, number]>("SELECT * FROM personal_requests WHERE user_id=? AND json_extract(requester_json,'$.delegated_for') IS NULL ORDER BY created_at DESC,request_id ASC LIMIT ?")
         .all(userId, limit).map((row) => this.#requestView(row));
-    });
-  }
-  /** Newest first: tasks this account ran for one group installation that shares it (account sharing). */
-  listDelegatedRequests(userId: string, installationId: string, limit: number): PersonalAdmittedRequest[] {
-    return this.#decision(userId, undefined, () => {
-      integer(limit, 1); if (limit > 100) fail("INVALID_INPUT");
-      return this.#db.query<RequestRow, [string, string, number]>(`SELECT * FROM personal_requests WHERE user_id=?
-        AND json_extract(team_context_json,'$.delegation.installationId')=? ORDER BY created_at DESC,request_id ASC LIMIT ?`)
-        .all(userId, text(installationId, 512), limit).map((row) => this.#requestView(row));
     });
   }
   authoritativeRequest(userId: string, requestId: string): PersonalAuthoritativeRequest {

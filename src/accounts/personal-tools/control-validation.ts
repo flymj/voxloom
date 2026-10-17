@@ -38,6 +38,8 @@ const CLASSES: Record<PersonalActionId, PersonalApprovalClass> = {
   "a1.workitem.get": "admission", "a1.ci.run.get": "admission", "acode.project.get": "admission",
   "dws.doc.search": "admission", "dws.doc.fetch": "admission", "dws.todo.self.create": "caller_exact",
 };
+/** Catalog actions the catalog itself marks as high-risk (sharing them needs `confirmedLevel = high`). None today; tests add to it. */
+export const HIGH_LEVEL_ACTIONS: Set<PersonalActionId> = new Set<PersonalActionId>();
 export interface FrozenAction extends PersonalActionDescriptor {
   catalogRevision: number;
   approvalClass: PersonalApprovalClass;
@@ -48,6 +50,15 @@ const CATALOG = new Map<PersonalActionId, FrozenAction>(listPersonalActions().ma
 export function catalogAction(id: unknown): FrozenAction {
   if (typeof id !== "string" || !CATALOG.has(id as PersonalActionId)) fail("INVALID_INPUT");
   return structuredClone(CATALOG.get(id as PersonalActionId)!);
+}
+/**
+ * R6-3: the share level of a catalog action, from its approval class. `admission` (read-only, no per-call approval) is `read`;
+ * `caller_exact` (a mutating action the caller must approve one by one) is `write`; `high` only where the catalog marks it.
+ */
+export function shareLevelOfAction(id: unknown): "read" | "write" | "high" {
+  const action = catalogAction(id);
+  if (HIGH_LEVEL_ACTIONS.has(action.actionId)) return "high";
+  return action.approvalClass === "caller_exact" || action.effect === "write" ? "write" : "read";
 }
 export function text(value: unknown, max = 256): string {
   if (typeof value !== "string" || !value.length || value.length > max

@@ -90,8 +90,6 @@ const intakeInput = z.strictObject({
   resultRobotNote: z.enum(["robot_ambiguous", "robot_unknown"]).nullable().optional(),
   ingressRobotCode: TEXT.optional(),
   inboxId: TEXT.optional(), correlationId: TEXT.optional(),
-  // Account sharing: the worker names it, the root verifies it against the tenant's own installation row before believing it.
-  capabilitySource: z.strictObject({ accountId: TEXT, pluginIds: z.array(TEXT).min(1).max(64), bindingEpoch: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER) }).optional(),
   // Accepted so a worker running the same dispatcher code can send it, but never believed: the root restamps it.
   ingressIsolated: z.boolean().optional(),
 });
@@ -599,18 +597,6 @@ function intakeBelongsToTenant(layout: AccountTenantLayout, accountId: string, i
     if (installation === null || installation === undefined || installation.provider !== input.provider || installation.enabled !== 1
       || (workbench && installation.task_mode !== "private_task") || installation.connection_id !== input.connectionId
       || installation.conversation_id !== input.conversationId || installation.agent_id !== input.agentId) return "installation";
-    // A worker may only name its own account as the capability source, exactly as its installation row says.
-    if (input.capabilitySource !== undefined && input.capabilitySource !== null) {
-      const source = input.capabilitySource;
-      const row = db.query<{ group_share_mode: string; share_source_account_id: string | null; shared_plugin_ids_json: string; binding_epoch: number }, [string]>(
-        "SELECT group_share_mode, share_source_account_id, shared_plugin_ids_json, binding_epoch FROM installations WHERE installation_id = ?",
-      ).get(input.installationId);
-      let stored: unknown;
-      try { stored = JSON.parse(row?.shared_plugin_ids_json ?? "[]"); } catch { stored = []; }
-      if (workbench || row === null || row === undefined || row.group_share_mode !== "account" || source.accountId !== accountId
-        || row.share_source_account_id !== accountId || row.binding_epoch !== source.bindingEpoch || !Array.isArray(stored)
-        || stored.length !== source.pluginIds.length || stored.some((id, index) => id !== source.pluginIds[index])) return "installation";
-    }
     // The robot the worker chose must be an active binding of this installation's Agent; anything else is dropped.
     if (input.resultRobot !== undefined && input.resultRobot !== null) {
       const bound = db.query<{ one: number }, [string, string, string]>(

@@ -1,5 +1,4 @@
 import type { ChannelSender } from "./personal-tools/channel-ledger.ts";
-import type { TaskDelegation } from "./personal-tools/team-snapshot.ts";
 
 /** Whose credentials and permissions a run uses: plugins, claims, executor, knowledge, machines, owned resources. */
 export type RunPrincipal =
@@ -14,7 +13,7 @@ export type RunRequester =
   | { kind: "schedule"; scheduleId: string }
   | { kind: "parent_task"; requestId: string };
 
-export interface RunAuthority { principal: RunPrincipal; requester: RunRequester; delegation: TaskDelegation | null }
+export interface RunAuthority { principal: RunPrincipal; requester: RunRequester }
 
 /** The principal's account id. A host principal carries no personal account, so asking for one is a programming error. */
 export function principalAccountId(a: RunAuthority): string {
@@ -28,9 +27,9 @@ export function requesterAccountId(a: RunAuthority): string | null {
   return r.kind === "account" || r.kind === "channel_member" ? r.accountId : null;
 }
 
-/** An account running its own task: principal and requester are the same account, no delegation. */
+/** An account running its own task: principal and requester are the same account. */
 export function authorityForAccount(userId: string): RunAuthority {
-  return { principal: { kind: "account", accountId: userId }, requester: { kind: "account", accountId: userId }, delegation: null };
+  return { principal: { kind: "account", accountId: userId }, requester: { kind: "account", accountId: userId } };
 }
 
 /** Stable one-line description for tests and traces; never enters a prompt and carries no sender display names. */
@@ -42,14 +41,13 @@ export function describeAuthority(a: RunAuthority): string {
     : r.kind === "a2a_key" ? `a2a_key:${r.tokenId}`
     : r.kind === "schedule" ? `schedule:${r.scheduleId}`
     : `parent_task:${r.requestId}`;
-  return `principal=${p} requester=${q} delegation=${a.delegation === null ? "none" : "yes"}`;
+  return `principal=${p} requester=${q}`;
 }
 
 export interface RequesterDetail { kind: RunRequester["kind"]; subject_kind?: string; subject_id?: string; account_id?: string }
 export interface AuthorityDetail {
   principal: { kind: RunPrincipal["kind"]; account_id: string };
   requester: RequesterDetail;
-  delegation: null | { kind: string; installation_id?: string; source_account_id?: string };
 }
 /** Ids only, never display names or tokens: the persisted/traced form of a requester. */
 export function requesterDetail(r: RunRequester): RequesterDetail {
@@ -59,12 +57,11 @@ export function requesterDetail(r: RunRequester): RequesterDetail {
     : r.kind === "schedule" ? { kind: r.kind, subject_kind: "schedule", subject_id: r.scheduleId }
     : { kind: r.kind, subject_kind: "task", subject_id: r.requestId };
 }
-/** The `authority.resolved` trace detail: who the run acts as, who asked, and the delegation behind it. */
+/** The `authority.resolved` trace detail: who the run acts as and who asked. Shared layers (MCP, plugins) trace their own calls with `tool.route`. */
 export function authorityDetail(a: RunAuthority): AuthorityDetail {
   const principalId = a.principal.kind === "account" ? a.principal.accountId : a.principal.hostAccountId;
   return {
     principal: { kind: a.principal.kind, account_id: principalId },
     requester: requesterDetail(a.requester),
-    delegation: a.delegation === null ? null : { kind: a.delegation.kind, installation_id: a.delegation.installationId, source_account_id: principalId },
   };
 }

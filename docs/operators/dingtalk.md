@@ -187,8 +187,7 @@ access and the group's shared Skills and MCP tools, and an instruction to say
 plainly that a write or a personal identity needs a private chat with the bot.
 That run never creates a task and never sends a registration guide. Each
 message records `route.decided` (`self_task` or `shared_read`, with the reason)
-in the group-run trace. A group that shares an account's plugins (the legacy
-account mode) keeps running every request on the shared account.
+in the group-run trace.
 
 When the group shares MCP tools, a member's own task also carries them: reads
 run under the share source's identity (the shared tool is callable only up to
@@ -199,6 +198,23 @@ and high-risk calls on shared tools the sharer did confirm still wait for the
 initiator's `确认 CODE`, within the per-run (4 writes, 2 high-risk, 16 calls)
 and per-hour (20 writes, 5 high-risk) limits. Every routed call writes a
 `tool.route` step (identity, reason, principal, requester) to the run's trace.
+
+When the group shares plugins, a member's own task reads them through the
+sharer: a plugin action the member has no connection for runs under the share
+source's connection when the plugin's confirmed level covers the action (reads
+always; an action that needs the caller's exact approval counts as a write, and
+a write is shared only at a level the sharer confirmed), and the result comes
+back to the member's run. A member who has connected the plugin uses their own
+identity, and a write above the confirmed level always uses the member's own
+identity and asks them to connect (a private link) if they have not. Even a
+write the sharer confirmed asks the initiator for `确认 CODE` first. Delegated
+calls are capped per run (16 calls, 4 writes, 2 high-risk), re-check the share
+on every call (withdrawn, changed or disabled sources are refused), and each
+one leaves a `plugin_action_delegated` row in the registry (`plugin_audit`:
+principal = the sharer, requester = the member) and a `tool.route` step. The
+operator sets the level per plugin in 「共享来源」 or with
+`installation share-source set --plugin a1,dws:write`; raising a plugin to
+write or high-risk waits for the sharer's confirmation like an MCP tool.
 
 ## 5. Passive conversation accumulation
 

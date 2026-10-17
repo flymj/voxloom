@@ -36,15 +36,6 @@ export function senderCanRunAsSelf(
 export function inspectChannelSender(input: SubmitIntakeInput, accounts: Pick<AccountStore, "getUser" | "dingtalkBindings"> & Partial<Pick<AccountStore, 'channelTaskPermission' | 'countDingTalkAccounts'>>,
   settings: { channelTaskAccess: "allowlist" | "bound_users"; channelTaskUsers: readonly string[]; dingtalkAutoProvision?: { enabled: boolean; maxAccountsPerCorp: number | null } | undefined }, platformRoot?: string): ChannelSenderContext {
   const { sender } = input;
-  if (input.capabilitySource !== undefined && input.capabilitySource !== null) {
-    // Account sharing: the sender's own binding is irrelevant. The context is the shared plugins of the source account, and the
-    // source must be this host's own account (or any account on the platform host, whose registry the coordinator re-reads).
-    const source = input.capabilitySource;
-    if (input.provider !== "dingtalk" || (input.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID && source.accountId !== input.hostAccountId)
-      || accounts.getUser(source.accountId)?.enabled !== true) return { bound: false, personalExecution: false };
-    return { bound: true, personalExecution: settings.channelTaskAccess === "bound_users" || (accounts.channelTaskPermission?.(source.accountId) ?? settings.channelTaskUsers.includes(source.accountId)),
-      ...(platformRoot === undefined ? {} : { services: channelServices(platformRoot, source.accountId).filter(service => source.pluginIds.includes(service.provider)) }) };
-  }
   if (input.provider === "workbench") {
     const bound = sender.subjectKind === "account" && sender.subjectId === input.hostAccountId
       && input.agentOwnerId === input.hostAccountId && accounts.getUser(sender.subjectId)?.enabled === true;

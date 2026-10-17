@@ -844,83 +844,25 @@ test("knowledge admission lookup requires the exact claimed channel source and A
   expect(l.findKnowledgeIntake(source, agent)?.intakeId).toBe(id);
 });
 
-describe("schema 12: capability source (account sharing)", () => {
-  const SOURCE = randomUUID();
-  const source = { accountId: SOURCE, pluginIds: ["a1", "dws"], bindingEpoch: 2 };
-  test("the source is stored, exposed on every view and claimed row, and absent on ordinary intake", () => {
+describe("schema 12: the retired capability-source column (R6-3)", () => {
+  test("nothing writes or exposes a capability source any more, and a submit that still carries one is refused", () => {
     const l = ledger(tmp());
-    const shared = l.submitIntake(intake({ conversationKind: "group", capabilitySource: source })).intakeId;
-    const plain = l.submitIntake(intake({ messageId: "m-plain" })).intakeId;
-    expect(l.getIntake(shared)?.capabilitySource).toEqual(source);
-    expect(l.getIntake(plain)?.capabilitySource).toBeNull();
-    expect(l.listIntake({ limit: 5 }).map(v => v.capabilitySource).sort((a, b) => Number(a === null) - Number(b === null))).toEqual([source, null]);
-    const claimed = l.claimIntake("w", { limit: 5, staleAfterMs: 1000 }).find(c => c.intakeId === shared)!;
-    expect(claimed.capabilitySource).toEqual(source);
+    const id = l.submitIntake(intake({ conversationKind: "group" })).intakeId;
+    expect("capabilitySource" in l.getIntake(id)!).toBe(false);
+    expect(code(() => l.submitIntake(intake({ messageId: "forged", capabilitySource: { accountId: randomUUID(), pluginIds: ["a1"], bindingEpoch: 1 } } as never)))).toBe("INVALID_INPUT");
   });
-  test("a redelivery with a different source keeps the stored one (first write wins, not part of the identity)", () => {
-    const l = ledger(tmp());
-    const id = l.submitIntake(intake({ capabilitySource: source })).intakeId;
-    expect(l.submitIntake(intake({ capabilitySource: { ...source, accountId: randomUUID(), pluginIds: ["github"] } }))).toEqual({ intakeId: id, created: false });
-    expect(l.submitIntake(intake())).toEqual({ intakeId: id, created: false });
-    expect(l.getIntake(id)?.capabilitySource).toEqual(source);
-  });
-  test("malformed sources are refused", () => {
-    const l = ledger(tmp());
-    for (const bad of [{ ...source, accountId: "not-a-uuid" }, { ...source, pluginIds: [] }, { ...source, bindingEpoch: -1 }, { ...source, extra: 1 }, { ...source, pluginIds: [""] }]) {
-      expect(code(() => l.submitIntake(intake({ capabilitySource: bad as never })))).toBe("INVALID_INPUT");
-    }
-  });
-  test("a v11 ledger without the column upgrades in place and keeps its rows", () => {
+  test("a v11 ledger without the column upgrades in place and keeps its rows; the column exists for old databases but stays empty", () => {
     const root = tmp(); const l = ledger(root);
     const id = l.submitIntake(intake()).intakeId;
     l.close();
     const db = new Database(dbPath(root)); db.exec("ALTER TABLE intake DROP COLUMN capability_source_json; PRAGMA user_version=11;"); db.close();
     const upgraded = ledger(root);
-    expect(upgraded.getIntake(id)).toMatchObject({ state: "queued", capabilitySource: null });
-    const shared = upgraded.submitIntake(intake({ messageId: "after", capabilitySource: source })).intakeId;
-    expect(upgraded.getIntake(shared)?.capabilitySource).toEqual(source);
+    expect(upgraded.getIntake(id)).toMatchObject({ state: "queued" });
+    const later = upgraded.submitIntake(intake({ messageId: "after" })).intakeId;
     const raw = new Database(dbPath(root), { readonly: true });
     expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
+    expect(raw.query<{ capability_source_json: string | null }, [string]>("SELECT capability_source_json FROM intake WHERE intake_id=?").get(later)?.capability_source_json).toBeNull();
     raw.close();
-  });
-  test("terminal shared cards release both slots while unfinished cards keep theirs", () => {
-    const l = ledger(tmp());
-    const make = (n: number) => {
-      const input = intake({ messageId: `stream-slot-${n}`, installationId: "shared-stream", conversationKind: "group", capabilitySource: source });
-      const id = l.submitIntake(input).intakeId;
-      l.claimIntake("w", { limit: 20, staleAfterMs: 1000 });
-      l.settleIntake("w", id, { outcome: "task", userId: SOURCE, requestId: randomUUID() });
-      l.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: input.hostAccountId, connectionId: input.connectionId, conversationId: input.conversationId, conversationKind: input.conversationKind, mode: "streaming" });
-      return id;
-    };
-    const a = make(1), b = make(2);
-    const count = () => l.countOpenDelegated("shared-stream", randomUUID());
-    expect(count()).toBe(2);
-    l.markStreamTerminal(a, 1);
-    expect(count()).toBe(1);
-    l.markStreamTerminal(b, 2);
-    expect(count()).toBe(0);
-    const c = make(3);
-    expect(count()).toBe(1);
-    expect(l.countOpenDelegated("shared-stream", c)).toBe(0);
-  });
-  test("open delegated tasks count per installation, exclude the asking row, and end with a terminal delivery", () => {
-    const l = ledger(tmp());
-    const make = (n: number, installationId = "inst-1", withSource = true) => {
-      const id = l.submitIntake(intake({ messageId: `d-${n}`, installationId, ...(withSource ? { capabilitySource: source } : {}) })).intakeId;
-      l.claimIntake("w", { limit: 20, staleAfterMs: 1000 });
-      l.settleIntake("w", id, { outcome: "task", userId: SOURCE, requestId: randomUUID() });
-      return id;
-    };
-    const a = make(1), b = make(2); make(3, "inst-2"); make(4, "inst-1", false);
-    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(2);
-    expect(l.countOpenDelegated("inst-1", a)).toBe(1);
-    l.enqueueDelivery({ intakeId: b, dedupeKey: "result", kind: "result", audience: "public", text: "done" });
-    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(1);
-    const saved = clock;
-    clock += 25 * 3_600_000;
-    expect(l.countOpenDelegated("inst-1", randomUUID())).toBe(0);
-    clock = saved;
   });
 });
 

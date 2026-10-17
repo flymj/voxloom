@@ -1509,3 +1509,22 @@ describe("R2 DingTalk identity as account (provisioning port)", () => {
     expect(events(f.root, "corr-fail").map((e) => e.kind)).toContain("onboarding.provision_failed");
   });
 });
+
+test("R6-3: a group message is always the member's own task with the group installation recorded on the row (no shared-account path remains)", async () => {
+  const f = await fixture({}, { "MARK-G": "RESULT-G" });
+  const id = f.submit("please MARK-G", { conversationKind: "group", installationId: "inst-group", conversationId: "grp-1" });
+  const c = fresh(f.ports());
+  await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+  const view = f.ledger.getIntake(id)!;
+  expect(view).toMatchObject({ outcome: "task", userId: U1 });
+  const task = await f.service.task(U1, view.requestId!);
+  expect(task.request.userId).toBe(U1);
+  // the stored source is what a restarted process rebuilds the shared MCP and plugin layers from
+  expect(task.request.source.installation).toEqual({ installationId: "inst-group", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID });
+  const resolved = (await f.service.trace(U1, view.requestId!, { after: 0, limit: 200 })).steps.find((step) => step.kind === "authority.resolved")!.detail as Record<string, unknown>;
+  expect(resolved.principal).toEqual({ kind: "account", account_id: U1 });
+  expect(resolved.requester).toMatchObject({ kind: "channel_member", subject_id: "id1", account_id: U1 });
+  expect("delegation" in resolved).toBe(false);
+  // the result is not public by construction: a group reply goes through the ordinary taint rules, nothing is addressed "as the sharer"
+  expect(f.deliveries(id).every((d) => d.audience !== "public")).toBe(true);
+});

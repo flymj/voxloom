@@ -399,8 +399,7 @@ export class StreamDeliveryPump {
     try {
       const facts = this.#visibility(streamId);
       questionAllowed = !this.#bodyBlocked(streamId, facts) && question?.kind === "question" && eventAudience(question, facts) !== null;
-      bodyAllowed = !this.#bodyBlocked(streamId, facts) && (eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null
-        || (facts.publicGroupResult === true && !facts.tainted));
+      bodyAllowed = !this.#bodyBlocked(streamId, facts) && eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
     } catch {
       this.#trace({
         kind: "channel.stream_fallback_visibility_failed",
@@ -565,8 +564,7 @@ export class StreamDeliveryPump {
         }
       }
     }
-    const allowsCommitted = !blocked && (eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null
-      || (claim.terminal && facts.publicGroupResult === true && !facts.tainted));
+    const allowsCommitted = !blocked && eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
     const allowsCandidate = !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;
     const allowsQuestion = !blocked && question !== null && eventAudience({ kind: "question", text: question }, facts) !== null;
     const degraded = claim.degraded || (logMissing && !claim.terminal);
@@ -581,8 +579,7 @@ export class StreamDeliveryPump {
       statusText: claim.terminal ? this.#terminalText(record) : status === null ? "" : STATUS_TEXT[status],
       question: allowsQuestion ? question : null,
     });
-    const heartbeat = !claim.terminal && facts.publicGroupResult === true ? `\n状态更新：${new Date(this.#now()).toLocaleTimeString("zh-CN", { hour12: false })}` : "";
-    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(`${payload}${heartbeat}`);
+    const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
     if (clean.length <= CARD_BODY_LIMIT) return { text: clean, hasReply };
     return { hasReply, text: `${claim.terminal ? `${this.#terminalText(record)}\n` : ""}${clean.slice(-CARD_BODY_LIMIT)}\n全文：${this.#taskUrl?.(record.streamId) ?? `${this.#consoleUrl}#tasks/${encodeURIComponent(record.intakeId)}`}` };
   }

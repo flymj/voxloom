@@ -84,7 +84,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 71;
+export const REGISTRY_SCHEMA_VERSION = 72;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -811,6 +811,26 @@ CREATE INDEX IF NOT EXISTS idx_mcp_audit_correlation ON mcp_audit(correlation_id
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_installation ON mcp_audit(installation_id, at);
 `;
 
+/** R6-3: every delegated shared-plugin call (read via the sharer, or a sharer-confirmed write), one row per decision. */
+const PLUGIN_AUDIT_DDL = `
+CREATE TABLE IF NOT EXISTS plugin_audit(
+  audit_id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  correlation_id TEXT,
+  run_ref TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  plugin_id TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  level TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  principal_account_id TEXT,
+  requester_subject_id TEXT,
+  detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_plugin_audit_correlation ON plugin_audit(correlation_id, at);
+CREATE INDEX IF NOT EXISTS idx_plugin_audit_installation ON plugin_audit(installation_id, at);
+`;
+
 const GROUP_SHARING_ACTION = "installation.group_sharing";
 const SHARED_MCP_WRITE_ACTION = "installation.shared_mcp.write";
 
@@ -864,6 +884,21 @@ export interface McpAuditInput {
   detail?: Record<string, unknown> | undefined;
 }
 export type McpAuditRecord = McpAuditInput & { auditId: string; at: number };
+
+/** One persisted delegated shared-plugin call decision (`plugin_audit`). `principalAccountId` is the sharer, `requesterSubjectId` the member. */
+export interface PluginAuditInput {
+  correlationId?: string | undefined;
+  runRef: string;
+  installationId: string;
+  pluginId: string;
+  actionId: string;
+  level: string;
+  outcome: string;
+  principalAccountId?: string | undefined;
+  requesterSubjectId?: string | undefined;
+  detail?: Record<string, unknown> | undefined;
+}
+export type PluginAuditRecord = PluginAuditInput & { auditId: string; at: number };
 export type SharedMcpWriteRecord = SharedMcpWriteDetail & { auditId: string; createdAt: number };
 
 const COUNTABLE_TABLES = new Set([
@@ -3239,6 +3274,11 @@ export class Registry {
           }
           current = 71;
         }
+        if (current === 71) {
+          // R6-3: persisted audit of delegated shared-plugin calls (principal = the sharer, requester = the member).
+          db.exec(PLUGIN_AUDIT_DDL);
+          current = 72;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -5493,7 +5533,7 @@ export class Registry {
         if (confirmedLevel !== "read" && !confirmations.some((c) => c.item === item)) keep(item, confirmedLevel, "");
         return { pluginId: plugin.pluginId, confirmedLevel, ...(requestedLevel === confirmedLevel && plugin.requestedLevel === undefined ? {} : { requestedLevel }) };
       });
-      next = { accountId: input.accountId, plugins, mcp, confirmations, ...(input.legacyAccountMode === true && plugins.length === 0 ? { legacyAccountMode: true as const } : {}) };
+      next = { accountId: input.accountId, plugins, mcp, confirmations };
     } else if (current.shareSource !== null) {
       events.push({ action: "share.withdrawn", detail: { by } });
     }
@@ -5735,7 +5775,6 @@ export class Registry {
         }),
         mcp: clearMcp || base === null ? [] : base.mcp,
         confirmations: base?.confirmations ?? [],
-        ...(sharing.mode === "account" && pluginIds.length === 0 ? { legacyAccountMode: true as const } : {}),
       };
       const { installation } = this.#writeShareSource(installationId, input, expectedRevision, options);
       this.audit(GROUP_SHARING_ACTION, "installation", installationId, {
@@ -8551,6 +8590,32 @@ export class Registry {
       .run(auditId, Date.now(), input.correlationId ?? null, input.runRef, input.serverId, input.tool, input.tier, input.level, input.outcome,
         input.installationId ?? null, input.senderId ?? null, input.principalAccountId ?? null, input.requesterSubjectId ?? null, JSON.stringify(input.detail ?? {}));
     return auditId;
+  }
+
+  /** Persists one delegated shared-plugin decision. Never throws into the call path: the caller wraps it. */
+  recordPluginAudit(input: PluginAuditInput): string {
+    const auditId = crypto.randomUUID();
+    this.db
+      .query("INSERT INTO plugin_audit(audit_id,at,correlation_id,run_ref,installation_id,plugin_id,action_id,level,outcome,principal_account_id,requester_subject_id,detail_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(auditId, Date.now(), input.correlationId ?? null, input.runRef, input.installationId, input.pluginId, input.actionId, input.level, input.outcome,
+        input.principalAccountId ?? null, input.requesterSubjectId ?? null, JSON.stringify(input.detail ?? {}));
+    return auditId;
+  }
+
+  listPluginAudit(filter: { correlationId?: string; runRef?: string; installationId?: string; limit?: number } = {}): PluginAuditRecord[] {
+    const where: string[] = []; const args: string[] = [];
+    if (filter.correlationId !== undefined) { where.push("correlation_id=?"); args.push(filter.correlationId); }
+    if (filter.runRef !== undefined) { where.push("run_ref=?"); args.push(filter.runRef); }
+    if (filter.installationId !== undefined) { where.push("installation_id=?"); args.push(filter.installationId); }
+    const limit = Math.max(1, Math.min(1000, Math.trunc(filter.limit ?? 200)));
+    const rows = this.db
+      .query(`SELECT * FROM plugin_audit ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`} ORDER BY at ASC, rowid ASC LIMIT ${limit}`)
+      .all(...args) as Record<string, any>[];
+    return rows.map((r) => ({
+      auditId: r.audit_id, at: r.at, correlationId: r.correlation_id ?? undefined, runRef: r.run_ref, installationId: r.installation_id, pluginId: r.plugin_id,
+      actionId: r.action_id, level: r.level, outcome: r.outcome, principalAccountId: r.principal_account_id ?? undefined,
+      requesterSubjectId: r.requester_subject_id ?? undefined, detail: JSON.parse(r.detail_json),
+    }));
   }
 
   listMcpAudit(filter: { correlationId?: string; runRef?: string; installationId?: string; limit?: number } = {}): McpAuditRecord[] {

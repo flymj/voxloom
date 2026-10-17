@@ -247,14 +247,16 @@ test("validSharedEntries keeps only active entries", () => {
   expect(validSharedEntries(installation, parsed, () => true).map(e => e.serverId)).toEqual(["crm", "keyed"]);
 });
 
-test("account and none modes never mount the shared grant", async () => {
-  for (const mode of ["account", "none"] as const) {
-    const h = setup({ mode });
-    h.f.registry.acceptEvent(h.event);
-    await h.dispatcher.tick();
-    expect(h.prepares).toEqual([]);
-    expect(h.f.runtime.calls.every(call => call.externalMcp === undefined)).toBe(true);
-  }
+test("a group with no share never mounts the shared grant; plugins and MCP tools can be shared together (R6-3)", async () => {
+  const none = setup({ mode: "none" });
+  none.f.registry.acceptEvent(none.event);
+  await none.dispatcher.tick();
+  expect(none.prepares).toEqual([]);
+  expect(none.f.runtime.calls.every(call => call.externalMcp === undefined)).toBe(true);
+  const both = setup({ mode: "account" });
+  both.f.registry.acceptEvent(both.event);
+  await both.dispatcher.tick();
+  expect(both.prepares).toHaveLength(1);
 });
 
 test("mode mcp with source X mounts X's scope (X's server config), not the platform's same-id server", async () => {
@@ -272,7 +274,7 @@ test("mode mcp with source X mounts X's scope (X's server config), not the platf
   writeSettings(prepareAccountTenant(h.paths, SOURCE).paths, { mcpServers: [sourceConfig] });
   expect(guard("crm", "lookup")).toBe(true);
   const current = h.f.registry.getInstallation(h.installation.installationId)!;
-  h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "account", sourceAccountId: SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
+  h.f.registry.setInstallationGroupSharing(h.installation.installationId, { mode: "none", sourceAccountId: null, pluginIds: [] }, current.revision, "operator");
   expect(guard("crm", "lookup")).toBe(false);
 });
 
@@ -294,14 +296,14 @@ test("in an account worker a source equal to the local account resolves to the p
 });
 
 for (const bound of [false, true]) {
-  test(`account-shared group always delegates to owner, whoever the sender is (bound=${bound})`, async () => {
+  test(`a group that shares plugins routes by the sender like any other group (bound=${bound}); no capability source is submitted`, async () => {
     const h = setup({ bound, mode: "account", source: SOURCE, web: true });
     h.f.registry.acceptEvent(h.event);
     await h.dispatcher.tick();
-    expect(h.intents).toHaveLength(1);
-    expect(h.intents[0]!.capabilitySource).toEqual({ accountId: SOURCE, pluginIds: ["a1"], bindingEpoch: h.installation.bindingEpoch });
-    expect(h.prepares).toHaveLength(0);
-    expect(h.f.runtime.calls).toHaveLength(0);
+    // A registered sender runs as themselves (the plugin layer is mounted in THEIR run); an open sender gets the read-only shared route with no plugin access.
+    expect(h.intents).toHaveLength(bound ? 1 : 0);
+    for (const intent of h.intents) expect("capabilitySource" in intent).toBe(false);
+    expect(h.f.runtime.calls).toHaveLength(bound ? 0 : 1);
   });
 }
 
@@ -413,5 +415,5 @@ test("R6-1: staleSharedServerIds names exactly the entries in needs_reconfirm", 
   const base = { groupShareMode: "mcp" as const, shareSourceAccountId: null };
   expect(staleSharedServerIds(dependency, paths, { ...base, sharedMcp: [mk(sharedMcpFingerprint({ ...config, auth: config.auth }))] })).toEqual([]);
   expect(staleSharedServerIds(dependency, paths, { ...base, sharedMcp: [mk("old"), mk("x", "gone")] })).toEqual(["crm"]);
-  expect(staleSharedServerIds(dependency, paths, { ...base, groupShareMode: "account" as never, sharedMcp: [mk("old")] })).toEqual([]);
+  expect(staleSharedServerIds(dependency, paths, { ...base, groupShareMode: "account" as never, sharedMcp: [mk("old")] })).toEqual(["crm"]);
 });

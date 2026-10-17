@@ -404,29 +404,19 @@ function shareFixture(share: { mode: "none" | "mcp" | "account"; pluginIds?: str
   return { f, installation, port, submitted, inspected, inboxId, run: () => new Dispatcher(f.dependencies(port)).tick() };
 }
 
-test("account sharing: group submit carries owner authority without probing the member", async () => {
+test("account sharing (R6-3): a group that shares plugins routes by the sender like any other; no capability source is carried", async () => {
   const h = shareFixture({ mode: "account", pluginIds: ["a1", "dws"] });
   await h.run();
-  const expected = { accountId: SOURCE_ACCOUNT, pluginIds: ["a1", "dws"], bindingEpoch: h.installation.bindingEpoch };
+  expect(h.inspected).toHaveLength(1);
   expect(h.submitted).toHaveLength(1);
-  expect(h.submitted[0]!.capabilitySource).toEqual(expected);
-  expect(h.inspected).toHaveLength(0);
+  expect("capabilitySource" in h.submitted[0]!).toBe(false);
   expect(h.f.fixture.runtime.calls).toHaveLength(0);
 });
 
-test.each([["none" as const, "group" as const], ["mcp" as const, "group" as const]])("sharing mode %s (%s) carries no capability source", async (mode, kind) => {
-  const h = shareFixture({ mode, kind });
-  await h.run();
-  expect(h.submitted).toHaveLength(1);
-  expect(h.submitted[0]!.capabilitySource).toBeUndefined();
-  for (const probe of h.inspected) expect(probe.capabilitySource).toBeUndefined();
-});
-
-test("account sharing with no plugins selected refuses instead of falling back to a personal identity", async () => {
-  const h = shareFixture({ mode: "account", pluginIds: [] });
-  await h.run();
-  expect(h.f.fixture.registry.getRun(h.inboxId)).toMatchObject({ resultText: expect.stringContaining("本群共享工具暂不可用"), status: "failed" });
-  expect(h.submitted).toHaveLength(0);
-  expect(h.inspected).toHaveLength(0);
-  expect(h.f.fixture.runtime.calls).toHaveLength(0);
+test.each([["none" as const], ["mcp" as const], ["account" as const]])("sharing mode %s: an unregistered sender gets the read-only shared route, never a task on the source", async (mode) => {
+  const f = shareFixture({ mode, pluginIds: ["a1"] });
+  const open = Object.assign(createLedgerIntakePort(f.f.ledger), { inspectSender: () => ({ bound: false, personalExecution: false, selfRoute: "sender_open" as const }) });
+  await new Dispatcher(f.f.dependencies(open)).tick();
+  expect(f.f.claim()).toHaveLength(0);
+  expect(f.f.fixture.runtime.calls).toHaveLength(1);
 });

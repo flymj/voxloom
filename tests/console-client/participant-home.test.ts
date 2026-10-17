@@ -238,10 +238,10 @@ describe("需要你处理", () => {
     need(broken.h)[0].querySelectorAll("button").find((b: any) => b.textContent === "批准").click(); await flush();
     expect(broken.h.page.node.textContent).not.toContain("secret network"); expect(broken.h.page.node.textContent).toContain("操作未完成");
   });
-  test("a group-shared task shows who asked", async () => {
+  test("a task never shows a 发起人 chip any more (R6-3: a group member's task is the member's own)", async () => {
     const waiting = task(taskA, "waiting_for_input", { attention: "reply", question: "?", delegatedRequester: { displayName: "小李", subjectSuffix: "1234", installationId: "inst" } });
     const { h } = await open({ waiting: [waiting], tasks: [waiting] });
-    expect(need(h)[0].textContent).toContain("发起人 小李");
+    expect(need(h)[0].textContent).not.toContain("发起人");
   });
 });
 

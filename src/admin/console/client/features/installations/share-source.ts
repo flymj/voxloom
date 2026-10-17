@@ -30,7 +30,6 @@ const LEVEL_TEXT: Record<ShareLevel, string> = { read: "只读", write: "写", h
 export const allowedShareLevels = (judged: ShareLevel): ShareLevel[] => judged === "read" ? ["read"] : judged === "write" ? ["write", "high"] : ["high"];
 const rank = { read: 0, write: 1, high: 2 } as const;
 const when = (at: number) => new Date(at).toLocaleString("zh-CN", { hour12: false });
-const CONFLICT = "暂不支持同时共享插件和 MCP 工具，请只保留其中一种。";
 
 /** 共享来源: one source account (or the host's own scope), its plugins, and per tool the level it may run at. */
 export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElement | null {
@@ -38,7 +37,8 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   const saved: ShareSourceModel | null = parseShareSource(o.item.shareSource);
   const entryStatus = new Map(parseSharedMcp(o.item.sharedMcp).map(e => [e.serverId, e.status] as const));
   let enabled = saved !== null, source: string | null = saved?.accountId ?? null;
-  const plugins = new Set(saved?.plugins.map(p => p.pluginId) ?? []);
+  /** pluginId -> the level the plugin is asked to run at (the ceiling for every action of it: read-only actions, writes, high-risk). */
+  const plugins = new Map<string, ShareLevel>(saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []);
   /** serverId -> tool -> {level: judged, requested: chosen share level}. */
   const draft = new Map<string, Map<string, Draft>>();
   for (const m of saved?.mcp ?? []) draft.set(m.serverId, new Map(m.tools.map(t => [t.name, { level: t.level, requested: t.requestedLevel }] as const)));
@@ -52,17 +52,18 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   const hosted = () => candidates !== null && candidates.length === 1 && candidates[0]!.displayName === "本人";
   const fail = (error: unknown, fallback: string) => { const e = failure(error); msg.textContent = e && e.code !== "request_failed" ? e.message : fallback; };
   const savedRequested = (id: string, name: string): ShareLevel | null => saved?.mcp.find(m => m.serverId === id)?.tools.find(t => t.name === name)?.requestedLevel ?? null;
+  const savedPlugin = (id: string): ShareLevel | null => { const p = saved?.plugins.find(x => x.pluginId === id); return p === undefined ? null : p.requestedLevel ?? p.confirmedLevel; };
   const rows = () => [...draft].flatMap(([id, map]) => [...map].map(([name, d]) => ({ id, name, ...d })));
   /** Anything newer or stronger than what is saved needs the acknowledgement. */
-  const expands = () => enabled && (saved === null || source !== saved.accountId || [...plugins].some(p => !saved.plugins.some(x => x.pluginId === p))
+  const expands = () => enabled && (saved === null || source !== saved.accountId || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return before === null || rank[lv] > rank[before]; })
     || rows().some(r => { const before = savedRequested(r.id, r.name); return before === null || rank[r.requested] > rank[before]; }));
-  const raisesWrite = () => rows().some(r => { const before = savedRequested(r.id, r.name); return r.requested !== "read" && (before === null || rank[r.requested] > rank[before]); });
-  const raisesHigh = () => rows().some(r => r.requested === "high" && savedRequested(r.id, r.name) !== "high");
+  const raisesWrite = () => rows().some(r => { const before = savedRequested(r.id, r.name); return r.requested !== "read" && (before === null || rank[r.requested] > rank[before]); })
+    || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return lv !== "read" && (before === null || rank[lv] > rank[before]); });
+  const raisesHigh = () => rows().some(r => r.requested === "high" && savedRequested(r.id, r.name) !== "high") || [...plugins].some(([id, lv]) => lv === "high" && savedPlugin(id) !== "high");
   const canon = () => JSON.stringify([enabled, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort()]);
-  const savedCanon = () => JSON.stringify([saved !== null, saved?.accountId ?? null, (saved?.plugins.map(p => p.pluginId) ?? []).sort(),
+  const savedCanon = () => JSON.stringify([saved !== null, saved?.accountId ?? null, (saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []).sort(),
     (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort()]);
   const dirty = () => canon() !== savedCanon();
-  const conflict = () => plugins.size > 0 && rows().length > 0;
   let saveButton: HTMLButtonElement, stopButton: HTMLButtonElement;
 
   function renderStatus() {
@@ -86,17 +87,41 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     });
     sourceBox.append(field("共享来源", pick, "「仅主机范围」使用平台配置的 MCP 服务；选择账号则使用该账号自己的 MCP 服务与凭据，写操作需该账号本人确认。账号会在其 Console 看到这项共享，并可随时撤回。"));
     if (source !== null) {
+      for (const p of candidates?.find(c => c.accountId === source)?.plugins ?? []) labels.set(p.id, p.label);
       const available = candidates?.find(c => c.accountId === source)?.plugins ?? [];
       pluginBox.append(el("h4", "", "插件"));
-      if (available.length) for (const p of available) pluginBox.append(check("share-source-plugin-" + p.id, p.label + (p.label !== p.id ? "（" + p.id + "）" : ""), plugins.has(p.id), on => {
-        if (busy || !o.writable()) return; if (on) plugins.add(p.id); else plugins.delete(p.id); preview = ""; ack = false; renderAll();
-      }));
+      if (available.length) for (const p of available) {
+        const row = check("share-source-plugin-" + p.id, p.label + (p.label !== p.id ? "（" + p.id + "）" : ""), plugins.has(p.id), on => {
+          if (busy || !o.writable()) return; if (on) plugins.set(p.id, savedPlugin(p.id) ?? "read"); else plugins.delete(p.id); preview = ""; ack = false; renderAll();
+        });
+        if (plugins.has(p.id)) row.append(pluginLevel(p.id), pluginStatus(p.id));
+        pluginBox.append(row);
+      }
       else {
-        const text = input("share-source-plugin-ids", [...plugins].join(","), "text");
-        text.addEventListener("change", () => { plugins.clear(); for (const id of text.value.split(/[,，\s]+/).filter(Boolean)) plugins.add(id); preview = ""; ack = false; renderAll(); });
+        const text = input("share-source-plugin-ids", [...plugins.keys()].join(","), "text");
+        text.addEventListener("change", () => { const ids = text.value.split(/[,，\s]+/).filter(Boolean); const next = new Map(ids.map(id => [id, plugins.get(id) ?? savedPlugin(id) ?? "read"] as const)); plugins.clear(); for (const [id, lv] of next) plugins.set(id, lv); preview = ""; ack = false; renderAll(); });
         pluginBox.append(field("插件 ID（逗号分隔）", text, "此处无法读取来源账号的插件列表，请手动填写插件 ID。"));
+        for (const id of plugins.keys()) { const row = el("div", "check-row"); row.append(el("span", "", id), pluginLevel(id), pluginStatus(id)); pluginBox.append(row); }
       }
     }
+  }
+  /** The level a plugin is shared at: the ceiling for every action of it (read-only, writes, high-risk). Same confirmation flow as MCP tools. */
+  function pluginLevel(id: string): HTMLSelectElement {
+    const levelSelect = select(`share-level-plugin-${id}`, (["read", "write", "high"] as ShareLevel[]).map(l => [l, LEVEL_TEXT[l]] as [string, string]), plugins.get(id) ?? "read");
+    levelSelect.addEventListener("change", () => { if (busy || !o.writable()) return; plugins.set(id, levelSelect.value as ShareLevel); preview = ""; ack = false; renderAll(); });
+    return levelSelect;
+  }
+  function pluginStatus(id: string): HTMLElement {
+    const cell = el("span", "hint"), want = plugins.get(id) ?? "read", before = saved?.plugins.find(p => p.pluginId === id);
+    cell.dataset.plugin = id;
+    if (!before || (before.requestedLevel ?? before.confirmedLevel) !== want) { cell.textContent = "待保存"; return cell; }
+    if (want === "read") { cell.textContent = "只读"; return cell; }
+    if (before.confirmedLevel === want) {
+      const c = [...saved!.confirmations].reverse().find(x => x.item === `plugin:${id}`);
+      cell.textContent = "已确认" + (c ? ` · ${c.by === "account" ? "来源帐号本人" : "管理员" + (c.byId ? " " + c.byId : "")} · ${when(c.at)}` : "");
+      return cell;
+    }
+    cell.textContent = "待来源确认（当前仍为只读）"; cell.dataset.status = "pending"; return cell;
   }
   function statusCell(id: string, name: string, d: Draft): HTMLElement {
     const cell = el("span", "");
@@ -142,6 +167,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     if (!enabled || !dirty() || !(expands() || preview !== "")) return;
     const lines = [
       source === null ? "本群成员 @机器人 时可以使用平台配置的所选 MCP 工具。" : `本群成员 @机器人 时可以使用「${candidates?.find(c => c.accountId === source)?.displayName ?? source}」的所选能力；结果公开在本群。`,
+      ...(plugins.size > 0 ? ["成员本人没有连接所选插件时，其只读操作经「来源帐号」的连接执行；写操作默认只用成员本人的身份。"] : []),
       ...(raisesWrite() ? [SHARE_WRITE_WORDING + "。" + (source === null ? "" : "这些写操作在来源帐号本人确认之前仍为只读。")] : []),
     ];
     review.append(el("pre", "hint", preview || lines.join("\n")));
@@ -150,11 +176,9 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   function renderAll() { renderStatus(); renderSource(); renderTable(); renderAdder(); renderReview(); sync(); }
   function sync() {
     const disabled = busy || !o.writable();
-    saveButton.disabled = disabled || !dirty() || (enabled && conflict()) || (enabled && source === null && plugins.size > 0) || ((expands() || preview !== "") && enabled && !ack);
+    saveButton.disabled = disabled || !dirty() || (enabled && source === null && plugins.size > 0) || ((expands() || preview !== "") && enabled && !ack);
     stopButton.hidden = saved === null; stopButton.disabled = disabled;
     for (const c of section.querySelectorAll<HTMLInputElement>("input,select,button")) if (c !== saveButton && c !== stopButton) c.disabled = disabled || c.dataset.locked === "1";
-    if (enabled && conflict()) msg.textContent = CONFLICT;
-    else if (msg.textContent === CONFLICT) msg.textContent = "";
   }
   async function loadCandidates() {
     try {
@@ -230,7 +254,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   }
   const body = () => enabled ? {
     accountId: source,
-    plugins: [...plugins].sort().map(pluginId => ({ pluginId, requestedLevel: saved?.plugins.find(p => p.pluginId === pluginId)?.requestedLevel ?? "read" })),
+    plugins: [...plugins].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([pluginId, requestedLevel]) => ({ pluginId, requestedLevel })),
     mcp: [...draft].map(([serverId, map]) => ({ serverId, tools: [...map].map(([name, d]) => ({ name, requestedLevel: d.requested })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) })),
   } : null;
   const receipt = (value: unknown) => {
@@ -239,7 +263,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     return value as Installation;
   };
   async function save() {
-    if (busy || !o.writable() || !dirty() || (enabled && conflict()) || ((expands() || preview !== "") && enabled && !ack)) return;
+    if (busy || !o.writable() || !dirty() || ((expands() || preview !== "") && enabled && !ack)) return;
     busy = true; sync(); msg.textContent = "";
     const acknowledged = expands() ? ["account_share", "group_share", ...(raisesWrite() ? ["group_share_write"] : []), ...(raisesHigh() ? ["group_share_high"] : [])] : [];
     try {

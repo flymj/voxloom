@@ -124,6 +124,9 @@ test("Registry schema 61 upgrades account authority without changing existing us
   const upgraded = Registry.open(path);
   cleanups.push(() => upgraded.close());
   expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+  // The same chain ends at v72 (R6-3): the delegated shared-plugin audit table exists and is empty.
+  expect(REGISTRY_SCHEMA_VERSION).toBe(72);
+  expect(upgraded.listPluginAudit({})).toEqual([]);
   const accounts = upgraded.accounts();
   expect(accounts.getUser("owner")?.enabled).toBe(true);
   expect(accounts.authorizationVersion()).toBe(0);
