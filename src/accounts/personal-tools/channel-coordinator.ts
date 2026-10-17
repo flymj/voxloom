@@ -28,6 +28,7 @@ import type { LoggedEvent } from "./run-events/model.ts";
 import { chooseDeliveryMode, type DeliveryMode, type DeliveryModeInput } from "./run-events/mode.ts";
 import { cardAfterQuestion, cardStartSeq } from "./run-events/card-segment.ts";
 import type { ParentEventSink } from "./run-events/parent-sink.ts";
+import { provisionableStaff } from "../channel-sender-context.ts";
 
 export type DeliveryContentKind = "question" | "approval_needed" | "account_needed" | "result" | "failure";
 export interface DeliveryPlan { targetKind: DeliveryTargetKind; audience: DeliveryAudience; text: string; dedupeSuffix: "" | ":private" | ":robot"; robotId?: string }
@@ -455,8 +456,8 @@ export class ChannelTaskCoordinator {
    */
   #provision(intake: IntakeView): { userId: string; outcome: "created" | "linked" | "existing" } | null {
     const s = intake.sender;
-    if (this.#p.provisionDingTalkAccount === undefined || intake.provider !== "dingtalk" || s.subjectKind !== "staff"
-      || s.corpId.trim() === "" || s.subjectId.trim() === "" || s.clientId.trim() === "") return null;
+    // The shape half of `senderCanRunAsSelf` (the dispatcher routes by the same rule); the port owns the live settings and the cap.
+    if (this.#p.provisionDingTalkAccount === undefined || !provisionableStaff(intake)) return null;
     const detail = { corp_id: s.corpId, subject_id: s.subjectId, connection_id: intake.connectionId };
     let result: ReturnType<NonNullable<ChannelTaskCoordinatorPorts["provisionDingTalkAccount"]>>;
     try {

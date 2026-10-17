@@ -97,7 +97,7 @@ const intakeInput = z.strictObject({
 });
 const intakeRequest = z.strictObject({ type: z.literal(INTAKE), requestId: REQUEST_ID, input: intakeInput });
 const inspectionRequest = z.strictObject({ type: z.literal(INSPECT), requestId: REQUEST_ID, input: intakeInput });
-const senderContextSchema = z.strictObject({ bound: z.boolean(), personalExecution: z.boolean(), services: z.array(z.strictObject({ provider: z.enum(["a1", "dws", "github"]), connection: z.string().max(40), capabilities: z.array(z.string().max(80)).max(4) })).max(3).optional() })
+const senderContextSchema = z.strictObject({ bound: z.boolean(), personalExecution: z.boolean(), services: z.array(z.strictObject({ provider: z.enum(["a1", "dws", "github"]), connection: z.string().max(40), capabilities: z.array(z.string().max(80)).max(4) })).max(3).optional(), selfRoute: z.enum(["sender_registered", "sender_provisionable", "sender_open", "provision_disabled", "provision_capped"]).optional() })
   .refine(value => value.bound || !value.personalExecution);
 const inspectionResult = z.strictObject({ type: z.literal(INSPECT_RESULT), requestId: REQUEST_ID, context: senderContextSchema.nullable() });
 const intakeResult = z.union([

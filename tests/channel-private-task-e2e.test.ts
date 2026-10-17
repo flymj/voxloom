@@ -153,7 +153,11 @@ async function harness(scripts: Record<string, Step[]>) {
   });
   service.setChannelPublisher(coordinator);
   const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, send: createChannelDeliverySend(dispatch.channel, undefined, undefined, id => registry.getConnection(id)), owner: "e2e-pump" });
-  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
+  // R6-2: the host vouches for the sender exactly as the Console wires it: bound, provisionable (switch on) or open.
+  const inspectSender = (input: { sender: ChannelSender }) => known.has(identKey(input.sender))
+    ? { bound: true, personalExecution: true, selfRoute: "sender_registered" as const }
+    : { bound: false, personalExecution: false, selfRoute: provision.mode === "on" ? "sender_provisionable" as const : "provision_disabled" as const };
+  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger, inspectSender), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID } });
   let n = 0;
   const say = (conversationId: string, kind: "direct" | "group", sender: string, text: string, mentioned = kind === "direct") =>
     registry.acceptEvent({
@@ -268,28 +272,29 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     expect(results("d-dave").filter((t) => t.includes("为你创建了 VoxLoom 帐号"))).toHaveLength(1);
     expect(h.provision.created).toHaveLength(1);
 
-    // provisioning off (operator switch): the old guide path, then the binding continues the parked request. Bound but not allowed: no task.
+    // provisioning off (operator switch): an unregistered sender is not a task, in a direct chat or a group. The read-only shared run answers
+    // (read capability only); no park, no guide, no receipt. Bound but not allowed still meets the coordinator's gate: no task.
     h.provision.mode = "disabled";
     const tasksBeforeGuide = h.taskIds().length;
+    h.dispatch.runtime.calls.length = 0;
     h.say("d-erin", "direct", "erin", "M-HELLO");
     h.say("d-carol", "direct", "carol", "M-HELLO");
-    await h.settle(() => results("d-erin").some(t => t.includes("30 分钟")) && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
-    expect(results("d-erin").join("\n")).toContain("30 分钟");
-    expect(results("d-erin").join("\n")).toContain("自动继续");
+    await h.settle(() => h.dispatch.runtime.calls.length === 1 && results("d-carol").some(t => t.includes("尚未获得钉钉任务权限")));
+    expect(h.dispatch.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
+    expect(results("d-erin").join("\n")).not.toContain("30 分钟");
+    expect(h.ledger.listIntake({ limit: 50 }).some((r) => r.conversationId === "d-erin")).toBe(false);
     expect(results("d-carol").join("\n")).toContain("尚未获得钉钉任务权限");
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-carol")).toMatchObject({ state: "settled", outcome: "rejected", reason: "sender_not_allowed", requestId: null });
     expect(h.taskIds().length).toBe(tasksBeforeGuide);
-    expect(results("d-erin").join("\n") + results("d-carol").join("\n")).not.toContain("Done");
-    expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-erin")).toMatchObject({ state: "settled", outcome: "pending_binding" });
-    // R3 scene A/G: the same unregistered staff asking in a GROUP gets the sender-named receipt (private DM or the "DM me" fallback), never a Console hint
+    // R6-2 scene G: the same unregistered staff asking in a GROUP is not a task either; the shared run tells them to DM the bot.
     h.say("g1", "group", "frida", "M-R3-GROUP hello", true);
-    await h.settle(() => results("g1").some((t) => t.includes("这件事需要用你自己的身份来做")));
-    const receipt = results("g1").find((t) => t.includes("这件事需要用你自己的身份来做"))!;
-    expect(receipt).toMatch(/^@\S+ 这件事需要用你自己的身份来做。/u);
-    expect(receipt).toContain("30 分钟");
-    expect(receipt).not.toMatch(/https?:\/\/|Console/u);
-    // erin binds (same exact identity) and the parked request continues by itself, for the bound user
+    await h.settle(() => h.dispatch.runtime.calls.length === 2);
+    expect(h.dispatch.runtime.calls[1]!.instructions.join("\n")).toContain("请私聊我（点我的头像），我会在私聊里引导你注册并继续。");
+    expect(results("g1").join("\n")).not.toContain("这件事需要用你自己的身份来做");
+    expect(h.ledger.listIntake({ limit: 50 }).some((r) => r.conversationId === "g1")).toBe(false);
+    // erin registers (the exact identity becomes known): her next message is her own task
     h.user("erin", U2);
+    h.say("d-erin", "direct", "erin", "M-HELLO again");
     await h.settle(() => results("d-erin").some((t) => t.includes("Done M-HELLO")));
     expect(h.ledger.listIntake({ limit: 50 }).find((r) => r.conversationId === "d-erin")).toMatchObject({ outcome: "task", userId: U2 });
     expect(h.taskIds().length).toBe(tasksBeforeGuide + 1);

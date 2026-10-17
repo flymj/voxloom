@@ -7,6 +7,7 @@ import type { SharedMcpConfirmationRouter, SharedMcpRunContext } from "./shared-
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import type { RunAuthority, RunPrincipal } from "../accounts/run-authority.ts";
 import { sharedMcpEntryStatus, sharedMcpFingerprint } from "../mcp/shared-mcp.ts";
+import type { McpGrantRestriction, McpRouteLine } from "../mcp/mount-server.ts";
 
 /** High-risk calls per shared run (they also count toward the 4 write calls). */
 export const SHARED_MCP_MAX_HIGH_CALLS = 2;
@@ -46,7 +47,7 @@ export function sharedMcpPrincipal(dependency: Pick<SharedMcpDependency, "ownerA
 }
 
 /** Settings location of `owner`: the process paths for its own scope, the source account's tenant otherwise. */
-function ownerPaths(dependency: Pick<SharedMcpDependency, "ownerAccountId">, paths: VoxLoomPaths, owner: string): VoxLoomPaths {
+export function ownerPaths(dependency: Pick<SharedMcpDependency, "ownerAccountId">, paths: VoxLoomPaths, owner: string): VoxLoomPaths {
   return owner === dependency.ownerAccountId ? paths : prepareAccountTenant(paths, owner).paths;
 }
 
@@ -62,14 +63,9 @@ export function validSharedEntries(
   });
 }
 
-/** Secret-free summary for intent classification. */
-export function sharedToolsSummary(entries: readonly Pick<InstallationSharedMcpServer, "serverId" | "tools">[]): { server: string; tools: { name: string; access: "read" | "write" | "high" }[] }[] {
-  return entries.map((entry) => ({ server: entry.serverId, tools: entry.tools.map((tool) => ({ name: tool.name, access: tool.access })) }));
-}
-
 /** Valid entries right now; any failure to read settings or credentials means no shared tools. */
 export function currentSharedEntries(
-  dependency: SharedMcpDependency | undefined,
+  dependency: Pick<SharedMcpDependency, "host" | "ownerAccountId" | "localAccountId"> | undefined,
   paths: VoxLoomPaths | undefined,
   installation: Pick<ConversationInstallation, "sharedMcp"> & ShareScope,
 ): InstallationSharedMcpServer[] {
@@ -85,7 +81,7 @@ export function currentSharedEntries(
 
 /** Server ids of the installation's shared entries whose upstream configuration changed since they were shared (status `needs_reconfirm`). */
 export function staleSharedServerIds(
-  dependency: SharedMcpDependency | undefined,
+  dependency: Pick<SharedMcpDependency, "host" | "ownerAccountId" | "localAccountId"> | undefined,
   paths: VoxLoomPaths | undefined,
   installation: Pick<ConversationInstallation, "sharedMcp"> & ShareScope,
 ): string[] {
@@ -101,6 +97,46 @@ export function staleSharedServerIds(
   } catch {
     return [];
   }
+}
+
+/**
+ * The restriction of a group-shared grant: per tool the CONFIRMED level is the ceiling (a tool is callable under the shared identity iff its
+ * judged level is at most that), the run caps (4 writes, 2 high, 16 calls) and a guard that re-reads the installation and the source's
+ * settings on every call, so clearing, rebinding or changing the share revokes a run in flight. Used by the group's own read run and by the
+ * shared layer of a member's self run.
+ */
+export function sharedMcpRestriction(input: {
+  dependency: Pick<SharedMcpDependency, "ownerAccountId">;
+  paths: VoxLoomPaths;
+  installation: Pick<ConversationInstallation, "installationId" | "bindingEpoch"> & ShareScope;
+  entries: readonly InstallationSharedMcpServer[];
+  /** The account whose MCP scope serves the shared servers. */
+  owner: string;
+  senderId: string;
+  getInstallation: (installationId: string) => ConversationInstallation | null;
+}): McpGrantRestriction {
+  const { dependency, paths, installation, entries, owner, senderId } = input;
+  const epoch = installation.bindingEpoch;
+  const source = installation.shareSourceAccountId;
+  const captured = new Map(entries.map((entry) => [entry.serverId, new Map(entry.tools.map((tool) => [tool.name, tool.access] as const))]));
+  const fingerprints = new Map(entries.map((entry) => [entry.serverId, entry.fingerprint]));
+  const guard = (serverId: string, tool: string | null): boolean => {
+    const current = input.getInstallation(installation.installationId);
+    if (current === null || !current.enabled || current.state !== "active" || current.bindingEpoch !== epoch) return false;
+    if (current.groupShareMode !== "mcp" || current.shareSourceAccountId !== source) return false;
+    const entry = current.sharedMcp.find((item) => item.serverId === serverId);
+    const fingerprint = fingerprints.get(serverId);
+    if (entry === undefined || fingerprint === undefined || entry.fingerprint !== fingerprint) return false;
+    if (tool !== null && !entry.tools.some((item) => item.name === tool && item.access === captured.get(serverId)?.get(tool))) return false;
+    let config: McpServerConfig | undefined;
+    try {
+      config = readSettings(ownerPaths(dependency, paths, owner)).mcpServers.find((item) => item.serverId === serverId);
+    } catch {
+      return false;
+    }
+    return config !== undefined && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
+  };
+  return { tools: captured, maxWriteCalls: 4, maxHighCalls: SHARED_MCP_MAX_HIGH_CALLS, guard, maxCalls: 16, maxResultChars: 32_768, context: { installationId: installation.installationId, senderId } };
 }
 
 export interface SharedMcpRun {
@@ -128,33 +164,17 @@ export async function prepareSharedMcpRun(input: {
   /** Where the confirmation prompt goes and who may answer it. */
   conversation: { connectionId: string; conversationId: string; senderDisplayName: string; inboundTransportEventId?: string | undefined };
   getInstallation: (installationId: string) => ConversationInstallation | null;
+  /** `tool.route` sink of the group-run trace (O4). */
+  onRoute?: ((line: McpRouteLine) => void) | undefined;
 }): Promise<SharedMcpRun | null> {
   const { dependency, paths, installation, entries } = input;
   if (entries.length === 0) return null;
-  const epoch = installation.bindingEpoch;
   const source = installation.shareSourceAccountId;
   const { principal, requester } = input.authority;
   if (requester.kind !== "channel_member") throw new Error("shared_mcp_requires_channel_member");
   const owner = principal.kind === "account" ? principal.accountId : principal.hostAccountId;
   const senderId = requester.sender.subjectId;
-  const captured = new Map(entries.map((entry) => [entry.serverId, new Map(entry.tools.map((tool) => [tool.name, tool.access] as const))]));
-  const fingerprints = new Map(entries.map((entry) => [entry.serverId, entry.fingerprint]));
-  const guard = (serverId: string, tool: string | null): boolean => {
-    const current = input.getInstallation(installation.installationId);
-    if (current === null || !current.enabled || current.state !== "active" || current.bindingEpoch !== epoch) return false;
-    if (current.groupShareMode !== "mcp" || current.shareSourceAccountId !== source) return false;
-    const entry = current.sharedMcp.find((item) => item.serverId === serverId);
-    const fingerprint = fingerprints.get(serverId);
-    if (entry === undefined || fingerprint === undefined || entry.fingerprint !== fingerprint) return false;
-    if (tool !== null && !entry.tools.some((item) => item.name === tool && item.access === captured.get(serverId)?.get(tool))) return false;
-    let config: McpServerConfig | undefined;
-    try {
-      config = readSettings(ownerPaths(dependency, paths, owner)).mcpServers.find((item) => item.serverId === serverId);
-    } catch {
-      return false;
-    }
-    return config !== undefined && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
-  };
+  const restrict = sharedMcpRestriction({ dependency, paths, installation, entries, owner, senderId, getInstallation: input.getInstallation });
   const context: SharedMcpRunContext = {
     installationId: installation.installationId, senderId, hostLabel: (source === null ? undefined : dependency.hostLabelFor?.(source) ?? undefined) ?? dependency.hostLabel ?? "Agent 宿主",
     ...input.conversation,
@@ -169,15 +189,9 @@ export async function prepareSharedMcpRun(input: {
       principalAccountId: owner,
       requesterSubjectId: senderId,
       serverIds: entries.map((entry) => entry.serverId),
-      restrict: {
-        tools: captured,
-        maxWriteCalls: 4,
-        maxHighCalls: SHARED_MCP_MAX_HIGH_CALLS,
-        guard,
-        maxCalls: 16,
-        maxResultChars: 32_768,
-        context: { installationId: installation.installationId, senderId },
-      },
+      restrict,
+      identity: "shared",
+      ...(input.onRoute === undefined ? {} : { onRoute: input.onRoute }),
     });
     if (lease === null) {
       release();

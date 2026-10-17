@@ -271,10 +271,11 @@ test("a write entry on a read-only server is invisible and refused; a read entry
   const stale = await restricted({ readOnly: false }, {}, ["get_quote", "submit_order"]);
   expect(await listedNames(stale.rpc, stale.grant.token)).toEqual(["quotes__get_quote"]);
   const called = await submit(stale.rpc, stale.grant.token);
-  expect(called.body.result).toEqual({ isError: true, content: [{ type: "text", text: "tool is write-tier; server mounted read-only" }] });
+  // R6-2: a shared tool above the confirmed level is refused as refused_level, with the words that send the member to their own identity.
+  expect(called.body.result).toEqual({ isError: true, content: [{ type: "text", text: "这个操作（quotes/submit_order）需要用你本人的身份执行：共享人只授权了只读。请在管理台「个人资源 → MCP」连接你自己的 quotes，或让群管理员向共享人申请写权限。" }] });
   expect(stale.asked).toEqual([]);
   expect(stale.toolCalls()).toEqual([]);
-  expect(stale.audit.at(-1)).toMatchObject({ tier: "write", outcome: "refused_read_only" });
+  expect(stale.audit.at(-1)).toMatchObject({ tier: "write", outcome: "refused_level" });
   // A write entry for a tool that is read-tier is not callable as a write.
   const wrong = await restricted({ readOnly: false }, {}, [["get_quote", "write"]]);
   expect(await listedNames(wrong.rpc, wrong.grant.token)).toEqual([]);
@@ -404,7 +405,8 @@ test("a write entry whose upstream became high risk is invisible and refused wit
   expect(await listedNames(env.rpc, env.grant.token)).toEqual(["quotes__submit_order"]);
   const called = await env.rpc(env.grant.token, "tools/call", { name: "quotes__wipe_all", arguments: {} });
   expect(called.body.result.isError).toBe(true);
-  expect(called.body.result.content[0].text).toBe("tool risk level no longer matches what was shared");
+  expect(called.body.result.content[0].text).toContain("需要用你本人的身份执行");
+  expect(called.body.result.content[0].text).toContain("没有授权高风险级别");
   expect(env.audit.at(-1)).toMatchObject({ level: "high", outcome: "refused_level" });
   expect(env.asked).toEqual([]);
   expect(env.toolCalls().some((call) => call.tool === "wipe_all")).toBe(false);
@@ -424,4 +426,73 @@ test("audit lines carry principal and requester of the grant, and the grant expo
   expect(mount.grantBudget(grant.grantId)).toEqual({ write_calls: 1, high_calls: 0, total_calls: 2 });
   await mount.revokeGrant(grant.grantId);
   expect(mount.grantBudget(grant.grantId)).toBeNull();
+});
+
+// ---- R6-2: one grant, two identities ----
+test("a layered grant serves the member's own servers and the group's shared ones under their own scope, restriction, budget and confirmation", async () => {
+  const upstream = startMockMcpServer();
+  cleanup.push(() => upstream.stop());
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-mcp-layers-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = CredentialStore.open(resolvePaths(dir).credentialsFile);
+  store.putMcpCredential("own", { kind: "bearer", accessToken: upstream.accessToken });
+  store.putMcpCredential("shared", { kind: "bearer", accessToken: upstream.accessToken });
+  const configs = new Map<string, McpServerConfig>([
+    ["member:own", config(upstream, { serverId: "own", readOnly: false })],
+    ["source:shared", config(upstream, { serverId: "shared", readOnly: false })],
+    ["source:own", config(upstream, { serverId: "own", readOnly: false })],
+  ]);
+  const audit: McpAuditLine[] = [];
+  const baseAsked: string[] = [];
+  const layerAsked: string[] = [];
+  const mount = await startMcpMountServer({
+    resolveServer: (id, scope) => configs.get(`${scope}:${id}`) ?? null,
+    createClient: (c) => createMcpClient(store, c),
+    confirmation: { request: async (input) => { baseAsked.push(`${input.serverId}/${input.tool}`); return "approved"; } },
+    audit: (line) => void audit.push(line),
+  });
+  cleanup.push(() => mount.close());
+  const routes: Array<Record<string, unknown>> = [];
+  const grant = mount.issueGrant({
+    runRef: "run-l", correlationId: "corr-1", scope: "member", principalAccountId: "member-acct", requesterSubjectId: "staff-1", serverIds: ["own"], identity: "self",
+    onRoute: (line) => void routes.push({ ...line }),
+    layers: [{
+      // "own" is also shared: the member's own copy wins, the shared one is not served.
+      serverIds: ["shared", "own"], scope: "source", principalAccountId: "source-acct",
+      restrict: { tools: new Map([["shared", new Map<string, "read" | "write" | "high">([["get_quote", "read"], ["submit_order", "write"]])], ["own", new Map<string, "read" | "write" | "high">([["get_quote", "read"]])]]), maxWriteCalls: 1, maxCalls: 2, context: { installationId: "inst-1", senderId: "staff-1" } },
+      confirmation: { request: async (input) => { layerAsked.push(`${input.serverId}/${input.tool}`); return "approved"; } },
+    }],
+  });
+  const rpc = async (method: string, params: unknown = {}) => {
+    const response = await fetch(mount.url, { method: "POST", headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return (await response.json() as { result: any }).result;
+  };
+  const call = async (name: string) => (await rpc("tools/call", { name, arguments: { symbol: "AAPL" } }));
+  const names = ((await rpc("tools/list")).tools as Array<{ name: string; description: string }>).map((tool) => tool.name).sort();
+  // own: everything its writable server offers; shared: only what the share lists (get_quote read, submit_order write)
+  expect(names).toEqual(["own__broken", "own__get_quote", "own__submit_order", "shared__get_quote", "shared__submit_order"]);
+  // The member's own write waits on the base confirmation; the shared write on the layer's, each under its own identity.
+  expect((await call("own__submit_order")).isError).toBeUndefined();
+  expect((await call("shared__submit_order")).isError).toBeUndefined();
+  expect(baseAsked).toEqual(["own/submit_order"]);
+  expect(layerAsked).toEqual(["shared/submit_order"]);
+  // The layer's budget is its own: one write allowed, the second is refused; the member's own calls are not counted against it.
+  expect((await call("shared__submit_order")).content[0].text).toBe("write call budget exhausted for this run");
+  expect((await call("own__submit_order")).isError).toBeUndefined();
+  expect((await call("shared__get_quote")).content[0].text).toBe("quote AAPL 123.45");
+  expect((await call("shared__get_quote")).content[0].text).toBe("tool call budget exhausted for this run");
+  expect(mount.grantBudget(grant.grantId)).toEqual({ write_calls: 3, high_calls: 0, total_calls: 4 });
+  // Audit lines carry the layer's principal and the one requester; routing facts say which identity served each call.
+  expect(audit.filter((line) => line.serverId === "shared").every((line) => line.principalAccountId === "source-acct" && line.requesterSubjectId === "staff-1" && line.installationId === "inst-1")).toBe(true);
+  expect(audit.filter((line) => line.serverId === "own").every((line) => line.principalAccountId === "member-acct" && line.requesterSubjectId === "staff-1" && line.installationId === undefined)).toBe(true);
+  expect(routes.map((line) => [line.server, line.tool, line.identity, line.reason, line.outcome])).toEqual([
+    ["own", "submit_order", "self", "self_own_server", "ok"],
+    ["shared", "submit_order", "shared", "shared_confirmed", "ok"],
+    ["shared", "submit_order", "shared", "budget", "budget_exceeded"],
+    ["own", "submit_order", "self", "self_own_server", "ok"],
+    ["shared", "get_quote", "shared", "read_default", "ok"],
+    ["shared", "get_quote", "shared", "budget", "budget_exceeded"],
+  ]);
+  expect(routes.every((line) => line.requesterSubjectId === "staff-1")).toBe(true);
+  expect(routes.filter((line) => line.identity === "shared").every((line) => line.principalAccountId === "source-acct")).toBe(true);
 });

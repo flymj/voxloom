@@ -95,6 +95,7 @@ import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { provisionDingTalkAccount } from "../accounts/dingtalk-provisioning.ts";
+import { createPersonalSharedMcp } from "../accounts/personal-tools/shared-mcp-layer.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
@@ -931,6 +932,22 @@ export async function startAdminConsole(options: {
             return { installationId: installation.installationId, hostAccountId: intake.hostAccountId, bindingEpoch: installation.bindingEpoch };
           },
         },
+        // R6-2: the group's shared MCP servers inside a member's own run. A platform installation is read from this registry, an
+        // account worker's from its tenant registry (read-only: there the layer is clamped to reads).
+        sharedMcp: createPersonalSharedMcp({
+          paths: options.paths, host: mcpMount,
+          installation: (hostAccountId, installationId) => {
+            if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId);
+            const file = tenantRegistryFile(options.paths, hostAccountId);
+            const tenant = file === null ? null : Registry.openReadOnly(file);
+            try { return tenant?.getInstallation(installationId) ?? null; } finally { tenant?.close(); }
+          },
+          hourly: {
+            count: (installationId, sinceMs, level) => registry.countSharedMcpWrites(installationId, { outcome: "approved", since: sinceMs, level }),
+            record: (installationId, detail) => registry.recordSharedMcpWrite(installationId, detail),
+          },
+          accountLabel: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
+        }),
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
         ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
@@ -1111,7 +1128,8 @@ export async function startAdminConsole(options: {
       // The skill upload route is the one multipart route; everything else keeps the small JSON cap (see below).
       maxRequestBodySize: SKILL_UPLOAD_BODY_LIMIT,
       fetch: async (request, bunServer) => {
-        const peer = bunServer.requestIP(request)?.address;
+        // Informational only (login-link used_ip); test doubles may not implement requestIP.
+        const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
         if (!isSkillLibraryUploadRequest(request) && request.body !== null) {
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > MAX_BODY_BYTES)) {

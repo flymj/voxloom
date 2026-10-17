@@ -28,6 +28,10 @@ export const mcpRunGrantSchema = z.object({
     tools: z.array(z.object({ name: z.string().regex(/^[A-Za-z0-9_.:-]{1,100}$/), tier: z.enum(["read", "write"]), level: z.enum(["read", "write", "high"]).optional(), reason: z.enum(["destructive", "external_send"]).optional() }).strict()).max(MCP_INSTRUCTION_TOOLS_PER_SERVER).optional(),
     /** Visible tools beyond `tools`. */
     more: z.number().int().min(0).max(100_000).optional(),
+    /** R6-2: on a grant that mixes the member's own servers with the group's shared ones, whose identity this server runs under. */
+    identity: z.enum(["self", "shared"]).optional(),
+    /** How the group names the share source (only for `identity: "shared"`). */
+    source: z.string().max(100).optional(),
   }).strict()).min(1).max(17)
     .refine(servers => servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).length <= 16)
     .refine(servers => new Set(servers.map(server => server.serverId)).size === servers.length),
@@ -58,7 +62,11 @@ function toolGroups(serverId: string, tools: NonNullable<McpRunGrant["servers"][
 /** The instruction paragraph for a run with mounted MCP servers (host text; server labels are operator-configured). */
 export function mcpMountInstruction(grant: McpRunGrant): string {
   const lines = grant.servers.flatMap(server => {
-    const head = `- ${server.serverId}（${server.label}）：${server.readOnly ? "只读服务" : "可写服务"}`;
+    // R6-2: on a grant that mixes the member's own servers with the group's shared ones, say which copy is which.
+    const whose = server.identity === "self" ? `${server.serverId}（你本人）`
+      : server.identity === "shared" ? `${server.serverId}（共享自 ${server.source ?? "群共享人"}${server.readOnly ? "，只读" : ""}）` : `${server.serverId}`;
+    const head = server.identity === undefined ? `- ${server.serverId}（${server.label}）：${server.readOnly ? "只读服务" : "可写服务"}`
+      : `- ${whose}：${server.label}，${server.readOnly ? "只读服务" : "可写服务"}`;
     if (server.tools === undefined) return [head, "  工具清单暂时无法获取，以本次运行实际可见的工具为准。"];
     const grouped = toolGroups(server.serverId, server.tools);
     // Truncation cuts the tail (high-risk tools come last, then write), so the remainder count closes the last non-empty group.
@@ -81,6 +89,10 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
       ? ["基础网页访问：请使用当前工具清单中包含 voxloom-web__web_search 和 voxloom-web__web_fetch 的完整工具名，不调用没有该服务标记的同名 Runtime 内置工具。"] : []),
     "写操作工具（下单、修改、撤销等）在执行前会暂停，等用户在钉钉回复「确认 <码>」；用户可能拒绝，也可能超时未确认，此时调用会失败，不要重试或换用其它途径绕过确认。",
     "高风险工具（破坏性或对外发送）同样会暂停，且每次调用都要单独确认，没有「本次都同意」。",
+    ...(grant.servers.some(server => server.identity === "shared") ? [
+      "标「共享自 …」的服务是群共享人授权的，用共享人的身份访问，只限共享人已确认的工具；标「你本人」的服务用你本人的身份。同一服务既有共享的又有你本人的时，写操作只用「你本人」的那一份；",
+      "共享的那一份拒绝了写操作，就如实告诉用户：需要在管理台「个人资源 → MCP」连接他自己的服务，或请群管理员向共享人申请写权限。",
+    ] : []),
     "被拒绝或被隐藏的工具无法调用；不要尝试调用未列出的工具。",
     "只使用这些工具访问对应服务，不要自行调用其网络接口或用凭据直连。",
   ].join("\n");

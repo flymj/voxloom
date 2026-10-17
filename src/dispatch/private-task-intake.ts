@@ -38,6 +38,8 @@ export interface ChannelSenderContext {
   /** Routing readiness only; execution still rechecks all current grants. */
   personalExecution: boolean;
   services?: Array<{ provider: "a1" | "dws" | "github"; connection: string; capabilities: string[] }> | undefined;
+  /** R6-2: `senderCanRunAsSelf` answer, host-computed; absent in older stubs (then `bound` decides). */
+  selfRoute?: "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | undefined;
 }
 
 export interface PrivateTaskIntakePort {

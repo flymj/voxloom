@@ -54,6 +54,16 @@ export function sharedMcpFingerprint(config: FingerprintConfig): string {
 }
 
 /**
+ * The upstream a server points at, without its local id: URL, auth kind and the header name sets (no values). Two configs with the same
+ * endpoint fingerprint are the same service reached under possibly different local names (R6-2: a member's own copy of a shared server).
+ */
+export function sharedMcpEndpointFingerprint(config: FingerprintConfig): string {
+  const secret = [...(config.secretHeaderNames ?? [])].map((name) => name.toLowerCase()).sort();
+  const plain = Object.keys(config.headers ?? {}).map((name) => name.toLowerCase()).sort();
+  return createHash("sha256").update(`${config.url}\0${config.auth.kind}\0secret:${secret.join(",")}\0plain:${plain.join(",")}`).digest("hex").slice(0, 16);
+}
+
+/**
  * What a future grant (G2 design 2.5 `bindings.fingerprints`) records about an MCP server: the fingerprint and the
  * identity facts behind it (auth kind and secret header names, no values). No behaviour depends on it yet.
  */

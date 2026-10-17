@@ -14,7 +14,7 @@ import type { McpMountHost } from "../src/mcp/mount-host.ts";
 import type { McpGrantRestriction } from "../src/mcp/mount-server.ts";
 import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
 import { createSharedMcpConfirmationRouter } from "../src/dispatch/shared-mcp-confirm.ts";
-import { sharedToolsSummary, staleSharedServerIds, validSharedEntries } from "../src/dispatch/shared-mcp-run.ts";
+import { staleSharedServerIds, validSharedEntries } from "../src/dispatch/shared-mcp-run.ts";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
 
@@ -28,7 +28,7 @@ const server = (patch: Partial<McpServerConfig> = {}) => ({
 const SOURCE = "11111111-1111-4111-8111-111111111111";
 const GRANT = { url: "http://127.0.0.1:4242/mcp", token: "T".repeat(43), servers: [{ serverId: "crm", label: "CRM", readOnly: true, tools: [{ name: "lookup", tier: "read" as const }] }] };
 
-function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; intent?: string; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server>; onStale?: (installation: unknown, serverIds: string[]) => void } = {}) {
+function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned?: boolean; web?: boolean; staleFingerprint?: boolean; prepareThrows?: boolean; bound?: boolean; mode?: "none" | "mcp" | "account"; source?: string | null; localAccountId?: string; sourceConfig?: ReturnType<typeof server>; onStale?: (installation: unknown, serverIds: string[]) => void } = {}) {
   const f = makeDispatchFixture();
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-shared-mcp-")));
   roots.push(root);
@@ -47,7 +47,6 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
     conversationType: kind === "direct" ? "1" : "2", conversationId: "conv", msgId: "msg-1", senderStaffId: "staff-1", senderId: "open-1",
     senderCorpId: "corp-1", senderNick: "Somebody", msgtype: "text", text: { content: "查一下客户" }, isInAtList: options.mentioned !== false,
   }), 1, connection).event;
-  Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: options.intent ?? "public_read" }) });
   const prepares: Array<{ runRef: string; serverIds: readonly string[]; ownerAccountId: string; restrict?: McpGrantRestriction | undefined; confirmation?: unknown }> = [];
   let closes = 0;
   const host = {
@@ -74,8 +73,8 @@ function setup(options: { kind?: "group" | "direct"; shared?: boolean; mentioned
   return { f, paths, installation, event, prepares, closes: () => closes, dispatcher, intents, traceOf, traces };
 }
 
-test.each([false, true])("a public-read group request mounts the shared grant read-only with configured web access (bound sender=%s)", async bound => {
-  const h = setup({ bound, web: true });
+test("an open sender's group request mounts the shared grant under the share's confirmed levels, with configured web access", async () => {
+  const h = setup({ bound: false, web: true });
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   expect(h.prepares).toHaveLength(1);
@@ -157,8 +156,8 @@ test("no shared grant is prepared for a paused installation", async () => {
   expect(h.f.runtime.calls.every(call => call.externalMcp === undefined)).toBe(true);
 });
 
-test("a personal operation is not mounted", async () => {
-  const h = setup({ intent: "personal_operation" });
+test("a registered sender runs as themselves: the group's shared grant is not mounted by the dispatcher (the task mounts its own layer)", async () => {
+  const h = setup({ bound: true });
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   expect(h.prepares).toEqual([]);
@@ -238,7 +237,7 @@ test("a failing prepare runs normally without shared tools or forced web-off", a
   expect(h.closes()).toBe(0);
 });
 
-test("validSharedEntries keeps only active entries and sharedToolsSummary exposes names only", () => {
+test("validSharedEntries keeps only active entries", () => {
   const config = server();
   const bearer = server({ serverId: "keyed", auth: { kind: "bearer" } });
   const entry = (c: { serverId: string; url: string; auth: McpServerConfig["auth"] }, fingerprint = sharedMcpFingerprint(c)): InstallationSharedMcpServer => ({ serverId: c.serverId, tools: [{ name: "a", access: "read" }], fingerprint, confirmedAt: 1 });
@@ -246,8 +245,6 @@ test("validSharedEntries keeps only active entries and sharedToolsSummary expose
   const installation = { sharedMcp: [entry(config), entry(bearer), entry({ ...config, serverId: "gone" }), { ...entry(config), fingerprint: "stale" }] };
   expect(validSharedEntries(installation, parsed, id => id === "crm").map(e => e.serverId)).toEqual(["crm"]);
   expect(validSharedEntries(installation, parsed, () => true).map(e => e.serverId)).toEqual(["crm", "keyed"]);
-  expect(sharedToolsSummary([{ serverId: "crm", tools: [{ name: "lookup", access: "read" }, { name: "create", access: "write" }] }]))
-    .toEqual([{ server: "crm", tools: [{ name: "lookup", access: "read" }, { name: "create", access: "write" }] }]);
 });
 
 test("account and none modes never mount the shared grant", async () => {
@@ -296,14 +293,11 @@ test("in an account worker a source equal to the local account resolves to the p
   expect(h.prepares[0]!.ownerAccountId).toBe(PLATFORM_OWNER_ACCOUNT_ID);
 });
 
-for (const bound of [false, true]) for (const intent of ["public_read", "shared_operation", "personal_operation", "unavailable"]) {
-  test(`account-shared group always delegates to owner (bound=${bound}, classifier=${intent})`, async () => {
-    const h = setup({ bound, intent, mode: "account", source: SOURCE, web: true });
-    let classified = false;
-    Object.assign(h.f.runtime, { completePrompt: async () => { classified = true; return JSON.stringify({ intent }); } });
+for (const bound of [false, true]) {
+  test(`account-shared group always delegates to owner, whoever the sender is (bound=${bound})`, async () => {
+    const h = setup({ bound, mode: "account", source: SOURCE, web: true });
     h.f.registry.acceptEvent(h.event);
     await h.dispatcher.tick();
-    expect(classified).toBe(false);
     expect(h.intents).toHaveLength(1);
     expect(h.intents[0]!.capabilitySource).toEqual({ accountId: SOURCE, pluginIds: ["a1"], bindingEpoch: h.installation.bindingEpoch });
     expect(h.prepares).toHaveLength(0);
@@ -352,11 +346,13 @@ test("a group run leaves an installation trace: one authority.resolved, the effe
   const steps = h.traceOf(inboxId);
   const kinds = steps.map(step => step.kind);
   expect(kinds.filter(kind => kind === "authority.resolved")).toHaveLength(1);
-  expect(kinds).toEqual(expect.arrayContaining(["channel.ingress", "intent.classified", "run.prepared", "mcp.attached", "run.settled", "channel.delivered"]));
+  expect(kinds).toEqual(expect.arrayContaining(["channel.ingress", "route.decided", "run.prepared", "mcp.attached", "run.settled", "channel.delivered"]));
+  expect(kinds.indexOf("route.decided")).toBe(kinds.indexOf("channel.ingress") + 1);
+  expect(kinds).not.toContain("intent.classified");
   const by = (kind: string) => steps.find(step => step.kind === kind)!.detail as Record<string, any>;
   expect(by("channel.ingress")).toMatchObject({ provider: "dingtalk", conversation_kind: "group", subject_id: h.event.senderId, inbox_id: inboxId });
   expect(by("authority.resolved")).toMatchObject({ principal: { kind: "account", account_id: SOURCE }, requester: { kind: "channel_member", subject_id: h.event.senderId } });
-  expect(by("intent.classified")).toMatchObject({ intent: "public_read", shared_tools: 1, shared_skills: 0 });
+  expect(by("route.decided")).toEqual({ route: "shared_read", reason: "sender_open" });
   expect(by("run.prepared")).toMatchObject({ web_access: { effective: true, source: "installation" }, mcp_servers: ["crm"], knowloom_kbs: 0 });
   expect(by("mcp.attached")).toMatchObject({ count: 1 });
   expect(by("run.settled")).toMatchObject({ outcome: "completed" });
@@ -377,13 +373,14 @@ test("a run that throws leaves run.error with the code", async () => {
 });
 
 test("a message handed to the private-task path writes run.handoff with the intake id", async () => {
-  const h = setup({ intent: "personal_operation", bound: true });
+  const h = setup({ bound: true });
   h.f.registry.acceptEvent(h.event);
   await h.dispatcher.tick();
   expect(h.intents).toHaveLength(1);
   const inboxId = h.intents[0]!.inboxId!;
   const steps = h.traceOf(inboxId);
-  expect(steps.map(step => step.kind)).toEqual(expect.arrayContaining(["channel.ingress", "intent.classified", "run.handoff"]));
+  expect(steps.map(step => step.kind)).toEqual(expect.arrayContaining(["channel.ingress", "route.decided", "run.handoff"]));
+  expect(steps.find(step => step.kind === "route.decided")!.detail).toEqual({ route: "self_task", reason: "sender_registered" });
   expect(steps.find(step => step.kind === "run.handoff")!.detail).toMatchObject({ to: "private_task", intake_id: "intake-1", correlation_id: inboxId, outcome: "submitted" });
   expect(steps.some(step => step.kind === "authority.resolved")).toBe(false);
 });

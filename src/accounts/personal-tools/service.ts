@@ -103,6 +103,8 @@ import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type Ag
 import type { inProcess } from "@aerie/agent-core";
 import type { PersonalKnowledgeLease } from "../../knowledge/personal-knowledge.ts";
 import type { McpMountHost, McpMountLease } from "../../mcp/mount-host.ts";
+import type { PersonalSharedMcpLayer, PersonalSharedMcpPort } from "./shared-mcp-layer.ts";
+import { toolRouteStep } from "../../mcp/mount-server.ts";
 import type { McpConfirmationPort } from "../../mcp/mount-server.ts";
 import { McpApprovalError, McpApprovals, type McpApprovalView } from "./mcp-approvals.ts";
 
@@ -226,6 +228,8 @@ interface Tracked {
   knowledgeClosing?: Promise<void>;
   mcp?: McpMountLease;
   mcpClosing?: Promise<void>;
+  /** The group installation a DingTalk task came from (trusted coordinator); the shared MCP layer of a self run is read from it. */
+  installationRef: { installationId: string; hostAccountId: string } | null;
   /** Who the run acts as (principal) and who asked for it (requester); fixed at admission. */
   authority: RunAuthority;
   // `authority.delegation` (group-shared account run, from the stored envelope) gates MCP, knowledge, machines, self writes, schedules and agent_call off.
@@ -327,6 +331,11 @@ export interface PersonalToolsServiceOptions {
    * same SQLite file the grant API writes) apply only to a task from a platform group installation, whose current binding epoch
    * `bindingEpoch` reads. Absent: runs get no extra skills.
    */
+  /**
+   * R6-2: the group's shared MCP servers for a member's own run in that group (read by the share's confirmed level; writes ask the member
+   * privately). Absent: a self run mounts only the member's own servers.
+   */
+  sharedMcp?: PersonalSharedMcpPort;
   skillSharing?: { grants: Pick<GrantResolver, "forRun"> | null; bindingEpoch: (installationId: string) => number | null;
     /** Host-only ledger + live installation validation. Never derived from model input. */
     groupInstallation?: (request: PersonalTaskRequest) => GroupSkillInstallContext | null;
@@ -535,6 +544,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #resolveAgent: PersonalToolsServiceOptions["resolveAgent"];
   readonly #execution: PersonalExecutionWiring | null;
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
+  readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #runEventLog: RunEventLog;
   readonly #tracked = new Map<string, Tracked>();
   readonly #byClient = new Map<string, Tracked>();
@@ -618,6 +628,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
     this.#skillSharing = options.skillSharing;
+    this.#sharedMcp = options.sharedMcp;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
     this.#nativeCliMultiUser = options.nativeCliMultiUser === true;
     let dwsDriver: PersonalActionDriver | null = null;
@@ -1373,7 +1384,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#note(ids, "authority.resolved", `运行身份已确定 ${describeAuthority(authority)}`, authorityDetail(authority) as unknown as Record<string, unknown>);
     const tracked: Tracked = {
       target: target === "required" ? null : target,
-      authority, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
+      authority, installationRef: options?.installation ?? null, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: null, waitingForInput: false, question: null, result: null, finalBody: null, diagnosticReason: null, streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
@@ -1687,25 +1698,42 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       const selectedMcp = tracked.authority.delegation === null && request.agent.ownerAccountId === principalAccountId(tracked.authority)
         ? (input.mcpServers ?? []).filter(id => id !== WEB_ACCESS_SERVER_NAME) : [];
+      // R6-2: a group message that runs as the member also carries the group's shared MCP servers, under the share source's identity.
+      const shared = this.#sharedMcpLayer(tracked, request);
+      const ownCopies = (shared?.ownServerIds ?? []).filter(id => !selectedMcp.includes(id));
+      const ownIds = [...selectedMcp, ...ownCopies];
       const host = this.#execution?.mcp;
       const basicWeb = input.webAccessEnabled === true && host?.supportsWebAccess === true;
-      if (!this.#rehearsal && (selectedMcp.length > 0 || basicWeb)) {
+      if (!this.#rehearsal && (ownIds.length > 0 || basicWeb || shared !== null)) {
         if (!host) throw new Error("personal_mcp_unavailable");
         try {
-          // Public web lookups do not mark the conversation as containing private MCP data.
-          if (selectedMcp.length > 0 && (request.source.provider === "dingtalk" || request.source.provider === "workbench")) {
+          // Public web lookups and the group's shared reads do not mark the conversation as containing private MCP data; the member's own servers do.
+          if (ownIds.length > 0 && (request.source.provider === "dingtalk" || request.source.provider === "workbench")) {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
             this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId);
           }
           const requesterSubject = requesterDetail(tracked.authority.requester).subject_id ?? requesterAccountId(tracked.authority) ?? undefined;
           const lease = await host.prepare({ runRef: tracked.requestId, correlationId: tracked.correlationId,
             principalAccountId: principalAccountId(tracked.authority), requesterSubjectId: requesterSubject,
-            serverIds: [...new Set([...selectedMcp, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
-            confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority) });
+            serverIds: [...new Set([...ownIds, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
+            confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority),
+            ...(shared === null ? {} : {
+              layers: [{ ownerAccountId: shared.ownerAccountId, principalAccountId: shared.principalAccountId, serverIds: shared.serverIds, restrict: shared.restrict,
+                sourceLabel: shared.sourceLabel, confirmation: this.#sharedConfirmation(shared) }],
+              onRoute: line => {
+                if (line.server === WEB_ACCESS_SERVER_NAME) return;
+                const step = toolRouteStep(line);
+                this.#note(tracked, "tool.route", step.title, step.detail, step.level);
+              },
+            }) });
           if (lease !== null) tracked.mcp = lease;
+          if (shared !== null && lease?.skippedShared !== undefined && lease.skippedShared.length > 0) {
+            this.#note(tracked, "mcp.shared_skipped", "同名的共享服务未挂载，使用你本人的服务", { servers: lease.skippedShared }, "info");
+          }
         } catch { throw new Error("personal_mcp_unavailable"); }
         if (tracked.retired || this.#revoked(tracked)) { await this.#closeScoped(tracked); return null; }
-        if (tracked.mcp) this.#note(tracked, "mcp.attached", "已接入本次任务获准的 MCP 服务", { count: tracked.mcp.grant.servers.length, write_enabled: tracked.mcp.grant.servers.some(server => !server.readOnly) });
+        if (tracked.mcp) this.#note(tracked, "mcp.attached", "已接入本次任务获准的 MCP 服务", { count: tracked.mcp.grant.servers.length, write_enabled: tracked.mcp.grant.servers.some(server => !server.readOnly),
+          ...(shared === null ? {} : { shared_servers: tracked.mcp.grant.servers.filter(server => server.identity === "shared").map(server => server.serverId) }) });
       }
       this.#note(tracked, "run.dispatch", "向执行服务派发运行", { max_wall_seconds: tracked.maxWallSeconds, capabilities: input.requestedCapabilities, model: input.modelId, ...(tracked.sessionKey === null ? {} : { private_session: true }) });
       const nativeBridge = this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null;
@@ -2734,8 +2762,40 @@ export class PersonalToolsService implements PersonalHttpService {
     return guarded(() => this.#view(userId, taskId));
   }
 
+  /** The group's shared MCP layer for a member's own DingTalk run; null for any other task (delegated, direct, no installation, nothing shared). */
+  #sharedMcpLayer(tracked: Tracked, request: PersonalAdmittedRequest): PersonalSharedMcpLayer | null {
+    const port = this.#sharedMcp;
+    const ref = tracked.installationRef;
+    if (port === undefined || ref === null || tracked.authority.delegation !== null || request.source.provider !== "dingtalk") return null;
+    const requester = tracked.authority.requester;
+    if (requester.kind !== "channel_member") return null;
+    try {
+      return port.forRun({ installation: ref, senderAccountId: principalAccountId(tracked.authority), senderSubjectId: requester.sender.subjectId });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Held write/high calls on the shared servers: the member confirms privately (the same 「确认 CODE」 reply as for their own servers), the
+   * hourly limit of the installation applies, and every step is audited like the in-group router does.
+   */
+  #sharedConfirmation(layer: PersonalSharedMcpLayer): McpConfirmationPort {
+    return { request: async input => {
+      const level = input.level === "high" ? "high" : "write";
+      const tracked = this.#tracked.get(input.runRef);
+      const senderId = tracked === undefined ? "" : (tracked.authority.requester.kind === "channel_member" ? tracked.authority.requester.sender.subjectId : "");
+      const base = { senderId, serverId: input.serverId, tool: input.tool, inboxId: input.runRef, argsSummary: input.argsSummary, level } as const;
+      if (layer.hourlyLimitReached(level)) { layer.audit({ ...base, outcome: "hourly_limit" }); return "rejected"; }
+      layer.audit({ ...base, outcome: "requested" });
+      const outcome = await this.#confirmMcpTool(input, layer.sourceLabel);
+      layer.audit({ ...base, outcome });
+      return outcome;
+    } };
+  }
+
   /** A held write-tier MCP call: ask the requester, wait for the answer, and never default to yes. */
-  async #confirmMcpTool(input: Parameters<McpConfirmationPort["request"]>[0]): Promise<"approved" | "rejected" | "expired"> {
+  async #confirmMcpTool(input: Parameters<McpConfirmationPort["request"]>[0], via?: string): Promise<"approved" | "rejected" | "expired"> {
     const tracked = this.#tracked.get(input.runRef);
     if (!tracked || tracked.final !== null || tracked.retired || this.#revoked(tracked)) return "expired";
     let agentName = "Agent";
@@ -2744,6 +2804,8 @@ export class PersonalToolsService implements PersonalHttpService {
       const definition = this.#execution === null ? null : loadTenantAgentDefinition(this.#execution.paths, request.agent);
       if (definition !== null) agentName = definition.displayName;
     } catch { /* the generic name is enough */ }
+    // A shared tool runs under the sharer's identity: the confirmation names it, so the member knows whose account the write uses.
+    if (via !== undefined) agentName = `${agentName}（使用群共享的「${via}」身份）`;
     const { view, settled } = this.#mcpApprovals.create({
       userId: this.#requesterUserId(tracked), requestId: tracked.requestId, agentName, serverId: input.serverId, tool: input.tool, argsSummary: input.argsSummary,
       level: input.level, reason: input.reason,

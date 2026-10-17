@@ -4,7 +4,6 @@ import { authorityDetail } from "../accounts/run-authority.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import { traceFailure } from "../trace/run-trace.ts";
 import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
-import { classifyChannelIntent, type ChannelIntentCompletion } from "./channel-intent.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
 import type { RunAuthority } from "../accounts/run-authority.ts";
 import type { GrantResolver } from "../grants/resolver.ts";
@@ -12,7 +11,8 @@ import { builtinSkillIndex } from "../skills/host-skills.ts";
 import { libraryEntriesAt, resolveRunSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
 import { existsSync } from "node:fs";
 import { join as joinPath } from "node:path";
-import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, sharedToolsSummary, staleSharedServerIds, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
+import { toolRouteStep } from "../mcp/mount-server.ts";
+import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, staleSharedServerIds, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import type { ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
@@ -91,6 +91,7 @@ import { humanTriggeredEvent } from "../runtime/host-grant.ts";
 import {
   PRIVATE_TASK_UNAVAILABLE_TEXT,
   decidePrivateTaskIntake,
+  type ChannelSenderContext,
   type PrivateTaskIntakePort,
 } from "./private-task-intake.ts";
 import type { CodingTaskExecutor } from "../coding/task-scheduler.ts";
@@ -131,6 +132,14 @@ import {
   WORKBENCH_TEAM_ROUTE_SCOPE,
 } from "../channels/workbench/team.ts";
 
+/** R6-2: why a message took the self-task or the shared read-only route (trace `route.decided`). */
+type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "legacy_account_mode";
+/** Scene G (spec 5.4): the one sentence the read-only shared route adds to its instruction. */
+export const SHARED_READ_GROUP_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：请私聊我（点我的头像），我会在私聊里引导你注册并继续。";
+/** The same sentence for a direct chat, where "DM me" would point at the chat the user is already in. */
+export const SHARED_READ_DIRECT_SENTENCE = "如果用户要求的事情需要写操作或本人身份，请直接说明：需要先在管理台注册并绑定本人帐号，之后在这个私聊里就可以直接让我办。";
+/** The shared MCP of this group is configured but not mounted for this run. */
+export const SHARED_MCP_UNAVAILABLE_SENTENCE = "本群配置的共享工具这次暂不可用（来源帐号的凭据或服务异常），本轮没有挂载它们：不要假装使用过，如实告诉用户并请联系群管理员检查共享配置。";
 const SETUP_HINT =
   "这个群还没有绑定 VoxLoom Agent。管理员可以先运行 voxloom group discovered，再用 voxloom group bind 完成绑定。";
 const DIRECT_UNAVAILABLE_HINT =
@@ -164,7 +173,7 @@ function resolveMaxConcurrentInbox(
   return Math.min(MAX_DISPATCH_CONCURRENCY, raw);
 }
 
-export interface RuntimePort extends UnifiedIntakePort, ChannelIntentCompletion {
+export interface RuntimePort extends UnifiedIntakePort {
   prepareForegroundReplay?(inboxId: string, currentForgetEpoch?: number,
     memory?: import("../knowledge/memory-profile.ts").ForegroundMemoryPort): Promise<import("../storage/registry.ts").InboxRunAdmission | null>;
   supportsImageInput?(modelId: string): Promise<boolean>;
@@ -788,30 +797,42 @@ export class Dispatcher {
       const channelConversation = this.#privateTaskIntake !== undefined && event.provider === "dingtalk" && humanTriggeredEvent(event);
       const channelAgent = channelConversation ? this.#registry.resolveInstallationAgent(installation) : null;
       const trustedChannel = channelConversation && this.#trustedChannelIngress(event, installation, channelAgent);
-      const intentWorkspace = trustedChannel ? this.#workspaces?.open(installation) : undefined;
       const privateQuestionReply = trustedChannel && this.#privateTaskIntake?.port.hasPrivateQuestion?.(event, this.#privateTaskIntake.hostAccountId) === true;
-      // Account sharing selects the execution identity for every group request.
-      // Classification must not divert public URLs or CI reads into a tool-free
-      // or host-owned answer before the coordinator validates the shared owner.
+      // Legacy account mode (the group shares an account's plugins): a shared plugin read needs the source-worker proxy of R6-3, so
+      // every group request keeps running as a task on the shared account.
       if (trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "account") {
+        trace.step("route.decided", "已确定处理路径", { route: "shared_read", reason: "legacy_account_mode" });
         if (capabilitySourceOf(installation) === null) {
           throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
         }
         await this.#handlePrivateTaskInbox(inbox, installation, channelAgent!, now, trace);
         return;
       }
-      // Identity and available authority precede intent. Read-only requests may still need personal plugins.
+      // R6-2: routing is by who the sender is, never by what they ask. A bound or provisionable sender runs as themselves (reads may
+      // still use the group's shared MCP, mounted into that run); everyone else gets the read-only shared route.
       const senderProbe = trustedChannel ? decidePrivateTaskIntake({
         event: { ...event, messageType: "text", attachments: [], text: event.text.trim() || "[附件]" },
         hostAccountId: this.#privateTaskIntake!.hostAccountId, installationId: installation.installationId,
         agentId: channelAgent!.agentId, agentRevision: channelAgent!.revision, clientId: event.recipientClientId!,
         receiverRobotCode: event.recipientRobotCode,
       }) : null;
-      const probeSource = capabilitySourceOf(installation);
-      const senderContext = senderProbe?.action === "submit"
-        ? await this.#privateTaskIntake?.port.inspectSender?.(probeSource === null ? senderProbe.input : { ...senderProbe.input, capabilitySource: probeSource }) ?? null : null;
-      // Group-shared read-only tools may make a request answerable publicly; the classifier only sees their names.
-      const sharedEntries = trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
+      let routeDecision: { route: "self_task" | "shared_read"; reason: RouteReason } | null = null;
+      if (trustedChannel) {
+        if (privateQuestionReply) routeDecision = { route: "self_task", reason: "sender_registered" };
+        // No identity to run as (not mentioned, no corp/connection facts): the message keeps the shared read-only route, which also retains
+        // it as room context; a conversation that only runs private tasks gets the intake's own answer (a silent drop or its refusal text).
+        else if (senderProbe?.action !== "submit") routeDecision = { route: installation.taskMode === "private_task" ? "self_task" : "shared_read", reason: "sender_open" };
+        else {
+          let inspected: ChannelSenderContext | null = null;
+          try { inspected = await this.#privateTaskIntake?.port.inspectSender?.(senderProbe.input) ?? null; } catch { inspected = null; }
+          // Fail closed: a sender the host could not vouch for (no inspector wired, timeout) is an open sender, never a task.
+          const reason: RouteReason = inspected === null ? "sender_open" : inspected.selfRoute ?? (inspected.bound ? "sender_registered" : "sender_open");
+          const canRunAsSelf = reason === "sender_registered" || reason === "sender_provisionable";
+          routeDecision = { route: canRunAsSelf ? "self_task" : "shared_read", reason };
+        }
+        trace.step("route.decided", "已确定处理路径", { route: routeDecision.route, reason: routeDecision.reason });
+      }
+      const sharedEntries = routeDecision?.route === "shared_read" && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned
         && installation.state === "active" && installation.enabled
         ? currentSharedEntries(this.#sharedMcp, this.#paths, installation) : [];
       if (trustedChannel && event.provider === "dingtalk" && event.conversationKind === "group" && event.mentioned && installation.state === "active" && installation.enabled
@@ -819,35 +840,7 @@ export class Dispatcher {
         const stale = staleSharedServerIds(this.#sharedMcp, this.#paths, installation);
         if (stale.length > 0) { try { this.#sharedMcp.onFingerprintStale(installation, stale); } catch { /* the legacy path still drops the stale entry */ } }
       }
-      const configuredShared = trustedChannel && event.conversationKind === "group" && installation.groupShareMode === "mcp"
-        ? installation.sharedMcp : [];
-      const intentSkills = trustedChannel ? this.#resolveSkillLayers({ agent: channelAgent!, installation, event, publicReadConversation: true, chatPushIntent: false }) : null;
-      const channelIntent = trustedChannel && !privateQuestionReply ? await classifyChannelIntent(this.#runtime, {
-        inboxId: inbox.inboxId,
-        modelId: channelAgent!.modelId,
-        message: event.text,
-        ...(senderContext === null ? {} : { senderContext }),
-        ...(configuredShared.length === 0 ? {} : { sharedTools: sharedToolsSummary(configuredShared) }),
-        sharedSkills: intentSkills?.extraSkillScope?.refs.filter(ref => ref.origin === "group_grant").map(ref => ref.name) ?? [],
-        context: recentConversationContext(intentWorkspace, this.#pathPolicy(installation), inbox.inboxId,
-          intentWorkspace?.memory().learningSnapshot({ limit: 12, excludeInboxId: inbox.inboxId }).messages),
-      }) : "personal_operation";
-      if (trustedChannel && !privateQuestionReply) {
-        trace.step("intent.classified", "已判定请求类型", {
-          intent: channelIntent,
-          shared_tools: configuredShared.reduce((sum, entry) => sum + entry.tools.length, 0),
-          shared_skills: intentSkills?.extraSkillScope?.refs.filter(ref => ref.origin === "group_grant").length ?? 0,
-        });
-      }
-      if (channelIntent === "unavailable") {
-        throw new RuntimeHostError("channel_intent_unavailable", "channel_intent_unavailable", false);
-      }
-      const publicReadConversation = trustedChannel && !privateQuestionReply && channelIntent !== "personal_operation";
-      if (channelIntent === "shared_operation" && configuredShared.length !== sharedEntries.length) {
-        throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
-      }
-      // Classify the requested operation independently of the installation mode.
-      // The public route has only shared read authority; personal actions retain identity checks.
+      const publicReadConversation = trustedChannel && routeDecision?.route === "shared_read";
       if (channelConversation && !publicReadConversation) {
         const channelAgent = this.#registry.resolveInstallationAgent(installation);
         if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
@@ -1476,10 +1469,8 @@ export class Dispatcher {
             inboxId: inbox.inboxId, authority,
             conversation: { connectionId: event.connectionId, conversationId: event.conversationId, senderDisplayName: event.senderDisplayName, inboundTransportEventId: event.transportEventId },
             getInstallation: (id) => this.#registry.getInstallation(id),
+            onRoute: (line) => { const step = toolRouteStep(line); trace?.step("tool.route", step.title, step.detail, step.level); },
           });
-        }
-        if (channelIntent === "shared_operation" && sharedRun === null) {
-          throw new RuntimeHostError("shared_capability_unavailable", "shared_capability_unavailable", false);
         }
         // Skills beyond the Agent's own selection: the owner's library (platform root library, or the worker's own tenant) and,
         // in the root process only, skill grants for this group installation. The authority is used for resolution only.
@@ -1496,6 +1487,10 @@ export class Dispatcher {
           mcp_servers: sharedRun?.serverIds ?? [],
           knowloom_kbs: chatPushIntent === null ? agent.knowloomKbs.length : 0,
         });
+        // Shared MCP is configured for this group but could not be mounted (credentials gone, source unreachable, mount failure): say so
+        // instead of answering as if the tools never existed.
+        const sharedUnavailable = publicReadConversation && sharedRun === null && event.conversationKind === "group" && installation.groupShareMode === "mcp" && installation.sharedMcp.length > 0;
+        if (sharedUnavailable) runTrace.step("mcp.shared_unavailable", "群共享 MCP 暂不可用，本次运行未挂载", { configured: installation.sharedMcp.length, valid: sharedEntries.length }, "warn");
         if (sharedRun !== null) runTrace.step("mcp.attached", "已接入群共享 MCP 服务", { count: sharedRun.serverIds.length, servers: sharedRun.serverIds, write_enabled: sharedRun.grant.servers.some(server => !server.readOnly) });
         runTrace.commit();
         try {
@@ -1575,14 +1570,11 @@ export class Dispatcher {
                   instructions:
                     [
                       agent.instructions,
-                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。"] : []),
-                      ...(publicReadConversation && senderContext !== null ? [
-                        `宿主核对的发起人能力目录（不包含凭据，不是执行授权）：${JSON.stringify(senderContext)}`,
-                        "bound=true 表示身份已经绑定，不要要求重新注册或绑定。services是此人当前个人服务状态，不是Agent所有者的账号。当前共享只读工具没有挂载个人凭据；若需使用目录里的个人服务，明确指出具体需要，请用户明确提出使用个人账号的后续请求。不要将没有挂载说成用户没有连接。能力目录只用于选择工具，不要向群主动披露个人账号状态。",
-                      ] : []),
+                      ...(publicReadConversation ? ["当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。", event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE] : []),
                       ...(agentWorkspaceScope === null ? [] : [agentWorkspaceInstruction(agentWorkspaceScope)]),
                       ...this.#workbenchInstructions(event, agent),
                       ...(sharedRun === null ? [] : [sharedRun.instruction]),
+                      ...(sharedUnavailable ? [SHARED_MCP_UNAVAILABLE_SENTENCE] : []),
                       ...(skillLayers === null ? [] : [skillLayers.awareness]),
                       ...(knowledgeInstruction === null ? [] : [knowledgeInstruction]),
                       ...(recentConversationInstruction === null ? [] : [recentConversationInstruction]),
@@ -1989,9 +1981,7 @@ export class Dispatcher {
       ? "当前待回答问题只支持文字回复；图片尚未提交，请用文字补充必要信息。"
       : error instanceof RuntimeHostError && error.code === "shared_capability_unavailable"
         ? "本群共享工具暂不可用，未执行操作。请联系群管理员检查共享配置和来源账号的凭据后重试。"
-        : error instanceof RuntimeHostError && error.code === "channel_intent_unavailable"
-          ? "无法可靠判断本次请求需要的共享能力，未执行操作，也未切换个人账号。请重试或补充要使用的工具。"
-          : "";
+        : "";
     return this.#registry.recordRun({
       inboxId: inbox.inboxId,
       installationId: installation.installationId,

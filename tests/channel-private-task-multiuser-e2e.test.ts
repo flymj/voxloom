@@ -162,7 +162,10 @@ async function buildHarness() {
   service.setChannelPublisher(coordinator);
   const send = createChannelDeliverySend(dispatch.channel, undefined, undefined, id => registry.getConnection(id));
   const pumps = [PLATFORM_OWNER_ACCOUNT_ID, TENANT].map((host) => new PrivateTaskDeliveryPump({ ledger, hostAccountId: host, send, owner: `mu-pump-${host}` }));
-  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, get ingressIsolated() { return flags.ingress; } } });
+  // R6-2: the host vouches for the sender: a registered identity runs as itself, every other one gets the read-only shared run (no auto-provisioning here).
+  const inspectSender = (input: { sender: ChannelSender }) => known.has(identKey(input.sender))
+    ? { bound: true, personalExecution: true, selfRoute: "sender_registered" as const } : { bound: false, personalExecution: false, selfRoute: "provision_disabled" as const };
+  const dispatcher = new Dispatcher({ ...dispatch.dependencies, privateTaskIntake: { port: createLedgerIntakePort(ledger, inspectSender), hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, get ingressIsolated() { return flags.ingress; } } });
   let n = 0;
   const bindGroup = (conversationId: string, ag = agent) => {
     registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId, conversationKind: "group", displayName: conversationId, seenAt: 1 });
@@ -374,28 +377,27 @@ describe("multi-user acceptance (routing and logical isolation; executors share 
     expect(tenantNotices()).toBe(2);
   }, 240_000);
 
-  scenario("7. unbound colleague is parked with the binding notice; claimed only by the exact identity once bound and given an executor", async () => {
-    const tasks = h.allTasks().length;
+  scenario("7. an unbound colleague is not a task (the read-only shared run answers); once bound and given an executor their next message is their own task, and the same subject id from another corp stays open", async () => {
+    const tasks = h.allTasks().length, runs = h.dispatch.runtime.calls.length;
     h.say("C", "M-C1 hello"); h.say("C", "M-C1 hello", "other-corp");
-    await h.settle(() => rowsFor("g1").filter((r) => r.outcome === "pending_binding").length === 2);
-    expect(toUser("C").filter((t) => t.includes("30 分钟")).length).toBeGreaterThanOrEqual(2);
+    await h.settle(() => h.dispatch.runtime.calls.length === runs + 2);
+    expect(h.dispatch.runtime.calls.slice(runs).every((call) => call.requestedCapabilities?.join() === "read")).toBe(true);
+    expect(rowsFor("g1").filter((r) => r.sender.subjectId === "C")).toEqual([]);
     expect(h.allTasks().length).toBe(tasks);
-    const parked = (corp: string) => rowsFor("g1").find((r) => r.outcome === "pending_binding" && r.sender.subjectId === "C" && r.sender.corpId === corp)!;
-    const mine = parked("corp"), other = parked("other-corp");
-    // C binds (exact identity) and gets a dedicated executor: the next tick admits it for C.
+    // C binds (exact identity) and gets a dedicated executor: the next message is C's own task.
     h.user("C", C);
     await h.startExecutor(C);
-    await h.settle(() => h.intakes().find((r) => r.intakeId === mine.intakeId)?.outcome === "task");
-    const claimed = h.intakes().find((r) => r.intakeId === mine.intakeId)!;
-    expect(claimed).toMatchObject({ outcome: "task", userId: C });
-    await h.settle(async () => await h.status(C, claimed.requestId!) === "completed");
+    h.say("C", "M-C1 hello again");
+    await h.settle(() => h.tasksOf(C).length === 1);
+    const mine = h.tasksOf(C)[0]!;
+    await h.settle(async () => await h.status(C, mine) === "completed");
     expect(toUser("C").some((t) => t.includes("Done M-C1")) || toGroup().some((t) => t.includes("Done M-C1"))).toBe(true);
-    // D (same subject id, different corp) never claims or takes over C's parked request.
-    await h.quiet(8);
-    const stillOther = h.intakes().find((r) => r.intakeId === other.intakeId)!;
-    expect(stillOther.outcome).toBe("pending_binding");
-    expect(stillOther.userId).toBeNull();
-    expect(h.tasksOf(C)).toEqual([claimed.requestId!]);
+    // The same subject id from another corp is another identity: still open, still no task.
+    const runsAfter = h.dispatch.runtime.calls.length;
+    h.say("C", "M-C1 hello", "other-corp");
+    await h.settle(() => h.dispatch.runtime.calls.length === runsAfter + 1);
+    expect(rowsFor("g1").filter((r) => r.sender.subjectId === "C" && r.sender.corpId === "other-corp")).toEqual([]);
+    expect(h.tasksOf(C)).toEqual([mine]);
   }, 240_000);
 
   scenario("8. channelTaskUsers is irrelevant in bound_users mode; switching back to allowlist restores sender_not_allowed", async () => {

@@ -114,8 +114,10 @@ function taskFixture(options: { provider?: "dingtalk" | "feishu" } = {}) {
   const bound = fixture.bind("conv", "Task Agent", "Instruction", { conversationKind: "direct" });
   const installation = fixture.registry.setInstallationTaskMode(bound.installationId, "private_task", bound.revision);
   const base = { ...fixture.dependencies };
+  // R6-2: the sender must be vouched for by the host to run as themselves; these fixtures are about the intake plumbing, so the sender is registered.
+  const registered = (): { bound: true; personalExecution: true; selfRoute: "sender_registered" } => ({ bound: true, personalExecution: true, selfRoute: "sender_registered" });
   const dependencies = (port: PrivateTaskIntakePort | null = createLedgerIntakePort(ledger), ingressIsolated?: boolean) => ({
-    ...base, ...(port === null ? {} : { privateTaskIntake: { port, hostAccountId: HOST, ...(ingressIsolated === undefined ? {} : { ingressIsolated }) } }),
+    ...base, ...(port === null ? {} : { privateTaskIntake: { port: { inspectSender: registered, ...port }, hostAccountId: HOST, ...(ingressIsolated === undefined ? {} : { ingressIsolated }) } }),
   });
   const accept = (id: string, over: Record<string, unknown> = {}) => fixture.registry.acceptEvent({
     ...eventOf({ transportEventId: id, conversationId: "conv", conversationKind: "direct" }),
@@ -319,7 +321,7 @@ test("private intake freezes only the authenticated receiver robot code and neve
   if (legacy.action === "submit") expect(legacy.input.ingressRobotCode).toBeUndefined();
 });
 
-test("a delivered private task question bypasses fresh Q&A classification", async () => {
+test("a delivered private task question goes straight to the private task, without any identity probe", async () => {
   const f = taskFixture();
   let classified = 0;
   const dependencies = f.dependencies({ ...createLedgerIntakePort(f.ledger), hasPrivateQuestion: () => true });
@@ -331,44 +333,52 @@ test("a delivered private task question bypasses fresh Q&A classification", asyn
   expect(f.fixture.runtime.calls).toHaveLength(0);
 });
 
-test("a bound sender's capability directory is checked before shared-code intent and kept in the run", async () => {
+test("a bound sender's message becomes their own task: the host checks identity once, no intent step, no shared run", async () => {
   const f = taskFixture(); const calls: string[] = [];
-  const context = { bound: true, personalExecution: true, services: [{ provider: "a1" as const, connection: "connected", capabilities: ["a1", "acode"] }] };
+  const context = { bound: true, personalExecution: true, selfRoute: "sender_registered" as const, services: [{ provider: "a1" as const, connection: "connected", capabilities: ["a1", "acode"] }] };
   const port = Object.assign(createLedgerIntakePort(f.ledger), { inspectSender: () => { calls.push("identity"); return context; } });
   const dependencies = f.dependencies(port);
-  Object.assign(dependencies.runtime, { completePrompt: async (request: { requestId: string; message: string }) => {
-    calls.push("classification");
-    if (request.requestId.startsWith("voxloom:channel-intent:")) {
-      expect(JSON.parse(request.message).sender_context).toEqual(context);
-      return '{"intent":"public_read"}';
-    }
-    return '{"needs_personal_capability":false}';
-  } });
+  Object.assign(dependencies.runtime, { completePrompt: async () => { calls.push("model"); return "{}"; } });
   f.accept("bound-read", { text: "解释已绑定仓库代码" });
   await new Dispatcher(dependencies).tick();
-  expect(calls[0]).toBe("identity");
-  expect(f.claim()).toHaveLength(0);
-  expect(f.fixture.runtime.calls).toHaveLength(1);
-  expect(f.fixture.runtime.calls[0]!.instructions.join("\n")).toContain('"connection":"connected"');
+  expect(calls).toEqual(["identity"]);
+  expect(f.claim()).toHaveLength(1);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
 });
 
-test("a completed shared answer cannot be reclassified into a personal task", async () => {
+test("an open sender in a group gets the read-only shared answer with the DM sentence and never a task", async () => {
   const f = taskFixture();
-  const port = Object.assign(createLedgerIntakePort(f.ledger), { inspectSender: () => ({ bound: false, personalExecution: false }) });
-  const dependencies = f.dependencies(port);
-  Object.assign(dependencies.runtime, { completePrompt: async (request: { requestId: string }) =>
-    request.requestId.startsWith("voxloom:channel-intent:") ? '{"intent":"public_read"}' : '{"needs_personal_capability":true}' });
-  f.fixture.runtime.runResultText = "当前只读工具没有个人 Code 账号入口，无法读取这个 MR。";
-  const text = "请审查我的项目里这个修改";
-  f.accept("capability-handoff", { text });
-  const dispatcher = new Dispatcher(dependencies);
-  await dispatcher.tick();
-  const rows = f.claim();
-  expect(rows).toHaveLength(0);
-  expect(f.fixture.channel.updates.at(-1)).toMatchObject({ content: f.fixture.runtime.runResultText, final: true, error: false });
-  expect(f.fixture.runtime.calls).toHaveLength(1);
+  f.fixture.bind("grp", "Group Agent", "I", { conversationKind: "group" });
+  const port = Object.assign(createLedgerIntakePort(f.ledger), { inspectSender: () => ({ bound: false, personalExecution: false, selfRoute: "sender_open" as const }) });
+  const connection = f.fixture.registry.getConnection("c1")!;
+  f.fixture.registry.acceptEvent({ ...eventOf({ transportEventId: "g-open", conversationId: "grp", conversationKind: "group", mentioned: true, text: "请审查我的项目里这个修改" }),
+    recipientClientId: connection.clientId, recipientRobotCode: connection.robotCode } as ChannelEvent);
+  f.fixture.runtime.runResultText = "当前只读，无法读取这个 MR。";
+  const dispatcher = new Dispatcher(f.dependencies(port));
   await dispatcher.tick();
   expect(f.claim()).toHaveLength(0);
+  expect(f.fixture.channel.updates.at(-1)).toMatchObject({ content: f.fixture.runtime.runResultText, final: true, error: false });
+  expect(f.fixture.runtime.calls).toHaveLength(1);
+  expect(f.fixture.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
+  expect(f.fixture.runtime.calls[0]!.instructions.join("\n")).toContain("请私聊我（点我的头像），我会在私聊里引导你注册并继续。");
+  await dispatcher.tick();
+  expect(f.claim()).toHaveLength(0);
+});
+
+test("in a direct chat a sender who cannot run as themselves gets the same read-only route, with the direct wording", async () => {
+  const f = taskFixture();
+  const plain = f.fixture.bind("plain-dm", "Plain", "Plain instructions", { conversationKind: "direct" });
+  void plain;
+  const port = Object.assign(createLedgerIntakePort(f.ledger), { inspectSender: () => ({ bound: false, personalExecution: false, selfRoute: "provision_disabled" as const }) });
+  const connection = f.fixture.registry.getConnection("c1")!;
+  f.fixture.registry.acceptEvent({ ...eventOf({ transportEventId: "dm-open", conversationId: "plain-dm", conversationKind: "direct", text: "你好" }),
+    recipientClientId: connection.clientId, recipientRobotCode: connection.robotCode } as ChannelEvent);
+  await new Dispatcher(f.dependencies(port)).tick();
+  expect(f.claim()).toHaveLength(0);
+  expect(f.fixture.runtime.calls).toHaveLength(1);
+  const text = f.fixture.runtime.calls[0]!.instructions.join("\n");
+  expect(text).toContain("需要先在管理台注册并绑定本人帐号");
+  expect(text).not.toContain("请私聊我（点我的头像）");
 });
 
 const SOURCE_ACCOUNT = "11111111-1111-4111-8111-111111111111";
@@ -383,7 +393,7 @@ function shareFixture(share: { mode: "none" | "mcp" | "account"; pluginIds?: str
   const submitted: Array<Parameters<PrivateTaskIntakePort["submit"]>[0]> = [];
   const inspected: Array<Parameters<NonNullable<PrivateTaskIntakePort["inspectSender"]>>[0]> = [];
   const port: PrivateTaskIntakePort = {
-    inspectSender: input => { inspected.push(input); return { bound: false, personalExecution: false }; },
+    inspectSender: input => { inspected.push(input); return { bound: true, personalExecution: true, selfRoute: "sender_registered" }; },
     async submit(input) { submitted.push(input); return { created: true }; },
   };
   const connection = f.fixture.registry.getConnection("c1")!;

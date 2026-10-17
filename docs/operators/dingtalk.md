@@ -173,6 +173,33 @@ voxloom installation unbind --installation INSTALLATION_ID \
   --expected-revision REVISION --json
 ```
 
+### Who a group message runs as
+
+A message is routed by who the sender is, never by what it asks; there is no
+intent classification step and no extra model call. A sender who is already
+bound to an account, or is a DingTalk staff identity that can be provisioned
+now (auto-provisioning is on and the per-corporation cap is not reached), gets
+their own private task: the principal is that account, the requester is the
+channel member. Everyone else (open subjects, staff without a corporation id,
+provisioning disabled or capped) gets the read-only shared run: read
+capability only, the Agent's knowledge, the bound shared repositories, web
+access and the group's shared Skills and MCP tools, and an instruction to say
+plainly that a write or a personal identity needs a private chat with the bot.
+That run never creates a task and never sends a registration guide. Each
+message records `route.decided` (`self_task` or `shared_read`, with the reason)
+in the group-run trace. A group that shares an account's plugins (the legacy
+account mode) keeps running every request on the shared account.
+
+When the group shares MCP tools, a member's own task also carries them: reads
+run under the share source's identity (the shared tool is callable only up to
+the level the sharer confirmed), and the shared servers appear beside the
+member's own with their copy named in the run instruction. A call above the
+confirmed level is refused with a pointer to the member's own identity; write
+and high-risk calls on shared tools the sharer did confirm still wait for the
+initiator's `确认 CODE`, within the per-run (4 writes, 2 high-risk, 16 calls)
+and per-hour (20 writes, 5 high-risk) limits. Every routed call writes a
+`tool.route` step (identity, reason, principal, requester) to the run's trace.
+
 ## 5. Passive conversation accumulation
 
 For a bound installation, VoxLoom retains every message the provider actually

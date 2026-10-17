@@ -36,6 +36,7 @@ import { Registry } from "../src/storage/registry.ts";
 import { PersonalTraceStore } from "../src/trace/trace-store.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { makeDispatchFixture } from "./helpers/dispatch-fixture.ts";
+import { groupSelfRunWorld, MEMBER_ACCOUNT, OPEN_STAFF, REGISTERED_STAFF, SHARE_SOURCE, type GroupSelfRunWorld } from "./helpers/group-self-run.ts";
 import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 import { writePluginPackage } from "./helpers/plugin-package.ts";
 
@@ -358,7 +359,6 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
       conversationType: "2", conversationId: "conv", msgId: "msg-1", senderStaffId: "staff-1", senderId: "open-1",
       senderCorpId: "corp-1", senderNick: "Somebody", msgtype: "text", text: { content: "查一下客户" }, isInAtList: true,
     }), 1, connection).event;
-    Object.assign(f.runtime, { completePrompt: async () => JSON.stringify({ intent: "public_read" }) });
     const prepares: Array<{ runRef: string; serverIds: readonly string[]; ownerAccountId: string; restrict?: McpGrantRestriction | undefined; confirmation?: unknown }> = [];
     const host = {
       list: () => [{ serverId: "crm", label: "CRM", readOnly: true, credentialConfigured: true }],
@@ -1019,5 +1019,113 @@ describe("O3 every admitted personal task has exactly one authority.resolved ste
     expect(detail.delegation).toBeNull();
     // the account is the requester's alone: another account cannot read the task
     await expect(f.service.task(X, row.requestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+});
+
+// ================================================================================================================== R6-2 group routing
+describe("R6-2 group routing: reads with the sharer, writes with yourself", () => {
+  const eventually = async (w: GroupSelfRunWorld, check: () => boolean | Promise<boolean>, label: string) => {
+    for (let i = 0; i < 500 && !(await check()); i += 1) { await w.coordinator.tick().catch(() => {}); await Bun.sleep(10); }
+    expect(await check(), label).toBe(true);
+  };
+  const taskRows = (w: GroupSelfRunWorld) => w.ledger.listIntake({ limit: 20 }).filter(row => row.requestId !== null);
+  const personalSteps = async (w: GroupSelfRunWorld, requestId: string) => (await w.service.trace(MEMBER_ACCOUNT, requestId, { after: 0, limit: 300 })).steps;
+
+  test.each([["the host's own scope", null], ["a share source account", SHARE_SOURCE]] as const)("(a)(b) a registered member's message in an MCP-only group is exactly one task of their own account; its shared MCP calls run as %s for that member", async (_label, source) => {
+    const w = await groupSelfRunWorld(cleanups, { source });
+    const sent = await w.send("m1", "查一下行情");
+    await eventually(w, () => w.dispatches.length === 1, "dispatch");
+    // (a) one task, principal = requester account, nothing started in the foreground
+    const rows = taskRows(w);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ outcome: "task", userId: MEMBER_ACCOUNT });
+    expect(w.f.runtime.calls).toHaveLength(0);
+    const view = await w.service.task(MEMBER_ACCOUNT, rows[0]!.requestId!);
+    expect(view.request.userId).toBe(MEMBER_ACCOUNT);
+    const steps = await personalSteps(w, rows[0]!.requestId!);
+    const resolved = steps.find(step => step.kind === "authority.resolved")!.detail as { principal: Record<string, unknown>; requester: Record<string, unknown>; delegation: unknown };
+    expect(resolved.principal).toEqual({ kind: "account", account_id: MEMBER_ACCOUNT });
+    expect(resolved.requester).toMatchObject({ kind: "channel_member", subject_id: REGISTERED_STAFF, account_id: MEMBER_ACCOUNT });
+    expect(resolved.delegation).toBeNull();
+    // the dispatcher's trace names the route
+    const routed = w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided");
+    expect(routed?.detail).toEqual({ route: "self_task", reason: "sender_registered" });
+    expect(w.groupTrace(sent.inboxId).map(step => step.kind)).not.toContain("intent.classified");
+    // (b) the shared calls: principal = share source (or the host), requester = the member's subject
+    const grant = w.dispatches[0]!.mcp!;
+    expect((await w.call(grant, "quotes__get_quote")).isError).toBe(false);
+    const expectedPrincipal = source ?? PLATFORM_OWNER_ACCOUNT_ID;
+    expect(w.mountAudit).toHaveLength(1);
+    expect(w.mountAudit[0]).toMatchObject({ serverId: "quotes", tool: "get_quote", outcome: "ok", principalAccountId: expectedPrincipal, requesterSubjectId: REGISTERED_STAFF });
+    expect(w.f.registry.listMcpAudit({ runRef: rows[0]!.requestId! })).toMatchObject([{ tool: "get_quote", outcome: "ok", principalAccountId: expectedPrincipal, requesterSubjectId: REGISTERED_STAFF }]);
+    // O4: the call is routed to the shared identity and recorded in the member's task trace, beside (not instead of) the audit row
+    const route = (await personalSteps(w, rows[0]!.requestId!)).find(step => step.kind === "tool.route")!;
+    expect(route.detail).toEqual({ tool: "get_quote", server: "quotes", level: "read", identity: "shared", reason: "read_default", outcome: "ok", principal_account_id: expectedPrincipal, requester_subject_id: REGISTERED_STAFF });
+    // reads of the group's share are not private data: nothing taints the session
+    expect(w.protectedRequests).toEqual([]);
+  });
+
+  test("(c) a shared tool above the confirmed level is refused as refused_level, says whose identity it needs, and never reaches the upstream", async () => {
+    // The sharer confirmed everything at read only: submit_order (judged write) and purge_all (judged high) are above it.
+    const w = await groupSelfRunWorld(cleanups, { confirmed: { get_quote: "read", submit_order: "read", purge_all: "read" } });
+    await w.send("m1", "下单");
+    await eventually(w, () => w.dispatches.length === 1, "dispatch");
+    const grant = w.dispatches[0]!.mcp!;
+    const listed = ((await w.rpc(grant, "tools/list")).tools as Array<{ name: string }>).map(tool => tool.name);
+    expect(listed).toEqual(["quotes__get_quote"]);
+    const refused = await w.call(grant, "quotes__submit_order");
+    expect(refused).toEqual({ isError: true, text: "这个操作（quotes/submit_order）需要用你本人的身份执行：共享人只授权了只读。请在管理台「个人资源 → MCP」连接你自己的 quotes，或让群管理员向共享人申请写权限。" });
+    expect(w.upstream("submit_order")).toBe(0);
+    expect(w.mountAudit.at(-1)).toMatchObject({ tool: "submit_order", level: "write", outcome: "refused_level", principalAccountId: PLATFORM_OWNER_ACCOUNT_ID, requesterSubjectId: REGISTERED_STAFF });
+    expect((await w.call(grant, "quotes__purge_all")).isError).toBe(true);
+    expect(w.upstream("purge_all")).toBe(0);
+    const requestId = taskRows(w)[0]!.requestId!;
+    const routes = (await personalSteps(w, requestId)).filter(step => step.kind === "tool.route").map(step => step.detail as Record<string, unknown>);
+    expect(routes.map(detail => [detail.tool, detail.reason, detail.identity])).toEqual([["submit_order", "refused_shared_readonly", "shared"], ["purge_all", "refused_shared_readonly", "shared"]]);
+    // nothing was asked of the member: the refusal happens before any confirmation
+    expect(((await w.service.task(MEMBER_ACCOUNT, requestId)).mcpApprovals ?? [])).toEqual([]);
+  });
+
+  test("(d) an open sender in the same group never produces a task and never gets write capabilities", async () => {
+    const w = await groupSelfRunWorld(cleanups);
+    const sent = await w.send("m1", "清空数据", OPEN_STAFF);
+    for (let i = 0; i < 10; i += 1) { await w.coordinator.tick(); await Bun.sleep(10); }
+    expect(w.ledger.listIntake({ limit: 20 })).toEqual([]);
+    expect(w.dispatches).toHaveLength(0);
+    expect(w.f.runtime.calls).toHaveLength(1);
+    const run = w.f.runtime.calls[0]!;
+    expect(run.requestedCapabilities).toEqual(["read"]);
+    expect(run.hostGrant).toBeUndefined();
+    expect(run.instructions.join("\n")).toContain("请私聊我（点我的头像），我会在私聊里引导你注册并继续。");
+    expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "sender_open" });
+  });
+
+  test("(d2) an open sender's shared MCP calls are routed to the shared identity in the group-run trace, and a write waits for the in-group confirmation", async () => {
+    const w = await groupSelfRunWorld(cleanups);
+    const outcomes: string[] = [];
+    w.f.runtime.beforeComplete = async input => {
+      if (input.message !== "查并下单") return;
+      const grant = input.externalMcp!;
+      outcomes.push((await w.call(grant, "quotes__get_quote")).isError ? "error" : "ok");
+    };
+    const sent = await w.send("m1", "查并下单", OPEN_STAFF);
+    expect(outcomes).toEqual(["ok"]);
+    const route = w.groupTrace(sent.inboxId).find(step => step.kind === "tool.route")!;
+    expect(route.detail).toEqual({ tool: "get_quote", server: "quotes", level: "read", identity: "shared", reason: "read_default", outcome: "ok", principal_account_id: PLATFORM_OWNER_ACCOUNT_ID, requester_subject_id: OPEN_STAFF });
+    expect(w.ledger.listIntake({ limit: 5 })).toEqual([]);
+  });
+
+  test("(e) a legacy account-mode group still short-circuits every request to the shared run", async () => {
+    const w = await groupSelfRunWorld(cleanups);
+    const current = w.f.registry.getInstallation(w.installation.installationId)!;
+    const shared = w.f.registry.setInstallationGroupSharing(current.installationId, { mode: "account", sourceAccountId: SHARE_SOURCE, pluginIds: ["a1"] }, current.revision, "operator");
+    for (const [msg, staff] of [["m1", REGISTERED_STAFF], ["m2", OPEN_STAFF]] as const) {
+      const sent = await w.send(msg, "查 CI", staff);
+      expect(w.groupTrace(sent.inboxId).find(step => step.kind === "route.decided")?.detail).toEqual({ route: "shared_read", reason: "legacy_account_mode" });
+    }
+    const intakes = w.ledger.listIntake({ limit: 20 });
+    expect(intakes).toHaveLength(2);
+    for (const row of intakes) expect(row.capabilitySource).toEqual({ accountId: SHARE_SOURCE, pluginIds: ["a1"], bindingEpoch: shared.bindingEpoch });
+    expect(w.f.runtime.calls).toHaveLength(0);
   });
 });
