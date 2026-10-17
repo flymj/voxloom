@@ -32,7 +32,8 @@ const grantCalls = (h: Awaited<ReturnType<typeof open>>) => h.calls.filter((c: a
 test("the subsection shows for operators on group installations only", async () => {
   for (const [opts, shown] of [[{}, true], [{ kind: "direct" }, false], [{ operator: false }, false]] as const) {
     const h = await open(opts as Opts);
-    expect(h.page.node.textContent.includes("共享 Skill")).toBe(shown); h.dispose();
+    // A participant still reads a 共享 Skill summary line (R9); only the editable subsection is operator-only.
+    expect(h.page.node.querySelectorAll("*").some((n: any) => n.dataset?.section === "shared-skills")).toBe(shown); h.dispose();
   }
 });
 

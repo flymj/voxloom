@@ -369,7 +369,7 @@ voxloom trial check                     # 其中「钉钉私有任务」一节�
 
 1. `voxloom isolation set --local-execution disabled`：关闭管理员账号下的本机执行。
 2. 为每位要用的用户配置一个专属执行服务（独立 OS 账号、独立边界报告），写入 `control/executor-pool.json`，步骤见 `deploy/agent-executor/README.md`。
-3. `voxloom isolation set --mode dedicated_executors`，再用 `voxloom isolation show` 和 `trial check` 核对每一项（也可在 Console「设置」页「运行设置」里的「隔离」操作）。
+3. `voxloom isolation set --mode dedicated_executors`，再用 `voxloom isolation show` 和 `trial check` 核对每一项（也可在 Console「平台设置」页「运行设置」里的「隔离」操作）。
 4. 重启 serve 和 Console。运行中改设置不会让已启动的进程生效，未重启的进程会以 `ingress_not_isolated` 或 `console_not_isolated` 拒绝请求。
 
 别人账号下的 Agent 不需要逐个批准：由管理员安装到群里的 Agent 以发送者本人的身份运行。

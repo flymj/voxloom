@@ -235,7 +235,9 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
     ...(kbs ? { kbs: { isCurrent: () => true, guard() {}, request: kbs } } : {}),
     ...(mcp ? { mcp: { isCurrent: () => true, guard() {}, request: mcp } } : {}),
     ...(skills ? { skills: { isCurrent: () => true, guard() {}, request: skills } } : {}),
-    ...(manageSkills ? { manageSkills } : {}), ...(manageMcp ? { manageMcp } : {}), ...extra,
+    ...(manageSkills ? { manageSkills } : {}), ...(manageMcp ? { manageMcp } : {}),
+    // R9: the platform-only options (kind, QCA/A2A, publish, chat access, 介绍...) are the operator's; participant cases pass { operator: false }.
+    operator: true, ...extra,
   });
   document.body.append(ui.node); controller.subscribe(state => { if (state.draft) draft = structuredClone(state.draft); ui.update(state); });
   const byId = (id: string): TestNode => { const node = document.body.querySelector("#" + id); expect(node, id).toBeTruthy(); return node!; };
@@ -689,14 +691,26 @@ test("sections: anchor list in the left column and one scroll container; 指令 
   expect(foldBody(h.byId("field-maxConcurrentTasks"))!.hidden).toBe(true);
   expect(h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === "section-capabilities")).toBe(true);
 });
-test("基本与模型 holds name, avatar, model, effort, execution place and the A2A publish switch; the advanced grid holds the nine limits", async () => {
+test("基本与模型 holds name, avatar, model and effort; the platform options (执行位置, A2A publish, chat access…) live in the operator's 高级 fold", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);
   const basic = h.byId("section-basic");
-  for (const id of ["field-displayName", "field-service-portrait", "field-modelId", "field-thinkingEffort", "field-kind", "field-a2aPublished"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
+  for (const id of ["field-displayName", "field-service-portrait", "field-modelId", "field-thinkingEffort"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
+  for (const id of ["field-kind", "field-a2aPublished"]) expect(basic.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(false);
   const advanced = h.byId("section-advanced");
-  for (const id of ["field-maxConcurrentTasks", "field-maxChildAgentsPerTask", "field-maxTaskRuntimeSeconds", "field-maxChildRuntimeSeconds", "field-maxToolCallsPerTask", "field-codingExecutionMode", "field-pzoneAccess", "field-dreamTime"]) expect(advanced.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
+  for (const id of ["field-maxConcurrentTasks", "field-maxChildAgentsPerTask", "field-maxTaskRuntimeSeconds", "field-maxChildRuntimeSeconds", "field-maxToolCallsPerTask", "field-dreamTime",
+    "field-kind", "field-a2aPublished", "field-codingExecutionMode", "field-pzoneAccess", "field-discloseCodePaths"]) expect(advanced.querySelectorAll("*").some((node: TestNode) => node.id === id), id).toBe(true);
   expect(advanced.textContent).toContain("所属团队");
   expect(advanced.querySelectorAll("div").some((node: TestNode) => node.className === "va-grid3")).toBe(true);
+  expect(advanced.querySelectorAll("*").some((node: TestNode) => node.className === "vl-fold" || node.className === "vl-fold open")).toBe(true);
+});
+test("a participant's Agent is a local Agent: none of kind, QCA/A2A, publish, chat access, coding mode, code-path disclosure or the service profile is shown", async () => {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { operator: false });
+  const present = (id: string) => h.document.body.querySelectorAll("*").some((node: TestNode) => node.id === id);
+  for (const id of ["field-kind", "field-qcaAgentId", "field-qcaEnvironmentId", "field-a2aCardUrl", "field-a2aAuth", "field-a2aPublished", "field-pzoneAccess", "field-codingExecutionMode", "field-discloseCodePaths", "field-service-portrait"]) expect(present(id), id).toBe(false);
+  // The personal Agent keeps its name, model, limits and dream time; 介绍 is not a section.
+  for (const id of ["field-displayName", "field-modelId", "field-maxConcurrentTasks", "field-dreamTime", "field-discloseKnowledgeSources"]) expect(present(id), id).toBe(true);
+  expect(h.byId("section-advanced").textContent).not.toContain("所属团队");
+  expect(h.document.body.querySelectorAll("nav")[0]!.querySelectorAll("button").map((node: TestNode) => node.textContent)).toEqual(["基本与模型", "指令", "能力", "工作目录", "高级"]);
 });
 test("高级 summary counts the settings that differ from the defaults; 介绍 summary names the filled fields", async () => {
   const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true);

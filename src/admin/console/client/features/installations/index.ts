@@ -32,9 +32,11 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   const current = () => !disposed && ctx.isCurrent() && node.isConnected;
   const writable = () => current() && ctx.session.status === "ready" && !ctx.session.busy && (ctx.session.operator || ctx.session.user?.enabled === true);
 
+  // R9: binding, pausing and unbinding are the operator's; a participant's 会话 page is a read-only view.
+  const operator = ctx.session.operator === true;
   const shell = pageShell({
     title: "会话", subtitle: "",
-    primary: { label: "绑定新会话", onClick: () => openBind() },
+    ...(operator ? { primary: { label: "绑定新会话", onClick: () => openBind() } } : {}),
     refresh: { onClick: () => { void load(); }, updatedAt: () => updatedAt },
   });
   const errorHost = el("div", "vc-errors"), filterHost = el("div", "vc-chips"), emptyBox = el("div");
@@ -91,14 +93,14 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     ],
     rows: [], rowId: r => r.key, empty: emptyBox,
     onSelect: id => { void choose(id); },
-    rowMenu: r => {
+    ...(operator ? { rowMenu: (r: SessionRow) => {
       const item = r.item, items: MenuItem[] = [];
       if (!item) return [{ label: "绑定", onClick: () => openBind(r.conversation), disabled: !writable() }];
       items.push({ label: "编辑", onClick: () => { void choose(r.key, true); } });
       if (item.state === "active" || item.state === "paused") items.push({ label: item.state === "active" ? "暂停" : "恢复", onClick: () => { void act(item, item.state === "active" ? "pause" : "resume"); }, disabled: !writable() });
       if (item.state !== "unbound_retained") items.push({ label: "解绑", onClick: () => { void act(item, "unbind"); }, danger: true, disabled: !writable() });
       return items;
-    },
+    } } : {}),
     filterBar: { search: { placeholder: "搜索会话、Agent 或连接", onChange: v => { search = v; paintRows(); } },
       filters: [{ key: "status", label: "状态", options: STATUS_FILTER, onChange: v => { statusFilter = v; paintRows(); } }], counts: "" },
   });
@@ -121,7 +123,8 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
       loading && data === null ? el("p", "vl-empty-text", "正在读取会话…")
         : loadFailed && data === null ? errorBar({ message: "会话列表读取失败，状态未知。", retry: () => { void load(); } })
         : hasRows ? el("p", "vl-empty-text", "没有符合条件的会话。")
-        : emptyState({ message: "会话是渠道里的一个群或单聊。绑定 Agent 后，这个会话里的消息由它回复。", action: { label: "绑定新会话", onClick: () => openBind() } }));
+        : emptyState(operator ? { message: "会话是渠道里的一个群或单聊。绑定 Agent 后，这个会话里的消息由它回复。", action: { label: "绑定新会话", onClick: () => openBind() } }
+          : { message: "还没有会话。在钉钉里私聊机器人，或把它加进群，会话就会出现在这里。" }));
   }
   function paintFilters() {
     filterHost.replaceChildren();
@@ -146,7 +149,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!row || !data) { detailHost.replaceChildren(el("p", "vl-empty-text vc-placeholder", "选择左侧的会话查看绑定、代码仓库、群知识和群共享。")); return; }
     const conflict = conflictKey === row.key ? conflictFor(row) : null;
     detail = buildSessionDetail({
-      ctx, row, data: () => data!, platformWebAccess: () => platformWeb, alive: current, writable, operator: ctx.session.operator === true, agentName, channelLabel, conflict, openFolds,
+      ctx, row, data: () => data!, platformWebAccess: () => platformWeb, alive: current, writable, operator, skillGrantCount: () => row.item ? skillCounts.get(row.item.installationId) ?? 0 : 0, agentName, channelLabel, conflict, openFolds,
       onFold: (name, open) => { openFolds.set(name, open); },
       act: (kind, value) => { if (row.item) void act(row.item, kind, value); },
       bind: () => openBind(row.conversation),
@@ -160,7 +163,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
   // --- data ------------------------------------------------------------------------------------------------------
   async function loadSkillCounts() {
     const counts = new Map<string, number>();
-    if (ctx.session.operator === true) {
+    {
       try {
         const value = await ctx.request("/grants?family=skill") as { grants?: unknown };
         for (const g of Array.isArray(value?.grants) ? value.grants as Array<Record<string, unknown>> : []) {

@@ -100,8 +100,8 @@ test("late task list cannot restore old account or leave stale navigation usable
   h.context.session.user.userId = "next"; gate.resolve([task()]); await pending; stale.dispatch("click"); await flush(); expect(h.navigations).toEqual([]); expect(h.page.node.textContent).toBe(""); expect(retained.every((n: any) => !n.textContent.includes("Original private request"))).toBe(true); h.dispose();
 });
 
-test("tasks default My tasks preserves explicit legacy overview and canonical deep-link reload", async () => {
-  expect(parseRoute("#tasks")).toMatchObject({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }); expect(canonicalHash("#overview")).toBe("#tasks/overview");
+test("tasks default My tasks sends the retired overview to Home and canonical deep-link reload", async () => {
+  expect(parseRoute("#tasks")).toMatchObject({ page: "feature", root: "tasks", view: "mine", key: "personalTasks" }); expect(canonicalHash("#overview", "participant")).toBe("#home"); expect(canonicalHash("#tasks/overview", "participant")).toBe("#home");
   const h = await harness({ hash: "#tasks/" + taskId, stored: { "voxloom.console.auth-mode": "" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: false, user: { userId: owner, username: "owner", enabled: true } })) : path.endsWith("/personal-tasks/" + taskId) ? Promise.resolve(Response.json(task())) : undefined });
   expect(h.root.textContent).toContain("Original private request"); expect(h.root.querySelectorAll("*").some(n => n.getAttribute("data-feature") === "personalTasks")).toBe(true);
   expect(h.calls.some(c => /ops|boards/.test(c.path))).toBe(false); h.button("我的任务").click(); await tick(); expect(h.location.hash).toBe("#tasks"); // the list is the page now; there is no separate back button

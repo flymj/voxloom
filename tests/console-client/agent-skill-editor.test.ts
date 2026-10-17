@@ -24,8 +24,8 @@ function overview(extra: { installed?: unknown[]; library?: unknown[] } = {}) {
 type Harness = Awaited<ReturnType<typeof harness>>;
 /** The list no longer redirects: step onto the editor like a click on 编辑 would. */
 async function toEditor(h: Harness, id = "agent_fake_one") { h.location.hash = "#agents/" + id + "/edit"; await tick(); await tick(); }
-async function open(transport?: NonNullable<Parameters<typeof harness>[0]>["transport"], data = overview()) {
-  const h = await harness({ transport: (path, init) => transport?.(path, init) ?? (path.endsWith("/skill-library/overview") ? json(data) : undefined) });
+async function open(transport?: NonNullable<Parameters<typeof harness>[0]>["transport"], data = overview(), operator = false) {
+  const h = await harness({ operator, transport: (path, init) => transport?.(path, init) ?? (path.endsWith("/skill-library/overview") ? json(data) : undefined) });
   await h.login(); await tick();
   // The list no longer redirects: step onto the editor like a click on 编辑 would.
   h.location.hash = "#agents/agent_fake_one/edit"; await tick(); await tick();
@@ -111,7 +111,7 @@ test("new Agent: identity is created first, then Skills can be enabled and a fai
 });
 
 test("QCA hides the Skill view but cannot silently save or drop a pending local Skill draft", async () => {
-  const h = await open(); enable(h); h.input("field-kind", "qca", "change");
+  const h = await open(undefined, overview(), true); enable(h); h.input("field-kind", "qca", "change");
   h.input("field-qcaAgentId", "agent_fake_remote", "change"); h.input("field-qcaEnvironmentId", "env_fake_remote", "change");
   h.byId("agent-form").dispatch("submit"); await tick(); expect(writes(h)).toEqual([]); expect(h.root.textContent).toContain("本地 Skill 草稿");
   h.input("field-kind", "local", "change"); await tick();
@@ -119,7 +119,7 @@ test("QCA hides the Skill view but cannot silently save or drop a pending local 
 });
 
 test("public-Agent confirmation still precedes any atomic Skill write", async () => {
-  const h = await open(); enable(h); h.input("field-pzoneAccess", "public", "change"); h.button("保存配置").click(); await tick();
+  const h = await open(undefined, overview(), true); enable(h); h.input("field-pzoneAccess", "public", "change"); h.button("保存配置").click(); await tick();
   expect(writes(h)).toEqual([]); h.button("继续编辑").click(); await tick(); expect(writes(h)).toEqual([]); expect(h.root.textContent).toContain("Agent 专属（已启用）：search");
 });
 

@@ -22,8 +22,8 @@ const bundle = buildFixture({
       window.contextualFixture = { createFeatureForm, createContextualEditorHost,
         shell: startConsole(document.getElementById("console-root")) };
     ` } },
-    { kind: "onLoad", filter: /\/features\/overview\/index\.ts$/.source, result: { loader: "js", contents:
-      "export const createOverviewPage = context => window.contextualFixture.createFeature(context);" } },
+    { kind: "onLoad", filter: /\/features\/capability-shares\/index\.ts$/.source, result: { loader: "js", contents:
+      "export const createCapabilitySharesPage = context => window.contextualFixture.createFeature(context);" } },
     { kind: "onResolve", filter: /^voxloom:agent-instructions$/.source, result: { path: "instructions", namespace: "fixture" } },
     { kind: "onLoad", filter: /.*/.source, namespace: "fixture", result: { loader: "js", contents: 'export const BUILTIN_AGENT_INSTRUCTIONS = "Fixture instructions";' } },
   ] }],
@@ -82,7 +82,7 @@ async function fixture(options: Parameters<typeof harness>[0] = {}) {
     parents.push(parent); return parent.page;
   };
   return { ...h, api, events, parents, parent: () => parents.at(-1),
-    async mount() { await h.login(); h.location.hash = "#overview"; await tick(); return parents.at(-1); },
+    async mount() { await h.login(); h.location.hash = "#shares"; await tick(); return parents.at(-1); },
     overlay: () => h.root.querySelectorAll("dialog").find(node => node.className.includes("contextual-editor")),
     resetAccount() { h.store.set("voxloom.console.logout-epoch", "reset-" + parents.length); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" }); },
   };
@@ -128,7 +128,7 @@ test("feature port opens locally, returns only public references, and never expo
   const draft = h.input("parent-draft", "Unsaved parent"); draft.focus();
   const history = h.history.entries, calls = h.calls.length, e = editor(h), result = e.open();
   await tick(); intact(h, parent); expect(e.refreshes).toBe(1);
-  expect(h.location.hash).toBe("#tasks/overview"); expect(h.history.entries).toEqual(history);
+  expect(h.location.hash).toBe("#shares"); expect(h.history.entries).toEqual(history);
   expect(h.byId("parent-draft")).toBe(draft); expect(draft.value).toBe("Unsaved parent");
   expect(e.context.openEditor).toBeUndefined(); expect(() => e.context.navigate("#agents")).toThrow();
   await expect(parent.context.openEditor(e.options)).rejects.toThrow();
@@ -168,7 +168,7 @@ test("button leave asks the overlay first, Stay preserves both drafts, then pare
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
   h.button("首页").click(); await tick(); expect(h.events).toEqual(["overlay-leave"]);
   h.button("继续编辑").click(); await tick();
-  expect(h.history.entries).toEqual(history); expect(h.location.hash).toBe("#tasks/overview");
+  expect(h.history.entries).toEqual(history); expect(h.location.hash).toBe("#shares");
   expect(h.document.activeElement).toBe(draft); expect(draft.value).toBe("Overlay unsaved"); intact(h, parent);
   h.button("首页").click(); await tick(); h.button("放弃并离开").click(); await tick();
   expect(await result).toEqual({ status: "cancelled" }); expect(h.events.slice(-2)).toEqual(["overlay-dispose", "parent-leave"]);
@@ -265,9 +265,9 @@ test("overlay Save-and-leave waits for delayed Back source restoration before pu
   h.history.pauseGo(); h.history.back(); h.history.flushGo(); await tick();
   expect(h.history.index).toBe(0); expect(h.history.pendingGoCount).toBe(1);
   gate.resolve({}); await tick(); expect(await result).toEqual({ status: "saved", resource: { resourceId: "saved", revision: 1 } });
-  expect(h.history.entries.map(entry => entry.hash)).toEqual([previousHash, "#tasks/overview"]); intact(h, parent);
+  expect(h.history.entries.map(entry => entry.hash)).toEqual([previousHash, "#shares"]); intact(h, parent);
   h.history.flushGo(); await tick();
-  expect(h.history.entries.map(entry => entry.hash)).toEqual([previousHash, "#tasks/overview", "#home"]);
+  expect(h.history.entries.map(entry => entry.hash)).toEqual([previousHash, "#shares", "#home"]);
   expect(h.history.index).toBe(2); expect(parent.disposals).toBe(1);
 });
 
@@ -308,12 +308,12 @@ test("account reset during overlay leave cannot resume old navigation or its res
   h.resetAccount(); await tick(); await expect(result).rejects.toMatchObject({ name: "AbortError" });
   expect(draft.value).toBe(""); expect(h.root.querySelectorAll("dialog")).toHaveLength(0);
   await h.mount(); question.dispatch("close"); await tick();
-  expect(h.location.hash).toBe("#tasks/overview"); expect(h.parent().context.isCurrent()).toBe(true);
+  expect(h.location.hash).toBe("#shares"); expect(h.parent().context.isCurrent()).toBe(true);
 });
 
 test("feature factory and contextual port exist only after session readiness", async () => {
   const gate = deferred<Response>();
-  const h = await fixture({ hash: "#tasks/overview", stored: { "voxloom.console.auth-mode": "" },
+  const h = await fixture({ hash: "#shares", stored: { "voxloom.console.auth-mode": "" },
     transport: path => path.endsWith("/session") ? gate.promise : undefined });
   expect(h.parents).toHaveLength(0); expect(h.overlay()).toBeUndefined();
   expect(h.calls.map(call => call.path)).toEqual(["/api/admin/v1/session"]);
@@ -338,7 +338,7 @@ for (const failure of ["throw", "null", "node", "isDirty", "isBusy", "beforeLeav
       if (failure === "sync-refresh") return { ...page, refresh() { throw new Error("refresh-private-exception"); } };
       return { ...page, [failure]: failure === "node" ? {} : undefined };
     };
-    await h.login(); h.location.hash = "#overview"; await tick();
+    await h.login(); h.location.hash = "#shares"; await tick();
     expect(context.isCurrent()).toBe(false);
     expect(e.context.isCurrent()).toBe(false); expect(e.disposedCurrent).toBe(false); expect(e.disposals).toBe(1);
     if (!["throw", "null", "dispose"].includes(failure)) {
@@ -377,7 +377,7 @@ for (const movement of ["button", "back"] as const) {
     await tick(); expect(leaves).toBe(1); expect(h.history.index).toBe(1);
     await expectOpeningBlocked(h);
     // Same-route navigation is a no-op, not permission to unlock this leave.
-    parent.context.navigate("#tasks/overview"); await tick(); await expectOpeningBlocked(h);
+    parent.context.navigate("#shares"); await tick(); await expectOpeningBlocked(h);
     expect(h.history.entries).toEqual(history); expect(draft.value).toBe("Protected parent");
     expect(h.document.activeElement).toBe(draft); expect(h.calls.length).toBe(calls); intact(h, parent);
     gate.resolve(allowed); await tick();
@@ -419,7 +419,7 @@ for (const movement of ["button", "back"] as const) {
     if (movement === "button") h.button("首页").click(); else h.history.back();
     await tick(); await expectOpeningBlocked(h);
     oldGate.resolve(true); await tick(); await expectOpeningBlocked(h);
-    expect(h.location.hash).toBe("#tasks/overview"); expect(h.byId("parent-draft").value).toBe("New principal"); intact(h, parent);
+    expect(h.location.hash).toBe("#shares"); expect(h.byId("parent-draft").value).toBe("New principal"); intact(h, parent);
     newGate.resolve(false); await tick();
     const next = editor(h), result = next.open(); await next.actions.cancel();
     expect(await result).toEqual({ status: "cancelled" }); intact(h, parent);
@@ -434,12 +434,12 @@ test("overlapping same-feature leaves remain locked until every pending leave ha
   first.resolve(false); await tick(); await expectOpeningBlocked(h); intact(h, parent);
   second.resolve(false); await tick();
   const next = editor(h), result = next.open(); await next.actions.cancel();
-  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe("#tasks/overview"); intact(h, parent);
+  expect(await result).toEqual({ status: "cancelled" }); expect(h.location.hash).toBe("#shares"); intact(h, parent);
 });
 
 test("same-hash navigation without a leave transaction keeps setup available", async () => {
   const h = await fixture(), parent = await h.mount(), history = h.history.entries;
-  parent.context.navigate("#tasks/overview"); await tick(); expect(h.events).toEqual([]);
+  parent.context.navigate("#shares"); await tick(); expect(h.events).toEqual([]);
   const e = editor(h), result = e.open(); await e.actions.cancel(); expect(await result).toEqual({ status: "cancelled" });
   expect(h.history.entries).toEqual(history); intact(h, parent);
 });

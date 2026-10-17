@@ -19,7 +19,7 @@ describe("real Console app bundle", () => {
     expect(h.location.hash).toBe(operator ? "#health" : "#home");
     const nav = h.root.querySelectorAll("nav").find(node => node.getAttribute("aria-label") === "主要导航")!;
     const labels = nav.querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""));
-    expect(labels).toEqual(operator ? ["用户与授权", "供给", "群接入", "运行与健康"] : ["首页", "我的任务", "Agents", "个人资源", "会话与渠道", "共享给群"]);
+    expect(labels).toEqual(operator ? ["用户与授权", "供给", "群接入", "运行与健康", "平台设置"] : ["首页", "我的任务", "Agents", "个人资源", "会话", "共享给群"]);
     expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "平台管理")).toBe(false);
     expect(new Set(labels).size).toBe(labels.length);
     if (operator) {
@@ -28,6 +28,11 @@ describe("real Console app bundle", () => {
       expect(h.button("切换到个人账号").ancestors().some(node => node.className === "topbar")).toBe(true);
       return;
     }
+    // R9: 设置 sits under the account menu, not in the sidebar.
+    expect(nav.querySelectorAll("button").some(node => node.textContent === "设置")).toBe(false);
+    expect(h.root.querySelectorAll("*").some(node => node.className === "rail-secondary")).toBe(false);
+    const menu = h.root.querySelectorAll("div").find(node => node.getAttribute("role") === "menu")!;
+    expect(menu.querySelectorAll("button").map(node => node.textContent)).toEqual(["我的账号", "设置", "退出登录"]);
     const account = h.menuButton("我的账号");
     const agents = h.button(operator ? "Agents" : "首页"), before = h.calls.length;
     account.click(); await tick();
@@ -112,30 +117,32 @@ describe("real Console app bundle", () => {
   test("all personal management routes mount their feature without operator reads", async () => {
     // [feature key, sidebar group, tab (none when the group has a single page), API path, canonical hash]
     const pages = [
-      ["connections", "会话与渠道", "入站连接", "/channels", "#channels/connections"], ["installations", "会话与渠道", "会话", "/conversations/discovered", "#channels/sessions"],
-      ["robots", "会话与渠道", "推送机器人", "/robots", "#channels/robots"],
-      ["workspaces", "个人资源", "代码仓库", "/workspace-root", "#personal/repositories"], ["skillLibrary", "个人资源", "Skill", "/skill-library/overview", "#personal/skills"],
+      ["installations", "会话", "", "/conversations/discovered", "#channels/sessions"], ["skillLibrary", "个人资源", "Skill", "/skill-library/overview", "#personal/skills"],
       ["settings", "设置", "", "/models", "#settings"],
     ] as const;
     const h = await harness({ transport: path => /\/(channels|installations|robots|robot-bindings|coding-workspaces|conversations\/discovered|knowloom\/kbs)$/.test(path) ? Promise.resolve(Response.json([])) : undefined });
     await h.login();
     for (const [key, group, tab, path, hash] of pages) {
-      const before = h.calls.length; h.button(group).click(); await tick(); if (tab) { h.button(tab).click(); await tick(); }
+      const before = h.calls.length; (group === "设置" ? h.menuButton(group) : h.button(group)).click(); await tick(); if (tab) { h.button(tab).click(); await tick(); }
       expect(h.location.hash).toBe(hash);
       expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === key)).toBe(true);
       expect(h.calls.slice(before).some(call => call.path === "/api/admin/v1" + path)).toBe(true);
     }
     expect(h.calls.some(call => /\/(users|invitations|provisions)$/.test(call.path))).toBe(false);
-    expect(h.root.querySelectorAll("button").some((node: NodeStub) => ["帐号管理", "用户组", "平台供给"].includes(node.textContent))).toBe(false);
+    expect(h.root.querySelectorAll("button").some((node: NodeStub) => ["帐号管理", "用户组", "平台供给", "执行机器", "代码仓库", "协作团队", "入站连接", "推送机器人"].includes(node.textContent))).toBe(false);
   });
 
-  test.each(["accounts", "groups", "provisions"])("personal direct #%s route denies before mounting or fetching", async key => {
+  // R9: every page that moved to the operator shell has a participant alias to the nearest personal page.
+  test.each([
+    ["#accounts", "#account"], ["#groups", "#account"], ["#provisions", "#personal/accounts"], ["#platform/accounts", "#account"],
+    ["#workspaces", "#agents"], ["#targets", "#personal/accounts"], ["#teams", "#agents"], ["#connections", "#channels/sessions"], ["#robots", "#channels/sessions"],
+    ["#overview", "#home"], ["#ops", "#tasks"], ["#runs", "#tasks"], ["#telemetry", "#tasks"], ["#announcements", "#tasks"], ["#routines", "#tasks/schedules"],
+  ])("a participant opening the moved page %s lands on %s without operator reads", async (old, target) => {
     const h = await harness(); await h.login(); const before = h.calls.length;
-    h.location.hash = "#" + key; await tick();
-    expect(h.root.textContent).toContain("此页面仅供平台操作者使用");
-    expect(h.calls.slice(before).map(call => call.path)).toEqual(["/api/auth/v1/personal-tasks/summary"]);
-    expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === key)).toBe(false);
-    h.button("返回首页").click(); await tick(); expect(h.location.hash).toBe("#home");
+    h.location.hash = old; await tick();
+    expect(h.location.hash).toBe(target);
+    expect(h.root.textContent).not.toContain("未找到页面");
+    expect(h.calls.slice(before).some(call => /\/(users|provisions|telemetry|ops|routines|announcements|platform)/.test(call.path))).toBe(false);
   });
 
   test("operator routes load platform APIs and are destroyed on identity reset", async () => {
@@ -198,65 +205,18 @@ describe("real Console app bundle", () => {
     const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
     h.location.hash = "#resources/libraries"; await tick();
-    expect(h.root.textContent).toContain("未找到页面");
+    // R9: the old personal link opens the operator's own 知识库 page; no personal knowledge data is read.
+    expect(h.location.hash).toBe("#supply/knowledge");
     expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(false);
-  });
-
-  test("operations overview uses the existing service and next-action Agent navigation", async () => {
-    const h = await harness({ transport: path => path.endsWith("/overview") ? Promise.resolve(Response.json({
-      agents: { total: 0, enabled: 0 }, channels: { total: 0, enabled: 0, ready: 0, stale: 0, stopped: 0, connecting: 0, degraded: 0, needsAttention: 0 },
-      installations: { total: 0, active: 0 }, tasks: { total: 0, states: {} }, notificationFailures: 0, nextAction: "create_agent",
-    })) : undefined });
-    await h.login(); h.location.hash = "#overview"; await tick();
-    expect(h.calls.some(call => call.path === "/api/admin/v1/overview")).toBe(true);
-    h.button("创建 Agent").click(); await tick(); await tick(); expect(h.location.hash).toBe("#agents/new");
-    expect(h.byId("create-displayName")).toBeTruthy(); expect(agentRow(h, "agent_fake_one")).toBeTruthy();
-    expect(h.calls.some(call => call.init.method === "POST" && call.path.endsWith("/agents"))).toBe(false);
-  });
-
-  test("telemetry mounts the scoped API and read loading never blocks navigation or unload", async () => {
-    const pending = deferred<Response>();
-    const h = await harness({ transport: path => path.includes("/telemetry/overview?") ? pending.promise : undefined });
-    await h.login(); h.location.hash = "#telemetry"; await tick();
-    expect(h.location.hash).toBe("#tasks/diagnostics");
-    expect(h.calls.some(call => call.path.includes("/api/admin/v1/telemetry/overview?"))).toBe(true);
-    expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(false);
-    h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
-    pending.resolve(Response.json({ schemaVersion: "voxloom.telemetry.v1", availability: "unavailable", reason: "not_collected", data: null })); await tick();
-    expect(h.root.textContent).not.toContain("遥测尚未采集");
-  });
-
-  test("full navigation mounts real routines and protects dirty cross-page drafts", async () => {
-    const h = await harness({ transport: path => path.endsWith("/routines") ? Promise.resolve(Response.json([])) : undefined });
-    await h.login(); h.location.hash = "#tasks/routines"; await tick();
-    expect(h.calls.some(call => call.path === "/api/admin/v1/routines")).toBe(true);
-    expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === "routines")).toBe(true);
-    h.button("创建定时任务").click(); await tick(); h.input("routine-name", "Private plan draft");
-    expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
-    h.button("Agents").click(); await tick(); h.button("留在此页").click(); await tick();
-    expect(h.byId("routine-name").value).toBe("Private plan draft");
-    h.button("Agents").click(); await tick(); h.button("放弃修改").click(); await tick();
-    expect(h.location.hash).toBe("#agents"); expect(h.root.textContent).not.toContain("Private plan draft");
   });
 
   test("feature disposal and account reset prevent late page data and side effects", async () => {
     const pending = deferred<Response>();
-    const h = await harness({ transport: path => path.endsWith("/routines") ? pending.promise : undefined });
-    await h.login(); h.location.hash = "#tasks/routines"; await tick(); h.button("Agents").click(); await tick();
-    pending.resolve(Response.json([{ routineId: "old-plan", displayName: "Obsolete private plan", agentId: "agent_fake_one", message: "old", enabled: true, revision: 1, status: "active", schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" }, scheduleLabel: "daily", nextRunAt: 0, delivery: { kind: "none" } }])); await tick();
-    expect(h.root.textContent).not.toContain("Obsolete private plan");
-    h.location.hash = "#tasks/routines"; await tick();
+    const h = await harness({ transport: path => path.endsWith("/personal-schedules") ? pending.promise : undefined });
+    await h.login(); h.location.hash = "#tasks/schedules"; await tick();
     h.store.set("voxloom.console.logout-epoch", "new-account"); h.window.dispatch("storage", { key: "voxloom.console.logout-epoch" });
+    pending.resolve(Response.json({ schedules: [{ scheduleId: "11111111-1111-4111-8111-111111111111", summary: "Obsolete private plan", agent: { agentId: "agent_fake_one", ownerAccountId: "user_fake", name: "Fake Agent" }, message: "old", enabled: true, revision: 1, nextRunAt: null }] })); await tick();
     expect(h.root.textContent).not.toContain("Obsolete private plan"); expect(h.byId("auth-password").value).toBe("");
-  });
-
-  test("run records and announcements use their own real APIs rather than legacy links", async () => {
-    const h = await harness({ transport: path => path.endsWith("/installations") || path.endsWith("/announcements") ? Promise.resolve(Response.json([])) : path.endsWith("/tasks") ? Promise.resolve(Response.json({ total: 0, states: {} })) : undefined });
-    await h.login(); h.location.hash = "#tasks/history"; await tick();
-    expect(h.byId("runs-installation").value).toBe(""); expect(h.calls.some(call => call.path.endsWith("/tasks"))).toBe(true);
-    h.location.hash = "#tasks/announcements"; await tick();
-    expect(h.byId("announcement-agent").value).toBe(""); expect(h.calls.some(call => call.path.endsWith("/announcements"))).toBe(true);
-    expect(h.button("创建广播草稿").disabled).toBe(true);
   });
 
   test("signed out offers working native login and never loads private data", async () => {
@@ -304,7 +264,7 @@ describe("real Console app bundle", () => {
   });
 
   test("model changes clear incompatible effort explicitly; qca requires user IDs", async () => {
-    const h = await harness({ agents: [fakeAgent({ thinkingEffort: "high" })] }); await h.login();
+    const h = await harness({ operator: true, agents: [fakeAgent({ thinkingEffort: "high" })] }); await h.login();
     expect(h.byId("field-thinkingEffort").children.map(node => node.value)).toEqual(["", "auto", "low", "high"]);
     h.input("field-modelId", "fake-plain", "change"); expect(h.byId("field-thinkingEffort").value).toBe(""); expect(h.root.textContent).toContain("已清除");
     h.input("field-kind", "qca", "change"); expect(h.byId("field-qcaAgentId").value).toBe(""); expect(h.byId("field-qcaEnvironmentId").value).toBe("");
@@ -320,9 +280,9 @@ describe("real Console app bundle", () => {
   });
 
   test("late dialog close cannot dismiss a newer dialog; public save must confirm", async () => {
-    const h = await harness(); await h.login();
+    const h = await harness({ operator: true }); await h.login();
     h.input("field-displayName", "Fake public"); h.input("field-pzoneAccess", "public", "change");
-    h.button("Agents").click(); await tick(); const old = h.document.body.querySelectorAll("dialog")[0];
+    h.button("供给").click(); await tick(); const old = h.document.body.querySelectorAll("dialog")[0];
     h.button("保存并离开").click(); await tick(); old.dispatch("close");
     expect(h.calls.some(call => call.path.endsWith("/agents/agent_fake_one") && call.init.method === "PATCH")).toBe(false);
     h.button("确认公开并保存").click(); await tick(); expect(h.calls.some(call => call.body?.pzoneAccess === "public")).toBe(true);
@@ -472,7 +432,7 @@ describe("real Console app bundle", () => {
   });
 
   test("chat openness explains invocation authority, owner cost and tool limits before public save", async () => {
-    const h = await harness(); await h.login();
+    const h = await harness({ operator: true }); await h.login();
     h.input("field-displayName", "Public chat agent");
     expect(h.byId("field-pzoneAccess").children.map(node => node.textContent)).toEqual(["仅自己可调用", "已登录用户可调用", "匿名访客也可调用"]);
     h.input("field-pzoneAccess", "public", "change"); h.button("保存配置").click(); await tick();
@@ -493,7 +453,7 @@ describe("real Console app bundle", () => {
 
   test("ready QCA catalog is usable while the unrelated local model read is still pending", async () => {
     const local = deferred<Response>();
-    const h = await harness({ transport: path => path.endsWith("/models") ? local.promise : undefined });
+    const h = await harness({ operator: true, transport: path => path.endsWith("/models") ? local.promise : undefined });
     await h.login(); h.input("field-kind", "qca", "change");
     expect(h.byId("field-qcaAgentId").children.some(node => node.value === "agent_fake_remote")).toBe(true);
     local.resolve(Response.json(fakeCatalog)); await tick();
@@ -501,18 +461,20 @@ describe("real Console app bundle", () => {
 
   test("save-and-leave applies current QCA selection authorization rather than only field syntax", async () => {
     let removed = false;
-    const h = await harness({ transport: path => path.endsWith("/qca/catalog") ? Promise.resolve(Response.json(removed ? { ...fakeQcaCatalog, agents: [], environments: [] } : fakeQcaCatalog)) : undefined });
+    const h = await harness({ operator: true, transport: path => path.endsWith("/qca/catalog") ? Promise.resolve(Response.json(removed ? { ...fakeQcaCatalog, agents: [], environments: [] } : fakeQcaCatalog)) : undefined });
     await h.login();
     h.input("field-displayName", "Remote draft"); h.input("field-kind", "qca", "change");
     h.input("field-qcaAgentId", "agent_fake_remote", "change"); h.input("field-qcaEnvironmentId", "env_fake_remote", "change");
+    // R9: the QCA controls live in the operator's collapsed 高级 fold.
+    h.root.querySelectorAll("button").find((node: NodeStub) => node.className.includes("vl-fold-head") && node.textContent.includes("高级"))!.click();
     removed = true; h.button("重新读取 QCA 目录").click(); await tick();
-    h.button("Agents").click(); await tick(); h.button("保存并离开").click(); await tick();
+    h.button("供给").click(); await tick(); h.button("保存并离开").click(); await tick();
     expect(h.calls.some(call => call.init.method === "PATCH")).toBe(false);
     expect(h.location.hash).toBe(agentHash);
   });
 
   test("the Agents list opens the persisted remote target", async () => {
-    const h = await harness({ agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
+    const h = await harness({ operator: true, agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
     await h.login("agents");
     expect(agentRow(h, "agent_fake_one").textContent).toContain("fake-model");
     expect(agentRow(h, "agent_remote_definition").textContent).toContain("QCA");
@@ -523,7 +485,7 @@ describe("real Console app bundle", () => {
   });
 
   test("switching between QCA and local editors keeps each saved execution target", async () => {
-    const h = await harness({ agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
+    const h = await harness({ operator: true, agents: [fakeAgent(), fakeAgent({ agentId: "agent_remote_definition", displayName: "Remote coder", kind: "qca", modelId: "qca:remote", capabilityPacks: ["coding"], qcaAgentId: "agent_archived_target", qcaEnvironmentId: "env_archived_target" })] });
     await h.login("agents"); await editAgent(h, "agent_remote_definition");
     expect(h.byId("field-qcaAgentId").value).toBe("agent_archived_target"); expect(h.byId("field-qcaEnvironmentId").value).toBe("env_archived_target");
     h.button("‹ Agents").click(); await tick(); await editAgent(h, "agent_fake_one");
@@ -532,12 +494,12 @@ describe("real Console app bundle", () => {
   });
 
   test("QCA catalog errors leave local editing available; model errors leave the QCA conversion available", async () => {
-    const local = await harness({ transport: path => path.endsWith("/qca/catalog") ? Promise.resolve(Response.json({}, { status: 503 })) : undefined });
+    const local = await harness({ operator: true, transport: path => path.endsWith("/qca/catalog") ? Promise.resolve(Response.json({}, { status: 503 })) : undefined });
     await local.login();
     expect(local.byId("field-kind").children.find(node => node.value === "qca")?.disabled).toBe(true);
     local.input("field-displayName", "Local during QCA outage"); local.button("保存配置").click(); await tick();
     expect(local.calls.find(call => call.init.method === "PATCH")?.body).toEqual({ expectedRevision: 3, displayName: "Local during QCA outage" });
-    const remote = await harness({ transport: path => path.endsWith("/models") ? Promise.resolve(Response.json({}, { status: 503 })) : undefined });
+    const remote = await harness({ operator: true, transport: path => path.endsWith("/models") ? Promise.resolve(Response.json({}, { status: 503 })) : undefined });
     await remote.login();
     remote.input("field-displayName", "Remote during model outage"); remote.input("field-kind", "qca", "change");
     remote.input("field-qcaAgentId", "agent_fake_remote", "change"); remote.input("field-qcaEnvironmentId", "env_fake_remote", "change");
@@ -547,7 +509,7 @@ describe("real Console app bundle", () => {
 
   test("late QCA catalog preserves archived selection and focused draft without upgrading hidden fields", async () => {
     const pending = deferred<Response>();
-    const h = await harness({ agents: [fakeAgent({ kind: "qca", modelId: "legacy:remote", qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" })], transport: path => path.endsWith("/qca/catalog") ? pending.promise : undefined });
+    const h = await harness({ operator: true, agents: [fakeAgent({ kind: "qca", modelId: "legacy:remote", qcaAgentId: "agent_archived", qcaEnvironmentId: "env_archived" })], transport: path => path.endsWith("/qca/catalog") ? pending.promise : undefined });
     await h.login();
     const name = h.input("field-displayName", "Renamed archived"); name.focus();
     pending.resolve(Response.json(fakeQcaCatalog)); await tick();
@@ -563,7 +525,9 @@ describe("real Console app bundle", () => {
     await h.login(); h.menuButton("退出登录").click(); await tick(); await h.login(); await tick();
     const name = h.input("field-displayName", "Current account draft"); name.focus();
     pending.resolve(Response.json({ ...fakeQcaCatalog, agents: [{ id: "agent_old_account", name: "Prior account only", version: 1 }] })); await tick();
-    expect(h.byId("field-qcaAgentId").textContent).not.toContain("Prior account only"); expect(h.byId("field-qcaAgentId").textContent).toContain("Fake remote");
+    // R9: a participant's editor has no QCA controls at all; the stale catalog must not surface anywhere.
+    expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.id === "field-qcaAgentId")).toBe(false);
+    expect(h.root.textContent).not.toContain("Prior account only");
     expect(h.byId("field-displayName")).toBe(name); expect(name.value).toBe("Current account draft");
   });
 
@@ -740,47 +704,13 @@ describe("real Console app bundle", () => {
   });
 
   test("every rendered agents-table sits inside a table-scroll wrapper", async () => {
-    // ui/dom.ts owns tableScroll(); agents/view.ts and telemetry/view.ts still
-    // hand-roll `el("div", "table-scroll")`. Whichever spelling is used, the
-    // mounted DOM must keep the single invariant: no wide table escapes its
-    // horizontal scroll wrapper.
-    const quantity = { value: null, knownMinimum: null, coverage: "unavailable", overflow: false };
-    const totals = {
-      publicRunCount: 0, physicalStreamCount: 0,
-      usage: { eventCount: 0, inputTokens: quantity, outputTokens: quantity, normalizedInputTokens: quantity, normalizedTotalTokens: quantity,
-        reportedTotalTokens: quantity, cacheReadTokens: quantity, cacheWriteTokens: quantity, reasoningTokens: quantity,
-        reportedCostMicrounits: { ...quantity, provenance: "reported", currency: null } },
-      model: { providerAttemptCount: 0, startedFallbackCount: 0, missingUsageAttemptCount: 0, uncorrelatedUsageEventCount: 0, identityCoverage: "unavailable", countsCoverage: "unavailable" },
-      summary: { coverage: "observed", eventCount: 0, scannedEventCount: 0, eventScanLimit: 1000, truncated: false, pendingRunCount: 0,
-        unavailableRunCount: 0, partialRunCount: 0, gapRunCount: 0, unsupportedContractEventCount: 0, contractVersions: [], gapReasons: [],
-        diagnosticsTruncated: false, delivery: "unavailable" },
-    };
-    const h = await harness({ agents: [], transport: path => {
-      if (!path.startsWith("/api/admin/v1/telemetry/overview?")) return undefined;
-      const query = new URL(path, "https://console.invalid").searchParams;
-      return Promise.resolve(Response.json({ schemaVersion: "voxloom.telemetry.v1", availability: "available",
-        data: { ...totals, window: { from: Number(query.get("from")), to: Number(query.get("to")) },
-          agents: [{ ...totals, agentId: null }], agentGroupLimit: 100, agentGroupsTruncated: false } }));
-    } });
+    // The Agents list is a dataTable: its grid scrolls inside the table's own scroll container. (The telemetry table moved
+    // to the operator shell in R9; its wrapper is asserted by telemetry.test.ts.)
+    const h = await harness({ agents: [] });
     await h.login();
-    const tables = () => h.root.querySelectorAll("table")
-      .filter((node: NodeStub) => String(node.className).split(/\s+/).includes("agents-table"));
-    const assertWrapped = (label: string) => {
-      const rendered = tables();
-      expect(rendered.length, label + " renders at least one agents-table").toBeGreaterThan(0);
-      for (const table of rendered) {
-        expect(table.parentNode?.tagName, label + " wrapper element").toBe("DIV");
-        expect(String(table.parentNode?.className ?? "").split(/\s+/), label + " wrapper class").toContain("table-scroll");
-      }
-    };
     expect(h.location.hash).toBe("#agents");
-    // The Agents list is a dataTable: its grid scrolls inside the table's own scroll container.
     const grid = h.root.querySelectorAll("table").find((node: NodeStub) => String(node.className).split(/\s+/).includes("vl-grid"))!;
     expect(String(grid.parentNode?.className ?? "").split(/\s+/)).toContain("vl-scroll");
-    h.location.hash = "#telemetry"; await tick();
-    expect(h.location.hash).toBe("#tasks/diagnostics");
-    expect(h.calls.some(call => call.path.startsWith("/api/admin/v1/telemetry/overview?"))).toBe(true);
-    assertWrapped("telemetry");
   });
 });
 
@@ -843,10 +773,10 @@ test("a history traversal that never fires an event recovers through the watchdo
   expect(h.location.hash).toBe(agentHash);
   h.button("放弃并离开").click(); await tick();
   expect(h.location.hash).toBe("#agents");
-  h.button("设置").click(); await tick();
+  h.menuButton("设置").click(); await tick();
   expect(h.location.hash).toBe("#settings");
-  h.button("会话与渠道").click(); await tick(); h.button("推送机器人").click(); await tick();
-  expect(h.location.hash).toBe("#channels/robots");
+  h.button("个人资源").click(); await tick(); h.button("MCP").click(); await tick();
+  expect(h.location.hash).toBe("#personal/mcp");
 });
 
 test("a navigation refused by an in-flight platform action says why instead of dying silently", async () => {
@@ -856,7 +786,7 @@ test("a navigation refused by an in-flight platform action says why instead of d
   h.button("停用 Agent").click(); await tick();
   h.button("确认停用").click(); await tick();
   expect(h.calls.some(call => call.path.endsWith("/disable"))).toBe(true);
-  h.button("设置").click(); await tick();
+  h.menuButton("设置").click(); await tick();
   expect(h.root.textContent).toContain("当前有操作正在进行，请等待完成后再切换。");
   expect(h.location.hash).toBe(agentHash);
   gate.resolve(Response.json(fakeAgent({ enabled: false, revision: 4 }))); await tick();
@@ -917,7 +847,7 @@ test("a traversal refused by an in-flight platform action restores the cursor an
 test("a fenced page refuses a traversal out loud and keeps URL and view on the same page", async () => {
   // V2 robots delete (row 「…」 menu → 删除 → confirm) reports a toast and no longer fences the page, so the traversal guard is
   // exercised through the 入站连接 add drawer: a write that fails with 500 leaves the draft in place, and that draft guards Back.
-  const h = await harness({ transport: (path, init) => {
+  const h = await harness({ operator: true, transport: (path, init) => {
     // Only the connection write fails; login and every read stay on the fake server.
     if (init.method && init.method !== "GET" && path.includes("/channels")) return Promise.resolve(Response.json({ error: "server down" }, { status: 500 }));
     if (/\/(channels|conversations\/discovered|installations)$/.test(path)) return Promise.resolve(Response.json([]));
@@ -926,7 +856,7 @@ test("a fenced page refuses a traversal out loud and keeps URL and view on the s
   const body = () => h.document.body.textContent;
   await h.login(); await tick();
   h.location.hash = "#connections"; await tick();
-  expect(h.location.hash).toBe("#channels/connections");
+  expect(h.location.hash).toBe("#rooms/connections");
   h.button("接入连接").click(); await tick();
   h.input("connection-displayName", "New"); h.input("connection-clientId", "appid"); h.input("connection-clientSecret", "s"); h.input("connection-robotCode", "bot");
   h.button("保存连接").click(); await tick(); await tick();
@@ -937,7 +867,7 @@ test("a fenced page refuses a traversal out loud and keeps URL and view on the s
   expect(body()).toContain("有未保存的更改");
   h.button("继续编辑").click(); await tick();
   expect(body()).toContain("当前页面有未处理的操作或草稿，请先处理后再返回。");
-  expect(h.location.hash).toBe("#channels/connections");
+  expect(h.location.hash).toBe("#rooms/connections");
   expect(h.root.querySelectorAll("*").some((node: NodeStub) => node.getAttribute("data-feature") === "connections")).toBe(true);
   // Refusal copy belongs to the declined navigation. Once a route renders, the
   // old complaint must not sit on top of the new page.

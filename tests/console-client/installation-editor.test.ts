@@ -81,7 +81,7 @@ test("Resources detail form still validates against newly loaded Agents after a 
   let enabled = true;
   const item = { ...installation, repositoryBindings: [], codingWorkspaceId: null };
   const h = await featureHarness("./features/installations/index.ts", "createInstallationsPage", async (path, input) => input?.method ? receipt(input.body, item)
-    : path === "/installations" ? [item] : path === "/agents" ? [{ ...agent, enabled, knowloomKbs: [] }] : path === "/conversations/discovered" ? [conversation] : []);
+    : path === "/installations" ? [item] : path === "/agents" ? [{ ...agent, enabled, knowloomKbs: [] }] : path === "/conversations/discovered" ? [conversation] : [], true);
   try {
     await h.page.refresh(); (h.page.node.querySelectorAll("tr") as any[]).find(r => r.dataset.rowId === JSON.stringify(["c1", "g1"]))!.click(); await flush();
     expect(h.page.isDirty()).toBe(false); enabled = false; await h.page.refresh(); await flush();

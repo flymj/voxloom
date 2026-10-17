@@ -12,10 +12,6 @@ import { button, el, field, icon, input, note, status } from "./ui/dom.ts";
 import { createDialogs } from "./ui/dialog.ts";
 import { createContextualEditorHost, type ContextualEditorHost } from "./ui/contextual-editor.ts";
 import type { FeatureContext, FeaturePage } from "./features/types.ts";
-import { createRoutinesPage } from "./features/routines/index.ts";
-import { createRunsPage } from "./features/runs/index.ts";
-import { createTelemetryPage } from "./features/telemetry/index.ts";
-import { createAnnouncementsPage } from "./features/announcements/index.ts";
 import { createConnectionsPage } from "./features/connections/index.ts";
 import { createInstallationsPage } from "./features/installations/index.ts";
 import { createRobotsPage } from "./features/robots/index.ts";
@@ -26,14 +22,11 @@ import { createMcpPage } from "./features/mcp/index.ts";
 import { createOpsPage } from "./features/ops/index.ts";
 import { createExecutionTargetsPage } from "./features/execution-targets/index.ts";
 import { createSettingsPage } from "./features/settings/index.ts";
-import { createAccountsPage } from "./features/accounts/index.ts";
 import { createTeamsPage } from "./features/teams/index.ts";
-import { createGroupsPage } from "./features/groups/index.ts";
 import { createProvisionsPage } from "./features/provisions/index.ts";
 import { createAccessPage } from "./features/access/index.ts";
 import { createHealthPage } from "./features/health/index.ts";
 import { createRoomsPage } from "./features/rooms/index.ts";
-import { createOverviewPage } from "./features/overview/index.ts";
 import { createHomePage } from "./features/home/index.ts";
 import { createPersonalTasksPage } from "./features/personal-tasks/index.ts";
 import { createSkillsPage } from "./features/skills/index.ts";
@@ -41,35 +34,28 @@ import { createCapabilitySharesPage } from "./features/capability-shares/index.t
 import { createPersonalResourcesPage } from "./features/personal-account/resources.ts";
 import { createPersonalAccountPage } from "./features/personal-account/index.ts";
 import { parseRoute, canonicalHash, agentListHash as listHash, agentEditHash as editHash, sessionsForAgentHash, agentAssistantHash as assistantHash, workspaceRoutes, operatorRoutes, type Audience, type FeatureRoute, type Route } from "./core/routes.ts";
-import { agentTabs, createTabRow, createWorkspaceNavigation } from "./ui/feature-workspace.ts";
+import { createWorkspaceNavigation } from "./ui/feature-workspace.ts";
 
 const features = {
   home: { label: "首页", create: createHomePage, operatorOnly: false },
   personalTasks: { label: "任务", create: createPersonalTasksPage, operatorOnly: false },
   personalSchedules: { label: "定时任务", create: (ctx: FeatureContext) => createPersonalTasksPage(ctx, undefined, undefined, "schedules"), operatorOnly: false },
-  overview: { label: "运行概览", create: createOverviewPage, operatorOnly: false },
-  connections: { label: "入站连接", create: createConnectionsPage, operatorOnly: false },
+  connections: { label: "入站连接", create: createConnectionsPage, operatorOnly: true },
   installations: { label: "会话", create: createInstallationsPage, operatorOnly: false },
-  robots: { label: "推送机器人", create: createRobotsPage, operatorOnly: false },
-  routines: { label: "定时任务", create: createRoutinesPage, operatorOnly: false },
-  runs: { label: "运行记录", create: createRunsPage, operatorOnly: false },
-  telemetry: { label: "遥测", create: createTelemetryPage, operatorOnly: false },
-  announcements: { label: "主动广播", create: createAnnouncementsPage, operatorOnly: false },
+  robots: { label: "推送机器人", create: createRobotsPage, operatorOnly: true },
   library: { label: "知识库", create: createManagedKnowledgePage, operatorOnly: false },
   platformKnowledge: { label: "知识库", create: createPlatformKnowledgePage, operatorOnly: true },
-  workspaces: { label: "代码仓库", create: createWorkspacesPage, operatorOnly: false },
+  workspaces: { label: "代码仓库", create: createWorkspacesPage, operatorOnly: true },
   skillLibrary: { label: "Skill", create: createSkillsPage, operatorOnly: false },
   personalMcp: { label: "MCP", create: createMcpPage, operatorOnly: false },
   platformMcp: { label: "MCP 服务", create: createMcpPage, operatorOnly: true },
-  ops: { label: "任务看板", create: createOpsPage, operatorOnly: false },
-  targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: false },
+  healthBoards: { label: "任务看板", create: createOpsPage, operatorOnly: true },
+  targets: { label: "执行机器", create: createExecutionTargetsPage, operatorOnly: true },
   settings: { label: "设置", create: createSettingsPage, operatorOnly: false },
   workAccounts: { label: "工作帐号", create: createPersonalResourcesPage, operatorOnly: false },
   capabilityShares: { label: "共享给群", create: createCapabilitySharesPage, operatorOnly: false },
-  teams: { label: "协作团队", create: createTeamsPage, operatorOnly: false },
+  teams: { label: "协作团队", create: createTeamsPage, operatorOnly: true },
   account: { label: "我的账号", create: createPersonalAccountPage, operatorOnly: false },
-  accounts: { label: "帐号管理", create: createAccountsPage, operatorOnly: true },
-  groups: { label: "用户组", create: createGroupsPage, operatorOnly: true },
   provisions: { label: "平台供给", create: createProvisionsPage, operatorOnly: true },
   accessAccounts: { label: "帐号", create: (ctx: FeatureContext) => createAccessPage(ctx, "accounts"), operatorOnly: true },
   accessGroups: { label: "用户组", create: (ctx: FeatureContext) => createAccessPage(ctx, "groups"), operatorOnly: true },
@@ -565,8 +551,8 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     let agentsCount: HTMLElement | null = null;
     roomsBadge = null;
     const entries = participant
-      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["agents", "Agents", "model"], ["personal", "个人资源", "tool"], ["channels", "会话与渠道", "chat"], ["shares", "共享给群", "link"]] as const
-      : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"]] as const;
+      ? [["home", "首页", "agents"], ["tasks", "我的任务", "board"], ["agents", "Agents", "model"], ["personal", "个人资源", "tool"], ["channels", workspaceRoutes.channels.label, "chat"], ["shares", "共享给群", "link"]] as const
+      : [["access", operatorRoutes.access.label, "user"], ["supply", operatorRoutes.supply.label, "library"], ["rooms", operatorRoutes.rooms.label, "board"], ["health", operatorRoutes.health.label, "tool"], ["config", operatorRoutes.config.label, "settings"]] as const;
     for (const [key, label, symbol] of entries) {
       const control = button(label, () => { if (current(epoch)) void navigate("#" + key); });
       control.prepend(icon(symbol));
@@ -581,10 +567,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (participant) {
       const help = el("p", "rail-help");
       help.append(el("span", "", "选择服务，开始对话。"), el("span", "", "个人定制只对自己生效。"));
-      const bottom = el("div", "rail-bottom"), secondary = el("nav", "rail-secondary");
-      secondary.setAttribute("aria-label", "次级入口");
-      const config = button("设置", () => { if (current(epoch)) void navigate("#settings"); }, "rail-link");
-      config.dataset.base = "rail-link"; config.prepend(icon("settings")); navigationButtons.set("settings", config); secondary.append(config);
+      const bottom = el("div", "rail-bottom");
       // The user block is a menu: 我的账号 (identity and keys) and 退出登录.
       const name = view.user?.displayName || view.user?.username || "", person = el("div", "rail-person"), who = el("div");
       who.append(el("strong", "", name), el("small", "", "参与者"));
@@ -595,11 +578,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       trigger.addEventListener("click", () => setMenu(menu.hidden));
       const accountItem = button("我的账号", () => { setMenu(false); if (current(epoch)) void navigate("#account"); }, "rail-menu-item");
       accountItem.dataset.base = "rail-menu-item"; accountItem.setAttribute("role", "menuitem"); navigationButtons.set("account", accountItem);
+      // R9: 设置 (模型 / 联网搜索 key / 密码) lives under the account menu, not in the sidebar.
+      const settingsItem = button("设置", () => { setMenu(false); if (current(epoch)) void navigate("#settings"); }, "rail-menu-item");
+      settingsItem.dataset.base = "rail-menu-item"; settingsItem.setAttribute("role", "menuitem"); navigationButtons.set("settings", settingsItem);
       const logoutItem = button("退出登录", () => { setMenu(false); if (current(epoch)) void navigate(currentHash, true); }, "rail-menu-item"); logoutItem.setAttribute("role", "menuitem");
-      menu.append(accountItem, logoutItem); person.append(menu, trigger);
+      menu.append(accountItem, settingsItem, logoutItem); person.append(menu, trigger);
       app.addEventListener("click", (event: Event) => { let node = event.target as Node | null; while (node && node !== person) node = node.parentNode; if (!node) setMenu(false); });
       app.addEventListener("keydown", (event: KeyboardEvent) => { if (event.key === "Escape" && !menu.hidden) { setMenu(false); trigger.focus(); } });
-      bottom.append(secondary, person); sidebar.append(help, bottom);
+      bottom.append(person); sidebar.append(help, bottom);
     }
     const main = el("div", "shell"), topbar = el("header", "topbar");
     const identity = view.operator ? "平台操作者" : view.user?.displayName || view.user?.username || "";
@@ -671,7 +657,6 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     if (value.page === "task") return "tasks";
     if (value.page === "not-found") return null;
     if (value.page !== "feature") return "agents";
-    if (value.root === "platform") return null;
     if (value.root === "teams" || value.root === "agents") return "agents";
     return value.root;
   }
@@ -682,21 +667,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       case "not-found": return "未找到页面";
       case "feature": {
         if (value.root === "account") return "我的账号";
-        if (value.root === "teams") return "Agents / 协作团队";
         if (value.root === "agents") return "Agents / 配置助手";
-        if (value.root === "platform") return "无权访问";
         if (value.root === "shares") return "共享给群";
         if (value.root === "settings") return "设置";
         const group = groupOf(value.root);
-        return group ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? features[value.key].label) : features[value.key].label;
+        return group ? group.views.length > 1 ? group.label + " / " + (group.views.find(child => child.key === value.key)?.label ?? features[value.key].label) : group.label : features[value.key].label;
       }
       default: return "Agents / 助手";
     }
-  }
-  /** Tabs of the Agents group (助手 | 协作团队), the same tab-row component the other groups use. */
-  function agentNavigation(active: "agents" | "teams"): HTMLElement {
-    const epoch = generation;
-    return createTabRow("Agents视图", agentTabs(active), hash => { if (current(epoch)) void navigate(hash); });
   }
   function renderFeature(value: FeatureRoute | HomeRoute, taskId?: string, taskTab?: "collab") {
     if (!pageHost) return;
@@ -771,12 +749,13 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       // (deep links only), a routed task, Home, 共享给群, 设置 and 我的账号 have none.
       const operatorRoot = value.root in operatorRoutes, view = (value as { view?: string }).view;
       if (audience === "participant") {
-        workspaceNavigation = value.root === "agents" || value.root === "teams" ? agentNavigation(value.root === "teams" ? "teams" : "agents")
-          : value.root === "tasks" ? (taskId === undefined && (view === "mine" || view === "schedules") ? createWorkspaceNavigation("tasks", view, hash => { if (live()) void navigate(hash); }) : null)
-          : value.root === "personal" || value.root === "channels" ? createWorkspaceNavigation(value.root, view ?? null, hash => { if (live()) void navigate(hash); }) : null;
+        workspaceNavigation = value.root === "tasks" ? (taskId === undefined && (view === "mine" || view === "schedules") ? createWorkspaceNavigation("tasks", view, hash => { if (live()) void navigate(hash); }) : null)
+          : value.root === "personal" ? createWorkspaceNavigation(value.root, view ?? null, hash => { if (live()) void navigate(hash); }) : null;
       } else {
-        const subnav = value.root === "account" || value.root === "teams" || value.root === "home" || value.root === "agents" || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length < 2);
-        workspaceNavigation = subnav ? null : createWorkspaceNavigation(value.root as never, view as string, hash => { if (live()) void navigate(hash); });
+        // 协作团队 keeps its own root (it navigates by `#teams/<id>`) but shows the 用户与授权 tab row.
+        const subnav = value.root === "account" || value.root === "home" || value.root === "agents" || (operatorRoot && operatorRoutes[value.root as keyof typeof operatorRoutes].views.length < 2);
+        workspaceNavigation = value.root === "teams" ? createWorkspaceNavigation("access", "teams", hash => { if (live()) void navigate(hash); })
+          : subnav ? null : createWorkspaceNavigation(value.root as never, view as string, hash => { if (live()) void navigate(hash); });
       }
       pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), page.node);
       void page.refresh().catch(error => { if (live()) notice(errorMessage(error)); });
@@ -809,13 +788,13 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     notice("");
     const value = route(currentHash), epoch = generation, participant = audience === "participant";
     const selectedKey = participant ? participantNavKey(value)
-      : value.page === "feature" ? value.root : value.page === "task" ? "tasks" : value.page === "not-found" ? null : value.page === "home" ? null : audience === "operator" ? "access" : "agents";
+      : value.page === "feature" ? (value.root === "teams" ? "access" : value.root) : value.page === "task" ? "tasks" : value.page === "not-found" ? null : value.page === "home" ? null : audience === "operator" ? "access" : "agents";
     for (const [key, control] of navigationButtons) {
       const active = key === selectedKey;
       control.className = ((control.dataset.base ?? "") + (active ? " active" : "")).trim();
       control.setAttribute("aria-current", active ? "page" : "false");
     }
-    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" && value.root !== "teams" ? groupOf(value.root) : null;
+    const group = value.page === "feature" && value.root !== "account" && value.root !== "agents" && (value.root !== "teams" || !participant) ? groupOf(value.root === "teams" ? "access" : value.root) : null;
     if (participant) {
       if (breadcrumbPage) breadcrumbPage.textContent = participantPageName(value);
     } else {
@@ -854,7 +833,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         assistant: id => { if (activeList()) void navigate(assistantHash(id)); },
       });
       listUI = list;
-      workspaceNavigation = participant ? agentNavigation("agents") : null;
+      workspaceNavigation = null;
       pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), list.node); updateList();
       if (value.page === "new") openCreate(true);
       return;
@@ -1004,7 +983,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     }
     editorUI = createAgentEditor(snapshot, models, modelMessage, {
       workspaceStatus: () => savedRecord()?.workspaceStatus,
-      skills: scope(), kbs: scope(), mcp: scope(),
+      skills: scope(), kbs: scope(), mcp: scope(), operator: !participant,
       manageSkills: () => { if (valid()) void navigate("#personal/skills"); },
       ...(participant ? {
         manageMcp: () => { if (valid()) void navigate("#personal/mcp"); },
@@ -1043,7 +1022,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       },
     }, section);
     // The editor fills the page: only its own right column scrolls.
-    workspaceNavigation = participant ? agentNavigation("agents") : null;
+    workspaceNavigation = null;
     pageHost.replaceChildren(...(workspaceNavigation ? [workspaceNavigation] : []), editorUI.node);
     editorUI.update(instance.view(), editorReloading);
     void editorUI.load();

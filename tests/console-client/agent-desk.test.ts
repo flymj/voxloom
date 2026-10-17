@@ -14,7 +14,9 @@ const body = (h: Awaited<ReturnType<typeof editor>>) => h.root.ownerDocument.bod
 test("the participant editor has the section list, no session-binding block and no workspace reads", async () => {
   const h = await editor();
   expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
-  for (const id of ["field-displayName", "field-service-portrait", "field-modelId", "field-capability-exec", "field-instructions", "field-workspace-path"]) expect(h.document.getElementById(id), id).toBeTruthy();
+  for (const id of ["field-displayName", "field-modelId", "field-capability-exec", "field-instructions", "field-workspace-path"]) expect(h.document.getElementById(id), id).toBeTruthy();
+  // R9: the service profile (avatar, 介绍) is the operator's.
+  for (const id of ["field-service-portrait", "field-kind", "field-pzoneAccess"]) expect(h.root.querySelectorAll("*").some((node: any) => node.id === id), id).toBe(false);
   const text = h.root.textContent;
   for (const gone of ["会话与代码仓库", "添加会话", "workspace-connection", "真实任务执行尚未接入"]) expect(text).not.toContain(gone);
   expect(h.document.getElementById("workspace-connection")).toBeNull();
@@ -36,10 +38,10 @@ test("leaving a dirty editor asks first; Stay keeps the live draft, discarding r
 
 test("saving sends the PATCH with the displayed revision and the editor reflects the new revision", async () => {
   const h = await editor();
-  h.input("field-displayName", "Saved name"); h.input("field-service-portrait", "fox", "change");
+  h.input("field-displayName", "Saved name");
   h.button("保存配置").click(); await tick(); await tick();
   const patch = h.calls.find(call => call.init.method === "PATCH")!;
-  expect(patch.body).toMatchObject({ expectedRevision: 3, displayName: "Saved name", serviceProfile: { portrait: "fox" } });
+  expect(patch.body).toEqual({ expectedRevision: 3, displayName: "Saved name" });
   expect(h.document.getElementById("field-displayName")!.value).toBe("Saved name");
   expect(h.root.textContent).toContain("配置已同步"); expect(h.root.textContent).toContain("v4");
   done(h);

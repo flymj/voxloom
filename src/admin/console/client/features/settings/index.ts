@@ -10,7 +10,7 @@ import { secretRow, secretState, type SecretState } from "./secret-row.ts";
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean; capability_checks: RecordValue };
 type RecordValue = Record<string, unknown>;
-type Category = "models" | "settings" | "web";
+type Category = "models" | "settings" | "web" | "account";
 type ImportModel = { modelId: string; upstreamModel: string; label: string };
 type ImportPlan = { providerId: string; token: string; epoch: number; missing: ImportModel[]; selected: Set<string>; used: boolean; controls: HTMLFieldSetElement };
 const record = (value: unknown): RecordValue => typeof value === "object" && value !== null && !Array.isArray(value) ? value as RecordValue : {};
@@ -42,7 +42,9 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   const testResults = new Map<string, TestState>();
   let testingModel: string | undefined, updatedAt: number | null = null;
   // 重新读取 is the refresh icon beside the title (spec §3); the personal account lives in the avatar menu.
-  const shell = pageShell({ title: "设置", subtitle: "模型目录、运行参数与网页搜索；凭据只写不回显。", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
+  // R9: a participant's 设置 is 模型 / 联网搜索 key / 帐号 (密码, 钉钉身份); the platform parameters live on the operator's 平台设置.
+  const operatorPage = ctx.session.operator === true;
+  const shell = pageShell({ title: operatorPage ? "平台设置" : "设置", subtitle: operatorPage ? "平台模型目录、运行参数与集成；凭据只写不回显。" : "模型、联网搜索密钥与帐号；凭据只写不回显。", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
   tabs.setAttribute("role", "tablist");
   node.append(shell.el, tabs, message, content, editor, report); report.hidden = true;
   let category: Category = "models", disposed = false, loading = false, acting = false, switching = false, locked = false;
@@ -82,7 +84,9 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   async function confirm(impact: string) { return await ctx.dialogs.ask("确认设置操作", impact, [["cancel", "取消"], ["yes", "确认"]] as const, "cancel") === "yes"; }
   async function write(path: string, body: object, method: "POST" | "PUT" | "PATCH", epoch: number, impact?: string) {
-    guard(epoch); if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
+    guard(epoch);
+    // Platform parameters (/settings) are never sent from a participant console.
+    if (!operator && path === "/settings") throw new ApiError(0, "operator_required", "该设置仅平台操作者可修改。"); if (locked) throw new ApiError(0, "reload_required", "上次操作结果未确认，请先重新读取；不会自动重发。");
     if (impact && !await confirm(impact)) throw new ApiError(0, "cancelled", "已取消，输入的密钥已清空。");
     guard(epoch);
     try { return await ctx.request(path, { method, body }); }
@@ -113,15 +117,16 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         providers = Object.fromEntries(Object.entries(record(data.providers)).map(([id, value]) => { const p = record(value); return [id, { label: string(p.label), base_url: p.shared === true ? "" : string(p.base_url), api_format: string(p.api_format), credential_status: string(p.credential_status), shared: p.shared === true }]; }));
         catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), capability_checks: record(m.capability_checks), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
       } else {
-        // The platform switch (operator) and the runtime tab need /settings; the web tab for a participant only needs credentials.
-        if (target === "settings" || operator) {
+        // Only the operator's tabs read /settings; a participant's web tab only needs its own credentials.
+        if (operator && (target === "settings" || target === "web")) {
           const data = record(await ctx.request("/settings"));
           if (!current() || ticket !== loadEpoch || target !== category) return;
           // Authenticated URLs are write-only drafts, never retained in page state.
           settings = { schemaVersion: data.schemaVersion, webAccessEnabled: data.webAccessEnabled === true, endpoint: endpoint(data.knowloomMcpUrl), knowloomConfigured: string(data.knowloomMcpUrl).trim().length > 0, maxConcurrentInbox: data.maxConcurrentInbox, codingBriefTimeoutMs: data.codingBriefTimeoutMs, codingBriefSettlementMarginMs: data.codingBriefSettlementMarginMs, workspaceWriteWithoutSandbox: data.workspaceWriteWithoutSandbox === true, workspaceSandbox: string(data.workspaceSandbox), autoProvisionEnabled: record(data.dingtalkAutoProvision).enabled !== false, autoProvisionCap: typeof record(data.dingtalkAutoProvision).maxAccountsPerCorp === "number" ? record(data.dingtalkAutoProvision).maxAccountsPerCorp : null, isolationMode: record(data.isolation).mode === "dedicated_executors" ? "dedicated_executors" : "shared_host", isolationLocalExecution: record(data.isolation).localExecution === "disabled" ? "disabled" : "allowed" };
         }
-        if (!operator) { await readIntegrations(ticket); if (!current() || ticket !== loadEpoch || target !== category) return; }
-        if (target === "settings") await readKnowloom(ticket);
+        if (target === "account") { /* static links to 我的账号 */ }
+        else if (operator ? target === "settings" : target === "web") { await readIntegrations(ticket); if (!current() || ticket !== loadEpoch || target !== category) return; }
+        if (operator && target === "settings") await readKnowloom(ticket);
       }
       if (!current() || ticket !== loadEpoch || target !== category) return;
       locked = false; message.textContent = ""; updatedAt = Date.now(); shell.tick(); if (renderPage) render();
@@ -185,7 +190,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   function settingsForm() {
     const epoch = editorEpoch;
     const brief: Array<[string, number, number]> = operator ? [["codingBriefTimeoutMs", 1000, 300000], ["codingBriefSettlementMarginMs", 0, 60000]] : [];
-    open({ id: "settings", title: "群聊并发", fields: [
+    open({ id: "settings", title: "并发与编程简报", fields: [
       { key: "maxConcurrentInbox", label: "群聊并发数", kind: "number", required: true, min: "1", max: "32", step: "1", hint: "立即生效；同一人的连续提问仍按顺序处理。" },
       ...(operator ? [
         { key: "codingBriefTimeoutMs", label: "编程简报超时（毫秒）", kind: "number" as const, required: true, min: "1000", max: "300000", step: "1" },
@@ -462,7 +467,6 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     connection.replaceChildren(statusBadge(!checked ? "neutral" : reachable ? "ok" : "error", !checked ? "未检查" : reachable ? "可连接" : "不可连接"), line, button("测试连接", () => { void testConnection(); }));
   }
   const heading = (text: string) => { const h = sectionHeading(text); h.className += " acct-heading"; return h; };
-  const unavailable = () => note("平台模式不管理个人集成，请使用个人账号登录。");
   /** 个人知识服务地址: configured state, 轮换 and 清除地址 (only when configured), then the connection status line. */
   function knowloomBlock() {
     const configured = settings.knowloomConfigured === true, shown = string(settings.endpoint);
@@ -477,7 +481,6 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   function qcaBlock() {
     const box = el("div", "acct-block");
-    if (operator) { box.append(unavailable()); return box; }
     const address = string(integrations.qcaEndpoint), token = (integrations.qcaToken ?? { configured: false }) as SecretState;
     const row = el("div", "acct-secret-row"); row.dataset.secretRow = "qcaEndpoint";
     const actions = el("span", "acct-secret-actions");
@@ -523,19 +526,28 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       }
       const catalogWrap = tableScroll(modelTable); catalogWrap.className = "table-scroll model-catalog-wrap"; content.append(catalogWrap); if (!Object.keys(catalog).length) content.append(note("模型目录为空，可发现并导入或手动添加模型。"));
     } else if (category === "settings") {
-      content.append(heading("群聊"), formHost, heading("沙箱"), workspaceWriteRow(), ...(operator ? [heading("钉钉帐号"), autoProvisionRow(), heading("隔离"), isolationRow()] : []), heading("个人知识服务"), knowloomBlock(), heading("QCA 执行器"), qcaBlock());
+      const skillSources = el("p", "hint acct-web-note");
+      skillSources.append("Skill 来源主机与发现目录（skillRoots / skillSourceHosts）在 供给 → Skill 库 中维护：", button("前往 Skill 库", () => { if (current()) ctx.navigate("#supply/skill-library"); }, "text-btn"));
+      content.append(heading("并发与编程简报"), formHost, heading("沙箱"), workspaceWriteRow(), heading("钉钉帐号"), autoProvisionRow(), heading("隔离"), isolationRow(), heading("知识服务地址"), knowloomBlock(), heading("QCA 执行器"), qcaBlock(), heading("Skill 来源"), skillSources);
       if (!form) settingsForm();
+    } else if (category === "account") {
+      const link = el("p", "hint acct-web-note");
+      link.append("密码（可选）和钉钉身份在「我的账号」中查看与设置：", button("前往我的账号", () => { if (current()) ctx.navigate("#account"); }, "text-btn"));
+      content.append(heading("密码（可选）"), note("钉钉创建的帐号无需密码即可使用；设置后也可以在控制台用用户名和密码登录。"), heading("钉钉身份"), note("已关联的钉钉身份可以在「我的账号」中查看和解除。"), link);
     } else {
       const link = el("p", "hint acct-web-note");
-      link.append("单个会话能否访问外网，在该会话上开关：", button("前往会话", () => { if (current()) ctx.navigate("#channels/sessions"); }, "text-btn"));
-      content.append(heading("搜索服务密钥"), webBlock(), link);
+      link.append(operator ? "单个会话可在「会话管理」中改为开启或关闭：" : "单个会话能否访问外网，在该会话上开关：", button("前往会话", () => { if (current()) ctx.navigate(operator ? "#rooms" : "#channels/sessions"); }, "text-btn"));
+      content.append(heading(operator ? "网页访问" : "搜索服务密钥"), webBlock(), link);
     }
   }
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   async function choose(target: Category) { await transition(async () => { category = target; paintTabs(); content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   const tabButtons = new Map<Category, HTMLButtonElement>();
   function paintTabs() { for (const [key, tab] of tabButtons) { const on = key === category; tab.className = on ? "vs-tab active" : "vs-tab"; tab.setAttribute("aria-selected", String(on)); } }
-  for (const [key, label] of [["models", "模型与供应商"], ["settings", "运行设置"], ["web", "网页搜索"]] as const) {
+  const tabList: ReadonlyArray<readonly [Category, string]> = operator
+    ? [["models", "模型与供应商"], ["settings", "运行设置"], ["web", "网页访问"]]
+    : [["models", "模型与供应商"], ["web", "网页搜索"], ["account", "帐号与密码"]];
+  for (const [key, label] of tabList) {
     const tab = button(label, () => { void choose(key); }, "vs-tab"); tab.setAttribute("role", "tab"); tab.dataset.tab = key; tabButtons.set(key, tab); tabs.append(tab);
   }
   paintTabs();

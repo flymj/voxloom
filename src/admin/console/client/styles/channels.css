@@ -20,6 +20,8 @@
 .vc-behavior { display: grid; gap: 4px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
 .vc-behavior-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: end; gap: 8px; }
 .vc-behavior-row .field { margin-bottom: 8px; }
+/* R9: the participant's read-only session summary: label and value on one row. */
+.vc-summary-row { grid-template-columns: 8em minmax(0, 1fr); align-items: baseline; padding: 4px 0; }
 .vc-repo-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; font-size: 12px; }
 .vc-inline-hint { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .vc-section { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }

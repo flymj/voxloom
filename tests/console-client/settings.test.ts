@@ -130,11 +130,11 @@ describe("正式设置页", () => {
     expect(h.page.isBusy()).toBe(false); expect(h.page.node.textContent).toBe(""); expect(writes(h)).toEqual([]);
   });
 
-  for (const action of ["我的账号", "运行设置"]) test(`settings reset during ${action} dirty question cannot leak a scoped rejection or mutate the new session`, async () => {
+  for (const action of ["我的账号", "网页搜索"]) test(`settings reset during ${action} dirty question cannot leak a scoped rejection or mutate the new session`, async () => {
     // Real shell navigation / category transition and the actual scoped dialogs,
     // not the feature harness's unguarded fallback-only reset behavior.
     const h = await appHarness({ catalog: catalog() }); await h.login();
-    h.button("设置").click(); await tick();
+    h.menuButton("设置").click(); await tick();
     h.button("编辑供应商 private").click(); await tick();
     const act = () => action === "我的账号" ? h.menuButton(action) : h.button(action);
     const secret = h.input("provider-apiKey", "old-secret"), label = h.input("provider-label", "keep-while-live");
@@ -150,7 +150,7 @@ describe("正式设置页", () => {
     await h.login(); question.dispatch("close"); await tick();
     expect(h.location.hash).toBe("#agents/agent_fake_one/edit"); expect(h.calls.some(call => call.init.method === "PUT")).toBe(false);
     expect(h.calls.some(call => call.path.endsWith("/settings") || call.path.endsWith("/integrations"))).toBe(false);
-    h.button("设置").click(); await tick();
+    h.menuButton("设置").click(); await tick();
     h.button("编辑供应商 private").click(); await tick();
     expect(h.byId("provider-label").value).toBe("私人"); expect(h.byId("provider-apiKey").value).toBe("");
   });
@@ -158,11 +158,12 @@ describe("正式设置页", () => {
   for (const operator of [false, true]) test(`settings has exactly three tabs and a header refresh; identity lives in the avatar menu (operator=${operator})`, async () => {
     const h = await harness(undefined, operator); await h.page.refresh();
     expect(h.page.node.textContent).not.toContain("个人集成");
-    expect(h.page.node.textContent).toContain("模型目录、运行参数与网页搜索");
+    // R9: a participant's tabs are 模型 / 联网搜索 / 帐号与密码; the platform parameters are the operator's 运行设置 tab.
+    expect(h.page.node.textContent).toContain(operator ? "平台模型目录、运行参数与集成" : "模型、联网搜索密钥与帐号");
     expect(() => h.button("个人集成")).toThrow(); expect(h.page.node.querySelector("#integrations")).toBeNull();
     expect(() => h.button("我的账号")).toThrow();
     const tabs = h.page.node.querySelector(".vs-tabs");
-    expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["模型与供应商", "运行设置", "网页搜索"]);
+    expect(tabs.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(operator ? ["模型与供应商", "运行设置", "网页访问"] : ["模型与供应商", "网页搜索", "帐号与密码"]);
     expect(tabs.querySelectorAll("button").map((b: any) => b.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
     const head = h.page.node.querySelectorAll("header")[0]!;
     expect(head.querySelectorAll("button").map((b: any) => b.textContent)).not.toContain("重新读取");
@@ -272,7 +273,7 @@ describe("正式设置页", () => {
     await click(h, "保留全部旧模型并同步"); await confirm(h); expect(writes(h)).toHaveLength(2); h.dispose();
   });
   test("old import controls cannot act after changing target category refreshing closing or leaving", async () => {
-    for (const next of ["编辑供应商 private", "编辑模型 private:m", "运行设置", "重新读取", "关闭结果", "leave", "dispose", "account"]) {
+    for (const next of ["编辑供应商 private", "编辑模型 private:m", "网页搜索", "重新读取", "关闭结果", "leave", "dispose", "account"]) {
       const h = await harness(p => p.endsWith("/import") ? syncPlan() : undefined);
       await h.page.refresh(); await click(h, "导入模型 private"); const stale = h.button("保留全部旧模型并同步");
       if (next === "leave") expect(await h.page.beforeLeave()).toBe(true);
@@ -419,7 +420,7 @@ describe("正式设置页", () => {
     }
   });
   test("save-and-leave completes provider save before changing category", async () => {
-    const h = await harness(); await h.page.refresh(); await click(h, "编辑供应商 private"); h.input("provider-label", "已保存名称"); await click(h, "运行设置"); await click(h, "保存并离开"); expect(writes(h)).toHaveLength(1); expect(h.byId("settings-maxConcurrentInbox").value).toBe("4"); h.dispose();
+    const h = await harness(); await h.page.refresh(); await click(h, "编辑供应商 private"); h.input("provider-label", "已保存名称"); await click(h, "网页搜索"); await click(h, "保存并离开"); expect(writes(h)).toHaveLength(1); expect(h.page.node.textContent).toContain("Exa API Key"); h.dispose();
   });
   test("forged shared IDs cannot convert platform objects into private entries", async () => {
     const h = await harness(undefined, true); await h.page.refresh(); await click(h, "添加供应商"); h.input("provider-providerId", "shared"); h.input("provider-apiKey", "do-not-send"); await click(h, "保存"); expect(writes(h)).toHaveLength(0); await click(h, "添加模型"); await click(h, "放弃并离开"); h.input("model-modelId", "shared:m"); h.input("model-providerId", "private", "change"); h.input("model-upstreamModel", "upstream"); await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.dispose();
@@ -429,7 +430,7 @@ describe("正式设置页", () => {
     const failed = await harness(p => p === "/models" ? Promise.reject(new Error("secret")) : undefined); await failed.page.refresh(); expect(failed.page.node.textContent).toContain("读取失败"); expect(failed.page.node.textContent).not.toContain("secret"); failed.dispose();
   });
   test("status details redact authenticated endpoint while retaining the actual failure", async () => {
-    const h = await harness(p => p === "/knowloom/status" ? { endpoint: "https://user:credential@k.test/?token=secret", reachable: false, detail: "连接失败 https://user:credential@k.test/?token=secret" } : undefined); await h.page.refresh(); await click(h, "运行设置"); expect(h.page.node.textContent).toContain("连接失败"); expect(h.page.node.textContent).not.toContain("credential"); expect(h.page.node.textContent).not.toContain("token=secret"); h.dispose();
+    const h = await harness(p => p === "/knowloom/status" ? { endpoint: "https://user:credential@k.test/?token=secret", reachable: false, detail: "连接失败 https://user:credential@k.test/?token=secret" } : undefined, true); await h.page.refresh(); await click(h, "运行设置"); expect(h.page.node.textContent).toContain("连接失败"); expect(h.page.node.textContent).not.toContain("credential"); expect(h.page.node.textContent).not.toContain("token=secret"); h.dispose();
   });
   test("label-only edit explicitly preserves an empty capability array without overwriting learned metadata", async () => {
     const h = await harness(p => {
@@ -491,17 +492,18 @@ describe("正式设置页", () => {
     for (const next of ["partial", "failed", "ok"]) { status = next; await click(h, "测试模型 shared:m"); expect(h.document.body.textContent).toContain("调用模型"); await confirm(h); expect(writes(h).at(-1).options.body).toEqual({}); expect(h.page.node.textContent).toContain(next); expect(h.page.node.textContent).toContain("pong"); expect(h.page.node.textContent).not.toContain("DO_NOT_RENDER"); }
     h.dispose();
   });
-  test("runtime settings: 群聊并发数 bounds, no coding-brief fields for participants, no authenticated URL", async () => {
-    const h = await harness(); await h.page.refresh(); await click(h, "运行设置");
-    expect(h.page.node.textContent).not.toContain("secret");
-    for (const gone of ["编程简报", "超时", "结算余量", "毫秒"]) expect(h.page.node.textContent).not.toContain(gone);
-    expect(h.document.getElementById("settings-codingBriefTimeoutMs")).toBeNull(); expect(h.document.getElementById("settings-codingBriefSettlementMarginMs")).toBeNull();
-    expect(h.document.getElementById("settings-knowloomMcpUrl")).toBeNull();
-    expect(h.byId("settings-maxConcurrentInbox").value).toBe("4");
-    h.input("settings-maxConcurrentInbox", "33"); await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.input("settings-maxConcurrentInbox", "4");
-    h.input("settings-maxConcurrentInbox", "8"); await click(h, "保存");
-    expect(writes(h).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { maxConcurrentInbox: 8 } } });
-    h.dispose();
+  test("a participant's settings carry no platform parameter: no 运行设置 tab, no /settings read or write, 帐号与密码 links to 我的账号", async () => {
+    const h = await harness(); await h.page.refresh();
+    expect(() => h.button("运行设置")).toThrow();
+    await click(h, "网页搜索"); await click(h, "帐号与密码");
+    const text = h.page.node.textContent as string;
+    for (const gone of ["群聊并发", "并发与编程简报", "编程简报", "毫秒", "沙箱", "钉钉帐号", "隔离", "知识服务地址", "QCA", "Skill 来源", "secret"]) expect(text).not.toContain(gone);
+    for (const shown of ["密码（可选）", "钉钉身份"]) expect(text).toContain(shown);
+    for (const id of ["settings-maxConcurrentInbox", "settings-codingBriefTimeoutMs", "setting-workspace-write", "setting-web-access", "setting-isolation-mode", "setting-dingtalk-auto-provision", "knowloom-url-value"]) expect(h.document.getElementById(id), id).toBeNull();
+    await click(h, "前往我的账号"); expect(h.navigations).toEqual(["#account"]);
+    // Nothing the participant console does touches the platform parameters (the PATCH schema is unchanged; only the UI moved).
+    expect(h.calls.filter(c => c.path === "/settings")).toEqual([]);
+    expect(writes(h)).toHaveLength(0); h.dispose();
   });
   test("the platform operator still manages coding-brief timing on the runtime tab", async () => {
     const h = await harness(undefined, true); await h.page.refresh(); await click(h, "运行设置");
@@ -512,7 +514,7 @@ describe("正式设置页", () => {
     h.dispose();
   });
   test("个人知识服务地址: 清除地址 sits beside the field only when configured; the address is write-only", async () => {
-    const configured = await harness(); await configured.page.refresh(); await click(configured, "运行设置");
+    const configured = await harness(undefined, true); await configured.page.refresh(); await click(configured, "运行设置");
     expect(secretButtons(configured, "knowloomMcpUrl")).toEqual(["轮换", "清除地址"]);
     expect(secretRow(configured, "knowloomMcpUrl").textContent).toContain("已配置"); expect(configured.page.node.textContent).not.toContain("secret");
     expect(configured.page.node.textContent).not.toContain("knowledge.test");
@@ -525,14 +527,14 @@ describe("正式设置页", () => {
     expect(configured.document.body.querySelector("dialog")!.textContent).toContain("清除当前帐号的 MCP 地址"); await confirm(configured);
     expect(writes(configured).at(-1)).toEqual({ path: "/settings", options: { method: "PATCH", body: { knowloomMcpUrl: "" } } });
     configured.dispose();
-    const empty = await harness(p => p === "/settings" ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4 } : undefined);
+    const empty = await harness(p => p === "/settings" ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4 } : undefined, true);
     await empty.page.refresh(); await click(empty, "运行设置");
     expect(secretButtons(empty, "knowloomMcpUrl")).toEqual(["配置"]); expect(secretRow(empty, "knowloomMcpUrl").textContent).toContain("未配置");
     expect(() => empty.button("清除地址")).toThrow(); expect(() => empty.button("清除 MCP 地址")).toThrow();
     empty.dispose();
   });
   test("KnowLoom connection is one status line plus 测试连接, never four empty lines", async () => {
-    const h = await harness(); await h.page.refresh(); await click(h, "运行设置");
+    const h = await harness(undefined, true); await h.page.refresh(); await click(h, "运行设置");
     const line = h.page.node.querySelector(".acct-status");
     expect(line.textContent).toContain("可连接"); expect(line.textContent).toContain("KnowLoom 1.2"); expect(line.textContent).toContain("1 个工具");
     for (const label of ["服务：", "工具：", "详情：", "地址："]) expect(h.page.node.textContent).not.toContain(label);
@@ -542,14 +544,14 @@ describe("正式设置页", () => {
   });
   test("a failed connection shows Chinese detail only; English or credential text never leaks", async () => {
     for (const [detail, shown] of [["connect ECONNREFUSED https://user:credential@k.test/?token=secret", "请检查地址或稍后重试"], ["连接超时", "连接超时"]]) {
-      const h = await harness(p => p === "/knowloom/status" ? { endpoint: "https://user:credential@k.test/", reachable: false, detail } : undefined);
+      const h = await harness(p => p === "/knowloom/status" ? { endpoint: "https://user:credential@k.test/", reachable: false, detail } : undefined, true);
       await h.page.refresh(); await click(h, "运行设置");
       const line = h.page.node.querySelector(".acct-status").textContent;
       expect(line).toContain("不可连接"); expect(line).toContain(shown); expect(line).not.toContain("credential"); expect(line).not.toContain("ECONNREFUSED"); h.dispose();
     }
   });
   test("QCA 执行器 lives on the runtime tab: address and token, §5.3 display, write-only", async () => {
-    const h = await harness(p => p === "/integrations" ? { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: false, braveApiKeyConfigured: false, qcaToken: "PRIVATE_QCA" } : undefined);
+    const h = await harness(p => p === "/integrations" ? { qcaEndpoint: "https://qca.test", qcaTokenConfigured: true, exaApiKeyConfigured: false, braveApiKeyConfigured: false, qcaToken: "PRIVATE_QCA" } : undefined, true);
     await h.page.refresh(); await click(h, "运行设置");
     expect(h.page.node.textContent).toContain("QCA 执行器"); expect(h.page.node.textContent).toContain("https://qca.test");
     expect(h.page.node.textContent).not.toContain("PRIVATE_QCA");
@@ -571,10 +573,12 @@ describe("正式设置页", () => {
     h.dispose();
   });
   test("nothing configured: knowledge address, QCA, Exa and Brave offer only 配置 and never a clear button", async () => {
-    const h = await harness(p => p === "/settings" ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4 } : undefined); await h.page.refresh(); await click(h, "运行设置");
-    expect(secretButtons(h, "qcaToken")).toEqual(["配置"]); expect(secretButtons(h, "qcaEndpoint")).toEqual(["配置"]);
-    expect(secretRow(h, "qcaToken").textContent).toContain("未配置");
-    expect(h.page.node.querySelectorAll("button").some((b: any) => /^清除/.test(b.textContent))).toBe(false);
+    const op = await harness(p => p === "/settings" ? { schemaVersion: 1, webAccessEnabled: false, knowloomMcpUrl: "", maxConcurrentInbox: 4 } : undefined, true); await op.page.refresh(); await click(op, "运行设置");
+    expect(secretButtons(op, "qcaToken")).toEqual(["配置"]); expect(secretButtons(op, "qcaEndpoint")).toEqual(["配置"]);
+    expect(secretRow(op, "qcaToken").textContent).toContain("未配置");
+    expect(op.page.node.querySelectorAll("button").some((b: any) => /^清除/.test(b.textContent))).toBe(false);
+    op.dispose();
+    const h = await harness(); await h.page.refresh();
     await click(h, "网页搜索");
     for (const key of ["exaApiKey", "braveApiKey"]) { expect(secretButtons(h, key)).toEqual(["配置"]); expect(secretRow(h, key).textContent).toContain("未配置"); }
     expect(h.page.node.querySelectorAll("button").some((b: any) => /^清除/.test(b.textContent))).toBe(false);
@@ -582,10 +586,12 @@ describe("正式设置页", () => {
   });
   test("§5.3: last 4 and update time appear when the API exposes them, otherwise only 已配置", async () => {
     const h = await harness(p => p === "/integrations" ? { qcaEndpoint: "", qcaTokenConfigured: true, qcaTokenLast4: "abcd", qcaTokenUpdatedAt: Date.now() - 5 * 60_000, exaApiKeyConfigured: true, braveApiKeyConfigured: false } : undefined);
-    await h.page.refresh(); await click(h, "运行设置");
-    expect(secretRow(h, "qcaToken").textContent).toContain("已配置 · 末 4 位 abcd · 更新于 5 分钟前");
+    await h.page.refresh();
     await click(h, "网页搜索"); expect(secretRow(h, "exaApiKey").querySelector(".acct-secret-text").textContent).toBe("已配置");
     expect(secretButtons(h, "exaApiKey")).toEqual(["轮换", "清除"]); h.dispose();
+    const op = await harness(p => p === "/integrations" ? { qcaEndpoint: "", qcaTokenConfigured: true, qcaTokenLast4: "abcd", qcaTokenUpdatedAt: Date.now() - 5 * 60_000, exaApiKeyConfigured: true, braveApiKeyConfigured: false } : undefined, true);
+    await op.page.refresh(); await click(op, "运行设置");
+    expect(secretRow(op, "qcaToken").textContent).toContain("已配置 · 末 4 位 abcd · 更新于 5 分钟前"); op.dispose();
   });
   test("网页搜索 tab: Exa and Brave keys, write-only, plus a one-line pointer to the session switch", async () => {
     const h = await harness(p => p === "/integrations" ? { qcaEndpoint: "", qcaTokenConfigured: false, exaApiKeyConfigured: true, braveApiKeyConfigured: false, exaApiKey: "PRIVATE_EXA" } : undefined);
@@ -609,16 +615,18 @@ describe("正式设置页", () => {
     expect(field.value).toBe(""); expect(h.document.body.textContent).not.toContain("PRIVATE_KEY"); expect(h.document.body.textContent).not.toMatch(/Platform administration/);
     expect(writes(h)).toHaveLength(1); h.dispose();
   });
-  test("operator mode has no personal integrations: QCA and search keys are not requested or editable", async () => {
-    const h = await harness(undefined, true); await h.page.refresh(); await click(h, "运行设置"); await click(h, "网页搜索");
+  test("operator mode never edits personal search keys: 网页访问 has no Exa/Brave rows; /integrations is read only for the QCA block on 运行设置", async () => {
+    const h = await harness(undefined, true); await h.page.refresh(); await click(h, "网页访问");
     expect(h.calls.some(c => c.path === "/integrations")).toBe(false);
-    expect(h.page.node.querySelector("[data-secret-row=exaApiKey]")).toBeNull(); h.dispose();
+    expect(h.page.node.querySelector("[data-secret-row=exaApiKey]")).toBeNull(); expect(h.page.node.querySelector("[data-secret-row=braveApiKey]")).toBeNull();
+    await click(h, "运行设置"); expect(h.calls.some(c => c.path === "/integrations")).toBe(true);
+    expect(h.page.node.querySelector("[data-secret-row=exaApiKey]")).toBeNull(); expect(secretRow(h, "qcaToken")).toBeTruthy(); h.dispose();
   });
   test("dirty stay/discard/save, failed secret and unknown outcome never auto replay", async () => {
     const h = await harness((_p, o) => o?.method ? Promise.reject(new Error("secret-should-not-leak")) : undefined); await h.page.refresh(); await click(h, "编辑供应商 private"); const secret = h.input("provider-apiKey", "secret-should-not-leak"); h.input("provider-label", "保留的名称草稿");
-    await click(h, "运行设置"); await click(h, "继续编辑"); expect(h.byId("provider-apiKey").value).toBe("secret-should-not-leak");
+    await click(h, "网页搜索"); await click(h, "继续编辑"); expect(h.byId("provider-apiKey").value).toBe("secret-should-not-leak");
     await click(h, "保存"); expect(secret.value).toBe(""); expect(h.page.node.textContent).not.toContain("secret-should-not-leak"); await click(h, "保存"); expect(writes(h)).toHaveLength(1);
-    await click(h, "运行设置"); await click(h, "放弃并离开"); expect(secret.value).toBe(""); h.dispose();
+    await click(h, "网页搜索"); await click(h, "放弃并离开"); expect(secret.value).toBe(""); h.dispose();
   });
   test("saving then reloading blocks target changes and dispose cancels late results", async () => {
     const gate = deferred<unknown>(); let reads = 0;
@@ -633,7 +641,7 @@ describe("运行设置与 Skill 目录管理分离", () => {
       sharedSkillRoots: [{ id: "team", label: "团队", path: "/srv/shared" }] }
     : undefined;
   const patches = (h: any) => h.calls.filter((c: any) => c.options?.method === "PATCH").map((c: any) => c.options.body);
-  for (const operator of [false, true]) test(`ordinary settings has no Skill root editor (operator=${operator})`, async () => {
+  for (const operator of [true]) test(`ordinary settings has no Skill root editor (operator=${operator})`, async () => {
     const h = await harness(withRoots, operator);
     await h.page.refresh(); await click(h, "运行设置");
     for (const id of ["skillroot-label", "skillroot-id", "skillroot-path"]) expect(h.page.node.querySelector("#" + id)).toBeNull();
@@ -641,11 +649,11 @@ describe("运行设置与 Skill 目录管理分离", () => {
     expect(h.page.node.textContent).not.toContain("/srv/legacy"); expect(h.page.node.textContent).not.toContain("/srv/shared");
     expect(patches(h)).toEqual([]); h.dispose();
   });
-  for (const operator of [false, true]) test(`saving ordinary settings never includes local or shared Skill roots (operator=${operator})`, async () => {
+  for (const operator of [true]) test(`saving ordinary settings never includes local or shared Skill roots (operator=${operator})`, async () => {
     const h = await harness(withRoots, operator);
     await h.page.refresh(); await click(h, "运行设置");
     h.input("settings-maxConcurrentInbox", "8"); await click(h, "保存");
-    expect(patches(h)).toEqual([operator ? { maxConcurrentInbox: 8, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 } : { maxConcurrentInbox: 8 }]);
+    expect(patches(h)).toEqual([{ maxConcurrentInbox: 8, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 }]);
     expect(h.page.isDirty()).toBe(false); h.dispose();
   });
 });
@@ -660,7 +668,7 @@ describe("无沙箱写入工作目录开关", () => {
     return undefined;
   };
   test("enabling asks for confirmation first and cancelling sends nothing", async () => {
-    enabled = false; const h = await harness(handler);
+    enabled = false; const h = await harness(handler, true);
     await h.page.refresh(); await click(h, "运行设置");
     expect(h.page.node.textContent).toContain("无沙箱时允许写入 Agent 工作目录"); expect(h.page.node.textContent).toContain("沙箱：可用未启用");
     const box = h.byId("setting-workspace-write"); expect(box.checked).toBe(false);
@@ -670,7 +678,7 @@ describe("无沙箱写入工作目录开关", () => {
     expect(patches(h)).toEqual([]); expect(h.byId("setting-workspace-write").checked).toBe(false); h.dispose();
   });
   test("confirming sends the PATCH and disabling needs no confirmation", async () => {
-    enabled = false; const h = await harness(handler);
+    enabled = false; const h = await harness(handler, true);
     await h.page.refresh(); await click(h, "运行设置");
     let box = h.byId("setting-workspace-write"); box.checked = true; box.dispatch("change"); await flush(); await confirm(h); await flush();
     expect(patches(h)).toEqual([{ workspaceWriteWithoutSandbox: true }]); expect(h.byId("setting-workspace-write").checked).toBe(true);
@@ -686,8 +694,8 @@ test("operator web access can be enabled after confirmation and disabled from se
     if (o?.method === "PATCH") { enabled = o.body.webAccessEnabled; return {}; }
     return { schemaVersion: 1, webAccessEnabled: enabled, knowloomMcpUrl: "", maxConcurrentInbox: 4, codingBriefTimeoutMs: 60000, codingBriefSettlementMarginMs: 5000 };
   }, true);
-  await h.page.refresh(); await click(h, "网页搜索");
-  expect(h.page.node.textContent).toContain("重启");
+  await h.page.refresh(); await click(h, "网页访问");
+  expect(h.page.node.textContent).toContain("无需重启");
   let box = h.byId("setting-web-access"); expect(box.checked).toBe(false);
   box.checked = true; box.dispatch("change"); await flush();
   expect(writes(h)).toHaveLength(0); await click(h, "取消");
@@ -729,7 +737,7 @@ describe("R2 钉钉帐号 settings row", () => {
     expect(writes(h).at(-1).options.body).toEqual({ dingtalkAutoProvision: { enabled: false } });
     expect(auto.enabled).toBe(false);
     h.dispose();
-    const participant = await harness(); await participant.page.refresh(); await click(participant, "运行设置");
+    const participant = await harness(); await participant.page.refresh(); expect(() => participant.button("运行设置")).toThrow();
     expect(participant.page.node.textContent).not.toContain("自动创建帐号"); participant.dispose();
   });
 });
@@ -756,7 +764,7 @@ describe("R7 隔离 settings row", () => {
     expect(isolation).toEqual({ mode: "dedicated_executors", localExecution: "disabled" });
     expect(h.byId("setting-isolation-mode").value).toBe("dedicated_executors");
     h.dispose();
-    const participant = await harness(); await participant.page.refresh(); await click(participant, "运行设置");
+    const participant = await harness(); await participant.page.refresh(); expect(() => participant.button("运行设置")).toThrow();
     expect(participant.page.node.textContent).not.toContain("隔离模式"); participant.dispose();
   });
 });

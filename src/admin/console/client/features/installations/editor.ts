@@ -32,11 +32,11 @@ export function installationEditorDefinition({ agents, workspaces, item, presele
   const fields: FormField[] = [
     ...(!item ? [{ key: "connectionId", label: "连接", kind: "select" as const, required: true, options: [["", "请选择连接"], ...connectionIds.map(id => [id, id])] as Array<[string, string]> }, { key: "conversationId", label: "会话", kind: "select" as const, required: true, options: (preselect ? [["", "请选择会话"], ...unboundIn(preselect.connectionId).map(c => [c.conversationId, c.displayName] as [string, string])] : [["", "请先选择连接"]]) as Array<[string, string]> }] : []),
     { key: "agentId", label: "Agent", required: true, kind: "select", options: [["", "请选择 Agent"], ...candidates.map(a => [a.agentId, a.displayName] as [string, string])] },
-    { key: "agentRevisionPolicy", label: "Agent 修订策略", kind: "select", options: [["follow_latest", "跟随最新"], ["pinned", "固定修订"]] },
-    { key: "pinnedAgentRevision", label: "固定版本", kind: "select", options: pins, hint: "仅固定修订时生效；保留原版本，升级须显式选择当前修订。" },
-    ...spaces.map(w => { const priorMode = prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode; return { key: "repository-" + w.codingWorkspaceId, label: w.displayName, kind: "select" as const, section: "repos", selectedValues: ["read_only", "controlled_write"], ...(w.enabled ? {} : { tag: "原授权不可用" + (priorMode ? " · " + priorMode : "") }), options: (w.enabled ? [["off", "不授权"], ["read_only", "只读"], ["controlled_write", "受控写入"]] : [["unavailable", "待处理：须收回"], ["off", "收回授权"]]) as Array<[string, string]> }; }),
-    { key: "defaultRepositoryId", label: "默认仓库", kind: "select", options: [["", "单仓库自动默认；多仓库请显式选择"], ...spaces.map(w => [w.codingWorkspaceId, w.displayName] as [string, string])] },
-    { key: "dreamTimeOverride", label: "梦境时刻覆盖", hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" },
+    { key: "agentRevisionPolicy", label: "Agent 修订策略", fold: "advanced", kind: "select", options: [["follow_latest", "跟随最新"], ["pinned", "固定修订"]] },
+    { key: "pinnedAgentRevision", label: "固定版本", fold: "advanced", kind: "select", options: pins, hint: "仅固定修订时生效；保留原版本，升级须显式选择当前修订。" },
+    ...spaces.map(w => { const priorMode = prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode; return { key: "repository-" + w.codingWorkspaceId, label: w.displayName, kind: "select" as const, section: "repos", fold: "advanced", selectedValues: ["read_only", "controlled_write"], ...(w.enabled ? {} : { tag: "原授权不可用" + (priorMode ? " · " + priorMode : "") }), options: (w.enabled ? [["off", "不授权"], ["read_only", "只读"], ["controlled_write", "受控写入"]] : [["unavailable", "待处理：须收回"], ["off", "收回授权"]]) as Array<[string, string]> }; }),
+    { key: "defaultRepositoryId", label: "默认仓库", fold: "advanced", kind: "select", options: [["", "单仓库自动默认；多仓库请显式选择"], ...spaces.map(w => [w.codingWorkspaceId, w.displayName] as [string, string])] },
+    { key: "dreamTimeOverride", label: "梦境时刻覆盖", fold: "advanced", hint: "留空继承；none 关闭；HH:mm 覆盖。回复模式和网页访问另行设置。" },
   ];
   if (fixed) {
     fields.splice(0, item ? 1 : 3,
@@ -48,6 +48,11 @@ export function installationEditorDefinition({ agents, workspaces, item, presele
   for (const w of spaces) initial["repository-" + w.codingWorkspaceId] = w.enabled ? prior.find(p => p.codingWorkspaceId === w.codingWorkspaceId)?.accessMode ?? "off" : "unavailable";
   const definition: FeatureFormDefinition = {
     id: "installation", title: item ? "更换绑定" : "绑定新会话", fields, initial, saveLabel: "保存绑定",
+    // R9: revision policy, repository grants and the dream time are low-frequency operator settings; the agent stays at the top.
+    folds: { advanced: { title: "高级", summary: v => {
+      const repos = spaces.filter(w => ["read_only", "controlled_write"].includes(String(v["repository-" + w.codingWorkspaceId]))).length;
+      return [v.agentRevisionPolicy === "pinned" ? "固定修订" : "跟随最新", repos ? repos + " 个仓库" : "无仓库授权", ...(String(v.dreamTimeOverride ?? "").trim() ? ["梦境 " + String(v.dreamTimeOverride).trim()] : [])].join(" · ");
+    } } },
     sections: spaces.length ? { repos: { title: "代码仓库", hint: "每个仓库独立授权，可同时授予多个；未选择的仓库不获得任何访问。", countLabel: "已授权", wide: true } } : {},
     validate: values => {
       const v = targetValues(values);

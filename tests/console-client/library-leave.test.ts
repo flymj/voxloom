@@ -14,7 +14,7 @@ const isPersonalKnowledgeRequest = (call: { path: string }) => call.path.include
 // session that can never own personal knowledge never accumulates one. Mutating
 // `discardDraft` to always refuse is what these tests catch.
 describe("leaving the personal knowledge page", () => {
-  test("an operator following a legacy #library link gets a recoverable not-found and keeps navigating", async () => {
+  test("an operator following a legacy #tasks link gets a recoverable not-found and keeps navigating", async () => {
     const h = await harness({
       stored: { "voxloom.console.token": "fake-operator-only" },
       transport: path => {
@@ -25,7 +25,7 @@ describe("leaving the personal knowledge page", () => {
     h.button("操作者令牌").click(); await tick();
     h.button("使用本机已保存令牌").click(); await tick();
     expect(h.root.textContent).toContain("用户与授权");
-    h.location.hash = "#library"; await tick();
+    h.location.hash = "#tasks"; await tick();
     expect(h.location.hash).toBe("#not-found");
     expect(h.root.textContent).toContain("未找到页面");
     // The console stays alive: the recovery link and the navigation both work.

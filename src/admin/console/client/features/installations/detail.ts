@@ -4,13 +4,13 @@ import { button, el, field, note, select } from "../../ui/dom.ts";
 import { foldSection, statusBadge } from "../../ui/index.ts";
 import { createBindingForm, type BindingData } from "./binding.ts";
 import { explain } from "./messages.ts";
-import { parseSharedMcp, repositories, type Conversation, type Installation } from "./model.ts";
+import { parseShareSource, parseSharedMcp, SHARING_STATUS_LABELS, type Conversation, type Installation } from "./model.ts";
 import { createShareSourceSection, shareSourceApplies } from "./share-source.ts";
 import { createSharedSkillsSection } from "./shared-skills.ts";
 import { dreamJournal, type DreamJournal } from "./view.ts";
 
 export type SessionAction = "pause" | "resume" | "unbind" | "reply-mode" | "web-access" | "task-mode";
-export type FoldName = "binding" | "repos" | "knowledge" | "sharing" | "journal";
+export type FoldName = "binding" | "knowledge" | "sharing" | "journal";
 
 export const STATE_TEXT: Record<Installation["state"], string> = { active: "已绑定", paused: "已暂停", unbound_retained: "已解绑保留" };
 export const stateKind = (state: Installation["state"]) => state === "active" ? "ok" as const : state === "paused" ? "warn" as const : "neutral" as const;
@@ -18,6 +18,8 @@ export const stateKind = (state: Installation["state"]) => state === "active" ? 
 export interface SessionRow { key: string; connectionId: string; conversationId: string; provider: string; name: string; item?: Installation | undefined; conversation?: Conversation | undefined }
 
 export interface DetailOptions {
+  /** How many Skill grants point at this installation (0 when unknown). */
+  skillGrantCount?: () => number;
   ctx: FeatureContext; row: SessionRow; data: () => BindingData; platformWebAccess: () => boolean | null; alive: () => boolean; writable: () => boolean; operator: boolean;
   agentName: (agentId: string) => string; channelLabel: (row: SessionRow) => string;
   /** The conflict bar (or nothing) the page keeps at the top of the pane. */
@@ -34,9 +36,14 @@ export interface DetailOptions {
 const MODE_TEXT = { mention_only: "仅提及时回复", adaptive: "自适应回复" } as const;
 const TASK_TEXT = { conversation: "普通对话", private_task: "私有任务（发起人身份）" } as const;
 
+/** 当前生效的网页访问: the explicit per-session value, or the platform default when it follows the platform. */
+export function webAccessEffective(item: Pick<Installation, "webAccess">, platform: boolean | null): string {
+  return item.webAccess === "inherit" ? (platform === null ? "跟随平台设置" : `${platform ? "开启" : "关闭"}（来自平台设置）`) : `${item.webAccess === "on" ? "开启" : "关闭"}（来自本会话）`;
+}
+
 /** The detail pane of one session (spec 6.8): foldSections for 绑定, 代码仓库, 群知识, 群共享 and 自省日志. */
 export function buildSessionDetail(o: DetailOptions) {
-  const { row, ctx } = o, item = row.item;
+  const { row, ctx } = o, item = row.item, row_ = row;
   const root = el("div", "vc-detail");
   let form: ReturnType<typeof createBindingForm> | null = null;
   let knowledge: ReturnType<typeof createConversationKnowledge> | null = null;
@@ -50,10 +57,13 @@ export function buildSessionDetail(o: DetailOptions) {
   if (item && item.state !== "unbound_retained" && !row.conversation) badges.append(statusBadge("neutral", "未发现"));
   const actions = el("div", "vc-detail-actions");
   const mutate = (label: string, run: () => void, className = "button small", off = false) => { const b = button(label, run, className); b.disabled = off || !o.writable(); return b; };
-  if (item && item.state === "active") actions.append(mutate("暂停", () => o.act("pause")));
-  if (item && item.state === "paused") actions.append(mutate("恢复", () => o.act("resume")));
-  if (item && item.state !== "unbound_retained") actions.append(mutate("解绑", () => o.act("unbind"), "button small danger"));
-  if (!item) actions.append(mutate("绑定", o.bind, "button small primary"));
+  // R9: the controls that change a session's binding are the operator's; a participant reads which Agent answers and what is shared.
+  if (o.operator) {
+    if (item && item.state === "active") actions.append(mutate("暂停", () => o.act("pause")));
+    if (item && item.state === "paused") actions.append(mutate("恢复", () => o.act("resume")));
+    if (item && item.state !== "unbound_retained") actions.append(mutate("解绑", () => o.act("unbind"), "button small danger"));
+    if (!item) actions.append(mutate("绑定", o.bind, "button small primary"));
+  }
   head.append(titles, badges, actions);
   root.append(head);
   // The slot lets a conflict surface without rebuilding the pane, so an unsaved draft survives it.
@@ -63,10 +73,12 @@ export function buildSessionDetail(o: DetailOptions) {
   const setConflict = (bar: HTMLElement | null) => { conflictSlot.replaceChildren(...(bar ? [bar] : [])); };
 
   if (!item) {
-    root.append(note("这个会话已被发现，但还没有绑定 Agent。绑定后，会话里的消息由所选 Agent 回复。"));
+    root.append(note(o.operator ? "这个会话已被发现，但还没有绑定 Agent。绑定后，会话里的消息由所选 Agent 回复。" : "这个会话还没有绑定 Agent；由平台管理员绑定后，会话里的消息由所选 Agent 回复。"));
     return { el: root, setConflict, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
   }
-  if (item.state === "unbound_retained") root.append(note("该会话已解绑：历史与知识保留，但不再接收新消息。可在下方重新绑定 Agent。"));
+  if (item.state === "unbound_retained") root.append(note(o.operator ? "该会话已解绑：历史与知识保留，但不再接收新消息。可在下方重新绑定 Agent。" : "该会话已解绑：历史与知识保留，但不再接收新消息。"));
+  if (!o.operator) return participantSummary();
+
 
   const folds = new Map<FoldName, ReturnType<typeof foldSection>>();
   const lazy = new Map<FoldName, () => void>(), mounted = new Set<FoldName>();
@@ -80,6 +92,22 @@ export function buildSessionDetail(o: DetailOptions) {
   }
   function ensure(name: FoldName) { if (!mounted.has(name) && alive()) { mounted.add(name); lazy.get(name)?.(); } }
 
+  /** What a participant sees (R9): which Agent answers, the reply and web settings, and what is shared. Nothing here writes. */
+  function participantSummary() {
+    const box = el("div", "vc-behavior vc-summary"), row = (label: string, value: string) => { const r = el("div", "vc-behavior-row vc-summary-row"); r.append(el("strong", "field-label", label), el("span", "", value)); box.append(r); };
+    const source = parseShareSource(item!.shareSource), mode = item!.groupShareMode ?? (parseSharedMcp(item!.sharedMcp).length ? "mcp" : "none");
+    const tools = source?.mcp.reduce((sum, server) => sum + server.tools.length, 0) ?? 0;
+    const status = item!.sharingStatus && item!.sharingStatus !== "none" ? "，" + (SHARING_STATUS_LABELS[item!.sharingStatus] ?? "") : "";
+    row("绑定的 Agent", o.agentName(item!.agentId));
+    row("回复方式", MODE_TEXT[item!.replyMode]);
+    row("网页访问", webAccessEffective(item!, o.platformWebAccess()));
+    row("共享来源", !shareSourceApplies(item!, row_.conversation) ? "不适用（单聊）" : source === null && mode === "none" ? "未共享" : source === null ? "选定 MCP 能力" : `${item!.shareSourceDisplayName ?? (source.accountId === null ? "仅主机范围" : source.accountId)} · ${source.plugins.length} 个插件 · ${tools} 个 MCP 工具${status}`);
+    const skills = o.skillGrantCount?.() ?? 0;
+    row("共享 Skill", skills > 0 ? `${skills} 项授权` : "无");
+    root.append(box, note("绑定与会话设置由平台管理员维护。你借给群的个人能力可在「共享给群」中查看和撤回。"), button("前往共享给群", () => { if (alive()) ctx.navigate("#shares"); }, "button small"));
+    return { el: root, setConflict, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
+  }
+
   // --- 绑定 -----------------------------------------------------------------------------------------------------
   const agentSummary = () => `${o.agentName(item.agentId)} · ${item.agentRevisionPolicy === "pinned" ? "固定修订 " + item.pinnedAgentRevision : "跟随最新"}`;
   const binding = fold("binding", "绑定", agentSummary, true, () => {
@@ -87,7 +115,8 @@ export function buildSessionDetail(o: DetailOptions) {
     formSlot.append(form.node);
   });
   const formSlot = el("div", "vc-form-slot");
-  binding.body.append(formSlot, behaviorBlock());
+  // replyMode and 网页访问 stay at the top; the Agent form (with its 高级 fold) follows.
+  binding.body.append(behaviorBlock(), formSlot);
   function behaviorBlock(): HTMLElement {
     const box = el("div", "vc-behavior");
     if (item!.state === "unbound_retained") return box;
@@ -98,29 +127,12 @@ export function buildSessionDetail(o: DetailOptions) {
     const reply = select("installation-replyMode", Object.entries(MODE_TEXT), item!.replyMode);
     line("回复方式", reply, "保存回复方式", () => { if (reply.value !== item!.replyMode) o.act("reply-mode", reply.value); });
     const web = select("installation-webAccess", [["inherit", "跟随平台设置"], ["on", "开启"], ["off", "关闭"]], item!.webAccess);
-    const webHint = () => {
-      const platform = o.platformWebAccess();
-      const effective = item!.webAccess === "inherit" ? (platform === null ? "跟随平台设置" : `${platform ? "开启" : "关闭"}（来自平台设置）`) : `${item!.webAccess === "on" ? "开启" : "关闭"}（来自本会话）`;
-      return `当前生效：${effective}。开启后，该会话的 Agent 可以搜索和访问外网，查询内容可能发送至外部服务。`;
-    };
+    const webHint = () => `当前生效：${webAccessEffective(item!, o.platformWebAccess())}。开启后，该会话的 Agent 可以搜索和访问外网，查询内容可能发送至外部服务。`;
     line("网页访问", web, "保存网页访问", () => { if (web.value !== item!.webAccess) o.act("web-access", web.value); }, webHint());
     const task = select("installation-taskMode", Object.entries(TASK_TEXT), item!.taskMode);
     line("任务模式", task, "保存任务模式", () => { if (task.value !== item!.taskMode) o.act("task-mode", task.value); }, "私有任务模式下，发给 Agent 的请求会成为发起人本人的私有任务，使用发起人自己绑定的工作账号。");
     return box;
   }
-
-  // --- 代码仓库 -------------------------------------------------------------------------------------------------
-  const repos = repositories(item);
-  const spaceName = (id: string) => o.data().workspaces.find(w => w.codingWorkspaceId === id)?.displayName ?? "原仓库（不可用）";
-  const reposFold = fold("repos", "代码仓库", () => repos.length ? `${repos.length} 个仓库` : "未授权", false);
-  if (!repos.length) reposFold.body.append(note("没有授权任何代码仓库；仓库权限默认不授权，仅显式选择后生效。"));
-  for (const r of repos) {
-    const line = el("div", "vc-repo-line");
-    line.append(el("strong", "", spaceName(r.codingWorkspaceId)), el("span", "muted", r.accessMode === "read_only" ? "只读" : "受控写入"));
-    if (r.isDefault && repos.length > 1) line.append(statusBadge("neutral", "默认"));
-    reposFold.body.append(line);
-  }
-  reposFold.body.append(button("修改仓库授权", () => { binding.toggle(true); o.onFold("binding", true); ensure("binding"); binding.el.scrollIntoView?.({ block: "start" }); }, "button small"));
 
   // --- 群知识 ---------------------------------------------------------------------------------------------------
   const knowledgeFold = fold("knowledge", "群知识", () => "动态经验 · 静态知识", false, () => {

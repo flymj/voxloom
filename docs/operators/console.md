@@ -76,6 +76,36 @@ console can run while `voxloom serve` is active. Both use the same durable,
 revision-checked operations; neither process owns a private configuration
 copy.
 
+## Navigation: two shells
+
+The console shows one of two shells, chosen by who signed in. The principle is
+that the operator configures groups and the platform, and a person configures
+only themselves.
+
+**Participant shell** (a signed-in account): 首页 · 我的任务 (tabs 任务 / 定时任务)
+· Agents · 个人资源 (工作帐号 / MCP / Skill / 知识库) · 会话 · 共享给群. The
+account menu at the bottom of the sidebar holds 我的账号 (DingTalk identities,
+optional password), 设置 and 退出登录. 设置 shows only 模型与供应商, 网页搜索
+(Exa / Brave keys) and 帐号与密码 (a link to 我的账号). 会话 is a read-only view
+of the direct chats and groups you are in: which Agent answers, the reply mode,
+the effective 网页访问 value and what is shared. Binding, pausing and unbinding
+a session are operator actions. A personal Agent is a local Agent; QCA and A2A
+options, chat-access scope, coding execution mode, code-path disclosure and the
+service profile are not shown.
+
+**Operator shell** (the console token): 用户与授权 (帐号 / 用户组 / 平台 Agent /
+协作团队) · 供给 (平台供给 / 知识库 / MCP 服务 / Skill 库 / 代码仓库 / 执行机器)
+· 群接入 (会话管理 / 帐号接入概览 / 入站连接 / 推送机器人) · 运行与健康 (需要处理 /
+任务看板 / 运行记录 / 诊断 / 定时任务 / 主动广播) · 平台设置. 平台设置 holds the
+platform model catalog and 运行设置: 群聊并发数, 编程简报超时与结算余量, 无沙箱写入,
+钉钉自动建号, 隔离, 知识服务地址 and the QCA executor; 网页访问 is its own tab. The Skill
+source hosts and discovery directories (`skillSourceHosts`, `skillRoots`) are under
+供给 → Skill 库. The session editor keeps 回复方式 and 网页访问 at the top and puts
+the revision policy, repository grants and the dream time in a collapsed 高级
+fold. Old participant links to a moved page open the same page in the operator
+shell, or the nearest personal page for a participant; the CLI and HTTP API are
+unchanged.
+
 ## Understand the objects
 
 The console deliberately separates a reusable Agent from a running instance:
@@ -140,7 +170,7 @@ room and never reach the plaza.
 ## Task permission and isolation
 
 On the **帐号** page, 钉钉任务 shows whether each account may start DingTalk
-tasks (default on) and toggles it. Operators set **隔离** under 设置 → 运行设置:
+tasks (default on) and toggles it. Operators set **隔离** under 平台设置 → 运行设置:
 `shared_host` (default) or `dedicated_executors`, plus whether local execution
 is disabled. Both settings are read at process start, so restart serve and the
 Console after saving. See `docs/operators/dingtalk.md` for what each mode

@@ -189,6 +189,7 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
 .va-section { padding: 12px; border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); margin: 0; }
 .va-section h2 { margin: 0 0 10px; font-size: 13px; }
 .va-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; align-items: start; }
+.va-operator { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line, rgba(127, 127, 127, 0.25)); }
 .va-grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 16px; align-items: start; }
 .va-span { grid-column: 1 / -1; }
 .va-avatar-preview { width: 36px; height: 36px; margin-top: 6px; }

@@ -22,14 +22,14 @@ describe("operator shell", () => {
     expect(primary(h).textContent).toContain("群接入");
     expect(h.root.textContent).not.toContain("未找到页面");
   });
-  test("the sidebar has exactly the four operator entries, in order, and none of the removed ones", async () => {
+  test("the sidebar has exactly the five operator entries, in order, and none of the removed ones", async () => {
     const h = await operator("");
     const text = primary(h).textContent;
-    const order = ["用户与授权", "供给", "群接入", "运行与健康"].map(label => text.indexOf(label));
+    const order = ["用户与授权", "供给", "群接入", "运行与健康", "平台设置"].map(label => text.indexOf(label));
     expect(order.every(index => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
-    for (const removed of ["Agents", "任务", "资源", "个人资源", "我的账号", "平台管理"]) expect(primary(h).querySelectorAll("button").map((b: any) => b.textContent).some((t: string) => t.includes(removed))).toBe(false);
-    expect(primary(h).querySelectorAll("button")).toHaveLength(4);
+    for (const removed of ["Agents", "任务", "资源", "个人资源", "我的账号", "平台管理", "执行机器", "代码仓库", "协作团队", "入站连接", "推送机器人"]) expect(primary(h).querySelectorAll("button").map((b: any) => b.textContent).some((t: string) => t.includes(removed))).toBe(false);
+    expect(primary(h).querySelectorAll("button")).toHaveLength(5);
   });
   test("the top bar names the operator, offers the personal-account switch and logout, and has no 我的账号", async () => {
     const h = await operator("");
@@ -89,6 +89,47 @@ describe("operator shell", () => {
     expect(mounted(h)).toContain("healthExceptions");
     h.button("运行记录").click(); await tick(); await tick();
     expect(h.location.hash).toBe("#health/runs"); expect(mounted(h)).toContain("healthRuns");
+  });
+  // R9: the pages that left the participant navigation live here.
+  test.each([
+    ["#supply/repositories", "workspaces", "供给"], ["#supply/machines", "targets", "供给"], ["#rooms/connections", "connections", "群接入"], ["#rooms/robots", "robots", "群接入"],
+    ["#health/boards", "healthBoards", "运行与健康"], ["#config", "settings", "平台设置"], ["#teams", "teams", "用户与授权"],
+  ])("%s mounts %s under %s with a tab row", async (hash, feature, group) => {
+    const h = await operator(hash);
+    expect(h.location.hash).toBe(hash);
+    expect(mounted(h)).toContain(feature);
+    const active = primary(h).querySelectorAll("button").filter((b: any) => b.className.includes("active")).map((b: any) => b.textContent);
+    expect(active).toHaveLength(1); expect(active[0]).toContain(group);
+    expect(h.root.textContent).not.toContain("未找到页面");
+  });
+  test.each([
+    ["#targets", "#supply/machines"], ["#personal/machines", "#supply/machines"], ["#workspaces", "#supply/repositories"], ["#resources/repositories", "#supply/repositories"],
+    ["#connections", "#rooms/connections"], ["#channels/connections", "#rooms/connections"], ["#robots", "#rooms/robots"], ["#channels/robots", "#rooms/robots"],
+    ["#ops", "#health/boards"], ["#tasks/boards", "#health/boards"], ["#tasks/history", "#health/runs"], ["#tasks/diagnostics", "#health/diagnostics"], ["#tasks/routines", "#health/schedules"],
+    ["#tasks/announcements", "#health/announcements"], ["#tasks/overview", "#health"], ["#overview", "#health"],
+    ["#settings", "#config"], ["#resources/models", "#config"], ["#access/teams", "#teams"],
+    ["#platform/accounts", "#access/accounts"], ["#platform/user-groups", "#access/groups"], ["#platform/shared-resources", "#supply"],
+    ["#personal/skills", "#supply/skill-library"], ["#personal/mcp", "#supply/mcp"], ["#personal/libraries", "#supply/knowledge"], ["#channels/sessions", "#rooms"],
+  ])("the old participant link %s lands on %s in the operator shell", async (old, target) => {
+    const h = await operator(old);
+    expect(h.location.hash).toBe(target);
+    expect(h.root.textContent).not.toContain("未找到页面");
+  });
+  test("the 用户与授权 tab row offers 协作团队, and a team deep link keeps its own hash", async () => {
+    const h = await operator("#access/accounts");
+    h.button("协作团队").click(); await tick(); await tick();
+    expect(h.location.hash).toBe("#teams"); expect(mounted(h)).toContain("teams");
+    h.location.hash = "#teams/new"; await tick(); await tick();
+    expect(h.location.hash).toBe("#teams/new");
+  });
+  test("平台设置 is the operator's settings page: models, 运行设置 with every platform parameter, 网页访问", async () => {
+    const h = await operator("#config", (path, init) => init.method ? undefined : path.endsWith("/models") ? Promise.resolve(Response.json({ providers: {}, catalog: {} })) : path.endsWith("/settings") ? Promise.resolve(Response.json({ schemaVersion: 1, webAccessEnabled: true, maxConcurrentInbox: 4, codingBriefTimeoutMs: 30000, codingBriefSettlementMarginMs: 2000, workspaceWriteWithoutSandbox: false, knowloomMcpUrl: "", isolation: { mode: "shared_host", localExecution: "allowed" }, dingtalkAutoProvision: { enabled: true, maxAccountsPerCorp: null }, skillRoots: [], skillSourceHosts: [] })) : path.endsWith("/integrations") ? Promise.resolve(Response.json({ qcaEndpoint: "", qcaToken: { configured: false }, exaApiKey: { configured: false }, braveApiKey: { configured: false } })) : path.endsWith("/knowloom/status") ? Promise.resolve(Response.json({ reachable: false })) : undefined);
+    expect(h.root.textContent).toContain("平台设置"); expect(h.root.textContent).toContain("模型与供应商");
+    h.button("运行设置").click(); await tick(); await tick(); await tick();
+    for (const expected of ["并发与编程简报", "沙箱", "钉钉帐号", "隔离", "知识服务地址", "QCA 执行器", "Skill 来源"]) expect(h.root.textContent).toContain(expected);
+    for (const id of ["settings-maxConcurrentInbox", "setting-workspace-write", "setting-dingtalk-auto-provision", "setting-isolation-mode"]) expect(h.root.querySelectorAll("*").some((n: any) => n.id === id), id).toBe(true);
+    h.button("网页访问").click(); await tick(); await tick();
+    expect(h.root.querySelectorAll("*").some((n: any) => n.id === "setting-web-access")).toBe(true);
   });
   test("切换到个人账号 signs out through the logout path and opens the account login", async () => {
     const h = await operator("");

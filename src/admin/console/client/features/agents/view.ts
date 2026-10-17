@@ -20,6 +20,8 @@ const sections = [["basic", "基本与模型"], ["instructions", "指令"], ["ca
 const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 const CJK = /[㐀-鿿]/u;
 export interface AgentEditorActions {
+  /** R9: the platform operator edits the platform-only options (执行位置, QCA/A2A, 发布, 聊天访问范围, 介绍…); a participant's Agent is a local one. */
+  operator?: boolean;
   /** Resolved directories and write decision of the saved Agent (not part of the draft). */
   workspaceStatus?(): AgentRecord["workspaceStatus"];
   change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
@@ -98,11 +100,18 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     sectionNodes.get(id)?.scrollIntoView?.({ block: "start" });
   }
   for (const [id, label] of sections) {
-    const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control);
-    const section = el("section", "config-section va-section"); section.id = "section-" + id; section.append(el("h2", "", label)); sectionNodes.set(id, section); contents.append(section);
+    const section = el("section", "config-section va-section"); section.id = "section-" + id; section.append(el("h2", "", label)); sectionNodes.set(id, section);
+    // R9: 介绍 (the service profile) is edited by the platform operator only.
+    if (id === "intro" && actions.operator !== true) { section.hidden = true; continue; }
+    const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control); contents.append(section);
   }
   const basic = sectionNodes.get("basic")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("capabilities")!, workspaces = sectionNodes.get("workspaces")!;
   const introSection = sectionNodes.get("intro")!, advanced = sectionNodes.get("advanced")!;
+  const operator = actions.operator === true;
+  // The platform-only controls are built either way (their state machine is shared) but only mounted for the operator,
+  // or in 基本与模型 for a participant who opened an existing non-local Agent (so it is never a trap).
+  const operatorBlock = el("div", "va-operator");
+  operatorBlock.append(el("h3", "", "平台选项"), note("以下选项仅平台操作者可见；个人 Agent 固定为本地 Agent。"));
   const grid = el("div", "va-grid");
   const portraitPreview = el("div", "va-avatar-preview");
   const portrait = select("field-service-portrait", [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]], (draft.serviceProfile ?? emptyServiceProfile()).portrait);
@@ -272,8 +281,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
 
   const avatarRow = field("头像", portrait); avatarRow.append(portraitPreview);
   const wide = (node: HTMLElement) => { node.className += " va-span"; return node; };
-  grid.append(field("Agent 名称", name), avatarRow, field("执行位置", kind), field("使用的模型", model), effortHost, manualField);
-  basic.append(grid, wide(catalogNote), wide(readiness), qcaReload, remote, a2a, conversion, button("重新读取模型目录", actions.reloadModels, "button small"), publishRow, publishHint);
+  grid.append(field("Agent 名称", name), ...(operator ? [avatarRow] : []), field("使用的模型", model), effortHost, manualField);
+  basic.append(grid, wide(catalogNote), button("重新读取模型目录", actions.reloadModels, "button small"));
+  const platformHost = operator ? operatorBlock : draft.kind !== "local" ? basic : null;
+  platformHost?.append(field("执行位置", kind), wide(readiness), qcaReload, remote, a2a, conversion, publishRow, publishHint);
   renderPublish();
   const instruction = el("textarea", "instructions-input"); instruction.id = "field-instructions"; instruction.name = "instructions"; instruction.value = draft.instructions; instruction.maxLength = 64000; instruction.required = initial.objectId !== null; instruction.rows = 12;
   instruction.addEventListener("input", () => change({ instructions: instruction.value }));
@@ -408,7 +419,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     loadedEffective = target;
     await target.load();
   }
-  const advancedFold = foldSection({ title: "高级", summary: () => `已改 ${advancedChangedCount(draft)} 项` });
+  const advancedFold = foldSection({ title: "高级", summary: () => `已改 ${advancedChangedCount(operator ? draft : { ...draft, codingExecutionMode: "background", pzoneAccess: "off" })} 项` });
   const advGrid = el("div", "va-grid3");
   for (const key of limitKeys) {
     const control = input("field-" + key, draft.limits[key] === null ? "" : String(draft.limits[key]), "number"); control.min = "1"; control.step = "1";
@@ -425,15 +436,20 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const access = select("field-pzoneAccess", [["off", "仅自己可调用"], ["registered", "已登录用户可调用"], ["public", "匿名访客也可调用"]], draft.pzoneAccess);
   access.addEventListener("change", () => change({ pzoneAccess: access.value === "public" ? "public" : access.value === "registered" ? "registered" : "off" }));
   const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
-  advGrid.append(field("编程执行方式", execution), field("聊天访问范围", access), field("经验整理默认时间", dream));
+  advGrid.append(field("经验整理默认时间", dream));
+  if (operator) operatorBlock.append(field("编程执行方式", execution), field("聊天访问范围", access));
   // Read-only: where this Agent is used. Teams are edited on their own page, so these are plain hash links.
   const teamLine = el("div", "field"), teamCtx = actions.skills ?? actions.kbs;
   teamLine.append(el("span", "field-label", "所属团队"));
   const teamList = el("span", "hint", teamCtx && state.objectId ? "读取中…" : "保存后显示");
-  teamLine.append(teamList); advGrid.append(teamLine);
-  advancedFold.body.append(advGrid, note("聊天访问范围：仅自己所有者仍可调用；已登录用户可创建并调用单聊；匿名访客无需登录。均消耗所有者的模型额度，共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力，开放匿名调用须再次确认；QCA 不能接待会话。经验整理时间格式 HH:mm，可留空，不是定时运行 Agent。单任务执行上限留空表示不设整轮时限。"));
+  teamLine.append(teamList); if (operator) advGrid.append(teamLine);
+  advancedFold.body.append(advGrid);
+  if (operator) operatorBlock.append(note("聊天访问范围：仅自己所有者仍可调用；已登录用户可创建并调用单聊；匿名访客无需登录。均消耗所有者的模型额度，共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力，开放匿名调用须再次确认；QCA 不能接待会话。"));
+  // The other (limit) notes stay for everyone.
+  advancedFold.body.append(note("经验整理时间格式 HH:mm，可留空，不是定时运行 Agent。单任务执行上限留空表示不设整轮时限。"));
+  if (operator) advancedFold.body.append(operatorBlock);
   advanced.append(advancedFold.el);
-  if (teamCtx && state.objectId) {
+  if (operator && teamCtx && state.objectId) {
     const agentId = state.objectId;
     void (async () => {
       try {
@@ -494,7 +510,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   workspaces.append(note("每个 Agent 默认有一个自动创建的读写工作目录，可再添加其他目录并指定访问权限与默认目录；不存在的目录会自动创建。"), wsHost, wsHint, field("添加目录", wsPath, "绝对路径，不得包含 ..。"), wsError, button("添加目录", addWorkspace, "button small"));
   renderWorkspaces(true);
   resources.append(capabilityTitle, capabilities, capabilityNote, el("h3", "", "Skill"), skills, mcpHost, knowledgeHost);
-  resources.append(check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"), check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
+  resources.append(check("field-discloseKnowledgeSources", "展示知识来源", draft.discloseKnowledgeSources, value => change({ discloseKnowledgeSources: value })), note("允许引用文档名与行号；机器路径、帐号目录、知识库标识与快照编号始终隐藏。"));
+  if (operator) operatorBlock.append(check("field-discloseCodePaths", "展示代码路径", draft.discloseCodePaths, value => change({ discloseCodePaths: value })), note("只允许显示本轮引用的静态或联邦知识正文中的路径，不披露机器、系统或私有根目录；Runtime、工具、工作区和动态记忆产生的路径仍隐藏。"));
   renderRemote(); renderCapabilities(); refreshModels(); renderSkills(); renderMcp(); switchSection(activeSection);
   fields.append(contents); form.append(fields); layout.append(nav, form); node.append(header, notices, layout);
   function paintHeader() {

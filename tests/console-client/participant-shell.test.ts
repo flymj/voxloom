@@ -44,13 +44,29 @@ describe("participant routes", () => {
     expect(canonicalHash("#resources/models", "participant")).toBe("#settings");
     expect(canonicalHash("#tasks/OVERVIEW", "participant")).toBe("#not-found");
   });
+
+  // R9: every hash of a page that moved to the operator shell lands on the nearest personal page for a participant.
+  test.each([
+    ["#personal/repositories", "#agents"], ["#resources/repositories", "#agents"], ["#workspaces", "#agents"],
+    ["#personal/machines", "#personal/accounts"], ["#resources/machines", "#personal/accounts"], ["#targets", "#personal/accounts"],
+    ["#teams", "#agents"], ["#teams/new", "#agents"], ["#teams/" + taskId, "#agents"],
+    ["#channels/connections", "#channels/sessions"], ["#resources/connections", "#channels/sessions"], ["#connections", "#channels/sessions"],
+    ["#channels/robots", "#channels/sessions"], ["#personal/delivery-robots", "#channels/sessions"], ["#resources/delivery-robots", "#channels/sessions"], ["#robots", "#channels/sessions"],
+    ["#overview", "#home"], ["#tasks/overview", "#home"], ["#ops", "#tasks"], ["#tasks/boards", "#tasks"], ["#runs", "#tasks"], ["#tasks/history", "#tasks"],
+    ["#telemetry", "#tasks"], ["#tasks/diagnostics", "#tasks"], ["#routines", "#tasks/schedules"], ["#tasks/routines", "#tasks/schedules"], ["#announcements", "#tasks"], ["#tasks/announcements", "#tasks"],
+    ["#platform", "#account"], ["#platform/accounts", "#account"], ["#platform/user-groups", "#account"], ["#platform/shared-resources", "#personal/accounts"],
+    ["#accounts", "#account"], ["#groups", "#account"], ["#provisions", "#personal/accounts"],
+  ])("moved page %s has a participant alias to %s", (old, target) => {
+    expect(canonicalHash(old, "participant")).toBe(target);
+    expect(parseRoute(old, "participant").page).not.toBe("not-found");
+  });
 });
 
 describe("participant shell", () => {
-  test("lands on the home placeholder with the six-item nav, settings pinned at the bottom and the avatar menu", async () => {
+  test("lands on the home placeholder with the six-item nav and 设置 under the avatar menu", async () => {
     const { h } = await signedIn();
     expect(h.location.hash).toBe("#home");
-    expect(primary(h)).toEqual(["首页", "我的任务", "Agents", "个人资源", "会话与渠道", "共享给群"]);
+    expect(primary(h)).toEqual(["首页", "我的任务", "Agents", "个人资源", "会话", "共享给群"]);
     expect(h.root.querySelectorAll("*").some(node => node.className === "workspace-label" && node.textContent === "参与者工作台")).toBe(true);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-help")).toBe(true);
     const slot = h.root.querySelectorAll("*").find(node => node.getAttribute("data-slot") === "home")!;
@@ -72,15 +88,15 @@ describe("participant shell", () => {
     h.button("Agents").click(); await tick(); expect(crumb(h)).toBe("个人工作空间/Agents / 助手");
     h.button("个人资源").click(); await tick(); h.button("MCP").click(); await tick(); expect(crumb(h)).toBe("个人工作空间/个人资源 / MCP");
     h.button("共享给群").click(); await tick(); expect(h.location.hash).toBe("#shares"); expect(crumb(h)).toBe("个人工作空间/共享给群");
-    h.button("设置").click(); await tick(); expect(h.location.hash).toBe("#settings"); expect(crumb(h)).toBe("个人工作空间/设置");
+    h.menuButton("设置").click(); await tick(); expect(h.location.hash).toBe("#settings"); expect(crumb(h)).toBe("个人工作空间/设置");
     h.button("首页").click(); await tick(); expect(crumb(h)).toBe("个人工作空间/首页");
     h.location.hash = "#nowhere"; await tick(); expect(crumb(h)).toBe("个人工作空间/未找到页面");
   });
 
-  test("operator gets the operator shell: four entries, 平台管理 breadcrumb and the personal-account switch", async () => {
+  test("operator gets the operator shell: five entries, 平台管理 breadcrumb and the personal-account switch", async () => {
     const h = await harness({ stored: { "voxloom.console.token": "fixture-operator" }, transport: path => path.endsWith("/session") ? Promise.resolve(Response.json({ operator: true, user: null })) : undefined });
     h.button("操作者令牌").click(); await tick(); h.button("使用本机已保存令牌").click(); await tick();
-    expect(h.location.hash).toBe("#health"); expect(primary(h)).toEqual(["用户与授权", "供给", "群接入", "运行与健康"]);
+    expect(h.location.hash).toBe("#health"); expect(primary(h)).toEqual(["用户与授权", "供给", "群接入", "运行与健康", "平台设置"]);
     expect(crumb(h)).toBe("平台管理/运行与健康 / 需要处理");
     expect(topbar(h).querySelectorAll("button").map(node => node.textContent)).toEqual(["切换到个人账号", "退出登录"]);
     expect(h.root.querySelectorAll("*").some(node => node.className === "rail-bottom")).toBe(false);
@@ -151,45 +167,45 @@ describe("deep links and the secondary area", () => {
     expect(crumb(h)).toBe("个人工作空间/我的任务 / 任务详情");
   });
 
-  test("设置 is pinned at the sidebar bottom; Agents and the resource groups are main entries", async () => {
+  test("设置 sits under the avatar menu; Agents and the resource groups are main entries", async () => {
     const { h } = await signedIn();
     const footer = h.root.querySelectorAll("*").find(node => node.className === "rail-bottom")!;
     expect(footer.ancestors().includes(sidebar(h))).toBe(true);
-    const settings = h.button("设置");
-    expect(settings.ancestors().includes(footer)).toBe(true); expect(settings.className).toContain("rail-link");
+    expect(h.root.querySelectorAll("*").some(node => node.className === "rail-secondary")).toBe(false);
+    const settings = h.menuButton("设置");
+    expect(settings.ancestors().includes(footer)).toBe(true); expect(settings.className).toContain("rail-menu-item");
     const entries = nav(h, "主要导航").querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""));
     expect(entries).not.toContain("创建与配置 Agent"); expect(entries).not.toContain("设置");
     expect(h.root.textContent).not.toContain("创建与配置 Agent");
     h.button("Agents").click(); await tick();
     expect(h.location.hash).toBe("#agents"); expect(h.root.querySelectorAll("tr").some(row => row.dataset.rowId === "agent_fake_one")).toBe(true);
     expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
-    for (const label of ["首页", "我的任务", "个人资源", "会话与渠道", "共享给群"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
-    expect(nav(h, "Agents视图").querySelectorAll("button").map(node => node.textContent)).toEqual(["助手", "协作团队"]);
+    for (const label of ["首页", "我的任务", "个人资源", "会话", "共享给群"]) expect(h.button(label).getAttribute("aria-current")).toBe("false");
+    // R9: Agents has no 协作团队 tab any more.
+    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "Agents视图")).toBe(false);
     h.button("个人资源").click(); await tick();
     expect(h.location.hash).toBe("#personal/accounts"); expect(h.button("个人资源").getAttribute("aria-current")).toBe("page");
     h.button("知识库").click(); await tick();
     expect(h.location.hash).toBe("#personal/libraries"); expect(mounted(h)).toEqual(["library"]);
     expect(h.button("知识库").getAttribute("aria-current")).toBe("page");
-    h.button("设置").click(); await tick(); expect(h.location.hash).toBe("#settings"); expect(mounted(h)).toEqual(["settings"]);
-    // 设置 keeps one route; its three tabs live inside the page (spec §6.13).
+    h.menuButton("设置").click(); await tick(); expect(h.location.hash).toBe("#settings"); expect(mounted(h)).toEqual(["settings"]);
+    // 设置 keeps one route; its three tabs live inside the page: 模型, 联网搜索 key, 帐号与密码.
     const tabs = h.root.querySelectorAll("button").filter(node => node.getAttribute("role") === "tab");
-    expect(tabs.map(node => node.textContent)).toEqual(["模型与供应商", "运行设置", "网页搜索"]);
+    expect(tabs.map(node => node.textContent)).toEqual(["模型与供应商", "网页搜索", "帐号与密码"]);
     h.button("网页搜索").click(); await tick(); expect(h.location.hash).toBe("#settings");
     expect(h.root.querySelectorAll("button").find(node => node.getAttribute("role") === "tab" && node.textContent === "网页搜索")!.getAttribute("aria-selected")).toBe("true");
-    expect(settings.isConnected ? h.button("设置").getAttribute("aria-current") : "page").toBe("page");
+    expect(h.menuButton("设置").getAttribute("aria-current")).toBe("page");
     expect(crumb(h)).toBe("个人工作空间/设置");
     h.button("Agents").click(); await tick(); expect(h.location.hash).toBe("#agents");
     h.location.hash = "#agents/agent_fake_one"; await tick(); expect(h.location.hash).toBe("#agents/agent_fake_one/edit");
     expect(h.button("Agents").getAttribute("aria-current")).toBe("page");
   });
 
-  test("tab rows: exact labels per group, never more than six, Agents/personal/channels/tasks only", async () => {
+  test("tab rows: exact labels per group, never more than six, 我的任务 and 个人资源 only", async () => {
     const { h } = await signedIn();
     const expected: Array<[string, string, string[]]> = [
       ["我的任务", "我的任务视图", ["任务", "定时任务"]],
-      ["Agents", "Agents视图", ["助手", "协作团队"]],
-      ["个人资源", "个人资源视图", ["工作帐号", "MCP", "Skill", "知识库", "代码仓库", "执行机器"]],
-      ["会话与渠道", "会话与渠道视图", ["会话", "入站连接", "推送机器人"]],
+      ["个人资源", "个人资源视图", ["工作帐号", "MCP", "Skill", "知识库"]],
     ];
     for (const [entry, label, tabs] of expected) {
       h.button(entry).click(); await tick();
@@ -197,19 +213,21 @@ describe("deep links and the secondary area", () => {
       expect(labels).toEqual(tabs); expect(labels.length).toBeLessThanOrEqual(6);
       expect(nav(h, label).querySelectorAll("button").filter(node => node.getAttribute("aria-current") === "page")).toHaveLength(1);
     }
-    for (const entry of ["共享给群", "设置", "首页"]) {
+    for (const entry of ["Agents", "会话", "共享给群", "首页"]) {
       h.button(entry).click(); await tick();
       expect(h.root.querySelectorAll("nav").filter(node => (node.getAttribute("aria-label") ?? "").endsWith("视图"))).toHaveLength(0);
     }
+    h.menuButton("设置").click(); await tick();
+    expect(h.root.querySelectorAll("nav").filter(node => (node.getAttribute("aria-label") ?? "").endsWith("视图"))).toHaveLength(0);
   });
 
-  test("the avatar menu offers 我的账号 and 退出登录, and 创建与配置 Agent is gone", async () => {
+  test("the avatar menu offers 我的账号, 设置 and 退出登录, and 创建与配置 Agent is gone", async () => {
     const { h } = await signedIn();
     const menu = h.root.querySelectorAll("div").find(node => node.getAttribute("role") === "menu")!;
     expect(menu.hidden).toBe(true);
     const trigger = h.root.querySelectorAll("button").find(node => node.getAttribute("aria-haspopup") === "menu")!;
     trigger.click(); expect(menu.hidden).toBe(false); expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    expect(menu.querySelectorAll("button").map(node => node.textContent)).toEqual(["我的账号", "退出登录"]);
+    expect(menu.querySelectorAll("button").map(node => node.textContent)).toEqual(["我的账号", "设置", "退出登录"]);
     h.button("我的账号").click(); await tick();
     expect(h.location.hash).toBe("#account"); expect(menu.hidden).toBe(true);
     expect(crumb(h)).toBe("个人工作空间/我的账号");
@@ -251,29 +269,32 @@ describe("task sub-views are not participant navigation", () => {
   test("no nav, footer or page switcher offers them from any participant destination", async () => {
     const { h } = await signedIn({ attention: 1 });
     const offered = () => h.root.querySelectorAll("button").map(node => node.textContent.replace(/\d+$/, ""));
-    for (const hash of ["#home", "#account", "#agents", "#personal/libraries", "#channels/robots"]) {
+    for (const hash of ["#home", "#account", "#agents", "#personal/libraries", "#channels/sessions"]) {
       h.location.hash = hash; await tick();
       for (const [label] of subviews) expect(offered()).not.toContain(label);
       expect(offered()).not.toContain("任务看板"); expect(offered()).not.toContain("主动广播"); expect(offered()).not.toContain("诊断");
+      for (const moved of ["执行机器", "代码仓库", "协作团队", "入站连接", "推送机器人"]) expect(offered()).not.toContain(moved);
       expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "我的任务视图")).toBe(false);
     }
   });
 
-  test.each(subviews)("deep link %s opens inside the secondary area with no sub-view switcher", async (label, target) => {
+  // R9: the six hidden ops pages moved to the operator shell; an old participant link lands on the nearest personal page.
+  test.each([
+    ["概览", "tasks/overview", "#home", "首页"], ["任务看板", "tasks/boards", "#tasks", "我的任务"], ["运行记录", "tasks/history", "#tasks", "我的任务"],
+    ["诊断", "tasks/diagnostics", "#tasks", "我的任务"], ["会话推送计划", "tasks/routines", "#tasks/schedules", "我的任务"], ["主动广播", "tasks/announcements", "#tasks", "我的任务"],
+  ] as const)("deep link %s lands on %s without a sub-view switcher", async (_label, target, landing, entry) => {
     const { h } = await signedIn();
     h.location.hash = "#" + target; await tick();
-    expect(h.location.hash).toBe("#" + target);
-    expect(mounted(h)).toHaveLength(1); expect(mounted(h)).not.toEqual(["personalTasks"]);
-    expect(h.button("我的任务").getAttribute("aria-current")).toBe("page");
-    for (const name of ["首页", "Agents", "个人资源", "会话与渠道", "共享给群"]) expect(h.button(name).getAttribute("aria-current")).toBe("false");
-    expect(crumb(h)).toBe("个人工作空间/我的任务 / " + label);
-    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "我的任务视图")).toBe(false);
+    expect(h.location.hash).toBe(landing);
+    expect(mounted(h)).toHaveLength(1); expect(h.root.textContent).not.toContain("未找到页面");
+    expect(h.button(entry).getAttribute("aria-current")).toBe("page");
+    expect(h.root.querySelectorAll("nav").some(node => node.getAttribute("aria-label") === "我的任务视图" && landing === "#home")).toBe(false);
   });
 
-  test("platform pages stay denied and offer a way home", async () => {
+  test("platform pages are not participant pages: their hashes land on 我的账号 with a way home", async () => {
     const { h } = await signedIn();
     h.location.hash = "#platform"; await tick();
-    expect(h.root.textContent).toContain("无权访问"); expect(mounted(h)).toEqual([]);
-    h.button("返回首页").click(); await tick(); expect(h.location.hash).toBe("#home");
+    expect(h.location.hash).toBe("#account"); expect(mounted(h)).toEqual(["account"]);
+    h.button("首页").click(); await tick(); expect(h.location.hash).toBe("#home");
   });
 });

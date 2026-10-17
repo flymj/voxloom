@@ -45,7 +45,7 @@ export const fakeQcaCatalog = { kind: "qca", status: "ready", endpointConfigured
 export const tick = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
 export const deferred = <T>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; };
 
-export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]; catalog?: unknown; hash?: string; stored?: Record<string, string>; failStorageWrites?: boolean; transport?: (path: string, init: any) => Promise<Response> | undefined } = {}) {
+export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]; catalog?: unknown; hash?: string; stored?: Record<string, string>; failStorageWrites?: boolean; operator?: boolean; transport?: (path: string, init: any) => Promise<Response> | undefined } = {}) {
   const document: any = { activeElement: null };
   document.createElement = (tag: string) => new NodeStub(tag.toUpperCase(), document);
   document.createTextNode = (text: string) => { const node = new NodeStub("#text", document); node.textContent = text; return node; };
@@ -56,7 +56,7 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   document.getElementById = (id: string) => [root, ...document.body.querySelectorAll("*")].find((node: NodeStub) => node.id === id) ?? null;
   document.querySelectorAll = (selector: string) => document.body.querySelectorAll(selector);
   const window = new NodeStub("WINDOW", document) as any;
-  const store = new Map([["voxloom.console.auth-mode", "signed_out"], ...Object.entries(options.stored ?? {})]);
+  const store = new Map([["voxloom.console.auth-mode", "signed_out"], ...(options.operator ? [["voxloom.console.token", "fixture-operator"] as [string, string]] : []), ...Object.entries(options.stored ?? {})]);
   window.localStorage = { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { if (options.failStorageWrites) throw new Error("fake storage unavailable"); store.set(key, value); }, removeItem: (key: string) => { if (options.failStorageWrites) throw new Error("fake storage unavailable"); store.delete(key); } };
   // Native stack semantics: push truncates Forward, replace changes only the
   // current entry, go moves asynchronously and emits popstate even for equal
@@ -107,7 +107,7 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body, init, hash: location.hash });
     const custom = options.transport?.(path, init); if (custom) return custom;
-    if (path.endsWith("/session")) return Response.json({ operator: false, user: { userId: "user_fake", username: "fake-user", enabled: true } });
+    if (path.endsWith("/session")) return Response.json(options.operator ? { operator: true, user: null } : { operator: false, user: { userId: "user_fake", username: "fake-user", enabled: true } });
     if (path.endsWith("/login") || path.endsWith("/register") || path.endsWith("/logout")) return Response.json({ userId: "user_fake" });
     if (path.endsWith("/models")) return Response.json(options.catalog ?? fakeCatalog);
     if (path.endsWith("/qca/catalog")) return Response.json(fakeQcaCatalog);
@@ -133,8 +133,9 @@ export async function harness(options: { agents?: ReturnType<typeof fakeAgent>[]
   // onto the first Agent's editor by replacing the landing entry (no extra history entry; the Agents list no longer
   // redirects, this is only the test shortcut). Pass "agents" for the list, or "home" to keep the real landing.
   const login = async (landing: "editor" | "agents" | "home" = "editor") => {
-    input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick();
-    if (landing !== "home" && location.hash === "#home") {
+    if (options.operator) { button("操作者令牌").click(); await tick(); button("使用本机已保存令牌").click(); await tick(); await tick(); }
+    else { input("auth-username", "fake-user"); input("auth-password", "fake-password-only"); byId("auth-form").dispatch("submit"); await tick(); }
+    if (landing !== "home" && (location.hash === "#home" || (options.operator && location.hash === "#health"))) {
       const target = landing === "editor" && agents.length ? "#agents/" + encodeURIComponent(agents[0]!.agentId) + "/edit" : "#agents";
       history.replaceState(history.state, "", target); window.dispatch("popstate"); await tick();
     }
